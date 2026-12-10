@@ -38,8 +38,8 @@ use smithay::{
                 LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState,
             },
             xdg::{
-                decoration::XdgDecorationHandler, PopupSurface, PositionerState, ToplevelSurface,
-                XdgShellHandler, XdgShellState,
+                decoration::XdgDecorationHandler, Configure, PopupSurface, PositionerState,
+                ToplevelSurface, XdgShellHandler, XdgShellState,
             },
         },
         shm::{ShmHandler, ShmState},
@@ -349,6 +349,17 @@ impl XdgShellHandler for VexelState {
             if self.window_meta.get(&key).and_then(|m| m.snap) == Some(SnapZone::Maximize) {
                 self.snap_window(&window, SnapZone::Maximize);
             }
+        }
+    }
+
+    fn ack_configure(&mut self, surface: WlSurface, configure: Configure) {
+        let key = surface.id().protocol_id();
+        if let Some(meta) = self.window_meta.get_mut(&key) {
+            let serial = match configure {
+                Configure::Toplevel(c) => c.serial,
+                Configure::Popup(c) => c.serial,
+            };
+            meta.last_acked_serial = Some(serial);
         }
     }
 

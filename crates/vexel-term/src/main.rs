@@ -172,6 +172,7 @@ struct TermApp {
 
     text_engine: TextEngine,
     renderer: TermRenderer,
+    canvas: Option<Canvas>,
     last_title: String,
     last_theme_poll: Instant,
 
@@ -348,10 +349,19 @@ impl TermApp {
             })
             .collect();
 
-        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+        let needs_new_canvas = self
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if needs_new_canvas {
+            self.canvas = Canvas::new(phys_w, phys_h);
+        }
+
+        if let Some(ref mut canvas) = self.canvas {
             if let Some(tab) = self.tabs.get(self.active_tab) {
                 self.renderer.render(
-                    &mut canvas,
+                    canvas,
                     &mut self.text_engine,
                     &self.theme,
                     &self.palette,
@@ -957,6 +967,7 @@ fn main() {
         active_tab: 0,
         text_engine: TextEngine::new(),
         renderer: TermRenderer::new(),
+        canvas: None,
         last_title: "vexel-term".to_string(),
         last_theme_poll: Instant::now(),
         pointer: None,

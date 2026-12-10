@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use smithay::{
@@ -62,6 +62,9 @@ pub struct WindowMeta {
     pub snap: Option<SnapZone>,
     pub saved_geometry: Option<Rectangle<i32, Logical>>,
     pub minimized: bool,
+    /// Deferred atomic move applied on the exact wl_surface.commit that acks `serial`!
+    pub pending_location: Option<(smithay::utils::Serial, Point<i32, Logical>, Instant)>,
+    pub last_acked_serial: Option<smithay::utils::Serial>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,15 +628,17 @@ impl VexelState {
                 snap: None,
                 saved_geometry: None,
                 minimized: false,
+                pending_location: None,
+                last_acked_serial: None,
             }
         });
 
         meta.minimized = false;
+        let current_size = window.geometry().size;
 
         if meta.snap.is_none() {
             if let Some(loc) = self.space.element_location(window) {
-                let size = window.geometry().size;
-                meta.saved_geometry = Some(Rectangle::new(loc, size));
+                meta.saved_geometry = Some(Rectangle::new(loc, current_size));
             }
         }
 
@@ -649,8 +654,13 @@ impl VexelState {
                 state.states.unset(xdg_toplevel::State::Maximized);
                 state.size = Some(restore.size);
             });
-            toplevel.send_configure();
-            self.space.map_element(window.clone(), restore.loc, true);
+            let serial = toplevel.send_configure();
+            if current_size != restore.size {
+                meta.pending_location = Some((serial, restore.loc, Instant::now()));
+            } else {
+                meta.pending_location = None;
+                self.space.map_element(window.clone(), restore.loc, true);
+            }
             return;
         }
 
@@ -663,8 +673,13 @@ impl VexelState {
             }
             state.size = Some(target_size);
         });
-        toplevel.send_configure();
-        self.space.map_element(window.clone(), target_loc, true);
+        let serial = toplevel.send_configure();
+        if current_size != target_size {
+            meta.pending_location = Some((serial, target_loc, Instant::now()));
+        } else {
+            meta.pending_location = None;
+            self.space.map_element(window.clone(), target_loc, true);
+        }
     }
 
     pub fn unsnap_for_drag(
@@ -685,6 +700,7 @@ impl VexelState {
         let out_top = self.output_geometry_or_default(out.as_ref()).loc.y;
 
         let saved = self.window_meta.get_mut(&key).and_then(|meta| {
+            meta.pending_location = None;
             if meta.snap.is_some() {
                 meta.snap = None;
                 Some(meta.saved_geometry.take())
@@ -1073,6 +1089,8 @@ impl VexelState {
                 snap: None,
                 saved_geometry: None,
                 minimized: false,
+                pending_location: None,
+                last_acked_serial: None,
             },
         );
 
@@ -1094,12 +1112,12 @@ impl VexelState {
     }
 
     pub fn handle_xdg_commit(&mut self, surface: &WlSurface) {
-        if let Some(window) = self
+        let window = self
             .space
             .elements()
             .find(|w| w.toplevel().map(|t| t.wl_surface() == surface).unwrap_or(false))
-            .cloned()
-        {
+            .cloned();
+        if let Some(window) = window {
             let initial_configure_sent = with_states(surface, |states| {
                 states
                     .data_map
@@ -1117,6 +1135,25 @@ impl VexelState {
             let _ = with_states(surface, |states| {
                 let _guard = states.cached_state.get::<SurfaceCachedState>();
             });
+
+            // Atomically apply deferred snap/maximize move on the exact commit matching configure!
+            let key = surface.id().protocol_id();
+            let apply_loc = self.window_meta.get_mut(&key).and_then(|meta| {
+                let (want_serial, loc, queued_at) = meta.pending_location?;
+                let acked = meta
+                    .last_acked_serial
+                    .map(|s| s >= want_serial)
+                    .unwrap_or(false);
+                if acked || queued_at.elapsed() >= Duration::from_millis(200) {
+                    meta.pending_location = None;
+                    Some(loc)
+                } else {
+                    None
+                }
+            });
+            if let Some(new_loc) = apply_loc {
+                self.space.map_element(window, new_loc, true);
+            }
         }
     }
 }
