@@ -11,4 +11,14 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 vexel-protocol.workspace = true
 vexel-ui.workspace = true
-smithay = { version = "0.7", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend", "use_system_lib"] }
+smithay = { version = "0.7", default-features = false, features = [
+  "backend_winit",
+  "backend_drm",
+  "backend_gbm",
+  "backend_libinput",
+  "backend_session_libseat",
+  "backend_udev",
+  "desktop",
+  "wayland_frontend",
+  "use_system_lib",
+] }

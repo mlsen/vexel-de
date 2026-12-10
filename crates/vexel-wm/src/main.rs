@@ -1,4 +1,5 @@
 mod decorations;
+mod drm;
 mod grabs;
 mod handlers;
 mod input;
@@ -9,7 +10,7 @@ mod winit;
 use std::env;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use smithay::{
     reexports::{
         calloop::{generic::Generic, EventLoop, Interest, Mode, PostAction},
@@ -21,14 +22,26 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::{Theme, VexelConfig};
 
+use crate::drm::run_drm_backend;
 use crate::ipc::register_ipc_server;
 use crate::state::{new_client_state, VexelState};
 use crate::winit::run_winit_backend;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BackendChoice {
+    Auto,
+    Winit,
+    Drm,
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "vexel-wm", about = "VEXEL DE Wayland Stacking/Snap Compositor")]
 struct Cli {
-    /// Path to vexel.kdl config (defaults to ~/.config/vexel/vexel.kdl or ./config/vexel.kdl)
+    /// Graphics backend (auto chooses winit if DISPLAY/WAYLAND_DISPLAY is set, else DRM/KMS)
+    #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
+    backend: BackendChoice,
+
+    /// Path to vexel.kdl config
     #[arg(long)]
     config: Option<PathBuf>,
 
@@ -37,16 +50,22 @@ struct Cli {
     theme: Option<String>,
 
     /// Directory containing theme TOML files
-    #[arg(long, default_value = "themes")]
-    themes_dir: PathBuf,
+    #[arg(long)]
+    themes_dir: Option<PathBuf>,
 
     /// Do not auto-spawn vexel-shell taskbar on startup
     #[arg(long, default_value_t = false)]
     no_shell: bool,
 
-    /// Number of simulated side-by-side outputs in nested winit mode (e.g. --outputs 2 for dual-monitor testing)
+    /// Number of simulated side-by-side outputs in nested winit mode (e.g. --outputs 2)
     #[arg(long, default_value_t = 1)]
     outputs: u8,
+}
+
+fn exe_share_dir() -> Option<PathBuf> {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent()?.parent().map(|root| root.join("share/vexel")))
 }
 
 fn resolve_config_path(cli_path: Option<PathBuf>) -> Option<PathBuf> {
@@ -63,7 +82,51 @@ fn resolve_config_path(cli_path: Option<PathBuf>) -> Option<PathBuf> {
     if repo_cfg.exists() {
         return Some(repo_cfg);
     }
+    if let Some(share) = exe_share_dir() {
+        let share_cfg = share.join("vexel.kdl");
+        if share_cfg.exists() {
+            return Some(share_cfg);
+        }
+    }
     None
+}
+
+fn resolve_themes_dir(cli_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(d) = cli_dir {
+        return d;
+    }
+    if let Ok(dir) = env::var("VEXEL_THEMES_DIR") {
+        let p = PathBuf::from(dir);
+        if p.exists() {
+            return p;
+        }
+    }
+    let local = PathBuf::from("themes");
+    if local.exists() {
+        return local;
+    }
+    if let Some(share) = exe_share_dir() {
+        let share_themes = share.join("themes");
+        if share_themes.exists() {
+            return share_themes;
+        }
+    }
+    PathBuf::from("/usr/share/vexel/themes")
+}
+
+fn choose_backend(choice: BackendChoice) -> BackendChoice {
+    match choice {
+        BackendChoice::Auto => {
+            let has_host_display = env::var_os("DISPLAY").is_some()
+                || env::var_os("WAYLAND_DISPLAY").is_some();
+            if has_host_display {
+                BackendChoice::Winit
+            } else {
+                BackendChoice::Drm
+            }
+        }
+        other => other,
+    }
 }
 
 fn main() {
@@ -74,7 +137,10 @@ fn main() {
         .init();
 
     let cli = Cli::parse();
+    let backend = choose_backend(cli.backend);
     let config_path = resolve_config_path(cli.config);
+    let themes_dir = resolve_themes_dir(cli.themes_dir);
+
     let config = match &config_path {
         Some(path) => match VexelConfig::from_file(path) {
             Ok(cfg) => {
@@ -90,7 +156,7 @@ fn main() {
     };
 
     let active_theme_name = cli.theme.unwrap_or_else(|| config.theme.clone());
-    let theme_path = cli.themes_dir.join(format!("{active_theme_name}.toml"));
+    let theme_path = themes_dir.join(format!("{active_theme_name}.toml"));
     let mut theme = Theme::from_file(&theme_path).unwrap_or_else(|e| {
         eprintln!("Failed to load theme {}: {e}", theme_path.display());
         std::process::exit(1);
@@ -104,8 +170,7 @@ fn main() {
     let mut display: Display<VexelState> =
         Display::new().expect("failed to create Wayland display");
 
-    // Bind Wayland listening socket (e.g. wayland-1).
-    // IMPORTANT: Do NOT set WAYLAND_DISPLAY before winit::init()!
+    // IMPORTANT: Do NOT set WAYLAND_DISPLAY before backend initialization!
     let listening_socket =
         ListeningSocketSource::new_auto().expect("failed to create Wayland listening socket");
     let socket_name = listening_socket.socket_name().to_string_lossy().into_owned();
@@ -119,7 +184,7 @@ fn main() {
         loop_signal,
         config_path,
         config,
-        cli.themes_dir,
+        themes_dir,
         theme,
         socket_name.clone(),
         !cli.no_shell,
@@ -155,15 +220,22 @@ fn main() {
     }
 
     info!(
+        backend = ?backend,
         wayland_display = %socket_name,
         theme = %state.theme.meta.name,
         scale = state.theme.typography.ui_scale,
-        titlebar_px = state.theme.scaled_titlebar_height(),
-        "vexel-wm ready — press Super/Alt+Enter for foot, drag titlebar to move/snap"
+        "starting vexel-wm"
     );
 
-    if let Err(err) = run_winit_backend(&mut event_loop, &mut state, cli.outputs.clamp(1, 3)) {
-        error!(error = %err, "winit backend exited with error");
+    let res = match backend {
+        BackendChoice::Winit | BackendChoice::Auto => {
+            run_winit_backend(&mut event_loop, &mut state, cli.outputs.clamp(1, 3))
+        }
+        BackendChoice::Drm => run_drm_backend(&mut event_loop, &mut state),
+    };
+
+    if let Err(err) = res {
+        error!(error = %err, "vexel-wm backend exited with error");
         std::process::exit(1);
     }
 }

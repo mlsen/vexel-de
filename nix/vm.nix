@@ -5,17 +5,19 @@
 
   networking.hostName = "vexel-vm";
 
+  # Enable VEXEL DE via our first-class NixOS module!
+  programs.vexel.enable = true;
+
   # QEMU/KVM VM settings (hardware-accelerated on AMD KVM host)
   virtualisation = {
     memorySize = 4096;
     cores = 4;
     graphics = true;
     diskSize = 8192;
+    resolution = { x = 1600; y = 900; };
   };
 
-  hardware.graphics.enable = true;
-
-  # Passwordless dev login on TTY1
+  # Passwordless dev login on TTY1 -> auto-launch VEXEL DE on DRM/KMS!
   services.getty.autologinUser = "ml";
   users.users.ml = {
     isNormalUser = true;
@@ -24,6 +26,13 @@
   };
   security.sudo.wheelNeedsPassword = false;
 
+  programs.bash.loginShellInit = ''
+    if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+      echo "Starting VEXEL DE (DRM/KMS)..."
+      vexel-wm 2>&1 | tee /tmp/vexel-wm.log
+    fi
+  '';
+
   # Audio & D-Bus services used by VEXEL DE
   security.rtkit.enable = true;
   services.pipewire = {
@@ -31,13 +40,6 @@
     alsa.enable = true;
     pulse.enable = true;
   };
-  security.polkit.enable = true;
-
-  # Fonts & lightweight Wayland test apps
-  fonts.packages = with pkgs; [
-    inter
-    jetbrains-mono
-  ];
 
   environment.systemPackages = with pkgs; [
     foot

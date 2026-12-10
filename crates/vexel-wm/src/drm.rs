@@ -1,0 +1,401 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use smithay::{
+    backend::{
+        allocator::{
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+            Fourcc,
+        },
+        drm::{
+            compositor::{DrmCompositor, FrameFlags},
+            exporter::gbm::GbmFramebufferExporter,
+            DrmDevice, DrmDeviceFd, DrmEvent,
+        },
+        egl::{EGLContext, EGLDisplay},
+        libinput::{LibinputInputBackend, LibinputSessionInterface},
+        renderer::gles::GlesRenderer,
+        session::{libseat::LibSeatSession, Event as SessionEvent, Session},
+        udev,
+    },
+    desktop::layer_map_for_output,
+    output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
+    reexports::{
+        calloop::EventLoop,
+        drm::control::{connector, crtc, Device as ControlDevice, ModeTypeFlags},
+        input::Libinput,
+        rustix::fs::OFlags,
+        wayland_server::backend::GlobalId,
+    },
+    utils::{DeviceFd, Scale, Transform},
+};
+use tracing::{error, info, warn};
+
+use crate::decorations::{build_cursor_buffer, push_software_cursor};
+use crate::input::process_input_event;
+use crate::state::VexelState;
+use crate::winit::collect_output_elements;
+
+type VexelDrmCompositor =
+    DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+
+struct DrmOutputSurface {
+    crtc: crtc::Handle,
+    output: Output,
+    _global: GlobalId,
+    compositor: VexelDrmCompositor,
+    waiting_vblank: bool,
+    last_queue: Instant,
+}
+
+fn find_drm_gpu(seat_name: &str) -> Result<PathBuf, String> {
+    if let Ok(Some(primary)) = udev::primary_gpu(seat_name) {
+        return Ok(primary);
+    }
+    if let Ok(gpus) = udev::all_gpus(seat_name) {
+        if let Some(first) = gpus.into_iter().next() {
+            return Ok(first);
+        }
+    }
+    let fallback = PathBuf::from("/dev/dri/card0");
+    if fallback.exists() {
+        return Ok(fallback);
+    }
+    Err("no DRM GPU device found under /dev/dri".to_string())
+}
+
+pub fn run_drm_backend(
+    event_loop: &mut EventLoop<'static, VexelState>,
+    state: &mut VexelState,
+) -> Result<(), String> {
+    let (mut session, session_notifier) = LibSeatSession::new()
+        .map_err(|e| format!("failed to open libseat session (are you on a TTY with logind/seatd?): {e}"))?;
+
+    let seat_name = session.seat();
+    info!(seat = %seat_name, "opened libseat session");
+
+    let gpu_path = find_drm_gpu(&seat_name)?;
+    info!(gpu = %gpu_path.display(), "selected DRM GPU");
+
+    let fd = session
+        .open(
+            &gpu_path,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+        )
+        .map_err(|e| format!("failed to open DRM device {}: {e}", gpu_path.display()))?;
+
+    let drm_fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let (mut drm, drm_notifier) = DrmDevice::new(drm_fd.clone(), true)
+        .map_err(|e| format!("failed to initialize DrmDevice: {e}"))?;
+
+    let gbm = GbmDevice::new(drm_fd.clone())
+        .map_err(|e| format!("failed to create GbmDevice: {e}"))?;
+
+    let egl_display = unsafe { EGLDisplay::new(gbm.clone()) }
+        .map_err(|e| format!("failed to initialize EGLDisplay on GBM: {e}"))?;
+    let egl_context = EGLContext::new(&egl_display)
+        .map_err(|e| format!("failed to create EGLContext: {e}"))?;
+    let mut renderer = unsafe { GlesRenderer::new(egl_context) }
+        .map_err(|e| format!("failed to create GlesRenderer: {e}"))?;
+
+    // Set up libinput for keyboard & mouse (both relative & QEMU tablet absolute!)
+    let mut libinput_ctx =
+        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
+    libinput_ctx
+        .udev_assign_seat(&seat_name)
+        .map_err(|_| format!("failed to assign libinput seat {seat_name}"))?;
+    let libinput_backend = LibinputInputBackend::new(libinput_ctx.clone());
+
+    let loop_handle = event_loop.handle();
+    loop_handle
+        .insert_source(libinput_backend, |event, _, state| {
+            process_input_event(state, event);
+        })
+        .map_err(|e| format!("failed to register libinput source: {e}"))?;
+
+    let mut libinput_for_session = libinput_ctx.clone();
+    loop_handle
+        .insert_source(session_notifier, move |event, _, _state| match event {
+            SessionEvent::PauseSession => {
+                info!("session paused (VT switch)");
+                libinput_for_session.suspend();
+            }
+            SessionEvent::ActivateSession => {
+                info!("session resumed (VT switch)");
+                if let Err(err) = libinput_for_session.resume() {
+                    warn!(error = ?err, "failed to resume libinput");
+                }
+            }
+        })
+        .map_err(|e| format!("failed to register session notifier: {e}"))?;
+
+    // Scan connected monitors and build one DrmCompositor + Output per monitor
+    let res_handles = drm
+        .resource_handles()
+        .map_err(|e| format!("failed to query DRM resources: {e}"))?;
+
+    let render_formats = renderer.egl_context().dmabuf_render_formats().clone();
+    let color_formats = [Fourcc::Argb8888, Fourcc::Xrgb8888];
+    let initial_scale = state.output_scale_f64();
+
+    let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
+    let mut surfaces: Vec<DrmOutputSurface> = Vec::new();
+
+    for &conn_handle in res_handles.connectors() {
+        let Ok(conn_info) = drm.get_connector(conn_handle, true) else {
+            continue;
+        };
+        if conn_info.state() != connector::State::Connected {
+            continue;
+        }
+        let Some(&drm_mode) = conn_info
+            .modes()
+            .iter()
+            .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+            .or_else(|| conn_info.modes().first())
+        else {
+            continue;
+        };
+
+        // Pick first available compatible CRTC
+        let mut chosen_crtc = None;
+        for &enc_handle in conn_info.encoders() {
+            if let Ok(enc_info) = drm.get_encoder(enc_handle) {
+                for crtc_handle in res_handles.filter_crtcs(enc_info.possible_crtcs()) {
+                    if !used_crtcs.contains(&crtc_handle) {
+                        chosen_crtc = Some(crtc_handle);
+                        break;
+                    }
+                }
+            }
+            if chosen_crtc.is_some() {
+                break;
+            }
+        }
+
+        let Some(crtc_handle) = chosen_crtc else {
+            warn!(connector = ?conn_handle, "no free CRTC for connected monitor");
+            continue;
+        };
+
+        let drm_surface = match drm.create_surface(crtc_handle, drm_mode, &[conn_handle]) {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(connector = ?conn_handle, error = %err, "failed to create DrmSurface");
+                continue;
+            }
+        };
+
+        used_crtcs.insert(crtc_handle);
+        let conn_name = format!("{:?}-{}", conn_info.interface(), conn_info.interface_id());
+        let (phys_w, phys_h) = conn_info.size().unwrap_or((0, 0));
+        let (w, h) = drm_mode.size();
+        let refresh = (drm_mode.vrefresh() as i32) * 1000;
+
+        let output = Output::new(
+            conn_name.clone(),
+            PhysicalProperties {
+                size: (phys_w as i32, phys_h as i32).into(),
+                subpixel: Subpixel::Unknown,
+                make: "VEXEL".into(),
+                model: conn_name.clone(),
+            },
+        );
+        let global = output.create_global::<VexelState>(&state.display_handle);
+        let out_mode = OutputMode {
+            size: (w as i32, h as i32).into(),
+            refresh: refresh.max(60_000),
+        };
+        output.change_current_state(
+            Some(out_mode),
+            Some(Transform::Normal),
+            Some(smithay::output::Scale::Fractional(initial_scale)),
+            Some((0, 0).into()),
+        );
+        output.set_preferred(out_mode);
+
+        let allocator = GbmAllocator::new(
+            gbm.clone(),
+            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+        );
+        let exporter = GbmFramebufferExporter::new(gbm.clone(), None);
+
+        let compositor = match DrmCompositor::new(
+            &output,
+            drm_surface,
+            None,
+            allocator,
+            exporter,
+            color_formats,
+            render_formats.clone(),
+            drm.cursor_size(),
+            Some(gbm.clone()),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                error!(output = %conn_name, error = %err, "failed to create DrmCompositor");
+                continue;
+            }
+        };
+
+        info!(
+            output = %conn_name,
+            width = w,
+            height = h,
+            refresh_hz = drm_mode.vrefresh(),
+            "initialized DRM/KMS output"
+        );
+
+        state.outputs.push(output.clone());
+        surfaces.push(DrmOutputSurface {
+            crtc: crtc_handle,
+            output,
+            _global: global,
+            compositor,
+            waiting_vblank: false,
+            last_queue: Instant::now(),
+        });
+    }
+
+    if surfaces.is_empty() {
+        return Err("no usable connected DRM displays found".to_string());
+    }
+
+    state.relayout_outputs();
+    let primary_geo = state.output_geometry_or_default(state.primary_output().as_ref());
+    state.pointer_location = (
+        primary_geo.size.w as f64 * 0.5,
+        primary_geo.size.h as f64 * 0.5,
+    )
+        .into();
+
+    // Track VBlank completions per CRTC via shared map updated by drm_notifier
+    let vblank_done: Rc<RefCell<HashMap<crtc::Handle, bool>>> = Rc::new(RefCell::new(HashMap::new()));
+    let vblank_cb = vblank_done.clone();
+    loop_handle
+        .insert_source(drm_notifier, move |event, _, _state| match event {
+            DrmEvent::VBlank(crtc) => {
+                vblank_cb.borrow_mut().insert(crtc, true);
+            }
+            DrmEvent::Error(err) => {
+                error!(error = %err, "DRM event error");
+            }
+        })
+        .map_err(|e| format!("failed to register DRM notifier: {e}"))?;
+
+    std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
+    state.spawn_shell_if_enabled();
+
+    let cursor_buf = build_cursor_buffer();
+    info!(
+        outputs = surfaces.len(),
+        wayland_display = %state.socket_name,
+        "vexel-wm DRM/KMS backend running"
+    );
+
+    loop {
+        // Process VBlank completions
+        {
+            let mut done = vblank_done.borrow_mut();
+            for s in &mut surfaces {
+                if done.remove(&s.crtc).unwrap_or(false) {
+                    if let Err(err) = s.compositor.frame_submitted() {
+                        warn!(output = %s.output.name(), error = %err, "frame_submitted failed");
+                    }
+                    s.waiting_vblank = false;
+                }
+            }
+        }
+
+        // Drain Wayland, libinput & IPC events
+        for _ in 0..8 {
+            let _ = state.display_handle.flush_clients();
+            if let Err(err) = event_loop.dispatch(Some(Duration::ZERO), state) {
+                error!(error = %err, "calloop dispatch error");
+                return Ok(());
+            }
+            let _ = state.display_handle.flush_clients();
+        }
+
+        // Render each output that is ready for a new frame
+        let clear_color = state.bg_clear_color();
+        let elapsed = state.start_time.elapsed();
+
+        for s in &mut surfaces {
+            if s.waiting_vblank && s.last_queue.elapsed() < Duration::from_millis(250) {
+                continue;
+            }
+            if s.waiting_vblank {
+                // Safety fallback for virtual GPUs that occasionally drop a VBlank IRQ
+                let _ = s.compositor.frame_submitted();
+                s.waiting_vblank = false;
+            }
+
+            let out_geo = state.output_geometry_or_default(Some(&s.output));
+            let scale = Scale::from(s.output.current_scale().fractional_scale());
+            let mut elements = collect_output_elements(&mut renderer, state, &s.output);
+
+            // Software cursor (frontmost!) when pointer is on this output
+            if out_geo.to_f64().contains(state.pointer_location) {
+                let local_ptr = state.pointer_location - out_geo.loc.to_f64();
+                let mut cursor_elems = Vec::with_capacity(1);
+                push_software_cursor(&mut cursor_elems, &mut renderer, &cursor_buf, local_ptr, scale);
+                if let Some(ce) = cursor_elems.pop() {
+                    elements.insert(0, ce);
+                }
+            }
+
+            match s
+                .compositor
+                .render_frame(&mut renderer, &elements, clear_color, FrameFlags::DEFAULT)
+            {
+                Ok(res) => {
+                    if !res.is_empty {
+                        if let Err(err) = s.compositor.queue_frame(()) {
+                            warn!(output = %s.output.name(), error = %err, "queue_frame failed");
+                        } else {
+                            s.waiting_vblank = true;
+                            s.last_queue = Instant::now();
+                        }
+                    }
+                }
+                Err(err) => {
+                    error!(output = %s.output.name(), error = %err, "DRM render_frame failed");
+                }
+            }
+
+            state.space.elements().for_each(|window| {
+                window.send_frame(
+                    &s.output,
+                    elapsed,
+                    Some(Duration::ZERO),
+                    |_, _| Some(s.output.clone()),
+                );
+            });
+            let map = layer_map_for_output(&s.output);
+            for layer in map.layers() {
+                layer.send_frame(
+                    &s.output,
+                    elapsed,
+                    Some(Duration::ZERO),
+                    |_, _| Some(s.output.clone()),
+                );
+            }
+        }
+
+        state.space.refresh();
+        state.popups.cleanup();
+
+        let _ = state.display_handle.flush_clients();
+        if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(6)), state) {
+            error!(error = %err, "calloop dispatch error");
+            break;
+        }
+        let _ = state.display_handle.flush_clients();
+    }
+
+    Ok(())
+}

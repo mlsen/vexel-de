@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
         keyboard::{keysyms, FilterResult, ModifiersState},
@@ -26,6 +26,7 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 pub fn process_input_event<I: InputBackend>(state: &mut VexelState, event: InputEvent<I>) {
     match event {
         InputEvent::Keyboard { event, .. } => handle_keyboard::<I>(state, event),
+        InputEvent::PointerMotion { event, .. } => handle_pointer_motion::<I>(state, event),
         InputEvent::PointerMotionAbsolute { event, .. } => handle_pointer_motion_abs::<I>(state, event),
         InputEvent::PointerButton { event, .. } => handle_pointer_button::<I>(state, event),
         InputEvent::PointerAxis { event, .. } => handle_pointer_axis::<I>(state, event),
@@ -155,6 +156,41 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
                 warn!(error = %err, "reload keybind failed");
             }
         }
+    }
+}
+
+fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::PointerMotionEvent) {
+    let mut total_w = 0.0_f64;
+    let mut total_h = 0.0_f64;
+    for o in &state.outputs {
+        if let Some(g) = state.space.output_geometry(o) {
+            total_w = total_w.max((g.loc.x + g.size.w) as f64);
+            total_h = total_h.max((g.loc.y + g.size.h) as f64);
+        }
+    }
+    if total_w <= 0.0 || total_h <= 0.0 {
+        return;
+    }
+
+    let mut pos = state.pointer_location + event.delta();
+    pos.x = pos.x.clamp(0.0, (total_w - 1.0).max(0.0));
+    pos.y = pos.y.clamp(0.0, (total_h - 1.0).max(0.0));
+    state.pointer_location = pos;
+
+    let serial = SERIAL_COUNTER.next_serial();
+    let under = state.surface_under(pos);
+
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.motion(
+            state,
+            under,
+            &MotionEvent {
+                location: pos,
+                serial,
+                time: event.time_msec(),
+            },
+        );
+        pointer.frame(state);
     }
 }
 

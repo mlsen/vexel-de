@@ -9,8 +9,90 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      mkRuntimeLibs = pkgs: with pkgs; [
+        wayland
+        libxkbcommon
+        libinput
+        seatd
+        udev
+        libgbm
+        mesa
+        libGL
+        libglvnd
+        pixman
+        pipewire
+        dbus
+        fontconfig
+        freetype
+        libx11
+        libxcursor
+        libxi
+        libxrandr
+      ];
+
+      mkVexelPackage = pkgs:
+        let
+          runtimeLibs = mkRuntimeLibs pkgs;
+        in
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "vexel-de";
+          version = "0.1.0";
+          src = self;
+
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+          };
+
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            clang
+            wayland-scanner
+            makeWrapper
+          ];
+
+          buildInputs = runtimeLibs ++ (with pkgs; [
+            wayland-protocols
+          ]);
+
+          # Runtime library search path for dlopen'd Wayland/EGL/GLES/XKB libs
+          postFixup = ''
+            mkdir -p $out/share/vexel/themes $out/share/wayland-sessions
+            cp -r themes/*.toml $out/share/vexel/themes/
+            cp config/vexel.kdl $out/share/vexel/vexel.kdl
+
+            cat > $out/share/wayland-sessions/vexel.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL DE
+            Comment=Lightweight Windows-Style Wayland Desktop Environment
+            Exec=$out/bin/vexel-wm
+            Type=Application
+            DesktopNames=VEXEL
+            EOF
+
+            for bin in vexel-wm vexel-shell; do
+              wrapProgram $out/bin/$bin \
+                --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
+                --set-default VEXEL_THEMES_DIR "$out/share/vexel/themes"
+            done
+          '';
+
+          passthru.providedSessions = [ "vexel" ];
+
+          meta = with pkgs.lib; {
+            description = "Lightweight Windows-style Wayland Desktop Environment in Rust";
+            license = licenses.mit;
+            platforms = platforms.linux;
+            mainProgram = "vexel-wm";
+          };
+        };
     in
     {
+      packages = forAllSystems (pkgs: {
+        default = mkVexelPackage pkgs;
+        vexel-de = mkVexelPackage pkgs;
+      });
+
       devShells = forAllSystems (pkgs:
         let
           fontsConf = pkgs.writeText "vexel-fonts.conf" ''
@@ -30,25 +112,7 @@
               </alias>
             </fontconfig>
           '';
-          runtimeLibs = with pkgs; [
-            wayland
-            libxkbcommon
-            libinput
-            seatd
-            udev
-            mesa
-            libGL
-            libglvnd
-            pixman
-            pipewire
-            dbus
-            fontconfig
-            freetype
-            libx11
-            libxcursor
-            libxi
-            libxrandr
-          ];
+          runtimeLibs = mkRuntimeLibs pkgs;
         in
         {
           default = pkgs.mkShell {
@@ -78,19 +142,27 @@
               echo ""
               echo "  VEXEL DE Dev-Shell aktiv (Rust $(rustc --version | cut -d' ' -f2))"
               echo "  Befehle:"
-              echo "    cargo test               # Workspace-Tests (Theme & IPC)"
-              echo "    cargo run -p vexel-wm    # VEXEL WM starten"
-              echo "    cargo run -p vexel-ctl -- ping"
-              echo "    nix run .#vm             # NixOS QEMU-Test-VM booten"
+              echo "    cargo test                       # Workspace-Tests"
+              echo "    cargo run -p vexel-wm            # Nested VEXEL WM"
+              echo "    cargo run -p vexel-wm -- --outputs 2  # Dual-Monitor-Simulation"
+              echo "    nix run .#vm                     # NixOS QEMU-VM direkt in VEXEL DE!"
               echo ""
             '';
           };
         });
 
-      # Minimal NixOS QEMU/KVM Test-VM for Wayland / DRM / Session testing
+      nixosModules = {
+        default = import ./nix/module.nix { inherit self; };
+        vexel = import ./nix/module.nix { inherit self; };
+      };
+
+      # NixOS QEMU/KVM Test-VM booting directly into --release VEXEL DE!
       nixosConfigurations.vexel-vm = nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
-        modules = [ ./nix/vm.nix ];
+        modules = [
+          self.nixosModules.vexel
+          ./nix/vm.nix
+        ];
       };
 
       apps.x86_64-linux.vm = {

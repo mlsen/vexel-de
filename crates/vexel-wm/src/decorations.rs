@@ -490,3 +490,87 @@ pub fn push_monitor_seam(
         scale,
     );
 }
+
+/// Creates a crisp 2x HiDPI pointer arrow cursor buffer for DRM/KMS rendering.
+pub fn build_cursor_buffer() -> MemoryRenderBuffer {
+    const S: usize = 2; // 2x buffer_scale -> 18x22 logical cursor
+    let w = 18 * S;
+    let h = 22 * S;
+    let mut canvas = Canvas::new(w as u32, h as u32).expect("cursor canvas");
+    canvas.clear(Color::TRANSPARENT);
+
+    // Classic sharp arrow cursor polygon rasterized by scanline width per row
+    let rows: &[(i32, i32)] = &[
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (0, 4),
+        (0, 5),
+        (0, 6),
+        (0, 7),
+        (0, 8),
+        (0, 9),
+        (0, 10),
+        (0, 11),
+        (0, 12),
+        (0, 13),
+        (0, 8),
+        (0, 4),
+        (0, 3),
+        (0, 2),
+        (0, 1),
+    ];
+    let outline = Color::rgba(14, 17, 24, 255);
+    let fill = Color::rgba(248, 250, 255, 255);
+
+    for (ry, &(x0, x1)) in rows.iter().enumerate() {
+        let y = (ry as i32) * (S as i32);
+        // Dark border
+        canvas.fill_rect(
+            (x0 * S as i32) as f32,
+            y as f32,
+            ((x1 - x0 + 1) * S as i32) as f32,
+            S as f32,
+            outline,
+        );
+        // Crisp white core
+        if x1 - x0 >= 2 && ry > 1 && ry + 2 < rows.len() {
+            canvas.fill_rect(
+                ((x0 + 1) * S as i32) as f32,
+                y as f32,
+                ((x1 - x0 - 1) * S as i32) as f32,
+                S as f32,
+                fill,
+            );
+        }
+    }
+
+    MemoryRenderBuffer::from_slice(
+        canvas.as_rgba_bytes(),
+        Fourcc::Abgr8888,
+        (w as i32, h as i32),
+        S as i32,
+        Transform::Normal,
+        None,
+    )
+}
+
+pub fn push_software_cursor(
+    out: &mut Vec<VexelRenderElement>,
+    renderer: &mut GlesRenderer,
+    cursor_buf: &MemoryRenderBuffer,
+    local_pointer: Point<f64, Logical>,
+    scale: Scale<f64>,
+) {
+    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        local_pointer.to_physical(scale),
+        cursor_buf,
+        None,
+        None,
+        None,
+        Kind::Cursor,
+    ) {
+        out.push(VexelRenderElement::Memory(elem));
+    }
+}
