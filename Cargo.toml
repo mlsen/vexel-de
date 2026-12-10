@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/vexel-protocol",
+  "crates/vexel-wm",
+  "crates/vexel-ctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["VEXEL DE Contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+kdl = "4"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+vexel-protocol = { path = "crates/vexel-protocol" }

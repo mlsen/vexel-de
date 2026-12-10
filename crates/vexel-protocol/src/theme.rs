@@ -1,0 +1,138 @@
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ThemeError {
+    #[error("failed to read theme file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("failed to parse theme TOML: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid ui_scale {0} (must be between 0.5 and 3.0)")]
+    InvalidScale(f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    Compact,
+    Comfortable,
+    Spacious,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Theme {
+    pub meta: ThemeMeta,
+    pub typography: ThemeTypography,
+    pub geometry: ThemeGeometry,
+    pub effects: ThemeEffects,
+    pub colors: ThemeColors,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeMeta {
+    pub id: String,
+    pub name: String,
+    pub appearance: Appearance,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeTypography {
+    pub ui_font: String,
+    pub mono_font: String,
+    pub base_size: f32,
+    pub mono_size: f32,
+    pub ui_scale: f32,
+    pub density: Density,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeGeometry {
+    pub taskbar_height: u32,
+    pub titlebar_height: u32,
+    pub window_radius: u32,
+    pub popover_radius: u32,
+    pub border_width: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeEffects {
+    pub blur_radius: u32,
+    pub shadow_strength: f32,
+    pub animation_ms: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeColors {
+    pub bg: String,
+    pub surface: String,
+    pub titlebar: String,
+    pub titlebar_inactive: String,
+    pub taskbar: String,
+    pub border: String,
+    pub border_active: String,
+    pub accent: String,
+    pub accent_text: String,
+    pub text_primary: String,
+    pub text_secondary: String,
+    pub text_muted: String,
+    pub ok: String,
+    pub warn: String,
+    pub err: String,
+    pub info: String,
+}
+
+impl Theme {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ThemeError> {
+        let raw = fs::read_to_string(path)?;
+        Self::from_toml_str(&raw)
+    }
+
+    pub fn from_toml_str(raw: &str) -> Result<Self, ThemeError> {
+        let theme: Self = toml::from_str(raw)?;
+        theme.validate()?;
+        Ok(theme)
+    }
+
+    pub fn validate(&self) -> Result<(), ThemeError> {
+        let s = self.typography.ui_scale;
+        if !s.is_finite() || !(0.5..=3.0).contains(&s) {
+            return Err(ThemeError::InvalidScale(s));
+        }
+        Ok(())
+    }
+
+    pub fn scaled_taskbar_height(&self) -> u32 {
+        (self.geometry.taskbar_height as f32 * self.typography.ui_scale).round() as u32
+    }
+
+    pub fn scaled_titlebar_height(&self) -> u32 {
+        (self.geometry.titlebar_height as f32 * self.typography.ui_scale).round() as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn load_bundled_themes() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes");
+        for name in ["slate-carbon.toml", "frosted-fluent.toml", "crisp-daylight.toml"] {
+            let theme = Theme::from_file(root.join(name))
+                .unwrap_or_else(|e| panic!("failed to load {name}: {e}"));
+            assert!(theme.scaled_taskbar_height() >= 36);
+            assert!(theme.scaled_titlebar_height() >= 29);
+        }
+    }
+}

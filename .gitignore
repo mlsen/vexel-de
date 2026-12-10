@@ -4,3 +4,7 @@ target/
 *.log
 .idea/
 .vscode/
+/result
+/result-*
+*.qcow2
+.direnv/

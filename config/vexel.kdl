@@ -1,0 +1,34 @@
+// VEXEL DE — Standard-Konfiguration (~/.config/vexel/vexel.kdl)
+// Änderungen werden mit `vexel-ctl reload` (oder Super+Shift+R) live übernommen.
+
+theme "slate-carbon"
+
+ui {
+    scale 1.15
+}
+
+keybinds {
+    // Terminal starten
+    bind "Super+Return" { spawn "foot"; }
+    bind "Alt+Return" { spawn "foot"; }
+
+    // Aero-Snap (Windows-Stil + Alt-Fallback für Nested-Betrieb auf Mint)
+    bind "Super+Left" { snap "left"; }
+    bind "Super+Right" { snap "right"; }
+    bind "Super+Up" { toggle-maximize; }
+    bind "Alt+Left" { snap "left"; }
+    bind "Alt+Right" { snap "right"; }
+    bind "Alt+Up" { toggle-maximize; }
+
+    // Fenster schließen
+    bind "Super+q" { close-focused; }
+    bind "Alt+F4" { close-focused; }
+
+    // Live-Themes umschalten
+    bind "Super+1" { theme "slate-carbon"; }
+    bind "Super+2" { theme "frosted-fluent"; }
+    bind "Super+3" { theme "crisp-daylight"; }
+
+    // Konfiguration & Theme neu laden
+    bind "Super+Shift+r" { reload; }
+}

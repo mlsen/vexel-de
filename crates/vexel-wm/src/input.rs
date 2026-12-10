@@ -1,0 +1,371 @@
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use smithay::{
+    backend::input::{
+        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    },
+    input::{
+        keyboard::{keysyms, FilterResult, ModifiersState},
+        pointer::{
+            AxisFrame, ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent,
+        },
+    },
+    utils::{Rectangle, SERIAL_COUNTER},
+};
+use tracing::{info, warn};
+use vexel_protocol::{BindAction, Modifiers, SnapZone};
+
+use crate::decorations::{hit_test, HitResult};
+use crate::grabs::{MoveSurfaceGrab, ResizeSurfaceGrab};
+use crate::state::VexelState;
+
+const BTN_LEFT: u32 = 0x110;
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
+
+pub fn process_input_event<I: InputBackend>(state: &mut VexelState, event: InputEvent<I>) {
+    match event {
+        InputEvent::Keyboard { event, .. } => handle_keyboard::<I>(state, event),
+        InputEvent::PointerMotionAbsolute { event, .. } => handle_pointer_motion_abs::<I>(state, event),
+        InputEvent::PointerButton { event, .. } => handle_pointer_button::<I>(state, event),
+        InputEvent::PointerAxis { event, .. } => handle_pointer_axis::<I>(state, event),
+        _ => {}
+    }
+}
+
+fn mods_match(want: Modifiers, got: &ModifiersState) -> bool {
+    want.super_key == got.logo
+        && want.alt == got.alt
+        && want.ctrl == got.ctrl
+        && want.shift == got.shift
+}
+
+fn key_name_to_sym(name: &str) -> Option<u32> {
+    match name.to_ascii_lowercase().as_str() {
+        "left" => Some(keysyms::KEY_Left),
+        "right" => Some(keysyms::KEY_Right),
+        "up" => Some(keysyms::KEY_Up),
+        "down" => Some(keysyms::KEY_Down),
+        "return" | "enter" => Some(keysyms::KEY_Return),
+        "space" => Some(keysyms::KEY_space),
+        "tab" => Some(keysyms::KEY_Tab),
+        "escape" | "esc" => Some(keysyms::KEY_Escape),
+        "f1" => Some(keysyms::KEY_F1),
+        "f2" => Some(keysyms::KEY_F2),
+        "f3" => Some(keysyms::KEY_F3),
+        "f4" => Some(keysyms::KEY_F4),
+        "f5" => Some(keysyms::KEY_F5),
+        "f6" => Some(keysyms::KEY_F6),
+        "f7" => Some(keysyms::KEY_F7),
+        "f8" => Some(keysyms::KEY_F8),
+        "f9" => Some(keysyms::KEY_F9),
+        "f10" => Some(keysyms::KEY_F10),
+        "f11" => Some(keysyms::KEY_F11),
+        "f12" => Some(keysyms::KEY_F12),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_lowercase() || b.is_ascii_digit() {
+                Some(b as u32)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn sym_matches(want_key: &str, sym: u32) -> bool {
+    let Some(target) = key_name_to_sym(want_key) else {
+        return false;
+    };
+    if sym == target {
+        return true;
+    }
+    // Match uppercase ASCII keysym when Shift is held (e.g. Super+Shift+r -> 'R')
+    if (b'a' as u32..=b'z' as u32).contains(&target) && sym == target - 32 {
+        return true;
+    }
+    false
+}
+
+fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKeyEvent) {
+    let serial = SERIAL_COUNTER.next_serial();
+    let time = Event::time_msec(&event);
+    let keycode = event.key_code();
+    let key_state = event.state();
+
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return;
+    };
+
+    let mut matched_action: Option<BindAction> = None;
+
+    keyboard.input::<(), _>(state, keycode, key_state, serial, time, |state, modifiers, handle| {
+        state.modifiers_logo = modifiers.logo;
+        state.modifiers_alt = modifiers.alt;
+
+        if key_state == KeyState::Pressed {
+            let sym = handle.modified_sym().raw();
+            for bind in &state.config.keybinds {
+                if mods_match(bind.mods, modifiers) && sym_matches(&bind.key, sym) {
+                    matched_action = Some(bind.action.clone());
+                    return FilterResult::Intercept(());
+                }
+            }
+        }
+        FilterResult::Forward
+    });
+
+    if let Some(action) = matched_action {
+        execute_bind_action(state, action);
+    }
+}
+
+fn execute_bind_action(state: &mut VexelState, action: BindAction) {
+    match action {
+        BindAction::Spawn(cmd) => spawn_command(&cmd, &state.socket_name),
+        BindAction::Snap(zone) => {
+            if let Some(win) = state.focused_window() {
+                state.snap_window(&win, zone);
+            }
+        }
+        BindAction::ToggleMaximize => {
+            if let Some(win) = state.focused_window() {
+                state.snap_window(&win, SnapZone::Maximize);
+            }
+        }
+        BindAction::CloseFocused => state.close_focused(),
+        BindAction::SetTheme(name) => {
+            if let Err(err) = state.load_theme(&name) {
+                warn!(error = %err, "failed to switch theme via keybind");
+            } else {
+                info!(theme = %name, "switched theme via keybind");
+            }
+        }
+        BindAction::SetScale(scale) => {
+            if scale.is_finite() && (0.5..=3.0).contains(&scale) {
+                state.theme.typography.ui_scale = scale;
+                state.config.ui_scale = Some(scale);
+                info!(scale, "updated ui_scale via keybind");
+            }
+        }
+        BindAction::Reload => {
+            if let Err(err) = state.reload_config_and_theme() {
+                warn!(error = %err, "reload keybind failed");
+            }
+        }
+    }
+}
+
+fn spawn_command(cmd: &str, socket_name: &str) {
+    let mut parts = cmd.split_whitespace();
+    let Some(program) = parts.next() else {
+        return;
+    };
+    let args: Vec<&str> = parts.collect();
+
+    match Command::new(program)
+        .args(&args)
+        .env("WAYLAND_DISPLAY", socket_name)
+        .env_remove("DISPLAY")
+        .spawn()
+    {
+        Ok(_) => info!(command = cmd, wayland_display = socket_name, "spawned Wayland app"),
+        Err(err) => warn!(command = cmd, error = %err, "failed to spawn app"),
+    }
+}
+
+fn handle_pointer_motion_abs<I: InputBackend>(
+    state: &mut VexelState,
+    event: I::PointerMotionAbsoluteEvent,
+) {
+    let Some(output) = state.output.clone() else {
+        return;
+    };
+    let Some(geo) = state.space.output_geometry(&output) else {
+        return;
+    };
+
+    let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
+    state.pointer_location = pos;
+
+    let serial = SERIAL_COUNTER.next_serial();
+    let under = state.surface_under(pos);
+
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.motion(
+            state,
+            under,
+            &MotionEvent {
+                location: pos,
+                serial,
+                time: event.time_msec(),
+            },
+        );
+        pointer.frame(state);
+    }
+}
+
+fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::PointerButtonEvent) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+
+    let serial = SERIAL_COUNTER.next_serial();
+    let button = event.button_code();
+    let button_state = event.state();
+
+    if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
+        let pos = pointer.current_location();
+        match hit_test(state, pos) {
+            Some(HitResult::CloseButton(window)) if button == BTN_LEFT => {
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.send_close();
+                }
+                return;
+            }
+            Some(HitResult::MaximizeButton(window)) if button == BTN_LEFT => {
+                state.focus_window(&window, serial);
+                state.snap_window(&window, SnapZone::Maximize);
+                return;
+            }
+            Some(HitResult::MinimizeButton(window)) if button == BTN_LEFT => {
+                state.minimize_window(&window);
+                return;
+            }
+            Some(HitResult::Titlebar(window)) if button == BTN_LEFT => {
+                state.focus_window(&window, serial);
+
+                // Check double-click on titlebar -> toggle maximize
+                let win_key = VexelState::window_key(&window).unwrap_or(0);
+                let now = Instant::now();
+                let is_double_click = state
+                    .last_titlebar_click
+                    .map(|(prev_key, prev_time)| {
+                        prev_key == win_key && now.duration_since(prev_time) <= DOUBLE_CLICK_WINDOW
+                    })
+                    .unwrap_or(false);
+
+                if is_double_click {
+                    state.last_titlebar_click = None;
+                    state.snap_window(&window, SnapZone::Maximize);
+                    return;
+                }
+                state.last_titlebar_click = Some((win_key, now));
+
+                // Defer unsnap until actual drag (> 6px) so single/double clicks never disturb maximized windows
+                let initial_window_location = state.space.element_location(&window).unwrap_or_default();
+                let pending_unsnap = state.window_is_snapped(&window);
+                let start_data = PointerGrabStartData {
+                    focus: None,
+                    button,
+                    location: pos,
+                };
+                let grab = MoveSurfaceGrab {
+                    start_data,
+                    window,
+                    initial_window_location,
+                    drag_started: false,
+                    pending_unsnap,
+                };
+                pointer.set_grab(state, grab, serial, Focus::Clear);
+                return;
+            }
+            Some(HitResult::Resize { window, edges }) if button == BTN_LEFT => {
+                state.focus_window(&window, serial);
+                state.clear_window_snap(&window);
+                if let Some(loc) = state.space.element_location(&window) {
+                    let size = window.geometry().size;
+                    let start_data = PointerGrabStartData {
+                        focus: None,
+                        button,
+                        location: pos,
+                    };
+                    let grab = ResizeSurfaceGrab {
+                        start_data,
+                        window,
+                        edges,
+                        initial_rect: Rectangle::new(loc, size),
+                    };
+                    pointer.set_grab(state, grab, serial, Focus::Clear);
+                    return;
+                }
+            }
+            Some(HitResult::Client(window)) => {
+                state.focus_window(&window, serial);
+
+                // Power-user bonus: Super/Alt+Left-Click anywhere moves the window
+                if button == BTN_LEFT && (state.modifiers_logo || state.modifiers_alt) {
+                    let initial_window_location = state.space.element_location(&window).unwrap_or_default();
+                    let pending_unsnap = state.window_is_snapped(&window);
+                    let start_data = PointerGrabStartData {
+                        focus: None,
+                        button,
+                        location: pos,
+                    };
+                    let grab = MoveSurfaceGrab {
+                        start_data,
+                        window,
+                        initial_window_location,
+                        drag_started: false,
+                        pending_unsnap,
+                    };
+                    pointer.set_grab(state, grab, serial, Focus::Clear);
+                    return;
+                }
+            }
+            Some(_) => {}
+            None => {
+                if let Some(kb) = state.seat.get_keyboard() {
+                    kb.set_focus(state, None, serial);
+                    state.refresh_toplevel_activation();
+                }
+            }
+        }
+    }
+
+    pointer.button(
+        state,
+        &ButtonEvent {
+            button,
+            state: button_state,
+            serial,
+            time: event.time_msec(),
+        },
+    );
+    pointer.frame(state);
+}
+
+fn handle_pointer_axis<I: InputBackend>(state: &mut VexelState, event: I::PointerAxisEvent) {
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+
+    let source = event.source();
+    let horiz = event
+        .amount(Axis::Horizontal)
+        .unwrap_or_else(|| event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0);
+    let vert = event
+        .amount(Axis::Vertical)
+        .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0);
+
+    let mut frame = AxisFrame::new(event.time_msec()).source(source);
+    if horiz != 0.0 {
+        frame = frame.value(Axis::Horizontal, horiz);
+    }
+    if vert != 0.0 {
+        frame = frame.value(Axis::Vertical, vert);
+    }
+    if source == AxisSource::Finger {
+        if event.amount(Axis::Horizontal) == Some(0.0) {
+            frame = frame.stop(Axis::Horizontal);
+        }
+        if event.amount(Axis::Vertical) == Some(0.0) {
+            frame = frame.stop(Axis::Vertical);
+        }
+    }
+
+    pointer.axis(state, frame);
+    pointer.frame(state);
+}
