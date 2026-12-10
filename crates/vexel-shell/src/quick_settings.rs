@@ -11,6 +11,7 @@ pub const QS_HEIGHT: u32 = 492;
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuickSettingsHit {
     Close,
+    OpenSettings,
     ToggleMute,
     ToggleWifi,
     ToggleDnd,
@@ -130,10 +131,52 @@ impl QuickSettingsState {
                 align: TextAlign::Left,
             },
         );
-        let close_rect = HitRect {
-            x: w - pad - (24.0 * s).round() as i32,
+        let settings_w = (82.0 * s).round() as i32;
+        let close_w = (24.0 * s).round() as i32;
+        let settings_rect = HitRect {
+            x: w - pad - close_w - (6.0 * s).round() as i32 - settings_w,
             y,
-            w: (24.0 * s).round() as i32,
+            w: settings_w,
+            h: hdr_h,
+        };
+        canvas.fill_rounded_rect(
+            settings_rect.x as f32,
+            settings_rect.y as f32,
+            settings_rect.w as f32,
+            settings_rect.h as f32,
+            tile_r,
+            if self.hovered == Some(QuickSettingsHit::OpenSettings) {
+                accent.with_alpha(72)
+            } else {
+                card
+            },
+        );
+        text.draw_text(
+            canvas,
+            "Einstell.",
+            settings_rect.x,
+            settings_rect.y,
+            settings_rect.w,
+            settings_rect.h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: (body_sz * 0.92).max(10.0),
+                bold: true,
+                color: if self.hovered == Some(QuickSettingsHit::OpenSettings) {
+                    text_pri
+                } else {
+                    text_sec
+                },
+                align: TextAlign::Center,
+            },
+        );
+        self.hit_zones.push((settings_rect, QuickSettingsHit::OpenSettings));
+
+        let close_rect = HitRect {
+            x: w - pad - close_w,
+            y,
+            w: close_w,
             h: hdr_h,
         };
         if self.hovered == Some(QuickSettingsHit::Close) {

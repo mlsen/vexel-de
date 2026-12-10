@@ -19,11 +19,13 @@ keybinds {
     bind "Alt+Space" { toggle-launcher; }
     bind "Super+d" { toggle-start-menu; }
 
-    // Natives VEXEL Terminal, Dateimanager & Task-Manager starten
+    // Natives VEXEL Terminal, Dateimanager, Task-Manager & Einstellungen starten
     bind "Super+Return" { spawn "vexel-term"; }
     bind "Alt+Return" { spawn "vexel-term"; }
     bind "Super+e" { spawn "vexel-files"; }
     bind "Alt+e" { spawn "vexel-files"; }
+    bind "Super+i" { spawn "vexel-settings"; }
+    bind "Alt+i" { spawn "vexel-settings"; }
     bind "Ctrl+Shift+Escape" { spawn "vexel-taskmgr"; }
     bind "Super+Escape" { spawn "vexel-taskmgr"; }
 

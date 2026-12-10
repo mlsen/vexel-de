@@ -1,0 +1,1919 @@
+use std::path::Path;
+
+use vexel_protocol::{BindAction, OutputInfo, SnapZone, SystemStats, Theme, VexelConfig};
+use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+
+use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
+
+pub const SIDEBAR_W: f32 = 204.0;
+pub const FOOTER_H: f32 = 44.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPage {
+    Appearance,
+    Displays,
+    Keybinds,
+    AudioNet,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewActionKind {
+    Spawn,
+    ToggleLauncher,
+    ToggleStartMenu,
+    ToggleMaximize,
+    CloseFocused,
+    SnapLeft,
+    SnapRight,
+    Reload,
+}
+
+impl NewActionKind {
+    pub const ALL: [NewActionKind; 8] = [
+        Self::Spawn,
+        Self::ToggleLauncher,
+        Self::ToggleStartMenu,
+        Self::ToggleMaximize,
+        Self::CloseFocused,
+        Self::SnapLeft,
+        Self::SnapRight,
+        Self::Reload,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spawn => "App starten",
+            Self::ToggleLauncher => "Quick Launcher",
+            Self::ToggleStartMenu => "Startmenü",
+            Self::ToggleMaximize => "Maximieren",
+            Self::CloseFocused => "Fenster schließen",
+            Self::SnapLeft => "Snap Links",
+            Self::SnapRight => "Snap Rechts",
+            Self::Reload => "Config Reload",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&k| k == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsHit {
+    Nav(SettingsPage),
+    // Appearance
+    SelectTheme(usize),
+    SetGlobalScale(u32), // scale * 100
+    ScaleStep(i32),      // -5 or +5
+    RunThemeSync,
+    // Displays
+    SelectOutput(usize),
+    SetOutputScale(u32), // 0 = Auto (remove override), else scale * 100
+    RefreshOutputs,
+    // Keybinds
+    StartCaptureNew,
+    CycleNewActionKind,
+    FocusNewCmd,
+    AddKeybind,
+    RecaptureRow(usize),
+    DeleteRow(usize),
+    // Audio & Net
+    VolumeSlider,
+    ToggleMute,
+    ToggleWifi,
+    RefreshAudioNet,
+    OpenTaskMgr,
+    // System
+    ReloadWm,
+    ResetDefaults,
+    OpenConfigDir,
+    // Footer
+    SaveAndApply,
+}
+
+#[derive(Debug, Clone)]
+struct HitRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    hit: SettingsHit,
+}
+
+pub struct UiState<'a> {
+    pub theme: &'a Theme,
+    pub themes: &'a [ThemeChoice],
+    pub config: &'a VexelConfig,
+    pub config_path: &'a Path,
+    pub unsaved: bool,
+    pub page: SettingsPage,
+    pub outputs: &'a [OutputInfo],
+    pub selected_output: usize,
+    pub stats: Option<&'a SystemStats>,
+    pub host: &'a HostInfo,
+    pub audio_net: &'a AudioNetStatus,
+    // Keybinds editor state
+    pub kb_scroll: usize,
+    pub capturing_row: Option<Option<usize>>, // Some(None) = new bind, Some(Some(i)) = edit row i
+    pub new_combo_label: &'a str,
+    pub new_action_kind: NewActionKind,
+    pub new_cmd_input: &'a str,
+    pub new_cmd_focused: bool,
+    // Interaction
+    pub hovered: Option<&'a SettingsHit>,
+    pub status_msg: &'a str,
+}
+
+pub struct SettingsRenderer {
+    hits: Vec<HitRect>,
+    pub volume_slider_rect: Option<(f32, f32, f32, f32)>,
+    pub kb_visible_rows: usize,
+}
+
+impl SettingsRenderer {
+    pub fn new() -> Self {
+        Self {
+            hits: Vec::with_capacity(96),
+            volume_slider_rect: None,
+            kb_visible_rows: 10,
+        }
+    }
+
+    pub fn hit_test(&self, px: f32, py: f32) -> Option<SettingsHit> {
+        for h in self.hits.iter().rev() {
+            if px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h {
+                return Some(h.hit.clone());
+            }
+        }
+        None
+    }
+
+    pub fn volume_from_px(&self, px: f32) -> Option<u8> {
+        let (rx, _, rw, _) = self.volume_slider_rect?;
+        let frac = ((px - rx) / rw.max(1.0)).clamp(0.0, 1.0);
+        Some((frac * 100.0).round() as u8)
+    }
+
+    fn push_hit(&mut self, x: f32, y: f32, w: f32, h: f32, hit: SettingsHit) {
+        self.hits.push(HitRect { x, y, w, h, hit });
+    }
+
+    pub fn render(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        scale: f32,
+        st: &UiState<'_>,
+    ) {
+        self.hits.clear();
+        self.volume_slider_rect = None;
+
+        let w = canvas.width() as f32;
+        let h = canvas.height() as f32;
+        let s = scale.max(1.0);
+
+        let c_bg = Color::from_hex_or(&st.theme.colors.bg, Color::rgba(19, 22, 29, 255));
+        let c_surface =
+            Color::from_hex_or(&st.theme.colors.surface, Color::rgba(28, 32, 42, 255));
+        let c_title =
+            Color::from_hex_or(&st.theme.colors.titlebar, Color::rgba(23, 27, 35, 255));
+        let c_border =
+            Color::from_hex_or(&st.theme.colors.border, Color::rgba(50, 56, 70, 255));
+        let c_accent =
+            Color::from_hex_or(&st.theme.colors.accent, Color::rgba(92, 162, 255, 255));
+        let c_accent_txt = Color::from_hex_or(&st.theme.colors.accent_text, Color::WHITE);
+        let c_text =
+            Color::from_hex_or(&st.theme.colors.text_primary, Color::rgba(235, 240, 248, 255));
+        let c_text_sec = Color::from_hex_or(
+            &st.theme.colors.text_secondary,
+            Color::rgba(165, 176, 195, 255),
+        );
+        let c_muted =
+            Color::from_hex_or(&st.theme.colors.text_muted, Color::rgba(115, 125, 145, 255));
+        let c_ok = Color::from_hex_or(&st.theme.colors.ok, Color::rgba(82, 206, 142, 255));
+        let c_warn = Color::from_hex_or(&st.theme.colors.warn, Color::rgba(242, 188, 72, 255));
+        let c_err = Color::from_hex_or(&st.theme.colors.err, Color::rgba(235, 92, 102, 255));
+
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+
+        canvas.clear(c_bg);
+
+        let sb_w = (SIDEBAR_W * s).round();
+        let foot_h = (FOOTER_H * s).round();
+        let body_h = (h - foot_h).max(60.0);
+
+        // 1. Left Sidebar
+        canvas.fill_rect_fast(0, 0, sb_w as i32, body_h as i32, c_title);
+        canvas.fill_rect_fast(sb_w as i32 - 1, 0, 1, body_h as i32, c_border);
+
+        text.draw_text(
+            canvas,
+            "VEXEL DE",
+            (16.0 * s) as i32,
+            (16.0 * s) as i32,
+            (sb_w - 32.0 * s) as i32,
+            (22.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 15.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        text.draw_text(
+            canvas,
+            "Systemeinstellungen",
+            (16.0 * s) as i32,
+            (36.0 * s) as i32,
+            (sb_w - 32.0 * s) as i32,
+            (16.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.0 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let nav_items = [
+            (SettingsPage::Appearance, "TH", "Erscheinungsbild"),
+            (SettingsPage::Displays, "DP", "Bildschirme"),
+            (SettingsPage::Keybinds, "KB", "Tastenkürzel"),
+            (SettingsPage::AudioNet, "AN", "Audio & Netzwerk"),
+            (SettingsPage::System, "SY", "System & Über"),
+        ];
+
+        let mut ny = 68.0 * s;
+        let nav_h = 36.0 * s;
+        for (page, badge, label) in nav_items {
+            let active = st.page == page;
+            let hit = SettingsHit::Nav(page);
+            let hovered = st.hovered == Some(&hit);
+            let nx = 10.0 * s;
+            let nw = sb_w - 20.0 * s;
+
+            let bg = if active {
+                c_accent.with_alpha(48)
+            } else if hovered {
+                c_surface
+            } else {
+                Color::rgba(0, 0, 0, 0)
+            };
+            if bg.a > 0 {
+                canvas.fill_rounded_rect(nx, ny, nw, nav_h, 7.0 * s, bg);
+            }
+            if active {
+                canvas.fill_rounded_rect(
+                    nx,
+                    ny + 7.0 * s,
+                    3.0 * s,
+                    nav_h - 14.0 * s,
+                    1.5 * s,
+                    c_accent,
+                );
+            }
+
+            // Mini badge chip
+            let bx = nx + 10.0 * s;
+            let by = ny + (nav_h - 22.0 * s) * 0.5;
+            let bw = 26.0 * s;
+            canvas.fill_rounded_rect(
+                bx,
+                by,
+                bw,
+                22.0 * s,
+                5.0 * s,
+                if active { c_accent } else { c_surface },
+            );
+            text.draw_text(
+                canvas,
+                badge,
+                bx as i32,
+                by as i32,
+                bw as i32,
+                (22.0 * s) as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 10.0 * s,
+                    bold: true,
+                    color: if active { c_accent_txt } else { c_text_sec },
+                    align: TextAlign::Center,
+                },
+            );
+
+            text.draw_text(
+                canvas,
+                label,
+                (bx + bw + 10.0 * s) as i32,
+                ny as i32,
+                (nw - bw - 24.0 * s) as i32,
+                nav_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.5 * s,
+                    bold: active,
+                    color: if active { c_text } else { c_text_sec },
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            self.push_hit(nx, ny, nw, nav_h, hit);
+            ny += nav_h + 5.0 * s;
+        }
+
+        // Sidebar bottom quick summary
+        if let Some(stats) = st.stats {
+            let info_y = body_h - 52.0 * s;
+            canvas.fill_rounded_rect(
+                10.0 * s,
+                info_y,
+                sb_w - 20.0 * s,
+                42.0 * s,
+                6.0 * s,
+                c_surface,
+            );
+            text.draw_text(
+                canvas,
+                &format!("WM PSS: {:.1} MiB", stats.wm_pss_kib as f64 / 1024.0),
+                (18.0 * s) as i32,
+                (info_y + 5.0 * s) as i32,
+                (sb_w - 36.0 * s) as i32,
+                (16.0 * s) as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 10.5 * s,
+                    bold: true,
+                    color: c_ok,
+                    align: TextAlign::Left,
+                },
+            );
+            text.draw_text(
+                canvas,
+                &format!(
+                    "Scale {:.0}% · {} Fenster",
+                    stats.ui_scale * 100.0,
+                    stats.window_count
+                ),
+                (18.0 * s) as i32,
+                (info_y + 21.0 * s) as i32,
+                (sb_w - 36.0 * s) as i32,
+                (15.0 * s) as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 10.0 * s,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 2. Main Content Pane
+        let cx = sb_w + 20.0 * s;
+        let cw = (w - sb_w - 40.0 * s).max(260.0);
+        let cy = 18.0 * s;
+        let ch = (body_h - 28.0 * s).max(120.0);
+
+        match st.page {
+            SettingsPage::Appearance => self.render_appearance(
+                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
+                c_text, c_text_sec, c_muted, c_ok,
+            ),
+            SettingsPage::Displays => self.render_displays(
+                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
+                c_text, c_text_sec, c_muted, c_ok,
+            ),
+            SettingsPage::Keybinds => self.render_keybinds(
+                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
+                c_text, c_text_sec, c_muted, c_warn, c_err,
+            ),
+            SettingsPage::AudioNet => self.render_audio_net(
+                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
+                c_text, c_text_sec, c_muted, c_ok, c_warn,
+            ),
+            SettingsPage::System => self.render_system(
+                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
+                c_text, c_text_sec, c_muted, c_ok, c_err,
+            ),
+        }
+
+        // 3. Persistent Footer Bar (Config path + Unsaved badge + Save & Apply button)
+        let fy = h - foot_h;
+        canvas.fill_rect_fast(0, fy as i32, w as i32, foot_h as i32, c_title);
+        canvas.fill_rect_fast(0, fy as i32, w as i32, 1, c_border);
+
+        let save_w = 172.0 * s;
+        let save_h = 28.0 * s;
+        let save_x = w - save_w - 14.0 * s;
+        let save_y = fy + (foot_h - save_h) * 0.5;
+        let save_hit = SettingsHit::SaveAndApply;
+        let save_hov = st.hovered == Some(&save_hit);
+
+        let save_bg = if st.unsaved {
+            if save_hov {
+                c_accent
+            } else {
+                c_accent.with_alpha(225)
+            }
+        } else if save_hov {
+            c_surface
+        } else {
+            c_surface.with_alpha(180)
+        };
+        canvas.fill_rounded_rect(save_x, save_y, save_w, save_h, 6.0 * s, save_bg);
+        canvas.stroke_rounded_rect(
+            save_x,
+            save_y,
+            save_w,
+            save_h,
+            6.0 * s,
+            1.0,
+            if st.unsaved { c_accent } else { c_border },
+        );
+        text.draw_text(
+            canvas,
+            if st.unsaved {
+                "Speichern & Anwenden *"
+            } else {
+                "Speichern (Ctrl+S)"
+            },
+            save_x as i32,
+            save_y as i32,
+            save_w as i32,
+            save_h as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.5 * s,
+                bold: st.unsaved,
+                color: if st.unsaved { c_accent_txt } else { c_text },
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+        self.push_hit(save_x, save_y, save_w, save_h, save_hit);
+
+        // Status or config path on left of footer
+        let left_w = (save_x - 28.0 * s).max(100.0);
+        let dot_col = if !st.status_msg.is_empty() {
+            c_accent
+        } else if st.unsaved {
+            c_warn
+        } else {
+            c_ok
+        };
+        canvas.fill_rounded_rect(
+            14.0 * s,
+            fy + (foot_h - 8.0 * s) * 0.5,
+            8.0 * s,
+            8.0 * s,
+            4.0 * s,
+            dot_col,
+        );
+        let foot_txt = if !st.status_msg.is_empty() {
+            st.status_msg.to_string()
+        } else if st.unsaved {
+            format!(
+                "Ungespeicherte Änderungen  ·  {}",
+                st.config_path.display()
+            )
+        } else {
+            format!("Gespeichert  ·  {}", st.config_path.display())
+        };
+        text.draw_text(
+            canvas,
+            &foot_txt,
+            (28.0 * s) as i32,
+            fy as i32,
+            left_w as i32,
+            foot_h as i32,
+            TextStyle {
+                font_family: mono_font,
+                monospace: true,
+                size: 11.0 * s,
+                color: if !st.status_msg.is_empty() {
+                    c_text
+                } else {
+                    c_text_sec
+                },
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_appearance(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        _h: f32,
+        st: &UiState<'_>,
+        c_surface: Color,
+        c_border: Color,
+        c_accent: Color,
+        c_accent_txt: Color,
+        c_text: Color,
+        c_text_sec: Color,
+        c_muted: Color,
+        c_ok: Color,
+    ) {
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+
+        text.draw_text(
+            canvas,
+            "Erscheinungsbild & Themes",
+            x as i32,
+            y as i32,
+            w as i32,
+            (26.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 18.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        text.draw_text(
+            canvas,
+            "Klicke ein Theme an — es wird sofort live auf Compositor, Taskbar und alle VEXEL-Apps angewendet.",
+            x as i32,
+            (y + 26.0 * s) as i32,
+            w as i32,
+            (18.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.5 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        // Theme Visual Preview Cards (3 columns)
+        let cards_y = y + 54.0 * s;
+        let gap = 12.0 * s;
+        let card_w = ((w - gap * 2.0) / 3.0).max(140.0);
+        let card_h = 152.0 * s;
+
+        for (i, choice) in st.themes.iter().enumerate() {
+            let cx = x + i as f32 * (card_w + gap);
+            let active = st.config.theme == choice.id || st.theme.meta.id == choice.id;
+            let hit = SettingsHit::SelectTheme(i);
+            let hovered = st.hovered == Some(&hit);
+
+            canvas.fill_rounded_rect(cx, cards_y, card_w, card_h, 9.0 * s, c_surface);
+            canvas.stroke_rounded_rect(
+                cx,
+                cards_y,
+                card_w,
+                card_h,
+                9.0 * s,
+                if active { 2.0 * s } else { 1.0 },
+                if active {
+                    c_accent
+                } else if hovered {
+                    c_text_sec
+                } else {
+                    c_border
+                },
+            );
+
+            // Mini desktop mockup inside card
+            let px = cx + 10.0 * s;
+            let py = cards_y + 10.0 * s;
+            let pw = card_w - 20.0 * s;
+            let ph = 84.0 * s;
+            let t_bg = Color::from_hex_or(&choice.theme.colors.bg, Color::rgba(20, 22, 28, 255));
+            let t_surf =
+                Color::from_hex_or(&choice.theme.colors.surface, Color::rgba(30, 34, 44, 255));
+            let t_tb =
+                Color::from_hex_or(&choice.theme.colors.titlebar, Color::rgba(24, 28, 36, 255));
+            let t_bar =
+                Color::from_hex_or(&choice.theme.colors.taskbar, Color::rgba(16, 18, 24, 255));
+            let t_acc =
+                Color::from_hex_or(&choice.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+            let t_txt =
+                Color::from_hex_or(&choice.theme.colors.text_primary, Color::WHITE);
+
+            canvas.fill_rounded_rect(px, py, pw, ph, 6.0 * s, t_bg);
+            // Mini window
+            let wx = px + 14.0 * s;
+            let wy = py + 10.0 * s;
+            let ww = pw - 28.0 * s;
+            let wh = ph - 28.0 * s;
+            canvas.fill_rounded_rect(wx, wy, ww, wh, 4.0 * s, t_surf);
+            canvas.fill_rounded_rect(wx, wy, ww, 13.0 * s, 3.0 * s, t_tb);
+            canvas.fill_rounded_rect(wx + 6.0 * s, wy + 20.0 * s, ww * 0.45, 5.0 * s, 2.0 * s, t_acc);
+            canvas.fill_rounded_rect(
+                wx + 6.0 * s,
+                wy + 30.0 * s,
+                ww * 0.72,
+                4.0 * s,
+                2.0 * s,
+                t_txt.with_alpha(120),
+            );
+            // Mini bottom taskbar
+            canvas.fill_rect_fast(
+                px as i32,
+                (py + ph - 12.0 * s) as i32,
+                pw as i32,
+                (12.0 * s) as i32,
+                t_bar,
+            );
+            canvas.fill_rounded_rect(
+                px + 5.0 * s,
+                py + ph - 9.0 * s,
+                16.0 * s,
+                6.0 * s,
+                2.0 * s,
+                t_acc,
+            );
+
+            // Theme title + subtitle
+            text.draw_text(
+                canvas,
+                choice.name,
+                (cx + 10.0 * s) as i32,
+                (cards_y + 102.0 * s) as i32,
+                (card_w - 20.0 * s) as i32,
+                (20.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 13.0 * s,
+                    bold: true,
+                    color: if active { c_accent } else { c_text },
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            text.draw_text(
+                canvas,
+                choice.subtitle,
+                (cx + 10.0 * s) as i32,
+                (cards_y + 123.0 * s) as i32,
+                (card_w - 20.0 * s) as i32,
+                (18.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 10.5 * s,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+
+            self.push_hit(cx, cards_y, card_w, card_h, hit);
+        }
+
+        // Card 2: Global UI Scaling
+        let scale_y = cards_y + card_h + 16.0 * s;
+        let scale_h = 104.0 * s;
+        canvas.fill_rounded_rect(x, scale_y, w, scale_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, scale_y, w, scale_h, 9.0 * s, 1.0, c_border);
+
+        let cur_scale = st.config.ui_scale.unwrap_or(st.theme.typography.ui_scale);
+        text.draw_text(
+            canvas,
+            &format!("Globale UI-Skalierung ({:.0}%)", cur_scale * 100.0),
+            (x + 14.0 * s) as i32,
+            (scale_y + 12.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.5 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        text.draw_text(
+            canvas,
+            "Skaliert Taskbar, Titelleisten, Schriften und alle Wayland-Fenster live (auch per Super+7..0).",
+            (x + 14.0 * s) as i32,
+            (scale_y + 32.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (16.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.0 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let presets: [u32; 6] = [100, 115, 125, 150, 175, 200];
+        let mut px = x + 14.0 * s;
+        let py = scale_y + 58.0 * s;
+        let ph = 30.0 * s;
+        let cur_pct = (cur_scale * 100.0).round() as u32;
+
+        // Minus button
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            px,
+            py,
+            34.0 * s,
+            ph,
+            "−",
+            false,
+            st.hovered == Some(&SettingsHit::ScaleStep(-5)),
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            mono_font,
+            SettingsHit::ScaleStep(-5),
+        );
+        px += 40.0 * s;
+
+        for pct in presets {
+            let active = cur_pct.abs_diff(pct) <= 2;
+            let hit = SettingsHit::SetGlobalScale(pct);
+            let pw = 58.0 * s;
+            self.draw_pill_btn(
+                canvas,
+                text,
+                s,
+                px,
+                py,
+                pw,
+                ph,
+                &format!("{pct}%"),
+                active,
+                st.hovered == Some(&hit),
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                mono_font,
+                hit,
+            );
+            px += pw + 6.0 * s;
+        }
+
+        // Plus button
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            px,
+            py,
+            34.0 * s,
+            ph,
+            "+",
+            false,
+            st.hovered == Some(&SettingsHit::ScaleStep(5)),
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            mono_font,
+            SettingsHit::ScaleStep(5),
+        );
+
+        // Card 3: GTK/Qt/Portal Theme Sync
+        let sync_y = scale_y + scale_h + 16.0 * s;
+        let sync_h = 84.0 * s;
+        canvas.fill_rounded_rect(x, sync_y, w, sync_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, sync_y, w, sync_h, 9.0 * s, 1.0, c_border);
+
+        text.draw_text(
+            canvas,
+            "GTK 3/4, Qt 5/6 & Portal Theme-Sync",
+            (x + 14.0 * s) as i32,
+            (sync_y + 14.0 * s) as i32,
+            (w - 220.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.5 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        text.draw_text(
+            canvas,
+            "Schreibt NixOS-sichere Farb-Tokens nach ~/.config/vexel/themes & gtk/qt.",
+            (x + 14.0 * s) as i32,
+            (sync_y + 38.0 * s) as i32,
+            (w - 220.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.0 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let btn_w = 176.0 * s;
+        let btn_h = 32.0 * s;
+        let bx = x + w - btn_w - 14.0 * s;
+        let by = sync_y + (sync_h - btn_h) * 0.5;
+        let hit = SettingsHit::RunThemeSync;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            bx,
+            by,
+            btn_w,
+            btn_h,
+            "Theme-Sync ausführen",
+            false,
+            st.hovered == Some(&hit),
+            c_ok.with_alpha(45),
+            c_ok,
+            c_ok,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            hit,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_displays(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        _h: f32,
+        st: &UiState<'_>,
+        c_surface: Color,
+        c_border: Color,
+        c_accent: Color,
+        c_accent_txt: Color,
+        c_text: Color,
+        c_text_sec: Color,
+        c_muted: Color,
+        c_ok: Color,
+    ) {
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+
+        text.draw_text(
+            canvas,
+            "Bildschirme & Per-Monitor-Skalierung",
+            x as i32,
+            y as i32,
+            (w - 150.0 * s) as i32,
+            (26.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 18.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let ref_hit = SettingsHit::RefreshOutputs;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            x + w - 134.0 * s,
+            y,
+            134.0 * s,
+            28.0 * s,
+            "Aktualisieren",
+            false,
+            st.hovered == Some(&ref_hit),
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            ref_hit,
+        );
+
+        // Visual Multi-Monitor Arrangement Canvas
+        let map_y = y + 42.0 * s;
+        let map_h = 190.0 * s;
+        canvas.fill_rounded_rect(x, map_y, w, map_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, map_y, w, map_h, 9.0 * s, 1.0, c_border);
+
+        if st.outputs.is_empty() {
+            text.draw_text(
+                canvas,
+                "Keine aktiven Outputs vom Compositor gemeldet (vexel-wm läuft?).",
+                x as i32,
+                map_y as i32,
+                w as i32,
+                map_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.5 * s,
+                    color: c_muted,
+                    align: TextAlign::Center,
+                    ..Default::default()
+                },
+            );
+        } else {
+            // Compute bounding box of logical monitor rects
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for o in st.outputs {
+                min_x = min_x.min(o.x);
+                min_y = min_y.min(o.y);
+                max_x = max_x.max(o.x + o.logical_width.max(320));
+                max_y = max_y.max(o.y + o.logical_height.max(200));
+            }
+            let span_w = (max_x - min_x).max(1) as f32;
+            let span_h = (max_y - min_y).max(1) as f32;
+            let pad = 26.0 * s;
+            let fit = ((w - pad * 2.0) / span_w).min((map_h - pad * 2.0) / span_h);
+            let total_px_w = span_w * fit;
+            let total_px_h = span_h * fit;
+            let ox = x + (w - total_px_w) * 0.5;
+            let oy = map_y + (map_h - total_px_h) * 0.5;
+
+            for (idx, o) in st.outputs.iter().enumerate() {
+                let rx = ox + (o.x - min_x) as f32 * fit + 4.0 * s;
+                let ry = oy + (o.y - min_y) as f32 * fit + 4.0 * s;
+                let rw = (o.logical_width.max(320) as f32 * fit - 8.0 * s).max(80.0 * s);
+                let rh = (o.logical_height.max(200) as f32 * fit - 8.0 * s).max(58.0 * s);
+                let sel = idx == st.selected_output;
+                let hit = SettingsHit::SelectOutput(idx);
+                let hov = st.hovered == Some(&hit);
+
+                canvas.fill_rounded_rect(
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    7.0 * s,
+                    if sel {
+                        c_accent.with_alpha(58)
+                    } else if hov {
+                        c_accent.with_alpha(28)
+                    } else {
+                        Color::rgba(0, 0, 0, 75)
+                    },
+                );
+                canvas.stroke_rounded_rect(
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    7.0 * s,
+                    if sel { 2.0 * s } else { 1.0 },
+                    if sel { c_accent } else { c_border },
+                );
+
+                // Monitor badge number + name + resolution + scale
+                text.draw_text(
+                    canvas,
+                    &format!("{}  ({})", o.name, idx + 1),
+                    (rx + 8.0 * s) as i32,
+                    (ry + rh * 0.24) as i32,
+                    (rw - 16.0 * s) as i32,
+                    (20.0 * s) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 13.0 * s,
+                        bold: true,
+                        color: if sel { c_accent } else { c_text },
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+                text.draw_text(
+                    canvas,
+                    &format!("{}×{} @ {:.0}%", o.width, o.height, o.scale * 100.0),
+                    (rx + 8.0 * s) as i32,
+                    (ry + rh * 0.54) as i32,
+                    (rw - 16.0 * s) as i32,
+                    (18.0 * s) as i32,
+                    TextStyle {
+                        font_family: mono_font,
+                        monospace: true,
+                        size: 11.0 * s,
+                        color: c_text_sec,
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+                self.push_hit(rx, ry, rw, rh, hit);
+            }
+        }
+
+        // Selected Monitor Detail & Per-Output Scale Card
+        let det_y = map_y + map_h + 16.0 * s;
+        let det_h = 152.0 * s;
+        canvas.fill_rounded_rect(x, det_y, w, det_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, det_y, w, det_h, 9.0 * s, 1.0, c_border);
+
+        if let Some(out) = st.outputs.get(st.selected_output) {
+            let hz = out.refresh_mhz as f32 / 1000.0;
+            let override_scale = st.config.output_scales.get(&out.name).copied();
+            text.draw_text(
+                canvas,
+                &format!("Ausgewählter Monitor: {}", out.name),
+                (x + 14.0 * s) as i32,
+                (det_y + 12.0 * s) as i32,
+                (w - 28.0 * s) as i32,
+                (22.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 14.0 * s,
+                    bold: true,
+                    color: c_text,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            text.draw_text(
+                canvas,
+                &format!(
+                    "Physisch: {}×{} @ {:.1} Hz   ·   Logisch: {}×{}   ·   Position: ({}, {})",
+                    out.width, out.height, hz, out.logical_width, out.logical_height, out.x, out.y
+                ),
+                (x + 14.0 * s) as i32,
+                (det_y + 38.0 * s) as i32,
+                (w - 28.0 * s) as i32,
+                (18.0 * s) as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 11.0 * s,
+                    color: c_text_sec,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            let mode_txt = if let Some(sc) = override_scale {
+                format!("Per-Monitor Override aktiv: {:.0}% (in vexel.kdl gespeichert)", sc * 100.0)
+            } else {
+                format!("Skalierung: Global / Auto-DPI ({:.0}%)", out.scale * 100.0)
+            };
+            text.draw_text(
+                canvas,
+                &mode_txt,
+                (x + 14.0 * s) as i32,
+                (det_y + 62.0 * s) as i32,
+                (w - 28.0 * s) as i32,
+                (18.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.5 * s,
+                    color: if override_scale.is_some() { c_ok } else { c_muted },
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+
+            let opts: [(u32, &str); 7] = [
+                (0, "Auto"),
+                (100, "100%"),
+                (115, "115%"),
+                (125, "125%"),
+                (150, "150%"),
+                (175, "175%"),
+                (200, "200%"),
+            ];
+            let mut px = x + 14.0 * s;
+            let py = det_y + 96.0 * s;
+            let ph = 32.0 * s;
+            for (val, lbl) in opts {
+                let active = match (val, override_scale) {
+                    (0, None) => true,
+                    (v, Some(sc)) if v > 0 => ((sc * 100.0).round() as u32).abs_diff(v) <= 2,
+                    _ => false,
+                };
+                let hit = SettingsHit::SetOutputScale(val);
+                let pw = if val == 0 { 66.0 * s } else { 58.0 * s };
+                self.draw_pill_btn(
+                    canvas,
+                    text,
+                    s,
+                    px,
+                    py,
+                    pw,
+                    ph,
+                    lbl,
+                    active,
+                    st.hovered == Some(&hit),
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    mono_font,
+                    hit,
+                );
+                px += pw + 6.0 * s;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_keybinds(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        st: &UiState<'_>,
+        c_surface: Color,
+        c_border: Color,
+        c_accent: Color,
+        c_accent_txt: Color,
+        c_text: Color,
+        c_text_sec: Color,
+        c_muted: Color,
+        c_warn: Color,
+        c_err: Color,
+    ) {
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+
+        text.draw_text(
+            canvas,
+            "Tastenkürzel (vexel.kdl)",
+            x as i32,
+            y as i32,
+            w as i32,
+            (24.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 18.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        // Quick Add-Keybind Composer Card
+        let add_y = y + 34.0 * s;
+        let add_h = 74.0 * s;
+        canvas.fill_rounded_rect(x, add_y, w, add_h, 8.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, add_y, w, add_h, 8.0 * s, 1.0, c_border);
+
+        text.draw_text(
+            canvas,
+            "Neues Kürzel hinzufügen (oder unten auf ein Kürzel klicken zum Neu-Aufnehmen):",
+            (x + 12.0 * s) as i32,
+            (add_y + 8.0 * s) as i32,
+            (w - 24.0 * s) as i32,
+            (16.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.0 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let ry = add_y + 32.0 * s;
+        let rh = 30.0 * s;
+        let cap_new = st.capturing_row == Some(None);
+
+        // 1. Combo capture button
+        let combo_w = 148.0 * s;
+        let combo_lbl = if cap_new {
+            "Taste drücken..."
+        } else if st.new_combo_label.is_empty() {
+            "Kürzel wählen"
+        } else {
+            st.new_combo_label
+        };
+        let cap_hit = SettingsHit::StartCaptureNew;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            x + 12.0 * s,
+            ry,
+            combo_w,
+            rh,
+            combo_lbl,
+            cap_new,
+            st.hovered == Some(&cap_hit),
+            c_surface,
+            if cap_new { c_warn } else { c_border },
+            c_warn,
+            Color::rgba(15, 18, 24, 255),
+            c_text,
+            mono_font,
+            cap_hit,
+        );
+
+        // 2. Action kind cycler
+        let kind_x = x + 12.0 * s + combo_w + 8.0 * s;
+        let kind_w = 132.0 * s;
+        let kind_hit = SettingsHit::CycleNewActionKind;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            kind_x,
+            ry,
+            kind_w,
+            rh,
+            st.new_action_kind.label(),
+            false,
+            st.hovered == Some(&kind_hit),
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            kind_hit,
+        );
+
+        // 3. Command input (if Spawn) + Add button
+        let add_btn_w = 96.0 * s;
+        let add_btn_x = x + w - add_btn_w - 12.0 * s;
+        if st.new_action_kind == NewActionKind::Spawn {
+            let cmd_x = kind_x + kind_w + 8.0 * s;
+            let cmd_w = (add_btn_x - cmd_x - 8.0 * s).max(80.0);
+            canvas.fill_rounded_rect(cmd_x, ry, cmd_w, rh, 6.0 * s, Color::rgba(0, 0, 0, 55));
+            canvas.stroke_rounded_rect(
+                cmd_x,
+                ry,
+                cmd_w,
+                rh,
+                6.0 * s,
+                if st.new_cmd_focused { 1.5 } else { 1.0 },
+                if st.new_cmd_focused { c_accent } else { c_border },
+            );
+            let shown = if st.new_cmd_focused {
+                format!("{}|", st.new_cmd_input)
+            } else if st.new_cmd_input.is_empty() {
+                "Befehl (z.B. firefox)".to_string()
+            } else {
+                st.new_cmd_input.to_string()
+            };
+            text.draw_text(
+                canvas,
+                &shown,
+                (cmd_x + 8.0 * s) as i32,
+                ry as i32,
+                (cmd_w - 16.0 * s) as i32,
+                rh as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 11.5 * s,
+                    color: if st.new_cmd_input.is_empty() && !st.new_cmd_focused {
+                        c_muted
+                    } else {
+                        c_text
+                    },
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            self.push_hit(cmd_x, ry, cmd_w, rh, SettingsHit::FocusNewCmd);
+        }
+
+        let add_hit = SettingsHit::AddKeybind;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            add_btn_x,
+            ry,
+            add_btn_w,
+            rh,
+            "+ Hinzufügen",
+            true,
+            st.hovered == Some(&add_hit),
+            c_accent,
+            c_accent,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            add_hit,
+        );
+
+        // Scrollable Keybinds Table
+        let tbl_y = add_y + add_h + 12.0 * s;
+        let tbl_h = (y + h - tbl_y).max(80.0);
+        canvas.fill_rounded_rect(x, tbl_y, w, tbl_h, 8.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, tbl_y, w, tbl_h, 8.0 * s, 1.0, c_border);
+
+        let row_h = 32.0 * s;
+        let vis = (((tbl_h - 8.0 * s) / row_h).floor() as usize).max(1);
+        self.kb_visible_rows = vis;
+
+        let total = st.config.keybinds.len();
+        let start = st.kb_scroll.min(total.saturating_sub(vis));
+        let end = (start + vis).min(total);
+
+        for (slot, idx) in (start..end).enumerate() {
+            let bind = &st.config.keybinds[idx];
+            let by = tbl_y + 4.0 * s + slot as f32 * row_h;
+            if slot % 2 == 1 {
+                canvas.fill_rect_fast(
+                    (x + 2.0 * s) as i32,
+                    by as i32,
+                    (w - 4.0 * s) as i32,
+                    row_h as i32,
+                    Color::rgba(255, 255, 255, 8),
+                );
+            }
+
+            let is_capturing = st.capturing_row == Some(Some(idx));
+            let combo_txt = if is_capturing {
+                "Taste drücken...".to_string()
+            } else {
+                bind.combo_string()
+            };
+            let chip_w = 166.0 * s;
+            let chip_h = 24.0 * s;
+            let chip_y = by + (row_h - chip_h) * 0.5;
+            let rec_hit = SettingsHit::RecaptureRow(idx);
+            self.draw_pill_btn(
+                canvas,
+                text,
+                s,
+                x + 10.0 * s,
+                chip_y,
+                chip_w,
+                chip_h,
+                &combo_txt,
+                is_capturing,
+                st.hovered == Some(&rec_hit),
+                Color::rgba(0, 0, 0, 55),
+                if is_capturing { c_warn } else { c_border },
+                c_warn,
+                Color::rgba(15, 18, 24, 255),
+                c_text,
+                mono_font,
+                rec_hit,
+            );
+
+            // Action description
+            let del_w = 64.0 * s;
+            let del_x = x + w - del_w - 12.0 * s;
+            let act_x = x + 10.0 * s + chip_w + 14.0 * s;
+            let act_w = (del_x - act_x - 10.0 * s).max(60.0);
+            let act_desc = describe_action(&bind.action);
+            text.draw_text(
+                canvas,
+                &act_desc,
+                act_x as i32,
+                by as i32,
+                act_w as i32,
+                row_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.0 * s,
+                    color: c_text_sec,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+
+            // Delete button
+            let del_hit = SettingsHit::DeleteRow(idx);
+            let del_hov = st.hovered == Some(&del_hit);
+            self.draw_pill_btn(
+                canvas,
+                text,
+                s,
+                del_x,
+                chip_y,
+                del_w,
+                chip_h,
+                "Entf.",
+                false,
+                del_hov,
+                if del_hov { c_err.with_alpha(180) } else { Color::rgba(0, 0, 0, 35) },
+                if del_hov { c_err } else { c_border },
+                c_err,
+                Color::WHITE,
+                if del_hov { Color::WHITE } else { c_muted },
+                ui_font,
+                del_hit,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_audio_net(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        _h: f32,
+        st: &UiState<'_>,
+        c_surface: Color,
+        c_border: Color,
+        c_accent: Color,
+        c_accent_txt: Color,
+        c_text: Color,
+        c_text_sec: Color,
+        c_muted: Color,
+        c_ok: Color,
+        c_warn: Color,
+    ) {
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+
+        text.draw_text(
+            canvas,
+            "Audio & Netzwerk",
+            x as i32,
+            y as i32,
+            (w - 150.0 * s) as i32,
+            (26.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 18.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let ref_hit = SettingsHit::RefreshAudioNet;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            x + w - 134.0 * s,
+            y,
+            134.0 * s,
+            28.0 * s,
+            "Aktualisieren",
+            false,
+            st.hovered == Some(&ref_hit),
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            ref_hit,
+        );
+
+        // Audio Card
+        let ay = y + 44.0 * s;
+        let ah = 112.0 * s;
+        canvas.fill_rounded_rect(x, ay, w, ah, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, ay, w, ah, 9.0 * s, 1.0, c_border);
+
+        let vol_lbl = if st.audio_net.muted {
+            format!("Lautstärke: {}% (Stummgeschaltet)", st.audio_net.volume_pct)
+        } else {
+            format!("Lautstärke: {}%", st.audio_net.volume_pct)
+        };
+        text.draw_text(
+            canvas,
+            &vol_lbl,
+            (x + 14.0 * s) as i32,
+            (ay + 14.0 * s) as i32,
+            (w - 160.0 * s) as i32,
+            (22.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 14.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let mute_hit = SettingsHit::ToggleMute;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            x + w - 136.0 * s,
+            ay + 14.0 * s,
+            122.0 * s,
+            28.0 * s,
+            if st.audio_net.muted { "Ton an" } else { "Stumm" },
+            st.audio_net.muted,
+            st.hovered == Some(&mute_hit),
+            c_surface,
+            c_border,
+            c_warn,
+            Color::rgba(15, 18, 24, 255),
+            c_text,
+            ui_font,
+            mute_hit,
+        );
+
+        // Interactive Volume Slider
+        let sl_x = x + 14.0 * s;
+        let sl_y = ay + 62.0 * s;
+        let sl_w = w - 28.0 * s;
+        let sl_h = 24.0 * s;
+        let track_h = 8.0 * s;
+        let track_y = sl_y + (sl_h - track_h) * 0.5;
+        let frac = (st.audio_net.volume_pct as f32 / 100.0).clamp(0.0, 1.0);
+
+        canvas.fill_rounded_rect(sl_x, track_y, sl_w, track_h, 4.0 * s, c_border.with_alpha(120));
+        if frac > 0.005 {
+            canvas.fill_rounded_rect(
+                sl_x,
+                track_y,
+                (sl_w * frac).max(8.0 * s),
+                track_h,
+                4.0 * s,
+                if st.audio_net.muted { c_muted } else { c_accent },
+            );
+        }
+        let knob_r = 9.0 * s;
+        let knob_x = sl_x + sl_w * frac - knob_r;
+        let knob_y = track_y + track_h * 0.5 - knob_r;
+        canvas.fill_rounded_rect(knob_x, knob_y, knob_r * 2.0, knob_r * 2.0, knob_r, c_text);
+        self.volume_slider_rect = Some((sl_x, sl_y, sl_w, sl_h));
+        self.push_hit(sl_x, sl_y, sl_w, sl_h, SettingsHit::VolumeSlider);
+
+        // Network Card
+        let ny = ay + ah + 16.0 * s;
+        let nh = 92.0 * s;
+        canvas.fill_rounded_rect(x, ny, w, nh, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, ny, w, nh, 9.0 * s, 1.0, c_border);
+
+        text.draw_text(
+            canvas,
+            "Netzwerk (NetworkManager / nmcli)",
+            (x + 14.0 * s) as i32,
+            (ny + 14.0 * s) as i32,
+            (w - 180.0 * s) as i32,
+            (22.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 14.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        text.draw_text(
+            canvas,
+            &st.audio_net.net_label,
+            (x + 14.0 * s) as i32,
+            (ny + 44.0 * s) as i32,
+            (w - 180.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: mono_font,
+                monospace: true,
+                size: 12.0 * s,
+                bold: true,
+                color: if st.audio_net.net_online { c_ok } else { c_warn },
+                align: TextAlign::Left,
+            },
+        );
+        let wifi_hit = SettingsHit::ToggleWifi;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            x + w - 136.0 * s,
+            ny + 30.0 * s,
+            122.0 * s,
+            32.0 * s,
+            if st.audio_net.wifi_enabled {
+                "WLAN: An"
+            } else {
+                "WLAN: Aus"
+            },
+            st.audio_net.wifi_enabled,
+            st.hovered == Some(&wifi_hit),
+            c_surface,
+            c_border,
+            c_ok,
+            Color::rgba(15, 18, 24, 255),
+            c_text,
+            ui_font,
+            wifi_hit,
+        );
+
+        // Quick link to Task Manager
+        let ty = ny + nh + 16.0 * s;
+        let th = 68.0 * s;
+        canvas.fill_rounded_rect(x, ty, w, th, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, ty, w, th, 9.0 * s, 1.0, c_border);
+        text.draw_text(
+            canvas,
+            "Ressourcen, Prozesse & VEXEL PSS-Telemetrie",
+            (x + 14.0 * s) as i32,
+            ty as i32,
+            (w - 210.0 * s) as i32,
+            th as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.0 * s,
+                color: c_text_sec,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let tm_hit = SettingsHit::OpenTaskMgr;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            x + w - 184.0 * s,
+            ty + (th - 32.0 * s) * 0.5,
+            170.0 * s,
+            32.0 * s,
+            "Task Manager öffnen",
+            false,
+            st.hovered == Some(&tm_hit),
+            c_accent.with_alpha(48),
+            c_accent,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            tm_hit,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_system(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        _h: f32,
+        st: &UiState<'_>,
+        c_surface: Color,
+        c_border: Color,
+        c_accent: Color,
+        c_accent_txt: Color,
+        c_text: Color,
+        c_text_sec: Color,
+        c_muted: Color,
+        c_ok: Color,
+        c_err: Color,
+    ) {
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+
+        text.draw_text(
+            canvas,
+            "System & Über VEXEL DE",
+            x as i32,
+            y as i32,
+            w as i32,
+            (26.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 18.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let card_y = y + 40.0 * s;
+        let rows: Vec<(&str, String)> = vec![
+            ("Desktop", "VEXEL DE 0.1.0 (Rust + Smithay 0.7 Wayland)".into()),
+            ("Betriebssystem", st.host.os_name.clone()),
+            ("Hostname", st.host.hostname.clone()),
+            ("Kernel", st.host.kernel.clone()),
+            (
+                "Prozessor",
+                format!("{} ({} Kerne)", st.host.cpu_model, st.host.cpu_cores),
+            ),
+            ("Arbeitsspeicher", format!("{:.1} GiB RAM", st.host.ram_total_gib)),
+            ("Wayland Display", st.host.wayland_display.clone()),
+            ("Konfiguration", st.config_path.display().to_string()),
+        ];
+
+        let row_h = 30.0 * s;
+        let card_h = rows.len() as f32 * row_h + 16.0 * s;
+        canvas.fill_rounded_rect(x, card_y, w, card_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, card_y, w, card_h, 9.0 * s, 1.0, c_border);
+
+        for (i, (k, v)) in rows.iter().enumerate() {
+            let ry = card_y + 8.0 * s + i as f32 * row_h;
+            text.draw_text(
+                canvas,
+                k,
+                (x + 14.0 * s) as i32,
+                ry as i32,
+                (150.0 * s) as i32,
+                row_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.0 * s,
+                    bold: true,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            text.draw_text(
+                canvas,
+                v,
+                (x + 170.0 * s) as i32,
+                ry as i32,
+                (w - 184.0 * s) as i32,
+                row_h as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 11.5 * s,
+                    color: if i == 0 { c_ok } else { c_text },
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Action buttons row
+        let act_y = card_y + card_h + 16.0 * s;
+        let bh = 34.0 * s;
+        let mut bx = x;
+
+        let rel_hit = SettingsHit::ReloadWm;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            bx,
+            act_y,
+            162.0 * s,
+            bh,
+            "WM Config neu laden",
+            false,
+            st.hovered == Some(&rel_hit),
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            rel_hit,
+        );
+        bx += 172.0 * s;
+
+        let dir_hit = SettingsHit::OpenConfigDir;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            bx,
+            act_y,
+            162.0 * s,
+            bh,
+            "Config-Ordner öffnen",
+            false,
+            st.hovered == Some(&dir_hit),
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            dir_hit,
+        );
+        bx += 172.0 * s;
+
+        let rst_hit = SettingsHit::ResetDefaults;
+        let rst_hov = st.hovered == Some(&rst_hit);
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            bx,
+            act_y,
+            156.0 * s,
+            bh,
+            "Standardwerte laden",
+            false,
+            rst_hov,
+            if rst_hov { c_err.with_alpha(150) } else { c_surface },
+            if rst_hov { c_err } else { c_border },
+            c_err,
+            Color::WHITE,
+            if rst_hov { Color::WHITE } else { c_text_sec },
+            ui_font,
+            rst_hit,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pill_btn(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        active: bool,
+        hovered: bool,
+        base_bg: Color,
+        border: Color,
+        accent: Color,
+        accent_txt: Color,
+        fg: Color,
+        font: Option<&str>,
+        hit: SettingsHit,
+    ) {
+        let bg = if active {
+            accent
+        } else if hovered {
+            accent.with_alpha(55)
+        } else {
+            base_bg
+        };
+        let bcol = if active || hovered { accent } else { border };
+        canvas.fill_rounded_rect(x, y, w, h, 6.0 * s, bg);
+        canvas.stroke_rounded_rect(x, y, w, h, 6.0 * s, 1.0, bcol);
+        text.draw_text(
+            canvas,
+            label,
+            (x + 4.0 * s) as i32,
+            y as i32,
+            (w - 8.0 * s) as i32,
+            h as i32,
+            TextStyle {
+                font_family: font,
+                monospace: false,
+                size: 11.5 * s,
+                bold: active,
+                color: if active { accent_txt } else { fg },
+                align: TextAlign::Center,
+            },
+        );
+        self.push_hit(x, y, w, h, hit);
+    }
+}
+
+fn describe_action(action: &BindAction) -> String {
+    match action {
+        BindAction::Spawn(cmd) => format!("App starten: {cmd}"),
+        BindAction::Snap(z) => match z {
+            SnapZone::Left => "Aero-Snap: Links".into(),
+            SnapZone::Right => "Aero-Snap: Rechts".into(),
+            SnapZone::Maximize => "Aero-Snap: Maximieren".into(),
+            SnapZone::TopLeft => "Aero-Snap: Oben-Links".into(),
+            SnapZone::TopRight => "Aero-Snap: Oben-Rechts".into(),
+            SnapZone::BottomLeft => "Aero-Snap: Unten-Links".into(),
+            SnapZone::BottomRight => "Aero-Snap: Unten-Rechts".into(),
+        },
+        BindAction::ToggleMaximize => "Fenster maximieren / wiederherstellen".into(),
+        BindAction::CloseFocused => "Aktives Fenster schließen".into(),
+        BindAction::ToggleLauncher => "Quick Launcher umschalten".into(),
+        BindAction::ToggleStartMenu => "Startmenü umschalten".into(),
+        BindAction::SetTheme(t) => format!("Theme wechseln: {t}"),
+        BindAction::SetScale(sc) => format!("Skalierung setzen: {:.0}%", sc * 100.0),
+        BindAction::Reload => "Konfiguration & Theme neu laden".into(),
+    }
+}

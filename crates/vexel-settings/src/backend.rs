@@ -1,0 +1,446 @@
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+use vexel_protocol::ipc::default_socket_path;
+use vexel_protocol::{
+    IpcMethod, IpcRequest, IpcResponse, OutputInfo, SystemStats, Theme, VexelConfig,
+};
+
+const SLATE_CARBON_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
+const FROSTED_FLUENT_TOML: &str = include_str!("../../../themes/frosted-fluent.toml");
+const CRISP_DAYLIGHT_TOML: &str = include_str!("../../../themes/crisp-daylight.toml");
+
+#[derive(Debug, Clone)]
+pub struct ThemeChoice {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub subtitle: &'static str,
+    pub theme: Theme,
+}
+
+pub fn bundled_theme_choices() -> Vec<ThemeChoice> {
+    vec![
+        ThemeChoice {
+            id: "slate-carbon",
+            name: "Slate Carbon",
+            subtitle: "Kontraststarkes Dunkel-Theme",
+            theme: Theme::from_toml_str(SLATE_CARBON_TOML).expect("valid slate-carbon theme"),
+        },
+        ThemeChoice {
+            id: "frosted-fluent",
+            name: "Frosted Fluent",
+            subtitle: "Modernes Blau-Schiefer (Fluent)",
+            theme: Theme::from_toml_str(FROSTED_FLUENT_TOML).expect("valid frosted-fluent theme"),
+        },
+        ThemeChoice {
+            id: "crisp-daylight",
+            name: "Crisp Daylight",
+            subtitle: "Helles Tageslicht-Theme",
+            theme: Theme::from_toml_str(CRISP_DAYLIGHT_TOML).expect("valid crisp-daylight theme"),
+        },
+    ]
+}
+
+pub fn fallback_theme() -> Theme {
+    Theme::from_toml_str(SLATE_CARBON_TOML).expect("valid embedded theme")
+}
+
+pub fn user_config_path() -> PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".config/vexel/vexel.kdl")
+}
+
+pub fn load_active_config() -> (VexelConfig, PathBuf) {
+    let user_path = user_config_path();
+    if user_path.exists() {
+        if let Ok(cfg) = VexelConfig::from_file(&user_path) {
+            return (cfg, user_path);
+        }
+    }
+    let repo_cfg = PathBuf::from("config/vexel.kdl");
+    if repo_cfg.exists() {
+        if let Ok(cfg) = VexelConfig::from_file(&repo_cfg) {
+            return (cfg, user_path);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(share) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|r| r.join("share/vexel/vexel.kdl"))
+        {
+            if share.exists() {
+                if let Ok(cfg) = VexelConfig::from_file(&share) {
+                    return (cfg, user_path);
+                }
+            }
+        }
+    }
+    (VexelConfig::default(), user_path)
+}
+
+fn send_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
+    let sock = default_socket_path();
+    let mut stream = UnixStream::connect(&sock)
+        .map_err(|e| format!("IPC nicht erreichbar ({}): {e}", sock.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+
+    let req = IpcRequest::new(1, method);
+    let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    writeln!(stream, "{line}").map_err(|e| e.to_string())?;
+    let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).map_err(|e| e.to_string())?;
+    let resp: IpcResponse = serde_json::from_str(&resp_line).map_err(|e| e.to_string())?;
+    if let Some(err) = resp.error {
+        Err(err.message)
+    } else {
+        Ok(resp.result.unwrap_or(serde_json::Value::Null))
+    }
+}
+
+pub fn ipc_get_theme() -> Option<Theme> {
+    send_ipc(IpcMethod::GetTheme)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+}
+
+pub fn ipc_get_stats() -> Option<SystemStats> {
+    send_ipc(IpcMethod::GetStats)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+}
+
+pub fn ipc_list_outputs() -> Vec<OutputInfo> {
+    send_ipc(IpcMethod::ListOutputs)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+pub fn ipc_set_theme(name: &str) -> Result<(), String> {
+    send_ipc(IpcMethod::SetTheme {
+        name: name.to_string(),
+    })
+    .map(|_| ())
+}
+
+pub fn ipc_set_scale(scale: f32) -> Result<(), String> {
+    send_ipc(IpcMethod::SetScale { scale }).map(|_| ())
+}
+
+pub fn ipc_set_output_scale(name: &str, scale: f32) -> Result<(), String> {
+    send_ipc(IpcMethod::SetOutputScale {
+        name: name.to_string(),
+        scale,
+    })
+    .map(|_| ())
+}
+
+pub fn ipc_reload() -> Result<(), String> {
+    send_ipc(IpcMethod::Reload).map(|_| ())
+}
+
+pub fn ipc_spawn(cmd: &str) {
+    let _ = send_ipc(IpcMethod::Spawn {
+        command: cmd.to_string(),
+    });
+}
+
+#[derive(Debug, Clone)]
+pub struct HostInfo {
+    pub hostname: String,
+    pub os_name: String,
+    pub kernel: String,
+    pub cpu_model: String,
+    pub cpu_cores: usize,
+    pub ram_total_gib: f64,
+    pub wayland_display: String,
+}
+
+pub fn read_host_info() -> HostInfo {
+    let hostname = fs::read_to_string("/etc/hostname")
+        .or_else(|_| fs::read_to_string("/proc/sys/kernel/hostname"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "linux".to_string());
+
+    let os_name = fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|raw| {
+            raw.lines()
+                .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                .map(|v| v.trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| "Linux".to_string());
+
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| format!("Linux {}", s.trim()))
+        .unwrap_or_else(|_| "Linux".to_string());
+
+    let mut cpu_model = "Unknown CPU".to_string();
+    let mut cpu_cores = 0usize;
+    if let Ok(raw) = fs::read_to_string("/proc/cpuinfo") {
+        for line in raw.lines() {
+            if line.starts_with("processor") {
+                cpu_cores += 1;
+            } else if cpu_model == "Unknown CPU" && line.starts_with("model name") {
+                if let Some((_, rhs)) = line.split_once(':') {
+                    cpu_model = rhs.trim().to_string();
+                }
+            }
+        }
+    }
+
+    let ram_kib = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|raw| {
+            raw.lines().find_map(|l| {
+                l.strip_prefix("MemTotal:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        })
+        .unwrap_or(0);
+
+    let wayland_display = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_string());
+
+    HostInfo {
+        hostname,
+        os_name,
+        kernel,
+        cpu_model,
+        cpu_cores: cpu_cores.max(1),
+        ram_total_gib: ram_kib as f64 / (1024.0 * 1024.0),
+        wayland_display,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioNetStatus {
+    pub volume_pct: u8,
+    pub muted: bool,
+    pub net_online: bool,
+    pub net_label: String,
+    pub wifi_enabled: bool,
+}
+
+impl Default for AudioNetStatus {
+    fn default() -> Self {
+        Self {
+            volume_pct: 65,
+            muted: false,
+            net_online: true,
+            net_label: "Verbunden".to_string(),
+            wifi_enabled: true,
+        }
+    }
+}
+
+enum SysCmd {
+    Refresh,
+    SetVolume(u8),
+    ToggleMute,
+    ToggleWifi,
+}
+
+pub struct SysControlWorker {
+    tx: Sender<SysCmd>,
+    rx: Receiver<AudioNetStatus>,
+}
+
+impl SysControlWorker {
+    pub fn spawn() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SysCmd>();
+        let (st_tx, st_rx) = mpsc::channel::<AudioNetStatus>();
+
+        let _ = thread::Builder::new()
+            .name("vexel-settings-sys".into())
+            .spawn(move || {
+                let _ = st_tx.send(query_audio_net());
+                while let Ok(first) = cmd_rx.recv() {
+                    // Coalesce bursty slider commands
+                    let mut last_vol: Option<u8> = None;
+                    let mut toggle_mute = false;
+                    let mut toggle_wifi = false;
+
+                    let mut handle = |c: SysCmd| match c {
+                        SysCmd::Refresh => {}
+                        SysCmd::SetVolume(v) => last_vol = Some(v),
+                        SysCmd::ToggleMute => toggle_mute = !toggle_mute,
+                        SysCmd::ToggleWifi => toggle_wifi = !toggle_wifi,
+                    };
+                    handle(first);
+                    while let Ok(next) = cmd_rx.try_recv() {
+                        handle(next);
+                    }
+
+                    if let Some(v) = last_vol {
+                        apply_volume(v);
+                    }
+                    if toggle_mute {
+                        apply_toggle_mute();
+                    }
+                    if toggle_wifi {
+                        apply_toggle_wifi();
+                    }
+                    let _ = st_tx.send(query_audio_net());
+                }
+            });
+
+        Self {
+            tx: cmd_tx,
+            rx: st_rx,
+        }
+    }
+
+    pub fn refresh(&self) {
+        let _ = self.tx.send(SysCmd::Refresh);
+    }
+
+    pub fn set_volume(&self, pct: u8) {
+        let _ = self.tx.send(SysCmd::SetVolume(pct.min(100)));
+    }
+
+    pub fn toggle_mute(&self) {
+        let _ = self.tx.send(SysCmd::ToggleMute);
+    }
+
+    pub fn toggle_wifi(&self) {
+        let _ = self.tx.send(SysCmd::ToggleWifi);
+    }
+
+    pub fn poll_latest(&self) -> Option<AudioNetStatus> {
+        let mut latest = None;
+        while let Ok(st) = self.rx.try_recv() {
+            latest = Some(st);
+        }
+        latest
+    }
+}
+
+fn query_audio_net() -> AudioNetStatus {
+    let mut st = AudioNetStatus::default();
+    if let Ok(out) = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            st.muted = txt.contains("MUTED");
+            if let Some(num) = txt.split_whitespace().nth(1).and_then(|v| v.parse::<f32>().ok()) {
+                st.volume_pct = (num * 100.0).round().clamp(0.0, 100.0) as u8;
+            }
+        }
+    } else if let Ok(out) = Command::new("pactl")
+        .args(["get-sink-volume", "@DEFAULT_SINK@"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if let Some(pct) = txt
+                .split_whitespace()
+                .find_map(|tok| tok.strip_suffix('%')?.parse::<u8>().ok())
+            {
+                st.volume_pct = pct.min(100);
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("nmcli")
+        .args(["-t", "-f", "TYPE,STATE,CONNECTION", "device"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut found = None;
+            for line in txt.lines() {
+                let parts: Vec<&str> = line.split(':').collect();
+                if parts.len() >= 3 && parts[1] == "connected" {
+                    let kind = if parts[0] == "wifi" { "WLAN" } else { "LAN" };
+                    found = Some(format!("{kind}: {}", parts[2]));
+                    break;
+                }
+            }
+            if let Some(lbl) = found {
+                st.net_online = true;
+                st.net_label = lbl;
+            } else {
+                st.net_online = false;
+                st.net_label = "Offline".to_string();
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("nmcli").args(["radio", "wifi"]).output() {
+        if out.status.success() {
+            st.wifi_enabled = String::from_utf8_lossy(&out.stdout).trim() == "enabled";
+        }
+    }
+    st
+}
+
+fn apply_volume(pct: u8) {
+    let frac = format!("{:.2}", pct as f32 / 100.0);
+    if Command::new("wpctl")
+        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &frac])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let _ = Command::new("pactl")
+        .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{pct}%")])
+        .status();
+}
+
+fn apply_toggle_mute() {
+    if Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let _ = Command::new("pactl")
+        .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+        .status();
+}
+
+fn apply_toggle_wifi() {
+    let cur = Command::new("nmcli")
+        .args(["radio", "wifi"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
+        .unwrap_or(true);
+    let next = if cur { "off" } else { "on" };
+    let _ = Command::new("nmcli").args(["radio", "wifi", next]).status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_bundled_themes_and_host_info() {
+        let themes = bundled_theme_choices();
+        assert_eq!(themes.len(), 3);
+        let host = read_host_info();
+        assert!(host.cpu_cores >= 1);
+        assert!(host.ram_total_gib > 0.0);
+    }
+}

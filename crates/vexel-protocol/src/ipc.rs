@@ -47,6 +47,19 @@ pub struct WindowInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputInfo {
+    pub name: String,
+    pub width: i32,
+    pub height: i32,
+    pub logical_width: i32,
+    pub logical_height: i32,
+    pub x: i32,
+    pub y: i32,
+    pub scale: f32,
+    pub refresh_mhz: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStats {
     pub wm_pss_kib: u64,
     pub active_theme: String,
@@ -61,6 +74,7 @@ pub enum IpcMethod {
     GetStats,
     GetTheme,
     ListWindows,
+    ListOutputs,
     FocusWindow { id: u64 },
     MinimizeWindow { id: u64 },
     ToggleWindow { id: u64 },
@@ -68,6 +82,7 @@ pub enum IpcMethod {
     ShowDesktop,
     SetTheme { name: String },
     SetScale { scale: f32 },
+    SetOutputScale { name: String, scale: f32 },
     SnapFocused { zone: SnapZone },
     Spawn { command: String },
     Reload,

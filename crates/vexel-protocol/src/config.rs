@@ -46,6 +46,26 @@ pub struct Keybind {
     pub action: BindAction,
 }
 
+impl Keybind {
+    pub fn combo_string(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.mods.super_key {
+            parts.push("Super");
+        }
+        if self.mods.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.mods.alt {
+            parts.push("Alt");
+        }
+        if self.mods.shift {
+            parts.push("Shift");
+        }
+        parts.push(self.key.as_str());
+        parts.join("+")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VexelConfig {
     pub theme: String,
@@ -81,6 +101,16 @@ impl Default for VexelConfig {
                     mods: Modifiers { alt: true, ..Default::default() },
                     key: "e".into(),
                     action: BindAction::Spawn("vexel-files".into()),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "i".into(),
+                    action: BindAction::Spawn("vexel-settings".into()),
+                },
+                Keybind {
+                    mods: Modifiers { alt: true, ..Default::default() },
+                    key: "i".into(),
+                    action: BindAction::Spawn("vexel-settings".into()),
                 },
                 Keybind {
                     mods: Modifiers { ctrl: true, shift: true, ..Default::default() },
@@ -252,6 +282,84 @@ impl VexelConfig {
 
         Ok(cfg)
     }
+
+    pub fn to_kdl_string(&self) -> String {
+        let mut out = String::new();
+        out.push_str("// VEXEL DE — Benutzer-Konfiguration (~/.config/vexel/vexel.kdl)\n");
+        out.push_str("// Generiert / bearbeitet via vexel-settings. Live-Reload mit Super+Shift+R.\n\n");
+        out.push_str(&format!("theme \"{}\"\n\n", escape_kdl_str(&self.theme)));
+
+        if let Some(scale) = self.ui_scale {
+            out.push_str("ui {\n");
+            out.push_str(&format!("    scale {:.2}\n", scale.clamp(0.5, 3.0)));
+            out.push_str("}\n\n");
+        }
+
+        if !self.output_scales.is_empty() {
+            out.push_str("outputs {\n");
+            let mut entries: Vec<(&String, &f32)> = self.output_scales.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, scale) in entries {
+                out.push_str(&format!(
+                    "    output \"{}\" {{ scale {:.2}; }}\n",
+                    escape_kdl_str(name),
+                    scale.clamp(0.5, 3.0)
+                ));
+            }
+            out.push_str("}\n\n");
+        }
+
+        out.push_str("keybinds {\n");
+        for bind in &self.keybinds {
+            let combo = escape_kdl_str(&bind.combo_string());
+            let act = format_action_kdl(&bind.action);
+            out.push_str(&format!("    bind \"{combo}\" {{ {act}; }}\n"));
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let content = self.to_kdl_string();
+        // Atomic write via temp file in same directory
+        let tmp = path.with_extension("kdl.tmp");
+        fs::write(&tmp, content)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+fn escape_kdl_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn format_action_kdl(action: &BindAction) -> String {
+    match action {
+        BindAction::Spawn(cmd) => format!("spawn \"{}\"", escape_kdl_str(cmd)),
+        BindAction::Snap(zone) => {
+            let z = match zone {
+                SnapZone::Left => "left",
+                SnapZone::Right => "right",
+                SnapZone::Maximize => "maximize",
+                SnapZone::TopLeft => "top-left",
+                SnapZone::TopRight => "top-right",
+                SnapZone::BottomLeft => "bottom-left",
+                SnapZone::BottomRight => "bottom-right",
+            };
+            format!("snap \"{z}\"")
+        }
+        BindAction::ToggleMaximize => "toggle-maximize".to_string(),
+        BindAction::CloseFocused => "close-focused".to_string(),
+        BindAction::ToggleLauncher => "toggle-launcher".to_string(),
+        BindAction::ToggleStartMenu => "toggle-start-menu".to_string(),
+        BindAction::SetTheme(t) => format!("theme \"{}\"", escape_kdl_str(t)),
+        BindAction::SetScale(s) => format!("scale {:.2}", s.clamp(0.5, 3.0)),
+        BindAction::Reload => "reload".to_string(),
+    }
 }
 
 fn parse_combo(combo: &str) -> Result<(Modifiers, String), ConfigError> {
@@ -333,5 +441,22 @@ mod tests {
         assert_eq!(cfg.theme, "slate-carbon");
         assert_eq!(cfg.ui_scale, Some(1.25));
         assert!(cfg.keybinds.len() >= 8);
+    }
+
+    #[test]
+    fn kdl_serialization_roundtrips_cleanly() {
+        let mut cfg = VexelConfig::default();
+        cfg.theme = "frosted-fluent".to_string();
+        cfg.ui_scale = Some(1.5);
+        cfg.output_scales.insert("HDMIA-1".to_string(), 1.75);
+        cfg.output_scales.insert("DisplayPort-1".to_string(), 1.0);
+
+        let kdl = cfg.to_kdl_string();
+        let parsed = VexelConfig::from_kdl_str(&kdl).expect("serialized KDL must re-parse");
+        assert_eq!(parsed.theme, "frosted-fluent");
+        assert!((parsed.ui_scale.unwrap() - 1.5).abs() < 0.01);
+        assert!((parsed.output_scales["HDMIA-1"] - 1.75).abs() < 0.01);
+        assert!((parsed.output_scales["DisplayPort-1"] - 1.0).abs() < 0.01);
+        assert_eq!(parsed.keybinds.len(), cfg.keybinds.len());
     }
 }

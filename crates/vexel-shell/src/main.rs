@@ -1245,6 +1245,10 @@ impl PointerHandler for ShellApp {
                             .and_then(|q| q.state.hit_test(event.position.0, event.position.1));
                         match hit {
                             Some(QuickSettingsHit::Close) => self.close_quick_settings(),
+                            Some(QuickSettingsHit::OpenSettings) => {
+                                self.close_quick_settings();
+                                ipc_client::spawn("vexel-settings");
+                            }
                             Some(QuickSettingsHit::ToggleMute) => {
                                 self.sys_worker.toggle_mute();
                                 self.system_status.muted = !self.system_status.muted;

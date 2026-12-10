@@ -10,6 +10,7 @@ members = [
   "crates/vexel-files",
   "crates/vexel-view",
   "crates/vexel-taskmgr",
+  "crates/vexel-settings",
 ]
 
 [workspace.package]

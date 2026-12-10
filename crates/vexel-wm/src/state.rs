@@ -331,6 +331,65 @@ impl VexelState {
         }
     }
 
+    pub fn apply_single_output_scale(&mut self, name: &str, scale: f32) -> bool {
+        let clamped = scale.clamp(0.5, 3.0);
+        let Some(output) = self.outputs.iter().find(|o| o.name() == name).cloned() else {
+            return false;
+        };
+        self.config.output_scales.insert(name.to_string(), clamped);
+        let scale_f64 = clamped as f64;
+        output.change_current_state(
+            None,
+            None,
+            Some(smithay::output::Scale::Fractional(scale_f64)),
+            None,
+        );
+        let mut map = layer_map_for_output(&output);
+        map.arrange();
+        for layer in map.layers() {
+            with_states(layer.wl_surface(), |states| {
+                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
+            });
+            layer.layer_surface().send_pending_configure();
+        }
+        self.relayout_outputs();
+        self.title_cache.clear();
+        for window in self.space.elements() {
+            if self.output_for_window(window).as_ref().map(|o| o.name()) == Some(name.to_string()) {
+                if let Some(toplevel) = window.toplevel() {
+                    with_states(toplevel.wl_surface(), |states| {
+                        with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    pub fn list_output_infos(&self) -> Vec<vexel_protocol::OutputInfo> {
+        self.outputs
+            .iter()
+            .map(|o| {
+                let geo = self.output_geometry_or_default(Some(o));
+                let mode = o.current_mode();
+                let (w, h, refresh) = mode
+                    .map(|m| (m.size.w, m.size.h, m.refresh))
+                    .unwrap_or((geo.size.w, geo.size.h, 60_000));
+                vexel_protocol::OutputInfo {
+                    name: o.name(),
+                    width: w,
+                    height: h,
+                    logical_width: geo.size.w,
+                    logical_height: geo.size.h,
+                    x: geo.loc.x,
+                    y: geo.loc.y,
+                    scale: o.current_scale().fractional_scale() as f32,
+                    refresh_mhz: refresh,
+                }
+            })
+            .collect()
+    }
+
     pub fn bg_clear_color(&self) -> [f32; 4] {
         parse_hex_rgba(&self.theme.colors.bg).unwrap_or([0.08, 0.09, 0.12, 1.0])
     }
@@ -893,6 +952,13 @@ impl VexelState {
     }
 
     pub fn reload_config_and_theme(&mut self) -> Result<(), String> {
+        // Prefer ~/.config/vexel/vexel.kdl if the user saved one via vexel-settings!
+        if let Ok(home) = std::env::var("HOME") {
+            let user_cfg = PathBuf::from(home).join(".config/vexel/vexel.kdl");
+            if user_cfg.exists() {
+                self.config_path = Some(user_cfg);
+            }
+        }
         if let Some(path) = &self.config_path {
             match VexelConfig::from_file(path) {
                 Ok(cfg) => {
@@ -907,8 +973,17 @@ impl VexelState {
         }
         let theme_id = self.config.theme.clone();
         self.load_theme(&theme_id)?;
-        let scale = self.theme.typography.ui_scale;
+        let scale = self.config.ui_scale.unwrap_or(self.theme.typography.ui_scale);
         self.apply_output_scale(scale);
+        let overrides: Vec<(String, f32)> = self
+            .config
+            .output_scales
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (name, out_scale) in overrides {
+            let _ = self.apply_single_output_scale(&name, out_scale);
+        }
         Ok(())
     }
 
@@ -950,7 +1025,11 @@ impl VexelState {
     pub fn handle_ipc_request(&mut self, req: IpcRequest) -> IpcResponse {
         if !matches!(
             req.call,
-            IpcMethod::Ping | IpcMethod::GetStats | IpcMethod::GetTheme | IpcMethod::ListWindows
+            IpcMethod::Ping
+                | IpcMethod::GetStats
+                | IpcMethod::GetTheme
+                | IpcMethod::ListWindows
+                | IpcMethod::ListOutputs
         ) {
             self.mark_dirty();
         }
@@ -978,6 +1057,9 @@ impl VexelState {
             }
             IpcMethod::ListWindows => {
                 IpcResponse::ok(req.id, serde_json::to_value(self.list_window_infos()).unwrap())
+            }
+            IpcMethod::ListOutputs => {
+                IpcResponse::ok(req.id, serde_json::to_value(self.list_output_infos()).unwrap())
             }
             IpcMethod::FocusWindow { id } => {
                 if let Some(win) = self.find_window_by_id(id) {
@@ -1048,6 +1130,17 @@ impl VexelState {
                         "logical_height": primary_geo.size.h,
                     }),
                 )
+            }
+            IpcMethod::SetOutputScale { name, scale } => {
+                if !scale.is_finite() || !(0.5..=3.0).contains(&scale) {
+                    return IpcResponse::err(req.id, -32602, "scale must be between 0.5 and 3.0");
+                }
+                if self.apply_single_output_scale(&name, scale) {
+                    info!(output = %name, scale, "updated per-output scale via IPC");
+                    IpcResponse::ok(req.id, json!({ "output": name, "scale": scale }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("output '{name}' not found"))
+                }
             }
             IpcMethod::SnapFocused { zone } => {
                 if let Some(win) = self.focused_window() {
