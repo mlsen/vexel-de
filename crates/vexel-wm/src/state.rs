@@ -818,13 +818,23 @@ impl VexelState {
             return;
         };
         let args: Vec<&str> = parts.collect();
-        match Command::new(program)
+        // Resolve first-party VEXEL binaries next to vexel-wm first (works seamlessly in cargo dev builds!)
+        let resolved = if program.starts_with("vexel-") {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|dir| dir.join(program)))
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from(program))
+        } else {
+            PathBuf::from(program)
+        };
+        match Command::new(&resolved)
             .args(&args)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .env_remove("DISPLAY")
             .spawn()
         {
-            Ok(_) => info!(command = cmd, wayland_display = %self.socket_name, "spawned Wayland app"),
+            Ok(_) => info!(command = cmd, resolved = %resolved.display(), wayland_display = %self.socket_name, "spawned Wayland app"),
             Err(err) => warn!(command = cmd, error = %err, "failed to spawn app"),
         }
     }

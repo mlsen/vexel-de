@@ -1,0 +1,18 @@
+[package]
+name = "vexel-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+libc = "0.2"
+serde_json.workspace = true
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vexel-protocol.workspace = true
+vexel-ui.workspace = true
+vte = "0.15"
+wayland-client = "0.31"

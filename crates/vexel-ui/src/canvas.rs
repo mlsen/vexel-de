@@ -134,6 +134,108 @@ impl Canvas {
         data[idx + 3] = (sa + (data[idx + 3] as u32 * inv_sa + 127) / 255).min(255) as u8;
     }
 
+    /// Fast axis-aligned solid rectangle fill directly on the pixel buffer (zero path allocation).
+    pub fn fill_rect_fast(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
+        if w <= 0 || h <= 0 || color.a == 0 {
+            return;
+        }
+        let cw = self.pixmap.width() as i32;
+        let ch = self.pixmap.height() as i32;
+        let x0 = x.max(0).min(cw);
+        let y0 = y.max(0).min(ch);
+        let x1 = (x + w).max(0).min(cw);
+        let y1 = (y + h).max(0).min(ch);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let data = self.pixmap.data_mut();
+        if color.a == 255 {
+            let px = [color.r, color.g, color.b, 255];
+            for py in y0..y1 {
+                let row = (py * cw) as usize;
+                for px_x in x0..x1 {
+                    let off = (row + px_x as usize) * 4;
+                    data[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        } else {
+            let sa = color.a as u32;
+            let inv_sa = 255 - sa;
+            let sr = (color.r as u32 * sa + 127) / 255;
+            let sg = (color.g as u32 * sa + 127) / 255;
+            let sb = (color.b as u32 * sa + 127) / 255;
+            for py in y0..y1 {
+                let row = (py * cw) as usize;
+                for px_x in x0..x1 {
+                    let off = (row + px_x as usize) * 4;
+                    data[off] = (sr + (data[off] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 1] = (sg + (data[off + 1] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 2] = (sb + (data[off + 2] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 3] = (sa + (data[off + 3] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+
+    /// Fast alpha-mask glyph blit directly onto the premultiplied RGBA buffer.
+    pub fn blit_alpha_mask(
+        &mut self,
+        mask: &[u8],
+        mw: u32,
+        mh: u32,
+        dst_x: i32,
+        dst_y: i32,
+        color: Color,
+    ) {
+        if mw == 0 || mh == 0 || color.a == 0 {
+            return;
+        }
+        let cw = self.pixmap.width() as i32;
+        let ch = self.pixmap.height() as i32;
+        let data = self.pixmap.data_mut();
+        let base_a = color.a as u32;
+
+        for gy in 0..mh as i32 {
+            let py = dst_y + gy;
+            if py < 0 || py >= ch {
+                continue;
+            }
+            let row_dst = (py * cw) as usize;
+            let row_src = (gy as usize) * (mw as usize);
+            for gx in 0..mw as i32 {
+                let px = dst_x + gx;
+                if px < 0 || px >= cw {
+                    continue;
+                }
+                let cov = mask[row_src + gx as usize] as u32;
+                if cov == 0 {
+                    continue;
+                }
+                let sa = (cov * base_a + 127) / 255;
+                if sa == 0 {
+                    continue;
+                }
+                let off = (row_dst + px as usize) * 4;
+                if sa == 255 {
+                    data[off] = color.r;
+                    data[off + 1] = color.g;
+                    data[off + 2] = color.b;
+                    data[off + 3] = 255;
+                } else {
+                    let inv_sa = 255 - sa;
+                    let sr = (color.r as u32 * sa + 127) / 255;
+                    let sg = (color.g as u32 * sa + 127) / 255;
+                    let sb = (color.b as u32 * sa + 127) / 255;
+                    data[off] = (sr + (data[off] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 1] = (sg + (data[off + 1] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 2] = (sb + (data[off + 2] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 3] = (sa + (data[off + 3] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+
     /// Blits a straight-alpha RGBA image scaled cleanly into `(dst_x, dst_y, dst_w, dst_h)`.
     pub fn draw_rgba_scaled(
         &mut self,

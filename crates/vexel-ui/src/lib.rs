@@ -4,4 +4,4 @@ pub mod text;
 
 pub use canvas::Canvas;
 pub use color::Color;
-pub use text::{TextAlign, TextEngine, TextStyle};
+pub use text::{RasterizedGlyph, TextAlign, TextEngine, TextStyle};

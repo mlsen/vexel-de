@@ -2715,6 +2715,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vexel-term"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "serde_json",
+ "smithay-client-toolkit",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "vexel-protocol",
+ "vexel-ui",
+ "vte",
+ "wayland-client",
+]
+
+[[package]]
 name = "vexel-ui"
 version = "0.1.0"
 dependencies = [
@@ -2734,6 +2751,16 @@ dependencies = [
  "tracing-subscriber",
  "vexel-protocol",
  "vexel-ui",
+]
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
 ]
 
 [[package]]

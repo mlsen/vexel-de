@@ -1,7 +1,17 @@
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as FontStyle, SwashCache, Weight, Wrap};
 
 use crate::canvas::Canvas;
 use crate::color::Color;
+
+/// Pre-rasterized single-cell alpha mask for ultra-fast monospace terminal grid rendering.
+#[derive(Debug, Clone)]
+pub struct RasterizedGlyph {
+    pub width: u32,
+    pub height: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub mask: Vec<u8>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
@@ -160,6 +170,111 @@ impl TextEngine {
                 }
             },
         );
+    }
+
+    /// Computes exact integer cell `(width, height)` for a monospace font at `size_px`.
+    pub fn measure_mono_cell(&mut self, font_family: Option<&str>, size_px: f32) -> (i32, i32) {
+        let size = size_px.max(8.0);
+        let line_h = (size * 1.28).ceil();
+        let w = self.measure_width(
+            "M",
+            TextStyle {
+                font_family,
+                monospace: true,
+                size,
+                bold: false,
+                color: Color::WHITE,
+                align: TextAlign::Left,
+            },
+        );
+        ((w.ceil() as i32).max(6), (line_h as i32).max(10))
+    }
+
+    /// Rasterizes a single monospace glyph into a tight alpha mask for caching in `vexel-term`.
+    pub fn rasterize_mono_glyph(
+        &mut self,
+        ch: char,
+        font_family: Option<&str>,
+        size_px: f32,
+        bold: bool,
+        italic: bool,
+    ) -> RasterizedGlyph {
+        let size = size_px.max(8.0);
+        let line_h = (size * 1.28).ceil();
+        let mut s = [0u8; 4];
+        let text = ch.encode_utf8(&mut s);
+
+        let family = match font_family {
+            Some(name) if !name.is_empty() => Family::Name(name),
+            _ => Family::Monospace,
+        };
+        let attrs = Attrs::new()
+            .family(family)
+            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
+            .style(if italic { FontStyle::Italic } else { FontStyle::Normal });
+
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
+        buffer.set_wrap(&mut self.font_system, Wrap::None);
+        buffer.set_size(&mut self.font_system, Some(size * 3.0), Some(line_h * 2.0));
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        let mut samples: Vec<(i32, i32, u8)> = Vec::new();
+
+        buffer.draw(
+            &mut self.font_system,
+            &mut self.swash_cache,
+            Color::WHITE.to_cosmic(),
+            |gx, gy, w, h, color| {
+                let a = color.a();
+                if a == 0 {
+                    return;
+                }
+                for dy in 0..h as i32 {
+                    for dx in 0..w as i32 {
+                        let px = gx + dx;
+                        let py = gy + dy;
+                        min_x = min_x.min(px);
+                        min_y = min_y.min(py);
+                        max_x = max_x.max(px);
+                        max_y = max_y.max(py);
+                        samples.push((px, py, a));
+                    }
+                }
+            },
+        );
+
+        if samples.is_empty() {
+            return RasterizedGlyph {
+                width: 0,
+                height: 0,
+                offset_x: 0,
+                offset_y: 0,
+                mask: Vec::new(),
+            };
+        }
+
+        let width = (max_x - min_x + 1) as u32;
+        let height = (max_y - min_y + 1) as u32;
+        let mut mask = vec![0u8; (width * height) as usize];
+        for (px, py, a) in samples {
+            let idx = ((py - min_y) as u32 * width + (px - min_x) as u32) as usize;
+            if a > mask[idx] {
+                mask[idx] = a;
+            }
+        }
+
+        RasterizedGlyph {
+            width,
+            height,
+            offset_x: min_x,
+            offset_y: min_y,
+            mask,
+        }
     }
 }
 

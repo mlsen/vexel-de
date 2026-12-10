@@ -13,14 +13,23 @@ pub struct DesktopApp {
 
 /// Scans standard XDG & NixOS `.desktop` directories once on startup.
 pub fn scan_desktop_apps() -> Vec<DesktopApp> {
-    let mut apps = vec![DesktopApp {
-        name: "Terminal (foot)".to_string(),
-        comment: "Schnelles Wayland Terminal (JetBrains Mono)".to_string(),
-        exec: "foot -f monospace:size=11".to_string(),
-        badge: ">_".to_string(),
-    }];
+    let mut apps = vec![
+        DesktopApp {
+            name: "VEXEL Terminal".to_string(),
+            comment: "Natives Rust-Terminal (Tabs, TrueColor, Scrollback)".to_string(),
+            exec: "vexel-term".to_string(),
+            badge: ">_".to_string(),
+        },
+        DesktopApp {
+            name: "Terminal (foot)".to_string(),
+            comment: "Fallback Wayland Terminal".to_string(),
+            exec: "foot -f monospace:size=11".to_string(),
+            badge: "FT".to_string(),
+        },
+    ];
 
     let mut seen_names: HashSet<String> = HashSet::new();
+    seen_names.insert("vexel terminal".to_string());
     seen_names.insert("terminal (foot)".to_string());
 
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -57,9 +66,9 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
         }
     }
 
-    // Keep Terminal pinned first, sort remaining alphabetically
-    if apps.len() > 1 {
-        apps[1..].sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    // Keep pinned terminals first, sort remaining alphabetically
+    if apps.len() > 2 {
+        apps[2..].sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     }
     apps
 }

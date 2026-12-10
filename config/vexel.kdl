@@ -19,9 +19,9 @@ keybinds {
     bind "Alt+Space" { toggle-launcher; }
     bind "Super+d" { toggle-start-menu; }
 
-    // Terminal starten
-    bind "Super+Return" { spawn "foot -f monospace:size=11"; }
-    bind "Alt+Return" { spawn "foot -f monospace:size=11"; }
+    // Natives VEXEL Terminal starten
+    bind "Super+Return" { spawn "vexel-term"; }
+    bind "Alt+Return" { spawn "vexel-term"; }
 
     // Aero-Snap (Windows-Stil + Alt-Fallback für Nested-Betrieb auf Mint)
     bind "Super+Left" { snap "left"; }

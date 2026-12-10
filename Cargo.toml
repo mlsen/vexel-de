@@ -6,6 +6,7 @@ members = [
   "crates/vexel-wm",
   "crates/vexel-shell",
   "crates/vexel-ctl",
+  "crates/vexel-term",
 ]
 
 [workspace.package]
@@ -38,4 +39,6 @@ opt-level = 3
 [profile.dev.package.swash]
 opt-level = 3
 [profile.dev.package.rustybuzz]
+opt-level = 3
+[profile.dev.package.vte]
 opt-level = 3
