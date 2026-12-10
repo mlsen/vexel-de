@@ -30,7 +30,7 @@ use smithay::{
     reexports::{
         calloop::EventLoop,
         drm::{
-            control::{connector, crtc, Device as ControlDevice, ModeTypeFlags},
+            control::{connector, crtc, Device as ControlDevice, Mode as DrmMode, ModeTypeFlags},
             Device as BasicDrmDevice,
         },
         input::Libinput,
@@ -50,7 +50,9 @@ type VexelDrmCompositor =
     DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
 
 struct DrmOutputSurface {
+    connector: connector::Handle,
     crtc: crtc::Handle,
+    current_drm_mode: DrmMode,
     output: Output,
     _global: GlobalId,
     compositor: VexelDrmCompositor,
@@ -59,8 +61,15 @@ struct DrmOutputSurface {
     bg_commit: CommitCounter,
     last_damage_gen: u64,
     last_full_redraw: Instant,
+    last_mode_poll: Instant,
     waiting_vblank: bool,
     last_queue: Instant,
+}
+
+fn parse_preferred_mode_env() -> Option<(u16, u16)> {
+    let raw = std::env::var("VEXEL_DRM_MODE").ok()?;
+    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
 fn is_virtual_drm_driver(driver: &str) -> bool {
@@ -225,6 +234,8 @@ pub fn run_drm_backend(
     let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
     let mut surfaces: Vec<DrmOutputSurface> = Vec::new();
 
+    let preferred_env_mode = parse_preferred_mode_env();
+
     for &conn_handle in res_handles.connectors() {
         let Ok(conn_info) = drm.get_connector(conn_handle, true) else {
             continue;
@@ -232,10 +243,14 @@ pub fn run_drm_backend(
         if conn_info.state() != connector::State::Connected {
             continue;
         }
-        let Some(&drm_mode) = conn_info
-            .modes()
-            .iter()
-            .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+        let Some(&drm_mode) = preferred_env_mode
+            .and_then(|(ew, eh)| conn_info.modes().iter().find(|m| m.size() == (ew, eh)))
+            .or_else(|| {
+                conn_info
+                    .modes()
+                    .iter()
+                    .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+            })
             .or_else(|| conn_info.modes().first())
         else {
             continue;
@@ -344,7 +359,9 @@ pub fn run_drm_backend(
 
         state.outputs.push(output.clone());
         surfaces.push(DrmOutputSurface {
+            connector: conn_handle,
             crtc: crtc_handle,
+            current_drm_mode: drm_mode,
             output,
             _global: global,
             compositor,
@@ -353,6 +370,7 @@ pub fn run_drm_backend(
             bg_commit: CommitCounter::default(),
             last_damage_gen: 0,
             last_full_redraw: Instant::now(),
+            last_mode_poll: Instant::now(),
             waiting_vblank: false,
             last_queue: Instant::now(),
         });
@@ -425,6 +443,64 @@ pub fn run_drm_backend(
                     warn!(output = %s.output.name(), error = %err, "DRM reset_state failed on resume");
                 }
                 s.waiting_vblank = false;
+            }
+        }
+
+        // Dynamic live mode resize for virtual GPUs (e.g. maximizing/resizing QEMU window!)
+        if is_virtual_drm {
+            let mut layout_changed = false;
+            for s in &mut surfaces {
+                if s.last_mode_poll.elapsed() < Duration::from_millis(350) {
+                    continue;
+                }
+                s.last_mode_poll = Instant::now();
+                let Ok(conn_info) = drm.get_connector(s.connector, true) else {
+                    continue;
+                };
+                let Some(&pref_mode) = conn_info
+                    .modes()
+                    .iter()
+                    .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+                else {
+                    continue;
+                };
+                if pref_mode.size() != s.current_drm_mode.size() {
+                    let (nw, nh) = pref_mode.size();
+                    if nw >= 640 && nh >= 480 {
+                        match s.compositor.use_mode(pref_mode) {
+                            Ok(()) => {
+                                let refresh = (pref_mode.vrefresh() as i32) * 1000;
+                                let out_mode = OutputMode {
+                                    size: (nw as i32, nh as i32).into(),
+                                    refresh: refresh.max(60_000),
+                                };
+                                s.current_drm_mode = pref_mode;
+                                s.phys_size = (nw as i32, nh as i32).into();
+                                s.output.change_current_state(Some(out_mode), None, None, None);
+                                s.output.set_preferred(out_mode);
+                                s.waiting_vblank = false;
+                                layout_changed = true;
+                                info!(
+                                    output = %s.output.name(),
+                                    width = nw,
+                                    height = nh,
+                                    "live-resized DRM output mode"
+                                );
+                            }
+                            Err(err) => {
+                                warn!(
+                                    output = %s.output.name(),
+                                    error = %err,
+                                    "failed to live-resize DRM output mode"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if layout_changed {
+                state.relayout_outputs();
+                state.mark_dirty();
             }
         }
 

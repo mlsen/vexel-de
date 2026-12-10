@@ -15,10 +15,11 @@
     graphics = true;
     diskSize = 8192;
     resolution = { x = 2560; y = 1440; };
-    # Use VirtIO-VGA at crisp 2560x1440 (rendered 1:1 on HiDPI host via GDK_SCALE=1 wrapper)
+    # Use VirtIO-VGA at crisp 2560x1440 with SDL (1:1 pixels, no GTK HiDPI double-zoom, live resize!)
     qemu.options = [
       "-vga none"
       "-device virtio-vga,xres=2560,yres=1440"
+      "-display sdl,show-cursor=off"
     ];
   };
 
@@ -34,7 +35,7 @@
   programs.bash.loginShellInit = ''
     if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
       echo "Starting VEXEL DE (DRM/KMS)..."
-      vexel-wm --scale 1.25 2>&1 | tee /tmp/vexel-wm.log
+      VEXEL_DRM_MODE=2560x1440 vexel-wm --scale 1.35 2>&1 | tee /tmp/vexel-wm.log
     fi
   '';
 
