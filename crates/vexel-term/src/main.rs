@@ -182,6 +182,7 @@ struct TermApp {
     clipboard_source: Option<CopyPasteSource>,
     clipboard_text: String,
     modifiers: Modifiers,
+    held_key: Option<(Keysym, Option<String>, Instant)>,
     selecting: bool,
     last_click: Option<(Instant, GridPos)>,
     last_serial: u32,
@@ -514,6 +515,7 @@ impl KeyboardHandler for TermApp {
         self.last_serial = serial;
         self.focused = false;
         self.modifiers = Modifiers::default();
+        self.held_key = None;
         self.dirty = true;
         self.draw(qh);
     }
@@ -625,10 +627,21 @@ impl KeyboardHandler for TermApp {
                 tab.send_bytes(&bytes);
                 self.dirty = true;
             }
+            self.held_key = Some((
+                event.keysym,
+                event.utf8,
+                Instant::now() + Duration::from_millis(240),
+            ));
         }
     }
 
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if let Some((sym, _, _)) = &self.held_key {
+            if *sym == event.keysym {
+                self.held_key = None;
+            }
+        }
+    }
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
         self.modifiers = modifiers;
@@ -976,6 +989,7 @@ fn main() {
         clipboard_source: None,
         clipboard_text: String::new(),
         modifiers: Modifiers::default(),
+        held_key: None,
         selecting: false,
         last_click: None,
         last_serial: 0,
@@ -999,6 +1013,30 @@ fn main() {
         if let Err(err) = event_queue.dispatch_pending(&mut app) {
             error!(error = %err, "Wayland dispatch error");
             break;
+        }
+
+        if let Some((sym, utf8, next_at)) = app.held_key.clone() {
+            let now = Instant::now();
+            if now >= next_at {
+                app.held_key = Some((sym, utf8.clone(), now + Duration::from_millis(35)));
+                let app_cursor = app
+                    .active_tab_ref()
+                    .map(|t| t.grid.app_cursor_keys)
+                    .unwrap_or(false);
+                if let Some(bytes) = encode_key(
+                    sym,
+                    utf8.as_deref(),
+                    app.modifiers.ctrl,
+                    app.modifiers.alt,
+                    app.modifiers.shift,
+                    app_cursor,
+                ) {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.send_bytes(&bytes);
+                        app.dirty = true;
+                    }
+                }
+            }
         }
 
         // Drain all open tab PTYs (non-blocking)
@@ -1049,7 +1087,8 @@ fn main() {
                 });
             }
 
-            let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };
+            let poll_ms = if app.held_key.is_some() { 15 } else { 50 };
+            let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {
                     break;

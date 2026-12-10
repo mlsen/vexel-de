@@ -262,6 +262,7 @@ struct FilesApp {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
+    held_nav: Option<(Keysym, Instant)>,
     last_pointer_pos: (f64, f64),
     last_click: Option<(Instant, usize, usize)>,
 }
@@ -672,6 +673,7 @@ impl KeyboardHandler for FilesApp {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
         self.modifiers = Modifiers::default();
+        self.held_nav = None;
     }
 
     fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
@@ -909,12 +911,26 @@ impl KeyboardHandler for FilesApp {
             _ => {}
         }
 
+        if matches!(
+            event.keysym,
+            Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down
+        ) && !ctrl && !alt
+        {
+            self.held_nav = Some((event.keysym, Instant::now() + Duration::from_millis(220)));
+        }
+
         if self.dirty {
             self.draw(qh);
         }
     }
 
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if let Some((sym, _)) = self.held_nav {
+            if sym == event.keysym {
+                self.held_nav = None;
+            }
+        }
+    }
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
         self.modifiers = modifiers;
@@ -1203,6 +1219,7 @@ fn main() {
         pointer: None,
         keyboard: None,
         modifiers: Modifiers::default(),
+        held_nav: None,
         last_pointer_pos: (0.0, 0.0),
         last_click: None,
     };
@@ -1219,6 +1236,30 @@ fn main() {
         if let Err(err) = event_queue.dispatch_pending(&mut app) {
             error!(error = %err, "Wayland dispatch error");
             break;
+        }
+
+        if let Some((sym, next_at)) = app.held_nav {
+            let now = Instant::now();
+            if now >= next_at && app.input_mode == InputMode::None {
+                app.held_nav = Some((sym, now + Duration::from_millis(40)));
+                let vis = app.renderer.visible_rows_per_pane;
+                let p = app.tab_mut().active_mut();
+                match sym {
+                    Keysym::Up => p.selected = p.selected.saturating_sub(1),
+                    Keysym::Down => {
+                        if p.selected + 1 < p.entries.len() {
+                            p.selected += 1;
+                        }
+                    }
+                    Keysym::Page_Up => p.selected = p.selected.saturating_sub(vis.max(4)),
+                    Keysym::Page_Down => {
+                        p.selected = (p.selected + vis.max(4)).min(p.entries.len().saturating_sub(1));
+                    }
+                    _ => {}
+                }
+                p.ensure_selected_visible(vis);
+                app.dirty = true;
+            }
         }
 
         if let Some(until) = app.status_msg_until {
@@ -1250,7 +1291,8 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ret = unsafe { libc::poll(&mut pfd, 1, 150) };
+            let poll_ms = if app.held_nav.is_some() { 15 } else { 150 };
+            let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {
                     break;

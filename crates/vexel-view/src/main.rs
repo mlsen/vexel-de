@@ -101,6 +101,8 @@ struct ViewApp {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
+    held_nav: Option<(Keysym, Instant, Instant)>,
+    zap_dir: isize,
     pointer_pos: (f64, f64),
     dragging: bool,
     drag_last_pos: (f64, f64),
@@ -185,15 +187,12 @@ impl ViewApp {
         if len <= 1 {
             return;
         }
-        let next_idx = (self.index + 1) % len;
-        let prev_idx = (self.index + len - 1) % len;
-        let next_path = self.images[next_idx].clone();
-        let prev_path = self.images[prev_idx].clone();
-        self.prefetcher.request_prefetch(&next_path);
-        self.prefetcher.request_prefetch(&prev_path);
-        if len > 3 {
-            let next2 = self.images[(self.index + 2) % len].clone();
-            self.prefetcher.request_prefetch(&next2);
+        let dir = if self.zap_dir < 0 { -1isize } else { 1isize };
+        let offsets: &[isize] = &[dir, dir * 2, dir * 3, -dir];
+        for &off in offsets {
+            let idx = ((self.index as isize + off).rem_euclid(len as isize)) as usize;
+            let p = self.images[idx].clone();
+            self.prefetcher.request_prefetch(&p);
         }
     }
 
@@ -244,9 +243,37 @@ impl ViewApp {
         if len <= 1 {
             return;
         }
+        self.zap_dir = if delta < 0 { -1 } else { 1 };
         let next = ((self.index as isize + delta).rem_euclid(len as isize)) as usize;
         self.index = next;
         self.load_current(false);
+    }
+
+    fn process_key_repeat(&mut self, qh: &QueueHandle<Self>) {
+        let Some((sym, next_at, _)) = self.held_nav else {
+            return;
+        };
+        let now = Instant::now();
+        if now < next_at {
+            return;
+        }
+        self.held_nav = Some((sym, now + Duration::from_millis(45), now));
+        match sym {
+            Keysym::Right | Keysym::space | Keysym::Page_Down => self.step_image(1),
+            Keysym::Left | Keysym::BackSpace | Keysym::Page_Up => self.step_image(-1),
+            Keysym::plus | Keysym::equal | Keysym::KP_Add => {
+                let (cx, cy) = (self.width as f64 * 0.5, self.height as f64 * 0.5);
+                self.zoom_at_cursor(1.15, cx, cy);
+            }
+            Keysym::minus | Keysym::KP_Subtract => {
+                let (cx, cy) = (self.width as f64 * 0.5, self.height as f64 * 0.5);
+                self.zoom_at_cursor(1.0 / 1.15, cx, cy);
+            }
+            _ => {}
+        }
+        if self.dirty {
+            self.draw(qh);
+        }
     }
 
     fn rotate_cw(&mut self) {
@@ -531,6 +558,7 @@ impl KeyboardHandler for ViewApp {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
         self.modifiers = Modifiers::default();
+        self.held_nav = None;
     }
 
     fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
@@ -590,12 +618,37 @@ impl KeyboardHandler for ViewApp {
             _ => {}
         }
 
+        let repeatable = matches!(
+            event.keysym,
+            Keysym::Right
+                | Keysym::Left
+                | Keysym::space
+                | Keysym::BackSpace
+                | Keysym::Page_Down
+                | Keysym::Page_Up
+                | Keysym::plus
+                | Keysym::equal
+                | Keysym::KP_Add
+                | Keysym::minus
+                | Keysym::KP_Subtract
+        );
+        if repeatable && !ctrl {
+            let now = Instant::now();
+            self.held_nav = Some((event.keysym, now + Duration::from_millis(200), now));
+        }
+
         if self.dirty {
             self.draw(qh);
         }
     }
 
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if let Some((sym, _, _)) = self.held_nav {
+            if sym == event.keysym {
+                self.held_nav = None;
+            }
+        }
+    }
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
         self.modifiers = modifiers;
@@ -822,7 +875,7 @@ fn main() {
         theme,
         images,
         index,
-        prefetcher: ImagePrefetcher::spawn(7),
+        prefetcher: ImagePrefetcher::spawn(16),
         current_img: None,
         loading: false,
         error_msg: None,
@@ -841,6 +894,8 @@ fn main() {
         pointer: None,
         keyboard: None,
         modifiers: Modifiers::default(),
+        held_nav: None,
+        zap_dir: 1,
         pointer_pos: (init_w as f64 * 0.5, init_h as f64 * 0.5),
         dragging: false,
         drag_last_pos: (0.0, 0.0),
@@ -867,6 +922,7 @@ fn main() {
         }
 
         app.drain_prefetcher();
+        app.process_key_repeat(&qh);
 
         if let Some(until) = app.status_until {
             if Instant::now() >= until {
@@ -897,7 +953,7 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let poll_ms = if app.loading { 16 } else { 100 };
+            let poll_ms = if app.held_nav.is_some() || app.loading { 14 } else { 100 };
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {
