@@ -7,6 +7,12 @@ ui {
     scale 1.25
 }
 
+// Optionale Per-Monitor-Skalierung (auf echten Monitoren nutzt VEXEL sonst Auto-DPI):
+// outputs {
+//     output "HDMIA-1" { scale 1.5; }
+//     output "DisplayPort-1" { scale 1.0; }
+// }
+
 keybinds {
     // Quick Launcher (Ulauncher-Stil) & Startmenü
     bind "Super+Space" { toggle-launcher; }
@@ -33,6 +39,11 @@ keybinds {
     bind "Super+1" { theme "slate-carbon"; }
     bind "Super+2" { theme "frosted-fluent"; }
     bind "Super+3" { theme "crisp-daylight"; }
+
+    // Live-Skalierung umschalten (100% / 125% / 150%)
+    bind "Super+8" { scale 1.0; }
+    bind "Super+9" { scale 1.25; }
+    bind "Super+0" { scale 1.5; }
 
     // Konfiguration & Theme neu laden
     bind "Super+Shift+r" { reload; }

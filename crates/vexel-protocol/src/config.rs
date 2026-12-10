@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -49,6 +50,8 @@ pub struct Keybind {
 pub struct VexelConfig {
     pub theme: String,
     pub ui_scale: Option<f32>,
+    #[serde(default)]
+    pub output_scales: HashMap<String, f32>,
     pub keybinds: Vec<Keybind>,
 }
 
@@ -57,6 +60,7 @@ impl Default for VexelConfig {
         Self {
             theme: "slate-carbon".to_string(),
             ui_scale: Some(1.15),
+            output_scales: HashMap::new(),
             keybinds: vec![
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
@@ -157,6 +161,44 @@ impl VexelConfig {
                             return Err(ConfigError::Invalid(format!("ui.scale {scale} out of range 0.5..=3.0")));
                         }
                         cfg.ui_scale = Some(scale);
+                    }
+                }
+            }
+        }
+
+        if let Some(outputs_node) = doc.get("outputs") {
+            if let Some(children) = outputs_node.children() {
+                for node in children.nodes() {
+                    if node.name().value() != "output" {
+                        continue;
+                    }
+                    let Some(name) = node
+                        .entries()
+                        .first()
+                        .and_then(|e| e.value().as_string())
+                    else {
+                        continue;
+                    };
+                    if let Some(out_children) = node.children() {
+                        if let Some(scale_node) = out_children.get("scale") {
+                            if let Some(v) = scale_node.entries().first().map(|e| e.value()) {
+                                let scale = v
+                                    .as_f64()
+                                    .map(|f| f as f32)
+                                    .or_else(|| v.as_i64().map(|i| i as f32))
+                                    .ok_or_else(|| {
+                                        ConfigError::Invalid(format!(
+                                            "output \"{name}\" scale must be a number"
+                                        ))
+                                    })?;
+                                if !(0.5..=3.0).contains(&scale) {
+                                    return Err(ConfigError::Invalid(format!(
+                                        "output \"{name}\" scale {scale} out of range 0.5..=3.0"
+                                    )));
+                                }
+                                cfg.output_scales.insert(name.to_string(), scale);
+                            }
+                        }
                     }
                 }
             }

@@ -14,11 +14,11 @@
     cores = 4;
     graphics = true;
     diskSize = 8192;
-    resolution = { x = 1600; y = 900; };
-    # Use VirtIO-VGA instead of legacy QEMU std/bochs-drm for crisp 1600x900 DRM/KMS
+    resolution = { x = 2560; y = 1440; };
+    # Use VirtIO-VGA at crisp 2560x1440 (rendered 1:1 on HiDPI host via GDK_SCALE=1 wrapper)
     qemu.options = [
       "-vga none"
-      "-device virtio-vga,xres=1600,yres=900"
+      "-device virtio-vga,xres=2560,yres=1440"
     ];
   };
 
@@ -34,7 +34,7 @@
   programs.bash.loginShellInit = ''
     if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
       echo "Starting VEXEL DE (DRM/KMS)..."
-      vexel-wm 2>&1 | tee /tmp/vexel-wm.log
+      vexel-wm --scale 1.25 2>&1 | tee /tmp/vexel-wm.log
     fi
   '';
 

@@ -171,9 +171,19 @@
         ];
       };
 
-      apps.x86_64-linux.vm = {
-        type = "app";
-        program = "${self.nixosConfigurations.vexel-vm.config.system.build.vm}/bin/run-vexel-vm-vm";
-      };
+      apps.x86_64-linux.vm =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          vmRunner = pkgs.writeShellScript "vexel-vm" ''
+            # Prevent HiDPI host GTK (e.g. Xft.dpi=192) from double-scaling the QEMU framebuffer!
+            export GDK_SCALE=1
+            export GDK_DPI_SCALE=1
+            exec ${self.nixosConfigurations.vexel-vm.config.system.build.vm}/bin/run-vexel-vm-vm "$@"
+          '';
+        in
+        {
+          type = "app";
+          program = "${vmRunner}";
+        };
     };
 }

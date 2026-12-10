@@ -86,9 +86,44 @@ fn find_drm_gpu(seat_name: &str) -> Result<PathBuf, String> {
     Err("no DRM GPU device found under /dev/dri".to_string())
 }
 
+fn recommend_output_scale(
+    conn_name: &str,
+    width_px: u16,
+    phys_w_mm: u32,
+    output_scales: &HashMap<String, f32>,
+    fallback_scale: f64,
+    cli_override: bool,
+) -> (f64, Option<f64>) {
+    let dpi = if phys_w_mm > 0 {
+        Some((width_px as f64) / (phys_w_mm as f64 / 25.4))
+    } else {
+        None
+    };
+
+    if cli_override {
+        return (fallback_scale.clamp(0.5, 3.0), dpi);
+    }
+
+    if let Some(&configured) = output_scales.get(conn_name) {
+        return ((configured as f64).clamp(0.5, 3.0), dpi);
+    }
+
+    // Auto-DPI scaling for real physical monitors with EDID dimensions:
+    // e.g. 28" 3840x2560 (164 DPI) -> 1.5x, 27" 2560x1440 (109 DPI) -> 1.0x, 14" 2880x1800 -> 2.25x
+    if let Some(d) = dpi {
+        if d >= 70.0 && d <= 400.0 {
+            let snapped = ((d / 108.0) * 4.0).round() / 4.0;
+            return (snapped.clamp(1.0, 2.5), Some(d));
+        }
+    }
+
+    (fallback_scale.clamp(0.5, 3.0), dpi)
+}
+
 pub fn run_drm_backend(
     event_loop: &mut EventLoop<'static, VexelState>,
     state: &mut VexelState,
+    cli_scale_override: bool,
 ) -> Result<(), String> {
     let (mut session, session_notifier) = LibSeatSession::new()
         .map_err(|e| format!("failed to open libseat session (are you on a TTY with logind/seatd?): {e}"))?;
@@ -255,10 +290,18 @@ pub fn run_drm_backend(
             size: (w as i32, h as i32).into(),
             refresh: refresh.max(60_000),
         };
+        let (out_scale, out_dpi) = recommend_output_scale(
+            &conn_name,
+            w,
+            phys_w,
+            &state.config.output_scales,
+            initial_scale,
+            cli_scale_override,
+        );
         output.change_current_state(
             Some(out_mode),
             Some(Transform::Normal),
-            Some(smithay::output::Scale::Fractional(initial_scale)),
+            Some(smithay::output::Scale::Fractional(out_scale)),
             Some((0, 0).into()),
         );
         output.set_preferred(out_mode);
@@ -292,6 +335,9 @@ pub fn run_drm_backend(
             output = %conn_name,
             width = w,
             height = h,
+            phys_mm = ?(phys_w, phys_h),
+            dpi = ?out_dpi.map(|d| d.round() as u32),
+            scale = out_scale,
             refresh_hz = drm_mode.vrefresh(),
             "initialized DRM/KMS output"
         );

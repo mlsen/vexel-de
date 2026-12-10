@@ -53,6 +53,10 @@ struct Cli {
     #[arg(long)]
     themes_dir: Option<PathBuf>,
 
+    /// Override UI & fractional output scale (e.g. --scale 1.0 or --scale 1.25)
+    #[arg(long)]
+    scale: Option<f32>,
+
     /// Do not auto-spawn vexel-shell taskbar on startup
     #[arg(long, default_value_t = false)]
     no_shell: bool,
@@ -141,7 +145,7 @@ fn main() {
     let config_path = resolve_config_path(cli.config);
     let themes_dir = resolve_themes_dir(cli.themes_dir);
 
-    let config = match &config_path {
+    let mut config = match &config_path {
         Some(path) => match VexelConfig::from_file(path) {
             Ok(cfg) => {
                 info!(path = %path.display(), binds = cfg.keybinds.len(), "loaded vexel.kdl");
@@ -154,6 +158,11 @@ fn main() {
         },
         None => VexelConfig::default(),
     };
+
+    let cli_scale_override = cli.scale.filter(|s| s.is_finite() && (0.5..=3.0).contains(s));
+    if let Some(scale) = cli_scale_override {
+        config.ui_scale = Some(scale);
+    }
 
     let active_theme_name = cli.theme.unwrap_or_else(|| config.theme.clone());
     let theme_path = themes_dir.join(format!("{active_theme_name}.toml"));
@@ -231,7 +240,9 @@ fn main() {
         BackendChoice::Winit | BackendChoice::Auto => {
             run_winit_backend(&mut event_loop, &mut state, cli.outputs.clamp(1, 3))
         }
-        BackendChoice::Drm => run_drm_backend(&mut event_loop, &mut state),
+        BackendChoice::Drm => {
+            run_drm_backend(&mut event_loop, &mut state, cli_scale_override.is_some())
+        }
     };
 
     if let Err(err) = res {
