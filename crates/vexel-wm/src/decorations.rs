@@ -281,17 +281,19 @@ pub fn push_window_chrome(
                 "VEXEL Window".to_string()
             };
 
-            let s_f32 = scale.x as f32;
-            let phys_w = ((layout.title_area.size.w as f32) * s_f32).round().max(1.0) as u32;
-            let phys_h = ((layout.title_area.size.h as f32) * s_f32).round().max(1.0) as u32;
+            // Render at 2x buffer_scale so Smithay maps the full buffer cleanly to exact logical
+            // title_area dimensions with crisp HiDPI supersampling at any fractional output scale!
+            const BUF_SCALE: i32 = 2;
+            let buf_w = (layout.title_area.size.w * BUF_SCALE).max(1) as u32;
+            let buf_h = (layout.title_area.size.h * BUF_SCALE).max(1) as u32;
 
             let cache_key = TitleCacheKey {
                 title: display_title.clone(),
-                width: phys_w as i32,
-                height: phys_h as i32,
+                width: layout.title_area.size.w,
+                height: layout.title_area.size.h,
                 focused: is_focused,
                 theme_id: state.theme.meta.id.clone(),
-                scale_milli: (s_f32 * 1000.0).round() as u32,
+                scale_milli: (BUF_SCALE as u32) * 1000,
             };
 
             let needs_rebuild = state
@@ -301,14 +303,15 @@ pub fn push_window_chrome(
                 .unwrap_or(true);
 
             if needs_rebuild {
-                if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+                if let Some(mut canvas) = Canvas::new(buf_w, buf_h) {
                     let fg_hex = if is_focused {
                         &state.theme.colors.text_primary
                     } else {
                         &state.theme.colors.text_secondary
                     };
                     let fg = Color::from_hex_or(fg_hex, Color::WHITE);
-                    let font_size = (state.theme.typography.base_size * 0.94 * s_f32).clamp(11.0, 36.0);
+                    let font_size =
+                        (state.theme.typography.base_size * 0.94 * BUF_SCALE as f32).clamp(16.0, 40.0);
                     let font_family = state.theme.typography.ui_font.clone();
 
                     state.text_engine.draw_text(
@@ -316,8 +319,8 @@ pub fn push_window_chrome(
                         &display_title,
                         0,
                         0,
-                        phys_w as i32,
-                        phys_h as i32,
+                        buf_w as i32,
+                        buf_h as i32,
                         TextStyle {
                             font_family: Some(&font_family),
                             monospace: false,
@@ -331,8 +334,8 @@ pub fn push_window_chrome(
                     let mem_buf = MemoryRenderBuffer::from_slice(
                         canvas.as_rgba_bytes(),
                         Fourcc::Abgr8888,
-                        (phys_w as i32, phys_h as i32),
-                        1,
+                        (buf_w as i32, buf_h as i32),
+                        BUF_SCALE,
                         Transform::Normal,
                         None,
                     );
@@ -353,7 +356,7 @@ pub fn push_window_chrome(
                     &cached.buffer,
                     None,
                     None,
-                    Some(layout.title_area.size),
+                    None,
                     Kind::Unspecified,
                 ) {
                     out.push(VexelRenderElement::Memory(elem));
