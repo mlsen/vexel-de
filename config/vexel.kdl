@@ -40,10 +40,11 @@ keybinds {
     bind "Super+2" { theme "frosted-fluent"; }
     bind "Super+3" { theme "crisp-daylight"; }
 
-    // Live-Skalierung umschalten (100% / 125% / 150%)
-    bind "Super+8" { scale 1.0; }
-    bind "Super+9" { scale 1.25; }
-    bind "Super+0" { scale 1.5; }
+    // Live-Skalierung umschalten (125% / 150% / 175% / 200%)
+    bind "Super+7" { scale 1.25; }
+    bind "Super+8" { scale 1.5; }
+    bind "Super+9" { scale 1.75; }
+    bind "Super+0" { scale 2.0; }
 
     // Konfiguration & Theme neu laden
     bind "Super+Shift+r" { reload; }

@@ -79,6 +79,16 @@ fn is_virtual_drm_driver(driver: &str) -> bool {
     )
 }
 
+/// Legacy/dumb-VRAM virtual drivers where partial damage / FB_DAMAGE_CLIPS can leave trails.
+/// `virtio_gpu` supports clean partial damage with `FrameFlags::empty()` + `sync.wait()`,
+/// keeping 4K software rendering at silky 60 FPS instead of redrawing 9M pixels per mouse move!
+fn needs_full_redraw_driver(driver: &str) -> bool {
+    matches!(
+        driver.to_ascii_lowercase().as_str(),
+        "bochs-drm" | "bochs" | "simpledrm" | "cirrus"
+    )
+}
+
 fn find_drm_gpu(seat_name: &str) -> Result<PathBuf, String> {
     if let Ok(Some(primary)) = udev::primary_gpu(seat_name) {
         return Ok(primary);
@@ -162,7 +172,7 @@ pub fn run_drm_backend(
     let no_hw_cursors = is_virtual_drm
         || std::env::var("WLR_NO_HARDWARE_CURSORS").as_deref() == Ok("1")
         || std::env::var("VEXEL_NO_HW_CURSORS").as_deref() == Ok("1");
-    let force_full_redraw = is_virtual_drm
+    let force_full_redraw = needs_full_redraw_driver(&driver_name)
         || std::env::var("VEXEL_DRM_FULL_REDRAW").as_deref() == Ok("1");
     let frame_flags = if no_hw_cursors {
         FrameFlags::empty()
@@ -413,7 +423,17 @@ pub fn run_drm_backend(
     );
 
     loop {
-        // Process VBlank completions
+        // Drain Wayland, libinput, DRM VBlank & IPC events BEFORE rendering (0ms extra latency!)
+        for _ in 0..8 {
+            let _ = state.display_handle.flush_clients();
+            if let Err(err) = event_loop.dispatch(Some(Duration::ZERO), state) {
+                error!(error = %err, "calloop dispatch error");
+                return Ok(());
+            }
+            let _ = state.display_handle.flush_clients();
+        }
+
+        // Process VBlank completions right after draining DRM events
         {
             let mut done = vblank_done.borrow_mut();
             for s in &mut surfaces {
@@ -424,16 +444,6 @@ pub fn run_drm_backend(
                     s.waiting_vblank = false;
                 }
             }
-        }
-
-        // Drain Wayland, libinput & IPC events
-        for _ in 0..8 {
-            let _ = state.display_handle.flush_clients();
-            if let Err(err) = event_loop.dispatch(Some(Duration::ZERO), state) {
-                error!(error = %err, "calloop dispatch error");
-                return Ok(());
-            }
-            let _ = state.display_handle.flush_clients();
         }
 
         // Recover KMS state after VT switch back

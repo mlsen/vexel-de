@@ -35,7 +35,7 @@
   programs.bash.loginShellInit = ''
     if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
       echo "Starting VEXEL DE (DRM/KMS)..."
-      VEXEL_DRM_MODE=2560x1440 vexel-wm --scale 1.35 2>&1 | tee /tmp/vexel-wm.log
+      VEXEL_DRM_MODE=2560x1440 vexel-wm --scale 1.75 2>&1 | tee /tmp/vexel-wm.log
     fi
   '';
 
