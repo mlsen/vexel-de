@@ -432,6 +432,28 @@ pub fn move_to_trash(path: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn open_with_default_app(path: &Path) {
+    let is_raster_img = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff"
+            )
+        })
+        .unwrap_or(false);
+
+    if is_raster_img {
+        let resolved = env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("vexel-view")))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("vexel-view"));
+        if Command::new(&resolved).arg(path).spawn().is_ok() {
+            return;
+        }
+    }
+
     let _ = Command::new("xdg-open").arg(path).spawn();
 }
 

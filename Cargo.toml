@@ -8,6 +8,7 @@ members = [
   "crates/vexel-ctl",
   "crates/vexel-term",
   "crates/vexel-files",
+  "crates/vexel-view",
 ]
 
 [workspace.package]
@@ -44,4 +45,12 @@ opt-level = 3
 [profile.dev.package.rustybuzz]
 opt-level = 3
 [profile.dev.package.vte]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.image-webp]
 opt-level = 3
