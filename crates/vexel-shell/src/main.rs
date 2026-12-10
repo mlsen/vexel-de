@@ -1,7 +1,10 @@
 mod apps;
 mod calc;
 mod ipc_client;
+mod notifications;
 mod overlay;
+mod quick_settings;
+mod system;
 mod taskbar;
 mod time;
 
@@ -44,7 +47,13 @@ use wayland_client::{
 };
 
 use crate::apps::{scan_desktop_apps, DesktopApp};
+use crate::notifications::{
+    start_notification_daemon, NotificationDaemonHandle, NotificationEvent, NotificationStore,
+    Urgency,
+};
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
+use crate::quick_settings::{QuickSettingsHit, QuickSettingsState, QS_HEIGHT, QS_WIDTH};
+use crate::system::{query_system_status, NetKind, SystemStatus};
 use crate::taskbar::{TaskbarHit, TaskbarState};
 use crate::time::local_clock_strings;
 
@@ -73,6 +82,25 @@ struct ActiveOverlay {
     state: OverlayState,
 }
 
+struct ActiveQuickSettings {
+    layer: LayerSurface,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    configured: bool,
+    dirty: bool,
+    state: QuickSettingsState,
+}
+
+struct ActiveToastStack {
+    layer: LayerSurface,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    configured: bool,
+    dirty: bool,
+}
+
 struct ShellApp {
     registry_state: RegistryState,
     compositor_state: CompositorState,
@@ -92,6 +120,14 @@ struct ShellApp {
 
     /// On-Demand Quick Launcher or Start Menu Overlay
     overlay: Option<ActiveOverlay>,
+    /// On-Demand Quick Settings & Notification Center Flyout (bottom-right)
+    quick_settings: Option<ActiveQuickSettings>,
+    /// Floating Desktop Notification Toasts (top-right, auto-created/destroyed on demand)
+    toast_stack: Option<ActiveToastStack>,
+    notifications: NotificationStore,
+    notify_daemon: NotificationDaemonHandle,
+    system_status: SystemStatus,
+
     apps: Vec<DesktopApp>,
 
     pointer: Option<wl_pointer::WlPointer>,
@@ -101,6 +137,7 @@ struct ShellApp {
     text_engine: TextEngine,
     last_ipc_poll: Instant,
     last_stats_poll: Instant,
+    last_sys_poll: Instant,
 }
 
 impl ShellApp {
@@ -141,6 +178,12 @@ impl ShellApp {
         );
         tb.wm_pss_kib = self.wm_pss_kib;
         tb.shell_pss_kib = self.shell_pss_kib;
+        tb.volume_pct = self.system_status.volume_pct;
+        tb.muted = self.system_status.muted;
+        tb.net_online = self.system_status.net_kind != NetKind::Offline;
+        tb.dnd = self.notifications.dnd;
+        tb.notification_count = self.notifications.items.len();
+        tb.quick_settings_open = self.quick_settings.is_some();
 
         info!(output = %output_name, primary = is_primary, height = bar_h, "created per-monitor taskbar");
 
@@ -190,6 +233,7 @@ impl ShellApp {
             }
         }
         self.close_overlay();
+        self.close_quick_settings();
         self.sync_from_wm();
 
         let state = OverlayState::new(kind, &self.apps, &self.all_windows);
@@ -253,6 +297,205 @@ impl ShellApp {
         }
     }
 
+    fn open_or_toggle_quick_settings(
+        &mut self,
+        target_output: Option<&wl_output::WlOutput>,
+        qh: &QueueHandle<Self>,
+    ) {
+        if self.quick_settings.is_some() {
+            self.close_quick_settings();
+            return;
+        }
+        self.close_overlay();
+        self.refresh_system_status();
+        self.sync_from_wm();
+
+        let bar_h = self.theme.geometry.taskbar_height.max(32);
+        let surface = self.compositor_state.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some("vexel-quick-settings"),
+            target_output,
+        );
+        layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
+        layer.set_margin(0, 10, (bar_h as i32) + 8, 0);
+        layer.set_size(QS_WIDTH, QS_HEIGHT);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.commit();
+
+        let pool = SlotPool::new((QS_WIDTH * QS_HEIGHT * 4 * 4) as usize, &self.shm)
+            .expect("failed to allocate quick settings wl_shm pool");
+
+        self.quick_settings = Some(ActiveQuickSettings {
+            layer,
+            pool,
+            width: QS_WIDTH,
+            height: QS_HEIGHT,
+            configured: false,
+            dirty: true,
+            state: QuickSettingsState::new(),
+        });
+        for bar in &mut self.bars {
+            bar.taskbar.quick_settings_open = true;
+            bar.dirty = true;
+        }
+    }
+
+    fn close_quick_settings(&mut self) {
+        if self.quick_settings.take().is_some() {
+            for bar in &mut self.bars {
+                bar.taskbar.quick_settings_open = false;
+                bar.dirty = true;
+            }
+        }
+    }
+
+    fn sync_taskbar_status_fields(&mut self) {
+        let net_online = self.system_status.net_kind != NetKind::Offline;
+        let count = self.notifications.items.len();
+        let dnd = self.notifications.dnd;
+        let vol = self.system_status.volume_pct;
+        let muted = self.system_status.muted;
+
+        for bar in &mut self.bars {
+            if bar.taskbar.volume_pct != vol
+                || bar.taskbar.muted != muted
+                || bar.taskbar.net_online != net_online
+                || bar.taskbar.dnd != dnd
+                || bar.taskbar.notification_count != count
+            {
+                bar.taskbar.volume_pct = vol;
+                bar.taskbar.muted = muted;
+                bar.taskbar.net_online = net_online;
+                bar.taskbar.dnd = dnd;
+                bar.taskbar.notification_count = count;
+                bar.dirty = true;
+            }
+        }
+    }
+
+    fn refresh_system_status(&mut self) {
+        let next = query_system_status();
+        if next != self.system_status {
+            self.system_status = next;
+            self.sync_taskbar_status_fields();
+            if let Some(qs) = &mut self.quick_settings {
+                qs.dirty = true;
+            }
+        }
+    }
+
+    fn sync_toast_surface(&mut self, qh: &QueueHandle<Self>) {
+        let desired = self.notifications.desired_toast_surface_size();
+        match desired {
+            None => {
+                self.toast_stack = None;
+            }
+            Some((w, h)) => {
+                let needs_recreate = match &self.toast_stack {
+                    None => true,
+                    Some(ts) => ts.width != w || ts.height != h,
+                };
+                if needs_recreate {
+                    self.toast_stack = None;
+                    let surface = self.compositor_state.create_surface(qh);
+                    let primary_out = self.bars.first().map(|b| b.wl_output.clone());
+                    let layer = self.layer_shell.create_layer_surface(
+                        qh,
+                        surface,
+                        Layer::Overlay,
+                        Some("vexel-notifications"),
+                        primary_out.as_ref(),
+                    );
+                    layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+                    layer.set_margin(12, 12, 0, 0);
+                    layer.set_size(w, h);
+                    layer.set_exclusive_zone(-1);
+                    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                    layer.commit();
+
+                    let pool = SlotPool::new((w * h * 4 * 4) as usize, &self.shm)
+                        .expect("failed to allocate toast wl_shm pool");
+
+                    self.toast_stack = Some(ActiveToastStack {
+                        layer,
+                        pool,
+                        width: w,
+                        height: h,
+                        configured: false,
+                        dirty: true,
+                    });
+                } else if let Some(ts) = &mut self.toast_stack {
+                    ts.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn push_local_notification(&mut self, app_name: &str, summary: &str, body: &str, qh: &QueueHandle<Self>) {
+        let id = self.notify_daemon.alloc_id();
+        self.notifications.push(
+            id,
+            0,
+            app_name.to_string(),
+            summary.to_string(),
+            body.to_string(),
+            Urgency::Normal,
+            5000,
+        );
+        self.sync_taskbar_status_fields();
+        if let Some(qs) = &mut self.quick_settings {
+            qs.dirty = true;
+        }
+        self.sync_toast_surface(qh);
+    }
+
+    fn drain_notifications(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(ref wake_rx) = self.notify_daemon.wake_rx {
+            let mut buf = [0u8; 32];
+            while wake_rx.recv(&mut buf).is_ok() {}
+        }
+        let mut changed = false;
+        while let Ok(evt) = self.notify_daemon.rx.try_recv() {
+            match evt {
+                NotificationEvent::Added {
+                    id,
+                    replaces_id,
+                    app_name,
+                    summary,
+                    body,
+                    urgency,
+                    timeout_ms,
+                } => {
+                    self.notifications
+                        .push(id, replaces_id, app_name, summary, body, urgency, timeout_ms);
+                    changed = true;
+                }
+                NotificationEvent::Closed { id } => {
+                    if self.notifications.close(id) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if self.notifications.expire_toasts() {
+            changed = true;
+        }
+        if changed {
+            self.sync_taskbar_status_fields();
+            if let Some(qs) = &mut self.quick_settings {
+                qs.dirty = true;
+            }
+            self.sync_toast_surface(qh);
+        } else if let Some(ts) = &mut self.toast_stack {
+            // Keep smooth countdown progress line updated while toasts are visible
+            ts.dirty = true;
+        }
+    }
+
     fn sync_from_wm(&mut self) {
         if let Some(windows) = ipc_client::list_windows() {
             if serde_json::to_string(&windows).ok() != serde_json::to_string(&self.all_windows).ok() {
@@ -285,6 +528,12 @@ impl ShellApp {
                 }
                 if let Some(ov) = &mut self.overlay {
                     ov.dirty = true;
+                }
+                if let Some(qs) = &mut self.quick_settings {
+                    qs.dirty = true;
+                }
+                if let Some(ts) = &mut self.toast_stack {
+                    ts.dirty = true;
                 }
             }
         }
@@ -402,6 +651,99 @@ impl ShellApp {
         ov.dirty = false;
     }
 
+    fn draw_quick_settings(&mut self, qh: &QueueHandle<Self>) {
+        let Some(qs) = &mut self.quick_settings else {
+            return;
+        };
+        if !qs.configured || qs.width == 0 || qs.height == 0 {
+            return;
+        }
+
+        let buf_scale: u32 = 2;
+        let phys_w = qs.width * buf_scale;
+        let phys_h = qs.height * buf_scale;
+        let stride = phys_w as i32 * 4;
+
+        let Ok((buffer, shm_canvas)) = qs.pool.create_buffer(
+            phys_w as i32,
+            phys_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) else {
+            warn!("failed to allocate wl_shm buffer for quick settings");
+            return;
+        };
+
+        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+            qs.state.render(
+                &mut canvas,
+                &mut self.text_engine,
+                &self.theme,
+                &self.system_status,
+                self.notifications.dnd,
+                &self.notifications.items,
+                buf_scale as f32,
+            );
+            canvas.write_wl_shm_argb8888(shm_canvas);
+        }
+
+        let surface = qs.layer.wl_surface();
+        surface.set_buffer_scale(buf_scale as i32);
+        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surface.frame(qh, surface.clone());
+        if let Err(err) = buffer.attach_to(surface) {
+            warn!(error = ?err, "failed to attach quick settings buffer");
+            return;
+        }
+        surface.commit();
+        qs.dirty = false;
+    }
+
+    fn draw_toast_stack(&mut self, qh: &QueueHandle<Self>) {
+        let Some(ts) = &mut self.toast_stack else {
+            return;
+        };
+        if !ts.configured || ts.width == 0 || ts.height == 0 {
+            return;
+        }
+
+        let buf_scale: u32 = 2;
+        let phys_w = ts.width * buf_scale;
+        let phys_h = ts.height * buf_scale;
+        let stride = phys_w as i32 * 4;
+
+        let Ok((buffer, shm_canvas)) = ts.pool.create_buffer(
+            phys_w as i32,
+            phys_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) else {
+            warn!("failed to allocate wl_shm buffer for toasts");
+            return;
+        };
+
+        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+            self.notifications.render_toasts(
+                &mut canvas,
+                &mut self.text_engine,
+                &self.theme,
+                buf_scale as f32,
+            );
+            canvas.write_wl_shm_argb8888(shm_canvas);
+        }
+
+        let surface = ts.layer.wl_surface();
+        surface.set_buffer_scale(buf_scale as i32);
+        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surface.frame(qh, surface.clone());
+        if let Err(err) = buffer.attach_to(surface) {
+            warn!(error = ?err, "failed to attach toast buffer");
+            return;
+        }
+        surface.commit();
+        ts.dirty = false;
+    }
+
     fn draw_dirty(&mut self, qh: &QueueHandle<Self>) {
         for idx in 0..self.bars.len() {
             if self.bars[idx].dirty {
@@ -410,6 +752,12 @@ impl ShellApp {
         }
         if self.overlay.as_ref().map(|o| o.dirty).unwrap_or(false) {
             self.draw_overlay(qh);
+        }
+        if self.quick_settings.as_ref().map(|q| q.dirty).unwrap_or(false) {
+            self.draw_quick_settings(qh);
+        }
+        if self.toast_stack.as_ref().map(|t| t.dirty).unwrap_or(false) {
+            self.draw_toast_stack(qh);
         }
     }
 
@@ -531,6 +879,20 @@ impl LayerShellHandler for ShellApp {
             if self.bars.is_empty() {
                 self.exit = true;
             }
+        } else if self
+            .quick_settings
+            .as_ref()
+            .map(|q| q.layer.wl_surface() == layer.wl_surface())
+            .unwrap_or(false)
+        {
+            self.close_quick_settings();
+        } else if self
+            .toast_stack
+            .as_ref()
+            .map(|t| t.layer.wl_surface() == layer.wl_surface())
+            .unwrap_or(false)
+        {
+            self.toast_stack = None;
         } else {
             self.close_overlay();
         }
@@ -570,6 +932,34 @@ impl LayerShellHandler for ShellApp {
                 ov.configured = true;
                 ov.dirty = true;
                 self.draw_overlay(qh);
+                return;
+            }
+        }
+        if let Some(qs) = &mut self.quick_settings {
+            if layer.wl_surface() == qs.layer.wl_surface() {
+                if configure.new_size.0 > 0 {
+                    qs.width = configure.new_size.0;
+                }
+                if configure.new_size.1 > 0 {
+                    qs.height = configure.new_size.1;
+                }
+                qs.configured = true;
+                qs.dirty = true;
+                self.draw_quick_settings(qh);
+                return;
+            }
+        }
+        if let Some(ts) = &mut self.toast_stack {
+            if layer.wl_surface() == ts.layer.wl_surface() {
+                if configure.new_size.0 > 0 {
+                    ts.width = configure.new_size.0;
+                }
+                if configure.new_size.1 > 0 {
+                    ts.height = configure.new_size.1;
+                }
+                ts.configured = true;
+                ts.dirty = true;
+                self.draw_toast_stack(qh);
             }
         }
     }
@@ -653,6 +1043,15 @@ impl KeyboardHandler for ShellApp {
             self.close_overlay();
             self.draw_dirty(qh);
         }
+        let is_qs = self
+            .quick_settings
+            .as_ref()
+            .map(|q| q.layer.wl_surface() == surface)
+            .unwrap_or(false);
+        if is_qs {
+            self.close_quick_settings();
+            self.draw_dirty(qh);
+        }
     }
 
     fn press_key(
@@ -663,6 +1062,13 @@ impl KeyboardHandler for ShellApp {
         _serial: u32,
         event: KeyEvent,
     ) {
+        if self.quick_settings.is_some() {
+            if event.keysym == Keysym::Escape {
+                self.close_quick_settings();
+                self.draw_dirty(qh);
+            }
+            return;
+        }
         if self.overlay.is_none() {
             return;
         }
@@ -756,6 +1162,164 @@ impl PointerHandler for ShellApp {
         events: &[PointerEvent],
     ) {
         for event in events {
+            let is_qs = self
+                .quick_settings
+                .as_ref()
+                .map(|q| q.layer.wl_surface() == &event.surface)
+                .unwrap_or(false);
+
+            if is_qs {
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        let dragging = self
+                            .quick_settings
+                            .as_ref()
+                            .map(|q| q.state.dragging_volume)
+                            .unwrap_or(false);
+                        if dragging {
+                            if let Some(pct) = self
+                                .quick_settings
+                                .as_ref()
+                                .and_then(|q| q.state.volume_pct_from_x(event.position.0))
+                            {
+                                if pct != self.system_status.volume_pct {
+                                    self.system_status.volume_pct = pct;
+                                    self.system_status.muted = false;
+                                    system::set_audio_volume(pct);
+                                    self.sync_taskbar_status_fields();
+                                    if let Some(qs) = &mut self.quick_settings {
+                                        qs.dirty = true;
+                                    }
+                                }
+                            }
+                        } else if let Some(qs) = &mut self.quick_settings {
+                            let next = qs.state.hit_test(event.position.0, event.position.1);
+                            if next != qs.state.hovered {
+                                qs.state.hovered = next;
+                                qs.dirty = true;
+                            }
+                        }
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if let Some(qs) = &mut self.quick_settings {
+                            qs.state.dragging_volume = false;
+                            if qs.state.hovered.is_some() {
+                                qs.state.hovered = None;
+                                qs.dirty = true;
+                            }
+                        }
+                    }
+                    PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                        if let Some(qs) = &mut self.quick_settings {
+                            qs.state.dragging_volume = false;
+                        }
+                    }
+                    PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                        let hit = self
+                            .quick_settings
+                            .as_ref()
+                            .and_then(|q| q.state.hit_test(event.position.0, event.position.1));
+                        match hit {
+                            Some(QuickSettingsHit::Close) => self.close_quick_settings(),
+                            Some(QuickSettingsHit::ToggleMute) => {
+                                system::toggle_audio_mute();
+                                self.system_status.muted = !self.system_status.muted;
+                                self.sync_taskbar_status_fields();
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
+                                }
+                            }
+                            Some(QuickSettingsHit::ToggleWifi) => {
+                                system::toggle_wifi(self.system_status.wifi_enabled);
+                                self.refresh_system_status();
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
+                                }
+                            }
+                            Some(QuickSettingsHit::ToggleDnd) => {
+                                self.notifications.dnd = !self.notifications.dnd;
+                                self.sync_taskbar_status_fields();
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
+                                }
+                            }
+                            Some(QuickSettingsHit::SendTestToast) => {
+                                self.push_local_notification(
+                                    "VEXEL DE",
+                                    "Benachrichtigung funktioniert!",
+                                    "D-Bus org.freedesktop.Notifications + Toast-Stack aktiv.",
+                                    qh,
+                                );
+                            }
+                            Some(QuickSettingsHit::VolumeSlider) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.dragging_volume = true;
+                                }
+                                if let Some(pct) = self
+                                    .quick_settings
+                                    .as_ref()
+                                    .and_then(|q| q.state.volume_pct_from_x(event.position.0))
+                                {
+                                    self.system_status.volume_pct = pct;
+                                    self.system_status.muted = false;
+                                    system::set_audio_volume(pct);
+                                    self.sync_taskbar_status_fields();
+                                    if let Some(qs) = &mut self.quick_settings {
+                                        qs.dirty = true;
+                                    }
+                                }
+                            }
+                            Some(QuickSettingsHit::SetScale(pct)) => {
+                                ipc_client::set_scale((pct as f32) / 100.0);
+                                self.sync_from_wm();
+                            }
+                            Some(QuickSettingsHit::SetTheme(id)) => {
+                                ipc_client::set_theme(id);
+                                self.sync_from_wm();
+                            }
+                            Some(QuickSettingsHit::ClearNotifications) => {
+                                self.notifications.clear_all();
+                                self.sync_taskbar_status_fields();
+                                self.sync_toast_surface(qh);
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
+                                }
+                            }
+                            Some(QuickSettingsHit::DismissNotification(id)) => {
+                                self.notifications.close(id);
+                                self.sync_taskbar_status_fields();
+                                self.sync_toast_surface(qh);
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            let is_toast = self
+                .toast_stack
+                .as_ref()
+                .map(|t| t.layer.wl_surface() == &event.surface)
+                .unwrap_or(false);
+
+            if is_toast {
+                if let PointerEventKind::Press { button: BTN_LEFT, .. } = event.kind {
+                    if let Some(id) = self
+                        .notifications
+                        .hit_test_toast(event.position.0, event.position.1)
+                    {
+                        self.notifications.dismiss_toast(id);
+                        self.sync_toast_surface(qh);
+                    }
+                }
+                continue;
+            }
+
             let is_overlay = self
                 .overlay
                 .as_ref()
@@ -858,13 +1422,18 @@ impl PointerHandler for ShellApp {
                                     qh,
                                 );
                             }
+                            (Some(TaskbarHit::QuickSettingsBtn), BTN_LEFT) => {
+                                self.open_or_toggle_quick_settings(Some(&bar_out), qh);
+                            }
                             (Some(TaskbarHit::ShowDesktop), BTN_LEFT) => {
                                 self.close_overlay();
+                                self.close_quick_settings();
                                 ipc_client::show_desktop();
                                 self.sync_from_wm();
                             }
                             _ => {
                                 self.close_overlay();
+                                self.close_quick_settings();
                             }
                         }
                     }
@@ -927,10 +1496,21 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
                 let reader = BufReader::new(stream);
                 for line in reader.lines().map_while(Result::ok) {
-                    match line.trim() {
-                        "toggle_launcher" => app.open_or_toggle_overlay(OverlayKind::Launcher, None, qh),
-                        "toggle_start" => app.open_or_toggle_overlay(OverlayKind::StartMenu, None, qh),
-                        _ => {}
+                    let trimmed = line.trim();
+                    if trimmed == "toggle_launcher" {
+                        app.open_or_toggle_overlay(OverlayKind::Launcher, None, qh);
+                    } else if trimmed == "toggle_start" {
+                        app.open_or_toggle_overlay(OverlayKind::StartMenu, None, qh);
+                    } else if trimmed == "toggle_quick_settings" {
+                        app.open_or_toggle_quick_settings(None, qh);
+                    } else if let Some(rest) = trimmed.strip_prefix("notify ") {
+                        let (title, body) = rest
+                            .split_once('|')
+                            .map(|(t, b)| (t.trim(), b.trim()))
+                            .unwrap_or((rest.trim(), ""));
+                        if !title.is_empty() {
+                            app.push_local_notification("VEXEL", title, body, qh);
+                        }
                     }
                 }
                 app.draw_dirty(qh);
@@ -967,6 +1547,8 @@ fn main() {
     let (clock_time, clock_date) = local_clock_strings();
     let apps = scan_desktop_apps();
     let ctrl_socket = bind_shell_control_socket();
+    let notify_daemon = start_notification_daemon();
+    let system_status = query_system_status();
 
     let mut app = ShellApp {
         registry_state: RegistryState::new(&globals),
@@ -983,6 +1565,11 @@ fn main() {
         clock_time,
         clock_date,
         overlay: None,
+        quick_settings: None,
+        toast_stack: None,
+        notifications: NotificationStore::new(),
+        notify_daemon,
+        system_status,
         apps,
         pointer: None,
         keyboard: None,
@@ -990,6 +1577,7 @@ fn main() {
         text_engine: TextEngine::new(),
         last_ipc_poll: Instant::now() - Duration::from_secs(1),
         last_stats_poll: Instant::now() - Duration::from_secs(2),
+        last_sys_poll: Instant::now(),
     };
 
     // Initial roundtrip discovers all connected wl_outputs and creates one taskbar per monitor
@@ -1014,11 +1602,17 @@ fn main() {
             drain_control_socket(listener, &mut app, &qh);
         }
 
+        app.drain_notifications(&qh);
+
         if app.last_ipc_poll.elapsed() >= Duration::from_millis(180) {
             app.last_ipc_poll = Instant::now();
             app.sync_from_wm();
-            app.draw_dirty(&qh);
         }
+        if app.last_sys_poll.elapsed() >= Duration::from_secs(2) {
+            app.last_sys_poll = Instant::now();
+            app.refresh_system_status();
+        }
+        app.draw_dirty(&qh);
 
         if conn.flush().is_err() {
             break;
@@ -1037,7 +1631,15 @@ fn main() {
                     revents: 0,
                 });
             }
-            let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 150) };
+            if let Some(ref wake_rx) = app.notify_daemon.wake_rx {
+                fds.push(libc::pollfd {
+                    fd: wake_rx.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            let poll_ms = if app.toast_stack.is_some() { 80 } else { 150 };
+            let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {
                     break;

@@ -50,6 +50,8 @@
   environment.systemPackages = with pkgs; [
     foot
     wayland-utils
+    libnotify
+    wireplumber
     htop
     git
     file

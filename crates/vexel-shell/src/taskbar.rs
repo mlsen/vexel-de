@@ -22,6 +22,7 @@ pub enum TaskbarHit {
     StartBtn,
     LauncherBtn,
     TaskBtn(u64),
+    QuickSettingsBtn,
     ShowDesktop,
 }
 
@@ -35,6 +36,12 @@ pub struct TaskbarState {
     pub hovered: Option<TaskbarHit>,
     pub start_open: bool,
     pub launcher_open: bool,
+    pub quick_settings_open: bool,
+    pub volume_pct: u8,
+    pub muted: bool,
+    pub net_online: bool,
+    pub dnd: bool,
+    pub notification_count: usize,
     pub show_telemetry: bool,
     pub hit_zones: Vec<(HitRect, TaskbarHit)>,
     pub render_scale: f32,
@@ -52,6 +59,12 @@ impl TaskbarState {
             hovered: None,
             start_open: false,
             launcher_open: false,
+            quick_settings_open: false,
+            volume_pct: 65,
+            muted: false,
+            net_online: true,
+            dnd: false,
+            notification_count: 0,
             show_telemetry,
             hit_zones: Vec::new(),
             render_scale: 2.0,
@@ -169,7 +182,114 @@ impl TaskbarState {
         let sep_r_x = clock_x - gap;
         canvas.fill_rect(sep_r_x as f32, (item_y + 4) as f32, 1.0, (item_h - 8).max(6) as f32, border);
 
-        // Live PSS Telemetry pill ("DE 36M (WM 26 · SH 10)")
+        // Quick Settings Cluster Pill (Audio · Network · DND / Notification Badge)
+        let vol_lbl = if self.muted {
+            "MUTE".to_string()
+        } else {
+            format!("VOL {}%", self.volume_pct)
+        };
+        let net_lbl = if self.net_online { "NET" } else { "OFF" };
+        let qs_txt = if self.dnd {
+            format!("{vol_lbl}  ·  {net_lbl}  ·  DND")
+        } else {
+            format!("{vol_lbl}  ·  {net_lbl}")
+        };
+        let qs_style = TextStyle {
+            font_family: Some(&mono_font),
+            monospace: true,
+            size: (small_size * 0.94).max(9.5),
+            bold: self.quick_settings_open,
+            color: if self.quick_settings_open { accent } else { text_pri },
+            align: TextAlign::Left,
+        };
+        let badge_extra = if self.notification_count > 0 {
+            (24.0 * s).round() as i32
+        } else {
+            0
+        };
+        let qs_txt_w = text.measure_width(&qs_txt, qs_style).ceil() as i32;
+        let qs_w = (qs_txt_w + (18.0 * s).round() as i32 + badge_extra).max((88.0 * s).round() as i32);
+        let qs_rect = HitRect {
+            x: sep_r_x - gap - qs_w,
+            y: item_y,
+            w: qs_w,
+            h: item_h,
+        };
+        if self.quick_settings_open {
+            canvas.fill_rounded_rect(
+                qs_rect.x as f32,
+                qs_rect.y as f32,
+                qs_rect.w as f32,
+                qs_rect.h as f32,
+                radius,
+                accent_soft,
+            );
+            canvas.stroke_rounded_rect(
+                qs_rect.x as f32,
+                qs_rect.y as f32,
+                qs_rect.w as f32,
+                qs_rect.h as f32,
+                radius,
+                (1.0 * s).max(1.0),
+                accent,
+            );
+        } else if self.hovered == Some(TaskbarHit::QuickSettingsBtn) {
+            canvas.fill_rounded_rect(
+                qs_rect.x as f32,
+                qs_rect.y as f32,
+                qs_rect.w as f32,
+                qs_rect.h as f32,
+                radius,
+                hover_col,
+            );
+        }
+        text.draw_text(
+            canvas,
+            &qs_txt,
+            qs_rect.x + (9.0 * s).round() as i32,
+            qs_rect.y,
+            qs_txt_w + (6.0 * s).round() as i32,
+            qs_rect.h,
+            qs_style,
+        );
+        if self.notification_count > 0 {
+            let b_sz = (18.0 * s).round() as i32;
+            let bx = qs_rect.x + qs_rect.w - b_sz - (6.0 * s).round() as i32;
+            let by = qs_rect.y + (qs_rect.h - b_sz) / 2;
+            canvas.fill_rounded_rect(
+                bx as f32,
+                by as f32,
+                b_sz as f32,
+                b_sz as f32,
+                (b_sz as f32) * 0.5,
+                accent,
+            );
+            let cnt_str = if self.notification_count > 9 {
+                "9+".to_string()
+            } else {
+                self.notification_count.to_string()
+            };
+            let accent_txt = Color::from_hex_or(&self.theme.colors.accent_text, Color::WHITE);
+            text.draw_text(
+                canvas,
+                &cnt_str,
+                bx,
+                by,
+                b_sz,
+                b_sz,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: (small_size * 0.80).max(8.5),
+                    bold: true,
+                    color: accent_txt,
+                    align: TextAlign::Center,
+                },
+            );
+        }
+        self.hit_zones.push((qs_rect, TaskbarHit::QuickSettingsBtn));
+
+        // Live PSS Telemetry pill ("DE 36M  WM 26M  SH 10M")
         let wm_mib = (self.wm_pss_kib + 512) / 1024;
         let sh_mib = (self.shell_pss_kib + 512) / 1024;
         let total_mib = wm_mib + sh_mib;
@@ -183,12 +303,12 @@ impl TaskbarState {
             align: TextAlign::Right,
         };
         let tele_w = (text.measure_width(&telemetry_txt, tele_style).ceil() as i32 + (14.0 * s) as i32).max(90);
-        let right_boundary = if self.show_telemetry && w > (640.0 * s) as i32 {
-            let tele_x = sep_r_x - gap - tele_w;
+        let right_boundary = if self.show_telemetry && w > (760.0 * s) as i32 {
+            let tele_x = qs_rect.x - gap - tele_w;
             text.draw_text(canvas, &telemetry_txt, tele_x, item_y, tele_w, item_h, tele_style);
             tele_x - gap
         } else {
-            sep_r_x - gap
+            qs_rect.x - gap
         };
 
         // -----------------------------------------------------------------

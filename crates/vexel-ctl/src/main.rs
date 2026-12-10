@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use vexel_protocol::ipc::default_socket_path;
+use vexel_protocol::ipc::{default_shell_socket_path, default_socket_path};
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, SnapZone};
 
 #[derive(Debug, Parser)]
@@ -35,6 +35,16 @@ enum Command {
         #[command(subcommand)]
         action: WindowAction,
     },
+    /// Send a desktop notification toast directly to vexel-shell
+    Notify {
+        /// Notification title / summary
+        title: String,
+        /// Optional notification body text
+        #[arg(default_value = "")]
+        body: String,
+    },
+    /// Toggle the Quick Settings & Notification Center flyout
+    QuickSettings,
 }
 
 #[derive(Debug, Subcommand)]
@@ -109,8 +119,41 @@ fn send_request(method: IpcMethod) -> Result<IpcResponse, String> {
     serde_json::from_str::<IpcResponse>(&line).map_err(|e| format!("invalid response: {e}"))
 }
 
+fn send_shell_command(cmd: &str) -> Result<(), String> {
+    let socket = default_shell_socket_path();
+    let mut stream = UnixStream::connect(&socket)
+        .map_err(|e| format!("could not connect to {} ({e}) — is vexel-shell running?", socket.display()))?;
+    writeln!(stream, "{cmd}").map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())
+}
+
 fn main() {
     let cli = Cli::parse();
+
+    match cli.command {
+        Command::Notify { title, body } => {
+            let clean_title = title.replace(['\n', '\r', '|'], " ");
+            let clean_body = body.replace(['\n', '\r'], " ");
+            let cmd = if clean_body.is_empty() {
+                format!("notify {clean_title}")
+            } else {
+                format!("notify {clean_title} | {clean_body}")
+            };
+            if let Err(msg) = send_shell_command(&cmd) {
+                eprintln!("Error: {msg}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Command::QuickSettings => {
+            if let Err(msg) = send_shell_command("toggle_quick_settings") {
+                eprintln!("Error: {msg}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
 
     let method = match cli.command {
         Command::Ping => IpcMethod::Ping,
@@ -131,6 +174,7 @@ fn main() {
             WindowAction::Close { id } => IpcMethod::CloseWindow { id },
             WindowAction::Snap { zone } => IpcMethod::SnapFocused { zone: zone.into() },
         },
+        Command::Notify { .. } | Command::QuickSettings => unreachable!(),
     };
 
     match send_request(method) {

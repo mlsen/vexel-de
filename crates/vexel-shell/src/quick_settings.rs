@@ -1,0 +1,684 @@
+use vexel_protocol::{Appearance, Theme};
+use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+
+use crate::notifications::{NotificationItem, Urgency};
+use crate::system::{NetKind, SystemStatus};
+use crate::taskbar::HitRect;
+
+pub const QS_WIDTH: u32 = 368;
+pub const QS_HEIGHT: u32 = 492;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuickSettingsHit {
+    Close,
+    ToggleMute,
+    ToggleWifi,
+    ToggleDnd,
+    SendTestToast,
+    VolumeSlider,
+    SetScale(u32), // scale * 100 (e.g. 125 -> 1.25)
+    SetTheme(&'static str),
+    ClearNotifications,
+    DismissNotification(u32),
+}
+
+pub struct QuickSettingsState {
+    pub hovered: Option<QuickSettingsHit>,
+    pub dragging_volume: bool,
+    pub slider_rect: Option<HitRect>,
+    pub hit_zones: Vec<(HitRect, QuickSettingsHit)>,
+    pub render_scale: f32,
+}
+
+impl QuickSettingsState {
+    pub fn new() -> Self {
+        Self {
+            hovered: None,
+            dragging_volume: false,
+            slider_rect: None,
+            hit_zones: Vec::new(),
+            render_scale: 2.0,
+        }
+    }
+
+    pub fn hit_test(&self, px: f64, py: f64) -> Option<QuickSettingsHit> {
+        let s = self.render_scale as f64;
+        for (rect, hit) in &self.hit_zones {
+            if rect.contains(px * s, py * s) {
+                return Some(hit.clone());
+            }
+        }
+        None
+    }
+
+    pub fn volume_pct_from_x(&self, px: f64) -> Option<u8> {
+        let rect = self.slider_rect?;
+        let sx = px * (self.render_scale as f64);
+        let frac = ((sx - rect.x as f64) / (rect.w.max(1) as f64)).clamp(0.0, 1.0);
+        Some((frac * 100.0).round() as u8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        theme: &Theme,
+        sys: &SystemStatus,
+        dnd: bool,
+        notifications: &[NotificationItem],
+        buf_scale: f32,
+    ) {
+        self.hit_zones.clear();
+        self.slider_rect = None;
+        self.render_scale = buf_scale;
+
+        let w = canvas.width() as i32;
+        let h = canvas.height() as i32;
+        let s = buf_scale.clamp(1.0, 3.0);
+
+        let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 252));
+        let card = Color::from_hex_or(&theme.colors.titlebar, Color::rgba(20, 23, 31, 255));
+        let border = Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255));
+        let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
+        let accent_txt = Color::from_hex_or(&theme.colors.accent_text, Color::WHITE);
+        let err = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
+        let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
+        let text_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
+
+        let hover_bg = if theme.meta.appearance == Appearance::Light {
+            Color::rgba(15, 23, 42, 16)
+        } else {
+            Color::rgba(255, 255, 255, 18)
+        };
+        let panel_bg = bg.with_alpha(248);
+
+        let ui_font = theme.typography.ui_font.clone();
+        let mono_font = theme.typography.mono_font.clone();
+        let title_sz = (theme.typography.base_size * s * 1.02).clamp(12.0, 42.0);
+        let body_sz = (theme.typography.base_size * s * 0.90).clamp(11.0, 36.0);
+        let small_sz = (theme.typography.base_size * s * 0.78).clamp(9.5, 32.0);
+
+        let radius = (theme.geometry.popover_radius.max(6) as f32) * s;
+        let tile_r = (5.0 * s).clamp(4.0, 10.0);
+        let pad = (14.0 * s).round() as i32;
+        let gap = (8.0 * s).round() as i32;
+
+        // Outer shell card
+        canvas.clear(Color::TRANSPARENT);
+        canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, panel_bg);
+        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.0 * s).max(1.0), border);
+
+        let mut y = pad;
+
+        // 1. Header
+        let hdr_h = (24.0 * s).round() as i32;
+        text.draw_text(
+            canvas,
+            "Quick Settings",
+            pad,
+            y,
+            w - pad * 2 - (28.0 * s).round() as i32,
+            hdr_h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: title_sz,
+                bold: true,
+                color: text_pri,
+                align: TextAlign::Left,
+            },
+        );
+        let close_rect = HitRect {
+            x: w - pad - (24.0 * s).round() as i32,
+            y,
+            w: (24.0 * s).round() as i32,
+            h: hdr_h,
+        };
+        if self.hovered == Some(QuickSettingsHit::Close) {
+            canvas.fill_rounded_rect(
+                close_rect.x as f32,
+                close_rect.y as f32,
+                close_rect.w as f32,
+                close_rect.h as f32,
+                tile_r,
+                hover_bg,
+            );
+        }
+        text.draw_text(
+            canvas,
+            "×",
+            close_rect.x,
+            close_rect.y,
+            close_rect.w,
+            close_rect.h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: title_sz,
+                bold: false,
+                color: text_sec,
+                align: TextAlign::Center,
+            },
+        );
+        self.hit_zones.push((close_rect, QuickSettingsHit::Close));
+        y += hdr_h + (10.0 * s).round() as i32;
+
+        // 2. 2x2 Quick Toggle Tiles
+        let inner_w = w - pad * 2;
+        let tile_w = (inner_w - gap) / 2;
+        let tile_h = (52.0 * s).round() as i32;
+
+        let audio_sub = if sys.muted {
+            "Stumm".to_string()
+        } else {
+            format!("{}% aktiv", sys.volume_pct)
+        };
+        let net_title = match sys.net_kind {
+            NetKind::Wifi => "WLAN",
+            NetKind::Ethernet => "Ethernet",
+            NetKind::Offline => "Netzwerk",
+        };
+        let tiles: [(QuickSettingsHit, &str, String, bool); 4] = [
+            (
+                QuickSettingsHit::ToggleMute,
+                "Audio",
+                audio_sub,
+                !sys.muted,
+            ),
+            (
+                QuickSettingsHit::ToggleWifi,
+                net_title,
+                sys.net_label.clone(),
+                sys.net_kind != NetKind::Offline,
+            ),
+            (
+                QuickSettingsHit::ToggleDnd,
+                "Nicht stören",
+                if dnd { "Toasts stumm".into() } else { "Benachr. an".into() },
+                dnd,
+            ),
+            (
+                QuickSettingsHit::SendTestToast,
+                "Test-Toast",
+                "Benachr. testen".into(),
+                false,
+            ),
+        ];
+
+        for (idx, (hit, label, sub, active)) in tiles.into_iter().enumerate() {
+            let col = (idx % 2) as i32;
+            let row = (idx / 2) as i32;
+            let rect = HitRect {
+                x: pad + col * (tile_w + gap),
+                y: y + row * (tile_h + gap),
+                w: tile_w,
+                h: tile_h,
+            };
+            let hovered = self.hovered.as_ref() == Some(&hit);
+            let tile_bg = if active {
+                if hovered { accent.with_alpha(230) } else { accent }
+            } else if hovered {
+                hover_bg
+            } else {
+                card
+            };
+            let fg_pri = if active { accent_txt } else { text_pri };
+            let fg_sec = if active { accent_txt.with_alpha(210) } else { text_sec };
+
+            canvas.fill_rounded_rect(
+                rect.x as f32,
+                rect.y as f32,
+                rect.w as f32,
+                rect.h as f32,
+                tile_r,
+                tile_bg,
+            );
+            if !active {
+                canvas.stroke_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    tile_r,
+                    (1.0 * s).max(1.0),
+                    border,
+                );
+            }
+
+            let tpad = (10.0 * s).round() as i32;
+            text.draw_text(
+                canvas,
+                label,
+                rect.x + tpad,
+                rect.y + (7.0 * s).round() as i32,
+                rect.w - tpad * 2,
+                (20.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: body_sz,
+                    bold: true,
+                    color: fg_pri,
+                    align: TextAlign::Left,
+                },
+            );
+            text.draw_text(
+                canvas,
+                &sub,
+                rect.x + tpad,
+                rect.y + (27.0 * s).round() as i32,
+                rect.w - tpad * 2,
+                (18.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: false,
+                    color: fg_sec,
+                    align: TextAlign::Left,
+                },
+            );
+            self.hit_zones.push((rect, hit));
+        }
+
+        y += tile_h * 2 + gap + (12.0 * s).round() as i32;
+
+        // 3. Volume Slider
+        let vol_lbl_h = (18.0 * s).round() as i32;
+        text.draw_text(
+            canvas,
+            "Lautstärke",
+            pad,
+            y,
+            inner_w / 2,
+            vol_lbl_h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: small_sz,
+                bold: true,
+                color: text_sec,
+                align: TextAlign::Left,
+            },
+        );
+        let vol_val = if sys.muted {
+            format!("Stumm ({}%)", sys.volume_pct)
+        } else {
+            format!("{}%", sys.volume_pct)
+        };
+        text.draw_text(
+            canvas,
+            &vol_val,
+            pad + inner_w / 2,
+            y,
+            inner_w / 2,
+            vol_lbl_h,
+            TextStyle {
+                font_family: Some(&mono_font),
+                monospace: true,
+                size: small_sz,
+                bold: true,
+                color: text_pri,
+                align: TextAlign::Right,
+            },
+        );
+        y += vol_lbl_h + (6.0 * s).round() as i32;
+
+        let slider_hit_h = (20.0 * s).round() as i32;
+        let slider_rect = HitRect {
+            x: pad,
+            y,
+            w: inner_w,
+            h: slider_hit_h,
+        };
+        let track_h = (6.0 * s).round();
+        let track_y = y as f32 + (slider_hit_h as f32 - track_h) * 0.5;
+        canvas.fill_rounded_rect(
+            slider_rect.x as f32,
+            track_y,
+            slider_rect.w as f32,
+            track_h,
+            track_h * 0.5,
+            border,
+        );
+        let frac = (sys.volume_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let fill_w = (slider_rect.w as f32 * frac).max(track_h);
+        let track_col = if sys.muted { text_mut } else { accent };
+        canvas.fill_rounded_rect(
+            slider_rect.x as f32,
+            track_y,
+            fill_w,
+            track_h,
+            track_h * 0.5,
+            track_col,
+        );
+        let knob_d = (14.0 * s).round();
+        let knob_x = (slider_rect.x as f32 + slider_rect.w as f32 * frac - knob_d * 0.5)
+            .clamp(slider_rect.x as f32, (slider_rect.x + slider_rect.w) as f32 - knob_d);
+        let knob_y = y as f32 + (slider_hit_h as f32 - knob_d) * 0.5;
+        canvas.fill_rounded_rect(knob_x, knob_y, knob_d, knob_d, knob_d * 0.5, accent_txt);
+        canvas.stroke_rounded_rect(knob_x, knob_y, knob_d, knob_d, knob_d * 0.5, (1.5 * s).max(1.0), track_col);
+
+        self.slider_rect = Some(slider_rect);
+        self.hit_zones.push((slider_rect, QuickSettingsHit::VolumeSlider));
+        y += slider_hit_h + (12.0 * s).round() as i32;
+
+        // 4. Live UI Scale Pills
+        text.draw_text(
+            canvas,
+            "Skalierung",
+            pad,
+            y,
+            inner_w,
+            vol_lbl_h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: small_sz,
+                bold: true,
+                color: text_sec,
+                align: TextAlign::Left,
+            },
+        );
+        y += vol_lbl_h + (5.0 * s).round() as i32;
+
+        let scales: &[(u32, &str)] = &[
+            (100, "100%"),
+            (125, "125%"),
+            (150, "150%"),
+            (175, "175%"),
+            (200, "200%"),
+        ];
+        let cur_scale_pct = (theme.typography.ui_scale * 100.0).round() as u32;
+        let pill_gap = (5.0 * s).round() as i32;
+        let pill_w = (inner_w - pill_gap * (scales.len() as i32 - 1)) / scales.len() as i32;
+        let pill_h = (26.0 * s).round() as i32;
+
+        for (i, &(pct, lbl)) in scales.iter().enumerate() {
+            let rect = HitRect {
+                x: pad + (i as i32) * (pill_w + pill_gap),
+                y,
+                w: pill_w,
+                h: pill_h,
+            };
+            let hit = QuickSettingsHit::SetScale(pct);
+            let active = cur_scale_pct.abs_diff(pct) <= 4;
+            let hovered = self.hovered.as_ref() == Some(&hit);
+            let bg_c = if active {
+                accent
+            } else if hovered {
+                hover_bg
+            } else {
+                card
+            };
+            canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r, bg_c);
+            if !active {
+                canvas.stroke_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    tile_r,
+                    (1.0 * s).max(1.0),
+                    border,
+                );
+            }
+            text.draw_text(
+                canvas,
+                lbl,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: small_sz,
+                    bold: active,
+                    color: if active { accent_txt } else { text_pri },
+                    align: TextAlign::Center,
+                },
+            );
+            self.hit_zones.push((rect, hit));
+        }
+        y += pill_h + (10.0 * s).round() as i32;
+
+        // 5. Theme Switcher Pills
+        let themes: &[(&'static str, &str)] = &[
+            ("slate-carbon", "Carbon"),
+            ("frosted-fluent", "Fluent"),
+            ("crisp-daylight", "Daylight"),
+        ];
+        let th_w = (inner_w - pill_gap * 2) / 3;
+        for (i, &(id, lbl)) in themes.iter().enumerate() {
+            let rect = HitRect {
+                x: pad + (i as i32) * (th_w + pill_gap),
+                y,
+                w: th_w,
+                h: pill_h,
+            };
+            let hit = QuickSettingsHit::SetTheme(id);
+            let active = theme.meta.id == id;
+            let hovered = self.hovered.as_ref() == Some(&hit);
+            let bg_c = if active {
+                accent.with_alpha(48)
+            } else if hovered {
+                hover_bg
+            } else {
+                card
+            };
+            canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r, bg_c);
+            canvas.stroke_rounded_rect(
+                rect.x as f32,
+                rect.y as f32,
+                rect.w as f32,
+                rect.h as f32,
+                tile_r,
+                (1.0 * s).max(1.0),
+                if active { accent } else { border },
+            );
+            text.draw_text(
+                canvas,
+                lbl,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: active,
+                    color: if active { accent } else { text_pri },
+                    align: TextAlign::Center,
+                },
+            );
+            self.hit_zones.push((rect, hit));
+        }
+        y += pill_h + (12.0 * s).round() as i32;
+
+        // Divider before Notification Center
+        canvas.fill_rect(pad as f32, y as f32, inner_w as f32, (1.0 * s).max(1.0), border);
+        y += (10.0 * s).round() as i32;
+
+        // 6. Notification Center Header + List
+        let notif_hdr = format!("Benachrichtigungen ({})", notifications.len());
+        text.draw_text(
+            canvas,
+            &notif_hdr,
+            pad,
+            y,
+            inner_w - (84.0 * s).round() as i32,
+            vol_lbl_h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: small_sz,
+                bold: true,
+                color: text_sec,
+                align: TextAlign::Left,
+            },
+        );
+        if !notifications.is_empty() {
+            let clr_rect = HitRect {
+                x: pad + inner_w - (82.0 * s).round() as i32,
+                y: y - (2.0 * s).round() as i32,
+                w: (82.0 * s).round() as i32,
+                h: vol_lbl_h + (4.0 * s).round() as i32,
+            };
+            if self.hovered == Some(QuickSettingsHit::ClearNotifications) {
+                canvas.fill_rounded_rect(
+                    clr_rect.x as f32,
+                    clr_rect.y as f32,
+                    clr_rect.w as f32,
+                    clr_rect.h as f32,
+                    tile_r,
+                    hover_bg,
+                );
+            }
+            text.draw_text(
+                canvas,
+                "Alle löschen",
+                clr_rect.x,
+                clr_rect.y,
+                clr_rect.w,
+                clr_rect.h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: false,
+                    color: accent,
+                    align: TextAlign::Right,
+                },
+            );
+            self.hit_zones.push((clr_rect, QuickSettingsHit::ClearNotifications));
+        }
+        y += vol_lbl_h + (8.0 * s).round() as i32;
+
+        let rem_h = (h - y - pad).max(0);
+        if notifications.is_empty() {
+            text.draw_text(
+                canvas,
+                "Keine Benachrichtigungen",
+                pad,
+                y,
+                inner_w,
+                rem_h.max((40.0 * s).round() as i32),
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: body_sz,
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Center,
+                },
+            );
+        } else {
+            let row_h = (48.0 * s).round() as i32;
+            let row_gap = (6.0 * s).round() as i32;
+            let max_rows = ((rem_h + row_gap) / (row_h + row_gap)).clamp(1, 3) as usize;
+            for item in notifications.iter().take(max_rows) {
+                let rect = HitRect {
+                    x: pad,
+                    y,
+                    w: inner_w,
+                    h: row_h,
+                };
+                let hit = QuickSettingsHit::DismissNotification(item.id);
+                let hovered = self.hovered.as_ref() == Some(&hit);
+                canvas.fill_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    tile_r,
+                    if hovered { hover_bg } else { card },
+                );
+                canvas.stroke_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    tile_r,
+                    (1.0 * s).max(1.0),
+                    border,
+                );
+                let stripe = match item.urgency {
+                    Urgency::Critical => err,
+                    Urgency::Normal => accent,
+                    Urgency::Low => text_mut,
+                };
+                canvas.fill_rounded_rect(
+                    (rect.x + (3.0 * s).round() as i32) as f32,
+                    (rect.y + (7.0 * s).round() as i32) as f32,
+                    (3.0 * s).round(),
+                    (rect.h - (14.0 * s).round() as i32) as f32,
+                    2.0,
+                    stripe,
+                );
+
+                let tx = rect.x + (12.0 * s).round() as i32;
+                let tw = rect.w - (58.0 * s).round() as i32;
+                text.draw_text(
+                    canvas,
+                    &item.summary,
+                    tx,
+                    rect.y + (5.0 * s).round() as i32,
+                    tw,
+                    (19.0 * s).round() as i32,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: body_sz,
+                        bold: true,
+                        color: text_pri,
+                        align: TextAlign::Left,
+                    },
+                );
+                text.draw_text(
+                    canvas,
+                    &item.timestamp,
+                    rect.x + rect.w - (46.0 * s).round() as i32,
+                    rect.y + (6.0 * s).round() as i32,
+                    (38.0 * s).round() as i32,
+                    (17.0 * s).round() as i32,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: (small_sz * 0.92).max(9.0),
+                        bold: false,
+                        color: text_mut,
+                        align: TextAlign::Right,
+                    },
+                );
+                let sub_txt = if !item.body.is_empty() {
+                    item.body.as_str()
+                } else {
+                    item.app_name.as_str()
+                };
+                text.draw_text(
+                    canvas,
+                    sub_txt,
+                    tx,
+                    rect.y + (24.0 * s).round() as i32,
+                    rect.w - (22.0 * s).round() as i32,
+                    (18.0 * s).round() as i32,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: small_sz,
+                        bold: false,
+                        color: text_sec,
+                        align: TextAlign::Left,
+                    },
+                );
+
+                self.hit_zones.push((rect, hit));
+                y += row_h + row_gap;
+            }
+        }
+    }
+}

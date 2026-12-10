@@ -1,0 +1,520 @@
+use std::collections::HashMap;
+use std::os::unix::net::UnixDatagram;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tracing::{info, warn};
+use vexel_protocol::{Appearance, Theme};
+use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use zbus::zvariant::Value;
+
+use crate::taskbar::HitRect;
+use crate::time::local_clock_strings;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Urgency {
+    Low,
+    Normal,
+    Critical,
+}
+
+#[derive(Debug, Clone)]
+pub struct NotificationItem {
+    pub id: u32,
+    pub app_name: String,
+    pub summary: String,
+    pub body: String,
+    pub urgency: Urgency,
+    pub timestamp: String,
+    pub created_at: Instant,
+    pub expires_at: Instant,
+    pub toast_dismissed: bool,
+}
+
+#[derive(Debug)]
+pub enum NotificationEvent {
+    Added {
+        id: u32,
+        replaces_id: u32,
+        app_name: String,
+        summary: String,
+        body: String,
+        urgency: Urgency,
+        timeout_ms: i32,
+    },
+    Closed {
+        id: u32,
+    },
+}
+
+struct DbusNotifyService {
+    next_id: Arc<AtomicU32>,
+    tx: Sender<NotificationEvent>,
+    wake_tx: Option<UnixDatagram>,
+}
+
+impl DbusNotifyService {
+    fn wake(&self) {
+        if let Some(ref sock) = self.wake_tx {
+            let _ = sock.send(&[1u8]);
+        }
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl DbusNotifyService {
+    fn get_capabilities(&self) -> Vec<String> {
+        vec!["body".to_string(), "persistence".to_string()]
+    }
+
+    fn get_server_information(&self) -> (String, String, String, String) {
+        (
+            "VEXEL Shell".to_string(),
+            "VEXEL DE".to_string(),
+            env!("CARGO_PKG_VERSION").to_string(),
+            "1.2".to_string(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        _app_icon: &str,
+        summary: &str,
+        body: &str,
+        _actions: Vec<String>,
+        hints: HashMap<String, Value<'_>>,
+        expire_timeout: i32,
+    ) -> u32 {
+        let id = if replaces_id != 0 {
+            replaces_id
+        } else {
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        };
+
+        let urgency = match hints.get("urgency").and_then(|v| u8::try_from(v).ok()) {
+            Some(0) => Urgency::Low,
+            Some(2) => Urgency::Critical,
+            _ => Urgency::Normal,
+        };
+
+        let _ = self.tx.send(NotificationEvent::Added {
+            id,
+            replaces_id,
+            app_name: app_name.to_string(),
+            summary: summary.to_string(),
+            body: body.to_string(),
+            urgency,
+            timeout_ms: expire_timeout,
+        });
+        self.wake();
+        id
+    }
+
+    fn close_notification(&self, id: u32) {
+        let _ = self.tx.send(NotificationEvent::Closed { id });
+        self.wake();
+    }
+}
+
+pub struct NotificationDaemonHandle {
+    pub rx: Receiver<NotificationEvent>,
+    pub wake_rx: Option<UnixDatagram>,
+    next_id: Arc<AtomicU32>,
+}
+
+impl NotificationDaemonHandle {
+    pub fn alloc_id(&self) -> u32 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// Spawns the `org.freedesktop.Notifications` D-Bus service on a dedicated lightweight thread.
+/// Gracefully stays quiet if another notification daemon (e.g. host Cinnamon in nested mode)
+/// already owns the bus name; local control-socket notifications still work in that case!
+pub fn start_notification_daemon() -> NotificationDaemonHandle {
+    let (tx, rx) = mpsc::channel();
+    let next_id = Arc::new(AtomicU32::new(1));
+
+    let (wake_rx, wake_tx) = match UnixDatagram::pair() {
+        Ok((r, w)) => {
+            let _ = r.set_nonblocking(true);
+            let _ = w.set_nonblocking(true);
+            (Some(r), Some(w))
+        }
+        Err(_) => (None, None),
+    };
+
+    let svc = DbusNotifyService {
+        next_id: next_id.clone(),
+        tx,
+        wake_tx,
+    };
+
+    thread::Builder::new()
+        .name("vexel-notify-dbus".into())
+        .spawn(move || {
+            match zbus::blocking::connection::Builder::session()
+                .and_then(|b| b.name("org.freedesktop.Notifications"))
+                .and_then(|b| b.serve_at("/org/freedesktop/Notifications", svc))
+                .and_then(|b| b.build())
+            {
+                Ok(_conn) => {
+                    info!("registered D-Bus org.freedesktop.Notifications daemon");
+                    loop {
+                        thread::sleep(Duration::from_secs(3600));
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "could not claim org.freedesktop.Notifications (likely nested under host DE); local control-socket notifications remain active"
+                    );
+                }
+            }
+        })
+        .ok();
+
+    NotificationDaemonHandle {
+        rx,
+        wake_rx,
+        next_id,
+    }
+}
+
+pub struct NotificationStore {
+    pub items: Vec<NotificationItem>,
+    pub dnd: bool,
+    pub hit_zones: Vec<(HitRect, u32)>,
+    pub render_scale: f32,
+}
+
+impl NotificationStore {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            dnd: false,
+            hit_zones: Vec::new(),
+            render_scale: 2.0,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        id: u32,
+        replaces_id: u32,
+        app_name: String,
+        summary: String,
+        body: String,
+        urgency: Urgency,
+        timeout_ms: i32,
+    ) {
+        let now = Instant::now();
+        let dur = if timeout_ms > 0 {
+            Duration::from_millis((timeout_ms as u64).clamp(1500, 15000))
+        } else if urgency == Urgency::Critical {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(5)
+        };
+        let (ts, _) = local_clock_strings();
+
+        let item = NotificationItem {
+            id,
+            app_name: if app_name.is_empty() {
+                "VEXEL".to_string()
+            } else {
+                app_name
+            },
+            summary: if summary.is_empty() {
+                "Benachrichtigung".to_string()
+            } else {
+                summary
+            },
+            body,
+            urgency,
+            timestamp: ts,
+            created_at: now,
+            expires_at: now + dur,
+            toast_dismissed: self.dnd && urgency != Urgency::Critical,
+        };
+
+        if replaces_id != 0 {
+            self.items.retain(|n| n.id != replaces_id);
+        }
+        self.items.insert(0, item);
+        if self.items.len() > 24 {
+            self.items.truncate(24);
+        }
+    }
+
+    pub fn close(&mut self, id: u32) -> bool {
+        let before = self.items.len();
+        self.items.retain(|n| n.id != id);
+        self.items.len() != before
+    }
+
+    pub fn dismiss_toast(&mut self, id: u32) -> bool {
+        if let Some(item) = self.items.iter_mut().find(|n| n.id == id) {
+            if !item.toast_dismissed {
+                item.toast_dismissed = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn clear_all(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn active_toasts(&self) -> Vec<&NotificationItem> {
+        let now = Instant::now();
+        self.items
+            .iter()
+            .filter(|n| !n.toast_dismissed && n.expires_at > now)
+            .take(3)
+            .collect()
+    }
+
+    pub fn expire_toasts(&mut self) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        for n in &mut self.items {
+            if !n.toast_dismissed && n.expires_at <= now {
+                n.toast_dismissed = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn hit_test_toast(&self, px: f64, py: f64) -> Option<u32> {
+        let s = self.render_scale as f64;
+        for (rect, id) in &self.hit_zones {
+            if rect.contains(px * s, py * s) {
+                return Some(*id);
+            }
+        }
+        None
+    }
+
+    pub fn desired_toast_surface_size(&self) -> Option<(u32, u32)> {
+        let count = self.active_toasts().len();
+        if count == 0 {
+            return None;
+        }
+        let card_h: u32 = 82;
+        let gap: u32 = 8;
+        let total_h = (count as u32) * card_h + ((count as u32).saturating_sub(1)) * gap;
+        Some((360, total_h))
+    }
+
+    pub fn render_toasts(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        theme: &Theme,
+        buf_scale: f32,
+    ) {
+        self.hit_zones.clear();
+        self.render_scale = buf_scale;
+        let s = buf_scale.clamp(1.0, 3.0);
+
+        canvas.clear(Color::TRANSPARENT);
+
+        let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 248));
+        let border = Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255));
+        let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
+        let err = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
+        let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
+        let text_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
+
+        let card_bg = if theme.meta.appearance == Appearance::Light {
+            bg.with_alpha(248)
+        } else {
+            bg.with_alpha(244)
+        };
+
+        let ui_font = theme.typography.ui_font.clone();
+        let mono_font = theme.typography.mono_font.clone();
+        let title_sz = (theme.typography.base_size * s * 0.96).clamp(12.0, 40.0);
+        let body_sz = (theme.typography.base_size * s * 0.86).clamp(10.5, 36.0);
+        let meta_sz = (theme.typography.base_size * s * 0.76).clamp(9.5, 30.0);
+
+        let w = canvas.width() as i32;
+        let card_h = (82.0 * s).round() as i32;
+        let gap = (8.0 * s).round() as i32;
+        let radius = (theme.geometry.popover_radius.max(6) as f32) * s;
+        let pad = (12.0 * s).round() as i32;
+
+        let now = Instant::now();
+        let toasts: Vec<NotificationItem> = self
+            .items
+            .iter()
+            .filter(|n| !n.toast_dismissed && n.expires_at > now)
+            .take(3)
+            .cloned()
+            .collect();
+
+        for (idx, item) in toasts.iter().enumerate() {
+            let y = (idx as i32) * (card_h + gap);
+            let rect = HitRect { x: 0, y, w, h: card_h };
+
+            canvas.fill_rounded_rect(
+                rect.x as f32,
+                rect.y as f32,
+                rect.w as f32,
+                rect.h as f32,
+                radius,
+                card_bg,
+            );
+            canvas.stroke_rounded_rect(
+                rect.x as f32,
+                rect.y as f32,
+                rect.w as f32,
+                rect.h as f32,
+                radius,
+                (1.0 * s).max(1.0),
+                border,
+            );
+
+            // Left urgency stripe
+            let stripe_col = match item.urgency {
+                Urgency::Critical => err,
+                Urgency::Normal => accent,
+                Urgency::Low => text_mut,
+            };
+            let stripe_w = (4.0 * s).round();
+            canvas.fill_rounded_rect(
+                (3.0 * s).round(),
+                y as f32 + (8.0 * s),
+                stripe_w,
+                card_h as f32 - (16.0 * s),
+                stripe_w * 0.5,
+                stripe_col,
+            );
+
+            let content_x = pad + (6.0 * s).round() as i32;
+            let content_w = (w - content_x - pad - (20.0 * s).round() as i32).max(40);
+
+            // Top row: app name + timestamp + dismiss "×"
+            let meta_h = (18.0 * s).round() as i32;
+            let meta_y = y + (8.0 * s).round() as i32;
+            text.draw_text(
+                canvas,
+                &item.app_name,
+                content_x,
+                meta_y,
+                content_w - (48.0 * s).round() as i32,
+                meta_h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: meta_sz,
+                    bold: true,
+                    color: stripe_col,
+                    align: TextAlign::Left,
+                },
+            );
+            text.draw_text(
+                canvas,
+                &item.timestamp,
+                content_x + content_w - (46.0 * s).round() as i32,
+                meta_y,
+                (44.0 * s).round() as i32,
+                meta_h,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: meta_sz,
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Right,
+                },
+            );
+            text.draw_text(
+                canvas,
+                "×",
+                w - pad - (16.0 * s).round() as i32,
+                meta_y - (2.0 * s).round() as i32,
+                (18.0 * s).round() as i32,
+                meta_h + (2.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: title_sz,
+                    bold: false,
+                    color: text_sec,
+                    align: TextAlign::Center,
+                },
+            );
+
+            // Summary
+            let sum_y = meta_y + meta_h + (2.0 * s).round() as i32;
+            let sum_h = (22.0 * s).round() as i32;
+            text.draw_text(
+                canvas,
+                &item.summary,
+                content_x,
+                sum_y,
+                content_w + (12.0 * s).round() as i32,
+                sum_h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: title_sz,
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Left,
+                },
+            );
+
+            // Body
+            if !item.body.is_empty() {
+                let body_y = sum_y + sum_h;
+                let body_h = (20.0 * s).round() as i32;
+                text.draw_text(
+                    canvas,
+                    &item.body,
+                    content_x,
+                    body_y,
+                    content_w + (12.0 * s).round() as i32,
+                    body_h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: body_sz,
+                        bold: false,
+                        color: text_sec,
+                        align: TextAlign::Left,
+                    },
+                );
+            }
+
+            // Subtle remaining-time progress line along bottom
+            let total = item.expires_at.saturating_duration_since(item.created_at).as_secs_f32().max(0.1);
+            let rem = item.expires_at.saturating_duration_since(now).as_secs_f32().clamp(0.0, total);
+            let frac = (rem / total).clamp(0.0, 1.0);
+            let bar_x = content_x as f32;
+            let bar_w = (w - content_x - pad) as f32 * frac;
+            let bar_h = (2.0 * s).max(2.0);
+            canvas.fill_rounded_rect(
+                bar_x,
+                (y + card_h) as f32 - (5.0 * s),
+                bar_w,
+                bar_h,
+                bar_h * 0.5,
+                stripe_col.with_alpha(150),
+            );
+
+            self.hit_zones.push((rect, item.id));
+        }
+    }
+}
