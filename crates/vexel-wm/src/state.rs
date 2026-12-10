@@ -108,6 +108,7 @@ pub struct VexelState {
     pub themes_dir: PathBuf,
     pub theme: Theme,
     pub socket_name: String,
+    pub auto_spawn_shell: bool,
 
     pub text_engine: TextEngine,
     pub title_cache: HashMap<u32, TitlebarTextCache>,
@@ -130,6 +131,7 @@ impl VexelState {
         themes_dir: PathBuf,
         theme: Theme,
         socket_name: String,
+        auto_spawn_shell: bool,
     ) -> Self {
         let dh = display.handle();
 
@@ -173,6 +175,7 @@ impl VexelState {
             themes_dir,
             theme,
             socket_name,
+            auto_spawn_shell,
             text_engine: TextEngine::new(),
             title_cache: HashMap::new(),
             snap_preview: None,
@@ -555,6 +558,40 @@ impl VexelState {
             if let Some(toplevel) = win.toplevel() {
                 toplevel.send_close();
             }
+        }
+    }
+
+    pub fn spawn_shell_if_enabled(&self) {
+        if !self.auto_spawn_shell {
+            return;
+        }
+        let sibling = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join("vexel-shell")));
+
+        if let Some(bin) = sibling.filter(|p| p.exists()) {
+            match Command::new(&bin)
+                .env("WAYLAND_DISPLAY", &self.socket_name)
+                .env_remove("DISPLAY")
+                .spawn()
+            {
+                Ok(_) => {
+                    info!(path = %bin.display(), "auto-spawned vexel-shell taskbar");
+                    return;
+                }
+                Err(err) => warn!(path = %bin.display(), error = %err, "failed to spawn sibling vexel-shell"),
+            }
+        }
+
+        if Command::new("vexel-shell")
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .env_remove("DISPLAY")
+            .spawn()
+            .is_ok()
+        {
+            info!("auto-spawned vexel-shell from PATH");
+        } else {
+            info!("vexel-shell binary not found — run `cargo build` to enable auto-spawned taskbar");
         }
     }
 

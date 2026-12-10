@@ -39,6 +39,10 @@ struct Cli {
     /// Directory containing theme TOML files
     #[arg(long, default_value = "themes")]
     themes_dir: PathBuf,
+
+    /// Do not auto-spawn vexel-shell taskbar on startup
+    #[arg(long, default_value_t = false)]
+    no_shell: bool,
 }
 
 fn resolve_config_path(cli_path: Option<PathBuf>) -> Option<PathBuf> {
@@ -114,6 +118,7 @@ fn main() {
         cli.themes_dir,
         theme,
         socket_name.clone(),
+        !cli.no_shell,
     );
 
     loop_handle

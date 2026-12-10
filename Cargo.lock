@@ -2318,6 +2318,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vexel-shell"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "smithay-client-toolkit",
+ "tracing",
+ "tracing-subscriber",
+ "vexel-protocol",
+ "vexel-ui",
+ "wayland-client",
+]
+
+[[package]]
 name = "vexel-ui"
 version = "0.1.0"
 dependencies = [

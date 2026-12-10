@@ -4,6 +4,7 @@ members = [
   "crates/vexel-protocol",
   "crates/vexel-ui",
   "crates/vexel-wm",
+  "crates/vexel-shell",
   "crates/vexel-ctl",
 ]
 

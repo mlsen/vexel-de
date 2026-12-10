@@ -73,6 +73,8 @@ pub fn run_winit_backend(
     state.output = Some(output.clone());
     state.output_size = (initial_size.w, initial_size.h).into();
 
+    state.spawn_shell_if_enabled();
+
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
     info!(
@@ -92,7 +94,11 @@ pub fn run_winit_backend(
                 output.change_current_state(Some(new_mode), None, None, None);
                 output.set_preferred(new_mode);
                 state.output_size = (size.w, size.h).into();
-                layer_map_for_output(&output).arrange();
+                let mut map = layer_map_for_output(&output);
+                map.arrange();
+                for layer in map.layers() {
+                    layer.layer_surface().send_pending_configure();
+                }
             }
             WinitEvent::Input(input_event) => process_input_event(state, input_event),
             WinitEvent::CloseRequested => {

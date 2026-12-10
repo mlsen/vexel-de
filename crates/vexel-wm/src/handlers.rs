@@ -92,6 +92,8 @@ impl CompositorHandler for VexelState {
                 map.arrange();
                 if !initial_configure_sent {
                     layer.layer_surface().send_configure();
+                } else {
+                    layer.layer_surface().send_pending_configure();
                 }
             }
         }
