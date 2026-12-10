@@ -19,9 +19,11 @@ keybinds {
     bind "Alt+Space" { toggle-launcher; }
     bind "Super+d" { toggle-start-menu; }
 
-    // Natives VEXEL Terminal starten
+    // Natives VEXEL Terminal & Dateimanager starten
     bind "Super+Return" { spawn "vexel-term"; }
     bind "Alt+Return" { spawn "vexel-term"; }
+    bind "Super+e" { spawn "vexel-files"; }
+    bind "Alt+e" { spawn "vexel-files"; }
 
     // Aero-Snap (Windows-Stil + Alt-Fallback für Nested-Betrieb auf Mint)
     bind "Super+Left" { snap "left"; }
