@@ -29,7 +29,9 @@ cosmic-text = "0.12"
 vexel-protocol = { path = "crates/vexel-protocol" }
 vexel-ui = { path = "crates/vexel-ui" }
 
-# Keep our own crates instant-compiling in dev, while running CPU rasterizers at full speed!
+# Keep our own app crates instant-compiling in dev, while running CPU rasterizers at full AVX2 speed!
+[profile.dev.package.vexel-ui]
+opt-level = 3
 [profile.dev.package.tiny-skia]
 opt-level = 3
 [profile.dev.package.tiny-skia-path]
