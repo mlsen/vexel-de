@@ -443,6 +443,27 @@ fn push_close_glyph(out: &mut Vec<VexelRenderElement>, btn: Rectangle<i32, Logic
     }
 }
 
+pub fn push_snap_preview_at(
+    out: &mut Vec<VexelRenderElement>,
+    state: &VexelState,
+    output: &Output,
+    zone: SnapZone,
+    origin_offset: Point<i32, Logical>,
+    scale: Scale<f64>,
+) {
+    let pad = 8;
+    let full = state.snap_zone_outer_rect_for(Some(output), zone);
+    let draw_loc = full.loc - origin_offset;
+    let preview = Rectangle::new(
+        (draw_loc.x + pad, draw_loc.y + pad).into(),
+        ((full.size.w - pad * 2).max(16), (full.size.h - pad * 2).max(16)).into(),
+    );
+
+    let accent = color_or(&state.theme.colors.accent, [0.3, 0.55, 0.96, 1.0]);
+    push_border_frame(out, preview, 2, accent, scale);
+    push_solid(out, preview, with_alpha(accent, 0.18), scale);
+}
+
 pub fn push_snap_preview(
     out: &mut Vec<VexelRenderElement>,
     state: &VexelState,
@@ -450,16 +471,22 @@ pub fn push_snap_preview(
     zone: SnapZone,
     scale: Scale<f64>,
 ) {
-    let pad = 8;
     let out_origin = state.output_geometry_or_default(Some(output)).loc;
-    let full = state.snap_zone_outer_rect_for(Some(output), zone);
-    let local_loc = full.loc - out_origin;
-    let preview = Rectangle::new(
-        (local_loc.x + pad, local_loc.y + pad).into(),
-        ((full.size.w - pad * 2).max(16), (full.size.h - pad * 2).max(16)).into(),
-    );
+    push_snap_preview_at(out, state, output, zone, out_origin, scale);
+}
 
-    let accent = color_or(&state.theme.colors.accent, [0.3, 0.55, 0.96, 1.0]);
-    push_border_frame(out, preview, 2, accent, scale);
-    push_solid(out, preview, with_alpha(accent, 0.18), scale);
+pub fn push_monitor_seam(
+    out: &mut Vec<VexelRenderElement>,
+    state: &VexelState,
+    x: i32,
+    height: i32,
+    scale: Scale<f64>,
+) {
+    let col = color_or(&state.theme.colors.border_active, [0.3, 0.55, 0.96, 1.0]);
+    push_solid(
+        out,
+        Rectangle::new((x - 1, 0).into(), (2, height.max(1)).into()),
+        with_alpha(col, 0.45),
+        scale,
+    );
 }

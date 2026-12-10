@@ -19,33 +19,38 @@ use smithay::{
             window::WindowAttributes,
         },
     },
-    utils::{Rectangle, Scale, Transform},
+    utils::{Logical, Point, Rectangle, Scale, Size, Transform},
     wayland::shell::wlr_layer::Layer,
 };
 use tracing::{error, info};
 
-use crate::decorations::{push_snap_preview, push_window_chrome, VexelRenderElement};
+use crate::decorations::{
+    push_monitor_seam, push_snap_preview, push_snap_preview_at, push_window_chrome,
+    VexelRenderElement,
+};
 use crate::input::process_input_event;
 use crate::state::VexelState;
 
-pub fn push_layers(
+pub fn push_layers_at(
     elements: &mut Vec<VexelRenderElement>,
     renderer: &mut GlesRenderer,
     output: &Output,
     layer_kind: Layer,
+    output_offset: Point<i32, Logical>,
     scale: Scale<f64>,
 ) {
     let map = layer_map_for_output(output);
     for layer in map.layers_on(layer_kind).rev() {
         if let Some(geo) = map.layer_geometry(layer) {
-            let loc = geo.loc.to_physical_precise_round(scale);
+            let loc = (geo.loc + output_offset).to_physical_precise_round(scale);
             let elems = layer.render_elements::<VexelRenderElement>(renderer, loc, scale, 1.0);
             elements.extend(elems);
         }
     }
 }
 
-/// Builds the complete front-to-back render element list for a single `Output` (shared by winit & DRM!).
+/// Builds the complete front-to-back render element list for a single physical `Output` (used by DRM/KMS).
+#[allow(dead_code)]
 pub fn collect_output_elements(
     renderer: &mut GlesRenderer,
     state: &mut VexelState,
@@ -58,20 +63,16 @@ pub fn collect_output_elements(
     let local_pointer = state.pointer_location - out_origin.to_f64();
     let focused_surface = state.seat.get_keyboard().and_then(|kb| kb.current_focus());
 
-    // 1. Overlay layer surfaces (Quick Launcher, Start Menu, Alt+Tab, Toasts)
-    push_layers(&mut elements, renderer, output, Layer::Overlay, scale);
+    push_layers_at(&mut elements, renderer, output, Layer::Overlay, (0, 0).into(), scale);
 
-    // 2. Live Aero-Snap preview if active on this output
     if let Some((ref target_out, zone)) = state.snap_preview {
         if target_out == &output.name() {
             push_snap_preview(&mut elements, state, output, zone, scale);
         }
     }
 
-    // 3. Top layer surfaces (Taskbar on this monitor)
-    push_layers(&mut elements, renderer, output, Layer::Top, scale);
+    push_layers_at(&mut elements, renderer, output, Layer::Top, (0, 0).into(), scale);
 
-    // 4. Visible windows overlapping this output (translated to output-local coords)
     let visible_windows: Vec<_> = state
         .space
         .elements()
@@ -103,59 +104,175 @@ pub fn collect_output_elements(
         );
     }
 
-    // 5. Bottom & Background layer surfaces
-    push_layers(&mut elements, renderer, output, Layer::Bottom, scale);
-    push_layers(&mut elements, renderer, output, Layer::Background, scale);
+    push_layers_at(&mut elements, renderer, output, Layer::Bottom, (0, 0).into(), scale);
+    push_layers_at(&mut elements, renderer, output, Layer::Background, (0, 0).into(), scale);
 
     elements
+}
+
+/// Renders all simulated side-by-side outputs into the single nested winit canvas (global Space coords).
+fn collect_nested_canvas_elements(
+    renderer: &mut GlesRenderer,
+    state: &mut VexelState,
+    scale: Scale<f64>,
+) -> Vec<VexelRenderElement> {
+    let mut elements: Vec<VexelRenderElement> = Vec::new();
+    let outputs = state.outputs.clone();
+    let focused_surface = state.seat.get_keyboard().and_then(|kb| kb.current_focus());
+
+    // 1. Overlay layers across all simulated monitors
+    for out in &outputs {
+        let origin = state.output_geometry_or_default(Some(out)).loc;
+        push_layers_at(&mut elements, renderer, out, Layer::Overlay, origin, scale);
+    }
+
+    // 2. Live Aero-Snap preview on its target monitor
+    if let Some((ref target_name, zone)) = state.snap_preview {
+        if let Some(target_out) = state.output_by_name(target_name) {
+            push_snap_preview_at(&mut elements, state, &target_out, zone, (0, 0).into(), scale);
+        }
+    }
+
+    // 3. Top layers (each monitor's own bottom taskbar!)
+    for out in &outputs {
+        let origin = state.output_geometry_or_default(Some(out)).loc;
+        push_layers_at(&mut elements, renderer, out, Layer::Top, origin, scale);
+    }
+
+    // 4. All visible windows in global Space coords (can glide seamlessly across monitor seam!)
+    let visible_windows: Vec<_> = state
+        .space
+        .elements()
+        .rev()
+        .filter(|w| !state.window_is_minimized(w))
+        .filter_map(|w| state.space.element_location(w).map(|loc| (w.clone(), loc)))
+        .collect();
+
+    let pointer = state.pointer_location;
+    for (window, global_loc) in visible_windows {
+        let is_focused = focused_surface
+            .as_ref()
+            .and_then(|fs| window.toplevel().map(|t| t.wl_surface() == fs))
+            .unwrap_or(false);
+
+        let render_loc = (global_loc - window.geometry().loc).to_physical_precise_round(scale);
+        let win_elems = window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
+        elements.extend(win_elems);
+
+        push_window_chrome(
+            &mut elements,
+            renderer,
+            state,
+            &window,
+            global_loc,
+            pointer,
+            is_focused,
+            scale,
+        );
+    }
+
+    // 5. Visual monitor boundary seam when simulating 2+ outputs
+    if outputs.len() > 1 {
+        for out in outputs.iter().skip(1) {
+            let geo = state.output_geometry_or_default(Some(out));
+            push_monitor_seam(&mut elements, state, geo.loc.x, geo.size.h, scale);
+        }
+    }
+
+    // 6. Bottom & Background layers
+    for out in &outputs {
+        let origin = state.output_geometry_or_default(Some(out)).loc;
+        push_layers_at(&mut elements, renderer, out, Layer::Bottom, origin, scale);
+        push_layers_at(&mut elements, renderer, out, Layer::Background, origin, scale);
+    }
+
+    elements
+}
+
+fn slice_output_modes(
+    total: Size<i32, smithay::utils::Physical>,
+    count: usize,
+) -> Vec<Mode> {
+    let base_w = total.w / count as i32;
+    (0..count)
+        .map(|i| {
+            let w = if i + 1 == count {
+                total.w - base_w * (count as i32 - 1)
+            } else {
+                base_w
+            };
+            Mode {
+                size: Size::from((w.max(320), total.h.max(240))),
+                refresh: 60_000,
+            }
+        })
+        .collect()
 }
 
 pub fn run_winit_backend(
     event_loop: &mut EventLoop<'static, VexelState>,
     state: &mut VexelState,
+    output_count: u8,
 ) -> Result<(), String> {
+    let count = output_count.clamp(1, 3) as usize;
+    let init_w = if count >= 2 { 2000 } else { 1600 };
+    let title = if count >= 2 {
+        format!("VEXEL DE — Dual-Monitor Nested ({count} Outputs)")
+    } else {
+        "VEXEL DE — Wayland Compositor".to_string()
+    };
+
     let attrs = WindowAttributes::default()
-        .with_title("VEXEL DE — Wayland Compositor")
-        .with_inner_size(LogicalSize::new(1600, 960));
+        .with_title(title)
+        .with_inner_size(LogicalSize::new(init_w, 960));
     let (mut backend, mut winit_evt_loop) = winit::init_from_attributes::<GlesRenderer>(attrs)
         .map_err(|e| format!("failed to initialize winit backend: {e:?}"))?;
 
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
 
     let initial_size = backend.window_size();
-    let mode = Mode {
-        size: initial_size,
-        refresh: 60_000,
-    };
-
-    let output = Output::new(
-        "winit-0".to_string(),
-        PhysicalProperties {
-            size: (0, 0).into(),
-            subpixel: Subpixel::Unknown,
-            make: "VEXEL".into(),
-            model: "Nested Winit".into(),
-        },
-    );
-    let _global = output.create_global::<VexelState>(&state.display_handle);
     let initial_scale = state.output_scale_f64();
-    output.change_current_state(
-        Some(mode),
-        Some(Transform::Flipped180),
-        Some(smithay::output::Scale::Fractional(initial_scale)),
-        Some((0, 0).into()),
-    );
-    output.set_preferred(mode);
+    let modes = slice_output_modes(initial_size, count);
 
-    state.outputs.push(output.clone());
+    let mut _output_globals = Vec::new();
+    for (idx, mode) in modes.into_iter().enumerate() {
+        let output = Output::new(
+            format!("winit-{idx}"),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "VEXEL".into(),
+                model: format!("Nested Monitor {}", idx + 1),
+            },
+        );
+        let global = output.create_global::<VexelState>(&state.display_handle);
+        _output_globals.push(global);
+
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Flipped180),
+            Some(smithay::output::Scale::Fractional(initial_scale)),
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        state.outputs.push(output);
+    }
+
     state.relayout_outputs();
     state.spawn_shell_if_enabled();
 
-    let mut damage_tracker = OutputDamageTracker::from_output(&output);
+    let mut tracked_size = initial_size;
+    let mut tracked_scale = initial_scale;
+    let mut damage_tracker = OutputDamageTracker::new(
+        tracked_size,
+        Scale::from(tracked_scale),
+        Transform::Flipped180,
+    );
 
     info!(
         width = initial_size.w,
         height = initial_size.h,
+        outputs = count,
         "winit nested backend initialized"
     );
 
@@ -163,12 +280,11 @@ pub fn run_winit_backend(
     while running {
         let status = winit_evt_loop.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
-                let new_mode = Mode {
-                    size,
-                    refresh: 60_000,
-                };
-                output.change_current_state(Some(new_mode), None, None, None);
-                output.set_preferred(new_mode);
+                let new_modes = slice_output_modes(size, state.outputs.len());
+                for (output, mode) in state.outputs.iter().zip(new_modes) {
+                    output.change_current_state(Some(mode), None, None, None);
+                    output.set_preferred(mode);
+                }
                 state.relayout_outputs();
             }
             WinitEvent::Input(input_event) => process_input_event(state, input_event),
@@ -184,7 +300,6 @@ pub fn run_winit_backend(
             break;
         }
 
-        // Drain pending Wayland/IPC roundtrips immediately before rendering
         for _ in 0..16 {
             let _ = state.display_handle.flush_clients();
             if let Err(err) = event_loop.dispatch(Some(Duration::ZERO), state) {
@@ -199,13 +314,25 @@ pub fn run_winit_backend(
         }
 
         let size = backend.window_size();
+        let cur_scale = state.output_scale_f64();
+        if size != tracked_size || (cur_scale - tracked_scale).abs() > 1e-4 {
+            tracked_size = size;
+            tracked_scale = cur_scale;
+            damage_tracker = OutputDamageTracker::new(
+                tracked_size,
+                Scale::from(tracked_scale),
+                Transform::Flipped180,
+            );
+        }
+
         let damage = Rectangle::from_size(size);
         let clear_color = state.bg_clear_color();
 
         {
             match backend.bind() {
                 Ok((renderer, mut framebuffer)) => {
-                    let elements = collect_output_elements(renderer, state, &output);
+                    let elements =
+                        collect_nested_canvas_elements(renderer, state, Scale::from(cur_scale));
                     if let Err(err) = damage_tracker.render_output(
                         renderer,
                         &mut framebuffer,
@@ -227,13 +354,13 @@ pub fn run_winit_backend(
         }
 
         let elapsed = state.start_time.elapsed();
-        state.space.elements().for_each(|window| {
-            window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
-        });
-        {
-            let map = layer_map_for_output(&output);
+        for output in &state.outputs {
+            state.space.elements().for_each(|window| {
+                window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+            });
+            let map = layer_map_for_output(output);
             for layer in map.layers() {
-                layer.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
             }
         }
         state.space.refresh();

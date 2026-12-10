@@ -162,14 +162,19 @@ fn handle_pointer_motion_abs<I: InputBackend>(
     state: &mut VexelState,
     event: I::PointerMotionAbsoluteEvent,
 ) {
-    let Some(output) = state.primary_output() else {
+    let mut total_w = 0;
+    let mut total_h = 0;
+    for o in &state.outputs {
+        if let Some(g) = state.space.output_geometry(o) {
+            total_w = total_w.max(g.loc.x + g.size.w);
+            total_h = total_h.max(g.loc.y + g.size.h);
+        }
+    }
+    if total_w <= 0 || total_h <= 0 {
         return;
-    };
-    let Some(geo) = state.space.output_geometry(&output) else {
-        return;
-    };
+    }
 
-    let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
+    let pos = event.position_transformed(smithay::utils::Size::from((total_w, total_h)));
     state.pointer_location = pos;
 
     let serial = SERIAL_COUNTER.next_serial();

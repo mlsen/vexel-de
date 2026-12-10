@@ -43,6 +43,10 @@ struct Cli {
     /// Do not auto-spawn vexel-shell taskbar on startup
     #[arg(long, default_value_t = false)]
     no_shell: bool,
+
+    /// Number of simulated side-by-side outputs in nested winit mode (e.g. --outputs 2 for dual-monitor testing)
+    #[arg(long, default_value_t = 1)]
+    outputs: u8,
 }
 
 fn resolve_config_path(cli_path: Option<PathBuf>) -> Option<PathBuf> {
@@ -158,7 +162,7 @@ fn main() {
         "vexel-wm ready — press Super/Alt+Enter for foot, drag titlebar to move/snap"
     );
 
-    if let Err(err) = run_winit_backend(&mut event_loop, &mut state) {
+    if let Err(err) = run_winit_backend(&mut event_loop, &mut state, cli.outputs.clamp(1, 3)) {
         error!(error = %err, "winit backend exited with error");
         std::process::exit(1);
     }
