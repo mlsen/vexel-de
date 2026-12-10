@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="de" data-theme="carbon">
+<html lang="de" data-theme="carbon" data-scale="1.15">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -17,13 +17,28 @@
       <button class="proto-btn" data-set-theme="crisp">3. Crisp Daylight</button>
       <span class="proto-sep"></span>
       <button class="proto-btn" id="btn-cascade">Cascade</button>
-      <button class="proto-btn" id="btn-snap-demo">50/50 Snap</button>
+      <button class="proto-btn" id="btn-snap-demo">50/50</button>
+      <button class="proto-btn" id="btn-open-launcher" title="Quick Launcher (Ctrl+K / Alt+Space)">Launcher</button>
+      <button class="proto-btn" id="btn-open-alttab" title="Window Switcher (Alt+Tab)">Alt+Tab</button>
+      <button class="proto-btn" id="btn-test-toast" title="Benachrichtigung testen">Notify</button>
+      <span class="proto-sep"></span>
+      <span class="proto-tag">SCALE</span>
+      <button class="proto-btn" data-set-scale="1">100%</button>
+      <button class="proto-btn active" data-set-scale="1.15">115%</button>
+      <button class="proto-btn" data-set-scale="1.25">125%</button>
+      <button class="proto-btn" data-set-scale="1.4">140%</button>
+      <button class="proto-btn" data-set-scale="1.6">160%</button>
     </div>
 
     <!-- =================================================================
          DESKTOP CANVAS (Floating / Stacking Windows)
          ================================================================= -->
     <main class="workspace-canvas" id="workspace-canvas">
+
+      <!-- Live Aero-Snap Preview Overlay (shown while dragging to edges/corners) -->
+      <div class="snap-preview" id="snap-preview" aria-hidden="true">
+        <span class="snap-preview-label" id="snap-preview-label">50% Links</span>
+      </div>
 
       <!-- Optional Compact Desktop Shortcuts -->
       <div class="desktop-icons">
@@ -48,7 +63,7 @@
         data-title="Files — ~/code/vexel-de"
         data-short="Files"
         data-badge="FS"
-        style="top: 62px; left: 108px; width: 650px; height: 430px; z-index: 30;"
+        style="top: 76px; left: 136px; width: 860px; height: 560px; z-index: 30;"
       >
         <div class="win-titlebar" data-drag-handle>
           <div class="win-title-left">
@@ -159,7 +174,7 @@
         data-title="Terminal — zsh"
         data-short="Terminal"
         data-badge=">_"
-        style="top: 118px; left: 530px; width: 540px; height: 325px; z-index: 20;"
+        style="top: 148px; left: 660px; width: 720px; height: 440px; z-index: 20;"
       >
         <div class="win-titlebar" data-drag-handle>
           <div class="win-title-left">
@@ -233,7 +248,7 @@
         data-title="Task Manager"
         data-short="Task Manager"
         data-badge="TM"
-        style="top: 345px; left: 260px; width: 470px; height: 265px; z-index: 25;"
+        style="top: 430px; left: 325px; width: 640px; height: 370px; z-index: 25;"
       >
         <div class="win-titlebar" data-drag-handle>
           <div class="win-title-left">
@@ -277,10 +292,10 @@
             <div class="spark-bars" id="spark-bars"></div>
 
             <div class="tm-tips">
-              <span>Fenster ziehen: Titelleiste</span>
-              <span>Maximieren: Doppelklick</span>
-              <span>Snap: <kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd></span>
-              <span>Start/Suche: <kbd>⌘K</kbd></span>
+              <span>Ziehen an Rand/Ecke: Aero-Snap</span>
+              <span>Launcher: <kbd>Ctrl</kbd>+<kbd>K</kbd></span>
+              <span>Switcher: <kbd>Alt</kbd>+<kbd>Tab</kbd></span>
+              <span>Rechtsklick: Desktop-Menü</span>
             </div>
           </div>
         </div>
@@ -388,9 +403,9 @@
           <span class="qs-tile-title">Night Shift</span>
           <span class="qs-tile-sub">4200K · Aus</span>
         </button>
-        <button class="qs-tile" data-toggle-tile>
+        <button class="qs-tile" data-toggle-tile data-qs-dnd>
           <span class="qs-tile-title">Do Not Disturb</span>
-          <span class="qs-tile-sub">Aus</span>
+          <span class="qs-tile-sub" id="qs-dnd-sub">Aus</span>
         </button>
       </div>
 
@@ -412,6 +427,75 @@
     </aside>
 
     <!-- =================================================================
+         QUICK LAUNCHER OVERLAY (Centered Ulauncher-Style Command Palette)
+         ================================================================= -->
+    <div class="overlay-backdrop" id="launcher-overlay" aria-hidden="true">
+      <section class="launcher-modal" role="dialog" aria-label="VEXEL Quick Launcher">
+        <div class="ln-input-row">
+          <span class="ln-prompt mono">❯</span>
+          <input
+            type="text"
+            class="ln-input"
+            id="ln-input"
+            placeholder="Apps, = Rechner (z. B. 2560/1.15), > Commands, @ Fenster..."
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <span class="ln-mode-pill mono" id="ln-mode-pill">ALL</span>
+          <kbd>ESC</kbd>
+        </div>
+
+        <div class="ln-results" id="ln-results" role="listbox"></div>
+
+        <div class="ln-footer">
+          <div class="ln-hints">
+            <span><kbd>↑</kbd><kbd>↓</kbd> Auswahl</span>
+            <span><kbd>↵</kbd> Starten</span>
+            <span><kbd>&gt;</kbd> Command</span>
+            <span><kbd>@</kbd> Fenster</span>
+            <span><kbd>=</kbd> Rechnen</span>
+          </div>
+          <span class="mono ln-meta" id="ln-count">0 Treffer</span>
+        </div>
+      </section>
+    </div>
+
+    <!-- =================================================================
+         ALT+TAB WINDOW SWITCHER OVERLAY
+         ================================================================= -->
+    <div class="overlay-backdrop" id="alttab-overlay" aria-hidden="true">
+      <section class="alttab-modal" role="dialog" aria-label="Fenster wechseln">
+        <div class="alttab-head">
+          <span class="alttab-title">Offene Fenster · Monitor 1 (DP-1)</span>
+          <span class="mono alttab-hint"><kbd>Tab</kbd> / <kbd>←</kbd><kbd>→</kbd> · <kbd>↵</kbd> Fokus</span>
+        </div>
+        <div class="alttab-grid" id="alttab-grid"></div>
+      </section>
+    </div>
+
+    <!-- =================================================================
+         NOTIFICATION TOAST STACK (Bottom-Right Above Taskbar)
+         ================================================================= -->
+    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+    <!-- =================================================================
+         DESKTOP RIGHT-CLICK CONTEXT MENU
+         ================================================================= -->
+    <div class="context-menu" id="context-menu" role="menu">
+      <button class="ctx-item" data-ctx="launcher"><span>Quick Launcher öffnen</span><kbd>Ctrl+K</kbd></button>
+      <span class="ctx-sep"></span>
+      <button class="ctx-item" data-ctx="term"><span>Neues Terminal</span><span class="mono">vexel-term</span></button>
+      <button class="ctx-item" data-ctx="files"><span>Dateimanager öffnen</span><span class="mono">vexel-files</span></button>
+      <button class="ctx-item" data-ctx="tm"><span>Task Manager</span><span class="mono">vexel-taskmgr</span></button>
+      <span class="ctx-sep"></span>
+      <button class="ctx-item" data-ctx="snap"><span>50/50 Split-Snap</span><span class="mono">WM</span></button>
+      <button class="ctx-item" data-ctx="cascade"><span>Fenster kaskadieren</span><span class="mono">WM</span></button>
+      <button class="ctx-item" data-ctx="toast"><span>Test-Benachrichtigung</span><span class="mono">D-Bus</span></button>
+      <span class="ctx-sep"></span>
+      <button class="ctx-item" data-ctx="cycle-theme"><span>Theme wechseln</span><span class="mono">TOML</span></button>
+    </div>
+
+    <!-- =================================================================
          WINDOWS-STYLE BOTTOM TASKBAR
          ================================================================= -->
     <footer class="taskbar" role="contentinfo">
@@ -422,10 +506,10 @@
           <span>Start</span>
         </button>
 
-        <!-- Compact Quick Search Trigger -->
-        <button class="tb-search-btn" id="btn-tb-search">
-          <span>Suchen / Run...</span>
-          <kbd>⌘K</kbd>
+        <!-- Compact Quick Launcher Trigger -->
+        <button class="tb-search-btn" id="btn-tb-search" title="VEXEL Quick Launcher (Ctrl+K / Alt+Space)">
+          <span>Launcher / Run...</span>
+          <kbd>Ctrl+K</kbd>
         </button>
 
         <span class="tb-sep"></span>

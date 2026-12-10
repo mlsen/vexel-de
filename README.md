@@ -1,11 +1,11 @@
-# VEXEL DE (`linux-desktop`)
+# VEXEL DE (`vexel-de`)
 
 Ein leichtgewichtiges, modernes Desktop Environment für Linux im klassischen Windows-Stil — kompakt gestaltet für Power User.
 
 ## Ziele
 
 - **Windows-Stil:** Klassisches Floating/Stacking-Fenstermanagement mit kompakter Taskleiste unten, beschrifteten Task-Buttons, Fuzzy-Startmenü, System-Tray und Aero-Snap.
-- **Low Resource:** Ziel-Fußabdruck **< 50 MiB RAM (RSS)** für das gesamte DE, Wayland-nativ, keine Electron-/JS-Runtimes.
+- **Low Resource:** Ziel-Fußabdruck **< 50 MiB RAM (PSS)** für das gesamte DE, Wayland-nativ, CPU/`wl_shm`-Shell ohne Electron-/JS- oder `wgpu`-UI-Overhead.
 - **Multi-Theme:** Token-basierte Theme-Engine (*Slate Carbon*, *Frosted Fluent*, *Crisp Daylight*) inkl. automatischer GTK/Qt/Portal-Synchronisation.
 
 ## Inhalte im Repository
@@ -22,6 +22,8 @@ open mockups/index.html   # macOS
 
 Features im Prototyp:
 - 3 umschaltbare Themes (*Slate Carbon*, *Frosted Fluent*, *Crisp Daylight*)
+- Live-UI-Skalierung (`100%` / `115%` / `125%` / `140%` / `160%`) für große Monitore
 - Frei verschiebbare, überlappende Fenster (Drag an Titelleiste, Doppelklick zum Maximieren, `– □ ×`)
-- Aero-Snap (`Alt + ←` / `Alt + →`, oder Buttons oben)
-- Kompaktes Startmenü mit Live-Suche (`⌘K` / `Ctrl+K`), Quick Settings & „Desktop anzeigen“-Streifen
+- Interaktives Aero-Snap mit Live-Preview-Overlay (Rand-Drag für 50/50, Quadranten & Maximieren, plus `Alt + ←/→/↑`)
+- Zentrierter Quick Launcher im Ulauncher-Stil (`Ctrl+K` / `Alt+Space`) mit Fuzzy-Suche, Live-Rechner, `>` Commands & `@` Fenster-Sprung
+- Alt+Tab Window Switcher, Notification-Toasts (respektieren Do Not Disturb), Rechtsklick-Desktop-Menü, Startmenü & Quick Settings
