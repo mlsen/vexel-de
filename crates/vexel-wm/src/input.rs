@@ -24,6 +24,7 @@ const BTN_LEFT: u32 = 0x110;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 
 pub fn process_input_event<I: InputBackend>(state: &mut VexelState, event: InputEvent<I>) {
+    state.mark_dirty();
     match event {
         InputEvent::Keyboard { event, .. } => handle_keyboard::<I>(state, event),
         InputEvent::PointerMotion { event, .. } => handle_pointer_motion::<I>(state, event),

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,13 +11,17 @@ use smithay::{
             Fourcc,
         },
         drm::{
-            compositor::{DrmCompositor, FrameFlags},
+            compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement},
             exporter::gbm::GbmFramebufferExporter,
             DrmDevice, DrmDeviceFd, DrmEvent,
         },
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::gles::GlesRenderer,
+        renderer::{
+            element::{solid::SolidColorRenderElement, Id, Kind},
+            gles::GlesRenderer,
+            utils::CommitCounter,
+        },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev,
     },
@@ -25,16 +29,19 @@ use smithay::{
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
-        drm::control::{connector, crtc, Device as ControlDevice, ModeTypeFlags},
+        drm::{
+            control::{connector, crtc, Device as ControlDevice, ModeTypeFlags},
+            Device as BasicDrmDevice,
+        },
         input::Libinput,
         rustix::fs::OFlags,
         wayland_server::backend::GlobalId,
     },
-    utils::{DeviceFd, Scale, Transform},
+    utils::{DeviceFd, Physical, Rectangle, Scale, Size, Transform},
 };
 use tracing::{error, info, warn};
 
-use crate::decorations::{build_cursor_buffer, push_software_cursor};
+use crate::decorations::{build_cursor_buffer, push_software_cursor, VexelRenderElement};
 use crate::input::process_input_event;
 use crate::state::VexelState;
 use crate::winit::collect_output_elements;
@@ -47,8 +54,20 @@ struct DrmOutputSurface {
     output: Output,
     _global: GlobalId,
     compositor: VexelDrmCompositor,
+    phys_size: Size<i32, Physical>,
+    bg_elem_id: Id,
+    bg_commit: CommitCounter,
+    last_damage_gen: u64,
+    last_full_redraw: Instant,
     waiting_vblank: bool,
     last_queue: Instant,
+}
+
+fn is_virtual_drm_driver(driver: &str) -> bool {
+    matches!(
+        driver.to_ascii_lowercase().as_str(),
+        "bochs-drm" | "bochs" | "virtio_gpu" | "qxl" | "vmwgfx" | "simpledrm" | "vkms" | "cirrus"
+    )
 }
 
 fn find_drm_gpu(seat_name: &str) -> Result<PathBuf, String> {
@@ -91,6 +110,29 @@ pub fn run_drm_backend(
     let (mut drm, drm_notifier) = DrmDevice::new(drm_fd.clone(), true)
         .map_err(|e| format!("failed to initialize DrmDevice: {e}"))?;
 
+    let driver_name = drm
+        .get_driver()
+        .map(|d| d.name().to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let is_virtual_drm = is_virtual_drm_driver(&driver_name);
+    let no_hw_cursors = is_virtual_drm
+        || std::env::var("WLR_NO_HARDWARE_CURSORS").as_deref() == Ok("1")
+        || std::env::var("VEXEL_NO_HW_CURSORS").as_deref() == Ok("1");
+    let force_full_redraw = is_virtual_drm
+        || std::env::var("VEXEL_DRM_FULL_REDRAW").as_deref() == Ok("1");
+    let frame_flags = if no_hw_cursors {
+        FrameFlags::empty()
+    } else {
+        FrameFlags::DEFAULT
+    };
+    info!(
+        driver = %driver_name,
+        is_virtual_drm,
+        no_hw_cursors,
+        force_full_redraw,
+        "initialized DRM device"
+    );
+
     let gbm = GbmDevice::new(drm_fd.clone())
         .map_err(|e| format!("failed to create GbmDevice: {e}"))?;
 
@@ -116,9 +158,11 @@ pub fn run_drm_backend(
         })
         .map_err(|e| format!("failed to register libinput source: {e}"))?;
 
+    let session_resumed = Rc::new(Cell::new(false));
+    let session_resumed_cb = session_resumed.clone();
     let mut libinput_for_session = libinput_ctx.clone();
     loop_handle
-        .insert_source(session_notifier, move |event, _, _state| match event {
+        .insert_source(session_notifier, move |event, _, state| match event {
             SessionEvent::PauseSession => {
                 info!("session paused (VT switch)");
                 libinput_for_session.suspend();
@@ -128,6 +172,8 @@ pub fn run_drm_backend(
                 if let Err(err) = libinput_for_session.resume() {
                     warn!(error = ?err, "failed to resume libinput");
                 }
+                session_resumed_cb.set(true);
+                state.mark_dirty();
             }
         })
         .map_err(|e| format!("failed to register session notifier: {e}"))?;
@@ -138,7 +184,7 @@ pub fn run_drm_backend(
         .map_err(|e| format!("failed to query DRM resources: {e}"))?;
 
     let render_formats = renderer.egl_context().dmabuf_render_formats().clone();
-    let color_formats = [Fourcc::Argb8888, Fourcc::Xrgb8888];
+    let color_formats = [Fourcc::Xrgb8888, Fourcc::Argb8888];
     let initial_scale = state.output_scale_f64();
 
     let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
@@ -223,6 +269,7 @@ pub fn run_drm_backend(
         );
         let exporter = GbmFramebufferExporter::new(gbm.clone(), None);
 
+        let cursor_gbm = if no_hw_cursors { None } else { Some(gbm.clone()) };
         let compositor = match DrmCompositor::new(
             &output,
             drm_surface,
@@ -232,7 +279,7 @@ pub fn run_drm_backend(
             color_formats,
             render_formats.clone(),
             drm.cursor_size(),
-            Some(gbm.clone()),
+            cursor_gbm,
         ) {
             Ok(c) => c,
             Err(err) => {
@@ -255,6 +302,11 @@ pub fn run_drm_backend(
             output,
             _global: global,
             compositor,
+            phys_size: (w as i32, h as i32).into(),
+            bg_elem_id: Id::new(),
+            bg_commit: CommitCounter::default(),
+            last_damage_gen: 0,
+            last_full_redraw: Instant::now(),
             waiting_vblank: false,
             last_queue: Instant::now(),
         });
@@ -320,6 +372,16 @@ pub fn run_drm_backend(
             let _ = state.display_handle.flush_clients();
         }
 
+        // Recover KMS state after VT switch back
+        if session_resumed.replace(false) {
+            for s in &mut surfaces {
+                if let Err(err) = s.compositor.reset_state() {
+                    warn!(output = %s.output.name(), error = %err, "DRM reset_state failed on resume");
+                }
+                s.waiting_vblank = false;
+            }
+        }
+
         // Render each output that is ready for a new frame
         let clear_color = state.bg_clear_color();
         let elapsed = state.start_time.elapsed();
@@ -342,18 +404,59 @@ pub fn run_drm_backend(
             if out_geo.to_f64().contains(state.pointer_location) {
                 let local_ptr = state.pointer_location - out_geo.loc.to_f64();
                 let mut cursor_elems = Vec::with_capacity(1);
-                push_software_cursor(&mut cursor_elems, &mut renderer, &cursor_buf, local_ptr, scale);
+                push_software_cursor(
+                    &mut cursor_elems,
+                    &mut renderer,
+                    &cursor_buf,
+                    local_ptr,
+                    scale,
+                    !no_hw_cursors,
+                );
                 if let Some(ce) = cursor_elems.pop() {
                     elements.insert(0, ce);
                 }
             }
 
+            // On virtual/software DRM drivers (bochs-drm, virtio-gpu 2D, llvmpipe/kms_swrast),
+            // partial damage / FB_DAMAGE_CLIPS can leave stale pixels burned into the framebuffer.
+            // Pushing a persistent full-output opaque background element whose CommitCounter only
+            // bumps when input/Wayland state changed forces a clean full-frame repaint with zero
+            // swapchain churn and zero idle CPU overhead.
+            if force_full_redraw {
+                let dirty = state.damage_generation != s.last_damage_gen
+                    || s.last_full_redraw.elapsed() >= Duration::from_millis(500);
+                if dirty {
+                    s.bg_commit.increment();
+                    s.last_damage_gen = state.damage_generation;
+                    s.last_full_redraw = Instant::now();
+                }
+                let bg = SolidColorRenderElement::new(
+                    s.bg_elem_id.clone(),
+                    Rectangle::from_size(s.phys_size),
+                    s.bg_commit,
+                    clear_color,
+                    Kind::Unspecified,
+                );
+                elements.push(VexelRenderElement::Solid(bg));
+            }
+
             match s
                 .compositor
-                .render_frame(&mut renderer, &elements, clear_color, FrameFlags::DEFAULT)
+                .render_frame(&mut renderer, &elements, clear_color, frame_flags)
             {
                 Ok(res) => {
                     if !res.is_empty {
+                        if res.needs_sync() {
+                            if let PrimaryPlaneElement::Swapchain(ref elem) = res.primary_element {
+                                if let Err(err) = elem.sync.wait() {
+                                    warn!(
+                                        output = %s.output.name(),
+                                        error = ?err,
+                                        "DRM swapchain sync wait failed"
+                                    );
+                                }
+                            }
+                        }
                         if let Err(err) = s.compositor.queue_frame(()) {
                             warn!(output = %s.output.name(), error = %err, "queue_frame failed");
                         } else {

@@ -127,6 +127,8 @@ pub struct VexelState {
     pub next_window_id: u64,
     pub cascade_step: i32,
     pub window_meta: HashMap<u32, WindowMeta>,
+    /// Incremented whenever input, Wayland commits, or WM state mutates visual output.
+    pub damage_generation: u64,
 }
 
 impl VexelState {
@@ -195,7 +197,12 @@ impl VexelState {
             next_window_id: 1,
             cascade_step: 0,
             window_meta: HashMap::new(),
+            damage_generation: 1,
         }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.damage_generation = self.damage_generation.wrapping_add(1);
     }
 
     // -------------------------------------------------------------------------
@@ -889,6 +896,12 @@ impl VexelState {
     }
 
     pub fn handle_ipc_request(&mut self, req: IpcRequest) -> IpcResponse {
+        if !matches!(
+            req.call,
+            IpcMethod::Ping | IpcMethod::GetStats | IpcMethod::GetTheme | IpcMethod::ListWindows
+        ) {
+            self.mark_dirty();
+        }
         match req.call {
             IpcMethod::Ping => IpcResponse::ok(
                 req.id,

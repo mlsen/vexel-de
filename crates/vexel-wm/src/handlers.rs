@@ -119,6 +119,7 @@ impl CompositorHandler for VexelState {
 
         self.popups.commit(surface);
         self.handle_xdg_commit(surface);
+        self.mark_dirty();
     }
 }
 
@@ -228,6 +229,7 @@ impl WlrLayerShellHandler for VexelState {
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        self.mark_dirty();
         let destroyed_wl = surface.wl_surface().clone();
         for output in self.outputs.clone() {
             let mut map = layer_map_for_output(&output);
@@ -351,6 +353,7 @@ impl XdgShellHandler for VexelState {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.mark_dirty();
         let key = surface.wl_surface().id().protocol_id();
         self.window_meta.remove(&key);
         self.title_cache.remove(&key);

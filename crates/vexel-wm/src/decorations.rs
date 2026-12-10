@@ -561,7 +561,13 @@ pub fn push_software_cursor(
     cursor_buf: &MemoryRenderBuffer,
     local_pointer: Point<f64, Logical>,
     scale: Scale<f64>,
+    use_hw_cursor_hint: bool,
 ) {
+    let kind = if use_hw_cursor_hint {
+        Kind::Cursor
+    } else {
+        Kind::Unspecified
+    };
     if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
         renderer,
         local_pointer.to_physical(scale),
@@ -569,7 +575,7 @@ pub fn push_software_cursor(
         None,
         None,
         None,
-        Kind::Cursor,
+        kind,
     ) {
         out.push(VexelRenderElement::Memory(elem));
     }

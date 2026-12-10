@@ -15,6 +15,11 @@
     graphics = true;
     diskSize = 8192;
     resolution = { x = 1600; y = 900; };
+    # Use VirtIO-VGA instead of legacy QEMU std/bochs-drm for crisp 1600x900 DRM/KMS
+    qemu.options = [
+      "-vga none"
+      "-device virtio-vga,xres=1600,yres=900"
+    ];
   };
 
   # Passwordless dev login on TTY1 -> auto-launch VEXEL DE on DRM/KMS!
