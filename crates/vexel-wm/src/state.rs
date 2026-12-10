@@ -23,6 +23,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Serial, Size},
     wayland::{
         compositor::{with_states, CompositorClientState, CompositorState},
+        fractional_scale::{with_fractional_scale, FractionalScaleManagerState},
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
         shell::{
@@ -33,6 +34,7 @@ use smithay::{
             },
         },
         shm::ShmState,
+        viewporter::ViewporterState,
     },
 };
 use tracing::{info, warn};
@@ -91,6 +93,10 @@ pub struct VexelState {
     #[allow(dead_code)]
     pub xdg_decoration_state: XdgDecorationState,
     pub layer_shell_state: WlrLayerShellState,
+    #[allow(dead_code)]
+    pub fractional_scale_manager_state: FractionalScaleManagerState,
+    #[allow(dead_code)]
+    pub viewporter_state: ViewporterState,
     pub shm_state: ShmState,
     #[allow(dead_code)]
     pub output_manager_state: OutputManagerState,
@@ -139,6 +145,8 @@ impl VexelState {
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let fractional_scale_manager_state = FractionalScaleManagerState::new::<Self>(&dh);
+        let viewporter_state = ViewporterState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let mut seat_state = SeatState::new();
@@ -161,6 +169,8 @@ impl VexelState {
             xdg_shell_state,
             xdg_decoration_state,
             layer_shell_state,
+            fractional_scale_manager_state,
+            viewporter_state,
             shm_state,
             output_manager_state,
             seat_state,
@@ -183,6 +193,48 @@ impl VexelState {
             next_window_id: 1,
             cascade_step: 0,
             window_meta: HashMap::new(),
+        }
+    }
+
+    pub fn output_scale_f64(&self) -> f64 {
+        (self.theme.typography.ui_scale as f64).clamp(0.5, 3.0)
+    }
+
+    /// Applies a new fractional scale to the output, all Wayland client surfaces, and layer-shell panels.
+    pub fn apply_output_scale(&mut self, scale: f32) {
+        let clamped = scale.clamp(0.5, 3.0);
+        self.theme.typography.ui_scale = clamped;
+        self.config.ui_scale = Some(clamped);
+        self.title_cache.clear();
+
+        let scale_f64 = clamped as f64;
+        if let Some(output) = self.output.clone() {
+            output.change_current_state(
+                None,
+                None,
+                Some(smithay::output::Scale::Fractional(scale_f64)),
+                None,
+            );
+            if let Some(geo) = self.space.output_geometry(&output) {
+                self.output_size = geo.size;
+            }
+            let mut map = layer_map_for_output(&output);
+            map.arrange();
+            for layer in map.layers() {
+                with_states(layer.wl_surface(), |states| {
+                    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
+                });
+                layer.layer_surface().send_pending_configure();
+            }
+        }
+
+        // Notify every open window's wl_surface of the new preferred fractional scale (e.g. foot!)
+        for window in self.space.elements() {
+            if let Some(toplevel) = window.toplevel() {
+                with_states(toplevel.wl_surface(), |states| {
+                    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
+                });
+            }
         }
     }
 
@@ -400,7 +452,7 @@ impl VexelState {
         let outer = self.snap_zone_outer_rect(zone);
         let has_ssd = self.window_has_ssd(window);
         let tb_h = if has_ssd {
-            self.theme.scaled_titlebar_height().max(26) as i32
+            self.theme.geometry.titlebar_height.max(26) as i32
         } else {
             0
         };
@@ -474,7 +526,7 @@ impl VexelState {
         };
         let key = toplevel.wl_surface().id().protocol_id();
         let tb_h = if self.window_has_ssd(window) {
-            self.theme.scaled_titlebar_height().max(26) as i32
+            self.theme.geometry.titlebar_height.max(26) as i32
         } else {
             0
         };
@@ -645,6 +697,8 @@ impl VexelState {
         }
         let theme_id = self.config.theme.clone();
         self.load_theme(&theme_id)?;
+        let scale = self.theme.typography.ui_scale;
+        self.apply_output_scale(scale);
         Ok(())
     }
 
@@ -769,16 +823,14 @@ impl VexelState {
                 if !scale.is_finite() || !(0.5..=3.0).contains(&scale) {
                     return IpcResponse::err(req.id, -32602, "scale must be between 0.5 and 3.0");
                 }
-                self.theme.typography.ui_scale = scale;
-                self.config.ui_scale = Some(scale);
-                self.title_cache.clear();
-                info!(scale, "updated ui_scale via IPC");
+                self.apply_output_scale(scale);
+                info!(scale, "updated fractional output & UI scale via IPC");
                 IpcResponse::ok(
                     req.id,
                     json!({
                         "ui_scale": scale,
-                        "taskbar_height": self.theme.scaled_taskbar_height(),
-                        "titlebar_height": self.theme.scaled_titlebar_height(),
+                        "logical_width": self.output_size.w,
+                        "logical_height": self.output_size.h,
                     }),
                 )
             }
@@ -826,7 +878,11 @@ impl VexelState {
         );
 
         let area = self.usable_work_area();
-        let tb_h = self.theme.scaled_titlebar_height().max(26) as i32;
+        let tb_h = self.theme.geometry.titlebar_height.max(26) as i32;
+        let scale_f64 = self.output_scale_f64();
+        with_states(surface.wl_surface(), |states| {
+            with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
+        });
         let window = Window::new_wayland_window(surface);
         let offset = (self.cascade_step % 8) * 34;
         self.cascade_step += 1;

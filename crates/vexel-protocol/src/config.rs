@@ -265,7 +265,7 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/vexel.kdl");
         let cfg = VexelConfig::from_file(&path).expect("failed to parse config/vexel.kdl");
         assert_eq!(cfg.theme, "slate-carbon");
-        assert_eq!(cfg.ui_scale, Some(1.15));
+        assert_eq!(cfg.ui_scale, Some(1.25));
         assert!(cfg.keybinds.len() >= 8);
     }
 }

@@ -4,7 +4,7 @@
 theme "slate-carbon"
 
 ui {
-    scale 1.15
+    scale 1.25
 }
 
 keybinds {

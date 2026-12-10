@@ -34,6 +34,7 @@ pub struct TaskbarState {
     pub clock_date: String,
     pub hovered: Option<TaskbarHit>,
     pub hit_zones: Vec<(HitRect, TaskbarHit)>,
+    pub render_scale: f32,
 }
 
 impl TaskbarState {
@@ -47,24 +48,27 @@ impl TaskbarState {
             clock_date,
             hovered: None,
             hit_zones: Vec::new(),
+            render_scale: 2.0,
         }
     }
 
     pub fn hit_test(&self, px: f64, py: f64) -> Option<TaskbarHit> {
+        let s = self.render_scale as f64;
         for (rect, hit) in &self.hit_zones {
-            if rect.contains(px, py) {
+            if rect.contains(px * s, py * s) {
                 return Some(*hit);
             }
         }
         None
     }
 
-    pub fn render(&mut self, canvas: &mut Canvas, text: &mut TextEngine) {
+    pub fn render(&mut self, canvas: &mut Canvas, text: &mut TextEngine, buf_scale: f32) {
         self.hit_zones.clear();
+        self.render_scale = buf_scale;
 
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
-        let s = self.theme.typography.ui_scale.clamp(0.75, 2.5);
+        let s = buf_scale.clamp(1.0, 3.0);
 
         let bg = Color::from_hex_or(&self.theme.colors.taskbar, Color::rgba(17, 19, 25, 255));
         let surface = Color::from_hex_or(&self.theme.colors.surface, Color::rgba(26, 30, 40, 255));
@@ -83,13 +87,13 @@ impl TaskbarState {
 
         let ui_font = self.theme.typography.ui_font.clone();
         let mono_font = self.theme.typography.mono_font.clone();
-        let ui_size = (self.theme.typography.base_size * s * 0.94).clamp(11.0, 22.0);
-        let small_size = (self.theme.typography.base_size * s * 0.80).clamp(9.5, 18.0);
-        let mono_size = (self.theme.typography.mono_size * s * 0.88).clamp(10.0, 20.0);
+        let ui_size = (self.theme.typography.base_size * s * 0.94).clamp(11.0, 44.0);
+        let small_size = (self.theme.typography.base_size * s * 0.80).clamp(9.5, 36.0);
+        let mono_size = (self.theme.typography.mono_size * s * 0.88).clamp(10.0, 40.0);
 
         // Background & crisp 1px top border
         canvas.clear(bg);
-        canvas.fill_rect(0.0, 0.0, w as f32, 1.0, border);
+        canvas.fill_rect(0.0, 0.0, w as f32, s.round().max(1.0), border);
 
         let pad_x = (6.0 * s).round() as i32;
         let item_h = (h - (8.0 * s).round() as i32).max(22);
@@ -353,8 +357,9 @@ impl TaskbarState {
                     ((14.0 * s).round() as i32, text_sec)
                 };
                 let ind_x = rect.x + (rect.w - ind_w) / 2;
-                let ind_y = rect.y + rect.h - 3;
-                canvas.fill_rounded_rect(ind_x as f32, ind_y as f32, ind_w as f32, 2.0, 1.0, ind_col);
+                let ind_h = (2.0 * s).round().max(2.0);
+                let ind_y = rect.y + rect.h - (3.0 * s).round() as i32;
+                canvas.fill_rounded_rect(ind_x as f32, ind_y as f32, ind_w as f32, ind_h, ind_h * 0.5, ind_col);
 
                 // Mini app badge
                 let bx = rect.x + (7.0 * s).round() as i32;

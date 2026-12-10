@@ -74,7 +74,7 @@ impl ShellApp {
         }
 
         if let Some(theme) = ipc_client::get_theme() {
-            let new_h = theme.scaled_taskbar_height().max(32);
+            let new_h = theme.geometry.taskbar_height.max(32);
             let old_key = (
                 self.taskbar.theme.meta.id.clone(),
                 (self.taskbar.theme.typography.ui_scale * 1000.0).round() as u32,
@@ -125,13 +125,15 @@ impl ShellApp {
             return;
         }
 
-        let width = self.width;
-        let height = self.height;
-        let stride = width as i32 * 4;
+        // Render at 2x buffer scale for razor-sharp HiDPI text across any fractional output scale!
+        let buf_scale: u32 = 2;
+        let phys_w = self.width * buf_scale;
+        let phys_h = self.height * buf_scale;
+        let stride = phys_w as i32 * 4;
 
         let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
-            width as i32,
-            height as i32,
+            phys_w as i32,
+            phys_h as i32,
             stride,
             wl_shm::Format::Argb8888,
         ) else {
@@ -139,13 +141,14 @@ impl ShellApp {
             return;
         };
 
-        if let Some(mut canvas) = Canvas::new(width, height) {
-            self.taskbar.render(&mut canvas, &mut self.text_engine);
+        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+            self.taskbar.render(&mut canvas, &mut self.text_engine, buf_scale as f32);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
         let surface = self.layer.wl_surface();
-        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.set_buffer_scale(buf_scale as i32);
+        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if let Err(err) = buffer.attach_to(surface) {
             warn!(error = ?err, "failed to attach taskbar buffer");
@@ -390,7 +393,7 @@ fn main() {
     let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
 
     let theme = load_initial_theme();
-    let bar_h = theme.scaled_taskbar_height().max(32);
+    let bar_h = theme.geometry.taskbar_height.max(32);
 
     let surface = compositor.create_surface(&qh);
     let layer = layer_shell.create_layer_surface(
@@ -406,7 +409,7 @@ fn main() {
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.commit();
 
-    let pool = SlotPool::new((2560 * bar_h * 4) as usize, &shm).expect("failed to create wl_shm pool");
+    let pool = SlotPool::new((3840 * bar_h * 4 * 4) as usize, &shm).expect("failed to create wl_shm pool");
     let (clock_time, clock_date) = local_clock_strings();
 
     let mut app = ShellApp {

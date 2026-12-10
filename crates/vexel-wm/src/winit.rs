@@ -13,7 +13,11 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
-        winit::platform::pump_events::PumpStatus,
+        winit::{
+            dpi::LogicalSize,
+            platform::pump_events::PumpStatus,
+            window::WindowAttributes,
+        },
     },
     utils::{Rectangle, Scale, Transform},
     wayland::shell::wlr_layer::Layer,
@@ -45,7 +49,10 @@ pub fn run_winit_backend(
     event_loop: &mut EventLoop<'static, VexelState>,
     state: &mut VexelState,
 ) -> Result<(), String> {
-    let (mut backend, mut winit_evt_loop) = winit::init::<GlesRenderer>()
+    let attrs = WindowAttributes::default()
+        .with_title("VEXEL DE — Wayland Compositor")
+        .with_inner_size(LogicalSize::new(1600, 960));
+    let (mut backend, mut winit_evt_loop) = winit::init_from_attributes::<GlesRenderer>(attrs)
         .map_err(|e| format!("failed to initialize winit backend: {e:?}"))?;
 
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
@@ -66,12 +73,22 @@ pub fn run_winit_backend(
         },
     );
     let _global = output.create_global::<VexelState>(&state.display_handle);
-    output.change_current_state(Some(mode), Some(Transform::Flipped180), None, Some((0, 0).into()));
+    let initial_scale = state.output_scale_f64();
+    output.change_current_state(
+        Some(mode),
+        Some(Transform::Flipped180),
+        Some(smithay::output::Scale::Fractional(initial_scale)),
+        Some((0, 0).into()),
+    );
     output.set_preferred(mode);
 
     state.space.map_output(&output, (0, 0));
     state.output = Some(output.clone());
-    state.output_size = (initial_size.w, initial_size.h).into();
+    state.output_size = state
+        .space
+        .output_geometry(&output)
+        .map(|g| g.size)
+        .unwrap_or_else(|| (initial_size.w, initial_size.h).into());
 
     state.spawn_shell_if_enabled();
 
@@ -93,7 +110,11 @@ pub fn run_winit_backend(
                 };
                 output.change_current_state(Some(new_mode), None, None, None);
                 output.set_preferred(new_mode);
-                state.output_size = (size.w, size.h).into();
+                state.output_size = state
+                    .space
+                    .output_geometry(&output)
+                    .map(|g| g.size)
+                    .unwrap_or_else(|| (size.w, size.h).into());
                 let mut map = layer_map_for_output(&output);
                 map.arrange();
                 for layer in map.layers() {
@@ -138,12 +159,12 @@ pub fn run_winit_backend(
             match backend.bind() {
                 Ok((renderer, mut framebuffer)) => {
                     let mut elements: Vec<VexelRenderElement> = Vec::new();
-                    let scale = Scale::from(1.0);
+                    let scale = Scale::from(output.current_scale().fractional_scale());
 
                     push_layers(&mut elements, renderer, &output, Layer::Overlay, scale);
 
                     if let Some(zone) = state.snap_preview {
-                        push_snap_preview(&mut elements, state, zone);
+                        push_snap_preview(&mut elements, state, zone, scale);
                     }
 
                     push_layers(&mut elements, renderer, &output, Layer::Top, scale);
@@ -171,7 +192,7 @@ pub fn run_winit_backend(
                         );
                         elements.extend(win_elems);
 
-                        push_window_chrome(&mut elements, renderer, state, &window, loc, is_focused);
+                        push_window_chrome(&mut elements, renderer, state, &window, loc, is_focused, scale);
                     }
 
                     push_layers(&mut elements, renderer, &output, Layer::Bottom, scale);

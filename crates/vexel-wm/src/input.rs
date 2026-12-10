@@ -144,10 +144,8 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
         }
         BindAction::SetScale(scale) => {
             if scale.is_finite() && (0.5..=3.0).contains(&scale) {
-                state.theme.typography.ui_scale = scale;
-                state.config.ui_scale = Some(scale);
-                state.title_cache.clear();
-                info!(scale, "updated ui_scale via keybind");
+                state.apply_output_scale(scale);
+                info!(scale, "updated fractional output & UI scale via keybind");
             }
         }
         BindAction::Reload => {

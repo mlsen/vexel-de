@@ -89,7 +89,7 @@ impl PointerGrab<VexelState> for MoveSurfaceGrab {
 
         let delta = event.location - self.start_data.location;
         let tb_h = if data.window_has_ssd(&self.window) {
-            data.theme.scaled_titlebar_height().max(26) as i32
+            data.theme.geometry.titlebar_height.max(26) as i32
         } else {
             0
         };

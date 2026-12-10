@@ -1,7 +1,8 @@
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
-    delegate_seat, delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_data_device, delegate_fractional_scale, delegate_layer_shell,
+    delegate_output, delegate_seat, delegate_shm, delegate_viewporter, delegate_xdg_decoration,
+    delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface as DesktopLayerSurface, PopupKind},
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
@@ -22,6 +23,7 @@ use smithay::{
             get_parent, is_sync_subsurface, with_states, CompositorClientState, CompositorHandler,
             CompositorState,
         },
+        fractional_scale::{with_fractional_scale, FractionalScaleHandler},
         output::OutputHandler,
         selection::{
             data_device::{
@@ -150,6 +152,15 @@ impl ClientDndGrabHandler for VexelState {}
 impl ServerDndGrabHandler for VexelState {}
 
 impl OutputHandler for VexelState {}
+
+impl FractionalScaleHandler for VexelState {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let scale = self.output_scale_f64();
+        with_states(&surface, |states| {
+            with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+        });
+    }
+}
 
 impl WlrLayerShellHandler for VexelState {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
@@ -363,6 +374,8 @@ delegate_shm!(VexelState);
 delegate_seat!(VexelState);
 delegate_data_device!(VexelState);
 delegate_output!(VexelState);
+delegate_fractional_scale!(VexelState);
+delegate_viewporter!(VexelState);
 delegate_layer_shell!(VexelState);
 delegate_xdg_shell!(VexelState);
 delegate_xdg_decoration!(VexelState);
