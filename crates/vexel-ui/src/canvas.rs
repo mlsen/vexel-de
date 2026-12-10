@@ -134,6 +134,40 @@ impl Canvas {
         data[idx + 3] = (sa + (data[idx + 3] as u32 * inv_sa + 127) / 255).min(255) as u8;
     }
 
+    /// Blits a straight-alpha RGBA image scaled cleanly into `(dst_x, dst_y, dst_w, dst_h)`.
+    pub fn draw_rgba_scaled(
+        &mut self,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+    ) {
+        if src_w == 0 || src_h == 0 || dst_w <= 0 || dst_h <= 0 {
+            return;
+        }
+        if src_rgba.len() < (src_w as usize * src_h as usize * 4) {
+            return;
+        }
+        for dy in 0..dst_h {
+            let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
+            for dx in 0..dst_w {
+                let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize;
+                let off = (sy * src_w as usize + sx) * 4;
+                let a = src_rgba[off + 3];
+                if a > 0 {
+                    self.blend_pixel(
+                        dst_x + dx,
+                        dst_y + dy,
+                        Color::rgba(src_rgba[off], src_rgba[off + 1], src_rgba[off + 2], a),
+                    );
+                }
+            }
+        }
+    }
+
     /// Premultiplied RGBA bytes (`Fourcc::Abgr8888` on little-endian).
     pub fn as_rgba_bytes(&self) -> &[u8] {
         self.pixmap.data()

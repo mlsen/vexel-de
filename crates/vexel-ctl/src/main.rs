@@ -53,6 +53,12 @@ enum ThemeAction {
     Get,
     /// Switch active theme (slate-carbon, frosted-fluent, crisp-daylight)
     Set { name: String },
+    /// Sync active VEXEL theme to GTK3/4, Qt5/6 (qt5ct/qt6ct), and xdg-desktop-portal
+    Sync {
+        /// Also write GTK/Qt/gsettings configs in $XDG_CONFIG_HOME (default writes ~/.config/vexel/generated)
+        #[arg(long, default_value_t = false)]
+        host: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -152,6 +158,42 @@ fn main() {
             }
             return;
         }
+        Command::Theme {
+            action: ThemeAction::Sync { host },
+        } => {
+            let theme = match send_request(IpcMethod::GetTheme) {
+                Ok(resp) => match resp.result.and_then(|v| serde_json::from_value::<vexel_protocol::Theme>(v).ok()) {
+                    Some(t) => t,
+                    None => {
+                        eprintln!("Error: invalid theme payload from vexel-wm");
+                        std::process::exit(1);
+                    }
+                },
+                Err(msg) => {
+                    eprintln!("Error: {msg}");
+                    std::process::exit(1);
+                }
+            };
+            match vexel_protocol::sync_theme_to_system(&theme, host) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "theme": report.theme_id,
+                            "host_applied": report.host_applied,
+                            "portal_synced": report.portal_synced,
+                            "written_files": report.written_files,
+                        }))
+                        .unwrap()
+                    );
+                }
+                Err(msg) => {
+                    eprintln!("Error: {msg}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         _ => {}
     }
 
@@ -162,6 +204,7 @@ fn main() {
         Command::Theme { action } => match action {
             ThemeAction::Get => IpcMethod::GetTheme,
             ThemeAction::Set { name } => IpcMethod::SetTheme { name },
+            ThemeAction::Sync { .. } => unreachable!(),
         },
         Command::Ui {
             action: UiAction::Scale { factor },

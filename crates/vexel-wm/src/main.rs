@@ -187,6 +187,9 @@ fn main() {
     let loop_handle = event_loop.handle();
     let loop_signal = event_loop.get_signal();
 
+    let apply_host_theme_sync = matches!(backend, BackendChoice::Drm)
+        || env::var("VEXEL_THEME_SYNC").as_deref() == Ok("1");
+
     let mut state = VexelState::new(
         &mut display,
         loop_handle.clone(),
@@ -197,7 +200,9 @@ fn main() {
         theme,
         socket_name.clone(),
         !cli.no_shell,
+        apply_host_theme_sync,
     );
+    state.spawn_theme_sync();
 
     loop_handle
         .insert_source(listening_socket, |client_stream, _, state| {

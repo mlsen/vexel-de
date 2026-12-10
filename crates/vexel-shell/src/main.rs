@@ -7,6 +7,7 @@ mod quick_settings;
 mod system;
 mod taskbar;
 mod time;
+mod tray;
 
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind};
@@ -56,8 +57,10 @@ use crate::quick_settings::{QuickSettingsHit, QuickSettingsState, QS_HEIGHT, QS_
 use crate::system::{NetKind, SystemStatus, SystemWorker};
 use crate::taskbar::{TaskbarHit, TaskbarState};
 use crate::time::local_clock_strings;
+use crate::tray::{TrayItem, TrayWorker};
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
 struct OutputTaskbar {
@@ -128,6 +131,8 @@ struct ShellApp {
     notify_daemon: NotificationDaemonHandle,
     system_status: SystemStatus,
     sys_worker: SystemWorker,
+    tray_items: Vec<TrayItem>,
+    tray_worker: TrayWorker,
 
     apps: Vec<DesktopApp>,
 
@@ -185,6 +190,7 @@ impl ShellApp {
         tb.dnd = self.notifications.dnd;
         tb.notification_count = self.notifications.items.len();
         tb.quick_settings_open = self.quick_settings.is_some();
+        tb.tray_items = self.tray_items.clone();
 
         info!(output = %output_name, primary = is_primary, height = bar_h, "created per-monitor taskbar");
 
@@ -385,6 +391,17 @@ impl ShellApp {
                 self.sync_taskbar_status_fields();
                 if let Some(qs) = &mut self.quick_settings {
                     qs.dirty = true;
+                }
+            }
+        }
+        if let Some(items) = self.tray_worker.poll_latest() {
+            if items != self.tray_items {
+                self.tray_items = items.clone();
+                for bar in &mut self.bars {
+                    bar.taskbar.tray_items = items.clone();
+                    if bar.taskbar.show_telemetry {
+                        bar.dirty = true;
+                    }
                 }
             }
         }
@@ -1429,6 +1446,28 @@ impl PointerHandler for ShellApp {
                                     qh,
                                 );
                             }
+                            (Some(TaskbarHit::TrayBtn(idx)), BTN_LEFT) => {
+                                self.close_overlay();
+                                self.close_quick_settings();
+                                if let Some(item) = self.tray_items.get(idx) {
+                                    self.tray_worker.activate(
+                                        item,
+                                        event.position.0.round() as i32,
+                                        event.position.1.round() as i32,
+                                    );
+                                }
+                            }
+                            (Some(TaskbarHit::TrayBtn(idx)), BTN_RIGHT) => {
+                                self.close_overlay();
+                                self.close_quick_settings();
+                                if let Some(item) = self.tray_items.get(idx) {
+                                    self.tray_worker.secondary_activate(
+                                        item,
+                                        event.position.0.round() as i32,
+                                        event.position.1.round() as i32,
+                                    );
+                                }
+                            }
                             (Some(TaskbarHit::QuickSettingsBtn), BTN_LEFT) => {
                                 self.open_or_toggle_quick_settings(Some(&bar_out), qh);
                             }
@@ -1556,6 +1595,7 @@ fn main() {
     let ctrl_socket = bind_shell_control_socket();
     let notify_daemon = start_notification_daemon();
     let sys_worker = SystemWorker::spawn();
+    let tray_worker = TrayWorker::spawn();
     let system_status = SystemStatus::default();
 
     let mut app = ShellApp {
@@ -1579,6 +1619,8 @@ fn main() {
         notify_daemon,
         system_status,
         sys_worker,
+        tray_items: Vec::new(),
+        tray_worker,
         apps,
         pointer: None,
         keyboard: None,

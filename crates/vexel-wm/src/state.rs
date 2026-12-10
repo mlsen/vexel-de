@@ -118,6 +118,8 @@ pub struct VexelState {
     pub theme: Theme,
     pub socket_name: String,
     pub auto_spawn_shell: bool,
+    /// When true (DRM/KMS session or VEXEL_THEME_SYNC=1), theme changes also sync GTK/Qt/Portal.
+    pub apply_host_theme_sync: bool,
 
     pub text_engine: TextEngine,
     pub title_cache: HashMap<u32, TitlebarTextCache>,
@@ -145,6 +147,7 @@ impl VexelState {
         theme: Theme,
         socket_name: String,
         auto_spawn_shell: bool,
+        apply_host_theme_sync: bool,
     ) -> Self {
         let dh = display.handle();
 
@@ -193,6 +196,7 @@ impl VexelState {
             theme,
             socket_name,
             auto_spawn_shell,
+            apply_host_theme_sync,
             text_engine: TextEngine::new(),
             title_cache: HashMap::new(),
             snap_preview: None,
@@ -840,7 +844,26 @@ impl VexelState {
         let display_name = theme.meta.name.clone();
         self.theme = theme;
         self.title_cache.clear();
+        self.spawn_theme_sync();
         Ok(display_name)
+    }
+
+    /// Runs GTK/Qt/Portal theme sync on a detached background thread so theme switches stay instant.
+    pub fn spawn_theme_sync(&self) {
+        let theme = self.theme.clone();
+        let apply_host = self.apply_host_theme_sync;
+        let _ = std::thread::Builder::new()
+            .name("vexel-theme-sync".into())
+            .spawn(move || match vexel_protocol::sync_theme_to_system(&theme, apply_host) {
+                Ok(report) => info!(
+                    theme = %report.theme_id,
+                    host_applied = report.host_applied,
+                    portal_synced = report.portal_synced,
+                    files = report.written_files.len(),
+                    "synced VEXEL theme tokens"
+                ),
+                Err(err) => warn!(error = %err, "theme sync failed"),
+            });
     }
 
     pub fn reload_config_and_theme(&mut self) -> Result<(), String> {

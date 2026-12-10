@@ -1,6 +1,8 @@
 use vexel_protocol::{Appearance, Theme, WindowInfo};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
+use crate::tray::TrayItem;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HitRect {
     pub x: i32,
@@ -22,6 +24,7 @@ pub enum TaskbarHit {
     StartBtn,
     LauncherBtn,
     TaskBtn(u64),
+    TrayBtn(usize),
     QuickSettingsBtn,
     ShowDesktop,
 }
@@ -29,6 +32,7 @@ pub enum TaskbarHit {
 pub struct TaskbarState {
     pub theme: Theme,
     pub windows: Vec<WindowInfo>,
+    pub tray_items: Vec<TrayItem>,
     pub wm_pss_kib: u64,
     pub shell_pss_kib: u64,
     pub clock_time: String,
@@ -52,6 +56,7 @@ impl TaskbarState {
         Self {
             theme,
             windows: Vec::new(),
+            tray_items: Vec::new(),
             wm_pss_kib: 0,
             shell_pss_kib: 0,
             clock_time,
@@ -289,6 +294,90 @@ impl TaskbarState {
         }
         self.hit_zones.push((qs_rect, TaskbarHit::QuickSettingsBtn));
 
+        // SNI System Tray icons (just left of Quick Settings on primary bar)
+        let mut next_right_x = qs_rect.x - gap;
+        if self.show_telemetry && !self.tray_items.is_empty() {
+            let tray_btn_s = (item_h - (2.0 * s).round() as i32).clamp(22, (30.0 * s).round() as i32);
+            let tray_y = item_y + (item_h - tray_btn_s) / 2;
+            let tray_gap = (4.0 * s).round() as i32;
+            let max_tray = self.tray_items.len().min(6);
+            let err_col = Color::from_hex_or(&self.theme.colors.err, Color::rgba(229, 91, 105, 255));
+
+            for idx in (0..max_tray).rev() {
+                let item = &self.tray_items[idx];
+                let tx = next_right_x - tray_btn_s;
+                let rect = HitRect {
+                    x: tx,
+                    y: tray_y,
+                    w: tray_btn_s,
+                    h: tray_btn_s,
+                };
+                if self.hovered == Some(TaskbarHit::TrayBtn(idx)) {
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        radius,
+                        hover_col,
+                    );
+                }
+                if let Some(ref pix) = item.pixmap {
+                    let inset = (4.0 * s).round() as i32;
+                    let icon_s = (tray_btn_s - inset * 2).max(12);
+                    canvas.draw_rgba_scaled(
+                        &pix.rgba,
+                        pix.width,
+                        pix.height,
+                        rect.x + inset,
+                        rect.y + inset,
+                        icon_s,
+                        icon_s,
+                    );
+                } else {
+                    canvas.fill_rounded_rect(
+                        rect.x as f32 + (2.0 * s),
+                        rect.y as f32 + (2.0 * s),
+                        rect.w as f32 - (4.0 * s),
+                        rect.h as f32 - (4.0 * s),
+                        (4.0 * s).clamp(2.0, 6.0),
+                        surface,
+                    );
+                    let lbl = item.short_label();
+                    text.draw_text(
+                        canvas,
+                        &lbl,
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (small_size * 0.78).max(8.5),
+                            bold: true,
+                            color: text_pri,
+                            align: TextAlign::Center,
+                        },
+                    );
+                }
+                if item.needs_attention {
+                    let dot = (5.0 * s).round();
+                    canvas.fill_rounded_rect(
+                        (rect.x + rect.w) as f32 - dot - (2.0 * s),
+                        rect.y as f32 + (2.0 * s),
+                        dot,
+                        dot,
+                        dot * 0.5,
+                        err_col,
+                    );
+                }
+                self.hit_zones.push((rect, TaskbarHit::TrayBtn(idx)));
+                next_right_x = tx - tray_gap;
+            }
+            next_right_x -= (2.0 * s).round() as i32;
+        }
+
         // Live PSS Telemetry pill ("DE 36M  WM 26M  SH 10M")
         let wm_mib = (self.wm_pss_kib + 512) / 1024;
         let sh_mib = (self.shell_pss_kib + 512) / 1024;
@@ -304,11 +393,11 @@ impl TaskbarState {
         };
         let tele_w = (text.measure_width(&telemetry_txt, tele_style).ceil() as i32 + (14.0 * s) as i32).max(90);
         let right_boundary = if self.show_telemetry && w > (760.0 * s) as i32 {
-            let tele_x = qs_rect.x - gap - tele_w;
+            let tele_x = next_right_x - gap - tele_w;
             text.draw_text(canvas, &telemetry_txt, tele_x, item_y, tele_w, item_h, tele_style);
             tele_x - gap
         } else {
-            qs_rect.x - gap
+            next_right_x - gap
         };
 
         // -----------------------------------------------------------------
