@@ -24,6 +24,7 @@ pub enum TaskbarHit {
     StartBtn,
     LauncherBtn,
     TaskBtn(u64),
+    TelemetryBtn,
     TrayBtn(usize),
     QuickSettingsBtn,
     ShowDesktop,
@@ -394,7 +395,41 @@ impl TaskbarState {
         let tele_w = (text.measure_width(&telemetry_txt, tele_style).ceil() as i32 + (14.0 * s) as i32).max(90);
         let right_boundary = if self.show_telemetry && w > (760.0 * s) as i32 {
             let tele_x = next_right_x - gap - tele_w;
-            text.draw_text(canvas, &telemetry_txt, tele_x, item_y, tele_w, item_h, tele_style);
+            let tele_rect = HitRect {
+                x: tele_x,
+                y: item_y,
+                w: tele_w,
+                h: item_h,
+            };
+            if self.hovered == Some(TaskbarHit::TelemetryBtn) {
+                canvas.fill_rounded_rect(
+                    tele_rect.x as f32,
+                    tele_rect.y as f32,
+                    tele_rect.w as f32,
+                    tele_rect.h as f32,
+                    radius,
+                    hover_col,
+                );
+            }
+            let tele_draw_style = TextStyle {
+                align: TextAlign::Center,
+                color: if self.hovered == Some(TaskbarHit::TelemetryBtn) {
+                    text_pri
+                } else {
+                    text_sec
+                },
+                ..tele_style
+            };
+            text.draw_text(
+                canvas,
+                &telemetry_txt,
+                tele_x,
+                item_y,
+                tele_w,
+                item_h,
+                tele_draw_style,
+            );
+            self.hit_zones.push((tele_rect, TaskbarHit::TelemetryBtn));
             tele_x - gap
         } else {
             next_right_x - gap

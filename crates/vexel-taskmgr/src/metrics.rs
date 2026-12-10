@@ -1,0 +1,449 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+
+const HISTORY_LEN: usize = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcSortCol {
+    Name,
+    Pid,
+    Cpu,
+    Mem,
+    State,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcEntry {
+    pub pid: i32,
+    pub name: String,
+    pub cmdline: String,
+    pub state: char,
+    pub cpu_pct: f32,
+    pub rss_kib: u64,
+    pub pss_kib: Option<u64>,
+    pub threads: u32,
+}
+
+impl ProcEntry {
+    pub fn display_mem_kib(&self) -> u64 {
+        self.pss_kib.unwrap_or(self.rss_kib)
+    }
+
+    pub fn is_vexel(&self) -> bool {
+        self.name.starts_with("vexel-")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CpuTicks {
+    total: u64,
+    idle: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemSnapshot {
+    pub cpu_total_pct: f32,
+    pub per_core_pct: Vec<f32>,
+    pub mem_total_kib: u64,
+    pub mem_used_kib: u64,
+    pub mem_cached_kib: u64,
+    pub swap_total_kib: u64,
+    pub swap_used_kib: u64,
+    pub load_avg: String,
+    pub uptime_str: String,
+    pub kernel_str: String,
+    pub total_procs: usize,
+    pub total_threads: u32,
+    pub vexel_pss_kib: u64,
+    pub processes: Vec<ProcEntry>,
+    pub cpu_history: VecDeque<f32>,
+    pub mem_history: VecDeque<f32>,
+}
+
+pub struct MetricsSampler {
+    prev_total: CpuTicks,
+    prev_cores: Vec<CpuTicks>,
+    prev_proc_ticks: HashMap<i32, u64>,
+    page_size_kib: u64,
+    num_cpus: f32,
+    kernel_str: String,
+    cpu_history: VecDeque<f32>,
+    mem_history: VecDeque<f32>,
+}
+
+impl MetricsSampler {
+    pub fn new() -> Self {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        let (total, cores) = read_cpu_ticks();
+        let num_cpus = cores.len().max(1) as f32;
+        let kernel_str = read_kernel_release();
+
+        let mut cpu_history = VecDeque::with_capacity(HISTORY_LEN);
+        let mut mem_history = VecDeque::with_capacity(HISTORY_LEN);
+        for _ in 0..HISTORY_LEN {
+            cpu_history.push_back(0.0);
+            mem_history.push_back(0.0);
+        }
+
+        let mut s = Self {
+            prev_total: total,
+            prev_cores: cores,
+            prev_proc_ticks: HashMap::new(),
+            page_size_kib: page_size / 1024,
+            num_cpus,
+            kernel_str,
+            cpu_history,
+            mem_history,
+        };
+        // Seed initial per-process CPU ticks so the first visible sample has clean deltas
+        let _ = s.sample(ProcSortCol::Cpu, false, "");
+        s
+    }
+
+    pub fn sample(
+        &mut self,
+        sort_col: ProcSortCol,
+        sort_asc: bool,
+        filter: &str,
+    ) -> SystemSnapshot {
+        let (cur_total, cur_cores) = read_cpu_ticks();
+        let total_delta = cur_total.total.saturating_sub(self.prev_total.total);
+        let cpu_total_pct = calc_cpu_pct(&self.prev_total, &cur_total);
+
+        let mut per_core_pct = Vec::with_capacity(cur_cores.len());
+        for (i, c) in cur_cores.iter().enumerate() {
+            let pct = self
+                .prev_cores
+                .get(i)
+                .map(|p| calc_cpu_pct(p, c))
+                .unwrap_or(0.0);
+            per_core_pct.push(pct);
+        }
+        self.prev_total = cur_total;
+        self.prev_cores = cur_cores;
+
+        let (mem_total_kib, mem_used_kib, mem_cached_kib, swap_total_kib, swap_used_kib) =
+            read_meminfo();
+        let mem_pct = if mem_total_kib > 0 {
+            (mem_used_kib as f32 / mem_total_kib as f32) * 100.0
+        } else {
+            0.0
+        };
+
+        if self.cpu_history.len() >= HISTORY_LEN {
+            self.cpu_history.pop_front();
+        }
+        self.cpu_history.push_back(cpu_total_pct);
+
+        if self.mem_history.len() >= HISTORY_LEN {
+            self.mem_history.pop_front();
+        }
+        self.mem_history.push_back(mem_pct);
+
+        let mut new_proc_ticks = HashMap::with_capacity(self.prev_proc_ticks.len().max(128));
+        let mut all_procs = Vec::with_capacity(256);
+        let mut total_threads: u32 = 0;
+        let mut vexel_pss_kib: u64 = 0;
+
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(s) = fname.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = s.parse::<i32>() else {
+                    continue;
+                };
+                if let Some((mut proc_entry, ticks)) =
+                    read_proc_entry(pid, self.page_size_kib)
+                {
+                    total_threads = total_threads.saturating_add(proc_entry.threads);
+                    if let Some(&prev_t) = self.prev_proc_ticks.get(&pid) {
+                        if total_delta > 0 {
+                            let dp = ticks.saturating_sub(prev_t);
+                            proc_entry.cpu_pct =
+                                ((dp as f32 / total_delta as f32) * 100.0 * self.num_cpus)
+                                    .clamp(0.0, 100.0 * self.num_cpus);
+                        }
+                    }
+                    if proc_entry.is_vexel() {
+                        let pss = read_proc_pss_kib(pid);
+                        proc_entry.pss_kib = pss;
+                        vexel_pss_kib += pss.unwrap_or(proc_entry.rss_kib);
+                    }
+                    new_proc_ticks.insert(pid, ticks);
+                    all_procs.push(proc_entry);
+                }
+            }
+        }
+        self.prev_proc_ticks = new_proc_ticks;
+        let total_procs = all_procs.len();
+
+        let q = filter.trim().to_ascii_lowercase();
+        let mut filtered: Vec<ProcEntry> = if q.is_empty() {
+            all_procs
+        } else {
+            all_procs
+                .into_iter()
+                .filter(|p| {
+                    p.name.to_ascii_lowercase().contains(&q)
+                        || p.cmdline.to_ascii_lowercase().contains(&q)
+                        || p.pid.to_string().contains(&q)
+                })
+                .collect()
+        };
+
+        sort_processes(&mut filtered, sort_col, sort_asc);
+
+        SystemSnapshot {
+            cpu_total_pct,
+            per_core_pct,
+            mem_total_kib,
+            mem_used_kib,
+            mem_cached_kib,
+            swap_total_kib,
+            swap_used_kib,
+            load_avg: read_loadavg(),
+            uptime_str: read_uptime_str(),
+            kernel_str: self.kernel_str.clone(),
+            total_procs,
+            total_threads,
+            vexel_pss_kib,
+            processes: filtered,
+            cpu_history: self.cpu_history.clone(),
+            mem_history: self.mem_history.clone(),
+        }
+    }
+}
+
+pub fn sort_processes(list: &mut [ProcEntry], col: ProcSortCol, asc: bool) {
+    list.sort_by(|a, b| {
+        let ord = match col {
+            ProcSortCol::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            ProcSortCol::Pid => a.pid.cmp(&b.pid),
+            ProcSortCol::Cpu => a
+                .cpu_pct
+                .partial_cmp(&b.cpu_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.display_mem_kib().cmp(&b.display_mem_kib())),
+            ProcSortCol::Mem => a
+                .display_mem_kib()
+                .cmp(&b.display_mem_kib())
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+            ProcSortCol::State => a.state.cmp(&b.state),
+        };
+        if asc { ord } else { ord.reverse() }
+    });
+}
+
+pub fn send_signal(pid: i32, sig: i32) -> Result<(), String> {
+    if pid <= 1 || pid == std::process::id() as i32 {
+        return Err("Geschützter Systemprozess".into());
+    }
+    let ret = unsafe { libc::kill(pid, sig) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Signal fehlgeschlagen: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+pub fn format_kib(kib: u64) -> String {
+    if kib >= 1024 * 1024 {
+        format!("{:.2} GiB", kib as f64 / (1024.0 * 1024.0))
+    } else if kib >= 1024 {
+        format!("{:.1} MiB", kib as f64 / 1024.0)
+    } else {
+        format!("{kib} KiB")
+    }
+}
+
+fn calc_cpu_pct(prev: &CpuTicks, cur: &CpuTicks) -> f32 {
+    let dt = cur.total.saturating_sub(prev.total);
+    let di = cur.idle.saturating_sub(prev.idle);
+    if dt == 0 {
+        return 0.0;
+    }
+    (((dt.saturating_sub(di)) as f32 / dt as f32) * 100.0).clamp(0.0, 100.0)
+}
+
+fn parse_cpu_line(line: &str) -> Option<CpuTicks> {
+    let mut nums = line.split_whitespace().skip(1).filter_map(|t| t.parse::<u64>().ok());
+    let user = nums.next()?;
+    let nice = nums.next()?;
+    let system = nums.next()?;
+    let idle = nums.next()?;
+    let iowait = nums.next().unwrap_or(0);
+    let irq = nums.next().unwrap_or(0);
+    let softirq = nums.next().unwrap_or(0);
+    let steal = nums.next().unwrap_or(0);
+    let total = user + nice + system + idle + iowait + irq + softirq + steal;
+    Some(CpuTicks {
+        total,
+        idle: idle + iowait,
+    })
+}
+
+fn read_cpu_ticks() -> (CpuTicks, Vec<CpuTicks>) {
+    let Ok(raw) = fs::read_to_string("/proc/stat") else {
+        return (CpuTicks::default(), Vec::new());
+    };
+    let mut total = CpuTicks::default();
+    let mut cores = Vec::new();
+    for line in raw.lines() {
+        if line.starts_with("cpu ") {
+            if let Some(t) = parse_cpu_line(line) {
+                total = t;
+            }
+        } else if line.starts_with("cpu") {
+            if let Some(t) = parse_cpu_line(line) {
+                cores.push(t);
+            }
+        } else {
+            break;
+        }
+    }
+    (total, cores)
+}
+
+fn read_meminfo() -> (u64, u64, u64, u64, u64) {
+    let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
+        return (0, 0, 0, 0, 0);
+    };
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    let mut buffers = 0u64;
+    let mut cached = 0u64;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let key = parts.next().unwrap_or("");
+        let val = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        match key {
+            "MemTotal:" => total = val,
+            "MemAvailable:" => avail = val,
+            "Buffers:" => buffers = val,
+            "Cached:" => cached = val,
+            "SwapTotal:" => swap_total = val,
+            "SwapFree:" => swap_free = val,
+            _ => {}
+        }
+    }
+    let used = total.saturating_sub(avail);
+    let swap_used = swap_total.saturating_sub(swap_free);
+    (total, used, buffers + cached, swap_total, swap_used)
+}
+
+fn read_proc_entry(pid: i32, page_size_kib: u64) -> Option<(ProcEntry, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let name = stat[open + 1..close].to_string();
+    let rest = stat.get(close + 2..)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    if fields.len() < 22 {
+        return None;
+    }
+    let state = fields[0].chars().next().unwrap_or('?');
+    let utime: u64 = fields[11].parse().unwrap_or(0);
+    let stime: u64 = fields[12].parse().unwrap_or(0);
+    let threads: u32 = fields[17].parse().unwrap_or(1);
+    let rss_pages: u64 = fields[21].parse().unwrap_or(0);
+    let rss_kib = rss_pages.saturating_mul(page_size_kib);
+
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .map(|bytes| {
+            bytes
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("[{name}]"));
+
+    Some((
+        ProcEntry {
+            pid,
+            name,
+            cmdline,
+            state,
+            cpu_pct: 0.0,
+            rss_kib,
+            pss_kib: None,
+            threads,
+        },
+        utime.saturating_add(stime),
+    ))
+}
+
+fn read_proc_pss_kib(pid: i32) -> Option<u64> {
+    let content = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            if let Some(val) = rest.split_whitespace().next() {
+                if let Ok(kib) = val.parse::<u64>() {
+                    return Some(kib);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_loadavg() -> String {
+    fs::read_to_string("/proc/loadavg")
+        .ok()
+        .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join("  "))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn read_uptime_str() -> String {
+    let secs = fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0) as u64;
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let mins = (secs % 3600) / 60;
+    if days > 0 {
+        format!("{days}d {hours:02}h {mins:02}m")
+    } else {
+        format!("{hours:02}h {mins:02}m")
+    }
+}
+
+fn read_kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| format!("Linux {}", s.trim()))
+        .unwrap_or_else(|_| "Linux".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cpu_ticks_and_samples_system() {
+        let a = parse_cpu_line("cpu  100 0 50 850 0 0 0 0").unwrap();
+        let b = parse_cpu_line("cpu  150 0 75 900 0 0 0 0").unwrap();
+        let pct = calc_cpu_pct(&a, &b);
+        assert!(pct > 55.0 && pct < 65.0);
+
+        let mut sampler = MetricsSampler::new();
+        let snap = sampler.sample(ProcSortCol::Mem, false, "");
+        assert!(snap.mem_total_kib > 0);
+        assert!(!snap.processes.is_empty());
+        assert!(!snap.per_core_pct.is_empty());
+    }
+}

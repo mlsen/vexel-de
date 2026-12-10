@@ -65,12 +65,32 @@ impl Default for VexelConfig {
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
                     key: "Return".into(),
-                    action: BindAction::Spawn("foot".into()),
+                    action: BindAction::Spawn("vexel-term".into()),
                 },
                 Keybind {
                     mods: Modifiers { alt: true, ..Default::default() },
                     key: "Return".into(),
-                    action: BindAction::Spawn("foot".into()),
+                    action: BindAction::Spawn("vexel-term".into()),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "e".into(),
+                    action: BindAction::Spawn("vexel-files".into()),
+                },
+                Keybind {
+                    mods: Modifiers { alt: true, ..Default::default() },
+                    key: "e".into(),
+                    action: BindAction::Spawn("vexel-files".into()),
+                },
+                Keybind {
+                    mods: Modifiers { ctrl: true, shift: true, ..Default::default() },
+                    key: "Escape".into(),
+                    action: BindAction::Spawn("vexel-taskmgr".into()),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "Escape".into(),
+                    action: BindAction::Spawn("vexel-taskmgr".into()),
                 },
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },

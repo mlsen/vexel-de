@@ -2854,6 +2854,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vexel-taskmgr"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "smithay-client-toolkit",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "vexel-protocol",
+ "vexel-ui",
+ "wayland-client",
+]
+
+[[package]]
 name = "vexel-term"
 version = "0.1.0"
 dependencies = [

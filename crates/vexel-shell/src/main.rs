@@ -1468,6 +1468,11 @@ impl PointerHandler for ShellApp {
                                     );
                                 }
                             }
+                            (Some(TaskbarHit::TelemetryBtn), BTN_LEFT) => {
+                                self.close_overlay();
+                                self.close_quick_settings();
+                                ipc_client::spawn("vexel-taskmgr --tab vexel");
+                            }
                             (Some(TaskbarHit::QuickSettingsBtn), BTN_LEFT) => {
                                 self.open_or_toggle_quick_settings(Some(&bar_out), qh);
                             }
