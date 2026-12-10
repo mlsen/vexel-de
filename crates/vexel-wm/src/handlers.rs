@@ -1,23 +1,27 @@
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_xdg_decoration, delegate_xdg_shell,
-    desktop::PopupKind,
+    delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
+    delegate_seat, delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
+    desktop::{layer_map_for_output, LayerSurface as DesktopLayerSurface, PopupKind},
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
         Seat, SeatHandler, SeatState,
     },
+    output::Output,
     reexports::{
         wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1,
         wayland_server::{
-            protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
+            protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
             Client, Resource,
         },
     },
     utils::Serial,
     wayland::{
         buffer::BufferHandler,
-        compositor::{get_parent, is_sync_subsurface, CompositorClientState, CompositorHandler, CompositorState},
+        compositor::{
+            get_parent, is_sync_subsurface, with_states, CompositorClientState, CompositorHandler,
+            CompositorState,
+        },
         output::OutputHandler,
         selection::{
             data_device::{
@@ -26,14 +30,20 @@ use smithay::{
             },
             SelectionHandler,
         },
-        shell::xdg::{
-            decoration::XdgDecorationHandler, PopupSurface, PositionerState, ToplevelSurface,
-            XdgShellHandler, XdgShellState,
+        shell::{
+            wlr_layer::{
+                KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface,
+                LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState,
+            },
+            xdg::{
+                decoration::XdgDecorationHandler, PopupSurface, PositionerState, ToplevelSurface,
+                XdgShellHandler, XdgShellState,
+            },
         },
         shm::{ShmHandler, ShmState},
     },
 };
-use tracing::warn;
+use tracing::{info, warn};
 use vexel_protocol::SnapZone;
 
 use crate::grabs::MoveSurfaceGrab;
@@ -64,6 +74,28 @@ impl CompositorHandler for VexelState {
             }
         }
 
+        // Handle wlr-layer-shell commits & arrange exclusive zones
+        if let Some(output) = self.output.clone() {
+            let mut map = layer_map_for_output(&output);
+            let found = map
+                .layers()
+                .find(|l| l.wl_surface() == surface)
+                .cloned();
+            if let Some(layer) = found {
+                let initial_configure_sent = with_states(surface, |states| {
+                    states
+                        .data_map
+                        .get::<LayerSurfaceData>()
+                        .map(|d| d.lock().unwrap().initial_configure_sent)
+                        .unwrap_or(false)
+                });
+                map.arrange();
+                if !initial_configure_sent {
+                    layer.layer_surface().send_configure();
+                }
+            }
+        }
+
         self.popups.commit(surface);
         self.handle_xdg_commit(surface);
     }
@@ -88,7 +120,12 @@ impl SeatHandler for VexelState {
         &mut self.seat_state
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: smithay::input::pointer::CursorImageStatus) {}
+    fn cursor_image(
+        &mut self,
+        _seat: &Seat<Self>,
+        _image: smithay::input::pointer::CursorImageStatus,
+    ) {
+    }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let dh = &self.display_handle;
@@ -111,6 +148,69 @@ impl ClientDndGrabHandler for VexelState {}
 impl ServerDndGrabHandler for VexelState {}
 
 impl OutputHandler for VexelState {}
+
+impl WlrLayerShellHandler for VexelState {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: WlrLayerSurface,
+        output: Option<wl_output::WlOutput>,
+        layer: Layer,
+        namespace: String,
+    ) {
+        let target_output = output
+            .as_ref()
+            .and_then(Output::from_resource)
+            .or_else(|| self.output.clone());
+
+        let Some(output) = target_output else {
+            warn!(namespace = %namespace, "no output available for new layer surface");
+            return;
+        };
+
+        let wl_surface = surface.wl_surface().clone();
+        let desktop_layer = DesktopLayerSurface::new(surface, namespace.clone());
+        let wants_kb_exclusive = matches!(layer, Layer::Overlay | Layer::Top)
+            && matches!(
+                desktop_layer.cached_state().keyboard_interactivity,
+                KeyboardInteractivity::Exclusive
+            );
+        {
+            let mut map = layer_map_for_output(&output);
+            if let Err(err) = map.map_layer(&desktop_layer) {
+                warn!(namespace = %namespace, error = ?err, "failed to map layer surface");
+                return;
+            }
+            map.arrange();
+        }
+
+        info!(namespace = %namespace, layer = ?layer, "mapped wlr-layer-shell surface");
+
+        if wants_kb_exclusive {
+            if let Some(kb) = self.seat.get_keyboard() {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                kb.set_focus(self, Some(wl_surface), serial);
+            }
+        }
+    }
+
+    fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        if let Some(output) = self.output.clone() {
+            let mut map = layer_map_for_output(&output);
+            let found = map
+                .layers()
+                .find(|l| l.layer_surface() == &surface)
+                .cloned();
+            if let Some(layer) = found {
+                map.unmap_layer(&layer);
+                map.arrange();
+            }
+        }
+    }
+}
 
 impl XdgShellHandler for VexelState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -148,9 +248,6 @@ impl XdgShellHandler for VexelState {
         let Some(pointer) = seat.get_pointer() else {
             return;
         };
-        if !pointer.has_grab(serial) {
-            // Allow interactive move when triggered from a valid pointer click
-        }
         let Some(start_data) = pointer.grab_start_data() else {
             return;
         };
@@ -202,6 +299,7 @@ impl XdgShellHandler for VexelState {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let key = surface.wl_surface().id().protocol_id();
         self.window_meta.remove(&key);
+        self.title_cache.remove(&key);
         let window = self
             .space
             .elements()
@@ -210,8 +308,12 @@ impl XdgShellHandler for VexelState {
         if let Some(window) = window {
             self.space.unmap_elem(&window);
         }
-        // Focus topmost remaining window
-        let top = self.space.elements().last().cloned();
+        let top = self
+            .space
+            .elements()
+            .rev()
+            .find(|w| !self.window_is_minimized(w))
+            .cloned();
         if let Some(top) = top {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             self.focus_window(&top, serial);
@@ -221,7 +323,6 @@ impl XdgShellHandler for VexelState {
 
 impl XdgDecorationHandler for VexelState {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        // VEXEL prefers Server-Side Decorations (SSD) for uniform Windows-style titlebars.
         self.set_window_ssd(&toplevel, true);
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
@@ -260,6 +361,7 @@ delegate_shm!(VexelState);
 delegate_seat!(VexelState);
 delegate_data_device!(VexelState);
 delegate_output!(VexelState);
+delegate_layer_shell!(VexelState);
 delegate_xdg_shell!(VexelState);
 delegate_xdg_decoration!(VexelState);
 

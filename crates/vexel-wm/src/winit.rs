@@ -9,18 +9,37 @@ use smithay::{
         },
         winit::{self, WinitEvent},
     },
+    desktop::layer_map_for_output,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
         winit::platform::pump_events::PumpStatus,
     },
     utils::{Rectangle, Scale, Transform},
+    wayland::shell::wlr_layer::Layer,
 };
 use tracing::{error, info};
 
 use crate::decorations::{push_snap_preview, push_window_chrome, VexelRenderElement};
 use crate::input::process_input_event;
 use crate::state::VexelState;
+
+fn push_layers(
+    elements: &mut Vec<VexelRenderElement>,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    layer_kind: Layer,
+    scale: Scale<f64>,
+) {
+    let map = layer_map_for_output(output);
+    for layer in map.layers_on(layer_kind).rev() {
+        if let Some(geo) = map.layer_geometry(layer) {
+            let loc = geo.loc.to_physical_precise_round(scale);
+            let elems = layer.render_elements::<VexelRenderElement>(renderer, loc, scale, 1.0);
+            elements.extend(elems);
+        }
+    }
+}
 
 pub fn run_winit_backend(
     event_loop: &mut EventLoop<'static, VexelState>,
@@ -29,7 +48,6 @@ pub fn run_winit_backend(
     let (mut backend, mut winit_evt_loop) = winit::init::<GlesRenderer>()
         .map_err(|e| format!("failed to initialize winit backend: {e:?}"))?;
 
-    // Safe to export WAYLAND_DISPLAY now that winit has already connected to the host display
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
 
     let initial_size = backend.window_size();
@@ -74,6 +92,7 @@ pub fn run_winit_backend(
                 output.change_current_state(Some(new_mode), None, None, None);
                 output.set_preferred(new_mode);
                 state.output_size = (size.w, size.h).into();
+                layer_map_for_output(&output).arrange();
             }
             WinitEvent::Input(input_event) => process_input_event(state, input_event),
             WinitEvent::CloseRequested => {
@@ -88,8 +107,7 @@ pub fn run_winit_backend(
             break;
         }
 
-        // Drain pending Wayland/IPC roundtrips immediately before rendering so new clients
-        // (like `foot`) complete their startup handshake without waiting 1 frame per roundtrip!
+        // Drain pending Wayland/IPC roundtrips immediately before rendering
         for _ in 0..16 {
             let _ = state.display_handle.flush_clients();
             if let Err(err) = event_loop.dispatch(Some(Duration::ZERO), state) {
@@ -103,7 +121,8 @@ pub fn run_winit_backend(
             break;
         }
 
-        // Render front-to-back: Snap preview -> Windows (surface + SSD chrome per window in Z-order)
+        // Render front-to-back:
+        // Overlay layers -> Snap preview -> Top layers (Taskbar) -> Windows + SSD -> Bottom/Bg layers
         let size = backend.window_size();
         let damage = Rectangle::from_size(size);
         let clear_color = state.bg_clear_color();
@@ -113,22 +132,30 @@ pub fn run_winit_backend(
             match backend.bind() {
                 Ok((renderer, mut framebuffer)) => {
                     let mut elements: Vec<VexelRenderElement> = Vec::new();
+                    let scale = Scale::from(1.0);
+
+                    push_layers(&mut elements, renderer, &output, Layer::Overlay, scale);
 
                     if let Some(zone) = state.snap_preview {
                         push_snap_preview(&mut elements, state, zone);
                     }
 
-                    let scale = Scale::from(1.0);
-                    for window in state.space.elements().rev() {
-                        let Some(loc) = state.space.element_location(window) else {
-                            continue;
-                        };
+                    push_layers(&mut elements, renderer, &output, Layer::Top, scale);
+
+                    let visible_windows: Vec<_> = state
+                        .space
+                        .elements()
+                        .rev()
+                        .filter(|w| !state.window_is_minimized(w))
+                        .filter_map(|w| state.space.element_location(w).map(|loc| (w.clone(), loc)))
+                        .collect();
+
+                    for (window, loc) in visible_windows {
                         let is_focused = focused_surface
                             .as_ref()
                             .and_then(|fs| window.toplevel().map(|t| t.wl_surface() == fs))
                             .unwrap_or(false);
 
-                        // Client surface elements (above its own border/titlebar)
                         let render_loc = (loc - window.geometry().loc).to_physical_precise_round(scale);
                         let win_elems = window.render_elements::<VexelRenderElement>(
                             renderer,
@@ -138,9 +165,11 @@ pub fn run_winit_backend(
                         );
                         elements.extend(win_elems);
 
-                        // VEXEL SSD titlebar & crisp focus border for this window
-                        push_window_chrome(&mut elements, state, window, loc, is_focused);
+                        push_window_chrome(&mut elements, renderer, state, &window, loc, is_focused);
                     }
+
+                    push_layers(&mut elements, renderer, &output, Layer::Bottom, scale);
+                    push_layers(&mut elements, renderer, &output, Layer::Background, scale);
 
                     if let Err(err) = damage_tracker.render_output(
                         renderer,
@@ -162,15 +191,20 @@ pub fn run_winit_backend(
             error!(error = ?err, "backend.submit failed");
         }
 
-        // Send frame callbacks to clients
+        // Send frame callbacks to windows and layer-shell surfaces
         let elapsed = state.start_time.elapsed();
         state.space.elements().for_each(|window| {
             window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
         });
+        {
+            let map = layer_map_for_output(&output);
+            for layer in map.layers() {
+                layer.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+            }
+        }
         state.space.refresh();
         state.popups.cleanup();
 
-        // Short wait + immediate flush so Wayland replies leave the socket right away
         let _ = state.display_handle.flush_clients();
         if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(4)), state) {
             error!(error = %err, "calloop dispatch error");

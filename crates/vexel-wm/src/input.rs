@@ -1,4 +1,3 @@
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use smithay::{
@@ -124,7 +123,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
 
 fn execute_bind_action(state: &mut VexelState, action: BindAction) {
     match action {
-        BindAction::Spawn(cmd) => spawn_command(&cmd, &state.socket_name),
+        BindAction::Spawn(cmd) => state.spawn_command(&cmd),
         BindAction::Snap(zone) => {
             if let Some(win) = state.focused_window() {
                 state.snap_window(&win, zone);
@@ -147,6 +146,7 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
             if scale.is_finite() && (0.5..=3.0).contains(&scale) {
                 state.theme.typography.ui_scale = scale;
                 state.config.ui_scale = Some(scale);
+                state.title_cache.clear();
                 info!(scale, "updated ui_scale via keybind");
             }
         }
@@ -155,24 +155,6 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
                 warn!(error = %err, "reload keybind failed");
             }
         }
-    }
-}
-
-fn spawn_command(cmd: &str, socket_name: &str) {
-    let mut parts = cmd.split_whitespace();
-    let Some(program) = parts.next() else {
-        return;
-    };
-    let args: Vec<&str> = parts.collect();
-
-    match Command::new(program)
-        .args(&args)
-        .env("WAYLAND_DISPLAY", socket_name)
-        .env_remove("DISPLAY")
-        .spawn()
-    {
-        Ok(_) => info!(command = cmd, wayland_display = socket_name, "spawned Wayland app"),
-        Err(err) => warn!(command = cmd, error = %err, "failed to spawn app"),
     }
 }
 
@@ -218,6 +200,53 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
 
     if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
         let pos = pointer.current_location();
+
+        // Layer-shell Overlay & Top surfaces (e.g. Taskbar, Start Menu, Quick Launcher) take priority!
+        if let Some((layer_surface, _)) = state.layer_surface_under(
+            pos,
+            &[
+                smithay::wayland::shell::wlr_layer::Layer::Overlay,
+                smithay::wayland::shell::wlr_layer::Layer::Top,
+            ],
+        ) {
+            let wants_kb = state
+                .output
+                .as_ref()
+                .map(|output| {
+                    let map = smithay::desktop::layer_map_for_output(output);
+                    let res = map
+                        .layers()
+                        .find(|l| l.wl_surface() == &layer_surface)
+                        .map(|l| {
+                            !matches!(
+                                l.cached_state().keyboard_interactivity,
+                                smithay::wayland::shell::wlr_layer::KeyboardInteractivity::None
+                            )
+                        })
+                        .unwrap_or(false);
+                    res
+                })
+                .unwrap_or(false);
+
+            if wants_kb {
+                if let Some(kb) = state.seat.get_keyboard() {
+                    kb.set_focus(state, Some(layer_surface), serial);
+                    state.refresh_toplevel_activation();
+                }
+            }
+            pointer.button(
+                state,
+                &ButtonEvent {
+                    button,
+                    state: button_state,
+                    serial,
+                    time: event.time_msec(),
+                },
+            );
+            pointer.frame(state);
+            return;
+        }
+
         match hit_test(state, pos) {
             Some(HitResult::CloseButton(window)) if button == BTN_LEFT => {
                 if let Some(toplevel) = window.toplevel() {

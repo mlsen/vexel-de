@@ -51,10 +51,17 @@ pub struct SystemStats {
 pub enum IpcMethod {
     Ping,
     GetStats,
+    GetTheme,
     ListWindows,
+    FocusWindow { id: u64 },
+    MinimizeWindow { id: u64 },
+    ToggleWindow { id: u64 },
+    CloseWindow { id: u64 },
+    ShowDesktop,
     SetTheme { name: String },
     SetScale { scale: f32 },
     SnapFocused { zone: SnapZone },
+    Spawn { command: String },
     Reload,
 }
 

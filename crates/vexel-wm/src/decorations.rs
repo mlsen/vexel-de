@@ -1,23 +1,29 @@
 use smithay::{
-    backend::renderer::{
-        element::{
-            solid::{SolidColorBuffer, SolidColorRenderElement},
-            surface::WaylandSurfaceRenderElement,
-            Kind,
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            element::{
+                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+                solid::{SolidColorBuffer, SolidColorRenderElement},
+                surface::WaylandSurfaceRenderElement,
+                Kind,
+            },
+            gles::GlesRenderer,
         },
-        gles::GlesRenderer,
     },
     desktop::Window,
     render_elements,
-    utils::{Logical, Point, Rectangle, Scale, Size},
+    utils::{Logical, Point, Rectangle, Scale, Size, Transform},
 };
 use vexel_protocol::{SnapZone, Theme};
+use vexel_ui::{Canvas, Color, TextAlign, TextStyle};
 
-use crate::state::{parse_hex_rgba, VexelState};
+use crate::state::{parse_hex_rgba, TitleCacheKey, TitlebarTextCache, VexelState};
 
 render_elements! {
     pub VexelRenderElement<=GlesRenderer>;
     Surface = WaylandSurfaceRenderElement<GlesRenderer>,
+    Memory = MemoryRenderBufferRenderElement<GlesRenderer>,
     Solid = SolidColorRenderElement,
 }
 
@@ -52,6 +58,7 @@ pub struct TitlebarLayout {
     pub max_btn: Rectangle<i32, Logical>,
     pub min_btn: Rectangle<i32, Logical>,
     pub accent_badge: Rectangle<i32, Logical>,
+    pub title_area: Rectangle<i32, Logical>,
 }
 
 pub fn compute_titlebar_layout(
@@ -80,6 +87,10 @@ pub fn compute_titlebar_layout(
     let badge_x = titlebar.loc.x + 10;
     let badge_y = titlebar.loc.y + (tb_h - badge_size) / 2;
 
+    let title_x = badge_x + badge_size + 9;
+    let title_w = (min_x - 10 - title_x).max(0);
+    let title_area = Rectangle::new((title_x, titlebar.loc.y).into(), (title_w, tb_h).into());
+
     TitlebarLayout {
         titlebar,
         outer,
@@ -87,6 +98,7 @@ pub fn compute_titlebar_layout(
         max_btn: Rectangle::new((max_x, btn_y).into(), (btn_w, btn_h).into()),
         min_btn: Rectangle::new((min_x, btn_y).into(), (btn_w, btn_h).into()),
         accent_badge: Rectangle::new((badge_x, badge_y).into(), (badge_size, badge_size).into()),
+        title_area,
     }
 }
 
@@ -97,6 +109,9 @@ pub fn hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<HitResul
     let resize_margin = 6;
 
     for window in state.space.elements().rev() {
+        if state.window_is_minimized(window) {
+            continue;
+        }
         let Some(loc) = state.space.element_location(window) else {
             continue;
         };
@@ -121,7 +136,6 @@ pub fn hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<HitResul
                 continue;
             }
 
-            // Titlebar buttons take priority over top-right resize corner
             if layout.close_btn.contains(pt) {
                 return Some(HitResult::CloseButton(window.clone()));
             }
@@ -132,7 +146,6 @@ pub fn hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<HitResul
                 return Some(HitResult::MinimizeButton(window.clone()));
             }
 
-            // Edge/corner resize detection on outer frame
             let left = px <= layout.outer.loc.x + resize_margin;
             let right = px >= layout.outer.loc.x + layout.outer.size.w - resize_margin;
             let top = py <= layout.outer.loc.y + resize_margin;
@@ -188,10 +201,11 @@ fn with_alpha(mut c: [f32; 4], alpha: f32) -> [f32; 4] {
     c
 }
 
-/// Push SSD titlebar & focus border elements for a single window in **front-to-back** order.
+/// Push SSD titlebar (with cached cosmic-text title!) & focus border in **front-to-back** order.
 pub fn push_window_chrome(
     out: &mut Vec<VexelRenderElement>,
-    state: &VexelState,
+    renderer: &mut GlesRenderer,
+    state: &mut VexelState,
     window: &Window,
     client_loc: Point<i32, Logical>,
     is_focused: bool,
@@ -201,22 +215,20 @@ pub fn push_window_chrome(
         return;
     }
 
-    let theme = &state.theme;
-    let bw = theme.geometry.border_width.max(1) as i32;
+    let bw = state.theme.geometry.border_width.max(1) as i32;
     let border_col = if is_focused {
-        color_or(&theme.colors.border_active, [0.3, 0.55, 0.96, 1.0])
+        color_or(&state.theme.colors.border_active, [0.3, 0.55, 0.96, 1.0])
     } else {
-        color_or(&theme.colors.border, [0.16, 0.18, 0.23, 1.0])
+        color_or(&state.theme.colors.border, [0.16, 0.18, 0.23, 1.0])
     };
 
     if !state.window_has_ssd(window) {
-        // Hybrid CSD support: still draw a crisp 1px focus border around CSD windows
         let r = Rectangle::new(client_loc, geo.size);
         push_border_frame(out, r, bw, border_col);
         return;
     }
 
-    let layout = compute_titlebar_layout(client_loc, geo.size, theme);
+    let layout = compute_titlebar_layout(client_loc, geo.size, &state.theme);
     let ptr = Point::from((
         state.pointer_location.x.round() as i32,
         state.pointer_location.y.round() as i32,
@@ -227,36 +239,123 @@ pub fn push_window_chrome(
     let hover_min = layout.min_btn.contains(ptr);
 
     let tb_bg = if is_focused {
-        color_or(&theme.colors.titlebar, [0.09, 0.11, 0.14, 1.0])
+        color_or(&state.theme.colors.titlebar, [0.09, 0.11, 0.14, 1.0])
     } else {
-        color_or(&theme.colors.titlebar_inactive, [0.07, 0.08, 0.11, 1.0])
+        color_or(&state.theme.colors.titlebar_inactive, [0.07, 0.08, 0.11, 1.0])
     };
-    let accent = color_or(&theme.colors.accent, [0.3, 0.55, 0.96, 1.0]);
-    let err_col = color_or(&theme.colors.err, [0.9, 0.35, 0.41, 1.0]);
-    let divider_col = color_or(&theme.colors.border, [0.16, 0.18, 0.23, 1.0]);
+    let accent = color_or(&state.theme.colors.accent, [0.3, 0.55, 0.96, 1.0]);
+    let err_col = color_or(&state.theme.colors.err, [0.9, 0.35, 0.41, 1.0]);
+    let divider_col = color_or(&state.theme.colors.border, [0.16, 0.18, 0.23, 1.0]);
     let icon_col = if is_focused {
-        color_or(&theme.colors.text_primary, [0.91, 0.93, 0.96, 1.0])
+        color_or(&state.theme.colors.text_primary, [0.91, 0.93, 0.96, 1.0])
     } else {
-        color_or(&theme.colors.text_secondary, [0.60, 0.64, 0.71, 1.0])
+        color_or(&state.theme.colors.text_secondary, [0.60, 0.64, 0.71, 1.0])
     };
-    let hover_bg = if theme.meta.appearance == vexel_protocol::Appearance::Light {
+    let hover_bg = if state.theme.meta.appearance == vexel_protocol::Appearance::Light {
         [0.06, 0.09, 0.16, 0.09]
     } else {
         [1.0, 1.0, 1.0, 0.10]
     };
 
     // 1. Frontmost: crisp vector button glyphs
-    // Close (X)
     let close_icon_col = if hover_close { [1.0, 1.0, 1.0, 1.0] } else { icon_col };
     push_close_glyph(out, layout.close_btn, close_icon_col);
-
-    // Maximize (hollow square)
     push_max_glyph(out, layout.max_btn, icon_col);
-
-    // Minimize (horizontal dash)
     push_min_glyph(out, layout.min_btn, icon_col);
 
-    // 2. Button hover backgrounds
+    // 2. Rendered window title text (cached per window — 0% CPU when unchanged!)
+    if layout.title_area.size.w >= 24 {
+        if let Some(win_key) = VexelState::window_key(window) {
+            let (raw_title, app_id) = VexelState::window_title_and_app_id(window);
+            let display_title = if !raw_title.is_empty() {
+                raw_title
+            } else if !app_id.is_empty() {
+                app_id
+            } else {
+                "VEXEL Window".to_string()
+            };
+
+            let cache_key = TitleCacheKey {
+                title: display_title.clone(),
+                width: layout.title_area.size.w,
+                height: layout.title_area.size.h,
+                focused: is_focused,
+                theme_id: state.theme.meta.id.clone(),
+                scale_milli: (state.theme.typography.ui_scale * 1000.0).round() as u32,
+            };
+
+            let needs_rebuild = state
+                .title_cache
+                .get(&win_key)
+                .map(|c| c.key != cache_key)
+                .unwrap_or(true);
+
+            if needs_rebuild {
+                let w = layout.title_area.size.w as u32;
+                let h = layout.title_area.size.h as u32;
+                if let Some(mut canvas) = Canvas::new(w, h) {
+                    let fg_hex = if is_focused {
+                        &state.theme.colors.text_primary
+                    } else {
+                        &state.theme.colors.text_secondary
+                    };
+                    let fg = Color::from_hex_or(fg_hex, Color::WHITE);
+                    let font_size = (state.theme.typography.base_size * state.theme.typography.ui_scale * 0.94)
+                        .clamp(11.0, 24.0);
+                    let font_family = state.theme.typography.ui_font.clone();
+
+                    state.text_engine.draw_text(
+                        &mut canvas,
+                        &display_title,
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        TextStyle {
+                            font_family: Some(&font_family),
+                            monospace: false,
+                            size: font_size,
+                            bold: is_focused,
+                            color: fg,
+                            align: TextAlign::Left,
+                        },
+                    );
+
+                    let mem_buf = MemoryRenderBuffer::from_slice(
+                        canvas.as_rgba_bytes(),
+                        Fourcc::Abgr8888,
+                        (w as i32, h as i32),
+                        1,
+                        Transform::Normal,
+                        None,
+                    );
+                    state.title_cache.insert(
+                        win_key,
+                        TitlebarTextCache {
+                            key: cache_key,
+                            buffer: mem_buf,
+                        },
+                    );
+                }
+            }
+
+            if let Some(cached) = state.title_cache.get(&win_key) {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    layout.title_area.loc.to_f64().to_physical(1.0),
+                    &cached.buffer,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(VexelRenderElement::Memory(elem));
+                }
+            }
+        }
+    }
+
+    // 3. Button hover backgrounds
     if hover_close {
         push_solid(out, layout.close_btn, err_col);
     }
@@ -267,11 +366,11 @@ pub fn push_window_chrome(
         push_solid(out, layout.min_btn, hover_bg);
     }
 
-    // 3. Left accent badge pill
+    // 4. Left accent badge pill
     let badge_col = if is_focused { accent } else { with_alpha(accent, 0.42) };
     push_solid(out, layout.accent_badge, badge_col);
 
-    // 4. Titlebar bottom 1px divider
+    // 5. Titlebar bottom 1px divider
     push_solid(
         out,
         Rectangle::new(
@@ -281,10 +380,10 @@ pub fn push_window_chrome(
         divider_col,
     );
 
-    // 5. Titlebar background
+    // 6. Titlebar background
     push_solid(out, layout.titlebar, tb_bg);
 
-    // 6. Crisp outer 1px border around entire window (titlebar + client)
+    // 7. Crisp outer 1px border around entire window
     push_border_frame(out, layout.outer, bw, border_col);
 }
 
@@ -294,13 +393,9 @@ fn push_border_frame(
     bw: i32,
     col: [f32; 4],
 ) {
-    // Top
     push_solid(out, Rectangle::new((r.loc.x - bw, r.loc.y - bw).into(), (r.size.w + bw * 2, bw).into()), col);
-    // Bottom
     push_solid(out, Rectangle::new((r.loc.x - bw, r.loc.y + r.size.h).into(), (r.size.w + bw * 2, bw).into()), col);
-    // Left
     push_solid(out, Rectangle::new((r.loc.x - bw, r.loc.y).into(), (bw, r.size.h).into()), col);
-    // Right
     push_solid(out, Rectangle::new((r.loc.x + r.size.w, r.loc.y).into(), (bw, r.size.h).into()), col);
 }
 
@@ -324,7 +419,6 @@ fn push_max_glyph(out: &mut Vec<VexelRenderElement>, btn: Rectangle<i32, Logical
 }
 
 fn push_close_glyph(out: &mut Vec<VexelRenderElement>, btn: Rectangle<i32, Logical>, col: [f32; 4]) {
-    // 5 crisp diagonal steps forming an X (10x10px)
     let cx = btn.loc.x + btn.size.w / 2;
     let cy = btn.loc.y + btn.size.h / 2;
     for d in [-4, -2, 0, 2, 4] {
@@ -335,7 +429,6 @@ fn push_close_glyph(out: &mut Vec<VexelRenderElement>, btn: Rectangle<i32, Logic
     }
 }
 
-/// Push Live Aero-Snap preview overlay (translucent accent fill + 2px solid accent border).
 pub fn push_snap_preview(
     out: &mut Vec<VexelRenderElement>,
     state: &VexelState,

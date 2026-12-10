@@ -39,6 +39,8 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ThemeAction {
+    /// Print active theme tokens as JSON
+    Get,
     /// Switch active theme (slate-carbon, frosted-fluent, crisp-daylight)
     Set { name: String },
 }
@@ -53,6 +55,14 @@ enum UiAction {
 enum WindowAction {
     /// List open windows
     List,
+    /// Focus and restore a window by ID
+    Focus { id: u64 },
+    /// Minimize a window by ID
+    Minimize { id: u64 },
+    /// Toggle focus/minimize for a window by ID (Windows taskbar click behavior)
+    Toggle { id: u64 },
+    /// Close a window by ID
+    Close { id: u64 },
     /// Snap the focused window to a screen zone
     Snap { zone: CliSnapZone },
 }
@@ -106,14 +116,19 @@ fn main() {
         Command::Ping => IpcMethod::Ping,
         Command::Stats => IpcMethod::GetStats,
         Command::Reload => IpcMethod::Reload,
-        Command::Theme {
-            action: ThemeAction::Set { name },
-        } => IpcMethod::SetTheme { name },
+        Command::Theme { action } => match action {
+            ThemeAction::Get => IpcMethod::GetTheme,
+            ThemeAction::Set { name } => IpcMethod::SetTheme { name },
+        },
         Command::Ui {
             action: UiAction::Scale { factor },
         } => IpcMethod::SetScale { scale: factor },
         Command::Window { action } => match action {
             WindowAction::List => IpcMethod::ListWindows,
+            WindowAction::Focus { id } => IpcMethod::FocusWindow { id },
+            WindowAction::Minimize { id } => IpcMethod::MinimizeWindow { id },
+            WindowAction::Toggle { id } => IpcMethod::ToggleWindow { id },
+            WindowAction::Close { id } => IpcMethod::CloseWindow { id },
             WindowAction::Snap { zone } => IpcMethod::SnapFocused { zone: zone.into() },
         },
     };

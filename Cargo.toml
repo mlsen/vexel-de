@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/vexel-protocol",
+  "crates/vexel-ui",
   "crates/vexel-wm",
   "crates/vexel-ctl",
 ]
@@ -21,4 +22,7 @@ thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tiny-skia = "0.11"
+cosmic-text = "0.12"
 vexel-protocol = { path = "crates/vexel-protocol" }
+vexel-ui = { path = "crates/vexel-ui" }

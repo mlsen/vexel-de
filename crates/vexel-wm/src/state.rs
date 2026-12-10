@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::json;
 use smithay::{
-    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    backend::renderer::element::memory::MemoryRenderBuffer,
+    desktop::{layer_map_for_output, PopupManager, Space, Window, WindowSurfaceType},
     input::{Seat, SeatState},
     output::Output,
     reexports::{
@@ -23,9 +25,12 @@ use smithay::{
         compositor::{with_states, CompositorClientState, CompositorState},
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
-        shell::xdg::{
-            decoration::XdgDecorationState, SurfaceCachedState, ToplevelSurface, XdgShellState,
-            XdgToplevelSurfaceData,
+        shell::{
+            wlr_layer::{Layer, WlrLayerShellState},
+            xdg::{
+                decoration::XdgDecorationState, SurfaceCachedState, ToplevelSurface, XdgShellState,
+                XdgToplevelSurfaceData,
+            },
         },
         shm::ShmState,
     },
@@ -34,6 +39,7 @@ use tracing::{info, warn};
 use vexel_protocol::{
     IpcMethod, IpcRequest, IpcResponse, SnapZone, SystemStats, Theme, VexelConfig, WindowInfo,
 };
+use vexel_ui::TextEngine;
 
 #[derive(Default)]
 pub struct ClientState {
@@ -54,6 +60,21 @@ pub struct WindowMeta {
     pub minimized: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleCacheKey {
+    pub title: String,
+    pub width: i32,
+    pub height: i32,
+    pub focused: bool,
+    pub theme_id: String,
+    pub scale_milli: u32,
+}
+
+pub struct TitlebarTextCache {
+    pub key: TitleCacheKey,
+    pub buffer: MemoryRenderBuffer,
+}
+
 pub struct VexelState {
     pub start_time: Instant,
     pub display_handle: DisplayHandle,
@@ -69,6 +90,7 @@ pub struct VexelState {
     pub xdg_shell_state: XdgShellState,
     #[allow(dead_code)]
     pub xdg_decoration_state: XdgDecorationState,
+    pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
     #[allow(dead_code)]
     pub output_manager_state: OutputManagerState,
@@ -86,6 +108,9 @@ pub struct VexelState {
     pub themes_dir: PathBuf,
     pub theme: Theme,
     pub socket_name: String,
+
+    pub text_engine: TextEngine,
+    pub title_cache: HashMap<u32, TitlebarTextCache>,
 
     pub snap_preview: Option<SnapZone>,
     pub last_titlebar_click: Option<(u32, Instant)>,
@@ -111,6 +136,7 @@ impl VexelState {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
+        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let mut seat_state = SeatState::new();
@@ -132,6 +158,7 @@ impl VexelState {
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
+            layer_shell_state,
             shm_state,
             output_manager_state,
             seat_state,
@@ -146,6 +173,8 @@ impl VexelState {
             themes_dir,
             theme,
             socket_name,
+            text_engine: TextEngine::new(),
+            title_cache: HashMap::new(),
             snap_preview: None,
             last_titlebar_click: None,
             next_window_id: 1,
@@ -158,6 +187,18 @@ impl VexelState {
         parse_hex_rgba(&self.theme.colors.bg).unwrap_or([0.08, 0.09, 0.12, 1.0])
     }
 
+    /// Returns the usable desktop work area excluding `wlr-layer-shell` exclusive zones (e.g. taskbar).
+    pub fn usable_work_area(&self) -> Rectangle<i32, Logical> {
+        if let Some(output) = &self.output {
+            let map = layer_map_for_output(output);
+            let zone = map.non_exclusive_zone();
+            if zone.size.w > 0 && zone.size.h > 0 {
+                return zone;
+            }
+        }
+        Rectangle::new((0, 0).into(), (self.output_size.w.max(320), self.output_size.h.max(240)).into())
+    }
+
     pub fn window_key(window: &Window) -> Option<u32> {
         window.toplevel().map(|t| t.wl_surface().id().protocol_id())
     }
@@ -167,6 +208,13 @@ impl VexelState {
             .and_then(|k| self.window_meta.get(&k))
             .map(|m| m.ssd)
             .unwrap_or(true)
+    }
+
+    pub fn window_is_minimized(&self, window: &Window) -> bool {
+        Self::window_key(window)
+            .and_then(|k| self.window_meta.get(&k))
+            .map(|m| m.minimized)
+            .unwrap_or(false)
     }
 
     pub fn window_is_snapped(&self, window: &Window) -> bool {
@@ -191,14 +239,82 @@ impl VexelState {
         }
     }
 
+    pub fn window_title_and_app_id(window: &Window) -> (String, String) {
+        let Some(toplevel) = window.toplevel() else {
+            return (String::new(), String::new());
+        };
+        with_states(toplevel.wl_surface(), |states| {
+            let data = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .map(|d| d.lock().unwrap());
+            match data {
+                Some(d) => (
+                    d.title.clone().unwrap_or_default(),
+                    d.app_id.clone().unwrap_or_default(),
+                ),
+                None => (String::new(), String::new()),
+            }
+        })
+    }
+
+    pub fn layer_surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+        layers: &[Layer],
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let output = self.output.as_ref()?;
+        let map = layer_map_for_output(output);
+        for &layer_kind in layers {
+            for layer in map.layers_on(layer_kind).rev() {
+                if let Some(geo) = map.layer_geometry(layer) {
+                    if geo.to_f64().contains(pos) {
+                        if let Some((surface, loc)) =
+                            layer.surface_under(pos - geo.loc.to_f64(), WindowSurfaceType::ALL)
+                        {
+                            return Some((surface, (loc + geo.loc).to_f64()));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        // 1. Overlay & Top layer surfaces (Quick Launcher, Start Menu, Taskbar)
+        if let Some(hit) = self.layer_surface_under(pos, &[Layer::Overlay, Layer::Top]) {
+            return Some(hit);
+        }
+
+        // 2. Non-minimized windows (front-to-back)
+        for window in self.space.elements().rev() {
+            if self.window_is_minimized(window) {
+                continue;
+            }
+            if let Some(location) = self.space.element_location(window) {
+                if let Some((s, p)) =
+                    window.surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                {
+                    return Some((s, (p + location).to_f64()));
+                }
+            }
+        }
+
+        // 3. Bottom & Background layer surfaces
+        self.layer_surface_under(pos, &[Layer::Bottom, Layer::Background])
+    }
+
+    pub fn find_window_by_id(&self, id: u64) -> Option<Window> {
         self.space
-            .element_under(pos)
-            .and_then(|(window, location)| {
-                window
-                    .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                    .map(|(s, p)| (s, (p + location).to_f64()))
+            .elements()
+            .find(|w| {
+                Self::window_key(w)
+                    .and_then(|k| self.window_meta.get(&k))
+                    .map(|m| m.id == id)
+                    .unwrap_or(false)
             })
+            .cloned()
     }
 
     pub fn focused_window(&self) -> Option<Window> {
@@ -206,14 +322,20 @@ impl VexelState {
         self.space
             .elements()
             .find(|w| {
-                w.toplevel()
-                    .map(|t| t.wl_surface() == &focused_surface)
-                    .unwrap_or(false)
+                !self.window_is_minimized(w)
+                    && w.toplevel()
+                        .map(|t| t.wl_surface() == &focused_surface)
+                        .unwrap_or(false)
             })
             .cloned()
     }
 
     pub fn focus_window(&mut self, window: &Window, serial: Serial) {
+        if let Some(key) = Self::window_key(window) {
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                meta.minimized = false;
+            }
+        }
         self.space.raise_element(window, true);
         if let Some(toplevel) = window.toplevel() {
             if let Some(kb) = self.seat.get_keyboard() {
@@ -227,10 +349,11 @@ impl VexelState {
         let focused = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
         for window in self.space.elements() {
             if let Some(toplevel) = window.toplevel() {
-                let is_active = focused
-                    .as_ref()
-                    .map(|s| s == toplevel.wl_surface())
-                    .unwrap_or(false);
+                let is_active = !self.window_is_minimized(window)
+                    && focused
+                        .as_ref()
+                        .map(|s| s == toplevel.wl_surface())
+                        .unwrap_or(false);
                 toplevel.with_pending_state(|state| {
                     if is_active {
                         state.states.set(xdg_toplevel::State::Activated);
@@ -244,17 +367,24 @@ impl VexelState {
     }
 
     pub fn snap_zone_outer_rect(&self, zone: SnapZone) -> Rectangle<i32, Logical> {
-        let w = self.output_size.w.max(320);
-        let h = self.output_size.h.max(240);
+        let area = self.usable_work_area();
+        let x = area.loc.x;
+        let y = area.loc.y;
+        let w = area.size.w.max(320);
+        let h = area.size.h.max(240);
         match zone {
-            SnapZone::Left => Rectangle::new((0, 0).into(), (w / 2, h).into()),
-            SnapZone::Right => Rectangle::new((w / 2, 0).into(), (w - w / 2, h).into()),
-            SnapZone::Maximize => Rectangle::new((0, 0).into(), (w, h).into()),
-            SnapZone::TopLeft => Rectangle::new((0, 0).into(), (w / 2, h / 2).into()),
-            SnapZone::TopRight => Rectangle::new((w / 2, 0).into(), (w - w / 2, h / 2).into()),
-            SnapZone::BottomLeft => Rectangle::new((0, h / 2).into(), (w / 2, h - h / 2).into()),
+            SnapZone::Left => Rectangle::new((x, y).into(), (w / 2, h).into()),
+            SnapZone::Right => Rectangle::new((x + w / 2, y).into(), (w - w / 2, h).into()),
+            SnapZone::Maximize => Rectangle::new((x, y).into(), (w, h).into()),
+            SnapZone::TopLeft => Rectangle::new((x, y).into(), (w / 2, h / 2).into()),
+            SnapZone::TopRight => {
+                Rectangle::new((x + w / 2, y).into(), (w - w / 2, h / 2).into())
+            }
+            SnapZone::BottomLeft => {
+                Rectangle::new((x, y + h / 2).into(), (w / 2, h - h / 2).into())
+            }
             SnapZone::BottomRight => {
-                Rectangle::new((w / 2, h / 2).into(), (w - w / 2, h - h / 2).into())
+                Rectangle::new((x + w / 2, y + h / 2).into(), (w - w / 2, h - h / 2).into())
             }
         }
     }
@@ -279,9 +409,7 @@ impl VexelState {
             (outer.size.h - tb_h - bw * 2).max(100),
         ));
 
-        let output_w = self.output_size.w.max(320);
-        let output_h = self.output_size.h.max(240);
-
+        let area = self.usable_work_area();
         let meta = self.window_meta.entry(key).or_insert_with(|| {
             let id = self.next_window_id;
             self.next_window_id += 1;
@@ -294,7 +422,8 @@ impl VexelState {
             }
         });
 
-        // Save floating geometry before first snap
+        meta.minimized = false;
+
         if meta.snap.is_none() {
             if let Some(loc) = self.space.element_location(window) {
                 let size = window.geometry().size;
@@ -302,12 +431,11 @@ impl VexelState {
             }
         }
 
-        // Toggle unmaximize when requesting Maximize on an already maximized window
         if zone == SnapZone::Maximize && meta.snap == Some(SnapZone::Maximize) {
             let restore = meta.saved_geometry.take().unwrap_or_else(|| {
                 Rectangle::new(
-                    (80, tb_h + 48).into(),
-                    ((output_w * 2) / 3, (output_h * 2) / 3).into(),
+                    (area.loc.x + 80, area.loc.y + tb_h + 48).into(),
+                    ((area.size.w * 2) / 3, (area.size.h * 2) / 3).into(),
                 )
             });
             meta.snap = None;
@@ -333,7 +461,6 @@ impl VexelState {
         self.space.map_element(window.clone(), target_loc, true);
     }
 
-    /// If a window is currently maximized or snapped, restore its floating size centered under the pointer.
     pub fn unsnap_for_drag(
         &mut self,
         window: &Window,
@@ -381,21 +508,45 @@ impl VexelState {
     }
 
     pub fn minimize_window(&mut self, window: &Window) {
-        // Until M2 taskbar can restore minimized windows visually, cycle the window to the back
-        // and unfocus it so it never becomes unreachable during M1a testing.
-        let other = self
+        if let Some(key) = Self::window_key(window) {
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                meta.minimized = true;
+            }
+        }
+        let next = self
             .space
             .elements()
             .rev()
-            .find(|w| *w != window)
+            .find(|w| *w != window && !self.window_is_minimized(w))
             .cloned();
-        if let Some(next) = other {
-            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            self.focus_window(&next, serial);
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        if let Some(next_win) = next {
+            self.focus_window(&next_win, serial);
         } else if let Some(kb) = self.seat.get_keyboard() {
-            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             kb.set_focus(self, None, serial);
             self.refresh_toplevel_activation();
+        }
+    }
+
+    pub fn show_desktop_toggle(&mut self) {
+        let any_visible = self.space.elements().any(|w| !self.window_is_minimized(w));
+        if any_visible {
+            for meta in self.window_meta.values_mut() {
+                meta.minimized = true;
+            }
+            if let Some(kb) = self.seat.get_keyboard() {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                kb.set_focus(self, None, serial);
+            }
+            self.refresh_toplevel_activation();
+        } else {
+            for meta in self.window_meta.values_mut() {
+                meta.minimized = false;
+            }
+            if let Some(top) = self.space.elements().last().cloned() {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                self.focus_window(&top, serial);
+            }
         }
     }
 
@@ -404,6 +555,23 @@ impl VexelState {
             if let Some(toplevel) = win.toplevel() {
                 toplevel.send_close();
             }
+        }
+    }
+
+    pub fn spawn_command(&self, cmd: &str) {
+        let mut parts = cmd.split_whitespace();
+        let Some(program) = parts.next() else {
+            return;
+        };
+        let args: Vec<&str> = parts.collect();
+        match Command::new(program)
+            .args(&args)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .env_remove("DISPLAY")
+            .spawn()
+        {
+            Ok(_) => info!(command = cmd, wayland_display = %self.socket_name, "spawned Wayland app"),
+            Err(err) => warn!(command = cmd, error = %err, "failed to spawn app"),
         }
     }
 
@@ -421,6 +589,7 @@ impl VexelState {
         }
         let display_name = theme.meta.name.clone();
         self.theme = theme;
+        self.title_cache.clear();
         Ok(display_name)
     }
 
@@ -450,27 +619,16 @@ impl VexelState {
             .map(|o| o.name())
             .unwrap_or_else(|| "winit-0".to_string());
 
-        self.space
+        let mut list: Vec<WindowInfo> = self
+            .space
             .elements()
             .filter_map(|win| {
                 let toplevel = win.toplevel()?;
                 let surface = toplevel.wl_surface();
                 let key = surface.id().protocol_id();
                 let meta = self.window_meta.get(&key);
-
-                let (app_id, title) = with_states(surface, |states| {
-                    let data = states
-                        .data_map
-                        .get::<XdgToplevelSurfaceData>()
-                        .map(|d| d.lock().unwrap());
-                    match data {
-                        Some(d) => (
-                            d.app_id.clone().unwrap_or_default(),
-                            d.title.clone().unwrap_or_default(),
-                        ),
-                        None => (String::new(), String::new()),
-                    }
-                });
+                let (title, app_id) = Self::window_title_and_app_id(win);
+                let minimized = meta.map(|m| m.minimized).unwrap_or(false);
 
                 Some(WindowInfo {
                     id: meta.map(|m| m.id).unwrap_or(key as u64),
@@ -478,12 +636,16 @@ impl VexelState {
                     title,
                     output: output_name.clone(),
                     desktop: 1,
-                    focused: focused.as_ref().map(|s| s == surface).unwrap_or(false),
-                    minimized: meta.map(|m| m.minimized).unwrap_or(false),
+                    focused: !minimized && focused.as_ref().map(|s| s == surface).unwrap_or(false),
+                    minimized,
                     snap: meta.and_then(|m| m.snap),
                 })
             })
-            .collect()
+            .collect();
+
+        // Stable taskbar order by window creation ID (like Windows!)
+        list.sort_by_key(|w| w.id);
+        list
     }
 
     pub fn handle_ipc_request(&mut self, req: IpcRequest) -> IpcResponse {
@@ -506,8 +668,58 @@ impl VexelState {
                 };
                 IpcResponse::ok(req.id, serde_json::to_value(stats).unwrap())
             }
+            IpcMethod::GetTheme => {
+                IpcResponse::ok(req.id, serde_json::to_value(&self.theme).unwrap())
+            }
             IpcMethod::ListWindows => {
                 IpcResponse::ok(req.id, serde_json::to_value(self.list_window_infos()).unwrap())
+            }
+            IpcMethod::FocusWindow { id } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    self.focus_window(&win, serial);
+                    IpcResponse::ok(req.id, json!({ "focused": id }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::MinimizeWindow { id } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    self.minimize_window(&win);
+                    IpcResponse::ok(req.id, json!({ "minimized": id }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::ToggleWindow { id } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    let is_min = self.window_is_minimized(&win);
+                    let is_focused = self.focused_window().as_ref() == Some(&win);
+                    if !is_min && is_focused {
+                        self.minimize_window(&win);
+                        IpcResponse::ok(req.id, json!({ "id": id, "action": "minimized" }))
+                    } else {
+                        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                        self.focus_window(&win, serial);
+                        IpcResponse::ok(req.id, json!({ "id": id, "action": "focused" }))
+                    }
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::CloseWindow { id } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    if let Some(toplevel) = win.toplevel() {
+                        toplevel.send_close();
+                    }
+                    IpcResponse::ok(req.id, json!({ "closed": id }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::ShowDesktop => {
+                self.show_desktop_toggle();
+                IpcResponse::ok(req.id, json!({ "ok": true }))
             }
             IpcMethod::SetTheme { name } => match self.load_theme(&name) {
                 Ok(display_name) => {
@@ -522,6 +734,7 @@ impl VexelState {
                 }
                 self.theme.typography.ui_scale = scale;
                 self.config.ui_scale = Some(scale);
+                self.title_cache.clear();
                 info!(scale, "updated ui_scale via IPC");
                 IpcResponse::ok(
                     req.id,
@@ -539,6 +752,10 @@ impl VexelState {
                 } else {
                     IpcResponse::err(req.id, -32001, "no focused window")
                 }
+            }
+            IpcMethod::Spawn { command } => {
+                self.spawn_command(&command);
+                IpcResponse::ok(req.id, json!({ "spawned": command }))
             }
             IpcMethod::Reload => match self.reload_config_and_theme() {
                 Ok(()) => IpcResponse::ok(
@@ -571,11 +788,12 @@ impl VexelState {
             },
         );
 
+        let area = self.usable_work_area();
         let tb_h = self.theme.scaled_titlebar_height().max(26) as i32;
         let window = Window::new_wayland_window(surface);
         let offset = (self.cascade_step % 8) * 34;
         self.cascade_step += 1;
-        let loc = Point::from((48 + offset, tb_h + 36 + offset));
+        let loc = Point::from((area.loc.x + 48 + offset, area.loc.y + tb_h + 36 + offset));
 
         self.space.map_element(window.clone(), loc, true);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
