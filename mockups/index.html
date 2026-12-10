@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="de" data-theme="carbon">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VEXEL DE — Windows-Style Compact Linux Desktop</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="desktop" id="desktop">
+
+    <!-- Subtle Prototype Switcher (Top-Center, keeps bottom Taskbar clean) -->
+    <div class="proto-bar" id="proto-bar">
+      <span class="proto-tag">DESIGN</span>
+      <button class="proto-btn active" data-set-theme="carbon">1. Slate Carbon</button>
+      <button class="proto-btn" data-set-theme="fluent">2. Frosted Fluent</button>
+      <button class="proto-btn" data-set-theme="crisp">3. Crisp Daylight</button>
+      <span class="proto-sep"></span>
+      <button class="proto-btn" id="btn-cascade">Cascade</button>
+      <button class="proto-btn" id="btn-snap-demo">50/50 Snap</button>
+    </div>
+
+    <!-- =================================================================
+         DESKTOP CANVAS (Floating / Stacking Windows)
+         ================================================================= -->
+    <main class="workspace-canvas" id="workspace-canvas">
+
+      <!-- Optional Compact Desktop Shortcuts -->
+      <div class="desktop-icons">
+        <button class="d-icon" data-open-win="win-files">
+          <span class="d-icon-box">FS</span>
+          <span class="d-icon-label">Files</span>
+        </button>
+        <button class="d-icon" data-open-win="win-term">
+          <span class="d-icon-box">&gt;_</span>
+          <span class="d-icon-label">Terminal</span>
+        </button>
+        <button class="d-icon" data-open-win="win-tm">
+          <span class="d-icon-box">TM</span>
+          <span class="d-icon-label">Task Mgr</span>
+        </button>
+      </div>
+
+      <!-- WINDOW 1: Compact Power-User File Manager -->
+      <section
+        class="window focused"
+        id="win-files"
+        data-title="Files — ~/code/vexel-de"
+        data-short="Files"
+        data-badge="FS"
+        style="top: 62px; left: 108px; width: 650px; height: 430px; z-index: 30;"
+      >
+        <div class="win-titlebar" data-drag-handle>
+          <div class="win-title-left">
+            <span class="win-app-badge">FS</span>
+            <span class="win-title-text">Files — /home/ml/code/vexel-de</span>
+          </div>
+          <div class="win-controls">
+            <button class="win-btn" data-action="snap-left" title="Snap Left (Alt+←)">◧</button>
+            <button class="win-btn" data-action="min" title="Minimieren">–</button>
+            <button class="win-btn" data-action="max" title="Maximieren">□</button>
+            <button class="win-btn close" data-action="close" title="Schließen">×</button>
+          </div>
+        </div>
+
+        <div class="win-body">
+          <div class="fm-toolbar">
+            <button class="fm-nav-btn" title="Zurück">←</button>
+            <button class="fm-nav-btn" title="Vorwärts">→</button>
+            <button class="fm-nav-btn" title="Ebene hoch">↑</button>
+            <div class="fm-pathbar">
+              <span>~</span><span>/</span><span>code</span><span>/</span><span class="cur">vexel-de</span>
+            </div>
+            <button class="fm-nav-btn mono" title="Terminal hier öffnen">&gt;_</button>
+          </div>
+
+          <div class="fm-layout">
+            <aside class="fm-sidebar">
+              <div class="fm-sec-title">Quick Access</div>
+              <button class="fm-place"><span>Home</span><span class="mono">~</span></button>
+              <button class="fm-place active"><span>vexel-de</span><span class="mono">git</span></button>
+              <button class="fm-place"><span>Downloads</span></button>
+              <button class="fm-place"><span>.config</span></button>
+
+              <div class="fm-sec-title" style="margin-top: 8px;">Mounts</div>
+              <button class="fm-place"><span>nvme0n1p2</span><span class="mono">42%</span></button>
+              <button class="fm-place"><span>nas-share</span><span class="mono">smb</span></button>
+            </aside>
+
+            <div class="fm-list-wrap">
+              <table class="fm-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Typ</th>
+                    <th class="right">Größe</th>
+                    <th class="right">Rechte</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td class="name">📁 compositor/</td>
+                    <td>Ordner</td>
+                    <td class="right mono">14 Dateien</td>
+                    <td class="right mono">rwxr-xr-x</td>
+                  </tr>
+                  <tr>
+                    <td class="name">📁 taskbar/</td>
+                    <td>Ordner</td>
+                    <td class="right mono">8 Dateien</td>
+                    <td class="right mono">rwxr-xr-x</td>
+                  </tr>
+                  <tr>
+                    <td class="name">📁 file-manager/</td>
+                    <td>Ordner</td>
+                    <td class="right mono">11 Dateien</td>
+                    <td class="right mono">rwxr-xr-x</td>
+                  </tr>
+                  <tr class="selected">
+                    <td class="name">📄 Cargo.toml</td>
+                    <td>TOML</td>
+                    <td class="right mono">1.8 KB</td>
+                    <td class="right mono">rw-r--r--</td>
+                  </tr>
+                  <tr>
+                    <td class="name">📄 vexel.kdl</td>
+                    <td>Config</td>
+                    <td class="right mono">3.4 KB</td>
+                    <td class="right mono">rw-r--r--</td>
+                  </tr>
+                  <tr>
+                    <td class="name">📄 ARCHITECTURE.md</td>
+                    <td>Markdown</td>
+                    <td class="right mono">9.2 KB</td>
+                    <td class="right mono">rw-r--r--</td>
+                  </tr>
+                  <tr>
+                    <td class="name">⚡ vexel-session</td>
+                    <td>ELF Binary</td>
+                    <td class="right mono">4.6 MB</td>
+                    <td class="right mono">rwxr-xr-x</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="fm-status mono">
+            <span>7 Objekte · 1 ausgewählt (1.8 KB)</span>
+            <span>nvme0n1p2: 284 GB frei</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- WINDOW 2: Terminal (Overlapping Right) -->
+      <section
+        class="window"
+        id="win-term"
+        data-title="Terminal — zsh"
+        data-short="Terminal"
+        data-badge=">_"
+        style="top: 118px; left: 530px; width: 540px; height: 325px; z-index: 20;"
+      >
+        <div class="win-titlebar" data-drag-handle>
+          <div class="win-title-left">
+            <span class="win-app-badge">&gt;_</span>
+            <span class="win-title-text">Terminal — ~/code/vexel-de (zsh)</span>
+          </div>
+          <div class="win-controls">
+            <button class="win-btn" data-action="snap-right" title="Snap Right (Alt+→)">◨</button>
+            <button class="win-btn" data-action="min" title="Minimieren">–</button>
+            <button class="win-btn" data-action="max" title="Maximieren">□</button>
+            <button class="win-btn close" data-action="close" title="Schließen">×</button>
+          </div>
+        </div>
+
+        <div class="win-body">
+          <div class="term-body">
+            <div>
+              <span class="t-path">~/code/vexel-de</span> <span class="t-branch">(main)</span> <span class="t-arrow">❯</span> vexel-ctl stats --rss
+            </div>
+
+            <table class="proc-table">
+              <thead>
+                <tr>
+                  <th>COMPONENT</th>
+                  <th>ROLE</th>
+                  <th class="num">CPU</th>
+                  <th class="num">RSS</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="hi">
+                  <td>vexel-wm</td>
+                  <td>Wayland stacking + snap</td>
+                  <td class="num">0.3%</td>
+                  <td class="num">20.8 MiB</td>
+                </tr>
+                <tr>
+                  <td>vexel-taskbar</td>
+                  <td>Panel + tray + start</td>
+                  <td class="num">0.1%</td>
+                  <td class="num">11.4 MiB</td>
+                </tr>
+                <tr>
+                  <td>vexel-notifyd</td>
+                  <td>D-Bus notifications</td>
+                  <td class="num">0.0%</td>
+                  <td class="num">3.1 MiB</td>
+                </tr>
+                <tr>
+                  <td>vexel-polkit</td>
+                  <td>Auth agent (on-demand)</td>
+                  <td class="num">0.0%</td>
+                  <td class="num">2.4 MiB</td>
+                </tr>
+              </tbody>
+            </table>
+
+            <div class="t-ok">Total DE memory: 37.7 MiB RSS · Floating WM · 144 Hz VRR</div>
+
+            <div style="margin-top: 4px;">
+              <span class="t-path">~/code/vexel-de</span> <span class="t-branch">(main)</span> <span class="t-arrow">❯</span> <span class="cursor-block"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- WINDOW 3: Compact Task Manager (Lower-Left/Center) -->
+      <section
+        class="window"
+        id="win-tm"
+        data-title="Task Manager"
+        data-short="Task Manager"
+        data-badge="TM"
+        style="top: 345px; left: 260px; width: 470px; height: 265px; z-index: 25;"
+      >
+        <div class="win-titlebar" data-drag-handle>
+          <div class="win-title-left">
+            <span class="win-app-badge">TM</span>
+            <span class="win-title-text">Task Manager — Leistung &amp; Prozesse</span>
+          </div>
+          <div class="win-controls">
+            <button class="win-btn" data-action="min" title="Minimieren">–</button>
+            <button class="win-btn" data-action="max" title="Maximieren">□</button>
+            <button class="win-btn close" data-action="close" title="Schließen">×</button>
+          </div>
+        </div>
+
+        <div class="win-body">
+          <div class="tm-tabs">
+            <button class="tm-tab active">Leistung</button>
+            <button class="tm-tab">Prozesse (84)</button>
+            <button class="tm-tab">Autostart</button>
+            <button class="tm-tab">Services</button>
+          </div>
+
+          <div class="tm-content">
+            <div class="tm-cards">
+              <div class="tm-card">
+                <span class="tm-k">CPU</span>
+                <span class="tm-v">9.4%</span>
+                <span class="tm-sub">3.1 GHz · 41°C</span>
+              </div>
+              <div class="tm-card">
+                <span class="tm-k">DE RAM</span>
+                <span class="tm-v">37.7 MB</span>
+                <span class="tm-sub">3.4 / 32 GB gesamt</span>
+              </div>
+              <div class="tm-card">
+                <span class="tm-k">Akku / Power</span>
+                <span class="tm-v">4.1 W</span>
+                <span class="tm-sub">92% · ~11h 20m</span>
+              </div>
+            </div>
+
+            <div class="spark-bars" id="spark-bars"></div>
+
+            <div class="tm-tips">
+              <span>Fenster ziehen: Titelleiste</span>
+              <span>Maximieren: Doppelklick</span>
+              <span>Snap: <kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd></span>
+              <span>Start/Suche: <kbd>⌘K</kbd></span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- =================================================================
+         START MENU (Bottom-Left Power-User Flyout)
+         ================================================================= -->
+    <aside class="start-menu" id="start-menu" aria-label="Startmenü">
+      <div class="sm-search-row">
+        <span class="mono" style="color: var(--accent); font-weight: 700;">❯</span>
+        <input
+          type="text"
+          class="sm-search-input"
+          id="sm-search"
+          placeholder="Programme, Dateien oder > Commands suchen..."
+          autocomplete="off"
+        />
+        <kbd>ESC</kbd>
+      </div>
+
+      <div class="sm-grid">
+        <div class="sm-col" id="sm-app-list">
+          <div class="sm-heading">Programme</div>
+          <button class="sm-app" data-launch="win-files">
+            <span class="sm-app-icon">FS</span>
+            <div>
+              <div class="sm-app-name">Files</div>
+              <div class="sm-app-sub">Kompakter Dateimanager</div>
+            </div>
+          </button>
+          <button class="sm-app" data-launch="win-term">
+            <span class="sm-app-icon">&gt;_</span>
+            <div>
+              <div class="sm-app-name">Terminal</div>
+              <div class="sm-app-sub">Wayland GPU Terminal (zsh)</div>
+            </div>
+          </button>
+          <button class="sm-app" data-launch="win-tm">
+            <span class="sm-app-icon">TM</span>
+            <div>
+              <div class="sm-app-name">Task Manager</div>
+              <div class="sm-app-sub">Prozesse, Systemd &amp; Leistung</div>
+            </div>
+          </button>
+          <button class="sm-app" data-theme-cmd="carbon">
+            <span class="sm-app-icon">T1</span>
+            <div>
+              <div class="sm-app-name">&gt; Theme: Slate Carbon</div>
+              <div class="sm-app-sub">Dark Precision UI</div>
+            </div>
+          </button>
+          <button class="sm-app" data-theme-cmd="fluent">
+            <span class="sm-app-icon">T2</span>
+            <div>
+              <div class="sm-app-name">&gt; Theme: Frosted Fluent</div>
+              <div class="sm-app-sub">Modern Acrylic / Blur</div>
+            </div>
+          </button>
+          <button class="sm-app" data-theme-cmd="crisp">
+            <span class="sm-app-icon">T3</span>
+            <div>
+              <div class="sm-app-name">&gt; Theme: Crisp Daylight</div>
+              <div class="sm-app-sub">High-Contrast Light</div>
+            </div>
+          </button>
+        </div>
+
+        <div class="sm-col right">
+          <div class="sm-heading">System &amp; Orte</div>
+          <button class="sm-link" data-launch="win-files"><span>Home (~)</span><span class="mono">/home/ml</span></button>
+          <button class="sm-link" data-launch="win-files"><span>Konfiguration</span><span class="mono">~/.config</span></button>
+          <button class="sm-link" data-launch="win-tm"><span>Display &amp; Scaling</span><span class="mono">144Hz</span></button>
+          <button class="sm-link" data-launch="win-tm"><span>Tastenkürzel</span><span class="mono">KDL</span></button>
+          <button class="sm-link" id="sm-cascade"><span>Fenster kaskadieren</span><span class="mono">WM</span></button>
+          <button class="sm-link" id="sm-snap"><span>50/50 Split-Snap</span><span class="mono">WM</span></button>
+        </div>
+      </div>
+
+      <div class="sm-footer">
+        <span class="sm-user">ml@workstation · Wayland</span>
+        <div class="sm-power-btns">
+          <button class="sm-pwr" title="Sperren">Lock</button>
+          <button class="sm-pwr" title="Standby">Sleep</button>
+          <button class="sm-pwr" title="Herunterfahren">Power</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- =================================================================
+         QUICK SETTINGS FLYOUT (Bottom-Right Above System Tray)
+         ================================================================= -->
+    <aside class="quick-settings" id="quick-settings" aria-label="Quick Settings">
+      <div class="qs-grid">
+        <button class="qs-tile on" data-toggle-tile>
+          <span class="qs-tile-title">Wi-Fi</span>
+          <span class="qs-tile-sub">Studio-5G · 866 Mbps</span>
+        </button>
+        <button class="qs-tile on" data-toggle-tile>
+          <span class="qs-tile-title">Bluetooth</span>
+          <span class="qs-tile-sub">Keychron K2 Pro</span>
+        </button>
+        <button class="qs-tile" data-toggle-tile>
+          <span class="qs-tile-title">Night Shift</span>
+          <span class="qs-tile-sub">4200K · Aus</span>
+        </button>
+        <button class="qs-tile" data-toggle-tile>
+          <span class="qs-tile-title">Do Not Disturb</span>
+          <span class="qs-tile-sub">Aus</span>
+        </button>
+      </div>
+
+      <div class="qs-slider-row">
+        <div class="qs-slider-head"><span>Audio · PipeWire</span><span class="mono" id="vol-val">65%</span></div>
+        <input type="range" class="qs-range" id="vol-range" min="0" max="100" value="65" />
+      </div>
+
+      <div class="qs-slider-row">
+        <div class="qs-slider-head"><span>Display · Helligkeit</span><span class="mono" id="bri-val">85%</span></div>
+        <input type="range" class="qs-range" id="bri-range" min="15" max="100" value="85" />
+      </div>
+
+      <div class="qs-power-row">
+        <button class="power-opt" data-power="eco">Eco</button>
+        <button class="power-opt active" data-power="balanced">Balanced</button>
+        <button class="power-opt" data-power="perf">Perf</button>
+      </div>
+    </aside>
+
+    <!-- =================================================================
+         WINDOWS-STYLE BOTTOM TASKBAR
+         ================================================================= -->
+    <footer class="taskbar" role="contentinfo">
+      <div class="tb-left">
+        <!-- Start Button -->
+        <button class="start-btn" id="btn-start" title="Startmenü (⌘K / Ctrl+K)">
+          <span class="start-glyph"><span></span><span></span><span></span><span></span></span>
+          <span>Start</span>
+        </button>
+
+        <!-- Compact Quick Search Trigger -->
+        <button class="tb-search-btn" id="btn-tb-search">
+          <span>Suchen / Run...</span>
+          <kbd>⌘K</kbd>
+        </button>
+
+        <span class="tb-sep"></span>
+
+        <!-- Virtual Desktops -->
+        <div class="vdesk-group" title="Virtuelle Desktops">
+          <button class="vdesk-btn active" data-vdesk="1">1</button>
+          <button class="vdesk-btn" data-vdesk="2">2</button>
+          <button class="vdesk-btn" data-vdesk="3">3</button>
+        </div>
+
+        <span class="tb-sep"></span>
+
+        <!-- Open Windows / Task List (with Labels!) -->
+        <div class="task-list" id="task-list"></div>
+      </div>
+
+      <!-- Right System Tray -->
+      <div class="tb-right">
+        <button class="tray-telemetry" id="btn-tray-tm" title="Task Manager öffnen">
+          <span>CPU 9%</span>
+          <span>RAM 3.4G</span>
+          <span>DE 38M</span>
+        </button>
+
+        <span class="tb-sep"></span>
+
+        <button class="tray-btn mono" id="btn-qs" title="Quick Settings">
+          <span id="tray-vol">VOL 65%</span>
+          <span>WiFi</span>
+          <span>92%</span>
+        </button>
+
+        <button class="tray-clock" id="btn-clock" title="Datum &amp; Uhrzeit">
+          <span class="tray-time" id="tray-time">07:34</span>
+          <span class="tray-date">10.12.2026</span>
+        </button>
+
+        <button class="show-desktop-sliver" id="btn-show-desktop" title="Desktop anzeigen (alle minimieren)"></button>
+      </div>
+    </footer>
+
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
