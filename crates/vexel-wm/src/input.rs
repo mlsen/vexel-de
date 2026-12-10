@@ -100,6 +100,14 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
         return;
     };
 
+    if key_state == KeyState::Pressed {
+        if !state.pressed_keys.contains(&keycode) {
+            state.pressed_keys.push(keycode);
+        }
+    } else {
+        state.pressed_keys.retain(|&k| k != keycode);
+    }
+
     let mut matched_action: Option<BindAction> = None;
 
     keyboard.input::<(), _>(state, keycode, key_state, serial, time, |state, modifiers, handle| {
@@ -121,6 +129,31 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
     if let Some(action) = matched_action {
         execute_bind_action(state, action);
     }
+}
+
+/// Releases all held keys (especially Alt/Super modifiers!) when the nested winit host window
+/// loses focus, preventing stuck modifiers that hijack Enter or block terminal typing.
+pub fn release_all_pressed_keys(state: &mut VexelState) {
+    let keys = std::mem::take(&mut state.pressed_keys);
+    if keys.is_empty() {
+        state.modifiers_logo = false;
+        state.modifiers_alt = false;
+        return;
+    }
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return;
+    };
+    let time = state.start_time.elapsed().as_millis() as u32;
+    for keycode in keys {
+        let serial = SERIAL_COUNTER.next_serial();
+        keyboard.input::<(), _>(state, keycode, KeyState::Released, serial, time, |state, modifiers, _| {
+            state.modifiers_logo = modifiers.logo;
+            state.modifiers_alt = modifiers.alt;
+            FilterResult::Forward
+        });
+    }
+    state.modifiers_logo = false;
+    state.modifiers_alt = false;
 }
 
 fn execute_bind_action(state: &mut VexelState, action: BindAction) {

@@ -109,6 +109,8 @@ pub struct VexelState {
     pub pointer_location: Point<f64, Logical>,
     pub modifiers_logo: bool,
     pub modifiers_alt: bool,
+    /// Tracks currently pressed keycodes so nested window focus-loss can release stuck modifiers!
+    pub pressed_keys: Vec<smithay::input::keyboard::Keycode>,
 
     pub config_path: Option<PathBuf>,
     pub config: VexelConfig,
@@ -184,6 +186,7 @@ impl VexelState {
             pointer_location: Point::from((0.0, 0.0)),
             modifiers_logo: false,
             modifiers_alt: false,
+            pressed_keys: Vec::new(),
             config_path,
             config,
             themes_dir,

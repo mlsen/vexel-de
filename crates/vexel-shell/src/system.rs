@@ -1,5 +1,8 @@
 use std::fs;
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetKind {
@@ -30,6 +33,106 @@ impl Default for SystemStatus {
             wifi_enabled: false,
             brightness_pct: None,
         }
+    }
+}
+
+enum SysCmd {
+    Refresh,
+    SetVolume(u8),
+    ToggleMute,
+    ToggleWifi(bool),
+}
+
+/// Non-blocking background worker so `wpctl` / `pactl` / `nmcli` subprocesses NEVER stall
+/// the Wayland shell UI thread (keeps slider drag and taskbar clicks silky smooth!).
+pub struct SystemWorker {
+    cmd_tx: Sender<SysCmd>,
+    status_rx: Receiver<SystemStatus>,
+}
+
+impl SystemWorker {
+    pub fn spawn() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SysCmd>();
+        let (status_tx, status_rx) = mpsc::channel::<SystemStatus>();
+
+        let _ = thread::Builder::new()
+            .name("vexel-sys-worker".into())
+            .spawn(move || {
+                // Initial async status fetch
+                let _ = status_tx.send(query_system_status());
+
+                loop {
+                    let first = match cmd_rx.recv_timeout(Duration::from_secs(3)) {
+                        Ok(cmd) => Some(cmd),
+                        Err(mpsc::RecvTimeoutError::Timeout) => Some(SysCmd::Refresh),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+
+                    // Coalesce bursts (e.g. rapid volume slider dragging!)
+                    let mut pending_vol: Option<u8> = None;
+                    let mut toggle_mute = false;
+                    let mut toggle_wifi_arg: Option<bool> = None;
+                    let mut want_refresh = false;
+
+                    let mut handle = |c: SysCmd| match c {
+                        SysCmd::Refresh => want_refresh = true,
+                        SysCmd::SetVolume(v) => pending_vol = Some(v),
+                        SysCmd::ToggleMute => toggle_mute = !toggle_mute,
+                        SysCmd::ToggleWifi(cur) => toggle_wifi_arg = Some(cur),
+                    };
+
+                    if let Some(c) = first {
+                        handle(c);
+                    }
+                    while let Ok(c) = cmd_rx.try_recv() {
+                        handle(c);
+                    }
+
+                    if let Some(pct) = pending_vol {
+                        set_audio_volume_blocking(pct);
+                        want_refresh = true;
+                    }
+                    if toggle_mute {
+                        toggle_audio_mute_blocking();
+                        want_refresh = true;
+                    }
+                    if let Some(cur) = toggle_wifi_arg {
+                        toggle_wifi_blocking(cur);
+                        want_refresh = true;
+                    }
+                    if want_refresh {
+                        if status_tx.send(query_system_status()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+
+        Self { cmd_tx, status_rx }
+    }
+
+    pub fn request_refresh(&self) {
+        let _ = self.cmd_tx.send(SysCmd::Refresh);
+    }
+
+    pub fn set_volume(&self, pct: u8) {
+        let _ = self.cmd_tx.send(SysCmd::SetVolume(pct.min(100)));
+    }
+
+    pub fn toggle_mute(&self) {
+        let _ = self.cmd_tx.send(SysCmd::ToggleMute);
+    }
+
+    pub fn toggle_wifi(&self, currently_enabled: bool) {
+        let _ = self.cmd_tx.send(SysCmd::ToggleWifi(currently_enabled));
+    }
+
+    pub fn poll_latest(&self) -> Option<SystemStatus> {
+        let mut latest = None;
+        while let Ok(st) = self.status_rx.try_recv() {
+            latest = Some(st);
+        }
+        latest
     }
 }
 
@@ -65,7 +168,6 @@ fn read_audio_wpctl() -> Option<(u8, bool)> {
 }
 
 pub fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
-    // Example: "Volume: 0.72" or "Volume: 0.45 [MUTED]"
     let muted = output.contains("[MUTED]");
     let after = output.split("Volume:").nth(1)?;
     let num_str = after.split_whitespace().next()?;
@@ -96,7 +198,6 @@ fn read_audio_pactl() -> Option<(u8, bool)> {
 }
 
 pub fn parse_pactl_volume(output: &str) -> Option<u8> {
-    // Example: "Volume: front-left: 42598 /  65% / -11.20 dB, ..."
     for tok in output.split_whitespace() {
         if let Some(num) = tok.strip_suffix('%') {
             if let Ok(v) = num.parse::<u16>() {
@@ -107,7 +208,7 @@ pub fn parse_pactl_volume(output: &str) -> Option<u8> {
     None
 }
 
-pub fn set_audio_volume(pct: u8) {
+fn set_audio_volume_blocking(pct: u8) {
     let clamped = pct.min(100);
     let wp_arg = format!("{:.2}", clamped as f32 / 100.0);
     if Command::new("wpctl")
@@ -123,7 +224,7 @@ pub fn set_audio_volume(pct: u8) {
         .status();
 }
 
-pub fn toggle_audio_mute() {
+fn toggle_audio_mute_blocking() {
     if Command::new("wpctl")
         .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
         .status()
@@ -215,7 +316,7 @@ fn read_network_sysfs() -> Option<(NetKind, String, bool)> {
     Some((NetKind::Offline, "Offline".to_string(), false))
 }
 
-pub fn toggle_wifi(currently_enabled: bool) {
+fn toggle_wifi_blocking(currently_enabled: bool) {
     let target = if currently_enabled { "off" } else { "on" };
     let _ = Command::new("nmcli").args(["radio", "wifi", target]).status();
 }

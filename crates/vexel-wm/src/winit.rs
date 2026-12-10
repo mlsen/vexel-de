@@ -28,7 +28,7 @@ use crate::decorations::{
     push_monitor_seam, push_snap_preview, push_snap_preview_at, push_window_chrome,
     VexelRenderElement,
 };
-use crate::input::process_input_event;
+use crate::input::{process_input_event, release_all_pressed_keys};
 use crate::state::VexelState;
 
 pub fn push_layers_at(
@@ -293,7 +293,10 @@ pub fn run_winit_backend(
                 running = false;
                 state.loop_signal.stop();
             }
-            WinitEvent::Focus(_) | WinitEvent::Redraw => {}
+            WinitEvent::Focus(false) => {
+                release_all_pressed_keys(state);
+            }
+            WinitEvent::Focus(true) | WinitEvent::Redraw => {}
         });
 
         if matches!(status, PumpStatus::Exit(_)) || !running {

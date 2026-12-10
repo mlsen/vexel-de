@@ -53,7 +53,7 @@ use crate::notifications::{
 };
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
 use crate::quick_settings::{QuickSettingsHit, QuickSettingsState, QS_HEIGHT, QS_WIDTH};
-use crate::system::{query_system_status, NetKind, SystemStatus};
+use crate::system::{NetKind, SystemStatus, SystemWorker};
 use crate::taskbar::{TaskbarHit, TaskbarState};
 use crate::time::local_clock_strings;
 
@@ -127,6 +127,7 @@ struct ShellApp {
     notifications: NotificationStore,
     notify_daemon: NotificationDaemonHandle,
     system_status: SystemStatus,
+    sys_worker: SystemWorker,
 
     apps: Vec<DesktopApp>,
 
@@ -137,7 +138,7 @@ struct ShellApp {
     text_engine: TextEngine,
     last_ipc_poll: Instant,
     last_stats_poll: Instant,
-    last_sys_poll: Instant,
+    last_toast_tick: Instant,
 }
 
 impl ShellApp {
@@ -307,7 +308,7 @@ impl ShellApp {
             return;
         }
         self.close_overlay();
-        self.refresh_system_status();
+        self.sys_worker.request_refresh();
         self.sync_from_wm();
 
         let bar_h = self.theme.geometry.taskbar_height.max(32);
@@ -377,13 +378,14 @@ impl ShellApp {
         }
     }
 
-    fn refresh_system_status(&mut self) {
-        let next = query_system_status();
-        if next != self.system_status {
-            self.system_status = next;
-            self.sync_taskbar_status_fields();
-            if let Some(qs) = &mut self.quick_settings {
-                qs.dirty = true;
+    fn drain_system_status(&mut self) {
+        if let Some(next) = self.sys_worker.poll_latest() {
+            if next != self.system_status {
+                self.system_status = next;
+                self.sync_taskbar_status_fields();
+                if let Some(qs) = &mut self.quick_settings {
+                    qs.dirty = true;
+                }
             }
         }
     }
@@ -490,9 +492,14 @@ impl ShellApp {
                 qs.dirty = true;
             }
             self.sync_toast_surface(qh);
-        } else if let Some(ts) = &mut self.toast_stack {
-            // Keep smooth countdown progress line updated while toasts are visible
-            ts.dirty = true;
+            self.last_toast_tick = Instant::now();
+        } else if self.toast_stack.is_some()
+            && self.last_toast_tick.elapsed() >= Duration::from_millis(250)
+        {
+            self.last_toast_tick = Instant::now();
+            if let Some(ts) = &mut self.toast_stack {
+                ts.dirty = true;
+            }
         }
     }
 
@@ -1185,7 +1192,7 @@ impl PointerHandler for ShellApp {
                                 if pct != self.system_status.volume_pct {
                                     self.system_status.volume_pct = pct;
                                     self.system_status.muted = false;
-                                    system::set_audio_volume(pct);
+                                    self.sys_worker.set_volume(pct);
                                     self.sync_taskbar_status_fields();
                                     if let Some(qs) = &mut self.quick_settings {
                                         qs.dirty = true;
@@ -1222,7 +1229,7 @@ impl PointerHandler for ShellApp {
                         match hit {
                             Some(QuickSettingsHit::Close) => self.close_quick_settings(),
                             Some(QuickSettingsHit::ToggleMute) => {
-                                system::toggle_audio_mute();
+                                self.sys_worker.toggle_mute();
                                 self.system_status.muted = !self.system_status.muted;
                                 self.sync_taskbar_status_fields();
                                 if let Some(qs) = &mut self.quick_settings {
@@ -1230,8 +1237,8 @@ impl PointerHandler for ShellApp {
                                 }
                             }
                             Some(QuickSettingsHit::ToggleWifi) => {
-                                system::toggle_wifi(self.system_status.wifi_enabled);
-                                self.refresh_system_status();
+                                self.sys_worker.toggle_wifi(self.system_status.wifi_enabled);
+                                self.system_status.wifi_enabled = !self.system_status.wifi_enabled;
                                 if let Some(qs) = &mut self.quick_settings {
                                     qs.dirty = true;
                                 }
@@ -1262,7 +1269,7 @@ impl PointerHandler for ShellApp {
                                 {
                                     self.system_status.volume_pct = pct;
                                     self.system_status.muted = false;
-                                    system::set_audio_volume(pct);
+                                    self.sys_worker.set_volume(pct);
                                     self.sync_taskbar_status_fields();
                                     if let Some(qs) = &mut self.quick_settings {
                                         qs.dirty = true;
@@ -1548,7 +1555,8 @@ fn main() {
     let apps = scan_desktop_apps();
     let ctrl_socket = bind_shell_control_socket();
     let notify_daemon = start_notification_daemon();
-    let system_status = query_system_status();
+    let sys_worker = SystemWorker::spawn();
+    let system_status = SystemStatus::default();
 
     let mut app = ShellApp {
         registry_state: RegistryState::new(&globals),
@@ -1570,6 +1578,7 @@ fn main() {
         notifications: NotificationStore::new(),
         notify_daemon,
         system_status,
+        sys_worker,
         apps,
         pointer: None,
         keyboard: None,
@@ -1577,7 +1586,7 @@ fn main() {
         text_engine: TextEngine::new(),
         last_ipc_poll: Instant::now() - Duration::from_secs(1),
         last_stats_poll: Instant::now() - Duration::from_secs(2),
-        last_sys_poll: Instant::now(),
+        last_toast_tick: Instant::now(),
     };
 
     // Initial roundtrip discovers all connected wl_outputs and creates one taskbar per monitor
@@ -1603,14 +1612,11 @@ fn main() {
         }
 
         app.drain_notifications(&qh);
+        app.drain_system_status();
 
         if app.last_ipc_poll.elapsed() >= Duration::from_millis(180) {
             app.last_ipc_poll = Instant::now();
             app.sync_from_wm();
-        }
-        if app.last_sys_poll.elapsed() >= Duration::from_secs(2) {
-            app.last_sys_poll = Instant::now();
-            app.refresh_system_status();
         }
         app.draw_dirty(&qh);
 
@@ -1638,7 +1644,7 @@ fn main() {
                     revents: 0,
                 });
             }
-            let poll_ms = if app.toast_stack.is_some() { 80 } else { 150 };
+            let poll_ms = if app.toast_stack.is_some() { 120 } else { 180 };
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {
