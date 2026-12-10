@@ -9,8 +9,8 @@ ui {
 
 keybinds {
     // Terminal starten
-    bind "Super+Return" { spawn "foot"; }
-    bind "Alt+Return" { spawn "foot"; }
+    bind "Super+Return" { spawn "foot -f monospace:size=11"; }
+    bind "Alt+Return" { spawn "foot -f monospace:size=11"; }
 
     // Aero-Snap (Windows-Stil + Alt-Fallback für Nested-Betrieb auf Mint)
     bind "Super+Left" { snap "left"; }

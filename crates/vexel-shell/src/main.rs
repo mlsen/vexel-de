@@ -319,7 +319,7 @@ impl PointerHandler for ShellApp {
                         (Some(TaskbarHit::StartBtn), BTN_LEFT)
                         | (Some(TaskbarHit::LauncherBtn), BTN_LEFT) => {
                             // Opens terminal until Etappe 2.3 adds the Start Menu & Quick Launcher overlays
-                            ipc_client::spawn("foot");
+                            ipc_client::spawn("foot -f monospace:size=11");
                             self.sync_from_wm();
                         }
                         (Some(TaskbarHit::ShowDesktop), BTN_LEFT) => {
@@ -409,7 +409,7 @@ fn main() {
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.commit();
 
-    let pool = SlotPool::new((3840 * bar_h * 4 * 4) as usize, &shm).expect("failed to create wl_shm pool");
+    let pool = SlotPool::new((1920 * bar_h * 4 * 2) as usize, &shm).expect("failed to create wl_shm pool");
     let (clock_time, clock_date) = local_clock_strings();
 
     let mut app = ShellApp {

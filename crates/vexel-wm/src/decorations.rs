@@ -353,7 +353,7 @@ pub fn push_window_chrome(
                     &cached.buffer,
                     None,
                     None,
-                    None,
+                    Some(layout.title_area.size),
                     Kind::Unspecified,
                 ) {
                     out.push(VexelRenderElement::Memory(elem));

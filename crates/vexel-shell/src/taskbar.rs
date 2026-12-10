@@ -282,7 +282,7 @@ impl TaskbarState {
                     monospace: false,
                     size: small_size,
                     bold: false,
-                    color: text_mut,
+                    color: text_sec,
                     align: TextAlign::Left,
                 },
             );
