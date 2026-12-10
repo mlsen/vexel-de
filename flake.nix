@@ -31,9 +31,28 @@
         libxrandr
       ];
 
+      mkFontsConf = pkgs: pkgs.writeText "vexel-fonts.conf" ''
+        <?xml version="1.0"?>
+        <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+        <fontconfig>
+          <cachedir prefix="xdg">vexel-fontconfig</cachedir>
+          <dir>${pkgs.jetbrains-mono}/share/fonts</dir>
+          <dir>${pkgs.inter}/share/fonts</dir>
+          <alias>
+            <family>monospace</family>
+            <prefer><family>JetBrains Mono</family></prefer>
+          </alias>
+          <alias>
+            <family>sans-serif</family>
+            <prefer><family>Inter</family></prefer>
+          </alias>
+        </fontconfig>
+      '';
+
       mkVexelPackage = pkgs:
         let
           runtimeLibs = mkRuntimeLibs pkgs;
+          fontsConf = mkFontsConf pkgs;
         in
         pkgs.rustPlatform.buildRustPackage {
           pname = "vexel-de";
@@ -43,6 +62,9 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
           };
+
+          FONTCONFIG_FILE = "${fontsConf}";
+          XDG_CACHE_HOME = "/tmp/vexel-build-cache";
 
           nativeBuildInputs = with pkgs; [
             pkg-config
@@ -95,23 +117,7 @@
 
       devShells = forAllSystems (pkgs:
         let
-          fontsConf = pkgs.writeText "vexel-fonts.conf" ''
-            <?xml version="1.0"?>
-            <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
-            <fontconfig>
-              <cachedir prefix="xdg">vexel-fontconfig</cachedir>
-              <dir>${pkgs.jetbrains-mono}/share/fonts</dir>
-              <dir>${pkgs.inter}/share/fonts</dir>
-              <alias>
-                <family>monospace</family>
-                <prefer><family>JetBrains Mono</family></prefer>
-              </alias>
-              <alias>
-                <family>sans-serif</family>
-                <prefer><family>Inter</family></prefer>
-              </alias>
-            </fontconfig>
-          '';
+          fontsConf = mkFontsConf pkgs;
           runtimeLibs = mkRuntimeLibs pkgs;
         in
         {
