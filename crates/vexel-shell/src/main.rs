@@ -1,18 +1,25 @@
+mod apps;
+mod calc;
 mod ipc_client;
+mod overlay;
 mod taskbar;
 mod time;
 
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixListener;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
+    delegate_registry, delegate_seat, delegate_shm,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
     },
@@ -27,33 +34,55 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use vexel_protocol::ipc::default_shell_socket_path;
 use vexel_protocol::Theme;
 use vexel_ui::{Canvas, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
-    protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     Connection, QueueHandle,
 };
 
+use crate::apps::{scan_desktop_apps, DesktopApp};
+use crate::overlay::{execute_action, OverlayKind, OverlayState};
 use crate::taskbar::{TaskbarHit, TaskbarState};
 use crate::time::local_clock_strings;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_MIDDLE: u32 = 0x112;
 
-struct ShellApp {
-    registry_state: RegistryState,
-    seat_state: SeatState,
-    output_state: OutputState,
-    shm: Shm,
-    pool: SlotPool,
+struct ActiveOverlay {
     layer: LayerSurface,
-    pointer: Option<wl_pointer::WlPointer>,
-
+    pool: SlotPool,
     width: u32,
     height: u32,
     configured: bool,
     dirty: bool,
+    state: OverlayState,
+}
+
+struct ShellApp {
+    registry_state: RegistryState,
+    compositor_state: CompositorState,
+    layer_shell: LayerShell,
+    seat_state: SeatState,
+    output_state: OutputState,
+    shm: Shm,
+
+    // Persistent Bottom Taskbar
+    pool: SlotPool,
+    layer: LayerSurface,
+    width: u32,
+    height: u32,
+    configured: bool,
+    dirty: bool,
+
+    // On-Demand Quick Launcher or Start Menu Overlay
+    overlay: Option<ActiveOverlay>,
+    apps: Vec<DesktopApp>,
+
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
     exit: bool,
 
     text_engine: TextEngine,
@@ -63,6 +92,68 @@ struct ShellApp {
 }
 
 impl ShellApp {
+    fn open_or_toggle_overlay(&mut self, kind: OverlayKind, qh: &QueueHandle<Self>) {
+        if let Some(active) = &self.overlay {
+            if active.state.kind == kind {
+                self.close_overlay();
+                return;
+            }
+        }
+        self.close_overlay();
+        self.sync_from_wm();
+
+        let state = OverlayState::new(kind, &self.apps, &self.taskbar.windows);
+        let (w, h) = state.logical_size();
+
+        let surface = self.compositor_state.create_surface(qh);
+        let ns = match kind {
+            OverlayKind::Launcher => "vexel-launcher",
+            OverlayKind::StartMenu => "vexel-start-menu",
+        };
+        let layer = self
+            .layer_shell
+            .create_layer_surface(qh, surface, Layer::Overlay, Some(ns), None);
+
+        match kind {
+            OverlayKind::Launcher => {
+                layer.set_anchor(Anchor::TOP);
+                layer.set_margin(88, 0, 0, 0);
+            }
+            OverlayKind::StartMenu => {
+                layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
+                layer.set_margin(0, 0, (self.height as i32) + 6, 6);
+            }
+        }
+        layer.set_size(w, h);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.commit();
+
+        let pool = SlotPool::new((w * h * 4 * 4) as usize, &self.shm)
+            .expect("failed to allocate overlay wl_shm pool");
+
+        self.overlay = Some(ActiveOverlay {
+            layer,
+            pool,
+            width: w,
+            height: h,
+            configured: false,
+            dirty: true,
+            state,
+        });
+        self.taskbar.start_open = kind == OverlayKind::StartMenu;
+        self.taskbar.launcher_open = kind == OverlayKind::Launcher;
+        self.dirty = true;
+    }
+
+    fn close_overlay(&mut self) {
+        if self.overlay.take().is_some() {
+            self.taskbar.start_open = false;
+            self.taskbar.launcher_open = false;
+            self.dirty = true;
+        }
+    }
+
     fn sync_from_wm(&mut self) {
         let mut changed = false;
 
@@ -90,6 +181,9 @@ impl ShellApp {
                     self.layer.set_size(0, new_h);
                     self.layer.set_exclusive_zone(new_h as i32);
                     self.layer.commit();
+                }
+                if let Some(ov) = &mut self.overlay {
+                    ov.dirty = true;
                 }
                 changed = true;
             }
@@ -120,12 +214,11 @@ impl ShellApp {
         }
     }
 
-    fn draw(&mut self, qh: &QueueHandle<Self>) {
+    fn draw_taskbar(&mut self, qh: &QueueHandle<Self>) {
         if !self.configured || self.width == 0 || self.height == 0 {
             return;
         }
 
-        // Render at 2x buffer scale for razor-sharp HiDPI text across any fractional output scale!
         let buf_scale: u32 = 2;
         let phys_w = self.width * buf_scale;
         let phys_h = self.height * buf_scale;
@@ -157,6 +250,84 @@ impl ShellApp {
         surface.commit();
         self.dirty = false;
     }
+
+    fn draw_overlay(&mut self, qh: &QueueHandle<Self>) {
+        let Some(ov) = &mut self.overlay else {
+            return;
+        };
+        if !ov.configured || ov.width == 0 || ov.height == 0 {
+            return;
+        }
+
+        let buf_scale: u32 = 2;
+        let phys_w = ov.width * buf_scale;
+        let phys_h = ov.height * buf_scale;
+        let stride = phys_w as i32 * 4;
+
+        let Ok((buffer, shm_canvas)) = ov.pool.create_buffer(
+            phys_w as i32,
+            phys_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) else {
+            warn!("failed to allocate wl_shm buffer for overlay");
+            return;
+        };
+
+        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+            ov.state
+                .render(&mut canvas, &mut self.text_engine, &self.taskbar.theme, buf_scale as f32);
+            canvas.write_wl_shm_argb8888(shm_canvas);
+        }
+
+        let surface = ov.layer.wl_surface();
+        surface.set_buffer_scale(buf_scale as i32);
+        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surface.frame(qh, surface.clone());
+        if let Err(err) = buffer.attach_to(surface) {
+            warn!(error = ?err, "failed to attach overlay buffer");
+            return;
+        }
+        surface.commit();
+        ov.dirty = false;
+    }
+
+    fn draw_dirty(&mut self, qh: &QueueHandle<Self>) {
+        if self.dirty {
+            self.draw_taskbar(qh);
+        }
+        if self.overlay.as_ref().map(|o| o.dirty).unwrap_or(false) {
+            self.draw_overlay(qh);
+        }
+    }
+
+    fn trigger_overlay_action(&mut self, action: crate::overlay::OverlayAction, qh: &QueueHandle<Self>) {
+        let mut query_buf = self
+            .overlay
+            .as_ref()
+            .map(|o| o.state.query.clone())
+            .unwrap_or_default();
+
+        let next_kind = execute_action(action, &mut query_buf);
+        match next_kind {
+            Some(kind) => {
+                if self.overlay.as_ref().map(|o| o.state.kind) == Some(kind) {
+                    if let Some(ov) = &mut self.overlay {
+                        ov.state.query = query_buf;
+                        ov.state.rebuild_items(&self.apps, &self.taskbar.windows);
+                        ov.dirty = true;
+                    }
+                } else {
+                    self.open_or_toggle_overlay(kind, qh);
+                }
+            }
+            None => {
+                self.close_overlay();
+                self.sync_from_wm();
+            }
+        }
+        self.draw_dirty(qh);
+    }
 }
 
 impl CompositorHandler for ShellApp {
@@ -185,9 +356,7 @@ impl CompositorHandler for ShellApp {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        if self.dirty {
-            self.draw(qh);
-        }
+        self.draw_dirty(qh);
     }
 
     fn surface_enter(
@@ -213,34 +382,51 @@ impl OutputHandler for ShellApp {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-
     fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
     fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
 }
 
 impl LayerShellHandler for ShellApp {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
-        self.exit = true;
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        if layer.wl_surface() == self.layer.wl_surface() {
+            self.exit = true;
+        } else {
+            self.close_overlay();
+        }
     }
 
     fn configure(
         &mut self,
         _conn: &Connection,
         qh: &QueueHandle<Self>,
-        _layer: &LayerSurface,
+        layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        if configure.new_size.0 > 0 {
-            self.width = configure.new_size.0;
+        if layer.wl_surface() == self.layer.wl_surface() {
+            if configure.new_size.0 > 0 {
+                self.width = configure.new_size.0;
+            }
+            if configure.new_size.1 > 0 {
+                self.height = configure.new_size.1;
+            }
+            self.configured = true;
+            self.dirty = true;
+            self.draw_taskbar(qh);
+        } else if let Some(ov) = &mut self.overlay {
+            if layer.wl_surface() == ov.layer.wl_surface() {
+                if configure.new_size.0 > 0 {
+                    ov.width = configure.new_size.0;
+                }
+                if configure.new_size.1 > 0 {
+                    ov.height = configure.new_size.1;
+                }
+                ov.configured = true;
+                ov.dirty = true;
+                self.draw_overlay(qh);
+            }
         }
-        if configure.new_size.1 > 0 {
-            self.height = configure.new_size.1;
-        }
-        self.configured = true;
-        self.dirty = true;
-        self.draw(qh);
     }
 }
 
@@ -263,6 +449,11 @@ impl SeatHandler for ShellApp {
                 self.pointer = Some(pointer);
             }
         }
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            if let Ok(keyboard) = self.seat_state.get_keyboard(qh, &seat, None) {
+                self.keyboard = Some(keyboard);
+            }
+        }
     }
 
     fn remove_capability(
@@ -277,9 +468,139 @@ impl SeatHandler for ShellApp {
                 p.release();
             }
         }
+        if capability == Capability::Keyboard {
+            if let Some(k) = self.keyboard.take() {
+                k.release();
+            }
+        }
     }
 
     fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for ShellApp {
+    fn enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _surface: &wl_surface::WlSurface,
+        _serial: u32,
+        _raw: &[u32],
+        _keysyms: &[Keysym],
+    ) {
+    }
+
+    fn leave(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        surface: &wl_surface::WlSurface,
+        _serial: u32,
+    ) {
+        // Clicking away onto a window closes the overlay smoothly
+        let is_overlay = self
+            .overlay
+            .as_ref()
+            .map(|o| o.layer.wl_surface() == surface)
+            .unwrap_or(false);
+        if is_overlay {
+            self.close_overlay();
+            self.draw_dirty(qh);
+        }
+    }
+
+    fn press_key(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        if self.overlay.is_none() {
+            return;
+        }
+
+        match event.keysym {
+            Keysym::Escape => {
+                self.close_overlay();
+                self.draw_dirty(qh);
+                return;
+            }
+            Keysym::Down | Keysym::Tab => {
+                if let Some(ov) = &mut self.overlay {
+                    ov.state.move_selection(1);
+                    ov.dirty = true;
+                }
+                self.draw_dirty(qh);
+                return;
+            }
+            Keysym::Up => {
+                if let Some(ov) = &mut self.overlay {
+                    ov.state.move_selection(-1);
+                    ov.dirty = true;
+                }
+                self.draw_dirty(qh);
+                return;
+            }
+            Keysym::Return | Keysym::KP_Enter => {
+                let action = self
+                    .overlay
+                    .as_ref()
+                    .and_then(|ov| ov.state.items.get(ov.state.selected))
+                    .map(|item| item.action.clone());
+                if let Some(act) = action {
+                    self.trigger_overlay_action(act, qh);
+                }
+                return;
+            }
+            Keysym::BackSpace => {
+                if let Some(ov) = &mut self.overlay {
+                    ov.state.query.pop();
+                    ov.state.rebuild_items(&self.apps, &self.taskbar.windows);
+                    ov.dirty = true;
+                }
+                self.draw_dirty(qh);
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some(txt) = event.utf8 {
+            let printable: String = txt.chars().filter(|c| !c.is_control()).collect();
+            if !printable.is_empty() {
+                if let Some(ov) = &mut self.overlay {
+                    ov.state.query.push_str(&printable);
+                    ov.state.rebuild_items(&self.apps, &self.taskbar.windows);
+                    ov.dirty = true;
+                }
+                self.draw_dirty(qh);
+            }
+        }
+    }
+
+    fn release_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        _event: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        _modifiers: Modifiers,
+        _layout: u32,
+    ) {
+    }
 }
 
 impl PointerHandler for ShellApp {
@@ -290,52 +611,108 @@ impl PointerHandler for ShellApp {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        let taskbar_wl = self.layer.wl_surface().clone();
+
         for event in events {
-            match event.kind {
-                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    let next = self.taskbar.hit_test(event.position.0, event.position.1);
-                    if next != self.taskbar.hovered {
-                        self.taskbar.hovered = next;
-                        self.dirty = true;
+            let is_taskbar = event.surface == taskbar_wl;
+            let is_overlay = self
+                .overlay
+                .as_ref()
+                .map(|o| o.layer.wl_surface() == &event.surface)
+                .unwrap_or(false);
+
+            if is_overlay {
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        if let Some(ov) = &mut self.overlay {
+                            if let Some(idx) = ov.state.hit_test_item(event.position.0, event.position.1) {
+                                if ov.state.selected != idx || ov.state.hovered_right.is_some() {
+                                    ov.state.selected = idx;
+                                    ov.state.hovered_right = None;
+                                    ov.dirty = true;
+                                }
+                            } else {
+                                let r_idx = ov.state.hit_test_right(event.position.0, event.position.1);
+                                if r_idx != ov.state.hovered_right {
+                                    ov.state.hovered_right = r_idx;
+                                    ov.dirty = true;
+                                }
+                            }
+                        }
                     }
-                }
-                PointerEventKind::Leave { .. } => {
-                    if self.taskbar.hovered.is_some() {
-                        self.taskbar.hovered = None;
-                        self.dirty = true;
+                    PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                        let left_act = self.overlay.as_ref().and_then(|ov| {
+                            ov.state
+                                .hit_test_item(event.position.0, event.position.1)
+                                .and_then(|idx| ov.state.items.get(idx))
+                                .map(|i| i.action.clone())
+                        });
+                        if let Some(act) = left_act {
+                            self.trigger_overlay_action(act, qh);
+                            continue;
+                        }
+                        let right_act = self.overlay.as_ref().and_then(|ov| {
+                            ov.state
+                                .hit_test_right(event.position.0, event.position.1)
+                                .and_then(|idx| ov.state.right_items.get(idx))
+                                .map(|(_, _, a)| a.clone())
+                        });
+                        if let Some(act) = right_act {
+                            self.trigger_overlay_action(act, qh);
+                            continue;
+                        }
                     }
+                    _ => {}
                 }
-                PointerEventKind::Press { button, .. } => {
-                    let hit = self.taskbar.hit_test(event.position.0, event.position.1);
-                    match (hit, button) {
-                        (Some(TaskbarHit::TaskBtn(id)), BTN_LEFT) => {
-                            ipc_client::toggle_window(id);
-                            self.sync_from_wm();
+            } else if is_taskbar {
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        let next = self.taskbar.hit_test(event.position.0, event.position.1);
+                        if next != self.taskbar.hovered {
+                            self.taskbar.hovered = next;
+                            self.dirty = true;
                         }
-                        (Some(TaskbarHit::TaskBtn(id)), BTN_MIDDLE) => {
-                            ipc_client::close_window(id);
-                            self.sync_from_wm();
-                        }
-                        (Some(TaskbarHit::StartBtn), BTN_LEFT)
-                        | (Some(TaskbarHit::LauncherBtn), BTN_LEFT) => {
-                            // Opens terminal until Etappe 2.3 adds the Start Menu & Quick Launcher overlays
-                            ipc_client::spawn("foot -f monospace:size=11");
-                            self.sync_from_wm();
-                        }
-                        (Some(TaskbarHit::ShowDesktop), BTN_LEFT) => {
-                            ipc_client::show_desktop();
-                            self.sync_from_wm();
-                        }
-                        _ => {}
                     }
+                    PointerEventKind::Leave { .. } => {
+                        if self.taskbar.hovered.is_some() {
+                            self.taskbar.hovered = None;
+                            self.dirty = true;
+                        }
+                    }
+                    PointerEventKind::Press { button, .. } => {
+                        let hit = self.taskbar.hit_test(event.position.0, event.position.1);
+                        match (hit, button) {
+                            (Some(TaskbarHit::TaskBtn(id)), BTN_LEFT) => {
+                                self.close_overlay();
+                                ipc_client::toggle_window(id);
+                                self.sync_from_wm();
+                            }
+                            (Some(TaskbarHit::TaskBtn(id)), BTN_MIDDLE) => {
+                                ipc_client::close_window(id);
+                                self.sync_from_wm();
+                            }
+                            (Some(TaskbarHit::StartBtn), BTN_LEFT) => {
+                                self.open_or_toggle_overlay(OverlayKind::StartMenu, qh);
+                            }
+                            (Some(TaskbarHit::LauncherBtn), BTN_LEFT) => {
+                                self.open_or_toggle_overlay(OverlayKind::Launcher, qh);
+                            }
+                            (Some(TaskbarHit::ShowDesktop), BTN_LEFT) => {
+                                self.close_overlay();
+                                ipc_client::show_desktop();
+                                self.sync_from_wm();
+                            }
+                            _ => {
+                                self.close_overlay();
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
-        if self.dirty {
-            self.draw(qh);
-        }
+        self.draw_dirty(qh);
     }
 }
 
@@ -350,6 +727,7 @@ delegate_output!(ShellApp);
 delegate_shm!(ShellApp);
 delegate_seat!(ShellApp);
 delegate_pointer!(ShellApp);
+delegate_keyboard!(ShellApp);
 delegate_layer!(ShellApp);
 delegate_registry!(ShellApp);
 
@@ -370,6 +748,38 @@ fn load_initial_theme() -> Theme {
     })
 }
 
+fn bind_shell_control_socket() -> Option<UnixListener> {
+    let path = default_shell_socket_path();
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    let listener = UnixListener::bind(&path).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    info!(socket = %path.display(), "vexel-shell control socket listening");
+    Some(listener)
+}
+
+fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueHandle<ShellApp>) {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                let reader = BufReader::new(stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    match line.trim() {
+                        "toggle_launcher" => app.open_or_toggle_overlay(OverlayKind::Launcher, qh),
+                        "toggle_start" => app.open_or_toggle_overlay(OverlayKind::StartMenu, qh),
+                        _ => {}
+                    }
+                }
+                app.draw_dirty(qh);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -388,14 +798,14 @@ fn main() {
     });
     let qh = event_queue.handle();
 
-    let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
+    let compositor_state = CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
     let layer_shell = LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1 unavailable");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
 
     let theme = load_initial_theme();
     let bar_h = theme.geometry.taskbar_height.max(32);
 
-    let surface = compositor.create_surface(&qh);
+    let surface = compositor_state.create_surface(&qh);
     let layer = layer_shell.create_layer_surface(
         &qh,
         surface,
@@ -409,21 +819,35 @@ fn main() {
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.commit();
 
-    let pool = SlotPool::new((1920 * bar_h * 4 * 2) as usize, &shm).expect("failed to create wl_shm pool");
+    let pool = SlotPool::new((1920 * bar_h * 4 * 2) as usize, &shm)
+        .expect("failed to create wl_shm pool");
     let (clock_time, clock_date) = local_clock_strings();
+    let apps = scan_desktop_apps();
+    let ctrl_socket = bind_shell_control_socket();
+
+    info!(
+        height = bar_h,
+        apps_found = apps.len(),
+        "vexel-shell started (taskbar + quick launcher + start menu)"
+    );
 
     let mut app = ShellApp {
         registry_state: RegistryState::new(&globals),
+        compositor_state,
+        layer_shell,
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
         shm,
         pool,
         layer,
-        pointer: None,
         width: 1280,
         height: bar_h,
         configured: false,
         dirty: true,
+        overlay: None,
+        apps,
+        pointer: None,
+        keyboard: None,
         exit: false,
         text_engine: TextEngine::new(),
         taskbar: TaskbarState::new(theme, clock_time, clock_date),
@@ -431,20 +855,20 @@ fn main() {
         last_stats_poll: Instant::now() - Duration::from_secs(2),
     };
 
-    info!(height = bar_h, "vexel-shell taskbar started (wl_shm + tiny-skia)");
-
     while !app.exit {
         if let Err(err) = event_queue.dispatch_pending(&mut app) {
             error!(error = %err, "Wayland dispatch error — exiting vexel-shell");
             break;
         }
 
+        if let Some(ref listener) = ctrl_socket {
+            drain_control_socket(listener, &mut app, &qh);
+        }
+
         if app.last_ipc_poll.elapsed() >= Duration::from_millis(180) {
             app.last_ipc_poll = Instant::now();
             app.sync_from_wm();
-            if app.dirty {
-                app.draw(&qh);
-            }
+            app.draw_dirty(&qh);
         }
 
         if conn.flush().is_err() {
@@ -452,13 +876,20 @@ fn main() {
         }
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut pfd = libc::pollfd {
+            let mut fds = vec![libc::pollfd {
                 fd: guard.connection_fd().as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
-            };
-            let ret = unsafe { libc::poll(&mut pfd, 1, 150) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            }];
+            if let Some(ref listener) = ctrl_socket {
+                fds.push(libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 150) };
+            if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {
                     break;
                 }

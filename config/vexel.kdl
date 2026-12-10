@@ -8,6 +8,11 @@ ui {
 }
 
 keybinds {
+    // Quick Launcher (Ulauncher-Stil) & Startmenü
+    bind "Super+Space" { toggle-launcher; }
+    bind "Alt+Space" { toggle-launcher; }
+    bind "Super+d" { toggle-start-menu; }
+
     // Terminal starten
     bind "Super+Return" { spawn "foot -f monospace:size=11"; }
     bind "Alt+Return" { spawn "foot -f monospace:size=11"; }

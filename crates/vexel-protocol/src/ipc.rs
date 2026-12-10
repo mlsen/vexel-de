@@ -14,6 +14,14 @@ pub fn default_socket_path() -> PathBuf {
     PathBuf::from(runtime_dir).join("vexel-ipc.sock")
 }
 
+pub fn default_shell_socket_path() -> PathBuf {
+    if let Ok(path) = env::var("VEXEL_SHELL_SOCKET") {
+        return PathBuf::from(path);
+    }
+    let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(runtime_dir).join("vexel-shell.sock")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SnapZone {

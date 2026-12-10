@@ -1,0 +1,195 @@
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone)]
+pub struct DesktopApp {
+    pub name: String,
+    pub comment: String,
+    pub exec: String,
+    pub badge: String,
+}
+
+/// Scans standard XDG & NixOS `.desktop` directories once on startup.
+pub fn scan_desktop_apps() -> Vec<DesktopApp> {
+    let mut apps = vec![DesktopApp {
+        name: "Terminal (foot)".to_string(),
+        comment: "Schnelles Wayland Terminal (JetBrains Mono)".to_string(),
+        exec: "foot -f monospace:size=11".to_string(),
+        badge: ">_".to_string(),
+    }];
+
+    let mut seen_names: HashSet<String> = HashSet::new();
+    seen_names.insert("terminal (foot)".to_string());
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = env::var("HOME") {
+        dirs.push(PathBuf::from(&home).join(".local/share/applications"));
+    }
+    if let Ok(xdg) = env::var("XDG_DATA_DIRS") {
+        for part in xdg.split(':').filter(|s| !s.is_empty()) {
+            dirs.push(PathBuf::from(part).join("applications"));
+        }
+    }
+    dirs.push(PathBuf::from("/usr/share/applications"));
+    dirs.push(PathBuf::from("/run/current-system/sw/share/applications"));
+
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    for dir in dirs {
+        if !visited_dirs.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            if let Some(app) = parse_desktop_file(&path) {
+                let key = app.name.to_ascii_lowercase();
+                if seen_names.insert(key) {
+                    apps.push(app);
+                }
+            }
+        }
+    }
+
+    // Keep Terminal pinned first, sort remaining alphabetically
+    if apps.len() > 1 {
+        apps[1..].sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    }
+    apps
+}
+
+fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
+    let content = fs::read_to_string(path).ok()?;
+    let mut in_entry = false;
+    let mut name: Option<String> = None;
+    let mut comment: Option<String> = None;
+    let mut exec: Option<String> = None;
+    let mut is_app = false;
+    let mut hidden = false;
+    let mut terminal = false;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "Type" => is_app = v.trim() == "Application",
+            "Name" if name.is_none() => name = Some(v.trim().to_string()),
+            "Comment" if comment.is_none() => comment = Some(v.trim().to_string()),
+            "Exec" if exec.is_none() => exec = Some(clean_exec(v.trim())),
+            "NoDisplay" | "Hidden" => {
+                if v.trim().eq_ignore_ascii_case("true") {
+                    hidden = true;
+                }
+            }
+            "Terminal" => {
+                if v.trim().eq_ignore_ascii_case("true") {
+                    terminal = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !is_app || hidden {
+        return None;
+    }
+    let name = name?;
+    let raw_exec = exec?;
+    if raw_exec.is_empty() {
+        return None;
+    }
+
+    let final_exec = if terminal {
+        format!("foot -f monospace:size=11 -e {raw_exec}")
+    } else {
+        raw_exec
+    };
+
+    let badge = make_badge(&name);
+    let comment = comment.unwrap_or_else(|| "Anwendung starten".to_string());
+
+    Some(DesktopApp {
+        name,
+        comment,
+        exec: final_exec,
+        badge,
+    })
+}
+
+fn clean_exec(raw: &str) -> String {
+    raw.split_whitespace()
+        .filter(|tok| !matches!(*tok, "%u" | "%U" | "%f" | "%F" | "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m"))
+        .map(|tok| tok.trim_matches('"'))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn make_badge(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("term") || lower.contains("foot") || lower.contains("alacritty") {
+        return ">_".to_string();
+    }
+    if lower.contains("file") || lower.contains("nemo") || lower.contains("thunar") {
+        return "FS".to_string();
+    }
+    if lower.contains("firefox") || lower.contains("chrom") || lower.contains("browser") {
+        return "WB".to_string();
+    }
+    let letters: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(2)
+        .collect();
+    if letters.is_empty() {
+        "AP".to_string()
+    } else {
+        letters.to_ascii_uppercase()
+    }
+}
+
+/// Simple fuzzy score (higher = better match, None = no match).
+pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let h = haystack.to_ascii_lowercase();
+    if h == q {
+        return Some(1000);
+    }
+    if h.starts_with(&q) {
+        return Some(700 - h.len() as i32);
+    }
+    if let Some(pos) = h.find(&q) {
+        return Some(500 - pos as i32 * 2);
+    }
+    // Ordered subsequence fuzzy match
+    let mut hi = h.chars();
+    let mut matched = 0;
+    for qc in q.chars() {
+        if hi.any(|hc| hc == qc) {
+            matched += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(200 + matched * 5 - h.len() as i32)
+}

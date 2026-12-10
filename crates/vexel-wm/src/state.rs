@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -644,6 +646,16 @@ impl VexelState {
             info!("auto-spawned vexel-shell from PATH");
         } else {
             info!("vexel-shell binary not found — run `cargo build` to enable auto-spawned taskbar");
+        }
+    }
+
+    pub fn notify_shell(&self, cmd: &str) {
+        let sock = vexel_protocol::ipc::default_shell_socket_path();
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = writeln!(stream, "{cmd}");
+            let _ = stream.flush();
+        } else {
+            warn!(socket = %sock.display(), cmd, "could not notify vexel-shell");
         }
     }
 

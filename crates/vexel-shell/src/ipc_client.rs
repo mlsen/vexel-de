@@ -43,6 +43,10 @@ pub fn get_stats() -> Option<SystemStats> {
     serde_json::from_value(val).ok()
 }
 
+pub fn focus_window(id: u64) {
+    let _ = call_ipc(IpcMethod::FocusWindow { id });
+}
+
 pub fn toggle_window(id: u64) {
     let _ = call_ipc(IpcMethod::ToggleWindow { id });
 }
@@ -53,6 +57,20 @@ pub fn close_window(id: u64) {
 
 pub fn show_desktop() {
     let _ = call_ipc(IpcMethod::ShowDesktop);
+}
+
+pub fn set_theme(name: &str) {
+    let _ = call_ipc(IpcMethod::SetTheme {
+        name: name.to_string(),
+    });
+}
+
+pub fn set_scale(scale: f32) {
+    let _ = call_ipc(IpcMethod::SetScale { scale });
+}
+
+pub fn reload() {
+    let _ = call_ipc(IpcMethod::Reload);
 }
 
 pub fn spawn(command: &str) {

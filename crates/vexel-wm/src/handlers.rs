@@ -76,7 +76,8 @@ impl CompositorHandler for VexelState {
             }
         }
 
-        // Handle wlr-layer-shell commits & arrange exclusive zones
+        // Handle wlr-layer-shell commits, exclusive zones & keyboard interactivity
+        let mut focus_exclusive_layer: Option<WlSurface> = None;
         if let Some(output) = self.output.clone() {
             let mut map = layer_map_for_output(&output);
             let found = map
@@ -94,9 +95,24 @@ impl CompositorHandler for VexelState {
                 map.arrange();
                 if !initial_configure_sent {
                     layer.layer_surface().send_configure();
+                    if matches!(layer.layer(), Layer::Overlay | Layer::Top)
+                        && matches!(
+                            layer.cached_state().keyboard_interactivity,
+                            KeyboardInteractivity::Exclusive
+                        )
+                    {
+                        focus_exclusive_layer = Some(surface.clone());
+                    }
                 } else {
                     layer.layer_surface().send_pending_configure();
                 }
+            }
+        }
+        if let Some(layer_wl) = focus_exclusive_layer {
+            if let Some(kb) = self.seat.get_keyboard() {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                kb.set_focus(self, Some(layer_wl), serial);
+                self.refresh_toplevel_activation();
             }
         }
 
@@ -211,6 +227,7 @@ impl WlrLayerShellHandler for VexelState {
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        let destroyed_wl = surface.wl_surface().clone();
         if let Some(output) = self.output.clone() {
             let mut map = layer_map_for_output(&output);
             let found = map
@@ -220,6 +237,28 @@ impl WlrLayerShellHandler for VexelState {
             if let Some(layer) = found {
                 map.unmap_layer(&layer);
                 map.arrange();
+            }
+        }
+        // Restore keyboard focus to topmost visible window when an Overlay/Launcher closes!
+        let had_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|kb| kb.current_focus())
+            .map(|f| f == destroyed_wl)
+            .unwrap_or(false);
+        if had_focus {
+            let top = self
+                .space
+                .elements()
+                .rev()
+                .find(|w| !self.window_is_minimized(w))
+                .cloned();
+            if let Some(win) = top {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                self.focus_window(&win, serial);
+            } else if let Some(kb) = self.seat.get_keyboard() {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                kb.set_focus(self, None, serial);
             }
         }
     }

@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 libc = "0.2"
 serde_json.workspace = true
-smithay-client-toolkit = { version = "0.19", default-features = false }
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 vexel-protocol.workspace = true

@@ -31,6 +31,8 @@ pub enum BindAction {
     Snap(SnapZone),
     ToggleMaximize,
     CloseFocused,
+    ToggleLauncher,
+    ToggleStartMenu,
     SetTheme(String),
     SetScale(f32),
     Reload,
@@ -236,6 +238,8 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
             Ok(BindAction::Snap(zone))
         }
         "toggle-maximize" => Ok(BindAction::ToggleMaximize),
+        "toggle-launcher" => Ok(BindAction::ToggleLauncher),
+        "toggle-start-menu" => Ok(BindAction::ToggleStartMenu),
         "close-focused" | "close" => Ok(BindAction::CloseFocused),
         "theme" => {
             let name = arg_str().ok_or_else(|| ConfigError::Invalid("theme requires theme name".into()))?;

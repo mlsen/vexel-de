@@ -33,6 +33,8 @@ pub struct TaskbarState {
     pub clock_time: String,
     pub clock_date: String,
     pub hovered: Option<TaskbarHit>,
+    pub start_open: bool,
+    pub launcher_open: bool,
     pub hit_zones: Vec<(HitRect, TaskbarHit)>,
     pub render_scale: f32,
 }
@@ -47,6 +49,8 @@ impl TaskbarState {
             clock_time,
             clock_date,
             hovered: None,
+            start_open: false,
+            launcher_open: false,
             hit_zones: Vec::new(),
             render_scale: 2.0,
         }
@@ -198,7 +202,16 @@ impl TaskbarState {
             w: start_w,
             h: item_h,
         };
-        if self.hovered == Some(TaskbarHit::StartBtn) {
+        if self.start_open {
+            canvas.fill_rounded_rect(
+                start_rect.x as f32,
+                start_rect.y as f32,
+                start_rect.w as f32,
+                start_rect.h as f32,
+                radius,
+                accent_soft,
+            );
+        } else if self.hovered == Some(TaskbarHit::StartBtn) {
             canvas.fill_rounded_rect(
                 start_rect.x as f32,
                 start_rect.y as f32,
@@ -248,7 +261,7 @@ impl TaskbarState {
                 w: search_w,
                 h: (item_h - 2).max(18),
             };
-            let s_border = if self.hovered == Some(TaskbarHit::LauncherBtn) {
+            let s_border = if self.launcher_open || self.hovered == Some(TaskbarHit::LauncherBtn) {
                 accent
             } else {
                 border
@@ -272,7 +285,7 @@ impl TaskbarState {
             );
             text.draw_text(
                 canvas,
-                "Terminal / Run",
+                "Launcher...",
                 search_rect.x + (8.0 * s).round() as i32,
                 search_rect.y,
                 search_rect.w - (14.0 * s).round() as i32,
