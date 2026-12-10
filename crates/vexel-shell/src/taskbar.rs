@@ -35,12 +35,13 @@ pub struct TaskbarState {
     pub hovered: Option<TaskbarHit>,
     pub start_open: bool,
     pub launcher_open: bool,
+    pub show_telemetry: bool,
     pub hit_zones: Vec<(HitRect, TaskbarHit)>,
     pub render_scale: f32,
 }
 
 impl TaskbarState {
-    pub fn new(theme: Theme, clock_time: String, clock_date: String) -> Self {
+    pub fn new(theme: Theme, clock_time: String, clock_date: String, show_telemetry: bool) -> Self {
         Self {
             theme,
             windows: Vec::new(),
@@ -51,6 +52,7 @@ impl TaskbarState {
             hovered: None,
             start_open: false,
             launcher_open: false,
+            show_telemetry,
             hit_zones: Vec::new(),
             render_scale: 2.0,
         }
@@ -181,7 +183,7 @@ impl TaskbarState {
             align: TextAlign::Right,
         };
         let tele_w = (text.measure_width(&telemetry_txt, tele_style).ceil() as i32 + (14.0 * s) as i32).max(90);
-        let right_boundary = if w > (640.0 * s) as i32 {
+        let right_boundary = if self.show_telemetry && w > (640.0 * s) as i32 {
             let tele_x = sep_r_x - gap - tele_w;
             text.draw_text(canvas, &telemetry_txt, tele_x, item_y, tele_w, item_h, tele_style);
             tele_x - gap

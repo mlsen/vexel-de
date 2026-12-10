@@ -13,7 +13,6 @@ use smithay::{
     },
     utils::{Logical, Point, Rectangle, Size},
 };
-use vexel_protocol::SnapZone;
 
 use crate::decorations::ResizeEdges;
 use crate::state::VexelState;
@@ -28,38 +27,6 @@ pub struct MoveSurfaceGrab {
     pub initial_window_location: Point<i32, Logical>,
     pub drag_started: bool,
     pub pending_unsnap: bool,
-}
-
-impl MoveSurfaceGrab {
-    fn detect_edge_snap(state: &VexelState, loc: Point<f64, Logical>) -> Option<SnapZone> {
-        let w = state.output_size.w as f64;
-        let h = state.output_size.h as f64;
-        let edge = 20.0;
-        let corner = 84.0;
-
-        if (loc.x <= edge && loc.y <= corner) || (loc.y <= edge && loc.x <= corner) {
-            return Some(SnapZone::TopLeft);
-        }
-        if (loc.x >= w - edge && loc.y <= corner) || (loc.y <= edge && loc.x >= w - corner) {
-            return Some(SnapZone::TopRight);
-        }
-        if loc.x <= edge && loc.y >= h - corner {
-            return Some(SnapZone::BottomLeft);
-        }
-        if loc.x >= w - edge && loc.y >= h - corner {
-            return Some(SnapZone::BottomRight);
-        }
-        if loc.y <= edge {
-            return Some(SnapZone::Maximize);
-        }
-        if loc.x <= edge {
-            return Some(SnapZone::Left);
-        }
-        if loc.x >= w - edge {
-            return Some(SnapZone::Right);
-        }
-        None
-    }
 }
 
 impl PointerGrab<VexelState> for MoveSurfaceGrab {
@@ -94,12 +61,14 @@ impl PointerGrab<VexelState> for MoveSurfaceGrab {
             0
         };
         let mut new_loc = (self.initial_window_location.to_f64() + delta).to_i32_round();
-        // Keep titlebar reachable below top edge
-        if new_loc.y < tb_h {
-            new_loc.y = tb_h;
+        let out = data.output_at(event.location);
+        let out_top = data.output_geometry_or_default(out.as_ref()).loc.y;
+        // Keep titlebar reachable below the output's top edge
+        if new_loc.y < out_top + tb_h {
+            new_loc.y = out_top + tb_h;
         }
         data.space.map_element(self.window.clone(), new_loc, true);
-        data.snap_preview = Self::detect_edge_snap(data, event.location);
+        data.snap_preview = data.detect_edge_snap(event.location);
     }
 
     fn relative_motion(
@@ -126,8 +95,9 @@ impl PointerGrab<VexelState> for MoveSurfaceGrab {
             data.snap_preview = None;
             handle.unset_grab(self, data, event.serial, event.time, true);
             if did_drag {
-                if let Some(zone) = Self::detect_edge_snap(data, loc) {
-                    data.snap_window(&self.window, zone);
+                if let Some((out_name, zone)) = data.detect_edge_snap(loc) {
+                    let out = data.output_by_name(&out_name);
+                    data.snap_window_on_output(&self.window, out.as_ref(), zone);
                 }
             }
         }

@@ -87,8 +87,7 @@ pub struct VexelState {
     pub loop_signal: LoopSignal,
 
     pub space: Space<Window>,
-    pub output: Option<Output>,
-    pub output_size: Size<i32, Logical>,
+    pub outputs: Vec<Output>,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -121,7 +120,8 @@ pub struct VexelState {
     pub text_engine: TextEngine,
     pub title_cache: HashMap<u32, TitlebarTextCache>,
 
-    pub snap_preview: Option<SnapZone>,
+    /// Active Aero-Snap preview target `(output_name, zone)`.
+    pub snap_preview: Option<(String, SnapZone)>,
     pub last_titlebar_click: Option<(u32, Instant)>,
 
     pub next_window_id: u64,
@@ -130,6 +130,7 @@ pub struct VexelState {
 }
 
 impl VexelState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         display: &mut Display<Self>,
         loop_handle: LoopHandle<'static, Self>,
@@ -165,8 +166,7 @@ impl VexelState {
             loop_handle,
             loop_signal,
             space: Space::default(),
-            output: None,
-            output_size: Size::from((1280, 800)),
+            outputs: Vec::new(),
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
@@ -198,11 +198,88 @@ impl VexelState {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Multi-Output Helpers
+    // -------------------------------------------------------------------------
+    pub fn primary_output(&self) -> Option<Output> {
+        self.outputs.first().cloned()
+    }
+
+    pub fn output_by_name(&self, name: &str) -> Option<Output> {
+        self.outputs.iter().find(|o| o.name() == name).cloned()
+    }
+
+    pub fn output_at(&self, pos: Point<f64, Logical>) -> Option<Output> {
+        let pt = pos.to_i32_round();
+        for o in &self.outputs {
+            if let Some(geo) = self.space.output_geometry(o) {
+                if geo.contains(pt) {
+                    return Some(o.clone());
+                }
+            }
+        }
+        self.primary_output()
+    }
+
+    pub fn active_output(&self) -> Option<Output> {
+        self.output_at(self.pointer_location)
+    }
+
+    pub fn output_for_window(&self, window: &Window) -> Option<Output> {
+        if let Some(loc) = self.space.element_location(window) {
+            let size = window.geometry().size;
+            let center = Point::from((
+                loc.x as f64 + (size.w.max(1) as f64) * 0.5,
+                loc.y as f64 + (size.h.max(1) as f64) * 0.5,
+            ));
+            return self.output_at(center);
+        }
+        self.primary_output()
+    }
+
+    pub fn output_geometry_or_default(&self, output: Option<&Output>) -> Rectangle<i32, Logical> {
+        output
+            .and_then(|o| self.space.output_geometry(o))
+            .unwrap_or_else(|| Rectangle::new((0, 0).into(), (1280, 800).into()))
+    }
+
+    /// Global usable desktop work area for a given output, excluding `wlr-layer-shell` exclusive zones.
+    pub fn usable_work_area_for(&self, output: Option<&Output>) -> Rectangle<i32, Logical> {
+        let Some(out) = output else {
+            return Rectangle::new((0, 0).into(), (1280, 800).into());
+        };
+        let out_geo = self.output_geometry_or_default(Some(out));
+        let map = layer_map_for_output(out);
+        let zone = map.non_exclusive_zone();
+        if zone.size.w > 0 && zone.size.h > 0 {
+            Rectangle::new(out_geo.loc + zone.loc, zone.size)
+        } else {
+            out_geo
+        }
+    }
+
     pub fn output_scale_f64(&self) -> f64 {
         (self.theme.typography.ui_scale as f64).clamp(0.5, 3.0)
     }
 
-    /// Applies a new fractional scale to the output, all Wayland client surfaces, and layer-shell panels.
+    /// Re-lays out all outputs side-by-side left-to-right in global Space coordinates.
+    pub fn relayout_outputs(&mut self) {
+        let mut cursor_x = 0;
+        let outputs = self.outputs.clone();
+        for out in outputs {
+            self.space.map_output(&out, (cursor_x, 0));
+            let geo = self.output_geometry_or_default(Some(&out));
+            cursor_x += geo.size.w;
+
+            let mut map = layer_map_for_output(&out);
+            map.arrange();
+            for layer in map.layers() {
+                layer.layer_surface().send_pending_configure();
+            }
+        }
+    }
+
+    /// Applies a new fractional scale to all outputs, Wayland client surfaces, and layer-shell panels.
     pub fn apply_output_scale(&mut self, scale: f32) {
         let clamped = scale.clamp(0.5, 3.0);
         self.theme.typography.ui_scale = clamped;
@@ -210,16 +287,13 @@ impl VexelState {
         self.title_cache.clear();
 
         let scale_f64 = clamped as f64;
-        if let Some(output) = self.output.clone() {
+        for output in self.outputs.clone() {
             output.change_current_state(
                 None,
                 None,
                 Some(smithay::output::Scale::Fractional(scale_f64)),
                 None,
             );
-            if let Some(geo) = self.space.output_geometry(&output) {
-                self.output_size = geo.size;
-            }
             let mut map = layer_map_for_output(&output);
             map.arrange();
             for layer in map.layers() {
@@ -229,8 +303,8 @@ impl VexelState {
                 layer.layer_surface().send_pending_configure();
             }
         }
+        self.relayout_outputs();
 
-        // Notify every open window's wl_surface of the new preferred fractional scale (e.g. foot!)
         for window in self.space.elements() {
             if let Some(toplevel) = window.toplevel() {
                 with_states(toplevel.wl_surface(), |states| {
@@ -242,18 +316,6 @@ impl VexelState {
 
     pub fn bg_clear_color(&self) -> [f32; 4] {
         parse_hex_rgba(&self.theme.colors.bg).unwrap_or([0.08, 0.09, 0.12, 1.0])
-    }
-
-    /// Returns the usable desktop work area excluding `wlr-layer-shell` exclusive zones (e.g. taskbar).
-    pub fn usable_work_area(&self) -> Rectangle<i32, Logical> {
-        if let Some(output) = &self.output {
-            let map = layer_map_for_output(output);
-            let zone = map.non_exclusive_zone();
-            if zone.size.w > 0 && zone.size.h > 0 {
-                return zone;
-            }
-        }
-        Rectangle::new((0, 0).into(), (self.output_size.w.max(320), self.output_size.h.max(240)).into())
     }
 
     pub fn window_key(window: &Window) -> Option<u32> {
@@ -320,16 +382,28 @@ impl VexelState {
         pos: Point<f64, Logical>,
         layers: &[Layer],
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let output = self.output.as_ref()?;
-        let map = layer_map_for_output(output);
-        for &layer_kind in layers {
-            for layer in map.layers_on(layer_kind).rev() {
-                if let Some(geo) = map.layer_geometry(layer) {
-                    if geo.to_f64().contains(pos) {
-                        if let Some((surface, loc)) =
-                            layer.surface_under(pos - geo.loc.to_f64(), WindowSurfaceType::ALL)
-                        {
-                            return Some((surface, (loc + geo.loc).to_f64()));
+        for output in &self.outputs {
+            let Some(out_geo) = self.space.output_geometry(output) else {
+                continue;
+            };
+            if !out_geo.to_f64().contains(pos) {
+                continue;
+            }
+            let local_pos = pos - out_geo.loc.to_f64();
+            let map = layer_map_for_output(output);
+            for &layer_kind in layers {
+                for layer in map.layers_on(layer_kind).rev() {
+                    if let Some(geo) = map.layer_geometry(layer) {
+                        if geo.to_f64().contains(local_pos) {
+                            if let Some((surface, loc)) = layer.surface_under(
+                                local_pos - geo.loc.to_f64(),
+                                WindowSurfaceType::ALL,
+                            ) {
+                                return Some((
+                                    surface,
+                                    (loc + geo.loc + out_geo.loc).to_f64(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -338,13 +412,30 @@ impl VexelState {
         None
     }
 
+    pub fn layer_wants_keyboard(&self, surface: &WlSurface) -> bool {
+        for output in &self.outputs {
+            let map = layer_map_for_output(output);
+            let found = map
+                .layers()
+                .find(|l| l.wl_surface() == surface)
+                .map(|l| {
+                    !matches!(
+                        l.cached_state().keyboard_interactivity,
+                        smithay::wayland::shell::wlr_layer::KeyboardInteractivity::None
+                    )
+                });
+            if let Some(res) = found {
+                return res;
+            }
+        }
+        false
+    }
+
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        // 1. Overlay & Top layer surfaces (Quick Launcher, Start Menu, Taskbar)
         if let Some(hit) = self.layer_surface_under(pos, &[Layer::Overlay, Layer::Top]) {
             return Some(hit);
         }
 
-        // 2. Non-minimized windows (front-to-back)
         for window in self.space.elements().rev() {
             if self.window_is_minimized(window) {
                 continue;
@@ -358,7 +449,6 @@ impl VexelState {
             }
         }
 
-        // 3. Bottom & Background layer surfaces
         self.layer_surface_under(pos, &[Layer::Bottom, Layer::Background])
     }
 
@@ -423,8 +513,43 @@ impl VexelState {
         }
     }
 
-    pub fn snap_zone_outer_rect(&self, zone: SnapZone) -> Rectangle<i32, Logical> {
-        let area = self.usable_work_area();
+    pub fn detect_edge_snap(&self, loc: Point<f64, Logical>) -> Option<(String, SnapZone)> {
+        let output = self.output_at(loc)?;
+        let area = self.usable_work_area_for(Some(&output));
+        let lx = loc.x - area.loc.x as f64;
+        let ly = loc.y - area.loc.y as f64;
+        let w = area.size.w as f64;
+        let h = area.size.h as f64;
+        let edge = 20.0;
+        let corner = 84.0;
+
+        let zone = if (lx <= edge && ly <= corner) || (ly <= edge && lx <= corner) {
+            Some(SnapZone::TopLeft)
+        } else if (lx >= w - edge && ly <= corner) || (ly <= edge && lx >= w - corner) {
+            Some(SnapZone::TopRight)
+        } else if lx <= edge && ly >= h - corner {
+            Some(SnapZone::BottomLeft)
+        } else if lx >= w - edge && ly >= h - corner {
+            Some(SnapZone::BottomRight)
+        } else if ly <= edge {
+            Some(SnapZone::Maximize)
+        } else if lx <= edge {
+            Some(SnapZone::Left)
+        } else if lx >= w - edge {
+            Some(SnapZone::Right)
+        } else {
+            None
+        };
+
+        zone.map(|z| (output.name(), z))
+    }
+
+    pub fn snap_zone_outer_rect_for(
+        &self,
+        output: Option<&Output>,
+        zone: SnapZone,
+    ) -> Rectangle<i32, Logical> {
+        let area = self.usable_work_area_for(output);
         let x = area.loc.x;
         let y = area.loc.y;
         let w = area.size.w.max(320);
@@ -447,11 +572,21 @@ impl VexelState {
     }
 
     pub fn snap_window(&mut self, window: &Window, zone: SnapZone) {
+        let out = self.output_for_window(window);
+        self.snap_window_on_output(window, out.as_ref(), zone);
+    }
+
+    pub fn snap_window_on_output(
+        &mut self,
+        window: &Window,
+        output: Option<&Output>,
+        zone: SnapZone,
+    ) {
         let Some(toplevel) = window.toplevel() else {
             return;
         };
         let key = toplevel.wl_surface().id().protocol_id();
-        let outer = self.snap_zone_outer_rect(zone);
+        let outer = self.snap_zone_outer_rect_for(output, zone);
         let has_ssd = self.window_has_ssd(window);
         let tb_h = if has_ssd {
             self.theme.geometry.titlebar_height.max(26) as i32
@@ -466,7 +601,7 @@ impl VexelState {
             (outer.size.h - tb_h - bw * 2).max(100),
         ));
 
-        let area = self.usable_work_area();
+        let area = self.usable_work_area_for(output);
         let meta = self.window_meta.entry(key).or_insert_with(|| {
             let id = self.next_window_id;
             self.next_window_id += 1;
@@ -532,6 +667,8 @@ impl VexelState {
         } else {
             0
         };
+        let out = self.output_at(pointer_loc);
+        let out_top = self.output_geometry_or_default(out.as_ref()).loc.y;
 
         let saved = self.window_meta.get_mut(&key).and_then(|meta| {
             if meta.snap.is_some() {
@@ -548,8 +685,8 @@ impl VexelState {
                 .filter(|s| s.w >= 200 && s.h >= 120)
                 .unwrap_or_else(|| Size::from((720, 460)));
 
-            let new_x = (pointer_loc.x.round() as i32 - restore_size.w / 2).max(8);
-            let new_y = (pointer_loc.y.round() as i32 + tb_h / 2).max(tb_h + 2);
+            let new_x = pointer_loc.x.round() as i32 - restore_size.w / 2;
+            let new_y = (pointer_loc.y.round() as i32 + tb_h / 2).max(out_top + tb_h + 2);
             let new_loc = Point::from((new_x, new_y));
 
             toplevel.with_pending_state(|state| {
@@ -633,7 +770,9 @@ impl VexelState {
                     info!(path = %bin.display(), "auto-spawned vexel-shell taskbar");
                     return;
                 }
-                Err(err) => warn!(path = %bin.display(), error = %err, "failed to spawn sibling vexel-shell"),
+                Err(err) => {
+                    warn!(path = %bin.display(), error = %err, "failed to spawn sibling vexel-shell")
+                }
             }
         }
 
@@ -716,11 +855,6 @@ impl VexelState {
 
     pub fn list_window_infos(&self) -> Vec<WindowInfo> {
         let focused = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
-        let output_name = self
-            .output
-            .as_ref()
-            .map(|o| o.name())
-            .unwrap_or_else(|| "winit-0".to_string());
 
         let mut list: Vec<WindowInfo> = self
             .space
@@ -732,12 +866,16 @@ impl VexelState {
                 let meta = self.window_meta.get(&key);
                 let (title, app_id) = Self::window_title_and_app_id(win);
                 let minimized = meta.map(|m| m.minimized).unwrap_or(false);
+                let output_name = self
+                    .output_for_window(win)
+                    .map(|o| o.name())
+                    .unwrap_or_else(|| "winit-0".to_string());
 
                 Some(WindowInfo {
                     id: meta.map(|m| m.id).unwrap_or(key as u64),
                     app_id,
                     title,
-                    output: output_name.clone(),
+                    output: output_name,
                     desktop: 1,
                     focused: !minimized && focused.as_ref().map(|s| s == surface).unwrap_or(false),
                     minimized,
@@ -746,7 +884,6 @@ impl VexelState {
             })
             .collect();
 
-        // Stable taskbar order by window creation ID (like Windows!)
         list.sort_by_key(|w| w.id);
         list
     }
@@ -758,7 +895,7 @@ impl VexelState {
                 json!({
                     "pong": true,
                     "compositor": "vexel-wm",
-                    "backend": "winit-gles",
+                    "outputs": self.outputs.iter().map(|o| o.name()).collect::<Vec<_>>(),
                     "version": env!("CARGO_PKG_VERSION"),
                 }),
             ),
@@ -836,13 +973,14 @@ impl VexelState {
                     return IpcResponse::err(req.id, -32602, "scale must be between 0.5 and 3.0");
                 }
                 self.apply_output_scale(scale);
+                let primary_geo = self.output_geometry_or_default(self.primary_output().as_ref());
                 info!(scale, "updated fractional output & UI scale via IPC");
                 IpcResponse::ok(
                     req.id,
                     json!({
                         "ui_scale": scale,
-                        "logical_width": self.output_size.w,
-                        "logical_height": self.output_size.h,
+                        "logical_width": primary_geo.size.w,
+                        "logical_height": primary_geo.size.h,
                     }),
                 )
             }
@@ -889,7 +1027,8 @@ impl VexelState {
             },
         );
 
-        let area = self.usable_work_area();
+        let target_out = self.active_output();
+        let area = self.usable_work_area_for(target_out.as_ref());
         let tb_h = self.theme.geometry.titlebar_height.max(26) as i32;
         let scale_f64 = self.output_scale_f64();
         with_states(surface.wl_surface(), |states| {

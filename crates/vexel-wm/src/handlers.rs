@@ -76,9 +76,9 @@ impl CompositorHandler for VexelState {
             }
         }
 
-        // Handle wlr-layer-shell commits, exclusive zones & keyboard interactivity
+        // Handle wlr-layer-shell commits, exclusive zones & keyboard interactivity across all outputs
         let mut focus_exclusive_layer: Option<WlSurface> = None;
-        if let Some(output) = self.output.clone() {
+        for output in self.outputs.clone() {
             let mut map = layer_map_for_output(&output);
             let found = map
                 .layers()
@@ -106,6 +106,7 @@ impl CompositorHandler for VexelState {
                 } else {
                     layer.layer_surface().send_pending_configure();
                 }
+                break;
             }
         }
         if let Some(layer_wl) = focus_exclusive_layer {
@@ -193,7 +194,7 @@ impl WlrLayerShellHandler for VexelState {
         let target_output = output
             .as_ref()
             .and_then(Output::from_resource)
-            .or_else(|| self.output.clone());
+            .or_else(|| self.active_output());
 
         let Some(output) = target_output else {
             warn!(namespace = %namespace, "no output available for new layer surface");
@@ -228,7 +229,7 @@ impl WlrLayerShellHandler for VexelState {
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
         let destroyed_wl = surface.wl_surface().clone();
-        if let Some(output) = self.output.clone() {
+        for output in self.outputs.clone() {
             let mut map = layer_map_for_output(&output);
             let found = map
                 .layers()
@@ -237,6 +238,7 @@ impl WlrLayerShellHandler for VexelState {
             if let Some(layer) = found {
                 map.unmap_layer(&layer);
                 map.arrange();
+                break;
             }
         }
         // Restore keyboard focus to topmost visible window when an Overlay/Launcher closes!

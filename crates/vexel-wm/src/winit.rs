@@ -28,7 +28,7 @@ use crate::decorations::{push_snap_preview, push_window_chrome, VexelRenderEleme
 use crate::input::process_input_event;
 use crate::state::VexelState;
 
-fn push_layers(
+pub fn push_layers(
     elements: &mut Vec<VexelRenderElement>,
     renderer: &mut GlesRenderer,
     output: &Output,
@@ -43,6 +43,71 @@ fn push_layers(
             elements.extend(elems);
         }
     }
+}
+
+/// Builds the complete front-to-back render element list for a single `Output` (shared by winit & DRM!).
+pub fn collect_output_elements(
+    renderer: &mut GlesRenderer,
+    state: &mut VexelState,
+    output: &Output,
+) -> Vec<VexelRenderElement> {
+    let mut elements: Vec<VexelRenderElement> = Vec::new();
+    let scale = Scale::from(output.current_scale().fractional_scale());
+    let out_geo = state.output_geometry_or_default(Some(output));
+    let out_origin = out_geo.loc;
+    let local_pointer = state.pointer_location - out_origin.to_f64();
+    let focused_surface = state.seat.get_keyboard().and_then(|kb| kb.current_focus());
+
+    // 1. Overlay layer surfaces (Quick Launcher, Start Menu, Alt+Tab, Toasts)
+    push_layers(&mut elements, renderer, output, Layer::Overlay, scale);
+
+    // 2. Live Aero-Snap preview if active on this output
+    if let Some((ref target_out, zone)) = state.snap_preview {
+        if target_out == &output.name() {
+            push_snap_preview(&mut elements, state, output, zone, scale);
+        }
+    }
+
+    // 3. Top layer surfaces (Taskbar on this monitor)
+    push_layers(&mut elements, renderer, output, Layer::Top, scale);
+
+    // 4. Visible windows overlapping this output (translated to output-local coords)
+    let visible_windows: Vec<_> = state
+        .space
+        .elements()
+        .rev()
+        .filter(|w| !state.window_is_minimized(w))
+        .filter_map(|w| state.space.element_location(w).map(|loc| (w.clone(), loc)))
+        .collect();
+
+    for (window, global_loc) in visible_windows {
+        let local_loc = global_loc - out_origin;
+        let is_focused = focused_surface
+            .as_ref()
+            .and_then(|fs| window.toplevel().map(|t| t.wl_surface() == fs))
+            .unwrap_or(false);
+
+        let render_loc = (local_loc - window.geometry().loc).to_physical_precise_round(scale);
+        let win_elems = window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
+        elements.extend(win_elems);
+
+        push_window_chrome(
+            &mut elements,
+            renderer,
+            state,
+            &window,
+            local_loc,
+            local_pointer,
+            is_focused,
+            scale,
+        );
+    }
+
+    // 5. Bottom & Background layer surfaces
+    push_layers(&mut elements, renderer, output, Layer::Bottom, scale);
+    push_layers(&mut elements, renderer, output, Layer::Background, scale);
+
+    elements
 }
 
 pub fn run_winit_backend(
@@ -82,14 +147,8 @@ pub fn run_winit_backend(
     );
     output.set_preferred(mode);
 
-    state.space.map_output(&output, (0, 0));
-    state.output = Some(output.clone());
-    state.output_size = state
-        .space
-        .output_geometry(&output)
-        .map(|g| g.size)
-        .unwrap_or_else(|| (initial_size.w, initial_size.h).into());
-
+    state.outputs.push(output.clone());
+    state.relayout_outputs();
     state.spawn_shell_if_enabled();
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
@@ -110,16 +169,7 @@ pub fn run_winit_backend(
                 };
                 output.change_current_state(Some(new_mode), None, None, None);
                 output.set_preferred(new_mode);
-                state.output_size = state
-                    .space
-                    .output_geometry(&output)
-                    .map(|g| g.size)
-                    .unwrap_or_else(|| (size.w, size.h).into());
-                let mut map = layer_map_for_output(&output);
-                map.arrange();
-                for layer in map.layers() {
-                    layer.layer_surface().send_pending_configure();
-                }
+                state.relayout_outputs();
             }
             WinitEvent::Input(input_event) => process_input_event(state, input_event),
             WinitEvent::CloseRequested => {
@@ -148,56 +198,14 @@ pub fn run_winit_backend(
             break;
         }
 
-        // Render front-to-back:
-        // Overlay layers -> Snap preview -> Top layers (Taskbar) -> Windows + SSD -> Bottom/Bg layers
         let size = backend.window_size();
         let damage = Rectangle::from_size(size);
         let clear_color = state.bg_clear_color();
-        let focused_surface = state.seat.get_keyboard().and_then(|kb| kb.current_focus());
 
         {
             match backend.bind() {
                 Ok((renderer, mut framebuffer)) => {
-                    let mut elements: Vec<VexelRenderElement> = Vec::new();
-                    let scale = Scale::from(output.current_scale().fractional_scale());
-
-                    push_layers(&mut elements, renderer, &output, Layer::Overlay, scale);
-
-                    if let Some(zone) = state.snap_preview {
-                        push_snap_preview(&mut elements, state, zone, scale);
-                    }
-
-                    push_layers(&mut elements, renderer, &output, Layer::Top, scale);
-
-                    let visible_windows: Vec<_> = state
-                        .space
-                        .elements()
-                        .rev()
-                        .filter(|w| !state.window_is_minimized(w))
-                        .filter_map(|w| state.space.element_location(w).map(|loc| (w.clone(), loc)))
-                        .collect();
-
-                    for (window, loc) in visible_windows {
-                        let is_focused = focused_surface
-                            .as_ref()
-                            .and_then(|fs| window.toplevel().map(|t| t.wl_surface() == fs))
-                            .unwrap_or(false);
-
-                        let render_loc = (loc - window.geometry().loc).to_physical_precise_round(scale);
-                        let win_elems = window.render_elements::<VexelRenderElement>(
-                            renderer,
-                            render_loc,
-                            scale,
-                            1.0,
-                        );
-                        elements.extend(win_elems);
-
-                        push_window_chrome(&mut elements, renderer, state, &window, loc, is_focused, scale);
-                    }
-
-                    push_layers(&mut elements, renderer, &output, Layer::Bottom, scale);
-                    push_layers(&mut elements, renderer, &output, Layer::Background, scale);
-
+                    let elements = collect_output_elements(renderer, state, &output);
                     if let Err(err) = damage_tracker.render_output(
                         renderer,
                         &mut framebuffer,
@@ -218,7 +226,6 @@ pub fn run_winit_backend(
             error!(error = ?err, "backend.submit failed");
         }
 
-        // Send frame callbacks to windows and layer-shell surfaces
         let elapsed = state.start_time.elapsed();
         state.space.elements().for_each(|window| {
             window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));

@@ -12,6 +12,7 @@ use smithay::{
         },
     },
     desktop::Window,
+    output::Output,
     render_elements,
     utils::{Logical, Point, Rectangle, Scale, Size, Transform},
 };
@@ -212,7 +213,8 @@ pub fn push_window_chrome(
     renderer: &mut GlesRenderer,
     state: &mut VexelState,
     window: &Window,
-    client_loc: Point<i32, Logical>,
+    local_client_loc: Point<i32, Logical>,
+    local_pointer: Point<f64, Logical>,
     is_focused: bool,
     scale: Scale<f64>,
 ) {
@@ -229,15 +231,15 @@ pub fn push_window_chrome(
     };
 
     if !state.window_has_ssd(window) {
-        let r = Rectangle::new(client_loc, geo.size);
+        let r = Rectangle::new(local_client_loc, geo.size);
         push_border_frame(out, r, bw, border_col, scale);
         return;
     }
 
-    let layout = compute_titlebar_layout(client_loc, geo.size, &state.theme);
+    let layout = compute_titlebar_layout(local_client_loc, geo.size, &state.theme);
     let ptr = Point::from((
-        state.pointer_location.x.round() as i32,
-        state.pointer_location.y.round() as i32,
+        local_pointer.x.round() as i32,
+        local_pointer.y.round() as i32,
     ));
 
     let hover_close = layout.close_btn.contains(ptr);
@@ -444,13 +446,16 @@ fn push_close_glyph(out: &mut Vec<VexelRenderElement>, btn: Rectangle<i32, Logic
 pub fn push_snap_preview(
     out: &mut Vec<VexelRenderElement>,
     state: &VexelState,
+    output: &Output,
     zone: SnapZone,
     scale: Scale<f64>,
 ) {
     let pad = 8;
-    let full = state.snap_zone_outer_rect(zone);
+    let out_origin = state.output_geometry_or_default(Some(output)).loc;
+    let full = state.snap_zone_outer_rect_for(Some(output), zone);
+    let local_loc = full.loc - out_origin;
     let preview = Rectangle::new(
-        (full.loc.x + pad, full.loc.y + pad).into(),
+        (local_loc.x + pad, local_loc.y + pad).into(),
         ((full.size.w - pad * 2).max(16), (full.size.h - pad * 2).max(16)).into(),
     );
 

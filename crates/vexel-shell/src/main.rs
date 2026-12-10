@@ -35,7 +35,7 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_shell_socket_path;
-use vexel_protocol::Theme;
+use vexel_protocol::{Theme, WindowInfo};
 use vexel_ui::{Canvas, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
@@ -50,6 +50,18 @@ use crate::time::local_clock_strings;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_MIDDLE: u32 = 0x112;
+
+struct OutputTaskbar {
+    wl_output: wl_output::WlOutput,
+    output_name: String,
+    layer: LayerSurface,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    configured: bool,
+    dirty: bool,
+    taskbar: TaskbarState,
+}
 
 struct ActiveOverlay {
     layer: LayerSurface,
@@ -69,15 +81,16 @@ struct ShellApp {
     output_state: OutputState,
     shm: Shm,
 
-    // Persistent Bottom Taskbar
-    pool: SlotPool,
-    layer: LayerSurface,
-    width: u32,
-    height: u32,
-    configured: bool,
-    dirty: bool,
+    /// One bottom taskbar per connected monitor (`per-monitor` window list!)
+    bars: Vec<OutputTaskbar>,
+    theme: Theme,
+    all_windows: Vec<WindowInfo>,
+    wm_pss_kib: u64,
+    shell_pss_kib: u64,
+    clock_time: String,
+    clock_date: String,
 
-    // On-Demand Quick Launcher or Start Menu Overlay
+    /// On-Demand Quick Launcher or Start Menu Overlay
     overlay: Option<ActiveOverlay>,
     apps: Vec<DesktopApp>,
 
@@ -86,13 +99,90 @@ struct ShellApp {
     exit: bool,
 
     text_engine: TextEngine,
-    taskbar: TaskbarState,
     last_ipc_poll: Instant,
     last_stats_poll: Instant,
 }
 
 impl ShellApp {
-    fn open_or_toggle_overlay(&mut self, kind: OverlayKind, qh: &QueueHandle<Self>) {
+    fn create_bar_for_output(&mut self, output: wl_output::WlOutput, qh: &QueueHandle<Self>) {
+        if self.bars.iter().any(|b| b.wl_output == output) {
+            return;
+        }
+        let output_name = self
+            .output_state
+            .info(&output)
+            .and_then(|i| i.name)
+            .unwrap_or_default();
+        let is_primary = self.bars.is_empty();
+        let bar_h = self.theme.geometry.taskbar_height.max(32);
+
+        let surface = self.compositor_state.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Top,
+            Some("vexel-taskbar"),
+            Some(&output),
+        );
+        layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_size(0, bar_h);
+        layer.set_exclusive_zone(bar_h as i32);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.commit();
+
+        let pool = SlotPool::new((1920 * bar_h * 4 * 2) as usize, &self.shm)
+            .expect("failed to create taskbar wl_shm pool");
+
+        let mut tb = TaskbarState::new(
+            self.theme.clone(),
+            self.clock_time.clone(),
+            self.clock_date.clone(),
+            is_primary,
+        );
+        tb.wm_pss_kib = self.wm_pss_kib;
+        tb.shell_pss_kib = self.shell_pss_kib;
+
+        info!(output = %output_name, primary = is_primary, height = bar_h, "created per-monitor taskbar");
+
+        self.bars.push(OutputTaskbar {
+            wl_output: output,
+            output_name,
+            layer,
+            pool,
+            width: 1280,
+            height: bar_h,
+            configured: false,
+            dirty: true,
+            taskbar: tb,
+        });
+        self.apply_window_filters();
+    }
+
+    fn apply_window_filters(&mut self) {
+        let multi = self.bars.len() > 1;
+        for bar in &mut self.bars {
+            let filtered: Vec<WindowInfo> = if multi && !bar.output_name.is_empty() {
+                self.all_windows
+                    .iter()
+                    .filter(|w| w.output == bar.output_name)
+                    .cloned()
+                    .collect()
+            } else {
+                self.all_windows.clone()
+            };
+            if serde_json::to_string(&filtered).ok() != serde_json::to_string(&bar.taskbar.windows).ok() {
+                bar.taskbar.windows = filtered;
+                bar.dirty = true;
+            }
+        }
+    }
+
+    fn open_or_toggle_overlay(
+        &mut self,
+        kind: OverlayKind,
+        target_output: Option<&wl_output::WlOutput>,
+        qh: &QueueHandle<Self>,
+    ) {
         if let Some(active) = &self.overlay {
             if active.state.kind == kind {
                 self.close_overlay();
@@ -102,17 +192,22 @@ impl ShellApp {
         self.close_overlay();
         self.sync_from_wm();
 
-        let state = OverlayState::new(kind, &self.apps, &self.taskbar.windows);
+        let state = OverlayState::new(kind, &self.apps, &self.all_windows);
         let (w, h) = state.logical_size();
+        let bar_h = self.theme.geometry.taskbar_height.max(32);
 
         let surface = self.compositor_state.create_surface(qh);
         let ns = match kind {
             OverlayKind::Launcher => "vexel-launcher",
             OverlayKind::StartMenu => "vexel-start-menu",
         };
-        let layer = self
-            .layer_shell
-            .create_layer_surface(qh, surface, Layer::Overlay, Some(ns), None);
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some(ns),
+            target_output,
+        );
 
         match kind {
             OverlayKind::Launcher => {
@@ -121,7 +216,7 @@ impl ShellApp {
             }
             OverlayKind::StartMenu => {
                 layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
-                layer.set_margin(0, 0, (self.height as i32) + 6, 6);
+                layer.set_margin(0, 0, (bar_h as i32) + 6, 6);
             }
         }
         layer.set_size(w, h);
@@ -141,59 +236,68 @@ impl ShellApp {
             dirty: true,
             state,
         });
-        self.taskbar.start_open = kind == OverlayKind::StartMenu;
-        self.taskbar.launcher_open = kind == OverlayKind::Launcher;
-        self.dirty = true;
+        for bar in &mut self.bars {
+            bar.taskbar.start_open = kind == OverlayKind::StartMenu;
+            bar.taskbar.launcher_open = kind == OverlayKind::Launcher;
+            bar.dirty = true;
+        }
     }
 
     fn close_overlay(&mut self) {
         if self.overlay.take().is_some() {
-            self.taskbar.start_open = false;
-            self.taskbar.launcher_open = false;
-            self.dirty = true;
+            for bar in &mut self.bars {
+                bar.taskbar.start_open = false;
+                bar.taskbar.launcher_open = false;
+                bar.dirty = true;
+            }
         }
     }
 
     fn sync_from_wm(&mut self) {
-        let mut changed = false;
-
         if let Some(windows) = ipc_client::list_windows() {
-            if serde_json::to_string(&windows).ok() != serde_json::to_string(&self.taskbar.windows).ok() {
-                self.taskbar.windows = windows;
-                changed = true;
+            if serde_json::to_string(&windows).ok() != serde_json::to_string(&self.all_windows).ok() {
+                self.all_windows = windows;
+                self.apply_window_filters();
             }
         }
 
         if let Some(theme) = ipc_client::get_theme() {
             let new_h = theme.geometry.taskbar_height.max(32);
             let old_key = (
-                self.taskbar.theme.meta.id.clone(),
-                (self.taskbar.theme.typography.ui_scale * 1000.0).round() as u32,
+                self.theme.meta.id.clone(),
+                (self.theme.typography.ui_scale * 1000.0).round() as u32,
             );
             let new_key = (
                 theme.meta.id.clone(),
                 (theme.typography.ui_scale * 1000.0).round() as u32,
             );
             if old_key != new_key {
-                self.taskbar.theme = theme;
-                if new_h != self.height {
-                    self.height = new_h;
-                    self.layer.set_size(0, new_h);
-                    self.layer.set_exclusive_zone(new_h as i32);
-                    self.layer.commit();
+                self.theme = theme.clone();
+                for bar in &mut self.bars {
+                    bar.taskbar.theme = theme.clone();
+                    if new_h != bar.height {
+                        bar.height = new_h;
+                        bar.layer.set_size(0, new_h);
+                        bar.layer.set_exclusive_zone(new_h as i32);
+                        bar.layer.commit();
+                    }
+                    bar.dirty = true;
                 }
                 if let Some(ov) = &mut self.overlay {
                     ov.dirty = true;
                 }
-                changed = true;
             }
         }
 
         let (t, d) = local_clock_strings();
-        if t != self.taskbar.clock_time || d != self.taskbar.clock_date {
-            self.taskbar.clock_time = t;
-            self.taskbar.clock_date = d;
-            changed = true;
+        if t != self.clock_time || d != self.clock_date {
+            self.clock_time = t.clone();
+            self.clock_date = d.clone();
+            for bar in &mut self.bars {
+                bar.taskbar.clock_time = t.clone();
+                bar.taskbar.clock_date = d.clone();
+                bar.dirty = true;
+            }
         }
 
         if self.last_stats_poll.elapsed() >= Duration::from_secs(1) {
@@ -201,30 +305,35 @@ impl ShellApp {
             let sh_pss = ipc_client::read_self_pss_kib();
             let wm_pss = ipc_client::get_stats()
                 .map(|s| s.wm_pss_kib)
-                .unwrap_or(self.taskbar.wm_pss_kib);
-            if sh_pss != self.taskbar.shell_pss_kib || wm_pss != self.taskbar.wm_pss_kib {
-                self.taskbar.shell_pss_kib = sh_pss;
-                self.taskbar.wm_pss_kib = wm_pss;
-                changed = true;
+                .unwrap_or(self.wm_pss_kib);
+            if sh_pss != self.shell_pss_kib || wm_pss != self.wm_pss_kib {
+                self.shell_pss_kib = sh_pss;
+                self.wm_pss_kib = wm_pss;
+                for bar in &mut self.bars {
+                    bar.taskbar.shell_pss_kib = sh_pss;
+                    bar.taskbar.wm_pss_kib = wm_pss;
+                    if bar.taskbar.show_telemetry {
+                        bar.dirty = true;
+                    }
+                }
             }
-        }
-
-        if changed {
-            self.dirty = true;
         }
     }
 
-    fn draw_taskbar(&mut self, qh: &QueueHandle<Self>) {
-        if !self.configured || self.width == 0 || self.height == 0 {
+    fn draw_bar_idx(&mut self, idx: usize, qh: &QueueHandle<Self>) {
+        let Some(bar) = self.bars.get_mut(idx) else {
+            return;
+        };
+        if !bar.configured || bar.width == 0 || bar.height == 0 {
             return;
         }
 
         let buf_scale: u32 = 2;
-        let phys_w = self.width * buf_scale;
-        let phys_h = self.height * buf_scale;
+        let phys_w = bar.width * buf_scale;
+        let phys_h = bar.height * buf_scale;
         let stride = phys_w as i32 * 4;
 
-        let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
+        let Ok((buffer, shm_canvas)) = bar.pool.create_buffer(
             phys_w as i32,
             phys_h as i32,
             stride,
@@ -235,11 +344,12 @@ impl ShellApp {
         };
 
         if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
-            self.taskbar.render(&mut canvas, &mut self.text_engine, buf_scale as f32);
+            bar.taskbar
+                .render(&mut canvas, &mut self.text_engine, buf_scale as f32);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
-        let surface = self.layer.wl_surface();
+        let surface = bar.layer.wl_surface();
         surface.set_buffer_scale(buf_scale as i32);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
@@ -248,7 +358,7 @@ impl ShellApp {
             return;
         }
         surface.commit();
-        self.dirty = false;
+        bar.dirty = false;
     }
 
     fn draw_overlay(&mut self, qh: &QueueHandle<Self>) {
@@ -276,7 +386,7 @@ impl ShellApp {
 
         if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
             ov.state
-                .render(&mut canvas, &mut self.text_engine, &self.taskbar.theme, buf_scale as f32);
+                .render(&mut canvas, &mut self.text_engine, &self.theme, buf_scale as f32);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
@@ -293,8 +403,10 @@ impl ShellApp {
     }
 
     fn draw_dirty(&mut self, qh: &QueueHandle<Self>) {
-        if self.dirty {
-            self.draw_taskbar(qh);
+        for idx in 0..self.bars.len() {
+            if self.bars[idx].dirty {
+                self.draw_bar_idx(idx, qh);
+            }
         }
         if self.overlay.as_ref().map(|o| o.dirty).unwrap_or(false) {
             self.draw_overlay(qh);
@@ -314,11 +426,11 @@ impl ShellApp {
                 if self.overlay.as_ref().map(|o| o.state.kind) == Some(kind) {
                     if let Some(ov) = &mut self.overlay {
                         ov.state.query = query_buf;
-                        ov.state.rebuild_items(&self.apps, &self.taskbar.windows);
+                        ov.state.rebuild_items(&self.apps, &self.all_windows);
                         ov.dirty = true;
                     }
                 } else {
-                    self.open_or_toggle_overlay(kind, qh);
+                    self.open_or_toggle_overlay(kind, None, qh);
                 }
             }
             None => {
@@ -382,15 +494,43 @@ impl OutputHandler for ShellApp {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
-    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _output: wl_output::WlOutput) {}
+
+    fn new_output(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.create_bar_for_output(output, qh);
+    }
+
+    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        if let Some(name) = self.output_state.info(&output).and_then(|i| i.name) {
+            if let Some(bar) = self.bars.iter_mut().find(|b| b.wl_output == output) {
+                if bar.output_name != name {
+                    bar.output_name = name;
+                    self.apply_window_filters();
+                }
+            }
+        }
+    }
+
+    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.bars.retain(|b| b.wl_output != output);
+        if let Some(first) = self.bars.first_mut() {
+            first.taskbar.show_telemetry = true;
+            first.dirty = true;
+        }
+        self.apply_window_filters();
+    }
 }
 
 impl LayerShellHandler for ShellApp {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
-        if layer.wl_surface() == self.layer.wl_surface() {
-            self.exit = true;
+        if let Some(idx) = self
+            .bars
+            .iter()
+            .position(|b| b.layer.wl_surface() == layer.wl_surface())
+        {
+            self.bars.remove(idx);
+            if self.bars.is_empty() {
+                self.exit = true;
+            }
         } else {
             self.close_overlay();
         }
@@ -404,16 +544,21 @@ impl LayerShellHandler for ShellApp {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        if layer.wl_surface() == self.layer.wl_surface() {
+        if let Some(idx) = self
+            .bars
+            .iter()
+            .position(|b| b.layer.wl_surface() == layer.wl_surface())
+        {
+            let bar = &mut self.bars[idx];
             if configure.new_size.0 > 0 {
-                self.width = configure.new_size.0;
+                bar.width = configure.new_size.0;
             }
             if configure.new_size.1 > 0 {
-                self.height = configure.new_size.1;
+                bar.height = configure.new_size.1;
             }
-            self.configured = true;
-            self.dirty = true;
-            self.draw_taskbar(qh);
+            bar.configured = true;
+            bar.dirty = true;
+            self.draw_bar_idx(idx, qh);
         } else if let Some(ov) = &mut self.overlay {
             if layer.wl_surface() == ov.layer.wl_surface() {
                 if configure.new_size.0 > 0 {
@@ -499,7 +644,6 @@ impl KeyboardHandler for ShellApp {
         surface: &wl_surface::WlSurface,
         _serial: u32,
     ) {
-        // Clicking away onto a window closes the overlay smoothly
         let is_overlay = self
             .overlay
             .as_ref()
@@ -559,7 +703,7 @@ impl KeyboardHandler for ShellApp {
             Keysym::BackSpace => {
                 if let Some(ov) = &mut self.overlay {
                     ov.state.query.pop();
-                    ov.state.rebuild_items(&self.apps, &self.taskbar.windows);
+                    ov.state.rebuild_items(&self.apps, &self.all_windows);
                     ov.dirty = true;
                 }
                 self.draw_dirty(qh);
@@ -573,7 +717,7 @@ impl KeyboardHandler for ShellApp {
             if !printable.is_empty() {
                 if let Some(ov) = &mut self.overlay {
                     ov.state.query.push_str(&printable);
-                    ov.state.rebuild_items(&self.apps, &self.taskbar.windows);
+                    ov.state.rebuild_items(&self.apps, &self.all_windows);
                     ov.dirty = true;
                 }
                 self.draw_dirty(qh);
@@ -611,10 +755,7 @@ impl PointerHandler for ShellApp {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let taskbar_wl = self.layer.wl_surface().clone();
-
         for event in events {
-            let is_taskbar = event.surface == taskbar_wl;
             let is_overlay = self
                 .overlay
                 .as_ref()
@@ -664,23 +805,35 @@ impl PointerHandler for ShellApp {
                     }
                     _ => {}
                 }
-            } else if is_taskbar {
+                continue;
+            }
+
+            if let Some(bar_idx) = self
+                .bars
+                .iter()
+                .position(|b| b.layer.wl_surface() == &event.surface)
+            {
                 match event.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        let next = self.taskbar.hit_test(event.position.0, event.position.1);
-                        if next != self.taskbar.hovered {
-                            self.taskbar.hovered = next;
-                            self.dirty = true;
+                        let next = self.bars[bar_idx]
+                            .taskbar
+                            .hit_test(event.position.0, event.position.1);
+                        if next != self.bars[bar_idx].taskbar.hovered {
+                            self.bars[bar_idx].taskbar.hovered = next;
+                            self.bars[bar_idx].dirty = true;
                         }
                     }
                     PointerEventKind::Leave { .. } => {
-                        if self.taskbar.hovered.is_some() {
-                            self.taskbar.hovered = None;
-                            self.dirty = true;
+                        if self.bars[bar_idx].taskbar.hovered.is_some() {
+                            self.bars[bar_idx].taskbar.hovered = None;
+                            self.bars[bar_idx].dirty = true;
                         }
                     }
                     PointerEventKind::Press { button, .. } => {
-                        let hit = self.taskbar.hit_test(event.position.0, event.position.1);
+                        let hit = self.bars[bar_idx]
+                            .taskbar
+                            .hit_test(event.position.0, event.position.1);
+                        let bar_out = self.bars[bar_idx].wl_output.clone();
                         match (hit, button) {
                             (Some(TaskbarHit::TaskBtn(id)), BTN_LEFT) => {
                                 self.close_overlay();
@@ -692,10 +845,18 @@ impl PointerHandler for ShellApp {
                                 self.sync_from_wm();
                             }
                             (Some(TaskbarHit::StartBtn), BTN_LEFT) => {
-                                self.open_or_toggle_overlay(OverlayKind::StartMenu, qh);
+                                self.open_or_toggle_overlay(
+                                    OverlayKind::StartMenu,
+                                    Some(&bar_out),
+                                    qh,
+                                );
                             }
                             (Some(TaskbarHit::LauncherBtn), BTN_LEFT) => {
-                                self.open_or_toggle_overlay(OverlayKind::Launcher, qh);
+                                self.open_or_toggle_overlay(
+                                    OverlayKind::Launcher,
+                                    Some(&bar_out),
+                                    qh,
+                                );
                             }
                             (Some(TaskbarHit::ShowDesktop), BTN_LEFT) => {
                                 self.close_overlay();
@@ -767,8 +928,8 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                 let reader = BufReader::new(stream);
                 for line in reader.lines().map_while(Result::ok) {
                     match line.trim() {
-                        "toggle_launcher" => app.open_or_toggle_overlay(OverlayKind::Launcher, qh),
-                        "toggle_start" => app.open_or_toggle_overlay(OverlayKind::StartMenu, qh),
+                        "toggle_launcher" => app.open_or_toggle_overlay(OverlayKind::Launcher, None, qh),
+                        "toggle_start" => app.open_or_toggle_overlay(OverlayKind::StartMenu, None, qh),
                         _ => {}
                     }
                 }
@@ -803,33 +964,9 @@ fn main() {
     let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
 
     let theme = load_initial_theme();
-    let bar_h = theme.geometry.taskbar_height.max(32);
-
-    let surface = compositor_state.create_surface(&qh);
-    let layer = layer_shell.create_layer_surface(
-        &qh,
-        surface,
-        Layer::Top,
-        Some("vexel-taskbar"),
-        None,
-    );
-    layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-    layer.set_size(0, bar_h);
-    layer.set_exclusive_zone(bar_h as i32);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-    layer.commit();
-
-    let pool = SlotPool::new((1920 * bar_h * 4 * 2) as usize, &shm)
-        .expect("failed to create wl_shm pool");
     let (clock_time, clock_date) = local_clock_strings();
     let apps = scan_desktop_apps();
     let ctrl_socket = bind_shell_control_socket();
-
-    info!(
-        height = bar_h,
-        apps_found = apps.len(),
-        "vexel-shell started (taskbar + quick launcher + start menu)"
-    );
 
     let mut app = ShellApp {
         registry_state: RegistryState::new(&globals),
@@ -838,22 +975,34 @@ fn main() {
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
         shm,
-        pool,
-        layer,
-        width: 1280,
-        height: bar_h,
-        configured: false,
-        dirty: true,
+        bars: Vec::new(),
+        theme,
+        all_windows: Vec::new(),
+        wm_pss_kib: 0,
+        shell_pss_kib: 0,
+        clock_time,
+        clock_date,
         overlay: None,
         apps,
         pointer: None,
         keyboard: None,
         exit: false,
         text_engine: TextEngine::new(),
-        taskbar: TaskbarState::new(theme, clock_time, clock_date),
         last_ipc_poll: Instant::now() - Duration::from_secs(1),
         last_stats_poll: Instant::now() - Duration::from_secs(2),
     };
+
+    // Initial roundtrip discovers all connected wl_outputs and creates one taskbar per monitor
+    if let Err(err) = event_queue.roundtrip(&mut app) {
+        error!(error = %err, "initial Wayland roundtrip failed");
+        std::process::exit(1);
+    }
+
+    info!(
+        outputs = app.bars.len(),
+        apps_found = app.apps.len(),
+        "vexel-shell started (multi-monitor per-monitor taskbars + launcher + start menu)"
+    );
 
     while !app.exit {
         if let Err(err) = event_queue.dispatch_pending(&mut app) {

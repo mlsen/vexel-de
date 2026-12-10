@@ -162,7 +162,7 @@ fn handle_pointer_motion_abs<I: InputBackend>(
     state: &mut VexelState,
     event: I::PointerMotionAbsoluteEvent,
 ) {
-    let Some(output) = state.output.clone() else {
+    let Some(output) = state.primary_output() else {
         return;
     };
     let Some(geo) = state.space.output_geometry(&output) else {
@@ -209,24 +209,7 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                 smithay::wayland::shell::wlr_layer::Layer::Top,
             ],
         ) {
-            let wants_kb = state
-                .output
-                .as_ref()
-                .map(|output| {
-                    let map = smithay::desktop::layer_map_for_output(output);
-                    let res = map
-                        .layers()
-                        .find(|l| l.wl_surface() == &layer_surface)
-                        .map(|l| {
-                            !matches!(
-                                l.cached_state().keyboard_interactivity,
-                                smithay::wayland::shell::wlr_layer::KeyboardInteractivity::None
-                            )
-                        })
-                        .unwrap_or(false);
-                    res
-                })
-                .unwrap_or(false);
+            let wants_kb = state.layer_wants_keyboard(&layer_surface);
 
             if wants_kb {
                 if let Some(kb) = state.seat.get_keyboard() {
