@@ -6,7 +6,7 @@ use kdl::KdlDocument;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ipc::SnapZone;
+use crate::ipc::{SnapZone, VrrMode};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -154,6 +154,10 @@ fn default_desktop_count() -> u8 {
     4
 }
 
+fn default_night_light_temp() -> u32 {
+    4200
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Keybind {
     pub mods: Modifiers,
@@ -201,6 +205,12 @@ pub struct VexelConfig {
     pub window_rules: Vec<WindowRule>,
     #[serde(default)]
     pub input: InputConfig,
+    #[serde(default)]
+    pub night_light_enabled: bool,
+    #[serde(default = "default_night_light_temp")]
+    pub night_light_temp_k: u32,
+    #[serde(default)]
+    pub vrr: VrrMode,
     pub keybinds: Vec<Keybind>,
 }
 
@@ -221,6 +231,9 @@ impl Default for VexelConfig {
             focus_follows_mouse: false,
             window_rules: Vec::new(),
             input: InputConfig::default(),
+            night_light_enabled: false,
+            night_light_temp_k: default_night_light_temp(),
+            vrr: VrrMode::Off,
             keybinds: vec![
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
@@ -595,6 +608,24 @@ impl VexelConfig {
             }
         }
 
+        if let Some(disp_node) = doc.get("display") {
+            if let Some(children) = disp_node.children() {
+                if let Some(b) = children.get("night-light").and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) {
+                    cfg.night_light_enabled = b;
+                }
+                if let Some(t) = children.get("night-light-temp").and_then(|n| n.entries().first()).and_then(|e| e.value().as_i64()) {
+                    cfg.night_light_temp_k = (t as u32).clamp(2500, 6500);
+                }
+                if let Some(v) = children.get("vrr").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()) {
+                    cfg.vrr = match v.to_ascii_lowercase().as_str() {
+                        "always" | "on" => VrrMode::Always,
+                        "on-demand" | "ondemand" | "auto" => VrrMode::OnDemand,
+                        _ => VrrMode::Off,
+                    };
+                }
+            }
+        }
+
         if let Some(outputs_node) = doc.get("outputs") {
             if let Some(children) = outputs_node.children() {
                 for node in children.nodes() {
@@ -766,6 +797,19 @@ impl VexelConfig {
                 out.push_str(&format!("        flat-accel {}\n", ptr.flat_accel));
                 out.push_str("    }\n");
             }
+            out.push_str("}\n\n");
+        }
+
+        if self.night_light_enabled || self.night_light_temp_k != default_night_light_temp() || self.vrr != VrrMode::Off {
+            out.push_str("display {\n");
+            out.push_str(&format!("    night-light {}\n", self.night_light_enabled));
+            out.push_str(&format!("    night-light-temp {}\n", self.night_light_temp_k.clamp(2500, 6500)));
+            let vrr_s = match self.vrr {
+                VrrMode::Off => "off",
+                VrrMode::OnDemand => "on-demand",
+                VrrMode::Always => "always",
+            };
+            out.push_str(&format!("    vrr \"{vrr_s}\"\n"));
             out.push_str("}\n\n");
         }
 
@@ -988,6 +1032,9 @@ mod tests {
         cfg.input.pointer.natural_scroll = true;
         cfg.input.pointer.accel_speed = 0.35;
         cfg.input.pointer.flat_accel = true;
+        cfg.night_light_enabled = true;
+        cfg.night_light_temp_k = 3600;
+        cfg.vrr = VrrMode::OnDemand;
 
         let kdl = cfg.to_kdl_string();
         let parsed = VexelConfig::from_kdl_str(&kdl).expect("serialized KDL must re-parse");
@@ -1006,6 +1053,9 @@ mod tests {
         assert!(parsed.input.pointer.natural_scroll);
         assert!(parsed.input.pointer.flat_accel);
         assert!((parsed.input.pointer.accel_speed - 0.35).abs() < 0.01);
+        assert!(parsed.night_light_enabled);
+        assert_eq!(parsed.night_light_temp_k, 3600);
+        assert_eq!(parsed.vrr, VrrMode::OnDemand);
         assert!(parsed.window_rules[0].matches("org.pulseaudio.pavucontrol", "Volume"));
         assert!(!parsed.window_rules[0].matches("firefox", "Volume"));
         assert_eq!(parsed.keybinds.len(), cfg.keybinds.len());

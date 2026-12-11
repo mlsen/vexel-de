@@ -55,6 +55,22 @@ pub struct DesktopStateInfo {
     pub occupied: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VrrMode {
+    #[default]
+    Off,
+    OnDemand,
+    Always,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NightLightInfo {
+    pub enabled: bool,
+    pub temp_k: u32,
+    pub vrr: VrrMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyboardLayoutInfo {
     pub layouts: Vec<String>,
@@ -97,6 +113,9 @@ pub enum IpcMethod {
     ToggleWindowSticky { id: u64 },
     GetKeyboardLayout,
     SwitchKeyboardLayout,
+    GetNightLight,
+    SetNightLight { enabled: bool, temp_k: Option<u32> },
+    SetVrr { mode: VrrMode },
     FocusWindow { id: u64 },
     MinimizeWindow { id: u64 },
     ToggleWindow { id: u64 },

@@ -278,6 +278,19 @@ impl SettingsApp {
                 self.refresh_wm_state();
                 self.set_status(format!("{} Monitor(e) erkannt", self.outputs.len()));
             }
+            SettingsHit::ToggleNightLight => {
+                self.config.night_light_enabled = !self.config.night_light_enabled;
+                self.save_and_apply();
+            }
+            SettingsHit::SetNightLightTemp(k) => {
+                self.config.night_light_temp_k = k.clamp(2500, 6500);
+                self.config.night_light_enabled = k < 6500;
+                self.save_and_apply();
+            }
+            SettingsHit::SetVrrMode(mode) => {
+                self.config.vrr = mode;
+                self.save_and_apply();
+            }
             SettingsHit::StartCaptureNew => {
                 self.capturing_row = Some(None);
                 self.dirty = true;

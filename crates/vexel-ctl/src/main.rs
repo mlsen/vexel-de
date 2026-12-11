@@ -3,7 +3,7 @@ use std::os::unix::net::UnixStream;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use vexel_protocol::ipc::{default_shell_socket_path, default_socket_path};
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, SnapZone};
+use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, SnapZone, VrrMode};
 
 #[derive(Debug, Parser)]
 #[command(name = "vexel-ctl", about = "CLI control client for VEXEL DE")]
@@ -45,6 +45,13 @@ enum Command {
         #[command(subcommand)]
         action: LayoutAction,
     },
+    /// Control Night-Light color temperature (DRM Gamma-LUT)
+    Nightlight {
+        #[command(subcommand)]
+        action: NightLightAction,
+    },
+    /// Configure Variable Refresh Rate (VRR / Adaptive Sync)
+    Vrr { mode: CliVrrMode },
     /// Send a desktop notification toast directly to vexel-shell
     Notify {
         /// Notification title / summary
@@ -111,6 +118,38 @@ enum LayoutAction {
     Get,
     /// Cycle to the next configured XKB keyboard layout
     Switch,
+}
+
+#[derive(Debug, Subcommand)]
+enum NightLightAction {
+    /// Print current Night-Light & VRR state as JSON
+    Get,
+    /// Enable Night-Light (optional Kelvin 2500..6500)
+    On {
+        #[arg(long)]
+        temp: Option<u32>,
+    },
+    /// Disable Night-Light (restore 6500K identity gamma ramp)
+    Off,
+    /// Set Night-Light temperature in Kelvin (2500..6500) and enable
+    Temp { kelvin: u32 },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliVrrMode {
+    Off,
+    OnDemand,
+    Always,
+}
+
+impl From<CliVrrMode> for VrrMode {
+    fn from(m: CliVrrMode) -> Self {
+        match m {
+            CliVrrMode::Off => VrrMode::Off,
+            CliVrrMode::OnDemand => VrrMode::OnDemand,
+            CliVrrMode::Always => VrrMode::Always,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -257,6 +296,22 @@ fn main() {
             LayoutAction::Get => IpcMethod::GetKeyboardLayout,
             LayoutAction::Switch => IpcMethod::SwitchKeyboardLayout,
         },
+        Command::Nightlight { action } => match action {
+            NightLightAction::Get => IpcMethod::GetNightLight,
+            NightLightAction::On { temp } => IpcMethod::SetNightLight {
+                enabled: true,
+                temp_k: temp,
+            },
+            NightLightAction::Off => IpcMethod::SetNightLight {
+                enabled: false,
+                temp_k: None,
+            },
+            NightLightAction::Temp { kelvin } => IpcMethod::SetNightLight {
+                enabled: true,
+                temp_k: Some(kelvin),
+            },
+        },
+        Command::Vrr { mode } => IpcMethod::SetVrr { mode: mode.into() },
         Command::Notify { .. } | Command::QuickSettings => unreachable!(),
     };
 

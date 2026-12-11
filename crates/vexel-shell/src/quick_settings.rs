@@ -15,7 +15,7 @@ pub enum QuickSettingsHit {
     ToggleMute,
     ToggleWifi,
     ToggleDnd,
-    SendTestToast,
+    ToggleNightLight,
     VolumeSlider,
     SetScale(u32), // scale * 100 (e.g. 125 -> 1.25)
     SetTheme(&'static str),
@@ -67,6 +67,8 @@ impl QuickSettingsState {
         theme: &Theme,
         sys: &SystemStatus,
         dnd: bool,
+        night_light_enabled: bool,
+        night_light_temp_k: u32,
         notifications: &[NotificationItem],
         buf_scale: f32,
     ) {
@@ -250,10 +252,14 @@ impl QuickSettingsState {
                 dnd,
             ),
             (
-                QuickSettingsHit::SendTestToast,
-                "Test-Toast",
-                "Benachr. testen".into(),
-                false,
+                QuickSettingsHit::ToggleNightLight,
+                "Nachtlicht",
+                if night_light_enabled {
+                    format!("{night_light_temp_k}K aktiv")
+                } else {
+                    "Aus (6500K)".into()
+                },
+                night_light_enabled,
             ),
         ];
 

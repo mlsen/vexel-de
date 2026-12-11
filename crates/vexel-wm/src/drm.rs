@@ -48,7 +48,7 @@ use crate::cursors::CursorAtlas;
 use crate::decorations::{capture_missing_alt_tab_thumbs, VexelRenderElement};
 use crate::input::process_input_event;
 use crate::screencopy::fulfill_screencopies_offscreen;
-use crate::state::VexelState;
+use crate::state::{build_gamma_lut, VexelState};
 use crate::winit::collect_output_elements;
 
 type VexelDrmCompositor =
@@ -71,6 +71,37 @@ struct DrmOutputSurface {
     last_mode_poll: Instant,
     waiting_vblank: bool,
     last_queue: Instant,
+}
+
+fn apply_crtc_gamma(drm: &DrmDevice, crtc: crtc::Handle, enabled: bool, temp_k: u32) {
+    let Ok(info) = drm.get_crtc(crtc) else {
+        return;
+    };
+    let len = info.gamma_length() as usize;
+    if len < 2 {
+        return;
+    }
+    let (r, g, b) = build_gamma_lut(len, enabled, temp_k);
+    if let Err(err) = drm.set_gamma(crtc, &r, &g, &b) {
+        warn!(crtc = ?crtc, error = %err, "failed to apply DRM CRTC gamma LUT");
+    }
+}
+
+fn apply_crtc_vrr(drm: &DrmDevice, crtc: crtc::Handle, enable: bool) {
+    let Ok(props) = drm.get_properties(crtc) else {
+        return;
+    };
+    for (&prop_handle, _) in props.iter() {
+        let Ok(info) = drm.get_property(prop_handle) else {
+            continue;
+        };
+        if info.name().to_str() == Ok("VRR_ENABLED") {
+            if let Err(err) = drm.set_property(crtc, prop_handle, u64::from(enable)) {
+                warn!(crtc = ?crtc, enable, error = %err, "failed to set DRM VRR_ENABLED property");
+            }
+            return;
+        }
+    }
 }
 
 fn send_output_frames(state: &VexelState, output: &Output, elapsed: Duration) {
@@ -539,6 +570,26 @@ pub fn run_drm_backend(
                     warn!(output = %s.output.name(), error = %err, "DRM reset_state failed on resume");
                 }
                 s.waiting_vblank = false;
+            }
+            state.night_light_dirty = true;
+            state.vrr_dirty = true;
+        }
+
+        // Apply Night-Light DRM CRTC Gamma-LUT when toggled or temperature changed
+        if state.night_light_dirty {
+            state.night_light_dirty = false;
+            for s in &surfaces {
+                apply_crtc_gamma(&drm, s.crtc, state.night_light_enabled, state.night_light_temp_k);
+            }
+        }
+
+        // Apply Variable Refresh Rate (VRR_ENABLED) when mode or OnDemand condition changed
+        let want_vrr = state.desired_vrr_enabled();
+        if state.vrr_dirty || want_vrr != state.last_vrr_active {
+            state.vrr_dirty = false;
+            state.last_vrr_active = want_vrr;
+            for s in &surfaces {
+                apply_crtc_vrr(&drm, s.crtc, want_vrr);
             }
         }
 

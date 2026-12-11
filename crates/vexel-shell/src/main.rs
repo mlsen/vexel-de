@@ -161,6 +161,8 @@ struct ShellApp {
     clock_time: String,
     clock_date: String,
     kb_layout_short: String,
+    night_light_enabled: bool,
+    night_light_temp_k: u32,
 
     /// On-Demand Quick Launcher or Start Menu Overlay
     overlay: Option<ActiveOverlay>,
@@ -1207,6 +1209,8 @@ impl ShellApp {
                 &self.theme,
                 &self.system_status,
                 self.notifications.dnd,
+                self.night_light_enabled,
+                self.night_light_temp_k,
                 &self.notifications.items,
                 buf_scale as f32,
             );
@@ -2084,13 +2088,17 @@ impl PointerHandler for ShellApp {
                                     qs.dirty = true;
                                 }
                             }
-                            Some(QuickSettingsHit::SendTestToast) => {
-                                self.push_local_notification(
-                                    "VEXEL DE",
-                                    "Benachrichtigung funktioniert!",
-                                    "D-Bus org.freedesktop.Notifications + Toast-Stack aktiv.",
-                                    qh,
-                                );
+                            Some(QuickSettingsHit::ToggleNightLight) => {
+                                let next = !self.night_light_enabled;
+                                if let Some(info) = ipc_client::set_night_light(next, None) {
+                                    self.night_light_enabled = info.enabled;
+                                    self.night_light_temp_k = info.temp_k;
+                                } else {
+                                    self.night_light_enabled = next;
+                                }
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
+                                }
                             }
                             Some(QuickSettingsHit::VolumeSlider) => {
                                 if let Some(qs) = &mut self.quick_settings {
@@ -2644,6 +2652,14 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                         app.last_theme_poll = Instant::now();
                     } else if trimmed == "layout_changed" {
                         app.sync_kb_layout_from_wm();
+                    } else if trimmed == "nightlight_changed" {
+                        if let Some(nl) = ipc_client::get_night_light() {
+                            app.night_light_enabled = nl.enabled;
+                            app.night_light_temp_k = nl.temp_k;
+                            if let Some(qs) = &mut app.quick_settings {
+                                qs.dirty = true;
+                            }
+                        }
                     } else if trimmed == "theme_changed" {
                         app.sync_theme_from_wm();
                         app.last_theme_poll = Instant::now();
@@ -2733,6 +2749,12 @@ fn main() {
         kb_layout_short: ipc_client::get_keyboard_layout()
             .map(|l| l.active_short)
             .unwrap_or_else(|| "DE".to_string()),
+        night_light_enabled: ipc_client::get_night_light()
+            .map(|n| n.enabled)
+            .unwrap_or(false),
+        night_light_temp_k: ipc_client::get_night_light()
+            .map(|n| n.temp_k)
+            .unwrap_or(4200),
         overlay: None,
         quick_settings: None,
         toast_stack: None,

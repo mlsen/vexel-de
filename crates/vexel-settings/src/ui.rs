@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use vexel_protocol::{BindAction, OutputInfo, SnapZone, SystemStats, Theme, VexelConfig, WindowRule};
+use vexel_protocol::{BindAction, OutputInfo, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowRule};
 use vexel_ui::{render_theme_wallpaper, Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
@@ -79,6 +79,9 @@ pub enum SettingsHit {
     SelectOutput(usize),
     SetOutputScale(u32), // 0 = Auto (remove override), else scale * 100
     RefreshOutputs,
+    ToggleNightLight,
+    SetNightLightTemp(u32),
+    SetVrrMode(VrrMode),
     // Input (XKB & libinput)
     SetKbLayout(&'static str),
     StepRepeatDelay(i32),
@@ -1051,8 +1054,8 @@ impl SettingsRenderer {
         );
 
         // Visual Multi-Monitor Arrangement Canvas
-        let map_y = y + 42.0 * s;
-        let map_h = 190.0 * s;
+        let map_y = y + 38.0 * s;
+        let map_h = 148.0 * s;
         canvas.fill_rounded_rect(x, map_y, w, map_h, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, map_y, w, map_h, 9.0 * s, 1.0, c_border);
 
@@ -1164,8 +1167,8 @@ impl SettingsRenderer {
         }
 
         // Selected Monitor Detail & Per-Output Scale Card
-        let det_y = map_y + map_h + 16.0 * s;
-        let det_h = 152.0 * s;
+        let det_y = map_y + map_h + 12.0 * s;
+        let det_h = 136.0 * s;
         canvas.fill_rounded_rect(x, det_y, w, det_h, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, det_y, w, det_h, 9.0 * s, 1.0, c_border);
 
@@ -1238,8 +1241,8 @@ impl SettingsRenderer {
                 (200, "200%"),
             ];
             let mut px = x + 14.0 * s;
-            let py = det_y + 96.0 * s;
-            let ph = 32.0 * s;
+            let py = det_y + 90.0 * s;
+            let ph = 30.0 * s;
             for (val, lbl) in opts {
                 let active = match (val, override_scale) {
                     (0, None) => true,
@@ -1269,6 +1272,85 @@ impl SettingsRenderer {
                 );
                 px += pw + 6.0 * s;
             }
+        }
+
+        // Card 3: Night-Light (DRM Gamma-LUT) & Variable Refresh Rate (VRR)
+        let nl_y = det_y + det_h + 12.0 * s;
+        let nl_h = 114.0 * s;
+        canvas.fill_rounded_rect(x, nl_y, w, nl_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, nl_y, w, nl_h, 9.0 * s, 1.0, c_border);
+
+        text.draw_text(
+            canvas,
+            &format!(
+                "Nachtlicht (DRM Gamma-LUT: {}K) & Adaptive Sync (VRR)",
+                st.config.night_light_temp_k
+            ),
+            (x + 14.0 * s) as i32,
+            (nl_y + 10.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let nl_toggle = SettingsHit::ToggleNightLight;
+        let mut nx = x + 14.0 * s;
+        let ny1 = nl_y + 38.0 * s;
+        self.draw_pill_btn(
+            canvas, text, s, nx, ny1, 134.0 * s, 26.0 * s,
+            if st.config.night_light_enabled { "Nachtlicht: Aktiv" } else { "Nachtlicht: Aus" },
+            st.config.night_light_enabled, st.hovered == Some(&nl_toggle),
+            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, nl_toggle,
+        );
+        nx += 142.0 * s;
+        for &temp in &[3400u32, 4200, 5000, 6500] {
+            let hit = SettingsHit::SetNightLightTemp(temp);
+            let lbl = format!("{temp}K");
+            self.draw_pill_btn(
+                canvas, text, s, nx, ny1, 62.0 * s, 26.0 * s, &lbl,
+                st.config.night_light_temp_k == temp, st.hovered == Some(&hit),
+                c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, hit,
+            );
+            nx += 68.0 * s;
+        }
+
+        let ny2 = nl_y + 74.0 * s;
+        text.draw_text(
+            canvas,
+            "VRR / Adaptive Sync:",
+            (x + 14.0 * s) as i32,
+            ny2 as i32,
+            (150.0 * s) as i32,
+            (26.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.5 * s,
+                color: c_text_sec,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let mut vx = x + 168.0 * s;
+        for (mode, lbl) in [
+            (VrrMode::Off, "Aus"),
+            (VrrMode::OnDemand, "Bei Bedarf"),
+            (VrrMode::Always, "Immer"),
+        ] {
+            let hit = SettingsHit::SetVrrMode(mode);
+            let pw = 92.0 * s;
+            self.draw_pill_btn(
+                canvas, text, s, vx, ny2, pw, 26.0 * s, lbl,
+                st.config.vrr == mode, st.hovered == Some(&hit),
+                c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
+            );
+            vx += pw + 8.0 * s;
         }
     }
 

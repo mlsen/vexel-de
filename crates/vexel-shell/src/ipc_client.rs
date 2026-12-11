@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{
-    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, SnapZone,
-    SystemStats, Theme, WindowInfo,
+    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, NightLightInfo,
+    SnapZone, SystemStats, Theme, WindowInfo,
 };
 
 fn call_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
@@ -62,6 +62,16 @@ pub fn get_keyboard_layout() -> Option<KeyboardLayoutInfo> {
 
 pub fn switch_keyboard_layout() -> Option<KeyboardLayoutInfo> {
     let val = call_ipc(IpcMethod::SwitchKeyboardLayout).ok()?;
+    serde_json::from_value(val).ok()
+}
+
+pub fn get_night_light() -> Option<NightLightInfo> {
+    let val = call_ipc(IpcMethod::GetNightLight).ok()?;
+    serde_json::from_value(val).ok()
+}
+
+pub fn set_night_light(enabled: bool, temp_k: Option<u32>) -> Option<NightLightInfo> {
+    let val = call_ipc(IpcMethod::SetNightLight { enabled, temp_k }).ok()?;
     serde_json::from_value(val).ok()
 }
 

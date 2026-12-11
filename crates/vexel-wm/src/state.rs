@@ -50,8 +50,8 @@ use smithay::{
 };
 use tracing::{info, warn};
 use vexel_protocol::{
-    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, PointerConfig,
-    SnapZone, SystemStats, Theme, VexelConfig, WindowInfo,
+    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, NightLightInfo,
+    PointerConfig, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowInfo,
 };
 use vexel_ui::TextEngine;
 
@@ -228,6 +228,13 @@ pub struct VexelState {
     pub pressed_keys: Vec<smithay::input::keyboard::Keycode>,
     /// Tracked libinput devices (DRM/KMS session) so PointerConfig changes apply live.
     pub libinput_devices: Vec<LibinputDevice>,
+    /// Night-Light (DRM CRTC Gamma-LUT) & Variable Refresh Rate (VRR) runtime state
+    pub night_light_enabled: bool,
+    pub night_light_temp_k: u32,
+    pub night_light_dirty: bool,
+    pub vrr_mode: VrrMode,
+    pub vrr_dirty: bool,
+    pub last_vrr_active: bool,
 
     /// Active virtual desktop (1..=desktop_count)
     pub active_desktop: u8,
@@ -320,6 +327,9 @@ impl VexelState {
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let desktop_count = config.desktops.clamp(1, 9);
+        let night_light_enabled = config.night_light_enabled;
+        let night_light_temp_k = config.night_light_temp_k.clamp(2500, 6500);
+        let vrr_mode = config.vrr;
 
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         let kb_cfg = &config.input.keyboard;
@@ -376,6 +386,12 @@ impl VexelState {
             super_tap_pressed_at: None,
             pressed_keys: Vec::new(),
             libinput_devices: Vec::new(),
+            night_light_enabled,
+            night_light_temp_k,
+            night_light_dirty: true,
+            vrr_mode,
+            vrr_dirty: true,
+            last_vrr_active: false,
             active_desktop: 1,
             desktop_count,
             snap_split_ratio: HashMap::new(),
@@ -1750,6 +1766,42 @@ impl VexelState {
         info
     }
 
+    pub fn night_light_info(&self) -> NightLightInfo {
+        NightLightInfo {
+            enabled: self.night_light_enabled,
+            temp_k: self.night_light_temp_k,
+            vrr: self.vrr_mode,
+        }
+    }
+
+    pub fn set_night_light(&mut self, enabled: bool, temp_k: Option<u32>) -> NightLightInfo {
+        self.night_light_enabled = enabled;
+        if let Some(k) = temp_k {
+            self.night_light_temp_k = k.clamp(2500, 6500);
+        }
+        self.night_light_dirty = true;
+        self.notify_shell("nightlight_changed");
+        self.mark_dirty();
+        self.night_light_info()
+    }
+
+    pub fn set_vrr_mode(&mut self, mode: VrrMode) -> NightLightInfo {
+        self.vrr_mode = mode;
+        self.vrr_dirty = true;
+        self.mark_dirty();
+        self.night_light_info()
+    }
+
+    pub fn desired_vrr_enabled(&self) -> bool {
+        match self.vrr_mode {
+            VrrMode::Off => false,
+            VrrMode::Always => true,
+            VrrMode::OnDemand => self.window_meta.values().any(|m| {
+                !m.minimized && m.snap == Some(SnapZone::Maximize) && m.desktop == self.active_desktop
+            }),
+        }
+    }
+
     pub fn reload_config_and_theme(&mut self) -> Result<(), String> {
         // Prefer ~/.config/vexel/vexel.kdl if the user saved one via vexel-settings!
         if let Ok(home) = std::env::var("HOME") {
@@ -1786,6 +1838,11 @@ impl VexelState {
         self.wallpaper_cache.clear();
         self.blurred_wallpaper_cache.clear();
         self.desktop_count = self.config.desktops.clamp(1, 9).max(self.active_desktop);
+        self.night_light_enabled = self.config.night_light_enabled;
+        self.night_light_temp_k = self.config.night_light_temp_k.clamp(2500, 6500);
+        self.night_light_dirty = true;
+        self.vrr_mode = self.config.vrr;
+        self.vrr_dirty = true;
         self.apply_input_config();
         self.notify_shell("reload_config");
         self.mark_dirty();
@@ -1857,6 +1914,7 @@ impl VexelState {
                 | IpcMethod::ListOutputs
                 | IpcMethod::GetDesktops
                 | IpcMethod::GetKeyboardLayout
+                | IpcMethod::GetNightLight
         ) {
             self.mark_dirty();
         }
@@ -1917,6 +1975,17 @@ impl VexelState {
             }
             IpcMethod::SwitchKeyboardLayout => {
                 let info = self.switch_keyboard_layout();
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
+            IpcMethod::GetNightLight => {
+                IpcResponse::ok(req.id, serde_json::to_value(self.night_light_info()).unwrap())
+            }
+            IpcMethod::SetNightLight { enabled, temp_k } => {
+                let info = self.set_night_light(enabled, temp_k);
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
+            IpcMethod::SetVrr { mode } => {
+                let info = self.set_vrr_mode(mode);
                 IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
             }
             IpcMethod::FocusWindow { id } => {
@@ -2271,6 +2340,41 @@ pub fn new_client_state() -> Arc<ClientState> {
     Arc::new(ClientState::default())
 }
 
+/// Approximates normalized RGB channel multipliers (`[0.0..=1.0]`) for a color temperature
+/// in Kelvin (2500K warm amber -> 6500K neutral daylight `[1.0, 1.0, 1.0]`).
+pub fn kelvin_to_rgb_gains(temp_k: u32) -> [f32; 3] {
+    let k = temp_k.clamp(2500, 6500);
+    if k >= 6500 {
+        return [1.0, 1.0, 1.0];
+    }
+    let t = (k as f32) / 100.0;
+    let r = 1.0_f32;
+    let g = ((99.470_8 * t.ln() - 161.119_57) / 255.0).clamp(0.45, 1.0);
+    let b = ((138.517_73 * (t - 10.0).max(1.0).ln() - 305.044_8) / 255.0).clamp(0.20, 1.0);
+    [r, g, b]
+}
+
+/// Builds 16-bit R/G/B DRM CRTC Gamma LUT ramps of length `size` (typically 256 or 1024).
+pub fn build_gamma_lut(size: usize, enabled: bool, temp_k: u32) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    let n = size.max(2);
+    let gains = if enabled {
+        kelvin_to_rgb_gains(temp_k)
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let denom = (n - 1) as f32;
+    let mut r = Vec::with_capacity(n);
+    let mut g = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = (i as f32 / denom) * 65535.0;
+        r.push((base * gains[0]).round().clamp(0.0, 65535.0) as u16);
+        g.push((base * gains[1]).round().clamp(0.0, 65535.0) as u16);
+        b.push((base * gains[2]).round().clamp(0.0, 65535.0) as u16);
+    }
+    (r, g, b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2394,5 +2498,44 @@ mod tests {
         assert!((c[2] - 245.0 / 255.0).abs() < 1e-4);
         assert!((c[3] - 1.0).abs() < 1e-4);
         assert!(parse_hex_rgba("bad").is_none());
+    }
+
+    #[test]
+    fn night_light_gamma_lut_and_vrr_ipc_work() {
+        // 6500K / disabled -> strict identity ramp
+        let (r0, g0, b0) = build_gamma_lut(256, false, 3400);
+        assert_eq!(r0[0], 0);
+        assert_eq!(r0[255], 65535);
+        assert_eq!(r0, g0);
+        assert_eq!(g0, b0);
+
+        // 3400K enabled -> warm tint (R > G > B)
+        let (rw, gw, bw) = build_gamma_lut(256, true, 3400);
+        assert_eq!(rw[255], 65535);
+        assert!(gw[255] < rw[255]);
+        assert!(bw[255] < gw[255]);
+        assert!(bw[255] > 15000);
+
+        let (_ev, _disp, mut state) = make_test_state();
+        let resp = state.handle_ipc_request(IpcRequest::new(
+            10,
+            IpcMethod::SetNightLight {
+                enabled: true,
+                temp_k: Some(3800),
+            },
+        ));
+        assert!(resp.error.is_none());
+        assert!(state.night_light_enabled);
+        assert_eq!(state.night_light_temp_k, 3800);
+        assert!(state.night_light_dirty);
+
+        let vrr_resp = state.handle_ipc_request(IpcRequest::new(
+            11,
+            IpcMethod::SetVrr {
+                mode: VrrMode::Always,
+            },
+        ));
+        assert!(vrr_resp.error.is_none());
+        assert!(state.desired_vrr_enabled());
     }
 }
