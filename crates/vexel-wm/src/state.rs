@@ -67,6 +67,13 @@ pub struct WindowMeta {
     pub last_acked_serial: Option<smithay::utils::Serial>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitlebarBtn {
+    Minimize,
+    Maximize,
+    Close,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleCacheKey {
     pub title: String,
@@ -76,6 +83,7 @@ pub struct TitleCacheKey {
     pub focused: bool,
     pub snapped: bool,
     pub hover_btn: u8,
+    pub pressed_btn: u8,
     pub theme_id: String,
     pub scale_milli: u32,
 }
@@ -141,6 +149,8 @@ pub struct VexelState {
     /// Active Aero-Snap preview target `(output_name, zone)`.
     pub snap_preview: Option<(String, SnapZone)>,
     pub last_titlebar_click: Option<(u32, Instant)>,
+    /// Tracks a held left-click on a titlebar button so Close/Max/Min trigger on Release (cancellable!).
+    pub pressed_titlebar_btn: Option<(u32, TitlebarBtn)>,
 
     pub next_window_id: u64,
     pub cascade_step: i32,
@@ -218,6 +228,7 @@ impl VexelState {
             wallpaper_cache: HashMap::new(),
             snap_preview: None,
             last_titlebar_click: None,
+            pressed_titlebar_btn: None,
             next_window_id: 1,
             cascade_step: 0,
             window_meta: HashMap::new(),

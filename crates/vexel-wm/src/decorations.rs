@@ -19,7 +19,9 @@ use smithay::{
 use vexel_protocol::{Appearance, SnapZone, Theme};
 use vexel_ui::{render_theme_wallpaper, Canvas, Color, TextAlign, TextStyle};
 
-use crate::state::{parse_hex_rgba, TitleCacheKey, TitlebarTextCache, VexelState, WallpaperCacheKey};
+use crate::state::{
+    parse_hex_rgba, TitleCacheKey, TitlebarBtn, TitlebarTextCache, VexelState, WallpaperCacheKey,
+};
 
 render_elements! {
     pub VexelRenderElement<=GlesRenderer>;
@@ -370,6 +372,13 @@ pub fn push_window_chrome(
         let buf_w = (tb_w * BUF_SCALE) as u32;
         let buf_h = (tb_h * BUF_SCALE) as u32;
 
+        let pressed_btn: u8 = match state.pressed_titlebar_btn {
+            Some((pk, TitlebarBtn::Minimize)) if pk == win_key && hover_btn == 1 => 1,
+            Some((pk, TitlebarBtn::Maximize)) if pk == win_key && hover_btn == 2 => 2,
+            Some((pk, TitlebarBtn::Close)) if pk == win_key && hover_btn == 3 => 3,
+            _ => 0,
+        };
+
         let cache_key = TitleCacheKey {
             title: display_title.clone(),
             app_id: app_id.clone(),
@@ -378,6 +387,7 @@ pub fn push_window_chrome(
             focused: is_focused,
             snapped,
             hover_btn,
+            pressed_btn,
             theme_id: state.theme.meta.id.clone(),
             scale_milli: (BUF_SCALE as u32) * 1000,
         };
@@ -512,7 +522,20 @@ pub fn push_window_chrome(
                     let bw_f = rect.size.w as f32 * s;
                     let bh_f = rect.size.h as f32 * s;
                     let is_hov = hover_btn == kind;
-                    if is_hov {
+                    let is_pressed = pressed_btn == kind;
+                    if is_pressed {
+                        let bg = if kind == 3 {
+                            Color::rgba(
+                                (err_col.r as f32 * 0.78) as u8,
+                                (err_col.g as f32 * 0.78) as u8,
+                                (err_col.b as f32 * 0.78) as u8,
+                                255,
+                            )
+                        } else {
+                            accent.with_alpha(72)
+                        };
+                        canvas.fill_rounded_rect(bx, by, bw_f, bh_f, 4.0 * s, bg);
+                    } else if is_hov {
                         let bg = if kind == 3 { err_col } else { hover_bg };
                         canvas.fill_rounded_rect(bx, by, bw_f, bh_f, 4.0 * s, bg);
                     }

@@ -18,7 +18,7 @@ use vexel_protocol::{BindAction, Modifiers, SnapZone};
 
 use crate::decorations::{hit_test, HitResult};
 use crate::grabs::{MoveSurfaceGrab, ResizeSurfaceGrab};
-use crate::state::VexelState;
+use crate::state::{TitlebarBtn, VexelState};
 
 const BTN_LEFT: u32 = 0x110;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
@@ -274,6 +274,35 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
     let button = event.button_code();
     let button_state = event.state();
 
+    // Trigger titlebar buttons (Close / Maximize / Minimize) on Release only if still over the same button!
+    if button_state == ButtonState::Released && button == BTN_LEFT {
+        if let Some((pressed_key, pressed_btn)) = state.pressed_titlebar_btn.take() {
+            let pos = pointer.current_location();
+            match (pressed_btn, hit_test(state, pos)) {
+                (TitlebarBtn::Close, Some(HitResult::CloseButton(window)))
+                    if VexelState::window_key(&window) == Some(pressed_key) =>
+                {
+                    if let Some(toplevel) = window.toplevel() {
+                        toplevel.send_close();
+                    }
+                }
+                (TitlebarBtn::Maximize, Some(HitResult::MaximizeButton(window)))
+                    if VexelState::window_key(&window) == Some(pressed_key) =>
+                {
+                    state.focus_window(&window, serial);
+                    state.snap_window(&window, SnapZone::Maximize);
+                }
+                (TitlebarBtn::Minimize, Some(HitResult::MinimizeButton(window)))
+                    if VexelState::window_key(&window) == Some(pressed_key) =>
+                {
+                    state.minimize_window(&window);
+                }
+                _ => {}
+            }
+            return;
+        }
+    }
+
     if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
         let pos = pointer.current_location();
 
@@ -308,18 +337,24 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
 
         match hit_test(state, pos) {
             Some(HitResult::CloseButton(window)) if button == BTN_LEFT => {
-                if let Some(toplevel) = window.toplevel() {
-                    toplevel.send_close();
+                if let Some(key) = VexelState::window_key(&window) {
+                    state.focus_window(&window, serial);
+                    state.pressed_titlebar_btn = Some((key, TitlebarBtn::Close));
                 }
                 return;
             }
             Some(HitResult::MaximizeButton(window)) if button == BTN_LEFT => {
-                state.focus_window(&window, serial);
-                state.snap_window(&window, SnapZone::Maximize);
+                if let Some(key) = VexelState::window_key(&window) {
+                    state.focus_window(&window, serial);
+                    state.pressed_titlebar_btn = Some((key, TitlebarBtn::Maximize));
+                }
                 return;
             }
             Some(HitResult::MinimizeButton(window)) if button == BTN_LEFT => {
-                state.minimize_window(&window);
+                if let Some(key) = VexelState::window_key(&window) {
+                    state.focus_window(&window, serial);
+                    state.pressed_titlebar_btn = Some((key, TitlebarBtn::Minimize));
+                }
                 return;
             }
             Some(HitResult::Titlebar(window)) if button == BTN_LEFT => {
