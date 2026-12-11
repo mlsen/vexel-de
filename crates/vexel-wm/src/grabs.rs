@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use smithay::{
     desktop::Window,
     input::pointer::{
@@ -202,6 +204,9 @@ pub struct ResizeSurfaceGrab {
     pub window: Window,
     pub edges: ResizeEdges,
     pub initial_rect: Rectangle<i32, Logical>,
+    pub last_sent_size: Size<i32, Logical>,
+    pub pending_size: Size<i32, Logical>,
+    pub last_configure: Instant,
 }
 
 impl PointerGrab<VexelState> for ResizeSurfaceGrab {
@@ -240,12 +245,22 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
             new_h = clamped_h;
         }
 
-        if let Some(toplevel) = self.window.toplevel() {
-            toplevel.with_pending_state(|state| {
-                state.states.set(xdg_toplevel::State::Resizing);
-                state.size = Some(Size::from((new_w, new_h)));
-            });
-            toplevel.send_pending_configure();
+        let next_size = Size::from((new_w, new_h));
+        self.pending_size = next_size;
+
+        // Coalesce resize configures to <= ~120 Hz so high-rate pointer motion doesn't flood clients
+        if next_size != self.last_sent_size
+            && self.last_configure.elapsed() >= Duration::from_millis(8)
+        {
+            if let Some(toplevel) = self.window.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    state.states.set(xdg_toplevel::State::Resizing);
+                    state.size = Some(next_size);
+                });
+                toplevel.send_pending_configure();
+            }
+            self.last_sent_size = next_size;
+            self.last_configure = Instant::now();
         }
         data.space
             .map_element(self.window.clone(), Point::from((new_x, new_y)), true);
@@ -366,6 +381,9 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
         if let Some(toplevel) = self.window.toplevel() {
             toplevel.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Resizing);
+                if self.pending_size != self.last_sent_size {
+                    state.size = Some(self.pending_size);
+                }
             });
             toplevel.send_pending_configure();
         }

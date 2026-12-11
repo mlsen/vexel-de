@@ -20,7 +20,8 @@ use vexel_protocol::{Appearance, SnapZone, Theme};
 use vexel_ui::{render_theme_wallpaper, Canvas, Color, TextAlign, TextStyle};
 
 use crate::state::{
-    parse_hex_rgba, TitleCacheKey, TitlebarBtn, TitlebarTextCache, VexelState, WallpaperCacheKey,
+    parse_hex_rgba, AltTabCache, AltTabCacheKey, TitleCacheKey, TitlebarBtn, TitlebarTextCache,
+    VexelState, WallpaperCacheKey,
 };
 
 render_elements! {
@@ -174,8 +175,9 @@ pub fn hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<HitResul
     None
 }
 
-fn push_solid(
+fn push_solid_cached(
     out: &mut Vec<VexelRenderElement>,
+    buf: &mut SolidColorBuffer,
     rect: Rectangle<i32, Logical>,
     rgba: [f32; 4],
     scale: Scale<f64>,
@@ -183,9 +185,9 @@ fn push_solid(
     if rect.size.w <= 0 || rect.size.h <= 0 {
         return;
     }
-    let buf = SolidColorBuffer::new(rect.size, rgba);
+    buf.update(rect.size, rgba);
     let elem = SolidColorRenderElement::from_buffer(
-        &buf,
+        buf,
         rect.loc.to_physical_precise_round(scale),
         scale,
         rgba[3],
@@ -265,11 +267,11 @@ pub fn push_wallpaper(
         if let Some(canvas) = canvas {
             let mem = MemoryRenderBuffer::from_slice(
                 canvas.as_rgba_bytes(),
-                Fourcc::Abgr8888,
+                Fourcc::Xbgr8888,
                 (w, h),
                 1,
                 Transform::Normal,
-                None,
+                Some(vec![Rectangle::from_size((w, h).into())]),
             );
             state.wallpaper_cache.insert(key.clone(), mem);
         }
@@ -364,11 +366,25 @@ pub fn push_window_chrome(
         color_or(&state.theme.colors.border, [0.16, 0.18, 0.23, 1.0])
     };
 
+    let shadow_strength = state.theme.effects.shadow_strength;
+    let win_key = VexelState::window_key(window);
+
     if !state.window_has_ssd(window) {
         let r = Rectangle::new(local_client_loc, geo.size);
-        push_border_frame(out, r, bw, border_col, scale);
-        if !snapped {
-            push_window_shadow(out, r, is_focused, is_light, state.theme.effects.shadow_strength, scale);
+        if let Some(key) = win_key {
+            let chrome = state.chrome_cache.entry(key).or_default();
+            push_border_frame(out, &mut chrome.borders, r, bw, border_col, scale);
+            if !snapped {
+                push_window_shadow(
+                    out,
+                    &mut chrome.shadows,
+                    r,
+                    is_focused,
+                    is_light,
+                    shadow_strength,
+                    scale,
+                );
+            }
         }
         return;
     }
@@ -390,7 +406,7 @@ pub fn push_window_chrome(
     };
 
     // 1. Full cached 2x HiDPI Mockup titlebar (rounded top corners, Fluent glass, app badge, title, buttons!)
-    if let Some(win_key) = VexelState::window_key(window) {
+    if let Some(win_key) = win_key {
         let (raw_title, app_id) = VexelState::window_title_and_app_id(window);
         let display_title = if !raw_title.is_empty() {
             raw_title.clone()
@@ -641,25 +657,28 @@ pub fn push_window_chrome(
         }
     }
 
-    // 2. Crisp outer 1px border around entire window
-    push_border_frame(out, layout.outer, bw, border_col, scale);
-
-    // 3. Soft multi-layer Mockup drop shadow behind floating windows (front-to-back -> pushed last!)
-    if !snapped {
-        push_window_shadow(
-            out,
-            layout.outer,
-            is_focused,
-            is_light,
-            state.theme.effects.shadow_strength,
-            scale,
-        );
+    // 2. Crisp outer 1px border + 3. Soft multi-layer drop shadow (cached persistent SolidColorBuffers!)
+    if let Some(key) = win_key {
+        let chrome = state.chrome_cache.entry(key).or_default();
+        push_border_frame(out, &mut chrome.borders, layout.outer, bw, border_col, scale);
+        if !snapped {
+            push_window_shadow(
+                out,
+                &mut chrome.shadows,
+                layout.outer,
+                is_focused,
+                is_light,
+                shadow_strength,
+                scale,
+            );
+        }
     }
 }
 
 /// Renders a lightweight 4-layer soft drop shadow around a floating window matching the Mockups.
 fn push_window_shadow(
     out: &mut Vec<VexelRenderElement>,
+    buffers: &mut [SolidColorBuffer; 4],
     outer: Rectangle<i32, Logical>,
     is_focused: bool,
     is_light: bool,
@@ -678,27 +697,28 @@ fn push_window_shadow(
         &[(3, 2, 0.20), (8, 4, 0.12), (14, 7, 0.065)]
     };
 
-    for &(spread, y_off, weight) in layers {
+    for (idx, &(spread, y_off, weight)) in layers.iter().enumerate() {
         let a = (base * weight * 1.45).clamp(0.01, 0.45);
         let rect = Rectangle::new(
             (outer.loc.x - spread, outer.loc.y - spread / 2 + y_off).into(),
             (outer.size.w + spread * 2, outer.size.h + spread + y_off / 2).into(),
         );
-        push_solid(out, rect, [r, g, b, a], scale);
+        push_solid_cached(out, &mut buffers[idx], rect, [r, g, b, a], scale);
     }
 }
 
 fn push_border_frame(
     out: &mut Vec<VexelRenderElement>,
+    buffers: &mut [SolidColorBuffer; 4],
     r: Rectangle<i32, Logical>,
     bw: i32,
     col: [f32; 4],
     scale: Scale<f64>,
 ) {
-    push_solid(out, Rectangle::new((r.loc.x - bw, r.loc.y - bw).into(), (r.size.w + bw * 2, bw).into()), col, scale);
-    push_solid(out, Rectangle::new((r.loc.x - bw, r.loc.y + r.size.h).into(), (r.size.w + bw * 2, bw).into()), col, scale);
-    push_solid(out, Rectangle::new((r.loc.x - bw, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
-    push_solid(out, Rectangle::new((r.loc.x + r.size.w, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
+    push_solid_cached(out, &mut buffers[0], Rectangle::new((r.loc.x - bw, r.loc.y - bw).into(), (r.size.w + bw * 2, bw).into()), col, scale);
+    push_solid_cached(out, &mut buffers[1], Rectangle::new((r.loc.x - bw, r.loc.y + r.size.h).into(), (r.size.w + bw * 2, bw).into()), col, scale);
+    push_solid_cached(out, &mut buffers[2], Rectangle::new((r.loc.x - bw, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
+    push_solid_cached(out, &mut buffers[3], Rectangle::new((r.loc.x + r.size.w, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
 }
 
 /// Renders the Windows-style Alt+Tab / Super+Tab MRU Window Switcher centered on the active output.
@@ -718,250 +738,288 @@ pub fn push_alt_tab_overlay(
     }
 
     let out_geo = state.output_geometry_or_default(Some(target_output));
-    const S: i32 = 2;
-    let s = S as f32;
-
-    let max_cards = at.entries.len().min(7);
-    let card_w_log: i32 = 136;
-    let card_h_log: i32 = 96;
-    let gap_log: i32 = 10;
-    let pad_log: i32 = 16;
-    let header_log: i32 = 34;
-    let footer_log: i32 = 24;
-
-    let raw_w = pad_log * 2 + (max_cards as i32) * card_w_log + ((max_cards as i32) - 1) * gap_log;
-    let panel_w_log = raw_w.clamp(320, (out_geo.size.w - 48).max(320));
-    let panel_h_log = header_log + card_h_log + footer_log + pad_log * 2;
-
-    let buf_w = (panel_w_log * S) as u32;
-    let buf_h = (panel_h_log * S) as u32;
-    let Some(mut canvas) = Canvas::new(buf_w, buf_h) else {
-        return;
-    };
-
-    let is_fluent = state.theme.effects.blur_radius > 0;
     let is_light = state.theme.meta.appearance == Appearance::Light;
-    let c_bg_raw = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(20, 23, 31, 255));
-    let c_bg = if is_fluent { c_bg_raw.with_alpha(232) } else { c_bg_raw.with_alpha(248) };
-    let c_surf = Color::from_hex_or(&state.theme.colors.surface, Color::rgba(28, 33, 44, 255));
-    let c_border = if is_fluent {
-        Color::rgba(158, 184, 236, 76)
-    } else {
-        Color::from_hex_or(&state.theme.colors.border, Color::rgba(46, 52, 68, 255))
+    let shadow_strength = state.theme.effects.shadow_strength;
+
+    let cache_key = AltTabCacheKey {
+        selected: at.selected,
+        hold_logo: at.hold_logo,
+        theme_id: state.theme.meta.id.clone(),
+        out_w: out_geo.size.w,
+        out_h: out_geo.size.h,
+        multi_output: state.outputs.len() > 1,
+        entries: at
+            .entries
+            .iter()
+            .map(|e| (e.id, e.title.clone(), e.app_id.clone(), e.minimized, e.output.clone()))
+            .collect(),
     };
-    let c_accent = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
-    let c_text = Color::from_hex_or(&state.theme.colors.text_primary, Color::WHITE);
-    let c_sec = Color::from_hex_or(&state.theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
-    let c_muted = Color::from_hex_or(&state.theme.colors.text_muted, Color::rgba(104, 114, 134, 255));
 
-    let ui_font = state.theme.typography.ui_font.clone();
-    let mono_font = state.theme.typography.mono_font.clone();
-    let radius = (state.theme.geometry.popover_radius as f32 * s).max(10.0);
+    let needs_rebuild = state
+        .alt_tab_cache
+        .as_ref()
+        .map(|c| c.key != cache_key)
+        .unwrap_or(true);
 
-    canvas.clear(Color::TRANSPARENT);
-    canvas.fill_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, c_bg);
-    canvas.stroke_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, (1.5 * s).max(2.0), c_border);
+    if needs_rebuild {
+        const S: i32 = 2;
+        let s = S as f32;
 
-    // Header: full selected window title
-    let sel_entry = &at.entries[at.selected.min(at.entries.len() - 1)];
-    let pad = pad_log as f32 * s;
-    let hdr_h = header_log as f32 * s;
-    state.text_engine.draw_text(
-        &mut canvas,
-        &sel_entry.title,
-        pad as i32,
-        (pad * 0.5) as i32,
-        (buf_w as f32 - pad * 2.0) as i32,
-        hdr_h as i32,
-        TextStyle {
-            font_family: Some(&ui_font),
-            monospace: false,
-            size: 14.0 * s,
-            bold: true,
-            color: c_text,
-            align: TextAlign::Center,
-        },
-    );
+        let max_cards = at.entries.len().min(7);
+        let card_w_log: i32 = 136;
+        let card_h_log: i32 = 96;
+        let gap_log: i32 = 10;
+        let pad_log: i32 = 16;
+        let header_log: i32 = 34;
+        let footer_log: i32 = 24;
 
-    // Visible slice centered around selected item if > 7 windows
-    let start = if at.entries.len() <= max_cards {
-        0
-    } else {
-        at.selected
-            .saturating_sub(max_cards / 2)
-            .min(at.entries.len() - max_cards)
-    };
-    let slice = &at.entries[start..start + max_cards];
+        let raw_w = pad_log * 2 + (max_cards as i32) * card_w_log + ((max_cards as i32) - 1) * gap_log;
+        let panel_w_log = raw_w.clamp(320, (out_geo.size.w - 48).max(320));
+        let panel_h_log = header_log + card_h_log + footer_log + pad_log * 2;
 
-    let inner_w = buf_w as f32 - pad * 2.0;
-    let gap = gap_log as f32 * s;
-    let cw = ((inner_w - gap * (slice.len().saturating_sub(1)) as f32) / slice.len().max(1) as f32)
-        .min(card_w_log as f32 * s);
-    let total_row_w = cw * slice.len() as f32 + gap * slice.len().saturating_sub(1) as f32;
-    let row_x0 = (buf_w as f32 - total_row_w) * 0.5;
-    let row_y = pad * 0.5 + hdr_h + 4.0 * s;
-    let ch = card_h_log as f32 * s;
-
-    for (i, entry) in slice.iter().enumerate() {
-        let abs_idx = start + i;
-        let is_sel = abs_idx == at.selected;
-        let cx = row_x0 + i as f32 * (cw + gap);
-
-        let card_bg = if is_sel {
-            c_accent.with_alpha(if is_light { 36 } else { 54 })
-        } else {
-            c_surf.with_alpha(if is_fluent { 196 } else { 245 })
+        let buf_w = (panel_w_log * S) as u32;
+        let buf_h = (panel_h_log * S) as u32;
+        let Some(mut canvas) = Canvas::new(buf_w, buf_h) else {
+            return;
         };
-        canvas.fill_rounded_rect(cx, row_y, cw, ch, 8.0 * s, card_bg);
-        canvas.stroke_rounded_rect(
-            cx,
-            row_y,
-            cw,
-            ch,
-            8.0 * s,
-            if is_sel { 2.0 * s } else { 1.0 },
-            if is_sel { c_accent } else { c_border },
-        );
 
-        // Large centered app badge
-        let b_sz = 34.0 * s;
-        let bx = cx + (cw - b_sz) * 0.5;
-        let by = row_y + 14.0 * s;
-        canvas.fill_rounded_rect(
-            bx,
-            by,
-            b_sz,
-            b_sz,
-            8.0 * s,
-            if is_sel { c_accent } else { c_accent.with_alpha(38) },
-        );
-        let badge = app_badge_label(&entry.app_id, &entry.title);
-        let badge_fg = if is_sel {
-            Color::from_hex_or(&state.theme.colors.accent_text, Color::WHITE)
+        let is_fluent = state.theme.effects.blur_radius > 0;
+        let c_bg_raw = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(20, 23, 31, 255));
+        let c_bg = if is_fluent { c_bg_raw.with_alpha(232) } else { c_bg_raw.with_alpha(248) };
+        let c_surf = Color::from_hex_or(&state.theme.colors.surface, Color::rgba(28, 33, 44, 255));
+        let c_border = if is_fluent {
+            Color::rgba(158, 184, 236, 76)
         } else {
-            c_accent
+            Color::from_hex_or(&state.theme.colors.border, Color::rgba(46, 52, 68, 255))
         };
+        let c_accent = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+        let c_text = Color::from_hex_or(&state.theme.colors.text_primary, Color::WHITE);
+        let c_sec = Color::from_hex_or(&state.theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let c_muted = Color::from_hex_or(&state.theme.colors.text_muted, Color::rgba(104, 114, 134, 255));
+
+        let ui_font = state.theme.typography.ui_font.clone();
+        let mono_font = state.theme.typography.mono_font.clone();
+        let radius = (state.theme.geometry.popover_radius as f32 * s).max(10.0);
+
+        canvas.clear(Color::TRANSPARENT);
+        canvas.fill_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, c_bg);
+        canvas.stroke_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, (1.5 * s).max(2.0), c_border);
+
+        // Header: full selected window title
+        let sel_entry = &at.entries[at.selected.min(at.entries.len() - 1)];
+        let pad = pad_log as f32 * s;
+        let hdr_h = header_log as f32 * s;
         state.text_engine.draw_text(
             &mut canvas,
-            &badge,
-            bx as i32,
-            by as i32,
-            b_sz as i32,
-            b_sz as i32,
-            TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: 13.5 * s,
-                bold: true,
-                color: badge_fg,
-                align: TextAlign::Center,
-            },
-        );
-
-        // Window short label
-        state.text_engine.draw_text(
-            &mut canvas,
-            &entry.title,
-            (cx + 6.0 * s) as i32,
-            (by + b_sz + 8.0 * s) as i32,
-            (cw - 12.0 * s) as i32,
-            (18.0 * s) as i32,
+            &sel_entry.title,
+            pad as i32,
+            (pad * 0.5) as i32,
+            (buf_w as f32 - pad * 2.0) as i32,
+            hdr_h as i32,
             TextStyle {
                 font_family: Some(&ui_font),
                 monospace: false,
-                size: 11.0 * s,
-                bold: is_sel,
-                color: if is_sel { c_text } else { c_sec },
+                size: 14.0 * s,
+                bold: true,
+                color: c_text,
                 align: TextAlign::Center,
             },
         );
 
-        let sub = if entry.minimized {
-            "Minimiert".to_string()
-        } else if state.outputs.len() > 1 && !entry.output.is_empty() {
-            format!("{} · {}", entry.app_id, entry.output)
+        // Visible slice centered around selected item if > 7 windows
+        let start = if at.entries.len() <= max_cards {
+            0
         } else {
-            entry.app_id.clone()
+            at.selected
+                .saturating_sub(max_cards / 2)
+                .min(at.entries.len() - max_cards)
+        };
+        let slice = &at.entries[start..start + max_cards];
+
+        let inner_w = buf_w as f32 - pad * 2.0;
+        let gap = gap_log as f32 * s;
+        let cw = ((inner_w - gap * (slice.len().saturating_sub(1)) as f32) / slice.len().max(1) as f32)
+            .min(card_w_log as f32 * s);
+        let total_row_w = cw * slice.len() as f32 + gap * slice.len().saturating_sub(1) as f32;
+        let row_x0 = (buf_w as f32 - total_row_w) * 0.5;
+        let row_y = pad * 0.5 + hdr_h + 4.0 * s;
+        let ch = card_h_log as f32 * s;
+
+        for (i, entry) in slice.iter().enumerate() {
+            let abs_idx = start + i;
+            let is_sel = abs_idx == at.selected;
+            let cx = row_x0 + i as f32 * (cw + gap);
+
+            let card_bg = if is_sel {
+                c_accent.with_alpha(if is_light { 36 } else { 54 })
+            } else {
+                c_surf.with_alpha(if is_fluent { 196 } else { 245 })
+            };
+            canvas.fill_rounded_rect(cx, row_y, cw, ch, 8.0 * s, card_bg);
+            canvas.stroke_rounded_rect(
+                cx,
+                row_y,
+                cw,
+                ch,
+                8.0 * s,
+                if is_sel { 2.0 * s } else { 1.0 },
+                if is_sel { c_accent } else { c_border },
+            );
+
+            // Large centered app badge
+            let b_sz = 34.0 * s;
+            let bx = cx + (cw - b_sz) * 0.5;
+            let by = row_y + 14.0 * s;
+            canvas.fill_rounded_rect(
+                bx,
+                by,
+                b_sz,
+                b_sz,
+                8.0 * s,
+                if is_sel { c_accent } else { c_accent.with_alpha(38) },
+            );
+            let badge = app_badge_label(&entry.app_id, &entry.title);
+            let badge_fg = if is_sel {
+                Color::from_hex_or(&state.theme.colors.accent_text, Color::WHITE)
+            } else {
+                c_accent
+            };
+            state.text_engine.draw_text(
+                &mut canvas,
+                &badge,
+                bx as i32,
+                by as i32,
+                b_sz as i32,
+                b_sz as i32,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: 13.5 * s,
+                    bold: true,
+                    color: badge_fg,
+                    align: TextAlign::Center,
+                },
+            );
+
+            // Window short label
+            state.text_engine.draw_text(
+                &mut canvas,
+                &entry.title,
+                (cx + 6.0 * s) as i32,
+                (by + b_sz + 8.0 * s) as i32,
+                (cw - 12.0 * s) as i32,
+                (18.0 * s) as i32,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: 11.0 * s,
+                    bold: is_sel,
+                    color: if is_sel { c_text } else { c_sec },
+                    align: TextAlign::Center,
+                },
+            );
+
+            let sub = if entry.minimized {
+                "Minimiert".to_string()
+            } else if state.outputs.len() > 1 && !entry.output.is_empty() {
+                format!("{} · {}", entry.app_id, entry.output)
+            } else {
+                entry.app_id.clone()
+            };
+            state.text_engine.draw_text(
+                &mut canvas,
+                &sub,
+                (cx + 6.0 * s) as i32,
+                (by + b_sz + 24.0 * s) as i32,
+                (cw - 12.0 * s) as i32,
+                (14.0 * s) as i32,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: 9.0 * s,
+                    bold: false,
+                    color: c_muted,
+                    align: TextAlign::Center,
+                },
+            );
+        }
+
+        // Footer shortcut hints
+        let hint = if at.hold_logo {
+            "Tab Weiter · Shift+Tab Zurück · Super loslassen = Fokus · Esc Abbruch"
+        } else {
+            "Tab Weiter · Shift+Tab Zurück · Alt loslassen = Fokus · Esc Abbruch"
         };
         state.text_engine.draw_text(
             &mut canvas,
-            &sub,
-            (cx + 6.0 * s) as i32,
-            (by + b_sz + 24.0 * s) as i32,
-            (cw - 12.0 * s) as i32,
-            (14.0 * s) as i32,
+            hint,
+            pad as i32,
+            (buf_h as f32 - footer_log as f32 * s - 4.0 * s) as i32,
+            (buf_w as f32 - pad * 2.0) as i32,
+            (footer_log as f32 * s) as i32,
             TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: 9.0 * s,
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: 10.0 * s,
                 bold: false,
                 color: c_muted,
                 align: TextAlign::Center,
             },
         );
+
+        let mem = MemoryRenderBuffer::from_slice(
+            canvas.as_rgba_bytes(),
+            Fourcc::Abgr8888,
+            (buf_w as i32, buf_h as i32),
+            S,
+            Transform::Normal,
+            None,
+        );
+        let shadows = state
+            .alt_tab_cache
+            .take()
+            .map(|c| c.shadows)
+            .unwrap_or_default();
+        state.alt_tab_cache = Some(AltTabCache {
+            key: cache_key,
+            buffer: mem,
+            panel_size: Size::from((panel_w_log, panel_h_log)),
+            shadows,
+        });
     }
 
-    // Footer shortcut hints
-    let hint = if at.hold_logo {
-        "Tab Weiter · Shift+Tab Zurück · Super loslassen = Fokus · Esc Abbruch"
-    } else {
-        "Tab Weiter · Shift+Tab Zurück · Alt loslassen = Fokus · Esc Abbruch"
-    };
-    state.text_engine.draw_text(
-        &mut canvas,
-        hint,
-        pad as i32,
-        (buf_h as f32 - footer_log as f32 * s - 4.0 * s) as i32,
-        (buf_w as f32 - pad * 2.0) as i32,
-        (footer_log as f32 * s) as i32,
-        TextStyle {
-            font_family: Some(&ui_font),
-            monospace: false,
-            size: 10.0 * s,
-            bold: false,
-            color: c_muted,
-            align: TextAlign::Center,
-        },
-    );
+    if let Some(cached) = state.alt_tab_cache.as_mut() {
+        let draw_loc = Point::from((
+            out_geo.loc.x - origin_offset.x + (out_geo.size.w - cached.panel_size.w) / 2,
+            out_geo.loc.y - origin_offset.y + (out_geo.size.h - cached.panel_size.h) / 2,
+        ));
 
-    let mem = MemoryRenderBuffer::from_slice(
-        canvas.as_rgba_bytes(),
-        Fourcc::Abgr8888,
-        (buf_w as i32, buf_h as i32),
-        S,
-        Transform::Normal,
-        None,
-    );
-
-    let draw_loc = Point::from((
-        out_geo.loc.x - origin_offset.x + (out_geo.size.w - panel_w_log) / 2,
-        out_geo.loc.y - origin_offset.y + (out_geo.size.h - panel_h_log) / 2,
-    ));
-
-    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-        renderer,
-        draw_loc.to_f64().to_physical(scale),
-        &mem,
-        None,
-        None,
-        None,
-        Kind::Unspecified,
-    ) {
-        out.push(VexelRenderElement::Memory(elem));
+        if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            draw_loc.to_f64().to_physical(scale),
+            &cached.buffer,
+            None,
+            None,
+            None,
+            Kind::Unspecified,
+        ) {
+            out.push(VexelRenderElement::Memory(elem));
+        }
+        push_window_shadow(
+            out,
+            &mut cached.shadows,
+            Rectangle::new(draw_loc, cached.panel_size),
+            true,
+            is_light,
+            shadow_strength,
+            scale,
+        );
     }
-    push_window_shadow(
-        out,
-        Rectangle::new(draw_loc, (panel_w_log, panel_h_log).into()),
-        true,
-        is_light,
-        state.theme.effects.shadow_strength,
-        scale,
-    );
 }
 
 pub fn push_snap_preview_at(
     out: &mut Vec<VexelRenderElement>,
-    state: &VexelState,
+    state: &mut VexelState,
     output: &Output,
     zone: SnapZone,
     origin_offset: Point<i32, Logical>,
@@ -976,13 +1034,26 @@ pub fn push_snap_preview_at(
     );
 
     let accent = color_or(&state.theme.colors.accent, [0.3, 0.55, 0.96, 1.0]);
-    push_border_frame(out, preview, 2, accent, scale);
-    push_solid(out, preview, with_alpha(accent, 0.18), scale);
+    push_border_frame(
+        out,
+        &mut state.snap_preview_buffers.borders,
+        preview,
+        2,
+        accent,
+        scale,
+    );
+    push_solid_cached(
+        out,
+        &mut state.snap_preview_buffers.fill,
+        preview,
+        with_alpha(accent, 0.18),
+        scale,
+    );
 }
 
 pub fn push_snap_preview(
     out: &mut Vec<VexelRenderElement>,
-    state: &VexelState,
+    state: &mut VexelState,
     output: &Output,
     zone: SnapZone,
     scale: Scale<f64>,
@@ -993,14 +1064,19 @@ pub fn push_snap_preview(
 
 pub fn push_monitor_seam(
     out: &mut Vec<VexelRenderElement>,
-    state: &VexelState,
+    state: &mut VexelState,
+    seam_idx: usize,
     x: i32,
     height: i32,
     scale: Scale<f64>,
 ) {
     let col = color_or(&state.theme.colors.border_active, [0.3, 0.55, 0.96, 1.0]);
-    push_solid(
+    if state.seam_buffers.len() <= seam_idx {
+        state.seam_buffers.resize_with(seam_idx + 1, SolidColorBuffer::default);
+    }
+    push_solid_cached(
         out,
+        &mut state.seam_buffers[seam_idx],
         Rectangle::new((x - 1, 0).into(), (2, height.max(1)).into()),
         with_alpha(col, 0.45),
         scale,

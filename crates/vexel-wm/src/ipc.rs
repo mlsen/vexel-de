@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
 
 use smithay::reexports::calloop::{
     generic::Generic, Interest, LoopHandle, Mode, PostAction,
@@ -47,6 +48,9 @@ pub fn register_ipc_server(loop_handle: &LoopHandle<'static, VexelState>) -> Res
 
 fn handle_ipc_client(stream: UnixStream, state: &mut VexelState) {
     let _ = stream.set_nonblocking(false);
+    // Short bounded timeouts ensure a stalled/slow IPC client can never freeze the compositor loop
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(20)));
     let mut writer = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
@@ -60,6 +64,7 @@ fn handle_ipc_client(stream: UnixStream, state: &mut VexelState) {
         let line = match line {
             Ok(l) if !l.trim().is_empty() => l,
             Ok(_) => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
             Err(e) => {
                 warn!(error = %e, "IPC read error");
                 break;

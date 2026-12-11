@@ -498,7 +498,7 @@ impl LockApp {
             phys_w as i32,
             phys_h as i32,
             stride,
-            wl_shm::Format::Argb8888,
+            wl_shm::Format::Xrgb8888,
         ) {
             canvas.write_wl_shm_argb8888(shm_slice);
             let wl_surf = surf_slot.layer.wl_surface();

@@ -430,7 +430,7 @@ impl ViewApp {
             phys_w as i32,
             phys_h as i32,
             stride,
-            wl_shm::Format::Argb8888,
+            wl_shm::Format::Xrgb8888,
         ) else {
             warn!("failed to allocate wl_shm buffer for vexel-view");
             return;

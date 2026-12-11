@@ -38,6 +38,11 @@ cosmic-text = "0.12"
 vexel-protocol = { path = "crates/vexel-protocol" }
 vexel-ui = { path = "crates/vexel-ui" }
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 # Keep our own app crates instant-compiling in dev, while running CPU rasterizers at full AVX2 speed!
 [profile.dev.package.vexel-ui]
 opt-level = 3

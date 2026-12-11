@@ -15,11 +15,13 @@
     graphics = true;
     diskSize = 8192;
     resolution = { x = 2560; y = 1440; };
-    # Use VirtIO-VGA at crisp 2560x1440 with SDL (1:1 pixels, no GTK HiDPI double-zoom, live resize!)
+    # Use VirtIO-VGA-GL (VirGL host-GPU 3D acceleration!) at crisp 2560x1440 with SDL
+    # + VirtIO-PCI tablet for lower pointer latency & higher polling rate than usb-tablet.
     qemu.options = [
       "-vga none"
-      "-device virtio-vga,xres=2560,yres=1440"
-      "-display sdl,show-cursor=off"
+      "-device virtio-vga-gl,xres=2560,yres=1440"
+      "-display sdl,gl=on,show-cursor=off"
+      "-device virtio-tablet-pci"
     ];
   };
 

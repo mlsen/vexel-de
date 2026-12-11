@@ -175,6 +175,7 @@ struct ShellApp {
 
     text_engine: TextEngine,
     last_ipc_poll: Instant,
+    last_theme_poll: Instant,
     last_stats_poll: Instant,
     last_toast_tick: Instant,
 }
@@ -940,14 +941,16 @@ impl ShellApp {
         }
     }
 
-    fn sync_from_wm(&mut self) {
+    fn sync_windows_from_wm(&mut self) {
         if let Some(windows) = ipc_client::list_windows() {
-            if serde_json::to_string(&windows).ok() != serde_json::to_string(&self.all_windows).ok() {
+            if windows != self.all_windows {
                 self.all_windows = windows;
                 self.apply_window_filters();
             }
         }
+    }
 
+    fn sync_theme_from_wm(&mut self) {
         if let Some(theme) = ipc_client::get_theme() {
             let new_h = theme.geometry.taskbar_height.max(32);
             let old_key = (
@@ -989,6 +992,15 @@ impl ShellApp {
                 self.rebuild_pinned_entries();
                 self.refresh_window_icons();
             }
+        }
+    }
+
+    fn sync_from_wm(&mut self) {
+        self.sync_windows_from_wm();
+
+        if self.last_theme_poll.elapsed() >= Duration::from_secs(5) {
+            self.last_theme_poll = Instant::now();
+            self.sync_theme_from_wm();
         }
 
         let (t, d) = local_clock_strings();
@@ -2383,6 +2395,14 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                         app.hide_tooltip();
                     } else if trimmed == "reload_config" {
                         app.reload_pinned_apps();
+                        app.sync_theme_from_wm();
+                        app.last_theme_poll = Instant::now();
+                    } else if trimmed == "theme_changed" {
+                        app.sync_theme_from_wm();
+                        app.last_theme_poll = Instant::now();
+                    } else if trimmed == "windows_changed" {
+                        app.sync_windows_from_wm();
+                        app.last_ipc_poll = Instant::now();
                     } else if let Some(rest) = trimmed.strip_prefix("desktop_menu ") {
                         let mut parts = rest.split_whitespace();
                         if let (Some(xs), Some(ys)) = (parts.next(), parts.next()) {
@@ -2477,6 +2497,7 @@ fn main() {
         exit: false,
         text_engine: TextEngine::new(),
         last_ipc_poll: Instant::now() - Duration::from_secs(1),
+        last_theme_poll: Instant::now() - Duration::from_secs(10),
         last_stats_poll: Instant::now() - Duration::from_secs(2),
         last_toast_tick: Instant::now(),
     };
@@ -2511,7 +2532,7 @@ fn main() {
         app.drain_notifications(&qh);
         app.drain_system_status(&qh);
 
-        if app.last_ipc_poll.elapsed() >= Duration::from_millis(180) {
+        if app.last_ipc_poll.elapsed() >= Duration::from_millis(750) {
             app.last_ipc_poll = Instant::now();
             app.sync_from_wm();
         }
@@ -2527,11 +2548,7 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             }];
-            if let Some((_, sym, utf8)) = app.key_repeater.poll() {
-            app.apply_overlay_key(sym, utf8.as_deref(), &qh);
-        }
-
-        if let Some(ref listener) = ctrl_socket {
+            if let Some(ref listener) = ctrl_socket {
                 fds.push(libc::pollfd {
                     fd: listener.as_raw_fd(),
                     events: libc::POLLIN,
@@ -2545,7 +2562,7 @@ fn main() {
                     revents: 0,
                 });
             }
-            let idle_ms = if app.toast_stack.is_some() || app.popup_menu.is_some() { 80 } else { 180 };
+            let idle_ms = if app.toast_stack.is_some() || app.popup_menu.is_some() { 100 } else { 400 };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {

@@ -465,6 +465,7 @@ impl XdgShellHandler for VexelState {
         let key = surface.wl_surface().id().protocol_id();
         self.window_meta.remove(&key);
         self.title_cache.remove(&key);
+        self.chrome_cache.remove(&key);
         let window = self
             .space
             .elements()
@@ -482,6 +483,8 @@ impl XdgShellHandler for VexelState {
         if let Some(top) = top {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             self.focus_window(&top, serial);
+        } else {
+            self.notify_shell("windows_changed");
         }
     }
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use smithay::{
-    backend::renderer::element::memory::MemoryRenderBuffer,
+    backend::renderer::element::{memory::MemoryRenderBuffer, solid::SolidColorBuffer},
     desktop::{layer_map_for_output, PopupManager, Space, Window, WindowSurfaceType},
     input::{Seat, SeatState},
     output::Output,
@@ -109,6 +109,39 @@ pub struct TitlebarTextCache {
     pub buffer: MemoryRenderBuffer,
 }
 
+/// Persistent `SolidColorBuffer` pool per window so Smithay's `OutputDamageTracker` sees
+/// stable element `Id`s and `CommitCounter`s across frames (preventing full-window damage
+/// on every cursor move or idle frame!).
+#[derive(Default)]
+pub struct WindowChromeBuffers {
+    pub borders: [SolidColorBuffer; 4],
+    pub shadows: [SolidColorBuffer; 4],
+}
+
+#[derive(Default)]
+pub struct SnapPreviewBuffers {
+    pub borders: [SolidColorBuffer; 4],
+    pub fill: SolidColorBuffer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AltTabCacheKey {
+    pub selected: usize,
+    pub hold_logo: bool,
+    pub theme_id: String,
+    pub out_w: i32,
+    pub out_h: i32,
+    pub multi_output: bool,
+    pub entries: Vec<(u64, String, String, bool, String)>,
+}
+
+pub struct AltTabCache {
+    pub key: AltTabCacheKey,
+    pub buffer: MemoryRenderBuffer,
+    pub panel_size: Size<i32, Logical>,
+    pub shadows: [SolidColorBuffer; 4],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WallpaperCacheKey {
     pub width: i32,
@@ -161,6 +194,10 @@ pub struct VexelState {
 
     pub text_engine: TextEngine,
     pub title_cache: HashMap<u32, TitlebarTextCache>,
+    pub chrome_cache: HashMap<u32, WindowChromeBuffers>,
+    pub alt_tab_cache: Option<AltTabCache>,
+    pub snap_preview_buffers: SnapPreviewBuffers,
+    pub seam_buffers: Vec<SolidColorBuffer>,
     pub wallpaper_cache: HashMap<WallpaperCacheKey, MemoryRenderBuffer>,
 
     /// Active Aero-Snap preview target `(output_name, zone)`.
@@ -248,6 +285,10 @@ impl VexelState {
             apply_host_theme_sync,
             text_engine: TextEngine::new(),
             title_cache: HashMap::new(),
+            chrome_cache: HashMap::new(),
+            alt_tab_cache: None,
+            snap_preview_buffers: SnapPreviewBuffers::default(),
+            seam_buffers: Vec::new(),
             wallpaper_cache: HashMap::new(),
             snap_preview: None,
             last_titlebar_click: None,
@@ -354,6 +395,7 @@ impl VexelState {
         self.theme.typography.ui_scale = clamped;
         self.config.ui_scale = Some(clamped);
         self.title_cache.clear();
+        self.alt_tab_cache = None;
 
         let scale_f64 = clamped as f64;
         for output in self.outputs.clone() {
@@ -381,6 +423,7 @@ impl VexelState {
                 });
             }
         }
+        self.notify_shell("theme_changed");
     }
 
     pub fn apply_single_output_scale(&mut self, name: &str, scale: f32) -> bool {
@@ -406,6 +449,7 @@ impl VexelState {
         }
         self.relayout_outputs();
         self.title_cache.clear();
+        self.alt_tab_cache = None;
         for window in self.space.elements() {
             if self.output_for_window(window).as_ref().map(|o| o.name()) == Some(name.to_string()) {
                 if let Some(toplevel) = window.toplevel() {
@@ -632,6 +676,7 @@ impl VexelState {
             }
         }
         self.refresh_toplevel_activation();
+        self.notify_shell("windows_changed");
     }
 
     pub fn open_or_step_alt_tab(&mut self, reverse: bool, hold_logo: bool) {
@@ -696,6 +741,7 @@ impl VexelState {
     }
 
     pub fn commit_alt_tab(&mut self, serial: Serial) {
+        self.alt_tab_cache = None;
         if let Some(at) = self.alt_tab.take() {
             if let Some(entry) = at.entries.get(at.selected) {
                 if let Some(win) = self.find_window_by_id(entry.id) {
@@ -707,6 +753,7 @@ impl VexelState {
     }
 
     pub fn cancel_alt_tab(&mut self) {
+        self.alt_tab_cache = None;
         if self.alt_tab.take().is_some() {
             self.mark_dirty();
         }
@@ -952,6 +999,7 @@ impl VexelState {
         } else if let Some(kb) = self.seat.get_keyboard() {
             kb.set_focus(self, None, serial);
             self.refresh_toplevel_activation();
+            self.notify_shell("windows_changed");
         }
     }
 
@@ -966,6 +1014,7 @@ impl VexelState {
                 kb.set_focus(self, None, serial);
             }
             self.refresh_toplevel_activation();
+            self.notify_shell("windows_changed");
         } else {
             for meta in self.window_meta.values_mut() {
                 meta.minimized = false;
@@ -1062,6 +1111,7 @@ impl VexelState {
     pub fn notify_shell(&self, cmd: &str) {
         let sock = vexel_protocol::ipc::default_shell_socket_path();
         if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = stream.set_nonblocking(true);
             let _ = writeln!(stream, "{cmd}");
             let _ = stream.flush();
         } else {
@@ -1111,7 +1161,9 @@ impl VexelState {
         let display_name = theme.meta.name.clone();
         self.theme = theme;
         self.title_cache.clear();
+        self.alt_tab_cache = None;
         self.spawn_theme_sync();
+        self.notify_shell("theme_changed");
         Ok(display_name)
     }
 

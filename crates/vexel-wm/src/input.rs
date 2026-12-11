@@ -475,6 +475,9 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                         window,
                         edges,
                         initial_rect: Rectangle::new(loc, size),
+                        last_sent_size: size,
+                        pending_size: size,
+                        last_configure: Instant::now() - Duration::from_millis(16),
                     };
                     pointer.set_grab(state, grab, serial, Focus::Clear);
                     return;

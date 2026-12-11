@@ -79,8 +79,8 @@ pub fn collect_output_elements(
 
     push_layers_at(&mut elements, renderer, output, Layer::Overlay, (0, 0).into(), scale);
 
-    if let Some((ref target_out, zone)) = state.snap_preview {
-        if target_out == &output.name() {
+    if let Some((target_out, zone)) = state.snap_preview.clone() {
+        if target_out == output.name() {
             push_snap_preview(&mut elements, state, output, zone, scale);
         }
     }
@@ -149,8 +149,8 @@ fn collect_nested_canvas_elements(
     }
 
     // 2. Live Aero-Snap preview on its target monitor
-    if let Some((ref target_name, zone)) = state.snap_preview {
-        if let Some(target_out) = state.output_by_name(target_name) {
+    if let Some((target_name, zone)) = state.snap_preview.clone() {
+        if let Some(target_out) = state.output_by_name(&target_name) {
             push_snap_preview_at(&mut elements, state, &target_out, zone, (0, 0).into(), scale);
         }
     }
@@ -195,9 +195,9 @@ fn collect_nested_canvas_elements(
 
     // 5. Visual monitor boundary seam when simulating 2+ outputs
     if outputs.len() > 1 {
-        for out in outputs.iter().skip(1) {
+        for (seam_idx, out) in outputs.iter().skip(1).enumerate() {
             let geo = state.output_geometry_or_default(Some(out));
-            push_monitor_seam(&mut elements, state, geo.loc.x, geo.size.h, scale);
+            push_monitor_seam(&mut elements, state, seam_idx, geo.loc.x, geo.size.h, scale);
         }
     }
 

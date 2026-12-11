@@ -23,7 +23,7 @@ use smithay::{
             utils::CommitCounter,
         },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
-        udev,
+        udev::{self, UdevBackend, UdevEvent},
     },
     desktop::layer_map_for_output,
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
@@ -61,9 +61,31 @@ struct DrmOutputSurface {
     bg_commit: CommitCounter,
     last_damage_gen: u64,
     last_full_redraw: Instant,
+    last_frame_sent_gen: u64,
+    last_frame_sent: Instant,
     last_mode_poll: Instant,
     waiting_vblank: bool,
     last_queue: Instant,
+}
+
+fn send_output_frames(state: &VexelState, output: &Output, elapsed: Duration) {
+    state.space.elements().for_each(|window| {
+        window.send_frame(
+            output,
+            elapsed,
+            Some(Duration::ZERO),
+            |_, _| Some(output.clone()),
+        );
+    });
+    let map = layer_map_for_output(output);
+    for layer in map.layers() {
+        layer.send_frame(
+            output,
+            elapsed,
+            Some(Duration::ZERO),
+            |_, _| Some(output.clone()),
+        );
+    }
 }
 
 fn parse_preferred_mode_env() -> Option<(u16, u16)> {
@@ -169,7 +191,8 @@ pub fn run_drm_backend(
         .map(|d| d.name().to_string_lossy().into_owned())
         .unwrap_or_else(|_| "unknown".to_string());
     let is_virtual_drm = is_virtual_drm_driver(&driver_name);
-    let no_hw_cursors = is_virtual_drm
+    let force_hw_cursors = std::env::var("VEXEL_HW_CURSORS").as_deref() == Ok("1");
+    let no_hw_cursors = (!force_hw_cursors && is_virtual_drm)
         || std::env::var("WLR_NO_HARDWARE_CURSORS").as_deref() == Ok("1")
         || std::env::var("VEXEL_NO_HW_CURSORS").as_deref() == Ok("1");
     let force_full_redraw = needs_full_redraw_driver(&driver_name)
@@ -231,6 +254,28 @@ pub fn run_drm_backend(
             }
         })
         .map_err(|e| format!("failed to register session notifier: {e}"))?;
+
+    // Listen for DRM udev hotplug events (e.g. QEMU live window resize) instead of
+    // synchronously force-probing DRM connectors every 350ms in the render loop.
+    let hotplug_pending = Rc::new(Cell::new(false));
+    let mut udev_hotplug_active = false;
+    match UdevBackend::new(&seat_name) {
+        Ok(udev_backend) => {
+            let hp_cb = hotplug_pending.clone();
+            if let Err(err) = loop_handle.insert_source(udev_backend, move |event, _, _| {
+                if matches!(event, UdevEvent::Changed { .. }) {
+                    hp_cb.set(true);
+                }
+            }) {
+                warn!(error = %err, "failed to register udev hotplug source");
+            } else {
+                udev_hotplug_active = true;
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "failed to initialize UdevBackend for DRM hotplug");
+        }
+    }
 
     // Scan connected monitors and build one DrmCompositor + Output per monitor
     let res_handles = drm
@@ -380,6 +425,8 @@ pub fn run_drm_backend(
             bg_commit: CommitCounter::default(),
             last_damage_gen: 0,
             last_full_redraw: Instant::now(),
+            last_frame_sent_gen: 0,
+            last_frame_sent: Instant::now(),
             last_mode_poll: Instant::now(),
             waiting_vblank: false,
             last_queue: Instant::now(),
@@ -433,7 +480,8 @@ pub fn run_drm_backend(
             let _ = state.display_handle.flush_clients();
         }
 
-        // Process VBlank completions right after draining DRM events
+        // Process VBlank completions right after draining DRM events and pace client frame callbacks to VBlank!
+        let elapsed_now = state.start_time.elapsed();
         {
             let mut done = vblank_done.borrow_mut();
             for s in &mut surfaces {
@@ -442,6 +490,9 @@ pub fn run_drm_backend(
                         warn!(output = %s.output.name(), error = %err, "frame_submitted failed");
                     }
                     s.waiting_vblank = false;
+                    send_output_frames(state, &s.output, elapsed_now);
+                    s.last_frame_sent_gen = state.damage_generation;
+                    s.last_frame_sent = Instant::now();
                 }
             }
         }
@@ -456,11 +507,13 @@ pub fn run_drm_backend(
             }
         }
 
-        // Dynamic live mode resize for virtual GPUs (e.g. maximizing/resizing QEMU window!)
-        if is_virtual_drm {
+        // Dynamic live mode resize for virtual GPUs (driven by udev DRM hotplug events;
+        // falls back to a gentle 2s check only if UdevBackend is unavailable).
+        let check_hotplug = hotplug_pending.replace(false);
+        if is_virtual_drm && (check_hotplug || !udev_hotplug_active) {
             let mut layout_changed = false;
             for s in &mut surfaces {
-                if s.last_mode_poll.elapsed() < Duration::from_millis(350) {
+                if !check_hotplug && s.last_mode_poll.elapsed() < Duration::from_secs(2) {
                     continue;
                 }
                 s.last_mode_poll = Instant::now();
@@ -526,6 +579,9 @@ pub fn run_drm_backend(
                 // Safety fallback for virtual GPUs that occasionally drop a VBlank IRQ
                 let _ = s.compositor.frame_submitted();
                 s.waiting_vblank = false;
+                send_output_frames(state, &s.output, elapsed);
+                s.last_frame_sent_gen = state.damage_generation;
+                s.last_frame_sent = Instant::now();
             }
 
             let out_geo = state.output_geometry_or_default(Some(&s.output));
@@ -602,33 +658,25 @@ pub fn run_drm_backend(
                         }
                         if let Err(err) = s.compositor.queue_frame(()) {
                             warn!(output = %s.output.name(), error = %err, "queue_frame failed");
+                            send_output_frames(state, &s.output, elapsed);
+                            s.last_frame_sent_gen = state.damage_generation;
+                            s.last_frame_sent = Instant::now();
                         } else {
                             s.waiting_vblank = true;
                             s.last_queue = Instant::now();
                         }
+                    } else if state.damage_generation != s.last_frame_sent_gen
+                        && s.last_frame_sent.elapsed() >= Duration::from_millis(16)
+                    {
+                        // Client committed a bare frame callback without buffer damage
+                        send_output_frames(state, &s.output, elapsed);
+                        s.last_frame_sent_gen = state.damage_generation;
+                        s.last_frame_sent = Instant::now();
                     }
                 }
                 Err(err) => {
                     error!(output = %s.output.name(), error = %err, "DRM render_frame failed");
                 }
-            }
-
-            state.space.elements().for_each(|window| {
-                window.send_frame(
-                    &s.output,
-                    elapsed,
-                    Some(Duration::ZERO),
-                    |_, _| Some(s.output.clone()),
-                );
-            });
-            let map = layer_map_for_output(&s.output);
-            for layer in map.layers() {
-                layer.send_frame(
-                    &s.output,
-                    elapsed,
-                    Some(Duration::ZERO),
-                    |_, _| Some(s.output.clone()),
-                );
             }
         }
 
@@ -637,7 +685,20 @@ pub fn run_drm_backend(
         state.popups.cleanup();
 
         let _ = state.display_handle.flush_clients();
-        if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(6)), state) {
+        // All inputs, DRM VBlanks, Wayland clients, IPC & udev wake calloop immediately (0ms).
+        // Use a longer idle sleep when no VBlank is in flight to eliminate idle CPU wakeups.
+        let any_waiting_vblank = surfaces.iter().any(|s| s.waiting_vblank);
+        let any_pending_frame = surfaces
+            .iter()
+            .any(|s| state.damage_generation != s.last_frame_sent_gen);
+        let sleep_ms = if any_waiting_vblank {
+            8
+        } else if any_pending_frame {
+            12
+        } else {
+            50
+        };
+        if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(sleep_ms)), state) {
             error!(error = %err, "calloop dispatch error");
             break;
         }
