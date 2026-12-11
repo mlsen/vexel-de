@@ -40,6 +40,7 @@ pub enum TaskbarHit {
     TrayBtn(usize),
     LayoutBtn,
     QuickSettingsBtn,
+    ClockBtn,
     ShowDesktop,
 }
 
@@ -58,6 +59,7 @@ pub struct TaskbarState {
     pub start_open: bool,
     pub launcher_open: bool,
     pub quick_settings_open: bool,
+    pub calendar_open: bool,
     pub volume_pct: u8,
     pub muted: bool,
     pub net_online: bool,
@@ -90,6 +92,7 @@ impl TaskbarState {
             start_open: false,
             launcher_open: false,
             quick_settings_open: false,
+            calendar_open: false,
             volume_pct: 65,
             muted: false,
             net_online: true,
@@ -182,23 +185,57 @@ impl TaskbarState {
         canvas.fill_rect(sliver_rect.x as f32, 4.0, 1.0, (h - 8).max(4) as f32, border);
         self.hit_zones.push((sliver_rect, TaskbarHit::ShowDesktop));
 
-        // Clock (HH:MM + DD.MM.YYYY)
-        let clock_w = (88.0 * s).round() as i32;
+        // Clock (HH:MM + DD.MM.YYYY) — clickable pill that opens the interactive Calendar Popup!
+        let clock_w = (92.0 * s).round() as i32;
         let clock_x = sliver_rect.x - gap - clock_w;
+        let clock_rect = HitRect {
+            x: clock_x,
+            y: item_y,
+            w: clock_w,
+            h: item_h,
+        };
+        if self.calendar_open {
+            canvas.fill_rounded_rect(
+                clock_rect.x as f32,
+                clock_rect.y as f32,
+                clock_rect.w as f32,
+                clock_rect.h as f32,
+                radius,
+                accent_soft,
+            );
+            canvas.stroke_rounded_rect(
+                clock_rect.x as f32,
+                clock_rect.y as f32,
+                clock_rect.w as f32,
+                clock_rect.h as f32,
+                radius,
+                (1.0 * s).max(1.0),
+                accent,
+            );
+        } else if self.hovered == Some(TaskbarHit::ClockBtn) {
+            canvas.fill_rounded_rect(
+                clock_rect.x as f32,
+                clock_rect.y as f32,
+                clock_rect.w as f32,
+                clock_rect.h as f32,
+                radius,
+                hover_col,
+            );
+        }
         let half_h = (h - 2) / 2;
         text.draw_text(
             canvas,
             &self.clock_time,
             clock_x,
             2,
-            clock_w - 4,
+            clock_w - (6.0 * s).round() as i32,
             half_h + 1,
             TextStyle {
                 font_family: Some(&mono_font),
                 monospace: true,
                 size: mono_size,
                 bold: true,
-                color: text_pri,
+                color: if self.calendar_open { accent } else { text_pri },
                 align: TextAlign::Right,
             },
         );
@@ -207,7 +244,7 @@ impl TaskbarState {
             &self.clock_date,
             clock_x,
             2 + half_h - 1,
-            clock_w - 4,
+            clock_w - (6.0 * s).round() as i32,
             half_h,
             TextStyle {
                 font_family: Some(&mono_font),
@@ -218,6 +255,7 @@ impl TaskbarState {
                 align: TextAlign::Right,
             },
         );
+        self.hit_zones.push((clock_rect, TaskbarHit::ClockBtn));
 
         let sep_r_x = clock_x - gap;
         canvas.fill_rect(sep_r_x as f32, (item_y + 4) as f32, 1.0, (item_h - 8).max(6) as f32, border);

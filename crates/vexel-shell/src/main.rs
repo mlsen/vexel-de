@@ -1,5 +1,6 @@
 mod apps;
 mod calc;
+mod calendar;
 mod ipc_client;
 mod notifications;
 mod osd;
@@ -53,6 +54,7 @@ use wayland_client::{
 };
 
 use crate::apps::{find_app_for_id, scan_desktop_apps, DesktopApp};
+use crate::calendar::{CalendarHit, CalendarState, CAL_HEIGHT, CAL_WIDTH};
 use crate::notifications::{
     start_notification_daemon, NotificationDaemonHandle, NotificationEvent, NotificationStore,
     Urgency,
@@ -101,6 +103,16 @@ struct ActiveQuickSettings {
     configured: bool,
     dirty: bool,
     state: QuickSettingsState,
+}
+
+struct ActiveCalendar {
+    layer: LayerSurface,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    configured: bool,
+    dirty: bool,
+    state: CalendarState,
 }
 
 struct ActiveToastStack {
@@ -168,6 +180,8 @@ struct ShellApp {
     overlay: Option<ActiveOverlay>,
     /// On-Demand Quick Settings & Notification Center Flyout (bottom-right)
     quick_settings: Option<ActiveQuickSettings>,
+    /// On-Demand Interactive Calendar Popup (anchored to Taskbar Clock)
+    calendar: Option<ActiveCalendar>,
     /// Floating Desktop Notification Toasts (top-right, auto-created/destroyed on demand)
     toast_stack: Option<ActiveToastStack>,
     /// On-Demand Context Menu (SNI DBusMenu, Taskbar Right-Click, Desktop Right-Click)
@@ -245,6 +259,7 @@ impl ShellApp {
         tb.dnd = self.notifications.dnd;
         tb.notification_count = self.notifications.items.len();
         tb.quick_settings_open = self.quick_settings.is_some();
+        tb.calendar_open = self.calendar.is_some();
         tb.tray_items = self.tray_items.clone();
         tb.pinned_apps = self.pinned_apps.clone();
 
@@ -475,6 +490,7 @@ impl ShellApp {
         }
         self.close_overlay();
         self.close_quick_settings();
+        self.close_calendar();
         self.sync_from_wm();
 
         let state = OverlayState::new(kind, &self.apps, &self.all_windows);
@@ -545,6 +561,7 @@ impl ShellApp {
         qh: &QueueHandle<Self>,
     ) {
         self.close_popup_menu();
+        self.close_calendar();
         self.hide_tooltip();
         if self.quick_settings.is_some() {
             self.close_quick_settings();
@@ -597,6 +614,63 @@ impl ShellApp {
         }
     }
 
+    fn open_or_toggle_calendar(
+        &mut self,
+        target_output: Option<&wl_output::WlOutput>,
+        qh: &QueueHandle<Self>,
+    ) {
+        self.close_popup_menu();
+        self.hide_tooltip();
+        if self.calendar.is_some() {
+            self.close_calendar();
+            return;
+        }
+        self.close_overlay();
+        self.close_quick_settings();
+
+        let bar_h = self.theme.geometry.taskbar_height.max(32);
+        let surface = self.compositor_state.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some("vexel-calendar"),
+            target_output,
+        );
+        layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
+        layer.set_margin(0, 10, (bar_h as i32) + 8, 0);
+        layer.set_size(CAL_WIDTH, CAL_HEIGHT);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.commit();
+
+        let pool = SlotPool::new((CAL_WIDTH * CAL_HEIGHT * 4 * 4) as usize, &self.shm)
+            .expect("failed to allocate calendar wl_shm pool");
+
+        self.calendar = Some(ActiveCalendar {
+            layer,
+            pool,
+            width: CAL_WIDTH,
+            height: CAL_HEIGHT,
+            configured: false,
+            dirty: true,
+            state: CalendarState::new_today(),
+        });
+        for bar in &mut self.bars {
+            bar.taskbar.calendar_open = true;
+            bar.dirty = true;
+        }
+    }
+
+    fn close_calendar(&mut self) {
+        if self.calendar.take().is_some() {
+            for bar in &mut self.bars {
+                bar.taskbar.calendar_open = false;
+                bar.dirty = true;
+            }
+        }
+    }
+
     fn open_popup_menu(
         &mut self,
         entries: Vec<PopupMenuEntry>,
@@ -607,6 +681,7 @@ impl ShellApp {
     ) {
         self.close_overlay();
         self.close_quick_settings();
+        self.close_calendar();
         self.close_popup_menu();
         self.hide_tooltip();
 
@@ -665,7 +740,12 @@ impl ShellApp {
         target_output: Option<&wl_output::WlOutput>,
         qh: &QueueHandle<Self>,
     ) {
-        if label.trim().is_empty() || self.popup_menu.is_some() || self.overlay.is_some() || self.quick_settings.is_some() {
+        if label.trim().is_empty()
+            || self.popup_menu.is_some()
+            || self.overlay.is_some()
+            || self.quick_settings.is_some()
+            || self.calendar.is_some()
+        {
             self.hide_tooltip();
             return;
         }
@@ -1067,6 +1147,9 @@ impl ShellApp {
                 bar.taskbar.clock_date = d.clone();
                 bar.dirty = true;
             }
+            if let Some(cal) = &mut self.calendar {
+                cal.dirty = true;
+            }
         }
 
         if self.last_stats_poll.elapsed() >= Duration::from_secs(1) {
@@ -1227,6 +1310,53 @@ impl ShellApp {
         }
         surface.commit();
         qs.dirty = false;
+    }
+
+    fn draw_calendar(&mut self, qh: &QueueHandle<Self>) {
+        let Some(cal) = &mut self.calendar else {
+            return;
+        };
+        if !cal.configured || cal.width == 0 || cal.height == 0 {
+            return;
+        }
+
+        let buf_scale: u32 = 2;
+        let phys_w = cal.width * buf_scale;
+        let phys_h = cal.height * buf_scale;
+        let stride = phys_w as i32 * 4;
+
+        let Ok((buffer, shm_canvas)) = cal.pool.create_buffer(
+            phys_w as i32,
+            phys_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) else {
+            warn!("failed to allocate wl_shm buffer for calendar");
+            return;
+        };
+
+        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+            cal.state.render(
+                &mut canvas,
+                &mut self.text_engine,
+                &self.theme,
+                &self.clock_time,
+                &self.clock_date,
+                buf_scale as f32,
+            );
+            canvas.write_wl_shm_argb8888(shm_canvas);
+        }
+
+        let surface = cal.layer.wl_surface();
+        surface.set_buffer_scale(buf_scale as i32);
+        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surface.frame(qh, surface.clone());
+        if let Err(err) = buffer.attach_to(surface) {
+            warn!(error = ?err, "failed to attach calendar buffer");
+            return;
+        }
+        surface.commit();
+        cal.dirty = false;
     }
 
     fn draw_toast_stack(&mut self, qh: &QueueHandle<Self>) {
@@ -1527,6 +1657,9 @@ impl ShellApp {
         if self.quick_settings.as_ref().map(|q| q.dirty).unwrap_or(false) {
             self.draw_quick_settings(qh);
         }
+        if self.calendar.as_ref().map(|c| c.dirty).unwrap_or(false) {
+            self.draw_calendar(qh);
+        }
         if self.toast_stack.as_ref().map(|t| t.dirty).unwrap_or(false) {
             self.draw_toast_stack(qh);
         }
@@ -1667,6 +1800,13 @@ impl LayerShellHandler for ShellApp {
         {
             self.close_quick_settings();
         } else if self
+            .calendar
+            .as_ref()
+            .map(|c| c.layer.wl_surface() == layer.wl_surface())
+            .unwrap_or(false)
+        {
+            self.close_calendar();
+        } else if self
             .toast_stack
             .as_ref()
             .map(|t| t.layer.wl_surface() == layer.wl_surface())
@@ -1747,6 +1887,20 @@ impl LayerShellHandler for ShellApp {
                 qs.configured = true;
                 qs.dirty = true;
                 self.draw_quick_settings(qh);
+                return;
+            }
+        }
+        if let Some(cal) = &mut self.calendar {
+            if layer.wl_surface() == cal.layer.wl_surface() {
+                if configure.new_size.0 > 0 {
+                    cal.width = configure.new_size.0;
+                }
+                if configure.new_size.1 > 0 {
+                    cal.height = configure.new_size.1;
+                }
+                cal.configured = true;
+                cal.dirty = true;
+                self.draw_calendar(qh);
                 return;
             }
         }
@@ -1942,6 +2096,32 @@ impl KeyboardHandler for ShellApp {
             }
             return;
         }
+        if self.calendar.is_some() {
+            match event.keysym {
+                Keysym::Escape => self.close_calendar(),
+                Keysym::Left | Keysym::Page_Up => {
+                    if let Some(cal) = &mut self.calendar {
+                        cal.state.prev_month();
+                        cal.dirty = true;
+                    }
+                }
+                Keysym::Right | Keysym::Page_Down => {
+                    if let Some(cal) = &mut self.calendar {
+                        cal.state.next_month();
+                        cal.dirty = true;
+                    }
+                }
+                Keysym::Home => {
+                    if let Some(cal) = &mut self.calendar {
+                        cal.state.jump_today();
+                        cal.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+            self.draw_dirty(qh);
+            return;
+        }
         if self.overlay.is_none() {
             return;
         }
@@ -2003,6 +2183,64 @@ impl PointerHandler for ShellApp {
         events: &[PointerEvent],
     ) {
         for event in events {
+            let is_cal = self
+                .calendar
+                .as_ref()
+                .map(|c| c.layer.wl_surface() == &event.surface)
+                .unwrap_or(false);
+
+            if is_cal {
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        if let Some(cal) = &mut self.calendar {
+                            let next = cal.state.hit_test(event.position.0, event.position.1);
+                            if next != cal.state.hovered {
+                                cal.state.hovered = next;
+                                cal.dirty = true;
+                            }
+                        }
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if let Some(cal) = &mut self.calendar {
+                            if cal.state.hovered.is_some() {
+                                cal.state.hovered = None;
+                                cal.dirty = true;
+                            }
+                        }
+                    }
+                    PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                        let hit = self
+                            .calendar
+                            .as_ref()
+                            .and_then(|c| c.state.hit_test(event.position.0, event.position.1));
+                        match hit {
+                            Some(CalendarHit::PrevMonth) => {
+                                if let Some(cal) = &mut self.calendar {
+                                    cal.state.prev_month();
+                                    cal.dirty = true;
+                                }
+                            }
+                            Some(CalendarHit::NextMonth) => {
+                                if let Some(cal) = &mut self.calendar {
+                                    cal.state.next_month();
+                                    cal.dirty = true;
+                                }
+                            }
+                            Some(CalendarHit::Today) => {
+                                if let Some(cal) = &mut self.calendar {
+                                    cal.state.jump_today();
+                                    cal.dirty = true;
+                                }
+                            }
+                            Some(CalendarHit::Close) => self.close_calendar(),
+                            None => {}
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             let is_qs = self
                 .quick_settings
                 .as_ref()
@@ -2560,9 +2798,14 @@ impl PointerHandler for ShellApp {
                                 self.close_popup_menu();
                                 self.open_or_toggle_quick_settings(Some(&bar_out), qh);
                             }
+                            (Some(TaskbarHit::ClockBtn), BTN_LEFT) => {
+                                self.close_popup_menu();
+                                self.open_or_toggle_calendar(Some(&bar_out), qh);
+                            }
                             (Some(TaskbarHit::ShowDesktop), BTN_LEFT) => {
                                 self.close_overlay();
                                 self.close_quick_settings();
+                                self.close_calendar();
                                 self.close_popup_menu();
                                 ipc_client::show_desktop();
                                 self.sync_from_wm();
@@ -2570,6 +2813,7 @@ impl PointerHandler for ShellApp {
                             _ => {
                                 self.close_overlay();
                                 self.close_quick_settings();
+                                self.close_calendar();
                                 self.close_popup_menu();
                             }
                         }
@@ -2643,6 +2887,7 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                     } else if trimmed == "close_popups" {
                         app.close_overlay();
                         app.close_quick_settings();
+                        app.close_calendar();
                         app.close_popup_menu();
                         app.hide_tooltip();
                     } else if trimmed == "reload_config" {
@@ -2757,6 +3002,7 @@ fn main() {
             .unwrap_or(4200),
         overlay: None,
         quick_settings: None,
+        calendar: None,
         toast_stack: None,
         popup_menu: None,
         tooltip: None,
