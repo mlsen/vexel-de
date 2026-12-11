@@ -21,6 +21,86 @@ impl Rect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextAction {
+    Open,
+    OpenInNewTab,
+    OpenInEditor,
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+    Rename,
+    CopyPath,
+    Trash,
+    NewFolder,
+    NewFile,
+    OpenTerminal,
+    ToggleHidden,
+    Refresh,
+}
+
+#[derive(Debug, Clone)]
+pub enum ContextMenuEntry {
+    Item {
+        action: ContextAction,
+        label: String,
+        shortcut: &'static str,
+        enabled: bool,
+        danger: bool,
+    },
+    Separator,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub anchor_x: f64,
+    pub anchor_y: f64,
+    pub entries: Vec<ContextMenuEntry>,
+    pub selected: Option<usize>,
+}
+
+impl ContextMenuState {
+    pub fn move_selection(&mut self, delta: isize) {
+        let selectable: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                ContextMenuEntry::Item { enabled: true, .. } => Some(i),
+                _ => None,
+            })
+            .collect();
+        if selectable.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let next = match self.selected.and_then(|s| selectable.iter().position(|&i| i == s)) {
+            Some(pos) => {
+                let len = selectable.len() as isize;
+                let idx = (pos as isize + delta).rem_euclid(len) as usize;
+                selectable[idx]
+            }
+            None => {
+                if delta >= 0 {
+                    selectable[0]
+                } else {
+                    *selectable.last().unwrap()
+                }
+            }
+        };
+        self.selected = Some(next);
+    }
+
+    pub fn selected_action(&self) -> Option<ContextAction> {
+        let idx = self.selected?;
+        match self.entries.get(idx)? {
+            ContextMenuEntry::Item { action, enabled: true, .. } => Some(*action),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiHit {
     SelectTab(usize),
@@ -39,6 +119,7 @@ pub enum UiHit {
     SortBy(usize, SortColumn), // (pane_idx, col)
     PaneRow(usize, usize),     // (pane_idx, entry_idx)
     PaneArea(usize),
+    ContextItem(ContextAction),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +128,7 @@ pub enum InputMode {
     PathEdit,
     Filter,
     NewFolder,
+    NewFile,
     Rename,
 }
 
@@ -64,6 +146,8 @@ pub struct PaneView<'a> {
 
 pub struct FilesRenderer {
     pub hit_zones: Vec<(Rect, UiHit)>,
+    pub ctx_hit_zones: Vec<(Rect, UiHit)>,
+    pub ctx_rect: Option<Rect>,
     pub hovered: Option<UiHit>,
     pub render_scale: f32,
     pub pane_rects: [Option<Rect>; 2],
@@ -74,6 +158,8 @@ impl FilesRenderer {
     pub fn new() -> Self {
         Self {
             hit_zones: Vec::new(),
+            ctx_hit_zones: Vec::new(),
+            ctx_rect: None,
             hovered: None,
             render_scale: 2.0,
             pane_rects: [None, None],
@@ -81,10 +167,38 @@ impl FilesRenderer {
         }
     }
 
+    pub fn clear_context_menu(&mut self) {
+        self.ctx_hit_zones.clear();
+        self.ctx_rect = None;
+        if matches!(self.hovered, Some(UiHit::ContextItem(_))) {
+            self.hovered = None;
+        }
+    }
+
+    pub fn is_inside_context_menu(&self, logical_x: f64, logical_y: f64) -> bool {
+        let Some(r) = self.ctx_rect else {
+            return false;
+        };
+        let s = self.render_scale as f64;
+        r.contains(logical_x * s, logical_y * s)
+    }
+
     pub fn hit_test(&self, logical_x: f64, logical_y: f64) -> Option<UiHit> {
         let s = self.render_scale as f64;
+        let px = logical_x * s;
+        let py = logical_y * s;
+        if let Some(menu_r) = self.ctx_rect {
+            if menu_r.contains(px, py) {
+                for (rect, hit) in &self.ctx_hit_zones {
+                    if rect.contains(px, py) {
+                        return Some(hit.clone());
+                    }
+                }
+                return None;
+            }
+        }
         for (rect, hit) in &self.hit_zones {
-            if rect.contains(logical_x * s, logical_y * s) {
+            if rect.contains(px, py) {
                 return Some(hit.clone());
             }
         }
@@ -123,9 +237,12 @@ impl FilesRenderer {
         status_msg: &str,
         free_space_str: &str,
         clipboard_desc: Option<&str>,
+        context_menu: Option<&ContextMenuState>,
         buf_scale: f32,
     ) {
         self.hit_zones.clear();
+        self.ctx_hit_zones.clear();
+        self.ctx_rect = None;
         self.pane_rects = [None, None];
         self.render_scale = buf_scale;
 
@@ -488,16 +605,20 @@ impl FilesRenderer {
         }
 
         // =====================================================================
-        // 3. OPTIONAL INLINE INPUT BAR (Filter / Rename / New Folder)
+        // 3. OPTIONAL INLINE INPUT BAR (Filter / Rename / New Folder / New File)
         // =====================================================================
         let mut body_y = tb_y + tb_h;
-        if matches!(input_mode, InputMode::Filter | InputMode::NewFolder | InputMode::Rename) {
+        if matches!(
+            input_mode,
+            InputMode::Filter | InputMode::NewFolder | InputMode::NewFile | InputMode::Rename
+        ) {
             let bar_h = (32.0 * s).round() as i32;
             canvas.fill_rect_fast(0, body_y, w, bar_h, bar_bg);
             canvas.fill_rect_fast(0, body_y + bar_h - line_t, w, line_t, accent);
             let prompt = match input_mode {
                 InputMode::Filter => "Filter:",
                 InputMode::NewFolder => "Neuer Ordner:",
+                InputMode::NewFile => "Neue Datei:",
                 InputMode::Rename => "Umbenennen:",
                 _ => "",
             };
@@ -1057,5 +1178,265 @@ impl FilesRenderer {
 
             self.hit_zones.push((pane_rect, UiHit::PaneArea(p_idx)));
         }
+
+        // =====================================================================
+        // 7. FLOATING CONTEXT MENU OVERLAY (2x HiDPI)
+        // =====================================================================
+        if let Some(menu) = context_menu {
+            if !menu.entries.is_empty() {
+                let pad_y = (6.0 * s).round() as i32;
+                let pad_x = (5.0 * s).round() as i32;
+                let item_h = (28.0 * s).round() as i32;
+                let sep_h = (9.0 * s).round() as i32;
+                let menu_w = ((246.0 * s).round() as i32).min(w - (16.0 * s).round() as i32).max(160);
+
+                let content_h: i32 = menu
+                    .entries
+                    .iter()
+                    .map(|e| match e {
+                        ContextMenuEntry::Item { .. } => item_h,
+                        ContextMenuEntry::Separator => sep_h,
+                    })
+                    .sum();
+                let menu_h = (content_h + pad_y * 2).min(h - (16.0 * s).round() as i32);
+
+                let margin = (8.0 * s).round() as i32;
+                let mut mx = (menu.anchor_x * s as f64).round() as i32;
+                let mut my = (menu.anchor_y * s as f64).round() as i32;
+                if mx + menu_w > w - margin {
+                    mx = (mx - menu_w).max(margin);
+                }
+                if my + menu_h > h - margin {
+                    my = (my - menu_h).max(margin);
+                }
+                mx = mx.clamp(margin, (w - menu_w - margin).max(margin));
+                my = my.clamp(margin, (h - menu_h - margin).max(margin));
+
+                let menu_r = Rect {
+                    x: mx,
+                    y: my,
+                    w: menu_w,
+                    h: menu_h,
+                };
+                self.ctx_rect = Some(menu_r);
+
+                let r_menu = (8.0 * s).clamp(6.0, 14.0);
+                // Soft 2-layer drop shadow
+                canvas.fill_rounded_rect(
+                    mx as f32 - 2.0 * s,
+                    my as f32 + 4.0 * s,
+                    menu_w as f32 + 4.0 * s,
+                    menu_h as f32 + 4.0 * s,
+                    r_menu + 2.0 * s,
+                    Color::rgba(0, 0, 0, if is_light { 26 } else { 70 }),
+                );
+                canvas.fill_rounded_rect(
+                    mx as f32,
+                    my as f32 + 2.0 * s,
+                    menu_w as f32,
+                    menu_h as f32 + 2.0 * s,
+                    r_menu,
+                    Color::rgba(0, 0, 0, if is_light { 36 } else { 95 }),
+                );
+
+                // Elevated card surface
+                let menu_bg = if is_light {
+                    Color::rgba(252, 253, 255, 250)
+                } else {
+                    Color::rgba(
+                        surface.r.saturating_add(7),
+                        surface.g.saturating_add(8),
+                        surface.b.saturating_add(11),
+                        248,
+                    )
+                };
+                canvas.fill_rounded_rect(
+                    mx as f32,
+                    my as f32,
+                    menu_w as f32,
+                    menu_h as f32,
+                    r_menu,
+                    menu_bg,
+                );
+                canvas.stroke_rounded_rect(
+                    mx as f32,
+                    my as f32,
+                    menu_w as f32,
+                    menu_h as f32,
+                    r_menu,
+                    line_t as f32,
+                    if is_light {
+                        border
+                    } else {
+                        Color::rgba(
+                            border.r.saturating_add(24),
+                            border.g.saturating_add(28),
+                            border.b.saturating_add(36),
+                            235,
+                        )
+                    },
+                );
+
+                let mut cy = my + pad_y;
+                for (idx, entry) in menu.entries.iter().enumerate() {
+                    match entry {
+                        ContextMenuEntry::Separator => {
+                            let sy = cy + sep_h / 2;
+                            canvas.fill_rect_fast(
+                                mx + (10.0 * s).round() as i32,
+                                sy,
+                                menu_w - (20.0 * s).round() as i32,
+                                line_t,
+                                border.with_alpha(175),
+                            );
+                            cy += sep_h;
+                        }
+                        ContextMenuEntry::Item {
+                            action,
+                            label,
+                            shortcut,
+                            enabled,
+                            danger,
+                        } => {
+                            let item_r = Rect {
+                                x: mx + pad_x,
+                                y: cy,
+                                w: menu_w - pad_x * 2,
+                                h: item_h,
+                            };
+                            let hit = UiHit::ContextItem(*action);
+                            let is_active = *enabled
+                                && (self.hovered == Some(hit.clone())
+                                    || menu.selected == Some(idx));
+
+                            if is_active {
+                                let hl = if *danger {
+                                    err_col.with_alpha(if is_light { 34 } else { 48 })
+                                } else {
+                                    sel_bg
+                                };
+                                canvas.fill_rounded_rect(
+                                    item_r.x as f32,
+                                    item_r.y as f32,
+                                    item_r.w as f32,
+                                    item_r.h as f32,
+                                    r_sm,
+                                    hl,
+                                );
+                            }
+
+                            let lbl_col = if !*enabled {
+                                text_mut.with_alpha(150)
+                            } else if *danger {
+                                err_col
+                            } else {
+                                text_pri
+                            };
+
+                            let sc_w = if shortcut.is_empty() {
+                                0
+                            } else {
+                                (82.0 * s).round() as i32
+                            };
+                            let text_pad = (10.0 * s).round() as i32;
+                            text.draw_text(
+                                canvas,
+                                label,
+                                item_r.x + text_pad,
+                                item_r.y,
+                                (item_r.w - text_pad * 2 - sc_w).max(60),
+                                item_r.h,
+                                TextStyle {
+                                    font_family: Some(&ui_font),
+                                    monospace: false,
+                                    size: (ui_sz * 0.90).max(10.5),
+                                    bold: is_active,
+                                    color: lbl_col,
+                                    align: TextAlign::Left,
+                                },
+                            );
+
+                            if !shortcut.is_empty() {
+                                text.draw_text(
+                                    canvas,
+                                    shortcut,
+                                    item_r.x + item_r.w - text_pad - sc_w,
+                                    item_r.y,
+                                    sc_w,
+                                    item_r.h,
+                                    TextStyle {
+                                        font_family: Some(&mono_font),
+                                        monospace: true,
+                                        size: (mono_sz * 0.84).max(9.0),
+                                        bold: false,
+                                        color: if *enabled {
+                                            text_mut
+                                        } else {
+                                            text_mut.with_alpha(115)
+                                        },
+                                        align: TextAlign::Right,
+                                    },
+                                );
+                            }
+
+                            if *enabled {
+                                self.ctx_hit_zones.push((item_r, hit));
+                            }
+                            cy += item_h;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_menu_selection_skips_separators_and_disabled() {
+        let mut menu = ContextMenuState {
+            anchor_x: 100.0,
+            anchor_y: 100.0,
+            selected: None,
+            entries: vec![
+                ContextMenuEntry::Item {
+                    action: ContextAction::Open,
+                    label: "Öffnen".into(),
+                    shortcut: "Enter",
+                    enabled: true,
+                    danger: false,
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Item {
+                    action: ContextAction::Paste,
+                    label: "Einfügen".into(),
+                    shortcut: "Ctrl+V",
+                    enabled: false,
+                    danger: false,
+                },
+                ContextMenuEntry::Item {
+                    action: ContextAction::Trash,
+                    label: "Papierkorb".into(),
+                    shortcut: "Entf",
+                    enabled: true,
+                    danger: true,
+                },
+            ],
+        };
+
+        menu.move_selection(1);
+        assert_eq!(menu.selected_action(), Some(ContextAction::Open));
+
+        menu.move_selection(1);
+        assert_eq!(menu.selected_action(), Some(ContextAction::Trash));
+
+        menu.move_selection(1);
+        assert_eq!(menu.selected_action(), Some(ContextAction::Open));
+
+        menu.move_selection(-1);
+        assert_eq!(menu.selected_action(), Some(ContextAction::Trash));
     }
 }

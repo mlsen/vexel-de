@@ -510,6 +510,15 @@ pub fn open_with_default_app(path: &Path) {
     let _ = Command::new("xdg-open").arg(path).spawn();
 }
 
+pub fn open_in_editor(path: &Path) -> bool {
+    let resolved = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("vexel-edit")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("vexel-edit"));
+    Command::new(&resolved).arg(path).spawn().is_ok()
+}
+
 pub fn open_terminal_in(dir: &Path) {
     let resolved = env::current_exe()
         .ok()

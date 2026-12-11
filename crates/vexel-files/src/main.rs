@@ -43,12 +43,15 @@ use wayland_client::{
 
 use crate::fs_ops::{
     copy_recursive, discover_sidebar_places, format_size, free_space_bytes, home_dir, move_entry,
-    move_to_trash, open_terminal_in, open_with_default_app, read_directory, unique_dest_path,
-    FileEntry, SidebarPlace, SortColumn,
+    move_to_trash, open_in_editor, open_terminal_in, open_with_default_app, read_directory,
+    unique_dest_path, FileEntry, SidebarPlace, SortColumn,
 };
-use crate::ui::{FilesRenderer, InputMode, PaneView, UiHit};
+use crate::ui::{
+    ContextAction, ContextMenuEntry, ContextMenuState, FilesRenderer, InputMode, PaneView, UiHit,
+};
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 
 #[derive(Debug, Parser)]
 #[command(name = "vexel-files", about = "VEXEL DE Native High-Performance Wayland File Manager")]
@@ -249,6 +252,8 @@ struct FilesApp {
     input_mode: InputMode,
     input_buf: String,
     clipboard: Option<FileClipOp>,
+    context_menu: Option<ContextMenuState>,
+    context_target: Option<PathBuf>,
     status_msg: String,
     status_msg_until: Option<Instant>,
     free_space_str: String,
@@ -452,6 +457,300 @@ impl FilesApp {
         }
     }
 
+    fn select_entry_by_name(&mut self, name: &str) {
+        let vis = self.renderer.visible_rows_per_pane;
+        let pane = self.tab_mut().active_mut();
+        if let Some(idx) = pane.entries.iter().position(|e| e.name == name) {
+            pane.selected = idx;
+            pane.ensure_selected_visible(vis);
+        }
+    }
+
+    fn close_context_menu(&mut self) {
+        if self.context_menu.take().is_some() {
+            self.context_target = None;
+            self.renderer.clear_context_menu();
+            self.dirty = true;
+        }
+    }
+
+    fn open_context_menu(
+        &mut self,
+        pane_idx: usize,
+        row_idx: Option<usize>,
+        logical_x: f64,
+        logical_y: f64,
+    ) {
+        self.close_context_menu();
+        if self.input_mode != InputMode::None {
+            self.input_mode = InputMode::None;
+            self.input_buf.clear();
+        }
+
+        let target_entry = {
+            let tab = self.tab_mut();
+            if pane_idx < 2 && (pane_idx == 0 || tab.dual_pane) {
+                tab.active_pane = pane_idx;
+            }
+            if let Some(r) = row_idx {
+                let pane = tab.active_mut();
+                if r < pane.entries.len() {
+                    pane.selected = r;
+                    pane.entries.get(r).cloned()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        let has_clip = self.clipboard.is_some();
+        let item = |action: ContextAction,
+                    label: &str,
+                    shortcut: &'static str,
+                    enabled: bool,
+                    danger: bool| {
+            ContextMenuEntry::Item {
+                action,
+                label: label.to_string(),
+                shortcut,
+                enabled,
+                danger,
+            }
+        };
+
+        let entries = if let Some(ref entry) = target_entry {
+            self.context_target = Some(entry.path.clone());
+            let mut v = Vec::with_capacity(16);
+            v.push(item(ContextAction::Open, "Öffnen", "Enter", true, false));
+            if entry.is_dir {
+                v.push(item(
+                    ContextAction::OpenInNewTab,
+                    "In neuem Tab öffnen",
+                    "",
+                    true,
+                    false,
+                ));
+            } else {
+                v.push(item(
+                    ContextAction::OpenInEditor,
+                    "In VEXEL Edit öffnen",
+                    "",
+                    true,
+                    false,
+                ));
+            }
+            v.push(ContextMenuEntry::Separator);
+            v.push(item(ContextAction::Copy, "Kopieren", "Ctrl+C", true, false));
+            v.push(item(ContextAction::Cut, "Ausschneiden", "Ctrl+X", true, false));
+            v.push(item(ContextAction::Paste, "Einfügen", "Ctrl+V", has_clip, false));
+            v.push(item(ContextAction::Duplicate, "Duplizieren", "", true, false));
+            v.push(ContextMenuEntry::Separator);
+            v.push(item(ContextAction::Rename, "Umbenennen", "F2", true, false));
+            v.push(item(ContextAction::CopyPath, "Pfad kopieren", "", true, false));
+            v.push(item(
+                ContextAction::Trash,
+                "In den Papierkorb",
+                "Entf",
+                true,
+                true,
+            ));
+            v.push(ContextMenuEntry::Separator);
+            v.push(item(
+                ContextAction::NewFolder,
+                "Neuer Ordner...",
+                "Ctrl+Shift+N",
+                true,
+                false,
+            ));
+            v.push(item(ContextAction::NewFile, "Neue Datei...", "", true, false));
+            v.push(item(
+                ContextAction::OpenTerminal,
+                if entry.is_dir {
+                    "Terminal in Ordner öffnen"
+                } else {
+                    "Terminal hier öffnen"
+                },
+                "F4",
+                true,
+                false,
+            ));
+            v
+        } else {
+            self.context_target = None;
+            let hidden_lbl = if self.show_hidden {
+                "✓ Versteckte Dateien"
+            } else {
+                "Versteckte Dateien"
+            };
+            vec![
+                item(
+                    ContextAction::NewFolder,
+                    "Neuer Ordner...",
+                    "Ctrl+Shift+N",
+                    true,
+                    false,
+                ),
+                item(ContextAction::NewFile, "Neue Datei...", "", true, false),
+                item(ContextAction::Paste, "Einfügen", "Ctrl+V", has_clip, false),
+                ContextMenuEntry::Separator,
+                item(
+                    ContextAction::OpenTerminal,
+                    "Terminal hier öffnen",
+                    "F4",
+                    true,
+                    false,
+                ),
+                item(ContextAction::CopyPath, "Ordnerpfad kopieren", "", true, false),
+                item(ContextAction::ToggleHidden, hidden_lbl, "Ctrl+H", true, false),
+                item(ContextAction::Refresh, "Aktualisieren", "Ctrl+R", true, false),
+            ]
+        };
+
+        self.context_menu = Some(ContextMenuState {
+            anchor_x: logical_x,
+            anchor_y: logical_y,
+            entries,
+            selected: None,
+        });
+        self.refresh_free_space();
+        self.dirty = true;
+    }
+
+    fn duplicate_selected(&mut self) {
+        let Some(entry) = self
+            .tab()
+            .active()
+            .entries
+            .get(self.tab().active().selected)
+            .cloned()
+        else {
+            return;
+        };
+        let dst_dir = self.tab().active().dir.clone();
+        let dst = unique_dest_path(&dst_dir, &entry.name);
+        let new_name = dst
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.name.clone());
+        match copy_recursive(&entry.path, &dst) {
+            Ok(()) => {
+                self.reload_active_tab();
+                self.select_entry_by_name(&new_name);
+                self.set_status(format!("Dupliziert: {new_name}"));
+            }
+            Err(e) => self.set_status(format!("Duplizieren fehlgeschlagen: {e}")),
+        }
+    }
+
+    fn execute_context_action(&mut self, action: ContextAction) {
+        let target = self.context_target.clone();
+        self.close_context_menu();
+
+        match action {
+            ContextAction::Open => self.open_selected_entry(),
+            ContextAction::OpenInNewTab => {
+                let dir = target
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| self.tab().active().dir.clone());
+                self.tabs.push(TabData::new(dir, self.show_hidden));
+                self.active_tab = self.tabs.len() - 1;
+                self.refresh_free_space();
+                self.dirty = true;
+            }
+            ContextAction::OpenInEditor => {
+                if let Some(entry) = self
+                    .tab()
+                    .active()
+                    .entries
+                    .get(self.tab().active().selected)
+                    .cloned()
+                {
+                    if open_in_editor(&entry.path) {
+                        self.set_status(format!("In VEXEL Edit geöffnet: {}", entry.name));
+                    } else {
+                        self.set_status("vexel-edit nicht gefunden");
+                    }
+                }
+            }
+            ContextAction::Copy => {
+                if let Some(e) = self
+                    .tab()
+                    .active()
+                    .entries
+                    .get(self.tab().active().selected)
+                    .cloned()
+                {
+                    self.clipboard = Some(FileClipOp::Copy(e.path));
+                    self.set_status(format!("Kopiert: {}", e.name));
+                }
+            }
+            ContextAction::Cut => {
+                if let Some(e) = self
+                    .tab()
+                    .active()
+                    .entries
+                    .get(self.tab().active().selected)
+                    .cloned()
+                {
+                    self.clipboard = Some(FileClipOp::Cut(e.path));
+                    self.set_status(format!("Ausgeschnitten: {}", e.name));
+                }
+            }
+            ContextAction::Paste => self.paste_clipboard(),
+            ContextAction::Duplicate => self.duplicate_selected(),
+            ContextAction::Rename => {
+                if let Some(name) = self
+                    .tab()
+                    .active()
+                    .entries
+                    .get(self.tab().active().selected)
+                    .map(|e| e.name.clone())
+                {
+                    self.input_mode = InputMode::Rename;
+                    self.input_buf = name;
+                    self.dirty = true;
+                }
+            }
+            ContextAction::CopyPath => {
+                let p = target.unwrap_or_else(|| self.tab().active().dir.clone());
+                let path_str = p.to_string_lossy().into_owned();
+                if set_wm_clipboard_text(&path_str) {
+                    self.set_status(format!("Pfad kopiert: {path_str}"));
+                } else {
+                    self.set_status(format!("Zwischenablage nicht erreichbar: {path_str}"));
+                }
+            }
+            ContextAction::Trash => self.trash_selected(),
+            ContextAction::NewFolder => {
+                self.input_mode = InputMode::NewFolder;
+                self.input_buf.clear();
+                self.dirty = true;
+            }
+            ContextAction::NewFile => {
+                self.input_mode = InputMode::NewFile;
+                self.input_buf.clear();
+                self.dirty = true;
+            }
+            ContextAction::OpenTerminal => {
+                let dir = target
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| self.tab().active().dir.clone());
+                open_terminal_in(&dir);
+                self.set_status(format!("Terminal gestartet in {}", dir.display()));
+            }
+            ContextAction::ToggleHidden => {
+                self.show_hidden = !self.show_hidden;
+                self.reload_active_tab();
+            }
+            ContextAction::Refresh => {
+                self.reload_active_tab();
+                self.set_status("Ansicht aktualisiert");
+            }
+        }
+    }
+
     fn trash_selected(&mut self) {
         let Some(entry) = self.tab().active().entries.get(self.tab().active().selected).cloned() else {
             return;
@@ -494,9 +793,27 @@ impl FilesApp {
                     match fs::create_dir(&dst) {
                         Ok(()) => {
                             self.reload_active_tab();
+                            self.select_entry_by_name(&text);
                             self.set_status(format!("Ordner erstellt: {text}"));
                         }
                         Err(e) => self.set_status(format!("Ordner-Fehler: {e}")),
+                    }
+                }
+            }
+            InputMode::NewFile => {
+                if !text.is_empty() && !text.contains('/') {
+                    let dst = self.tab().active().dir.join(&text);
+                    if dst.exists() {
+                        self.set_status(format!("Existiert bereits: {text}"));
+                    } else {
+                        match fs::File::create(&dst) {
+                            Ok(_) => {
+                                self.reload_active_tab();
+                                self.select_entry_by_name(&text);
+                                self.set_status(format!("Datei erstellt: {text}"));
+                            }
+                            Err(e) => self.set_status(format!("Datei-Fehler: {e}")),
+                        }
                     }
                 }
             }
@@ -507,6 +824,7 @@ impl FilesApp {
                         match fs::rename(&entry.path, &dst) {
                             Ok(()) => {
                                 self.reload_active_tab();
+                                self.select_entry_by_name(&text);
                                 self.set_status(format!("Umbenannt: {} → {text}", entry.name));
                             }
                             Err(e) => self.set_status(format!("Umbenennen-Fehler: {e}")),
@@ -623,6 +941,7 @@ impl FilesApp {
                 &self.status_msg,
                 &self.free_space_str,
                 clip_desc.as_deref(),
+                self.context_menu.as_ref(),
                 buf_scale as f32,
             );
             canvas.write_wl_shm_argb8888(shm_canvas);
@@ -723,7 +1042,62 @@ impl KeyboardHandler for FilesApp {
         let shift = self.modifiers.shift;
         let alt = self.modifiers.alt;
 
-        // Inline input modes (Path / Filter / Rename / NewFolder)
+        // Context menu keyboard navigation
+        if self.context_menu.is_some() {
+            match event.keysym {
+                Keysym::Escape => {
+                    self.close_context_menu();
+                }
+                Keysym::Up => {
+                    if let Some(ref mut menu) = self.context_menu {
+                        menu.move_selection(-1);
+                        self.dirty = true;
+                    }
+                }
+                Keysym::Down => {
+                    if let Some(ref mut menu) = self.context_menu {
+                        menu.move_selection(1);
+                        self.dirty = true;
+                    }
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    let action = self.context_menu.as_ref().and_then(|m| m.selected_action());
+                    if let Some(act) = action {
+                        self.execute_context_action(act);
+                    } else {
+                        self.close_context_menu();
+                    }
+                }
+                _ => {
+                    self.close_context_menu();
+                }
+            }
+            if self.dirty {
+                self.draw(qh);
+            }
+            return;
+        }
+
+        // Open context menu via keyboard (Menu key or Shift+F10)
+        if event.keysym == Keysym::Menu || (shift && event.keysym == Keysym::F10) {
+            let p_idx = self.tab().active_pane;
+            let row_idx = if self.tab().active().entries.is_empty() {
+                None
+            } else {
+                Some(self.tab().active().selected)
+            };
+            let (ax, ay) = if let Some(r) = self.renderer.pane_rects[p_idx] {
+                let s = self.renderer.render_scale.max(1.0) as f64;
+                ((r.x as f64 + r.w as f64 * 0.35) / s, (r.y as f64 + 80.0) / s)
+            } else {
+                (260.0, 140.0)
+            };
+            self.open_context_menu(p_idx, row_idx, ax, ay);
+            self.draw(qh);
+            return;
+        }
+
+        // Inline input modes (Path / Filter / Rename / NewFolder / NewFile)
         if self.input_mode != InputMode::None {
             match event.keysym {
                 Keysym::Escape => {
@@ -958,6 +1332,14 @@ impl PointerHandler for FilesApp {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.last_pointer_pos = event.position;
                     let next = self.renderer.hit_test(event.position.0, event.position.1);
+                    if matches!(next, Some(UiHit::ContextItem(_))) {
+                        if let Some(ref mut menu) = self.context_menu {
+                            if menu.selected.is_some() {
+                                menu.selected = None;
+                                self.dirty = true;
+                            }
+                        }
+                    }
                     if next != self.renderer.hovered {
                         self.renderer.hovered = next;
                         self.dirty = true;
@@ -969,7 +1351,48 @@ impl PointerHandler for FilesApp {
                         self.dirty = true;
                     }
                 }
+                PointerEventKind::Press { button: BTN_RIGHT, .. } => {
+                    self.close_context_menu();
+                    let hit = self.renderer.hit_test(event.position.0, event.position.1);
+                    match hit {
+                        Some(UiHit::PaneRow(p_idx, row_idx)) => {
+                            self.open_context_menu(
+                                p_idx,
+                                Some(row_idx),
+                                event.position.0,
+                                event.position.1,
+                            );
+                        }
+                        Some(UiHit::PaneArea(p_idx)) => {
+                            self.open_context_menu(p_idx, None, event.position.0, event.position.1);
+                        }
+                        _ => {
+                            if let Some(p_idx) =
+                                self.renderer.pane_under(event.position.0, event.position.1)
+                            {
+                                self.open_context_menu(
+                                    p_idx,
+                                    None,
+                                    event.position.0,
+                                    event.position.1,
+                                );
+                            }
+                        }
+                    }
+                }
                 PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                    if self.context_menu.is_some() {
+                        let hit = self.renderer.hit_test(event.position.0, event.position.1);
+                        if let Some(UiHit::ContextItem(action)) = hit {
+                            self.execute_context_action(action);
+                        } else if !self
+                            .renderer
+                            .is_inside_context_menu(event.position.0, event.position.1)
+                        {
+                            self.close_context_menu();
+                        }
+                        continue;
+                    }
                     let hit = self.renderer.hit_test(event.position.0, event.position.1);
                     let show = self.show_hidden;
                     match hit {
@@ -1069,10 +1492,13 @@ impl PointerHandler for FilesApp {
                                 self.dirty = true;
                             }
                         }
-                        None => {}
+                        Some(UiHit::ContextItem(_)) | None => {}
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.context_menu.is_some() {
+                        self.close_context_menu();
+                    }
                     let step = if vertical.discrete != 0 {
                         vertical.discrete * 3
                     } else if vertical.absolute.abs() > 0.1 {
@@ -1126,6 +1552,31 @@ impl ProvidesRegistryState for FilesApp {
         &mut self.registry_state
     }
     registry_handlers![OutputState, SeatState];
+}
+
+fn set_wm_clipboard_text(text: &str) -> bool {
+    let socket = default_socket_path();
+    let Ok(mut stream) = UnixStream::connect(socket) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let req = IpcRequest::new(
+        1,
+        IpcMethod::SetClipboard {
+            text: Some(text.to_string()),
+            png_path: None,
+        },
+    );
+    let Ok(payload) = serde_json::to_string(&req) else {
+        return false;
+    };
+    if writeln!(stream, "{payload}").is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    let _ = BufReader::new(stream).read_line(&mut line);
+    true
 }
 
 fn fetch_theme_from_wm() -> Option<Theme> {
@@ -1222,6 +1673,8 @@ fn main() {
         input_mode: InputMode::None,
         input_buf: String::new(),
         clipboard: None,
+        context_menu: None,
+        context_target: None,
         status_msg: String::new(),
         status_msg_until: None,
         free_space_str: "—".to_string(),
