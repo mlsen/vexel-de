@@ -1,12 +1,16 @@
 use crate::canvas::Canvas;
 use crate::color::Color;
 
-/// Preset wallpaper recipe matching the 3 VEXEL DE Mockup themes (`mockups/styles.css`).
+/// Preset wallpaper recipe matching bundled VEXEL DE themes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WallpaperPreset {
     SlateCarbon,
     FrostedFluent,
     CrispDaylight,
+    CatppuccinLatte,
+    CatppuccinFrappe,
+    CatppuccinMacchiato,
+    CatppuccinMocha,
     Custom,
 }
 
@@ -16,6 +20,10 @@ impl WallpaperPreset {
             "slate-carbon" => Self::SlateCarbon,
             "frosted-fluent" => Self::FrostedFluent,
             "crisp-daylight" => Self::CrispDaylight,
+            "catppuccin-latte" => Self::CatppuccinLatte,
+            "catppuccin-frappe" => Self::CatppuccinFrappe,
+            "catppuccin-macchiato" => Self::CatppuccinMacchiato,
+            "catppuccin-mocha" => Self::CatppuccinMocha,
             _ => Self::Custom,
         }
     }
@@ -145,6 +153,146 @@ pub fn render_theme_wallpaper(
             Some((18.0 * dot_scale.max(1.0)).round() as i32),
             [15.0, 23.0, 42.0, 0.062],
         ),
+        WallpaperPreset::CatppuccinLatte => (
+            [239.0, 241.0, 245.0], // Latte Base #eff1f5
+            [230.0, 233.0, 239.0], // Latte Mantle #e6e9ef
+            [220.0, 224.0, 232.0], // Latte Crust #dce0e8
+            150.0,
+            vec![
+                RadialGlow {
+                    cx: 0.22,
+                    cy: 0.24,
+                    rx: 0.54,
+                    ry: 0.54,
+                    r: 136.0, // Mauve #8839ef
+                    g: 57.0,
+                    b: 239.0,
+                    alpha: 0.11,
+                },
+                RadialGlow {
+                    cx: 0.80,
+                    cy: 0.76,
+                    rx: 0.52,
+                    ry: 0.52,
+                    r: 114.0, // Lavender #7287fd
+                    g: 135.0,
+                    b: 253.0,
+                    alpha: 0.12,
+                },
+            ],
+            Some((20.0 * dot_scale.max(1.0)).round() as i32),
+            [76.0, 79.0, 105.0, 0.055],
+        ),
+        WallpaperPreset::CatppuccinFrappe => (
+            [41.0, 44.0, 60.0], // Frappé Mantle #292c3c
+            [48.0, 52.0, 70.0], // Frappé Base #303446
+            [35.0, 38.0, 52.0], // Frappé Crust #232634
+            152.0,
+            vec![
+                RadialGlow {
+                    cx: 0.22,
+                    cy: 0.22,
+                    rx: 0.56,
+                    ry: 0.56,
+                    r: 202.0, // Mauve #ca9ee6
+                    g: 158.0,
+                    b: 230.0,
+                    alpha: 0.17,
+                },
+                RadialGlow {
+                    cx: 0.80,
+                    cy: 0.78,
+                    rx: 0.54,
+                    ry: 0.54,
+                    r: 133.0, // Sapphire #85c1dc
+                    g: 193.0,
+                    b: 220.0,
+                    alpha: 0.14,
+                },
+            ],
+            Some((22.0 * dot_scale.max(1.0)).round() as i32),
+            [198.0, 208.0, 245.0, 0.04],
+        ),
+        WallpaperPreset::CatppuccinMacchiato => (
+            [30.0, 32.0, 48.0], // Macchiato Mantle #1e2030
+            [36.0, 39.0, 58.0], // Macchiato Base #24273a
+            [24.0, 25.0, 38.0], // Macchiato Crust #181926
+            150.0,
+            vec![
+                RadialGlow {
+                    cx: 0.24,
+                    cy: 0.20,
+                    rx: 0.55,
+                    ry: 0.55,
+                    r: 198.0, // Mauve #c6a0f6
+                    g: 160.0,
+                    b: 246.0,
+                    alpha: 0.19,
+                },
+                RadialGlow {
+                    cx: 0.80,
+                    cy: 0.76,
+                    rx: 0.54,
+                    ry: 0.54,
+                    r: 125.0, // Sapphire #7dc4e4
+                    g: 196.0,
+                    b: 228.0,
+                    alpha: 0.15,
+                },
+                RadialGlow {
+                    cx: 0.72,
+                    cy: 0.24,
+                    rx: 0.42,
+                    ry: 0.42,
+                    r: 245.0, // Pink #f5bde6
+                    g: 189.0,
+                    b: 230.0,
+                    alpha: 0.08,
+                },
+            ],
+            Some((22.0 * dot_scale.max(1.0)).round() as i32),
+            [202.0, 211.0, 245.0, 0.04],
+        ),
+        WallpaperPreset::CatppuccinMocha => (
+            [24.0, 24.0, 37.0], // Mocha Mantle #181825
+            [30.0, 30.0, 46.0], // Mocha Base #1e1e2e
+            [17.0, 17.0, 27.0], // Mocha Crust #11111b
+            150.0,
+            vec![
+                RadialGlow {
+                    cx: 0.22,
+                    cy: 0.20,
+                    rx: 0.56,
+                    ry: 0.56,
+                    r: 203.0, // Mauve #cba6f7
+                    g: 166.0,
+                    b: 247.0,
+                    alpha: 0.21,
+                },
+                RadialGlow {
+                    cx: 0.82,
+                    cy: 0.78,
+                    rx: 0.54,
+                    ry: 0.54,
+                    r: 116.0, // Sapphire #74c7ec
+                    g: 199.0,
+                    b: 236.0,
+                    alpha: 0.15,
+                },
+                RadialGlow {
+                    cx: 0.74,
+                    cy: 0.22,
+                    rx: 0.44,
+                    ry: 0.44,
+                    r: 245.0, // Pink #f5c2e7
+                    g: 194.0,
+                    b: 231.0,
+                    alpha: 0.09,
+                },
+            ],
+            Some((22.0 * dot_scale.max(1.0)).round() as i32),
+            [205.0, 214.0, 244.0, 0.04],
+        ),
         WallpaperPreset::Custom => (
             [
                 fallback_bg.r as f32 * 0.92,
@@ -256,7 +404,15 @@ mod tests {
 
     #[test]
     fn renders_all_three_mockup_wallpapers() {
-        for id in ["slate-carbon", "frosted-fluent", "crisp-daylight"] {
+        for id in [
+            "slate-carbon",
+            "frosted-fluent",
+            "crisp-daylight",
+            "catppuccin-latte",
+            "catppuccin-frappe",
+            "catppuccin-macchiato",
+            "catppuccin-mocha",
+        ] {
             let c = render_theme_wallpaper(128, 72, id, Color::BLACK, Color::WHITE, 1.0)
                 .expect("wallpaper canvas");
             assert_eq!(c.width(), 128);

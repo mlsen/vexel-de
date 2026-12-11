@@ -52,10 +52,10 @@ impl OverlayState {
             ("Slate Carbon".into(), "Dark".into(), OverlayAction::SetTheme("slate-carbon".into())),
             ("Frosted Fluent".into(), "Blur".into(), OverlayAction::SetTheme("frosted-fluent".into())),
             ("Crisp Daylight".into(), "Light".into(), OverlayAction::SetTheme("crisp-daylight".into())),
-            ("Scale 100%".into(), "1.0x".into(), OverlayAction::SetScale(1.0)),
-            ("Scale 125%".into(), "1.25x".into(), OverlayAction::SetScale(1.25)),
-            ("Scale 140%".into(), "1.4x".into(), OverlayAction::SetScale(1.4)),
-            ("Scale 160%".into(), "1.6x".into(), OverlayAction::SetScale(1.6)),
+            ("Catppuccin Latte".into(), "Light".into(), OverlayAction::SetTheme("catppuccin-latte".into())),
+            ("Catppuccin Frappé".into(), "Dark".into(), OverlayAction::SetTheme("catppuccin-frappe".into())),
+            ("Catppuccin Macchiato".into(), "Dark".into(), OverlayAction::SetTheme("catppuccin-macchiato".into())),
+            ("Catppuccin Mocha".into(), "Dark".into(), OverlayAction::SetTheme("catppuccin-mocha".into())),
             ("Desktop anzeigen".into(), "WM".into(), OverlayAction::ShowDesktop),
             ("Einstellungen".into(), "Super+I".into(), OverlayAction::Spawn("vexel-settings".into())),
             ("Bildschirm sperren".into(), "Super+L".into(), OverlayAction::Spawn("vexel-lock".into())),
@@ -81,7 +81,7 @@ impl OverlayState {
     pub fn logical_size(&self) -> (u32, u32) {
         match self.kind {
             OverlayKind::Launcher => (580, 390),
-            OverlayKind::StartMenu => (450, 360),
+            OverlayKind::StartMenu => (468, 412),
         }
     }
 
@@ -127,6 +127,38 @@ impl OverlayState {
                     tag: "CMD",
                     is_calc: false,
                     action: OverlayAction::SetTheme("crisp-daylight".into()),
+                },
+                OverlayItem {
+                    badge: "CL".into(),
+                    title: "> Theme: Catppuccin Latte".into(),
+                    subtitle: "Soothing Pastel Light".into(),
+                    tag: "CMD",
+                    is_calc: false,
+                    action: OverlayAction::SetTheme("catppuccin-latte".into()),
+                },
+                OverlayItem {
+                    badge: "CF".into(),
+                    title: "> Theme: Catppuccin Frappé".into(),
+                    subtitle: "Soothing Pastel Dark (Frappé)".into(),
+                    tag: "CMD",
+                    is_calc: false,
+                    action: OverlayAction::SetTheme("catppuccin-frappe".into()),
+                },
+                OverlayItem {
+                    badge: "CM".into(),
+                    title: "> Theme: Catppuccin Macchiato".into(),
+                    subtitle: "Soothing Pastel Dark (Macchiato)".into(),
+                    tag: "CMD",
+                    is_calc: false,
+                    action: OverlayAction::SetTheme("catppuccin-macchiato".into()),
+                },
+                OverlayItem {
+                    badge: "MO".into(),
+                    title: "> Theme: Catppuccin Mocha".into(),
+                    subtitle: "Soothing Pastel Dark (Mocha)".into(),
+                    tag: "CMD",
+                    is_calc: false,
+                    action: OverlayAction::SetTheme("catppuccin-mocha".into()),
                 },
                 OverlayItem {
                     badge: "SC".into(),
@@ -858,8 +890,8 @@ impl OverlayState {
             self.hit_items.push((rect, idx));
         }
 
-        // Right column: Quick Theme / Scale / System links
-        let link_h = (25.0 * s).round() as i32;
+        // Right column: Quick Theme / System links
+        let link_h = (23.0 * s).round() as i32;
         for (idx, (label, tag, _)) in self.right_items.iter().enumerate() {
             let ry = start_y + (idx as i32) * (link_h + (2.0 * s) as i32);
             if ry + link_h > foot_y - 2 {

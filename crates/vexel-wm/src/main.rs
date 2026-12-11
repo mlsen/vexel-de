@@ -45,7 +45,7 @@ struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
 
-    /// Override theme name (e.g. slate-carbon, frosted-fluent, crisp-daylight)
+    /// Override theme name (e.g. slate-carbon, frosted-fluent, crisp-daylight, catppuccin-mocha)
     #[arg(long)]
     theme: Option<String>,
 

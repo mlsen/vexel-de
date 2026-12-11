@@ -51,7 +51,7 @@ enum Command {
 enum ThemeAction {
     /// Print active theme tokens as JSON
     Get,
-    /// Switch active theme (slate-carbon, frosted-fluent, crisp-daylight)
+    /// Switch active theme (slate-carbon, frosted-fluent, crisp-daylight, catppuccin-latte, catppuccin-frappe, catppuccin-macchiato, catppuccin-mocha)
     Set { name: String },
     /// Sync active VEXEL theme to GTK3/4, Qt5/6 (qt5ct/qt6ct), and xdg-desktop-portal
     Sync {

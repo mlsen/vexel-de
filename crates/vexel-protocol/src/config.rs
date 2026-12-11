@@ -203,6 +203,21 @@ impl Default for VexelConfig {
                     action: BindAction::SetTheme("crisp-daylight".into()),
                 },
                 Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "4".into(),
+                    action: BindAction::SetTheme("catppuccin-mocha".into()),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "5".into(),
+                    action: BindAction::SetTheme("catppuccin-macchiato".into()),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "6".into(),
+                    action: BindAction::SetTheme("catppuccin-frappe".into()),
+                },
+                Keybind {
                     mods: Modifiers { super_key: true, shift: true, ..Default::default() },
                     key: "r".into(),
                     action: BindAction::Reload,

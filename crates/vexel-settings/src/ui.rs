@@ -565,22 +565,27 @@ impl SettingsRenderer {
             },
         );
 
-        // Theme Visual Preview Cards (3 columns)
-        let cards_y = y + 54.0 * s;
-        let gap = 12.0 * s;
-        let card_w = ((w - gap * 2.0) / 3.0).max(140.0);
-        let card_h = 152.0 * s;
+        // Theme Visual Preview Cards (responsive multi-row grid: 4 columns)
+        let cards_y = y + 50.0 * s;
+        let gap = 10.0 * s;
+        let cols: usize = if st.themes.len() > 3 { 4 } else { st.themes.len().max(1) };
+        let card_w = ((w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(116.0);
+        let card_h = 118.0 * s;
+        let rows = st.themes.len().div_ceil(cols).max(1);
 
         for (i, choice) in st.themes.iter().enumerate() {
-            let cx = x + i as f32 * (card_w + gap);
+            let col = i % cols;
+            let row = i / cols;
+            let cx = x + col as f32 * (card_w + gap);
+            let cy = cards_y + row as f32 * (card_h + gap);
             let active = st.config.theme == choice.id || st.theme.meta.id == choice.id;
             let hit = SettingsHit::SelectTheme(i);
             let hovered = st.hovered == Some(&hit);
 
-            canvas.fill_rounded_rect(cx, cards_y, card_w, card_h, 9.0 * s, c_surface);
+            canvas.fill_rounded_rect(cx, cy, card_w, card_h, 9.0 * s, c_surface);
             canvas.stroke_rounded_rect(
                 cx,
-                cards_y,
+                cy,
                 card_w,
                 card_h,
                 9.0 * s,
@@ -595,10 +600,10 @@ impl SettingsRenderer {
             );
 
             // Mini desktop mockup inside card
-            let px = cx + 10.0 * s;
-            let py = cards_y + 10.0 * s;
-            let pw = card_w - 20.0 * s;
-            let ph = 84.0 * s;
+            let px = cx + 8.0 * s;
+            let py = cy + 8.0 * s;
+            let pw = card_w - 16.0 * s;
+            let ph = 62.0 * s;
             let t_bg = Color::from_hex_or(&choice.theme.colors.bg, Color::rgba(20, 22, 28, 255));
             let t_surf =
                 Color::from_hex_or(&choice.theme.colors.surface, Color::rgba(30, 34, 44, 255));
@@ -625,34 +630,34 @@ impl SettingsRenderer {
                 canvas.fill_rounded_rect(px, py, pw, ph, 6.0 * s, t_bg);
             }
             // Mini window
-            let wx = px + 14.0 * s;
-            let wy = py + 10.0 * s;
-            let ww = pw - 28.0 * s;
-            let wh = ph - 28.0 * s;
+            let wx = px + 10.0 * s;
+            let wy = py + 8.0 * s;
+            let ww = pw - 20.0 * s;
+            let wh = ph - 22.0 * s;
             canvas.fill_rounded_rect(wx, wy, ww, wh, 4.0 * s, t_surf);
-            canvas.fill_rounded_rect(wx, wy, ww, 13.0 * s, 3.0 * s, t_tb);
-            canvas.fill_rounded_rect(wx + 6.0 * s, wy + 20.0 * s, ww * 0.45, 5.0 * s, 2.0 * s, t_acc);
+            canvas.fill_rounded_rect(wx, wy, ww, 10.0 * s, 3.0 * s, t_tb);
+            canvas.fill_rounded_rect(wx + 5.0 * s, wy + 15.0 * s, ww * 0.45, 4.0 * s, 2.0 * s, t_acc);
             canvas.fill_rounded_rect(
-                wx + 6.0 * s,
-                wy + 30.0 * s,
+                wx + 5.0 * s,
+                wy + 23.0 * s,
                 ww * 0.72,
-                4.0 * s,
+                3.5 * s,
                 2.0 * s,
                 t_txt.with_alpha(120),
             );
             // Mini bottom taskbar
             canvas.fill_rect_fast(
                 px as i32,
-                (py + ph - 12.0 * s) as i32,
+                (py + ph - 10.0 * s) as i32,
                 pw as i32,
-                (12.0 * s) as i32,
+                (10.0 * s) as i32,
                 t_bar,
             );
             canvas.fill_rounded_rect(
-                px + 5.0 * s,
-                py + ph - 9.0 * s,
-                16.0 * s,
-                6.0 * s,
+                px + 4.0 * s,
+                py + ph - 7.5 * s,
+                14.0 * s,
+                5.0 * s,
                 2.0 * s,
                 t_acc,
             );
@@ -661,13 +666,13 @@ impl SettingsRenderer {
             text.draw_text(
                 canvas,
                 choice.name,
-                (cx + 10.0 * s) as i32,
-                (cards_y + 102.0 * s) as i32,
-                (card_w - 20.0 * s) as i32,
-                (20.0 * s) as i32,
+                (cx + 8.0 * s) as i32,
+                (cy + 75.0 * s) as i32,
+                (card_w - 16.0 * s) as i32,
+                (18.0 * s) as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 13.0 * s,
+                    size: 11.8 * s,
                     bold: true,
                     color: if active { c_accent } else { c_text },
                     align: TextAlign::Left,
@@ -677,24 +682,25 @@ impl SettingsRenderer {
             text.draw_text(
                 canvas,
                 choice.subtitle,
-                (cx + 10.0 * s) as i32,
-                (cards_y + 123.0 * s) as i32,
-                (card_w - 20.0 * s) as i32,
-                (18.0 * s) as i32,
+                (cx + 8.0 * s) as i32,
+                (cy + 94.0 * s) as i32,
+                (card_w - 16.0 * s) as i32,
+                (16.0 * s) as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 10.5 * s,
+                    size: 9.8 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
 
-            self.push_hit(cx, cards_y, card_w, card_h, hit);
+            self.push_hit(cx, cy, card_w, card_h, hit);
         }
 
         // Card 2: Global UI Scaling
-        let scale_y = cards_y + card_h + 16.0 * s;
+        let cards_total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
+        let scale_y = cards_y + cards_total_h + 14.0 * s;
         let scale_h = 104.0 * s;
         canvas.fill_rounded_rect(x, scale_y, w, scale_h, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, scale_y, w, scale_h, 9.0 * s, 1.0, c_border);

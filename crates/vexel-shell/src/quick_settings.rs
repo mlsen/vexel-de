@@ -6,7 +6,7 @@ use crate::system::{NetKind, SystemStatus};
 use crate::taskbar::HitRect;
 
 pub const QS_WIDTH: u32 = 368;
-pub const QS_HEIGHT: u32 = 492;
+pub const QS_HEIGHT: u32 = 528;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuickSettingsHit {
@@ -495,59 +495,74 @@ impl QuickSettingsState {
         }
         y += pill_h + (10.0 * s).round() as i32;
 
-        // 5. Theme Switcher Pills
-        let themes: &[(&'static str, &str)] = &[
-            ("slate-carbon", "Carbon"),
-            ("frosted-fluent", "Fluent"),
-            ("crisp-daylight", "Daylight"),
+        // 5. Theme Switcher Pills (Row 1: VEXEL Classics, Row 2: Catppuccin Flavors)
+        let theme_rows: &[&[(&'static str, &str)]] = &[
+            &[
+                ("slate-carbon", "Carbon"),
+                ("frosted-fluent", "Fluent"),
+                ("crisp-daylight", "Daylight"),
+            ],
+            &[
+                ("catppuccin-latte", "Latte"),
+                ("catppuccin-frappe", "Frappé"),
+                ("catppuccin-macchiato", "Macchiato"),
+                ("catppuccin-mocha", "Mocha"),
+            ],
         ];
-        let th_w = (inner_w - pill_gap * 2) / 3;
-        for (i, &(id, lbl)) in themes.iter().enumerate() {
-            let rect = HitRect {
-                x: pad + (i as i32) * (th_w + pill_gap),
-                y,
-                w: th_w,
-                h: pill_h,
-            };
-            let hit = QuickSettingsHit::SetTheme(id);
-            let active = theme.meta.id == id;
-            let hovered = self.hovered.as_ref() == Some(&hit);
-            let bg_c = if active {
-                accent.with_alpha(48)
-            } else if hovered {
-                hover_bg
+        for (row_idx, row) in theme_rows.iter().enumerate() {
+            let cols = row.len() as i32;
+            let th_w = (inner_w - pill_gap * (cols - 1)) / cols;
+            for (i, &(id, lbl)) in row.iter().enumerate() {
+                let rect = HitRect {
+                    x: pad + (i as i32) * (th_w + pill_gap),
+                    y,
+                    w: th_w,
+                    h: pill_h,
+                };
+                let hit = QuickSettingsHit::SetTheme(id);
+                let active = theme.meta.id == id;
+                let hovered = self.hovered.as_ref() == Some(&hit);
+                let bg_c = if active {
+                    accent.with_alpha(48)
+                } else if hovered {
+                    hover_bg
+                } else {
+                    card
+                };
+                canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r, bg_c);
+                canvas.stroke_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    tile_r,
+                    (1.0 * s).max(1.0),
+                    if active { accent } else { border },
+                );
+                text.draw_text(
+                    canvas,
+                    lbl,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: if cols > 3 { (small_sz * 0.92).max(9.0) } else { small_sz },
+                        bold: active,
+                        color: if active { accent } else { text_pri },
+                        align: TextAlign::Center,
+                    },
+                );
+                self.hit_zones.push((rect, hit));
+            }
+            y += pill_h + if row_idx + 1 < theme_rows.len() {
+                pill_gap
             } else {
-                card
+                (12.0 * s).round() as i32
             };
-            canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r, bg_c);
-            canvas.stroke_rounded_rect(
-                rect.x as f32,
-                rect.y as f32,
-                rect.w as f32,
-                rect.h as f32,
-                tile_r,
-                (1.0 * s).max(1.0),
-                if active { accent } else { border },
-            );
-            text.draw_text(
-                canvas,
-                lbl,
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                TextStyle {
-                    font_family: Some(&ui_font),
-                    monospace: false,
-                    size: small_sz,
-                    bold: active,
-                    color: if active { accent } else { text_pri },
-                    align: TextAlign::Center,
-                },
-            );
-            self.hit_zones.push((rect, hit));
         }
-        y += pill_h + (12.0 * s).round() as i32;
 
         // Divider before Notification Center
         canvas.fill_rect(pad as f32, y as f32, inner_w as f32, (1.0 * s).max(1.0), border);
