@@ -41,7 +41,8 @@ use wayland_client::{
 };
 
 use crate::loader::{
-    decode_image_file, edited_copy_path, scan_folder_images, DecodedImage, ImagePrefetcher,
+    decode_image_file, edited_copy_path, parse_basic_exif, scan_folder_images, DecodedImage,
+    ImagePrefetcher,
 };
 use crate::ui::{ViewHit, ViewRenderer};
 
@@ -88,6 +89,13 @@ struct ViewApp {
     pan_x: f64,
     pan_y: f64,
     auto_fit: bool,
+    crop_mode: bool,
+    crop_rect: Option<(f64, f64, f64, f64)>,
+    crop_dragging: bool,
+    show_info: bool,
+    exif_tags: Vec<(String, String)>,
+    slideshow: bool,
+    slideshow_last: Instant,
 
     status_msg: String,
     status_until: Option<Instant>,
@@ -199,12 +207,17 @@ impl ViewApp {
     fn load_current(&mut self, sync_fallback: bool) {
         self.modified = false;
         self.error_msg = None;
+        self.crop_mode = false;
+        self.crop_rect = None;
+        self.crop_dragging = false;
         let Some(path) = self.images.get(self.index).cloned() else {
             self.current_img = None;
+            self.exif_tags.clear();
             self.loading = false;
             self.dirty = true;
             return;
         };
+        self.exif_tags = parse_basic_exif(&path);
 
         if let Some(cached) = self.prefetcher.get_cached(&path) {
             self.current_img = Some((*cached).clone());
@@ -273,6 +286,61 @@ impl ViewApp {
         }
         if self.dirty {
             self.draw(qh);
+        }
+    }
+
+    fn screen_to_img_coords(&self, logical_x: f64, logical_y: f64) -> Option<(f64, f64)> {
+        let img = self.current_img.as_ref()?;
+        let vp = ViewRenderer::viewport_rect_for(
+            (self.width * BUF_SCALE) as i32,
+            (self.height * BUF_SCALE) as i32,
+            BUF_SCALE as f32,
+        );
+        let px = logical_x * BUF_SCALE as f64 - vp.x as f64;
+        let py = logical_y * BUF_SCALE as f64 - vp.y as f64;
+        let ix = ((px - self.pan_x) / self.zoom.max(0.02)).clamp(0.0, img.width as f64);
+        let iy = ((py - self.pan_y) / self.zoom.max(0.02)).clamp(0.0, img.height as f64);
+        Some((ix, iy))
+    }
+
+    fn apply_crop(&mut self) {
+        let Some((x0, y0, x1, y1)) = self.crop_rect.take() else {
+            self.crop_mode = false;
+            self.dirty = true;
+            return;
+        };
+        let cx = x0.min(x1).round().max(0.0) as u32;
+        let cy = y0.min(y1).round().max(0.0) as u32;
+        let cw = (x1 - x0).abs().round() as u32;
+        let ch = (y1 - y0).abs().round() as u32;
+        if cw < 4 || ch < 4 {
+            self.set_status("Auswahl zu klein zum Zuschneiden (mind. 4×4 px)");
+            return;
+        }
+        let cropped = self
+            .current_img
+            .as_mut()
+            .map(|img| img.crop(cx, cy, cw, ch))
+            .unwrap_or(false);
+        if cropped {
+            self.modified = true;
+            self.crop_mode = false;
+            self.fit_to_window();
+            self.set_status(format!("Zugeschnitten auf {cw} × {ch} px (Ctrl+S zum Speichern)"));
+        }
+    }
+
+    fn toggle_slideshow(&mut self) {
+        if self.images.len() <= 1 {
+            self.set_status("Diashow benötigt mind. 2 Bilder im Ordner");
+            return;
+        }
+        self.slideshow = !self.slideshow;
+        self.slideshow_last = Instant::now();
+        if self.slideshow {
+            self.set_status("Diashow gestartet (3.5s Intervall · F5/Esc = Stopp)");
+        } else {
+            self.set_status("Diashow pausiert");
         }
     }
 
@@ -459,6 +527,11 @@ impl ViewApp {
                 self.zoom,
                 self.pan_x,
                 self.pan_y,
+                self.crop_mode,
+                self.crop_rect,
+                self.show_info,
+                &self.exif_tags,
+                self.slideshow,
                 &self.status_msg,
                 BUF_SCALE as f32,
             );
@@ -603,6 +676,20 @@ impl KeyboardHandler for ViewApp {
             Keysym::l | Keysym::L | Keysym::bracketleft => self.rotate_ccw(),
             Keysym::h | Keysym::H => self.flip_h(),
             Keysym::v | Keysym::V => self.flip_v(),
+            Keysym::c | Keysym::C => {
+                self.crop_mode = !self.crop_mode;
+                self.crop_rect = None;
+                self.crop_dragging = false;
+                self.dirty = true;
+            }
+            Keysym::Return | Keysym::KP_Enter if self.crop_mode => {
+                self.apply_crop();
+            }
+            Keysym::i | Keysym::I => {
+                self.show_info = !self.show_info;
+                self.dirty = true;
+            }
+            Keysym::F5 => self.toggle_slideshow(),
             Keysym::u | Keysym::U => self.reset_edits(),
             Keysym::f | Keysym::F | Keysym::_0 | Keysym::KP_0 => self.fit_to_window(),
             Keysym::_1 | Keysym::KP_1 => self.zoom_to_100(),
@@ -614,7 +701,22 @@ impl KeyboardHandler for ViewApp {
                 let (cx, cy) = (self.width as f64 * 0.5, self.height as f64 * 0.5);
                 self.zoom_at_cursor(1.0 / 1.25, cx, cy);
             }
-            Keysym::Escape => self.exit = true,
+            Keysym::Escape => {
+                if self.crop_mode {
+                    self.crop_mode = false;
+                    self.crop_rect = None;
+                    self.crop_dragging = false;
+                    self.dirty = true;
+                } else if self.slideshow {
+                    self.slideshow = false;
+                    self.set_status("Diashow gestoppt");
+                } else if self.show_info {
+                    self.show_info = false;
+                    self.dirty = true;
+                } else {
+                    self.exit = true;
+                }
+            }
             _ => {}
         }
 
@@ -661,7 +763,15 @@ impl PointerHandler for ViewApp {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_pos = event.position;
-                    if self.dragging {
+                    if self.crop_dragging {
+                        if let (Some((x0, y0, _, _)), Some((ix, iy))) = (
+                            self.crop_rect,
+                            self.screen_to_img_coords(event.position.0, event.position.1),
+                        ) {
+                            self.crop_rect = Some((x0, y0, ix, iy));
+                            self.dirty = true;
+                        }
+                    } else if self.dragging {
                         let dx = (event.position.0 - self.drag_last_pos.0) * BUF_SCALE as f64;
                         let dy = (event.position.1 - self.drag_last_pos.1) * BUF_SCALE as f64;
                         self.drag_last_pos = event.position;
@@ -693,11 +803,33 @@ impl PointerHandler for ViewApp {
                             ViewHit::RotateRight => self.rotate_cw(),
                             ViewHit::FlipH => self.flip_h(),
                             ViewHit::FlipV => self.flip_v(),
+                            ViewHit::ToggleCrop => {
+                                self.crop_mode = !self.crop_mode;
+                                self.crop_rect = None;
+                                self.crop_dragging = false;
+                                self.dirty = true;
+                            }
+                            ViewHit::ToggleInfo => {
+                                self.show_info = !self.show_info;
+                                self.dirty = true;
+                            }
+                            ViewHit::ToggleSlideshow => self.toggle_slideshow(),
                             ViewHit::Fit => self.fit_to_window(),
                             ViewHit::Zoom100 => self.zoom_to_100(),
                             ViewHit::ResetEdits => self.reset_edits(),
                             ViewHit::Save => self.save_overwrite(),
                             ViewHit::SaveCopy => self.save_copy(),
+                        }
+                        continue;
+                    }
+
+                    if self.crop_mode {
+                        if let Some((ix, iy)) =
+                            self.screen_to_img_coords(event.position.0, event.position.1)
+                        {
+                            self.crop_rect = Some((ix, iy, ix, iy));
+                            self.crop_dragging = true;
+                            self.dirty = true;
                         }
                         continue;
                     }
@@ -723,6 +855,7 @@ impl PointerHandler for ViewApp {
                 }
                 PointerEventKind::Release { button: BTN_LEFT, .. } => {
                     self.dragging = false;
+                    self.crop_dragging = false;
                 }
                 PointerEventKind::Axis { vertical, .. } => {
                     // Cursor-anchored smooth mouse-wheel zoom!
@@ -884,6 +1017,13 @@ fn main() {
         pan_x: 0.0,
         pan_y: 0.0,
         auto_fit: true,
+        crop_mode: false,
+        crop_rect: None,
+        crop_dragging: false,
+        show_info: false,
+        exif_tags: Vec::new(),
+        slideshow: false,
+        slideshow_last: Instant::now(),
         status_msg: String::new(),
         status_until: None,
         last_title: "VEXEL View".to_string(),
@@ -923,6 +1063,11 @@ fn main() {
 
         app.drain_prefetcher();
         app.process_key_repeat(&qh);
+
+        if app.slideshow && app.slideshow_last.elapsed() >= Duration::from_millis(3500) {
+            app.slideshow_last = Instant::now();
+            app.step_image(1);
+        }
 
         if let Some(until) = app.status_until {
             if Instant::now() >= until {

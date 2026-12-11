@@ -30,6 +30,9 @@ pub enum ViewHit {
     RotateRight,
     FlipH,
     FlipV,
+    ToggleCrop,
+    ToggleInfo,
+    ToggleSlideshow,
     Fit,
     Zoom100,
     ResetEdits,
@@ -90,6 +93,11 @@ impl ViewRenderer {
         zoom: f64,
         pan_x: f64,
         pan_y: f64,
+        crop_mode: bool,
+        crop_rect: Option<(f64, f64, f64, f64)>,
+        show_info: bool,
+        exif_tags: &[(String, String)],
+        slideshow: bool,
         status_msg: &str,
         buf_scale: f32,
     ) {
@@ -164,6 +172,163 @@ impl ViewRenderer {
                 checker_a,
                 checker_b,
             );
+
+            // Interactive Crop Selection Overlay (in image coords -> screen coords)
+            if crop_mode {
+                if let Some((ix0, iy0, ix1, iy1)) = crop_rect {
+                    let sx0 = (vp.x as f64 + pan_x + ix0.min(ix1) * zoom).round() as f32;
+                    let sy0 = (vp.y as f64 + pan_y + iy0.min(iy1) * zoom).round() as f32;
+                    let sx1 = (vp.x as f64 + pan_x + ix0.max(ix1) * zoom).round() as f32;
+                    let sy1 = (vp.y as f64 + pan_y + iy0.max(iy1) * zoom).round() as f32;
+                    let cw = (sx1 - sx0).max(2.0);
+                    let ch = (sy1 - sy0).max(2.0);
+                    canvas.fill_rect(sx0, sy0, cw, ch, accent.with_alpha(36));
+                    canvas.stroke_rounded_rect(sx0, sy0, cw, ch, 2.0, (2.0 * s).max(2.0), accent);
+
+                    let rw_px = (ix1 - ix0).abs().round() as u32;
+                    let rh_px = (iy1 - iy0).abs().round() as u32;
+                    let dim_lbl = format!("{rw_px} × {rh_px} px  (Enter = Zuschneiden)");
+                    let pill_w = (230.0 * s).min(vp.w as f32 - 20.0);
+                    let pill_h = 24.0 * s;
+                    let px = sx0.clamp(vp.x as f32 + 8.0, (vp.x + vp.w) as f32 - pill_w - 8.0);
+                    let py = (sy0 - pill_h - 6.0 * s).max(vp.y as f32 + 8.0);
+                    canvas.fill_rounded_rect(px, py, pill_w, pill_h, r_sm, bar_bg.with_alpha(232));
+                    canvas.stroke_rounded_rect(px, py, pill_w, pill_h, r_sm, 1.0, accent);
+                    text.draw_text(
+                        canvas,
+                        &dim_lbl,
+                        px as i32,
+                        py as i32,
+                        pill_w as i32,
+                        pill_h as i32,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (small_sz * 0.90).max(9.5),
+                            bold: true,
+                            color: text_pri,
+                            align: TextAlign::Center,
+                        },
+                    );
+                } else {
+                    let hint = "Zuschneiden aktiv: Bereich mit Maus aufziehen · Enter anwenden · Esc abbrechen";
+                    let bw = (480.0 * s).min(vp.w as f32 - 24.0);
+                    let bh = 28.0 * s;
+                    let bx = vp.x as f32 + (vp.w as f32 - bw) * 0.5;
+                    let by = vp.y as f32 + 12.0 * s;
+                    canvas.fill_rounded_rect(bx, by, bw, bh, r_sm, bar_bg.with_alpha(228));
+                    canvas.stroke_rounded_rect(bx, by, bw, bh, r_sm, 1.0, accent);
+                    text.draw_text(
+                        canvas,
+                        hint,
+                        bx as i32,
+                        by as i32,
+                        bw as i32,
+                        bh as i32,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: (small_sz * 0.95).max(10.0),
+                            bold: true,
+                            color: accent,
+                            align: TextAlign::Center,
+                        },
+                    );
+                }
+            }
+
+            // Info / EXIF Metadata HUD Card (top-left of viewport)
+            if show_info {
+                let mut rows: Vec<(String, String)> = vec![
+                    (
+                        "Datei".into(),
+                        img.path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    ),
+                    (
+                        "Auflösung".into(),
+                        format!(
+                            "{} × {} px ({:.2} MP)",
+                            img.width,
+                            img.height,
+                            (img.width as f64 * img.height as f64) / 1_000_000.0
+                        ),
+                    ),
+                    (
+                        "Seitenverh.".into(),
+                        format!("{:.2}:1", img.width as f64 / img.height.max(1) as f64),
+                    ),
+                    (
+                        "Format / Größe".into(),
+                        format!("{}  ·  {}", img.format_label, format_bytes(img.file_size)),
+                    ),
+                ];
+                for (k, v) in exif_tags.iter().take(6) {
+                    rows.push((k.clone(), v.clone()));
+                }
+                let card_w = (320.0 * s).min(vp.w as f32 - 24.0);
+                let row_h = 20.0 * s;
+                let card_h = 34.0 * s + rows.len() as f32 * row_h + 10.0 * s;
+                let cx = vp.x as f32 + 12.0 * s;
+                let cy = vp.y as f32 + 12.0 * s;
+                canvas.fill_rounded_rect(cx, cy, card_w, card_h, 7.0 * s, bar_bg.with_alpha(232));
+                canvas.stroke_rounded_rect(cx, cy, card_w, card_h, 7.0 * s, 1.0, border);
+                text.draw_text(
+                    canvas,
+                    "Bild- & EXIF-Informationen",
+                    (cx + 12.0 * s) as i32,
+                    (cy + 8.0 * s) as i32,
+                    (card_w - 24.0 * s) as i32,
+                    (20.0 * s) as i32,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: (small_sz * 1.04).max(11.0),
+                        bold: true,
+                        color: accent,
+                        align: TextAlign::Left,
+                    },
+                );
+                let mut ry = cy + 32.0 * s;
+                let kw = 104.0 * s;
+                for (k, v) in &rows {
+                    text.draw_text(
+                        canvas,
+                        k,
+                        (cx + 12.0 * s) as i32,
+                        ry as i32,
+                        kw as i32,
+                        row_h as i32,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (small_sz * 0.90).max(9.5),
+                            bold: false,
+                            color: text_mut,
+                            align: TextAlign::Left,
+                        },
+                    );
+                    text.draw_text(
+                        canvas,
+                        v,
+                        (cx + 12.0 * s + kw) as i32,
+                        ry as i32,
+                        (card_w - 24.0 * s - kw).max(40.0) as i32,
+                        row_h as i32,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (small_sz * 0.90).max(9.5),
+                            bold: false,
+                            color: text_pri,
+                            align: TextAlign::Left,
+                        },
+                    );
+                    ry += row_h;
+                }
+            }
         } else {
             let msg = if let Some(err) = error_msg {
                 err
@@ -331,6 +496,10 @@ impl ViewRenderer {
         push_btn(&mut rx, "1:1", ViewHit::Zoom100, false, false, has_img);
         push_btn(&mut rx, "Fit", ViewHit::Fit, false, false, has_img);
         rx -= (4.0 * s).round() as i32;
+        push_btn(&mut rx, if slideshow { "Dia ●" } else { "Dia" }, ViewHit::ToggleSlideshow, slideshow, false, total > 1);
+        push_btn(&mut rx, "Info", ViewHit::ToggleInfo, show_info, false, has_img);
+        push_btn(&mut rx, "Crop", ViewHit::ToggleCrop, crop_mode, false, has_img);
+        rx -= (4.0 * s).round() as i32;
         push_btn(&mut rx, "⇅", ViewHit::FlipV, false, false, has_img);
         push_btn(&mut rx, "⇄", ViewHit::FlipH, false, false, has_img);
         push_btn(&mut rx, "↻ 90°", ViewHit::RotateRight, false, false, has_img);
@@ -390,7 +559,7 @@ impl ViewRenderer {
             "VEXEL View".to_string()
         };
 
-        let right_hint = "←/→ Zappen  ·  Rad Zoom  ·  Drag Pan  ·  R/L Drehen  ·  H/V Spiegeln  ·  Ctrl+S Save";
+        let right_hint = "←/→ Zappen  ·  C Crop  ·  I Info  ·  F5 Diashow  ·  R/L Drehen  ·  Ctrl+S Save";
         let rw = (w as f32 * 0.52).round() as i32;
         text.draw_text(
             canvas,

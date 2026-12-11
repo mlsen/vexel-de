@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use image::{ImageFormat, RgbaImage};
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
+use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, SnapZone, Theme, WindowInfo};
 use vexel_ui::{Canvas, Color};
 
 #[derive(Debug, Clone)]
@@ -26,6 +26,7 @@ pub enum ToolKind {
     Arrow,
     Highlight,
     Freehand,
+    Blur,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +55,13 @@ pub enum Annotation {
     Freehand {
         points: Vec<(f32, f32)>,
         color: Color,
+    },
+    Blur {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        block_size: u32,
     },
 }
 
@@ -125,6 +133,58 @@ pub fn query_wm_theme() -> Option<Theme> {
     reader.read_line(&mut resp_line).ok()?;
     let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
     resp.result.and_then(|v| serde_json::from_value(v).ok())
+}
+
+pub fn query_wm_windows() -> Vec<WindowInfo> {
+    let sock = default_socket_path();
+    let Ok(mut stream) = UnixStream::connect(sock) else {
+        return Vec::new();
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let req = IpcRequest::new(1, IpcMethod::ListWindows);
+    let Ok(line) = serde_json::to_string(&req) else {
+        return Vec::new();
+    };
+    if writeln!(stream, "{line}").is_err() {
+        return Vec::new();
+    }
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    if reader.read_line(&mut resp_line).is_err() {
+        return Vec::new();
+    }
+    let Ok(resp) = serde_json::from_str::<IpcResponse>(&resp_line) else {
+        return Vec::new();
+    };
+    resp.result
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+/// Computes a window-capture selection rectangle in frame coordinates from the focused WM window.
+pub fn focused_window_selection(frame_w: u32, frame_h: u32, windows: &[WindowInfo]) -> (f32, f32, f32, f32) {
+    let fw = frame_w as f32;
+    let fh = frame_h as f32;
+    let bar_h = (fh * 0.045).clamp(32.0, 56.0);
+    let work_h = (fh - bar_h).max(64.0);
+    if let Some(win) = windows.iter().find(|w| w.focused && !w.minimized) {
+        if let Some(snap) = win.snap {
+            return match snap {
+                SnapZone::Left => (0.0, 0.0, fw * 0.5, work_h),
+                SnapZone::Right => (fw * 0.5, 0.0, fw, work_h),
+                SnapZone::Maximize => (0.0, 0.0, fw, work_h),
+                SnapZone::TopLeft => (0.0, 0.0, fw * 0.5, work_h * 0.5),
+                SnapZone::TopRight => (fw * 0.5, 0.0, fw, work_h * 0.5),
+                SnapZone::BottomLeft => (0.0, work_h * 0.5, fw * 0.5, work_h),
+                SnapZone::BottomRight => (fw * 0.5, work_h * 0.5, fw, work_h),
+            };
+        }
+    }
+    // Centered window default frame (80% width, 80% work height)
+    let mx = fw * 0.10;
+    let my = work_h * 0.08;
+    (mx, my, fw - mx, work_h - my)
 }
 
 pub fn spawn_via_wm(cmd: &str) {
@@ -235,7 +295,90 @@ pub fn render_annotations(
                     );
                 }
             }
+            Annotation::Blur {
+                x0,
+                y0,
+                x1,
+                y1,
+                block_size,
+            } => {
+                let rx = ((x0.min(*x1) - ox) * sx).round() as i32;
+                let ry = ((y0.min(*y1) - oy) * sy).round() as i32;
+                let rw = ((x1 - x0).abs() * sx).round() as i32;
+                let rh = ((y1 - y0).abs() * sy).round() as i32;
+                let blk = ((*block_size as f32) * sx.min(sy)).round().max(4.0) as usize;
+                apply_pixelate_rect(canvas, rx, ry, rw, rh, blk);
+            }
         }
+    }
+}
+
+/// Applies true block-mosaic pixelation directly to `canvas` inside `(rx, ry, rw, rh)`.
+pub fn apply_pixelate_rect(
+    canvas: &mut Canvas,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    block_size: usize,
+) {
+    if rw <= 0 || rh <= 0 {
+        return;
+    }
+    let cw = canvas.width() as i32;
+    let ch = canvas.height() as i32;
+    let x0 = rx.clamp(0, cw) as usize;
+    let y0 = ry.clamp(0, ch) as usize;
+    let x1 = (rx + rw).clamp(0, cw) as usize;
+    let y1 = (ry + rh).clamp(0, ch) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let step = block_size.max(2);
+    let stride = cw as usize;
+    let data = canvas.as_rgba_bytes_mut();
+
+    let mut by = y0;
+    while by < y1 {
+        let by_end = (by + step).min(y1);
+        let mut bx = x0;
+        while bx < x1 {
+            let bx_end = (bx + step).min(x1);
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
+            let mut sa = 0u64;
+            let mut cnt = 0u64;
+            for py in by..by_end {
+                let row = py * stride;
+                for px in bx..bx_end {
+                    let off = (row + px) * 4;
+                    sr += data[off] as u64;
+                    sg += data[off + 1] as u64;
+                    sb += data[off + 2] as u64;
+                    sa += data[off + 3] as u64;
+                    cnt += 1;
+                }
+            }
+            if let Some(r) = sr.checked_div(cnt) {
+                let r = r as u8;
+                let g = (sg / cnt) as u8;
+                let b = (sb / cnt) as u8;
+                let a = (sa / cnt) as u8;
+                for py in by..by_end {
+                    let row = py * stride;
+                    for px in bx..bx_end {
+                        let off = (row + px) * 4;
+                        data[off] = r;
+                        data[off + 1] = g;
+                        data[off + 2] = b;
+                        data[off + 3] = a;
+                    }
+                }
+            }
+            bx = bx_end;
+        }
+        by = by_end;
     }
 }
 
@@ -384,14 +527,41 @@ mod tests {
         assert_eq!(frame.width, 16);
         assert_eq!(frame.height, 16);
 
-        let anns = vec![Annotation::Rect {
-            x0: 2.0,
-            y0: 2.0,
-            x1: 12.0,
-            y1: 12.0,
-            color: Color::rgba(239, 68, 68, 255),
-        }];
+        let anns = vec![
+            Annotation::Rect {
+                x0: 2.0,
+                y0: 2.0,
+                x1: 12.0,
+                y1: 12.0,
+                color: Color::rgba(239, 68, 68, 255),
+            },
+            Annotation::Blur {
+                x0: 4.0,
+                y0: 4.0,
+                x1: 10.0,
+                y1: 10.0,
+                block_size: 4,
+            },
+        ];
         let png = encode_cropped_png(&frame, 1, 1, 14, 14, &anns).expect("valid PNG");
         assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+
+        // Verify mosaic pixelation averages alternating black/white pixels inside box and preserves outside
+        let mut canvas = Canvas::new(8, 8).unwrap();
+        let bytes = canvas.as_rgba_bytes_mut();
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let off = (y * 8 + x) * 4;
+                let v = if (x + y) % 2 == 0 { 200 } else { 40 };
+                bytes[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        apply_pixelate_rect(&mut canvas, 0, 0, 4, 4, 4);
+        let out = canvas.as_rgba_bytes();
+        // Inside 4x4 block: averaged (200+40)/2 = 120
+        assert_eq!(out[0], 120);
+        assert_eq!(out[(3 * 8 + 3) * 4], 120);
+        // Outside (7, 7): unchanged (200)
+        assert_eq!(out[(7 * 8 + 7) * 4], 200);
     }
 }

@@ -34,9 +34,9 @@ use wayland_client::{
 };
 
 use crate::capture::{
-    copy_png_to_clipboard, default_screenshot_path, encode_cropped_png, query_wm_theme,
-    render_annotations, request_wm_capture, save_png_file, spawn_via_wm, Annotation, CapturedFrame,
-    ToolKind,
+    copy_png_to_clipboard, default_screenshot_path, encode_cropped_png, focused_window_selection,
+    query_wm_theme, query_wm_windows, render_annotations, request_wm_capture, save_png_file,
+    spawn_via_wm, Annotation, CapturedFrame, ToolKind,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -56,7 +56,9 @@ enum ShotHit {
     Tool(ToolKind),
     Color(usize),
     Undo,
+    WindowCapture,
     FullScreen,
+    DelayedRecapture,
     Copy,
     Save,
     OpenViewer,
@@ -304,7 +306,7 @@ impl ShotApp {
 
         // 4. Floating Snipping Toolbar (top-center)
         let tb_h = 40.0 * s;
-        let tb_w = (760.0 * s).min(w - 24.0 * s);
+        let tb_w = (920.0 * s).min(w - 24.0 * s);
         let tb_x = (w - tb_w) * 0.5;
         let tb_y = 14.0 * s;
 
@@ -321,6 +323,7 @@ impl ShotApp {
             (ToolKind::Arrow, "Pfeil"),
             (ToolKind::Highlight, "Marker"),
             (ToolKind::Freehand, "Stift"),
+            (ToolKind::Blur, "Zensur"),
         ];
         for (kind, lbl) in tools {
             let bw = 58.0 * s;
@@ -391,12 +394,14 @@ impl ShotApp {
 
         // Right-aligned action buttons
         let actions = [
-            (ShotHit::Cancel, "Esc", 42.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::OpenViewer, "View", 48.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::Save, "Speichern", 74.0 * s, c_ok.with_alpha(215), Color::rgba(12, 16, 22, 255)),
-            (ShotHit::Copy, "Kopieren", 68.0 * s, c_accent, c_accent_txt),
-            (ShotHit::FullScreen, "Voll", 42.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::Undo, "Undo", 46.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::Cancel, "Esc", 38.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::OpenViewer, "View", 46.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::Save, "Speichern", 70.0 * s, c_ok.with_alpha(215), Color::rgba(12, 16, 22, 255)),
+            (ShotHit::Copy, "Kopieren", 66.0 * s, c_accent, c_accent_txt),
+            (ShotHit::DelayedRecapture, "3s", 32.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::WindowCapture, "Fenster", 54.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::FullScreen, "Voll", 38.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::Undo, "Undo", 42.0 * s, Color::rgba(0, 0, 0, 60), c_text),
         ];
         let mut rx = tb_x + tb_w - 8.0 * s;
         for (hit, lbl, bw, bg, fg) in actions {
@@ -545,6 +550,19 @@ impl KeyboardHandler for ShotApp {
                 self.tool = ToolKind::Freehand;
                 self.dirty = true;
             }
+            Keysym::b | Keysym::B => {
+                self.tool = ToolKind::Blur;
+                self.dirty = true;
+            }
+            Keysym::w | Keysym::W => {
+                let wins = query_wm_windows();
+                self.selection = Some(focused_window_selection(
+                    self.frame.width,
+                    self.frame.height,
+                    &wins,
+                ));
+                self.dirty = true;
+            }
             Keysym::o | Keysym::O => self.finish_capture(false, true, true),
             _ => {}
         }
@@ -579,7 +597,8 @@ impl PointerHandler for ShotApp {
                             match ann {
                                 Annotation::Rect { x1, y1, .. }
                                 | Annotation::Arrow { x1, y1, .. }
-                                | Annotation::Highlight { x1, y1, .. } => {
+                                | Annotation::Highlight { x1, y1, .. }
+                                | Annotation::Blur { x1, y1, .. } => {
                                     *x1 = fx;
                                     *y1 = fy;
                                 }
@@ -622,6 +641,19 @@ impl PointerHandler for ShotApp {
                                 ));
                                 self.dirty = true;
                             }
+                            ShotHit::WindowCapture => {
+                                let wins = query_wm_windows();
+                                self.selection = Some(focused_window_selection(
+                                    self.frame.width,
+                                    self.frame.height,
+                                    &wins,
+                                ));
+                                self.dirty = true;
+                            }
+                            ShotHit::DelayedRecapture => {
+                                spawn_via_wm("vexel-shot --delay 3");
+                                self.exit = true;
+                            }
                             ShotHit::Copy => self.finish_capture(true, false, false),
                             ShotHit::Save => self.finish_capture(false, true, false),
                             ShotHit::OpenViewer => self.finish_capture(false, true, true),
@@ -648,6 +680,15 @@ impl PointerHandler for ShotApp {
                         }
                         ToolKind::Freehand => {
                             self.active_draw = Some(Annotation::Freehand { points: vec![(fx, fy)], color: col });
+                        }
+                        ToolKind::Blur => {
+                            self.active_draw = Some(Annotation::Blur {
+                                x0: fx,
+                                y0: fy,
+                                x1: fx,
+                                y1: fy,
+                                block_size: 14,
+                            });
                         }
                     }
                 }
@@ -689,7 +730,29 @@ fn main() {
         )
         .init();
 
-    let full_only = std::env::args().any(|a| a == "--full");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let full_only = args.iter().any(|a| a == "--full");
+    let mut delay_secs: u64 = 0;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--delay" {
+            if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                delay_secs = v.min(60);
+            }
+            i += 2;
+        } else if let Some(rest) = args[i].strip_prefix("--delay=") {
+            if let Ok(v) = rest.parse::<u64>() {
+                delay_secs = v.min(60);
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if delay_secs > 0 {
+        info!(delay_secs, "waiting before capturing screenshot");
+        std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+    }
 
     let frame = match request_wm_capture() {
         Ok(f) => f,

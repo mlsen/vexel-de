@@ -1,5 +1,96 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserServiceInfo {
+    pub unit: String,
+    pub load: String,
+    pub active: String,
+    pub sub: String,
+    pub description: String,
+}
+
+pub fn parse_systemctl_units(raw: &str) -> Vec<UserServiceInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim().trim_start_matches(['●', '×', '*']).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(unit) = parts.next() else {
+            continue;
+        };
+        if !unit.ends_with(".service") {
+            continue;
+        }
+        let Some(load) = parts.next() else {
+            continue;
+        };
+        let Some(active) = parts.next() else {
+            continue;
+        };
+        let Some(sub) = parts.next() else {
+            continue;
+        };
+        let description = parts.collect::<Vec<_>>().join(" ");
+        out.push(UserServiceInfo {
+            unit: unit.to_string(),
+            load: load.to_string(),
+            active: active.to_string(),
+            sub: sub.to_string(),
+            description,
+        });
+    }
+    out.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "failed" => 0,
+            "active" => 1,
+            _ => 2,
+        };
+        rank(&a.active).cmp(&rank(&b.active)).then_with(|| a.unit.cmp(&b.unit))
+    });
+    out
+}
+
+pub fn list_user_services() -> Vec<UserServiceInfo> {
+    let Ok(output) = Command::new("systemctl")
+        .args([
+            "--user",
+            "list-units",
+            "--type=service",
+            "--all",
+            "--no-legend",
+            "--no-pager",
+            "--plain",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_systemctl_units(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub fn control_user_service(unit: &str, action: &str) -> Result<(), String> {
+    let out = Command::new("systemctl")
+        .args(["--user", action, unit])
+        .output()
+        .map_err(|e| format!("systemctl Fehler: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("systemctl --user {action} {unit} fehlgeschlagen")
+        } else {
+            stderr
+        })
+    }
+}
 
 const HISTORY_LEN: usize = 60;
 
@@ -445,5 +536,23 @@ mod tests {
         assert!(snap.mem_total_kib > 0);
         assert!(!snap.processes.is_empty());
         assert!(!snap.per_core_pct.is_empty());
+    }
+
+    #[test]
+    fn parses_systemctl_user_service_units() {
+        let sample = "\
+  pipewire.service          loaded active running PipeWire Multimedia Service
+● broken.service            loaded failed failed  Broken Example Daemon
+  xdg-desktop-portal.service loaded inactive dead  Portal Service
+";
+        let svcs = parse_systemctl_units(sample);
+        assert_eq!(svcs.len(), 3);
+        // Sorted failed -> active -> inactive
+        assert_eq!(svcs[0].unit, "broken.service");
+        assert_eq!(svcs[0].active, "failed");
+        assert_eq!(svcs[1].unit, "pipewire.service");
+        assert_eq!(svcs[1].sub, "running");
+        assert_eq!(svcs[1].description, "PipeWire Multimedia Service");
+        assert_eq!(svcs[2].unit, "xdg-desktop-portal.service");
     }
 }

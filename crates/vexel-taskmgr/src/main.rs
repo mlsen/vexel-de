@@ -38,7 +38,10 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::metrics::{send_signal, sort_processes, MetricsSampler, ProcSortCol, SystemSnapshot};
+use crate::metrics::{
+    control_user_service, list_user_services, send_signal, sort_processes, MetricsSampler,
+    ProcSortCol, SystemSnapshot, UserServiceInfo,
+};
 use crate::ui::{RenderState, TaskMgrHit, TaskMgrRenderer, TaskMgrTab};
 
 const BTN_LEFT: u32 = 0x110;
@@ -58,6 +61,7 @@ fn parse_initial_tab() -> TaskMgrTab {
             return match v.to_ascii_lowercase().as_str() {
                 "performance" | "perf" | "leistung" => TaskMgrTab::Performance,
                 "vexel" | "de" | "vexel-de" => TaskMgrTab::VexelDe,
+                "services" | "dienste" | "systemd" => TaskMgrTab::Services,
                 _ => TaskMgrTab::Processes,
             };
         }
@@ -92,6 +96,8 @@ struct TaskMgrApp {
     filter: String,
     filter_focused: bool,
     selected_pid: Option<i32>,
+    services: Vec<UserServiceInfo>,
+    selected_service: Option<usize>,
     scroll_row: usize,
     hovered: Option<TaskMgrHit>,
 
@@ -152,7 +158,51 @@ impl TaskMgrApp {
         self.scroll_row = self.scroll_row.min(max_scroll);
     }
 
+    fn refresh_services(&mut self) {
+        self.services = list_user_services();
+        if self.services.is_empty() {
+            self.selected_service = None;
+        } else if self.selected_service.is_none_or(|i| i >= self.services.len()) {
+            self.selected_service = Some(0);
+        }
+        self.dirty = true;
+    }
+
+    fn control_selected_service(&mut self, action: &str, label: &str) {
+        let Some(idx) = self.selected_service else {
+            self.set_status("Kein Dienst ausgewählt");
+            return;
+        };
+        let Some(unit) = self.services.get(idx).map(|s| s.unit.clone()) else {
+            return;
+        };
+        match control_user_service(&unit, action) {
+            Ok(()) => {
+                self.refresh_services();
+                self.set_status(format!("{unit}: {label} erfolgreich"));
+            }
+            Err(e) => self.set_status(format!("{unit}: {e}")),
+        }
+    }
+
     fn move_selection(&mut self, delta: isize) {
+        if self.tab == TaskMgrTab::Services {
+            if self.services.is_empty() {
+                self.selected_service = None;
+                return;
+            }
+            let cur = self.selected_service.unwrap_or(0) as isize;
+            let next = (cur + delta).clamp(0, self.services.len() as isize - 1) as usize;
+            self.selected_service = Some(next);
+            let vis = self.renderer.visible_rows.max(1);
+            if next < self.scroll_row {
+                self.scroll_row = next;
+            } else if next >= self.scroll_row + vis {
+                self.scroll_row = next + 1 - vis;
+            }
+            self.dirty = true;
+            return;
+        }
         let pids = self.current_list_pids();
         if pids.is_empty() {
             self.selected_pid = None;
@@ -267,7 +317,11 @@ impl TaskMgrApp {
                 self.tab = t;
                 self.filter_focused = false;
                 self.scroll_row = 0;
-                self.clamp_selection_and_scroll();
+                if t == TaskMgrTab::Services {
+                    self.refresh_services();
+                } else {
+                    self.clamp_selection_and_scroll();
+                }
                 self.dirty = true;
             }
             TaskMgrHit::FilterBox => {
@@ -288,6 +342,19 @@ impl TaskMgrApp {
                 self.filter_focused = false;
                 self.selected_pid = Some(pid);
                 self.dirty = true;
+            }
+            TaskMgrHit::SvcRow(idx) => {
+                if idx < self.services.len() {
+                    self.selected_service = Some(idx);
+                    self.dirty = true;
+                }
+            }
+            TaskMgrHit::SvcStart => self.control_selected_service("start", "gestartet"),
+            TaskMgrHit::SvcStop => self.control_selected_service("stop", "gestoppt"),
+            TaskMgrHit::SvcRestart => self.control_selected_service("restart", "neu gestartet"),
+            TaskMgrHit::SvcRefresh => {
+                self.refresh_services();
+                self.set_status(format!("{} User-Dienste geladen", self.services.len()));
             }
         }
     }
@@ -346,6 +413,8 @@ impl TaskMgrApp {
             filter: &self.filter,
             filter_focused: self.filter_focused,
             selected_pid: self.selected_pid,
+            services: &self.services,
+            selected_service: self.selected_service,
             scroll_row: self.scroll_row,
             hovered: self.hovered,
             status_msg: status_now,
@@ -624,14 +693,24 @@ impl KeyboardHandler for TaskMgrApp {
                 self.clamp_selection_and_scroll();
                 self.dirty = true;
             }
+            Keysym::_4 => {
+                self.tab = TaskMgrTab::Services;
+                self.scroll_row = 0;
+                self.refresh_services();
+            }
             Keysym::Tab => {
                 self.tab = match self.tab {
                     TaskMgrTab::Processes => TaskMgrTab::Performance,
                     TaskMgrTab::Performance => TaskMgrTab::VexelDe,
-                    TaskMgrTab::VexelDe => TaskMgrTab::Processes,
+                    TaskMgrTab::VexelDe => TaskMgrTab::Services,
+                    TaskMgrTab::Services => TaskMgrTab::Processes,
                 };
                 self.scroll_row = 0;
-                self.clamp_selection_and_scroll();
+                if self.tab == TaskMgrTab::Services {
+                    self.refresh_services();
+                } else {
+                    self.clamp_selection_and_scroll();
+                }
                 self.dirty = true;
             }
             Keysym::slash => {
@@ -746,7 +825,11 @@ impl PointerHandler for TaskMgrApp {
                         0
                     };
                     if delta != 0 {
-                        let total = self.current_list_pids().len();
+                        let total = if self.tab == TaskMgrTab::Services {
+                            self.services.len()
+                        } else {
+                            self.current_list_pids().len()
+                        };
                         let vis = self.renderer.visible_rows.max(1);
                         let max_scroll = total.saturating_sub(vis);
                         self.scroll_row = (self.scroll_row as isize + delta as isize)
@@ -850,6 +933,12 @@ fn main() {
         filter: String::new(),
         filter_focused: false,
         selected_pid: first_pid,
+        services: if initial_tab == TaskMgrTab::Services {
+            list_user_services()
+        } else {
+            Vec::new()
+        },
+        selected_service: None,
         scroll_row: 0,
         hovered: None,
 

@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use vexel_protocol::Theme;
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
-use crate::metrics::{format_kib, ProcEntry, ProcSortCol, SystemSnapshot};
+use crate::metrics::{format_kib, ProcEntry, ProcSortCol, SystemSnapshot, UserServiceInfo};
 
 pub const TOP_BAR_H: f32 = 42.0;
 pub const TOOLBAR_H: f32 = 38.0;
@@ -16,6 +16,7 @@ pub enum TaskMgrTab {
     Processes,
     Performance,
     VexelDe,
+    Services,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,11 @@ pub enum TaskMgrHit {
     BtnPauseResume,
     SortCol(ProcSortCol),
     ProcRow(i32),
+    SvcRow(usize),
+    SvcStart,
+    SvcStop,
+    SvcRestart,
+    SvcRefresh,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +54,8 @@ pub struct RenderState<'a> {
     pub filter: &'a str,
     pub filter_focused: bool,
     pub selected_pid: Option<i32>,
+    pub services: &'a [UserServiceInfo],
+    pub selected_service: Option<usize>,
     pub scroll_row: usize,
     pub hovered: Option<TaskMgrHit>,
     pub status_msg: &'a str,
@@ -129,6 +137,7 @@ impl TaskMgrRenderer {
             (TaskMgrTab::Processes, "Prozesse"),
             (TaskMgrTab::Performance, "Leistung"),
             (TaskMgrTab::VexelDe, "VEXEL DE"),
+            (TaskMgrTab::Services, "Dienste"),
         ];
 
         let mut tx = 12.0 * s;
@@ -288,6 +297,12 @@ impl TaskMgrRenderer {
                     c_text, c_text_sec, c_muted, c_ok, c_warn, c_err,
                 );
             }
+            TaskMgrTab::Services => {
+                self.render_services_tab(
+                    canvas, text, s, w, body_y, body_h, st, c_bg, c_surface, c_border, c_accent,
+                    c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn, c_err,
+                );
+            }
         }
 
         // 3. Bottom Status Bar
@@ -307,9 +322,10 @@ impl TaskMgrRenderer {
             )
         };
         let hint = match st.tab {
-            TaskMgrTab::Processes => "1-3 Tabs · / Filter · Del Beenden · Shift+Del Kill · P Pause",
-            TaskMgrTab::Performance => "1-3 Tabs · 1s Live-Sampling · Q/Esc Beenden",
-            TaskMgrTab::VexelDe => "1-3 Tabs · Ziel: < 50 MiB Gesamt-PSS · Del Beenden",
+            TaskMgrTab::Processes => "1-4 Tabs · / Filter · Del Beenden · Shift+Del Kill · P Pause",
+            TaskMgrTab::Performance => "1-4 Tabs · 1s Live-Sampling · Q/Esc Beenden",
+            TaskMgrTab::VexelDe => "1-4 Tabs · Ziel: < 50 MiB Gesamt-PSS · Del Beenden",
+            TaskMgrTab::Services => "1-4 Tabs · ↑/↓ Auswählen · Start/Stop/Neustart (systemd --user)",
         };
         let hint_w = text.measure_width(
             hint,
@@ -1581,6 +1597,284 @@ impl TaskMgrRenderer {
             );
 
             self.push_hit(pad, ry, card_w, row_h, TaskMgrHit::ProcRow(proc_e.pid));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_services_tab(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        w: f32,
+        y0: f32,
+        h: f32,
+        st: &RenderState<'_>,
+        c_bg: Color,
+        c_surface: Color,
+        c_border: Color,
+        c_accent: Color,
+        c_accent_txt: Color,
+        c_text: Color,
+        c_text_sec: Color,
+        c_muted: Color,
+        c_ok: Color,
+        c_warn: Color,
+        c_err: Color,
+    ) {
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+
+        let tb_h = (TOOLBAR_H * s).round();
+        canvas.fill_rect_fast(0, y0 as i32, w as i32, tb_h as i32, c_surface);
+        canvas.fill_rect_fast(0, (y0 + tb_h) as i32 - 1, w as i32, 1, c_border);
+
+        let pad = 12.0 * s;
+        let btn_h = 26.0 * s;
+        let btn_y = y0 + (tb_h - btn_h) * 0.5;
+        let mut bx = pad;
+        let has_sel = st.selected_service.is_some_and(|i| i < st.services.len());
+
+        let buttons: [(TaskMgrHit, &str, Color, bool); 4] = [
+            (TaskMgrHit::SvcStart, "Starten", c_ok, has_sel),
+            (TaskMgrHit::SvcStop, "Stoppen", c_err, has_sel),
+            (TaskMgrHit::SvcRestart, "Neustart", c_warn, has_sel),
+            (TaskMgrHit::SvcRefresh, "Aktualisieren", c_accent, true),
+        ];
+        for (hit, lbl, col, enabled) in buttons {
+            let bw = (text.measure_width(
+                lbl,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.0 * s,
+                    bold: true,
+                    ..Default::default()
+                },
+            ) + 24.0 * s)
+                .max(76.0 * s);
+            let hov = st.hovered == Some(hit);
+            let bg = if !enabled {
+                c_bg
+            } else if hov {
+                col.with_alpha(64)
+            } else {
+                col.with_alpha(30)
+            };
+            canvas.fill_rounded_rect(bx, btn_y, bw, btn_h, 6.0 * s, bg);
+            canvas.stroke_rounded_rect(
+                bx,
+                btn_y,
+                bw,
+                btn_h,
+                6.0 * s,
+                1.0,
+                if enabled { col.with_alpha(150) } else { c_border },
+            );
+            text.draw_text(
+                canvas,
+                lbl,
+                bx as i32,
+                btn_y as i32,
+                bw as i32,
+                btn_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.0 * s,
+                    bold: true,
+                    color: if enabled { col } else { c_muted },
+                    align: TextAlign::Center,
+                    ..Default::default()
+                },
+            );
+            if enabled {
+                self.push_hit(bx, btn_y, bw, btn_h, hit);
+            }
+            bx += bw + 8.0 * s;
+        }
+
+        // Right counter
+        let active_cnt = st.services.iter().filter(|u| u.active == "active").count();
+        let failed_cnt = st.services.iter().filter(|u| u.active == "failed").count();
+        let summary = format!(
+            "systemd --user: {} Dienste ({} aktiv, {} fehler)",
+            st.services.len(),
+            active_cnt,
+            failed_cnt
+        );
+        text.draw_text(
+            canvas,
+            &summary,
+            bx as i32,
+            btn_y as i32,
+            (w - bx - pad).max(40.0) as i32,
+            btn_h as i32,
+            TextStyle {
+                font_family: mono_font,
+                monospace: true,
+                size: 11.0 * s,
+                color: c_muted,
+                align: TextAlign::Right,
+                ..Default::default()
+            },
+        );
+
+        // Table Header
+        let hdr_y = y0 + tb_h;
+        let hdr_h = (HEADER_H * s).round();
+        canvas.fill_rect_fast(0, hdr_y as i32, w as i32, hdr_h as i32, c_surface.with_alpha(200));
+        canvas.fill_rect_fast(0, (hdr_y + hdr_h) as i32 - 1, w as i32, 1, c_border);
+
+        let col_unit = (w * 0.34).clamp(180.0 * s, 340.0 * s);
+        let col_active = 86.0 * s;
+        let col_sub = 90.0 * s;
+        let col_desc = (w - pad * 2.0 - col_unit - col_active - col_sub - 24.0 * s).max(80.0 * s);
+
+        let mut hx = pad;
+        for (lbl, cw) in [
+            ("Unit", col_unit),
+            ("Status", col_active),
+            ("Zustand", col_sub),
+            ("Beschreibung", col_desc),
+        ] {
+            text.draw_text(
+                canvas,
+                lbl,
+                hx as i32,
+                hdr_y as i32,
+                cw as i32,
+                hdr_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.5 * s,
+                    bold: true,
+                    color: c_text_sec,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            hx += cw + 8.0 * s;
+        }
+
+        // Scrollable rows
+        let rows_y = hdr_y + hdr_h;
+        let rows_h = (h - tb_h - hdr_h).max(20.0);
+        let row_h = (ROW_H * s).round();
+        let vis = ((rows_h / row_h).floor() as usize).max(1);
+        self.visible_rows = vis;
+
+        if st.services.is_empty() {
+            text.draw_text(
+                canvas,
+                "Keine systemd User-Dienste gefunden (läuft systemd --user?).",
+                pad as i32,
+                (rows_y + 18.0 * s) as i32,
+                (w - pad * 2.0) as i32,
+                (28.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.5 * s,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+
+        let start = st.scroll_row.min(st.services.len().saturating_sub(1));
+        for (i, svc) in st.services.iter().enumerate().skip(start).take(vis) {
+            let ry = rows_y + (i - start) as f32 * row_h;
+            let sel = st.selected_service == Some(i);
+            let hov = st.hovered == Some(TaskMgrHit::SvcRow(i));
+
+            let bg = if sel {
+                c_accent.with_alpha(64)
+            } else if hov {
+                c_surface
+            } else if i % 2 == 1 {
+                c_surface.with_alpha(95)
+            } else {
+                c_bg
+            };
+            canvas.fill_rect_fast(0, ry as i32, w as i32, row_h as i32, bg);
+
+            let mut rx = pad;
+            text.draw_text(
+                canvas,
+                &svc.unit,
+                rx as i32,
+                ry as i32,
+                col_unit as i32,
+                row_h as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 11.5 * s,
+                    bold: sel,
+                    color: if sel { c_accent_txt } else { c_text },
+                    align: TextAlign::Left,
+                },
+            );
+            rx += col_unit + 8.0 * s;
+
+            let st_col = match svc.active.as_str() {
+                "active" => c_ok,
+                "failed" => c_err,
+                "activating" | "reloading" => c_warn,
+                _ => c_muted,
+            };
+            text.draw_text(
+                canvas,
+                &svc.active,
+                rx as i32,
+                ry as i32,
+                col_active as i32,
+                row_h as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 11.5 * s,
+                    bold: true,
+                    color: st_col,
+                    align: TextAlign::Left,
+                },
+            );
+            rx += col_active + 8.0 * s;
+
+            text.draw_text(
+                canvas,
+                &svc.sub,
+                rx as i32,
+                ry as i32,
+                col_sub as i32,
+                row_h as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 11.0 * s,
+                    color: c_text_sec,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            rx += col_sub + 8.0 * s;
+
+            text.draw_text(
+                canvas,
+                &svc.description,
+                rx as i32,
+                ry as i32,
+                col_desc as i32,
+                row_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.5 * s,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            self.push_hit(0.0, ry, w, row_h, TaskMgrHit::SvcRow(i));
         }
     }
 }

@@ -95,6 +95,32 @@ impl DecodedImage {
         }
     }
 
+    /// Crops the image in-place to the clamped rectangle `(x, y, w, h)` in pixel coordinates.
+    pub fn crop(&mut self, x: u32, y: u32, w: u32, h: u32) -> bool {
+        if self.width == 0 || self.height == 0 || w == 0 || h == 0 {
+            return false;
+        }
+        let cx = x.min(self.width.saturating_sub(1));
+        let cy = y.min(self.height.saturating_sub(1));
+        let cw = w.min(self.width - cx);
+        let ch = h.min(self.height - cy);
+        if cw == 0 || ch == 0 {
+            return false;
+        }
+        let src_stride = (self.width as usize) * 4;
+        let dst_stride = (cw as usize) * 4;
+        let mut out = vec![0u8; dst_stride * (ch as usize)];
+        for row in 0..(ch as usize) {
+            let s_off = (cy as usize + row) * src_stride + (cx as usize) * 4;
+            let d_off = row * dst_stride;
+            out[d_off..d_off + dst_stride].copy_from_slice(&self.rgba[s_off..s_off + dst_stride]);
+        }
+        self.width = cw;
+        self.height = ch;
+        self.rgba = out;
+        true
+    }
+
     /// Atomically saves the edited RGBA image to `dst` in its matching format (PNG/JPEG/WebP/BMP/TIFF).
     pub fn save_to(&self, dst: &Path) -> Result<u64, String> {
         let rgba_img = RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
@@ -218,6 +244,105 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         fmt_lbl,
         img,
     ))
+}
+
+/// Extracts basic EXIF metadata (Camera Make/Model, DateTime, Software, Orientation) from JPEG APP1 headers.
+pub fn parse_basic_exif(path: &Path) -> Vec<(String, String)> {
+    let Ok(data) = fs::read(path) else {
+        return Vec::new();
+    };
+    parse_basic_exif_bytes(&data)
+}
+
+pub fn parse_basic_exif_bytes(data: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if data.len() < 16 || data[0] != 0xFF || data[1] != 0xD8 {
+        return out;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF {
+            break;
+        }
+        let marker = data[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > data.len() {
+            break;
+        }
+        let payload = &data[pos + 4..pos + 2 + seg_len];
+        if marker == 0xE1 && payload.starts_with(b"Exif\0\0") && payload.len() >= 14 {
+            let tiff = &payload[6..];
+            let le = match &tiff[0..2] {
+                b"II" => true,
+                b"MM" => false,
+                _ => return out,
+            };
+            let rd16 = |off: usize| -> Option<u16> {
+                let b = tiff.get(off..off + 2)?;
+                Some(if le {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                })
+            };
+            let rd32 = |off: usize| -> Option<u32> {
+                let b = tiff.get(off..off + 4)?;
+                Some(if le {
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                } else {
+                    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                })
+            };
+            let Some(ifd_off) = rd32(4).map(|v| v as usize) else {
+                return out;
+            };
+            let Some(entries) = rd16(ifd_off).map(|v| v as usize) else {
+                return out;
+            };
+            for i in 0..entries.min(64) {
+                let eoff = ifd_off + 2 + i * 12;
+                let (Some(tag), Some(typ), Some(cnt)) = (rd16(eoff), rd16(eoff + 2), rd32(eoff + 4))
+                else {
+                    break;
+                };
+                let label = match tag {
+                    0x010F => "Hersteller",
+                    0x0110 => "Kamera",
+                    0x0112 => "Ausrichtung",
+                    0x0131 => "Software",
+                    0x0132 => "Aufnahme",
+                    _ => continue,
+                };
+                if typ == 2 && cnt > 0 {
+                    // ASCII string
+                    let slice = if cnt <= 4 {
+                        tiff.get(eoff + 8..eoff + 8 + cnt as usize)
+                    } else {
+                        rd32(eoff + 8).and_then(|o| tiff.get(o as usize..o as usize + cnt as usize))
+                    };
+                    if let Some(raw_s) = slice {
+                        let s = String::from_utf8_lossy(raw_s)
+                            .trim_end_matches('\0')
+                            .trim()
+                            .to_string();
+                        if !s.is_empty() {
+                            out.push((label.to_string(), s));
+                        }
+                    }
+                } else if typ == 3 && tag == 0x0112 {
+                    if let Some(val) = rd16(eoff + 8) {
+                        out.push((label.to_string(), format!("{val}")));
+                    }
+                }
+            }
+            break;
+        }
+        pos += 2 + seg_len;
+    }
+    out
 }
 
 pub fn edited_copy_path(original: &Path) -> PathBuf {
@@ -367,5 +492,54 @@ mod tests {
         assert!(is_supported_image_path(Path::new("/tmp/photo.PNG")));
         assert!(is_supported_image_path(Path::new("/tmp/pic.webp")));
         assert!(!is_supported_image_path(Path::new("/tmp/notes.txt")));
+    }
+
+    #[test]
+    fn crops_rgba_image_and_parses_jpeg_exif() {
+        // 4x2 image where pixel (x, y) has R=x*50, G=y*100
+        let mut rgba = Vec::new();
+        for y in 0..2u8 {
+            for x in 0..4u8 {
+                rgba.extend_from_slice(&[x * 50, y * 100, 12, 255]);
+            }
+        }
+        let mut img = DecodedImage {
+            path: PathBuf::from("a.png"),
+            width: 4,
+            height: 2,
+            file_size: 32,
+            format_label: "PNG".into(),
+            rgba,
+        };
+        assert!(img.crop(1, 0, 2, 2));
+        assert_eq!((img.width, img.height), (2, 2));
+        // Top-left cropped pixel was (1, 0) -> R=50, G=0
+        assert_eq!(&img.rgba[0..4], &[50, 0, 12, 255]);
+        // Bottom-right cropped pixel was (2, 1) -> R=100, G=100
+        assert_eq!(&img.rgba[12..16], &[100, 100, 12, 255]);
+
+        // Minimal synthetic JPEG with APP1 Exif II header + Make="VEXEL"
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II"); // little-endian
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        // Tag 0x010F (Make), type 2 (ASCII), count 6 ("VEXEL\0"), value offset = 26
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&6u32.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        tiff.extend_from_slice(b"VEXEL\0");
+
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let tags = parse_basic_exif_bytes(&jpeg);
+        assert_eq!(tags, vec![("Hersteller".to_string(), "VEXEL".to_string())]);
     }
 }
