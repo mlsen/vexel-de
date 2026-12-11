@@ -8,7 +8,7 @@ use smithay::{
             damage::OutputDamageTracker,
             element::{surface::render_elements_from_surface_tree, AsRenderElements, Kind},
             gles::{GlesRenderbuffer, GlesRenderer, GlesTarget},
-            Bind, ExportMem, Offscreen,
+            Bind, ExportMem, ImportDma, Offscreen,
         },
         winit::{self, WinitEvent},
     },
@@ -28,10 +28,11 @@ use smithay::{
 use tracing::{error, info};
 
 use crate::decorations::{
-    push_alt_tab_overlay, push_monitor_seam, push_snap_divider, push_snap_preview,
-    push_snap_preview_at, push_wallpaper, push_window_chrome, VexelRenderElement,
+    capture_missing_alt_tab_thumbs, push_alt_tab_overlay, push_monitor_seam, push_snap_divider,
+    push_snap_preview, push_snap_preview_at, push_wallpaper, push_window_chrome, VexelRenderElement,
 };
 use crate::input::{process_input_event, release_all_pressed_keys};
+use crate::screencopy::fulfill_screencopies_from_framebuffer;
 use crate::state::VexelState;
 
 pub fn push_layers_at(
@@ -296,6 +297,17 @@ pub fn run_winit_backend(
     let (mut backend, mut winit_evt_loop) = winit::init_from_attributes::<GlesRenderer>(attrs)
         .map_err(|e| format!("failed to initialize winit backend: {e:?}"))?;
 
+    // Advertise zwp-linux-dmabuf-v1 for GPU-accelerated Wayland clients
+    {
+        let dmabuf_formats = backend.renderer().dmabuf_formats();
+        let format_count = dmabuf_formats.iter().count();
+        let dmabuf_global = state
+            .dmabuf_state
+            .create_global::<VexelState>(&state.display_handle, dmabuf_formats);
+        state.dmabuf_global = Some(dmabuf_global);
+        info!(formats = format_count, "advertised zwp-linux-dmabuf-v1 global (winit)");
+    }
+
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
 
     let initial_size = backend.window_size();
@@ -399,6 +411,10 @@ pub fn run_winit_backend(
         let damage = Rectangle::from_size(size);
         let clear_color = state.bg_clear_color();
 
+        if state.alt_tab.is_some() {
+            capture_missing_alt_tab_thumbs(backend.renderer(), state);
+        }
+
         {
             match backend.bind() {
                 Ok((renderer, mut framebuffer)) => {
@@ -412,8 +428,30 @@ pub fn run_winit_backend(
                         clear_color,
                     ) {
                         error!(error = ?err, "render_output failed");
-                    } else if let Some(shot_path) = state.pending_screenshot.take() {
-                        save_raw_framebuffer(renderer, &framebuffer, size, true, &shot_path);
+                    } else {
+                        if let Some(shot_path) = state.pending_screenshot.take() {
+                            save_raw_framebuffer(renderer, &framebuffer, size, true, &shot_path);
+                        }
+                        if !state.pending_screencopies.is_empty() {
+                            let mut sc_reqs = std::mem::take(&mut state.pending_screencopies);
+                            for req in &mut sc_reqs {
+                                if let Some(out) = state.output_by_name(&req.output_name) {
+                                    let out_loc: Point<i32, _> = state
+                                        .output_geometry_or_default(Some(&out))
+                                        .loc
+                                        .to_physical_precise_round(Scale::from(cur_scale));
+                                    req.region_phys.loc.x += out_loc.x;
+                                    req.region_phys.loc.y += out_loc.y;
+                                }
+                            }
+                            fulfill_screencopies_from_framebuffer(
+                                renderer,
+                                &framebuffer,
+                                size,
+                                true,
+                                sc_reqs,
+                            );
+                        }
                     }
                 }
                 Err(err) => {

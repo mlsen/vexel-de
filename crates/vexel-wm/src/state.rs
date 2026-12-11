@@ -29,6 +29,7 @@ use smithay::{
     wayland::{
         compositor::{with_states, CompositorClientState, CompositorState},
         cursor_shape::CursorShapeManagerState,
+        dmabuf::{DmabufGlobal, DmabufState},
         fractional_scale::{with_fractional_scale, FractionalScaleManagerState},
         idle_inhibit::IdleInhibitManagerState,
         output::OutputManagerState,
@@ -51,6 +52,8 @@ use vexel_protocol::{
     VexelConfig, WindowInfo,
 };
 use vexel_ui::TextEngine;
+
+use crate::screencopy::{register_screencopy_global, PendingScreencopy};
 
 #[derive(Default)]
 pub struct ClientState {
@@ -157,6 +160,7 @@ pub struct AltTabCacheKey {
     pub out_w: i32,
     pub out_h: i32,
     pub multi_output: bool,
+    pub thumb_count: usize,
     pub entries: Vec<(u64, String, String, bool, String)>,
 }
 
@@ -195,6 +199,9 @@ pub struct VexelState {
     #[allow(dead_code)]
     pub viewporter_state: ViewporterState,
     pub shm_state: ShmState,
+    pub dmabuf_state: DmabufState,
+    #[allow(dead_code)]
+    pub dmabuf_global: Option<DmabufGlobal>,
     #[allow(dead_code)]
     pub output_manager_state: OutputManagerState,
     #[allow(dead_code)]
@@ -261,6 +268,10 @@ pub struct VexelState {
     pub window_mru: Vec<u64>,
     /// Active Alt+Tab / Super+Tab window switcher overlay state.
     pub alt_tab: Option<AltTabState>,
+    /// Live offscreen RGBA thumbnails `(w, h, rgba)` captured when Alt+Tab opens.
+    pub alt_tab_thumbs: HashMap<u64, (u32, u32, Vec<u8>)>,
+    /// Pending `zwlr-screencopy-v1` frame requests fulfilled on the next render pass.
+    pub pending_screencopies: Vec<PendingScreencopy>,
 
     pub next_window_id: u64,
     pub cascade_step: i32,
@@ -296,6 +307,8 @@ impl VexelState {
         let fractional_scale_manager_state = FractionalScaleManagerState::new::<Self>(&dh);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
+        let dmabuf_state = DmabufState::new();
+        register_screencopy_global(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
@@ -323,6 +336,8 @@ impl VexelState {
             fractional_scale_manager_state,
             viewporter_state,
             shm_state,
+            dmabuf_state,
+            dmabuf_global: None,
             output_manager_state,
             cursor_shape_manager_state,
             session_lock_state,
@@ -368,6 +383,8 @@ impl VexelState {
             pressed_titlebar_btn: None,
             window_mru: Vec::new(),
             alt_tab: None,
+            alt_tab_thumbs: HashMap::new(),
+            pending_screencopies: Vec::new(),
             next_window_id: 1,
             cascade_step: 0,
             window_meta: HashMap::new(),
@@ -1123,6 +1140,7 @@ impl VexelState {
 
     pub fn commit_alt_tab(&mut self, serial: Serial) {
         self.alt_tab_cache = None;
+        self.alt_tab_thumbs.clear();
         if let Some(at) = self.alt_tab.take() {
             if let Some(entry) = at.entries.get(at.selected) {
                 if let Some(win) = self.find_window_by_id(entry.id) {
@@ -1135,9 +1153,24 @@ impl VexelState {
 
     pub fn cancel_alt_tab(&mut self) {
         self.alt_tab_cache = None;
+        self.alt_tab_thumbs.clear();
         if self.alt_tab.take().is_some() {
             self.mark_dirty();
         }
+    }
+
+    pub fn take_screencopies_for(&mut self, output_name: &str) -> Vec<PendingScreencopy> {
+        let mut matched = Vec::new();
+        let mut remaining = Vec::new();
+        for req in self.pending_screencopies.drain(..) {
+            if req.output_name == output_name || req.output_name == "unknown" {
+                matched.push(req);
+            } else {
+                remaining.push(req);
+            }
+        }
+        self.pending_screencopies = remaining;
+        matched
     }
 
     pub fn refresh_toplevel_activation(&self) {

@@ -13,7 +13,7 @@ use smithay::{
         drm::{
             compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement},
             exporter::gbm::GbmFramebufferExporter,
-            DrmDevice, DrmDeviceFd, DrmEvent,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode,
         },
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
@@ -21,6 +21,7 @@ use smithay::{
             element::{solid::SolidColorRenderElement, Id, Kind},
             gles::GlesRenderer,
             utils::CommitCounter,
+            ImportDma,
         },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{self, UdevBackend, UdevEvent},
@@ -38,12 +39,14 @@ use smithay::{
         wayland_server::backend::GlobalId,
     },
     utils::{DeviceFd, Physical, Rectangle, Scale, Size, Transform},
+    wayland::dmabuf::DmabufFeedbackBuilder,
 };
 use tracing::{error, info, warn};
 
 use crate::cursors::CursorAtlas;
-use crate::decorations::VexelRenderElement;
+use crate::decorations::{capture_missing_alt_tab_thumbs, VexelRenderElement};
 use crate::input::process_input_event;
+use crate::screencopy::fulfill_screencopies_offscreen;
 use crate::state::VexelState;
 use crate::winit::collect_output_elements;
 
@@ -220,6 +223,26 @@ pub fn run_drm_backend(
         .map_err(|e| format!("failed to create EGLContext: {e}"))?;
     let mut renderer = unsafe { GlesRenderer::new(egl_context) }
         .map_err(|e| format!("failed to create GlesRenderer: {e}"))?;
+
+    // Advertise zwp-linux-dmabuf-v1 for zero-copy hardware-accelerated GPU clients (Firefox, mpv, games, VirGL)
+    {
+        let dmabuf_formats = renderer.dmabuf_formats();
+        let format_count = dmabuf_formats.iter().count();
+        let feedback = DrmNode::from_path(&gpu_path)
+            .ok()
+            .and_then(|node| DmabufFeedbackBuilder::new(node.dev_id(), dmabuf_formats.clone()).build().ok());
+        let dmabuf_global = if let Some(fb) = feedback {
+            state
+                .dmabuf_state
+                .create_global_with_default_feedback::<VexelState>(&state.display_handle, &fb)
+        } else {
+            state
+                .dmabuf_state
+                .create_global::<VexelState>(&state.display_handle, dmabuf_formats)
+        };
+        state.dmabuf_global = Some(dmabuf_global);
+        info!(formats = format_count, "advertised zwp-linux-dmabuf-v1 global (DRM/GBM)");
+    }
 
     // Set up libinput for keyboard & mouse (both relative & QEMU tablet absolute!)
     let mut libinput_ctx =
@@ -568,6 +591,11 @@ pub fn run_drm_backend(
             }
         }
 
+        // Capture live window thumbnails once when Alt+Tab switcher is active
+        if state.alt_tab.is_some() {
+            capture_missing_alt_tab_thumbs(&mut renderer, state);
+        }
+
         // Render each output that is ready for a new frame
         let clear_color = state.bg_clear_color();
         let elapsed = state.start_time.elapsed();
@@ -600,6 +628,22 @@ pub fn run_drm_backend(
                 );
             }
 
+            // Fulfill zwlr-screencopy-v1 requests (split by overlay_cursor flag!)
+            let (sc_with_cursor, sc_no_cursor): (Vec<_>, Vec<_>) = state
+                .take_screencopies_for(&s.output.name())
+                .into_iter()
+                .partition(|r| r.overlay_cursor);
+            if !sc_no_cursor.is_empty() {
+                fulfill_screencopies_offscreen(
+                    &mut renderer,
+                    s.phys_size,
+                    scale,
+                    &elements,
+                    clear_color,
+                    sc_no_cursor,
+                );
+            }
+
             // Dynamic cursor (WM override, client wl_surface, or wp-cursor-shape-v1!) when pointer is on this output
             if out_geo.to_f64().contains(state.pointer_location) {
                 let local_ptr = state.pointer_location - out_geo.loc.to_f64();
@@ -616,6 +660,17 @@ pub fn run_drm_backend(
                 for (idx, ce) in cursor_elems.into_iter().enumerate() {
                     elements.insert(idx, ce);
                 }
+            }
+
+            if !sc_with_cursor.is_empty() {
+                fulfill_screencopies_offscreen(
+                    &mut renderer,
+                    s.phys_size,
+                    scale,
+                    &elements,
+                    clear_color,
+                    sc_with_cursor,
+                );
             }
 
             // On virtual/software DRM drivers (bochs-drm, virtio-gpu 2D, llvmpipe/kms_swrast),

@@ -5,6 +5,7 @@ mod grabs;
 mod handlers;
 mod input;
 mod ipc;
+mod screencopy;
 mod state;
 mod winit;
 

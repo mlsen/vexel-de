@@ -1,0 +1,370 @@
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            damage::OutputDamageTracker,
+            gles::{GlesRenderbuffer, GlesRenderer, GlesTarget},
+            Bind, ExportMem, Offscreen,
+        },
+    },
+    output::Output,
+    reexports::{
+        wayland_protocols_wlr::screencopy::v1::server::{
+            zwlr_screencopy_frame_v1::{self, Flags as ScreencopyFlags, ZwlrScreencopyFrameV1},
+            zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
+        },
+        wayland_server::{
+            protocol::{wl_buffer::WlBuffer, wl_shm},
+            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+        },
+    },
+    utils::{Physical, Rectangle, Scale, Size, Transform},
+    wayland::shm::with_buffer_contents_mut,
+};
+use tracing::{debug, warn};
+
+use crate::decorations::VexelRenderElement;
+use crate::state::VexelState;
+
+pub struct ScreencopyFrameData {
+    pub output_name: String,
+    pub region_phys: Rectangle<i32, Physical>,
+    pub overlay_cursor: bool,
+    pub copied: Mutex<bool>,
+}
+
+pub struct PendingScreencopy {
+    pub frame: ZwlrScreencopyFrameV1,
+    pub buffer: WlBuffer,
+    pub output_name: String,
+    pub region_phys: Rectangle<i32, Physical>,
+    pub overlay_cursor: bool,
+    pub send_damage: bool,
+}
+
+pub fn register_screencopy_global(dh: &DisplayHandle) {
+    dh.create_global::<VexelState, ZwlrScreencopyManagerV1, _>(3, ());
+}
+
+impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for VexelState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwlrScreencopyManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwlrScreencopyManagerV1, ()> for VexelState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwlrScreencopyManagerV1,
+        request: zwlr_screencopy_manager_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwlr_screencopy_manager_v1::Request::CaptureOutput {
+                frame,
+                overlay_cursor,
+                output,
+            } => {
+                let target = Output::from_resource(&output).or_else(|| state.primary_output());
+                let (output_name, phys_size) = match target {
+                    Some(o) => {
+                        let sz = o
+                            .current_mode()
+                            .map(|m| m.size)
+                            .unwrap_or_else(|| Size::from((1280, 720)));
+                        (o.name(), sz)
+                    }
+                    None => ("unknown".to_string(), Size::from((1, 1))),
+                };
+                let region_phys = Rectangle::from_size(phys_size);
+                let frame_res = data_init.init(
+                    frame,
+                    ScreencopyFrameData {
+                        output_name,
+                        region_phys,
+                        overlay_cursor: overlay_cursor != 0,
+                        copied: Mutex::new(false),
+                    },
+                );
+                announce_frame_buffer(&frame_res, region_phys.size);
+            }
+            zwlr_screencopy_manager_v1::Request::CaptureOutputRegion {
+                frame,
+                overlay_cursor,
+                output,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let target = Output::from_resource(&output).or_else(|| state.primary_output());
+                let (output_name, phys_size, scale) = match target {
+                    Some(o) => {
+                        let sz = o
+                            .current_mode()
+                            .map(|m| m.size)
+                            .unwrap_or_else(|| Size::from((1280, 720)));
+                        (o.name(), sz, o.current_scale().fractional_scale())
+                    }
+                    None => ("unknown".to_string(), Size::from((1, 1)), 1.0),
+                };
+                let rx = ((x as f64) * scale).round().max(0.0) as i32;
+                let ry = ((y as f64) * scale).round().max(0.0) as i32;
+                let rw = ((width as f64) * scale).round().max(1.0) as i32;
+                let rh = ((height as f64) * scale).round().max(1.0) as i32;
+                let clamped_x = rx.min(phys_size.w.saturating_sub(1).max(0));
+                let clamped_y = ry.min(phys_size.h.saturating_sub(1).max(0));
+                let clamped_w = rw.min((phys_size.w - clamped_x).max(1)).max(1);
+                let clamped_h = rh.min((phys_size.h - clamped_y).max(1)).max(1);
+                let region_phys = Rectangle::new((clamped_x, clamped_y).into(), (clamped_w, clamped_h).into());
+
+                let frame_res = data_init.init(
+                    frame,
+                    ScreencopyFrameData {
+                        output_name,
+                        region_phys,
+                        overlay_cursor: overlay_cursor != 0,
+                        copied: Mutex::new(false),
+                    },
+                );
+                announce_frame_buffer(&frame_res, region_phys.size);
+            }
+            zwlr_screencopy_manager_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+fn announce_frame_buffer(frame: &ZwlrScreencopyFrameV1, size: Size<i32, Physical>) {
+    let w = size.w.max(1) as u32;
+    let h = size.h.max(1) as u32;
+    let stride = w * 4;
+    frame.buffer(wl_shm::Format::Argb8888, w, h, stride);
+    if frame.version() >= 3 {
+        frame.buffer_done();
+    }
+}
+
+impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData> for VexelState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwlrScreencopyFrameV1,
+        request: zwlr_screencopy_frame_v1::Request,
+        data: &ScreencopyFrameData,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwlr_screencopy_frame_v1::Request::Copy { buffer } => {
+                queue_screencopy(state, resource, data, buffer, false);
+            }
+            zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => {
+                queue_screencopy(state, resource, data, buffer, true);
+            }
+            zwlr_screencopy_frame_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+fn queue_screencopy(
+    state: &mut VexelState,
+    resource: &ZwlrScreencopyFrameV1,
+    data: &ScreencopyFrameData,
+    buffer: WlBuffer,
+    send_damage: bool,
+) {
+    let mut copied = data.copied.lock().unwrap();
+    if *copied {
+        resource.failed();
+        return;
+    }
+    *copied = true;
+    drop(copied);
+
+    state.pending_screencopies.push(PendingScreencopy {
+        frame: resource.clone(),
+        buffer,
+        output_name: data.output_name.clone(),
+        region_phys: data.region_phys,
+        overlay_cursor: data.overlay_cursor,
+        send_damage,
+    });
+    state.mark_dirty();
+}
+
+/// Copies a tight RGBA8 source buffer (`w * h * 4`) into a strided BGRA8 (`wl_shm::Format::Argb8888`) destination buffer,
+/// optionally flipping vertically (for flipped nested framebuffers).
+pub(crate) fn copy_rgba_to_bgra(
+    src_rgba: &[u8],
+    dst_bgra: &mut [u8],
+    w: usize,
+    h: usize,
+    dst_stride: usize,
+    flip_y: bool,
+) -> bool {
+    let src_stride = w * 4;
+    if dst_stride < src_stride || src_rgba.len() < src_stride * h || dst_bgra.len() < dst_stride * h {
+        return false;
+    }
+    for y in 0..h {
+        let src_y = if flip_y { h - 1 - y } else { y };
+        let s_off = src_y * src_stride;
+        let d_off = y * dst_stride;
+        for (s, d) in src_rgba[s_off..s_off + src_stride]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_bgra[d_off..d_off + src_stride].as_chunks_mut::<4>().0.iter_mut())
+        {
+            d[0] = s[2]; // B
+            d[1] = s[1]; // G
+            d[2] = s[0]; // R
+            d[3] = s[3]; // A
+        }
+    }
+    true
+}
+
+/// Copies a rendered GLES framebuffer into any pending `zwlr-screencopy-v1` client `wl_shm` buffers.
+pub fn fulfill_screencopies_from_framebuffer(
+    renderer: &mut GlesRenderer,
+    framebuffer: &GlesTarget<'_>,
+    fb_size: Size<i32, Physical>,
+    flip_y: bool,
+    requests: Vec<PendingScreencopy>,
+) {
+    if requests.is_empty() {
+        return;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let tv_sec_hi = (secs >> 32) as u32;
+    let tv_sec_lo = (secs & 0xFFFF_FFFF) as u32;
+    let tv_nsec = now.subsec_nanos();
+
+    for req in requests {
+        let rx = req.region_phys.loc.x.clamp(0, fb_size.w.saturating_sub(1).max(0));
+        let ry = req.region_phys.loc.y.clamp(0, fb_size.h.saturating_sub(1).max(0));
+        let rw = req.region_phys.size.w.min((fb_size.w - rx).max(1)).max(1);
+        let rh = req.region_phys.size.h.min((fb_size.h - ry).max(1)).max(1);
+        let copy_rect = Rectangle::new((rx, ry).into(), (rw, rh).into());
+
+        // Copy as Abgr8888 (RGBA8) and swizzle cleanly into client's Argb8888 (BGRA8) wl_shm buffer
+        let Ok(mapping) = renderer.copy_framebuffer(framebuffer, copy_rect, Fourcc::Abgr8888) else {
+            warn!(output = %req.output_name, "screencopy copy_framebuffer failed");
+            req.frame.failed();
+            continue;
+        };
+        let Ok(pixels) = renderer.map_texture(&mapping) else {
+            warn!(output = %req.output_name, "screencopy map_texture failed");
+            req.frame.failed();
+            continue;
+        };
+
+        let write_ok = with_buffer_contents_mut(&req.buffer, |ptr, len, spec| {
+            let w = rw as usize;
+            let h = rh as usize;
+            let dst_stride = spec.stride as usize;
+            if spec.width < rw || spec.height < rh {
+                return false;
+            }
+            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+            copy_rgba_to_bgra(pixels, dst, w, h, dst_stride, flip_y)
+        })
+        .unwrap_or(false);
+
+        if write_ok {
+            req.frame.flags(ScreencopyFlags::empty());
+            if req.send_damage && req.frame.version() >= 2 {
+                req.frame.damage(0, 0, rw as u32, rh as u32);
+            }
+            req.frame.ready(tv_sec_hi, tv_sec_lo, tv_nsec);
+            debug!(output = %req.output_name, w = rw, h = rh, "fulfilled zwlr-screencopy-v1 frame");
+        } else {
+            req.frame.failed();
+        }
+    }
+}
+
+/// Renders output elements to an offscreen GLES renderbuffer and fulfills pending DRM screencopies.
+pub fn fulfill_screencopies_offscreen(
+    renderer: &mut GlesRenderer,
+    size: Size<i32, Physical>,
+    scale: Scale<f64>,
+    elements: &[VexelRenderElement],
+    clear_color: [f32; 4],
+    requests: Vec<PendingScreencopy>,
+) {
+    if requests.is_empty() {
+        return;
+    }
+    let Ok(mut rbuf): Result<GlesRenderbuffer, _> =
+        Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, (size.w, size.h).into())
+    else {
+        for r in requests {
+            r.frame.failed();
+        }
+        return;
+    };
+    let Ok(mut fb) = renderer.bind(&mut rbuf) else {
+        for r in requests {
+            r.frame.failed();
+        }
+        return;
+    };
+    let mut tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
+    if tracker
+        .render_output(renderer, &mut fb, 0, elements, clear_color)
+        .is_err()
+    {
+        for r in requests {
+            r.frame.failed();
+        }
+        return;
+    }
+    fulfill_screencopies_from_framebuffer(renderer, &fb, size, false, requests);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_rgba_to_bgra;
+
+    #[test]
+    fn screencopy_swizzles_rgba_to_bgra_and_flips_y() {
+        // 2x2 RGBA image: row 0 = [Red, Green], row 1 = [Blue, White]
+        let src = [
+            255, 0, 0, 255, 0, 255, 0, 200, // row 0
+            0, 0, 255, 180, 250, 240, 230, 255, // row 1
+        ];
+        // Stride = 12 (4 bytes padding per row)
+        let mut dst = vec![0u8; 24];
+        assert!(copy_rgba_to_bgra(&src, &mut dst, 2, 2, 12, false));
+        // Row 0 in BGRA: Red -> [0,0,255,255], Green -> [0,255,0,200]
+        assert_eq!(&dst[0..8], &[0, 0, 255, 255, 0, 255, 0, 200]);
+        // Row 1 in BGRA: Blue -> [255,0,0,180], White -> [230,240,250,255]
+        assert_eq!(&dst[12..20], &[255, 0, 0, 180, 230, 240, 250, 255]);
+
+        let mut dst_flipped = vec![0u8; 16];
+        assert!(copy_rgba_to_bgra(&src, &mut dst_flipped, 2, 2, 8, true));
+        // Flipped: row 0 is original row 1 (Blue, White)
+        assert_eq!(&dst_flipped[0..8], &[255, 0, 0, 180, 230, 240, 250, 255]);
+        assert_eq!(&dst_flipped[8..16], &[0, 0, 255, 255, 0, 255, 0, 200]);
+    }
+}

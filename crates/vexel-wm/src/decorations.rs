@@ -2,13 +2,15 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
+            damage::OutputDamageTracker,
             element::{
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 solid::{SolidColorBuffer, SolidColorRenderElement},
                 surface::WaylandSurfaceRenderElement,
-                Kind,
+                AsRenderElements, Kind,
             },
-            gles::GlesRenderer,
+            gles::{GlesRenderbuffer, GlesRenderer},
+            Bind, ExportMem, Offscreen,
         },
     },
     desktop::Window,
@@ -787,6 +789,78 @@ fn push_border_frame(
     push_solid_cached(out, &mut buffers[3], Rectangle::new((r.loc.x + r.size.w, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
 }
 
+/// Captures offscreen live RGBA thumbnails (`<= 224x132`) for visible windows in the active Alt+Tab switcher.
+pub fn capture_missing_alt_tab_thumbs(renderer: &mut GlesRenderer, state: &mut VexelState) {
+    let Some(ref at) = state.alt_tab else {
+        return;
+    };
+    let needed: Vec<u64> = at
+        .entries
+        .iter()
+        .filter(|e| !e.minimized && !state.alt_tab_thumbs.contains_key(&e.id))
+        .map(|e| e.id)
+        .collect();
+    if needed.is_empty() {
+        return;
+    }
+
+    const MAX_W: f64 = 224.0;
+    const MAX_H: f64 = 132.0;
+    let bg_clear = state.bg_clear_color();
+
+    for id in needed {
+        let Some(window) = state.find_window_by_id(id) else {
+            continue;
+        };
+        let geo = window.geometry();
+        if geo.size.w <= 0 || geo.size.h <= 0 {
+            continue;
+        }
+        let scale_f = (MAX_W / geo.size.w as f64)
+            .min(MAX_H / geo.size.h as f64)
+            .clamp(0.05, 1.0);
+        let tw = ((geo.size.w as f64 * scale_f).round() as i32).clamp(24, MAX_W as i32);
+        let th = ((geo.size.h as f64 * scale_f).round() as i32).clamp(16, MAX_H as i32);
+        let scale = Scale::from(scale_f);
+
+        let render_loc = Point::<i32, Logical>::from((-geo.loc.x, -geo.loc.y))
+            .to_physical_precise_round(scale);
+        let elems = window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
+        if elems.is_empty() {
+            continue;
+        }
+
+        let Ok(mut rbuf): Result<GlesRenderbuffer, _> =
+            Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, (tw, th).into())
+        else {
+            continue;
+        };
+        let Ok(mut fb) = renderer.bind(&mut rbuf) else {
+            continue;
+        };
+        let mut tracker = OutputDamageTracker::new((tw, th), scale, Transform::Normal);
+        if tracker
+            .render_output(renderer, &mut fb, 0, &elems, bg_clear)
+            .is_err()
+        {
+            continue;
+        }
+        let region = Rectangle::from_size((tw, th).into());
+        let Ok(mapping) = renderer.copy_framebuffer(&fb, region, Fourcc::Abgr8888) else {
+            continue;
+        };
+        let Ok(pixels) = renderer.map_texture(&mapping) else {
+            continue;
+        };
+        let expected = (tw as usize) * (th as usize) * 4;
+        if pixels.len() >= expected {
+            state
+                .alt_tab_thumbs
+                .insert(id, (tw as u32, th as u32, pixels[..expected].to_vec()));
+        }
+    }
+}
+
 /// Renders the Windows-style Alt+Tab / Super+Tab MRU Window Switcher centered on the active output.
 pub fn push_alt_tab_overlay(
     out: &mut Vec<VexelRenderElement>,
@@ -814,6 +888,7 @@ pub fn push_alt_tab_overlay(
         out_w: out_geo.size.w,
         out_h: out_geo.size.h,
         multi_output: state.outputs.len() > 1,
+        thumb_count: state.alt_tab_thumbs.len(),
         entries: at
             .entries
             .iter()
@@ -831,16 +906,16 @@ pub fn push_alt_tab_overlay(
         const S: i32 = 2;
         let s = S as f32;
 
-        let max_cards = at.entries.len().min(7);
-        let card_w_log: i32 = 136;
-        let card_h_log: i32 = 96;
+        let max_cards = at.entries.len().min(6);
+        let card_w_log: i32 = 168;
+        let card_h_log: i32 = 128;
         let gap_log: i32 = 10;
         let pad_log: i32 = 16;
         let header_log: i32 = 34;
         let footer_log: i32 = 24;
 
         let raw_w = pad_log * 2 + (max_cards as i32) * card_w_log + ((max_cards as i32) - 1) * gap_log;
-        let panel_w_log = raw_w.clamp(320, (out_geo.size.w - 48).max(320));
+        let panel_w_log = raw_w.clamp(340, (out_geo.size.w - 48).max(340));
         let panel_h_log = header_log + card_h_log + footer_log + pad_log * 2;
 
         let buf_w = (panel_w_log * S) as u32;
@@ -916,7 +991,7 @@ pub fn push_alt_tab_overlay(
             },
         );
 
-        // Visible slice centered around selected item if > 7 windows
+        // Visible slice centered around selected item if > max_cards windows
         let start = if at.entries.len() <= max_cards {
             0
         } else {
@@ -956,49 +1031,102 @@ pub fn push_alt_tab_overlay(
                 if is_sel { c_accent } else { c_border },
             );
 
-            // Large centered app badge
-            let b_sz = 34.0 * s;
-            let bx = cx + (cw - b_sz) * 0.5;
-            let by = row_y + 14.0 * s;
-            canvas.fill_rounded_rect(
-                bx,
-                by,
-                b_sz,
-                b_sz,
-                8.0 * s,
-                if is_sel { c_accent } else { c_accent.with_alpha(38) },
-            );
+            // Live Thumbnail Preview well (or app badge fallback for minimized windows)
+            let prev_x = cx + 8.0 * s;
+            let prev_y = row_y + 8.0 * s;
+            let prev_w = (cw - 16.0 * s).max(24.0);
+            let prev_h = 78.0 * s;
+            let well_bg = if is_light {
+                Color::rgba(15, 23, 42, 18)
+            } else {
+                Color::rgba(8, 10, 16, 175)
+            };
+            canvas.fill_rounded_rect(prev_x, prev_y, prev_w, prev_h, 6.0 * s, well_bg);
+
             let badge = app_badge_label(&entry.app_id, &entry.title);
             let badge_fg = if is_sel {
                 Color::from_hex_or(&state.theme.colors.accent_text, Color::WHITE)
             } else {
                 c_accent
             };
-            state.text_engine.draw_text(
-                &mut canvas,
-                &badge,
-                bx as i32,
-                by as i32,
-                b_sz as i32,
-                b_sz as i32,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: 13.5 * s,
-                    bold: true,
-                    color: badge_fg,
-                    align: TextAlign::Center,
-                },
-            );
+
+            if let Some((tw, th, rgba)) = state.alt_tab_thumbs.get(&entry.id) {
+                let fit = (prev_w / (*tw as f32)).min(prev_h / (*th as f32));
+                let dw = ((*tw as f32) * fit).round().clamp(16.0, prev_w) as i32;
+                let dh = ((*th as f32) * fit).round().clamp(12.0, prev_h) as i32;
+                let dx = (prev_x + (prev_w - dw as f32) * 0.5).round() as i32;
+                let dy = (prev_y + (prev_h - dh as f32) * 0.5).round() as i32;
+                canvas.draw_rgba_rounded(rgba, *tw, *th, dx, dy, dw, dh, 5.0 * s);
+
+                // Compact corner app badge pill over live preview
+                let pill_w = 24.0 * s;
+                let pill_h = 16.0 * s;
+                let pill_x = prev_x + prev_w - pill_w - 4.0 * s;
+                let pill_y = prev_y + prev_h - pill_h - 4.0 * s;
+                canvas.fill_rounded_rect(
+                    pill_x,
+                    pill_y,
+                    pill_w,
+                    pill_h,
+                    4.0 * s,
+                    if is_sel { c_accent } else { c_bg.with_alpha(220) },
+                );
+                state.text_engine.draw_text(
+                    &mut canvas,
+                    &badge,
+                    pill_x as i32,
+                    pill_y as i32,
+                    pill_w as i32,
+                    pill_h as i32,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: 9.0 * s,
+                        bold: true,
+                        color: if is_sel { badge_fg } else { c_text },
+                        align: TextAlign::Center,
+                    },
+                );
+            } else {
+                // Large centered app badge fallback
+                let b_sz = 36.0 * s;
+                let bx = prev_x + (prev_w - b_sz) * 0.5;
+                let by = prev_y + (prev_h - b_sz) * 0.5;
+                canvas.fill_rounded_rect(
+                    bx,
+                    by,
+                    b_sz,
+                    b_sz,
+                    8.0 * s,
+                    if is_sel { c_accent } else { c_accent.with_alpha(38) },
+                );
+                state.text_engine.draw_text(
+                    &mut canvas,
+                    &badge,
+                    bx as i32,
+                    by as i32,
+                    b_sz as i32,
+                    b_sz as i32,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: 13.5 * s,
+                        bold: true,
+                        color: badge_fg,
+                        align: TextAlign::Center,
+                    },
+                );
+            }
 
             // Window short label
+            let lbl_y = prev_y + prev_h + 6.0 * s;
             state.text_engine.draw_text(
                 &mut canvas,
                 &entry.title,
                 (cx + 6.0 * s) as i32,
-                (by + b_sz + 8.0 * s) as i32,
+                lbl_y as i32,
                 (cw - 12.0 * s) as i32,
-                (18.0 * s) as i32,
+                (17.0 * s) as i32,
                 TextStyle {
                     font_family: Some(&ui_font),
                     monospace: false,
@@ -1020,9 +1148,9 @@ pub fn push_alt_tab_overlay(
                 &mut canvas,
                 &sub,
                 (cx + 6.0 * s) as i32,
-                (by + b_sz + 24.0 * s) as i32,
+                (lbl_y + 16.0 * s) as i32,
                 (cw - 12.0 * s) as i32,
-                (14.0 * s) as i32,
+                (13.0 * s) as i32,
                 TextStyle {
                     font_family: Some(&mono_font),
                     monospace: true,

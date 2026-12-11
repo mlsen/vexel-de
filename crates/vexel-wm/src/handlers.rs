@@ -1,9 +1,9 @@
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_fractional_scale,
-    delegate_idle_inhibit, delegate_layer_shell, delegate_output, delegate_seat,
-    delegate_session_lock, delegate_shm, delegate_viewporter, delegate_xdg_decoration,
-    delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
+    delegate_fractional_scale, delegate_idle_inhibit, delegate_layer_shell, delegate_output,
+    delegate_seat, delegate_session_lock, delegate_shm, delegate_viewporter,
+    delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface as DesktopLayerSurface, PopupKind},
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
@@ -24,6 +24,7 @@ use smithay::{
             get_parent, is_sync_subsurface, with_states, CompositorClientState, CompositorHandler,
             CompositorState,
         },
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         fractional_scale::{with_fractional_scale, FractionalScaleHandler},
         idle_inhibit::IdleInhibitHandler,
         output::OutputHandler,
@@ -610,10 +611,26 @@ impl IdleInhibitHandler for VexelState {
     }
 }
 
+impl DmabufHandler for VexelState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        _dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        let _ = notifier.successful::<VexelState>();
+    }
+}
+
 impl TabletSeatHandler for VexelState {}
 
 delegate_compositor!(VexelState);
 delegate_shm!(VexelState);
+delegate_dmabuf!(VexelState);
 delegate_seat!(VexelState);
 delegate_cursor_shape!(VexelState);
 delegate_session_lock!(VexelState);
