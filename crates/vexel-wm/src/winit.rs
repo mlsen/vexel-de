@@ -391,6 +391,7 @@ pub fn run_winit_backend(
                 layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
             }
         }
+        state.check_idle_lock();
         state.space.refresh();
         state.popups.cleanup();
 

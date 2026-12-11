@@ -114,6 +114,7 @@ pub struct WallpaperCacheKey {
     pub width: i32,
     pub height: i32,
     pub theme_id: String,
+    pub wallpaper_path: String,
 }
 
 pub struct VexelState {
@@ -177,6 +178,8 @@ pub struct VexelState {
     pub window_meta: HashMap<u32, WindowMeta>,
     /// Incremented whenever input, Wayland commits, or WM state mutates visual output.
     pub damage_generation: u64,
+    /// Timestamp of last user keyboard/pointer activity for optional Idle Auto-Lock.
+    pub last_user_activity: Instant,
     /// When set via `CaptureScreen` IPC, next rendered frame writes a raw RGBA dump to this path.
     pub pending_screenshot: Option<PathBuf>,
 }
@@ -255,6 +258,7 @@ impl VexelState {
             cascade_step: 0,
             window_meta: HashMap::new(),
             damage_generation: 1,
+            last_user_activity: Instant::now(),
             pending_screenshot: None,
         }
     }
@@ -1162,7 +1166,29 @@ impl VexelState {
         for (name, out_scale) in overrides {
             let _ = self.apply_single_output_scale(&name, out_scale);
         }
+        self.wallpaper_cache.clear();
+        self.notify_shell("reload_config");
+        self.mark_dirty();
         Ok(())
+    }
+
+    pub fn touch_activity(&mut self) {
+        self.last_user_activity = Instant::now();
+    }
+
+    pub fn check_idle_lock(&mut self) {
+        let Some(secs) = self.config.idle_lock_secs.filter(|&s| s >= 15) else {
+            return;
+        };
+        if self.is_screen_locked() {
+            self.last_user_activity = Instant::now();
+            return;
+        }
+        if self.last_user_activity.elapsed() >= std::time::Duration::from_secs(secs) {
+            info!(idle_secs = secs, "idle timeout reached — launching vexel-lock");
+            self.last_user_activity = Instant::now();
+            self.spawn_command("vexel-lock");
+        }
     }
 
     pub fn list_window_infos(&self) -> Vec<WindowInfo> {

@@ -21,10 +21,12 @@ use crate::grabs::{MoveSurfaceGrab, ResizeSurfaceGrab};
 use crate::state::{TitlebarBtn, VexelState};
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 
 pub fn process_input_event<I: InputBackend>(state: &mut VexelState, event: InputEvent<I>) {
     state.mark_dirty();
+    state.touch_activity();
     match event {
         InputEvent::Keyboard { event, .. } => handle_keyboard::<I>(state, event),
         InputEvent::PointerMotion { event, .. } => handle_pointer_motion::<I>(state, event),
@@ -506,6 +508,15 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                 if let Some(kb) = state.seat.get_keyboard() {
                     kb.set_focus(state, None, serial);
                     state.refresh_toplevel_activation();
+                }
+                if button == BTN_RIGHT {
+                    state.notify_shell(&format!(
+                        "desktop_menu {} {}",
+                        pos.x.round() as i32,
+                        pos.y.round() as i32
+                    ));
+                } else if button == BTN_LEFT {
+                    state.notify_shell("close_popups");
                 }
             }
         }

@@ -67,6 +67,8 @@ pub enum SettingsHit {
     SelectTheme(usize),
     SetGlobalScale(u32), // scale * 100
     ScaleStep(i32),      // -5 or +5
+    PickWallpaper,
+    ClearWallpaper,
     RunThemeSync,
     // Displays
     SelectOutput(usize),
@@ -86,6 +88,7 @@ pub enum SettingsHit {
     RefreshAudioNet,
     OpenTaskMgr,
     // System
+    SetIdleLock(u64), // 0 = off, else seconds
     ReloadWm,
     ResetDefaults,
     OpenConfigDir,
@@ -813,22 +816,31 @@ impl SettingsRenderer {
             SettingsHit::ScaleStep(5),
         );
 
-        // Card 3: GTK/Qt/Portal Theme Sync
-        let sync_y = scale_y + scale_h + 16.0 * s;
-        let sync_h = 84.0 * s;
-        canvas.fill_rounded_rect(x, sync_y, w, sync_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, sync_y, w, sync_h, 9.0 * s, 1.0, c_border);
+        // Card 3: Custom Wallpaper + GTK/Qt/Portal Theme Sync (side by side)
+        let sync_y = scale_y + scale_h + 12.0 * s;
+        let sync_h = 80.0 * s;
+        let half_gap = 12.0 * s;
+        let half_w = (w - half_gap) * 0.5;
 
+        // Left: Custom Wallpaper
+        canvas.fill_rounded_rect(x, sync_y, half_w, sync_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, sync_y, half_w, sync_h, 9.0 * s, 1.0, c_border);
+        let wp_label = st
+            .config
+            .wallpaper
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name().and_then(|f| f.to_str()))
+            .unwrap_or("Prozedurales Theme-Wallpaper");
         text.draw_text(
             canvas,
-            "GTK 3/4, Qt 5/6 & Portal Theme-Sync",
-            (x + 14.0 * s) as i32,
-            (sync_y + 14.0 * s) as i32,
-            (w - 220.0 * s) as i32,
-            (20.0 * s) as i32,
+            "Eigenes Wallpaper",
+            (x + 12.0 * s) as i32,
+            (sync_y + 10.0 * s) as i32,
+            (half_w - 24.0 * s) as i32,
+            (18.0 * s) as i32,
             TextStyle {
                 font_family: ui_font,
-                size: 13.5 * s,
+                size: 13.0 * s,
                 bold: true,
                 color: c_text,
                 align: TextAlign::Left,
@@ -837,33 +849,105 @@ impl SettingsRenderer {
         );
         text.draw_text(
             canvas,
-            "Schreibt NixOS-sichere Farb-Tokens nach ~/.config/vexel/themes & gtk/qt.",
-            (x + 14.0 * s) as i32,
-            (sync_y + 38.0 * s) as i32,
-            (w - 220.0 * s) as i32,
-            (20.0 * s) as i32,
+            wp_label,
+            (x + 12.0 * s) as i32,
+            (sync_y + 28.0 * s) as i32,
+            (half_w - 24.0 * s) as i32,
+            (15.0 * s) as i32,
             TextStyle {
-                font_family: ui_font,
-                size: 11.0 * s,
+                font_family: mono_font,
+                monospace: true,
+                size: 10.0 * s,
                 color: c_muted,
                 align: TextAlign::Left,
                 ..Default::default()
             },
         );
+        let pick_hit = SettingsHit::PickWallpaper;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            x + 12.0 * s,
+            sync_y + 47.0 * s,
+            106.0 * s,
+            24.0 * s,
+            "Bild wählen",
+            false,
+            st.hovered == Some(&pick_hit),
+            c_accent.with_alpha(38),
+            c_accent,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            pick_hit,
+        );
+        let clr_hit = SettingsHit::ClearWallpaper;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            x + 126.0 * s,
+            sync_y + 47.0 * s,
+            104.0 * s,
+            24.0 * s,
+            "Standard",
+            st.config.wallpaper.is_none(),
+            st.hovered == Some(&clr_hit),
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text_sec,
+            ui_font,
+            clr_hit,
+        );
 
-        let btn_w = 176.0 * s;
-        let btn_h = 32.0 * s;
-        let bx = x + w - btn_w - 14.0 * s;
-        let by = sync_y + (sync_h - btn_h) * 0.5;
+        // Right: GTK/Qt/Portal Theme Sync
+        let rx = x + half_w + half_gap;
+        canvas.fill_rounded_rect(rx, sync_y, half_w, sync_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(rx, sync_y, half_w, sync_h, 9.0 * s, 1.0, c_border);
+        text.draw_text(
+            canvas,
+            "GTK 3/4, Qt 5/6 & Portal Sync",
+            (rx + 12.0 * s) as i32,
+            (sync_y + 10.0 * s) as i32,
+            (half_w - 24.0 * s) as i32,
+            (18.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        text.draw_text(
+            canvas,
+            "Schreibt Farb-Tokens nach ~/.config/vexel & gtk/qt.",
+            (rx + 12.0 * s) as i32,
+            (sync_y + 28.0 * s) as i32,
+            (half_w - 24.0 * s) as i32,
+            (15.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 10.2 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
         let hit = SettingsHit::RunThemeSync;
         self.draw_pill_btn(
             canvas,
             text,
             s,
-            bx,
-            by,
-            btn_w,
-            btn_h,
+            rx + 12.0 * s,
+            sync_y + 47.0 * s,
+            162.0 * s,
+            24.0 * s,
             "Theme-Sync ausführen",
             false,
             st.hovered == Some(&hit),
@@ -1861,6 +1945,68 @@ impl SettingsRenderer {
             ui_font,
             rst_hit,
         );
+
+        // Idle Auto-Lock Card
+        let idle_y = act_y + bh + 16.0 * s;
+        let idle_h = 88.0 * s;
+        canvas.fill_rounded_rect(x, idle_y, w, idle_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, idle_y, w, idle_h, 9.0 * s, 1.0, c_border);
+        let cur_idle = st.config.idle_lock_secs.unwrap_or(0);
+        let idle_hdr = if cur_idle == 0 {
+            "Auto-Lock bei Inaktivität (Aus)".to_string()
+        } else {
+            format!("Auto-Lock bei Inaktivität ({} Min)", cur_idle / 60)
+        };
+        text.draw_text(
+            canvas,
+            &idle_hdr,
+            (x + 14.0 * s) as i32,
+            (idle_y + 12.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let idle_presets: &[(u64, &str)] = &[
+            (0, "Aus"),
+            (120, "2 Min"),
+            (300, "5 Min"),
+            (600, "10 Min"),
+            (900, "15 Min"),
+            (1800, "30 Min"),
+        ];
+        let mut ix = x + 14.0 * s;
+        let iy = idle_y + 44.0 * s;
+        for &(secs, lbl) in idle_presets {
+            let hit = SettingsHit::SetIdleLock(secs);
+            let pw = 74.0 * s;
+            self.draw_pill_btn(
+                canvas,
+                text,
+                s,
+                ix,
+                iy,
+                pw,
+                28.0 * s,
+                lbl,
+                cur_idle == secs,
+                st.hovered == Some(&hit),
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                mono_font,
+                hit,
+            );
+            ix += pw + 8.0 * s;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

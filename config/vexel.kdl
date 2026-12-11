@@ -7,6 +7,21 @@ ui {
     scale 1.25
 }
 
+// Optionales eigenes Bild-Wallpaper (PNG/JPG/WebP; leer = prozedurales Theme-Wallpaper):
+// wallpaper "/home/ml/Bilder/wallpaper.png"
+
+// Angepinnte Apps in der Taskleiste (links neben den offenen Fenstern):
+pinned {
+    app "vexel-term"
+    app "vexel-files"
+    app "vexel-settings"
+}
+
+// Optionaler Auto-Lock bei Inaktivität (Sekunden, 0 = deaktiviert):
+// idle {
+//     lock-seconds 300
+// }
+
 // Optionale Per-Monitor-Skalierung (auf echten Monitoren nutzt VEXEL sonst Auto-DPI):
 // outputs {
 //     output "HDMIA-1" { scale 1.5; }

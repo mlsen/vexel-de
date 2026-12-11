@@ -72,6 +72,12 @@ pub struct VexelConfig {
     pub ui_scale: Option<f32>,
     #[serde(default)]
     pub output_scales: HashMap<String, f32>,
+    #[serde(default)]
+    pub pinned_apps: Vec<String>,
+    #[serde(default)]
+    pub wallpaper: Option<String>,
+    #[serde(default)]
+    pub idle_lock_secs: Option<u64>,
     pub keybinds: Vec<Keybind>,
 }
 
@@ -81,6 +87,13 @@ impl Default for VexelConfig {
             theme: "slate-carbon".to_string(),
             ui_scale: Some(1.15),
             output_scales: HashMap::new(),
+            pinned_apps: vec![
+                "vexel-term".to_string(),
+                "vexel-files".to_string(),
+                "vexel-settings".to_string(),
+            ],
+            wallpaper: None,
+            idle_lock_secs: None,
             keybinds: vec![
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
@@ -243,6 +256,42 @@ impl VexelConfig {
             }
         }
 
+        if let Some(wp_node) = doc.get("wallpaper") {
+            if let Some(val) = wp_node.entries().first().and_then(|e| e.value().as_string()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    cfg.wallpaper = Some(trimmed.to_string());
+                }
+            }
+        }
+
+        if let Some(pinned_node) = doc.get("pinned") {
+            if let Some(children) = pinned_node.children() {
+                let mut apps = Vec::new();
+                for node in children.nodes() {
+                    if node.name().value() == "app" {
+                        if let Some(val) = node.entries().first().and_then(|e| e.value().as_string()) {
+                            let trimmed = val.trim();
+                            if !trimmed.is_empty() && !apps.iter().any(|x| x == trimmed) {
+                                apps.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+                cfg.pinned_apps = apps;
+            }
+        }
+
+        if let Some(idle_node) = doc.get("idle") {
+            if let Some(children) = idle_node.children() {
+                if let Some(lock_node) = children.get("lock-seconds") {
+                    if let Some(secs) = lock_node.entries().first().and_then(|e| e.value().as_i64()) {
+                        cfg.idle_lock_secs = if secs > 0 { Some(secs as u64) } else { None };
+                    }
+                }
+            }
+        }
+
         if let Some(ui_node) = doc.get("ui") {
             if let Some(children) = ui_node.children() {
                 if let Some(scale_node) = children.get("scale") {
@@ -332,11 +381,31 @@ impl VexelConfig {
         let mut out = String::new();
         out.push_str("// VEXEL DE — Benutzer-Konfiguration (~/.config/vexel/vexel.kdl)\n");
         out.push_str("// Generiert / bearbeitet via vexel-settings. Live-Reload mit Super+Shift+R.\n\n");
-        out.push_str(&format!("theme \"{}\"\n\n", escape_kdl_str(&self.theme)));
+        out.push_str(&format!("theme \"{}\"\n", escape_kdl_str(&self.theme)));
+        if let Some(ref wp) = self.wallpaper {
+            if !wp.trim().is_empty() {
+                out.push_str(&format!("wallpaper \"{}\"\n", escape_kdl_str(wp.trim())));
+            }
+        }
+        out.push('\n');
 
         if let Some(scale) = self.ui_scale {
             out.push_str("ui {\n");
             out.push_str(&format!("    scale {:.2}\n", scale.clamp(0.5, 3.0)));
+            out.push_str("}\n\n");
+        }
+
+        if !self.pinned_apps.is_empty() {
+            out.push_str("pinned {\n");
+            for app in &self.pinned_apps {
+                out.push_str(&format!("    app \"{}\"\n", escape_kdl_str(app)));
+            }
+            out.push_str("}\n\n");
+        }
+
+        if let Some(secs) = self.idle_lock_secs.filter(|&s| s > 0) {
+            out.push_str("idle {\n");
+            out.push_str(&format!("    lock-seconds {secs}\n"));
             out.push_str("}\n\n");
         }
 
@@ -495,6 +564,9 @@ mod tests {
         cfg.ui_scale = Some(1.5);
         cfg.output_scales.insert("HDMIA-1".to_string(), 1.75);
         cfg.output_scales.insert("DisplayPort-1".to_string(), 1.0);
+        cfg.wallpaper = Some("/home/ml/Pictures/catppuccin.png".to_string());
+        cfg.pinned_apps = vec!["vexel-term".into(), "firefox".into()];
+        cfg.idle_lock_secs = Some(300);
 
         let kdl = cfg.to_kdl_string();
         let parsed = VexelConfig::from_kdl_str(&kdl).expect("serialized KDL must re-parse");
@@ -502,6 +574,9 @@ mod tests {
         assert!((parsed.ui_scale.unwrap() - 1.5).abs() < 0.01);
         assert!((parsed.output_scales["HDMIA-1"] - 1.75).abs() < 0.01);
         assert!((parsed.output_scales["DisplayPort-1"] - 1.0).abs() < 0.01);
+        assert_eq!(parsed.wallpaper.as_deref(), Some("/home/ml/Pictures/catppuccin.png"));
+        assert_eq!(parsed.pinned_apps, vec!["vexel-term", "firefox"]);
+        assert_eq!(parsed.idle_lock_secs, Some(300));
         assert_eq!(parsed.keybinds.len(), cfg.keybinds.len());
     }
 }

@@ -203,7 +203,25 @@ fn with_alpha(mut c: [f32; 4], alpha: f32) -> [f32; 4] {
     c
 }
 
-/// Renders (and caches) the procedural Mockup desktop wallpaper for the active theme.
+/// Loads a custom PNG/JPG/WebP/BMP wallpaper image scaled to cover `(w, h)` cleanly.
+fn load_custom_wallpaper_canvas(path: &str, w: u32, h: u32) -> Option<Canvas> {
+    let img = image::open(path).ok()?;
+    let resized = img.resize_to_fill(w, h, image::imageops::FilterType::Triangle).to_rgba8();
+    let mut canvas = Canvas::new(w, h)?;
+    let dst = canvas.as_rgba_bytes_mut();
+    let src = resized.as_raw();
+    let len = dst.len().min(src.len()) & !3;
+    for (s, d) in src[..len].chunks_exact(4).zip(dst[..len].chunks_exact_mut(4)) {
+        // Opaque wallpaper bytes (premultiplied == straight when alpha = 255)
+        d[0] = s[0];
+        d[1] = s[1];
+        d[2] = s[2];
+        d[3] = 255;
+    }
+    Some(canvas)
+}
+
+/// Renders (and caches) either the configured custom image wallpaper or the procedural theme wallpaper.
 pub fn push_wallpaper(
     out: &mut Vec<VexelRenderElement>,
     renderer: &mut GlesRenderer,
@@ -214,10 +232,12 @@ pub fn push_wallpaper(
 ) {
     let w = logical_size.w.max(1);
     let h = logical_size.h.max(1);
+    let wp_path = state.config.wallpaper.clone().unwrap_or_default();
     let key = WallpaperCacheKey {
         width: w,
         height: h,
         theme_id: state.theme.meta.id.clone(),
+        wallpaper_path: wp_path.clone(),
     };
 
     if !state.wallpaper_cache.contains_key(&key) {
@@ -227,14 +247,22 @@ pub fn push_wallpaper(
         }
         let fb_bg = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(14, 17, 23, 255));
         let fb_acc = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
-        if let Some(canvas) = render_theme_wallpaper(
-            w as u32,
-            h as u32,
-            &state.theme.meta.id,
-            fb_bg,
-            fb_acc,
-            1.0,
-        ) {
+        let custom_canvas = if !wp_path.is_empty() {
+            load_custom_wallpaper_canvas(&wp_path, w as u32, h as u32)
+        } else {
+            None
+        };
+        let canvas = custom_canvas.or_else(|| {
+            render_theme_wallpaper(
+                w as u32,
+                h as u32,
+                &state.theme.meta.id,
+                fb_bg,
+                fb_acc,
+                1.0,
+            )
+        });
+        if let Some(canvas) = canvas {
             let mem = MemoryRenderBuffer::from_slice(
                 canvas.as_rgba_bytes(),
                 Fourcc::Abgr8888,

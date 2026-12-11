@@ -632,6 +632,7 @@ pub fn run_drm_backend(
             }
         }
 
+        state.check_idle_lock();
         state.space.refresh();
         state.popups.cleanup();
 

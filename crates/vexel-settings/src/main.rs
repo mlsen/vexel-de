@@ -364,6 +364,29 @@ impl SettingsApp {
             SettingsHit::OpenTaskMgr => {
                 ipc_spawn("vexel-taskmgr");
             }
+            SettingsHit::PickWallpaper => {
+                if let Some(path) = pick_wallpaper_dialog() {
+                    self.config.wallpaper = Some(path.clone());
+                    self.save_and_apply();
+                    self.set_status(format!("Wallpaper gesetzt: {path}"));
+                } else {
+                    self.set_status("Kein Bild gewählt (zenity/kdialog oder Pfad in vexel.kdl)");
+                }
+            }
+            SettingsHit::ClearWallpaper => {
+                self.config.wallpaper = None;
+                self.save_and_apply();
+                self.set_status("Prozedurales Theme-Wallpaper aktiv");
+            }
+            SettingsHit::SetIdleLock(secs) => {
+                self.config.idle_lock_secs = if secs > 0 { Some(secs) } else { None };
+                self.save_and_apply();
+                if secs == 0 {
+                    self.set_status("Auto-Lock deaktiviert");
+                } else {
+                    self.set_status(format!("Auto-Lock nach {} Min aktiv", secs / 60));
+                }
+            }
             SettingsHit::ReloadWm => match ipc_reload() {
                 Ok(()) => {
                     self.refresh_wm_state();
@@ -1087,4 +1110,39 @@ fn main() {
             }
         }
     }
+}
+
+fn pick_wallpaper_dialog() -> Option<String> {
+    if let Ok(out) = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=VEXEL Wallpaper wählen",
+            "--file-filter=Bilder | *.png *.jpg *.jpeg *.webp *.bmp",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        return None;
+    }
+    if let Ok(out) = std::process::Command::new("kdialog")
+        .args([
+            "--getopenfilename",
+            ".",
+            "*.png *.jpg *.jpeg *.webp *.bmp | Bilder",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
