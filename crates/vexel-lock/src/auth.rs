@@ -1,0 +1,92 @@
+use std::env;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone)]
+pub enum AuthResult {
+    Success,
+    Failed(String),
+}
+
+pub fn current_username() -> String {
+    env::var("USER")
+        .or_else(|_| env::var("LOGNAME"))
+        .unwrap_or_else(|_| "user".to_string())
+}
+
+pub fn current_hostname() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .or_else(|_| std::fs::read_to_string("/proc/sys/kernel/hostname"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "linux".to_string())
+}
+
+pub fn find_chkpwd_binary() -> Option<&'static str> {
+    const CANDIDATES: &[&str] = &[
+        "/run/wrappers/bin/unix_chkpwd",
+        "/sbin/unix_chkpwd",
+        "/usr/sbin/unix_chkpwd",
+        "/usr/lib/security/unix_chkpwd",
+    ];
+    CANDIDATES.iter().copied().find(|p| Path::new(p).exists())
+}
+
+/// Verifies the user's password via Linux's standard setuid `unix_chkpwd` helper
+/// (or an explicit `--demo-password` override for automated/nested testing).
+pub fn verify_password(username: &str, password: &str, demo_password: Option<&str>) -> AuthResult {
+    if let Some(expected) = demo_password {
+        return if password == expected {
+            AuthResult::Success
+        } else {
+            AuthResult::Failed("Falsches Passwort".into())
+        };
+    }
+
+    let Some(helper) = find_chkpwd_binary() else {
+        return AuthResult::Failed(
+            "Kein unix_chkpwd gefunden (starte mit --demo-password zum Testen)".into(),
+        );
+    };
+
+    let mut child = match Command::new(helper)
+        .args([username, "nullok"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return AuthResult::Failed(format!("Auth-Helper Fehler: {e}")),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut payload = password.as_bytes().to_vec();
+        payload.push(0);
+        let _ = stdin.write_all(&payload);
+        let _ = stdin.flush();
+    }
+
+    match child.wait() {
+        Ok(status) if status.success() => AuthResult::Success,
+        Ok(_) => AuthResult::Failed("Falsches Passwort".into()),
+        Err(e) => AuthResult::Failed(format!("Auth-Fehler: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_password_auth_works() {
+        assert!(matches!(
+            verify_password("alice", "secret", Some("secret")),
+            AuthResult::Success
+        ));
+        assert!(matches!(
+            verify_password("alice", "wrong", Some("secret")),
+            AuthResult::Failed(_)
+        ));
+    }
+}

@@ -390,6 +390,17 @@ impl VexelState {
             .collect()
     }
 
+    pub fn is_screen_locked(&self) -> bool {
+        self.outputs.iter().any(|out| {
+            let map = layer_map_for_output(out);
+            let locked = map.layers().any(|l| {
+                l.layer() == smithay::wayland::shell::wlr_layer::Layer::Overlay
+                    && l.namespace() == "vexel-lock"
+            });
+            locked
+        })
+    }
+
     pub fn bg_clear_color(&self) -> [f32; 4] {
         parse_hex_rgba(&self.theme.colors.bg).unwrap_or([0.08, 0.09, 0.12, 1.0])
     }

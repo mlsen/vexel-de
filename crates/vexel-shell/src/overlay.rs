@@ -57,6 +57,8 @@ impl OverlayState {
             ("Scale 140%".into(), "1.4x".into(), OverlayAction::SetScale(1.4)),
             ("Scale 160%".into(), "1.6x".into(), OverlayAction::SetScale(1.6)),
             ("Desktop anzeigen".into(), "WM".into(), OverlayAction::ShowDesktop),
+            ("Einstellungen".into(), "Super+I".into(), OverlayAction::Spawn("vexel-settings".into())),
+            ("Bildschirm sperren".into(), "Super+L".into(), OverlayAction::Spawn("vexel-lock".into())),
             ("Config neu laden".into(), "KDL".into(), OverlayAction::Reload),
             ("Quick Launcher".into(), "Alt+Sp".into(), OverlayAction::OpenLauncher),
         ];
@@ -157,6 +159,14 @@ impl OverlayState {
                     tag: "CMD",
                     is_calc: false,
                     action: OverlayAction::SetScale(1.6),
+                },
+                OverlayItem {
+                    badge: "LK".into(),
+                    title: "> Bildschirm sperren".into(),
+                    subtitle: "VEXEL Lockscreen aktivieren (Super+L)".into(),
+                    tag: "SYS",
+                    is_calc: false,
+                    action: OverlayAction::Spawn("vexel-lock".into()),
                 },
                 OverlayItem {
                     badge: "WM".into(),

@@ -113,6 +113,11 @@ impl Default for VexelConfig {
                     action: BindAction::Spawn("vexel-settings".into()),
                 },
                 Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "l".into(),
+                    action: BindAction::Spawn("vexel-lock".into()),
+                },
+                Keybind {
                     mods: Modifiers { ctrl: true, shift: true, ..Default::default() },
                     key: "Escape".into(),
                     action: BindAction::Spawn("vexel-taskmgr".into()),

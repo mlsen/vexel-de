@@ -114,7 +114,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
         state.modifiers_logo = modifiers.logo;
         state.modifiers_alt = modifiers.alt;
 
-        if key_state == KeyState::Pressed {
+        if key_state == KeyState::Pressed && !state.is_screen_locked() {
             let sym = handle.modified_sym().raw();
             for bind in &state.config.keybinds {
                 if mods_match(bind.mods, modifiers) && sym_matches(&bind.key, sym) {

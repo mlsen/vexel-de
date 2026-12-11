@@ -26,6 +26,7 @@ keybinds {
     bind "Alt+e" { spawn "vexel-files"; }
     bind "Super+i" { spawn "vexel-settings"; }
     bind "Alt+i" { spawn "vexel-settings"; }
+    bind "Super+l" { spawn "vexel-lock"; }
     bind "Ctrl+Shift+Escape" { spawn "vexel-taskmgr"; }
     bind "Super+Escape" { spawn "vexel-taskmgr"; }
 
