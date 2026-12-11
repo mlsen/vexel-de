@@ -15,6 +15,7 @@ members = [
   "crates/vexel-polkit",
   "crates/vexel-shot",
   "crates/vexel-clip",
+  "crates/vexel-edit",
 ]
 
 [workspace.package]

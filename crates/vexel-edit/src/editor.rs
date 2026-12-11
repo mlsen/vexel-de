@@ -1,0 +1,675 @@
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use crate::syntax::Language;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VimMode {
+    Normal,
+    Insert,
+    Visual,
+    VisualLine,
+    Command,
+    Search,
+}
+
+impl VimMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Insert => "INSERT",
+            Self::Visual => "VISUAL",
+            Self::VisualLine => "V-LINE",
+            Self::Command => "COMMAND",
+            Self::Search => "SEARCH",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UndoSnapshot {
+    lines: Vec<String>,
+    row: usize,
+    col: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorBuffer {
+    pub path: Option<PathBuf>,
+    pub lang: Language,
+    pub lines: Vec<String>,
+    pub row: usize,
+    pub col: usize,
+    pub scroll_row: usize,
+    pub scroll_col: usize,
+    pub modified: bool,
+
+    pub mode: VimMode,
+    pub pending_op: Option<char>, // 'd', 'y', 'g'
+    pub visual_anchor: Option<(usize, usize)>,
+    pub register: String,
+    pub register_linewise: bool,
+
+    pub command_buf: String,
+    pub search_query: String,
+    pub relative_numbers: bool,
+    pub show_numbers: bool,
+
+    undo_stack: Vec<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
+}
+
+impl EditorBuffer {
+    pub fn new_empty() -> Self {
+        Self {
+            path: None,
+            lang: Language::Plain,
+            lines: vec![String::new()],
+            row: 0,
+            col: 0,
+            scroll_row: 0,
+            scroll_col: 0,
+            modified: false,
+            mode: VimMode::Normal,
+            pending_op: None,
+            visual_anchor: None,
+            register: String::new(),
+            register_linewise: false,
+            command_buf: String::new(),
+            search_query: String::new(),
+            relative_numbers: true,
+            show_numbers: true,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn from_file(path: PathBuf) -> Result<Self, String> {
+        let mut buf = Self::new_empty();
+        buf.lang = Language::from_path(Some(&path));
+        if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("Datei konnte nicht gelesen werden: {e}"))?;
+            let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+            if lines.is_empty() {
+                lines.push(String::new());
+            }
+            buf.lines = lines;
+        }
+        buf.path = Some(path);
+        Ok(buf)
+    }
+
+    pub fn display_name(&self) -> String {
+        let base = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("[Unbenannt]");
+        if self.modified {
+            format!("{base} [+]")
+        } else {
+            base.to_string()
+        }
+    }
+
+    pub fn save(&mut self, override_path: Option<PathBuf>) -> Result<String, String> {
+        if let Some(p) = override_path {
+            self.lang = Language::from_path(Some(&p));
+            self.path = Some(p);
+        }
+        let Some(path) = self.path.clone() else {
+            return Err("Kein Dateiname — nutze :w <pfad>".into());
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let mut content = self.lines.join("\n");
+        content.push('\n');
+        let tmp = path.with_extension("vexel-edit.tmp");
+        fs::write(&tmp, content.as_bytes()).map_err(|e| format!("Schreibfehler: {e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("Rename-Fehler: {e}"))?;
+        self.modified = false;
+        Ok(format!(
+            "\"{}\" {} Zeilen geschrieben",
+            path.display(),
+            self.lines.len()
+        ))
+    }
+
+    pub fn line_char_len(&self, row: usize) -> usize {
+        self.lines
+            .get(row)
+            .map(|l| l.chars().count())
+            .unwrap_or(0)
+    }
+
+    fn byte_idx(line: &str, char_col: usize) -> usize {
+        line.char_indices()
+            .nth(char_col)
+            .map(|(b, _)| b)
+            .unwrap_or(line.len())
+    }
+
+    pub fn clamp_cursor(&mut self) {
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.row = self.row.min(self.lines.len() - 1);
+        let len = self.line_char_len(self.row);
+        let max_col = if self.mode == VimMode::Insert {
+            len
+        } else {
+            len.saturating_sub(1)
+        };
+        self.col = self.col.min(max_col);
+    }
+
+    pub fn ensure_visible(&mut self, vis_rows: usize, vis_cols: usize) {
+        let vr = vis_rows.max(1);
+        let vc = vis_cols.max(8);
+        if self.row < self.scroll_row {
+            self.scroll_row = self.row;
+        } else if self.row >= self.scroll_row + vr {
+            self.scroll_row = self.row + 1 - vr;
+        }
+        if self.col < self.scroll_col {
+            self.scroll_col = self.col;
+        } else if self.col >= self.scroll_col + vc {
+            self.scroll_col = self.col + 1 - vc;
+        }
+    }
+
+    pub fn push_undo(&mut self) {
+        self.undo_stack.push(UndoSnapshot {
+            lines: self.lines.clone(),
+            row: self.row,
+            col: self.col,
+        });
+        if self.undo_stack.len() > 200 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(UndoSnapshot {
+            lines: self.lines.clone(),
+            row: self.row,
+            col: self.col,
+        });
+        self.lines = prev.lines;
+        self.row = prev.row;
+        self.col = prev.col;
+        self.modified = true;
+        self.clamp_cursor();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(UndoSnapshot {
+            lines: self.lines.clone(),
+            row: self.row,
+            col: self.col,
+        });
+        self.lines = next.lines;
+        self.row = next.row;
+        self.col = next.col;
+        self.modified = true;
+        self.clamp_cursor();
+        true
+    }
+
+    // ---- Motions ----
+    pub fn move_left(&mut self) {
+        self.col = self.col.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        let len = self.line_char_len(self.row);
+        let max_c = if self.mode == VimMode::Insert {
+            len
+        } else {
+            len.saturating_sub(1)
+        };
+        if self.col < max_c {
+            self.col += 1;
+        }
+    }
+
+    pub fn move_up(&mut self, n: usize) {
+        self.row = self.row.saturating_sub(n);
+        self.clamp_cursor();
+    }
+
+    pub fn move_down(&mut self, n: usize) {
+        self.row = (self.row + n).min(self.lines.len().saturating_sub(1));
+        self.clamp_cursor();
+    }
+
+    pub fn move_line_start(&mut self) {
+        self.col = 0;
+    }
+
+    pub fn move_first_non_blank(&mut self) {
+        if let Some(line) = self.lines.get(self.row) {
+            self.col = line.chars().take_while(|c| c.is_whitespace()).count();
+        }
+        self.clamp_cursor();
+    }
+
+    pub fn move_line_end(&mut self) {
+        let len = self.line_char_len(self.row);
+        self.col = if self.mode == VimMode::Insert {
+            len
+        } else {
+            len.saturating_sub(1)
+        };
+    }
+
+    pub fn move_word_next(&mut self) {
+        let line: Vec<char> = self.lines[self.row].chars().collect();
+        let mut c = self.col;
+        if c >= line.len() {
+            if self.row + 1 < self.lines.len() {
+                self.row += 1;
+                self.col = 0;
+                self.move_first_non_blank();
+            }
+            return;
+        }
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let start_w = is_word(line[c]);
+        while c < line.len() && !line[c].is_whitespace() && is_word(line[c]) == start_w {
+            c += 1;
+        }
+        while c < line.len() && line[c].is_whitespace() {
+            c += 1;
+        }
+        if c >= line.len() && self.row + 1 < self.lines.len() {
+            self.row += 1;
+            self.col = 0;
+            self.move_first_non_blank();
+        } else {
+            self.col = c.min(line.len().saturating_sub(1));
+        }
+    }
+
+    pub fn move_word_prev(&mut self) {
+        let line: Vec<char> = self.lines[self.row].chars().collect();
+        if self.col == 0 {
+            if self.row > 0 {
+                self.row -= 1;
+                self.move_line_end();
+            }
+            return;
+        }
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut c = self.col.min(line.len().saturating_sub(1));
+        if c > 0 {
+            c -= 1;
+        }
+        while c > 0 && line[c].is_whitespace() {
+            c -= 1;
+        }
+        let target_w = is_word(line[c]);
+        while c > 0 && !line[c - 1].is_whitespace() && is_word(line[c - 1]) == target_w {
+            c -= 1;
+        }
+        self.col = c;
+    }
+
+    pub fn move_word_end(&mut self) {
+        let line: Vec<char> = self.lines[self.row].chars().collect();
+        if line.is_empty() {
+            return;
+        }
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut c = (self.col + 1).min(line.len() - 1);
+        while c + 1 < line.len() && line[c].is_whitespace() {
+            c += 1;
+        }
+        let target_w = is_word(line[c]);
+        while c + 1 < line.len() && !line[c + 1].is_whitespace() && is_word(line[c + 1]) == target_w {
+            c += 1;
+        }
+        self.col = c;
+    }
+
+    // ---- Insert / Editing operations ----
+    pub fn insert_str(&mut self, txt: &str) {
+        if txt.is_empty() {
+            return;
+        }
+        let b = Self::byte_idx(&self.lines[self.row], self.col);
+        self.lines[self.row].insert_str(b, txt);
+        self.col += txt.chars().count();
+        self.modified = true;
+    }
+
+    pub fn insert_newline_autoindent(&mut self) {
+        self.push_undo();
+        let line = &self.lines[self.row];
+        let indent: String = line.chars().take_while(|&c| c == ' ' || c == '\t').collect();
+        let b = Self::byte_idx(line, self.col);
+        let tail = self.lines[self.row].split_off(b);
+        let new_line = format!("{indent}{tail}");
+        self.row += 1;
+        self.col = indent.chars().count();
+        self.lines.insert(self.row, new_line);
+        self.modified = true;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.col > 0 {
+            let b0 = Self::byte_idx(&self.lines[self.row], self.col - 1);
+            let b1 = Self::byte_idx(&self.lines[self.row], self.col);
+            self.lines[self.row].replace_range(b0..b1, "");
+            self.col -= 1;
+            self.modified = true;
+        } else if self.row > 0 {
+            self.push_undo();
+            let cur = self.lines.remove(self.row);
+            self.row -= 1;
+            self.col = self.line_char_len(self.row);
+            self.lines[self.row].push_str(&cur);
+            self.modified = true;
+        }
+    }
+
+    pub fn delete_char_under_cursor(&mut self) {
+        let len = self.line_char_len(self.row);
+        if self.col < len {
+            self.push_undo();
+            let b0 = Self::byte_idx(&self.lines[self.row], self.col);
+            let b1 = Self::byte_idx(&self.lines[self.row], self.col + 1);
+            self.register = self.lines[self.row][b0..b1].to_string();
+            self.register_linewise = false;
+            self.lines[self.row].replace_range(b0..b1, "");
+            self.modified = true;
+            self.clamp_cursor();
+        }
+    }
+
+    pub fn delete_current_line(&mut self) {
+        self.push_undo();
+        let removed = self.lines.remove(self.row);
+        self.register = removed.clone();
+        self.register_linewise = true;
+        copy_to_wayland_clipboard(&removed);
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.modified = true;
+        self.clamp_cursor();
+    }
+
+    pub fn yank_current_line(&mut self) {
+        let line = self.lines[self.row].clone();
+        self.register = line.clone();
+        self.register_linewise = true;
+        copy_to_wayland_clipboard(&line);
+    }
+
+    pub fn join_lines(&mut self) {
+        if self.row + 1 >= self.lines.len() {
+            return;
+        }
+        self.push_undo();
+        let next = self.lines.remove(self.row + 1);
+        let trimmed = next.trim_start();
+        if !self.lines[self.row].is_empty() && !trimmed.is_empty() {
+            self.lines[self.row].push(' ');
+        }
+        self.lines[self.row].push_str(trimmed);
+        self.modified = true;
+    }
+
+    pub fn open_line_below(&mut self) {
+        self.push_undo();
+        let indent: String = self.lines[self.row]
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
+        self.row += 1;
+        self.col = indent.chars().count();
+        self.lines.insert(self.row, indent);
+        self.mode = VimMode::Insert;
+        self.modified = true;
+    }
+
+    pub fn open_line_above(&mut self) {
+        self.push_undo();
+        let indent: String = self.lines[self.row]
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
+        self.col = indent.chars().count();
+        self.lines.insert(self.row, indent);
+        self.mode = VimMode::Insert;
+        self.modified = true;
+    }
+
+    pub fn paste_register(&mut self, before: bool) {
+        let text = if !self.register.is_empty() {
+            self.register.clone()
+        } else if let Some(sys) = read_wayland_clipboard() {
+            sys
+        } else {
+            return;
+        };
+        self.push_undo();
+        if self.register_linewise {
+            let insert_row = if before { self.row } else { self.row + 1 };
+            let new_lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let count = new_lines.len().max(1);
+            if new_lines.is_empty() {
+                self.lines.insert(insert_row.min(self.lines.len()), String::new());
+            } else {
+                for (i, l) in new_lines.into_iter().enumerate() {
+                    self.lines.insert((insert_row + i).min(self.lines.len()), l);
+                }
+            }
+            self.row = insert_row.min(self.lines.len() - 1);
+            let _ = count;
+            self.move_first_non_blank();
+        } else {
+            let len = self.line_char_len(self.row);
+            let insert_col = if before { self.col } else { (self.col + 1).min(len) };
+            let b = Self::byte_idx(&self.lines[self.row], insert_col);
+            let mut parts = text.split('\n');
+            if let Some(first) = parts.next() {
+                let tail = self.lines[self.row].split_off(b);
+                self.lines[self.row].push_str(first);
+                let rest: Vec<&str> = parts.collect();
+                if rest.is_empty() {
+                    self.col = insert_col + first.chars().count().saturating_sub(1);
+                    self.lines[self.row].push_str(&tail);
+                } else {
+                    for (idx, part) in rest.iter().enumerate() {
+                        let mut s = (*part).to_string();
+                        if idx + 1 == rest.len() {
+                            self.col = s.chars().count();
+                            s.push_str(&tail);
+                        }
+                        self.row += 1;
+                        self.lines.insert(self.row, s);
+                    }
+                }
+            }
+        }
+        self.modified = true;
+        self.clamp_cursor();
+    }
+
+    pub fn visual_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.visual_anchor?;
+        let cur = (self.row, self.col);
+        if anchor <= cur {
+            Some((anchor, cur))
+        } else {
+            Some((cur, anchor))
+        }
+    }
+
+    pub fn yank_or_delete_visual(&mut self, delete: bool) {
+        let Some(((r0, c0), (r1, c1))) = self.visual_range() else {
+            return;
+        };
+        let linewise = self.mode == VimMode::VisualLine;
+        if delete {
+            self.push_undo();
+        }
+
+        if linewise {
+            let selected = self.lines[r0..=r1].join("\n");
+            self.register = selected.clone();
+            self.register_linewise = true;
+            copy_to_wayland_clipboard(&selected);
+            if delete {
+                self.lines.drain(r0..=r1);
+                if self.lines.is_empty() {
+                    self.lines.push(String::new());
+                }
+                self.row = r0.min(self.lines.len() - 1);
+                self.col = 0;
+                self.modified = true;
+            }
+        } else if r0 == r1 {
+            let len = self.line_char_len(r0);
+            let b0 = Self::byte_idx(&self.lines[r0], c0.min(len));
+            let b1 = Self::byte_idx(&self.lines[r0], (c1 + 1).min(len));
+            let selected = self.lines[r0][b0..b1].to_string();
+            self.register = selected.clone();
+            self.register_linewise = false;
+            copy_to_wayland_clipboard(&selected);
+            if delete {
+                self.lines[r0].replace_range(b0..b1, "");
+                self.row = r0;
+                self.col = c0;
+                self.modified = true;
+            }
+        } else {
+            let mut out = String::new();
+            let b0 = Self::byte_idx(&self.lines[r0], c0);
+            out.push_str(&self.lines[r0][b0..]);
+            for r in (r0 + 1)..r1 {
+                out.push('\n');
+                out.push_str(&self.lines[r]);
+            }
+            let b1 = Self::byte_idx(&self.lines[r1], (c1 + 1).min(self.line_char_len(r1)));
+            out.push('\n');
+            out.push_str(&self.lines[r1][..b1]);
+            self.register = out.clone();
+            self.register_linewise = false;
+            copy_to_wayland_clipboard(&out);
+            if delete {
+                let tail = self.lines[r1][b1..].to_string();
+                self.lines[r0].truncate(b0);
+                self.lines[r0].push_str(&tail);
+                self.lines.drain((r0 + 1)..=r1);
+                self.row = r0;
+                self.col = c0;
+                self.modified = true;
+            }
+        }
+
+        self.mode = VimMode::Normal;
+        self.visual_anchor = None;
+        self.clamp_cursor();
+    }
+
+    pub fn search_next(&mut self, forward: bool) -> bool {
+        let q = self.search_query.to_ascii_lowercase();
+        if q.is_empty() {
+            return false;
+        }
+        let total = self.lines.len();
+        for step in 1..=total {
+            let r = if forward {
+                (self.row + step) % total
+            } else {
+                (self.row + total - (step % total)) % total
+            };
+            let lower = self.lines[r].to_ascii_lowercase();
+            if let Some(byte_pos) = lower.find(&q) {
+                let char_col = lower[..byte_pos].chars().count();
+                self.row = r;
+                self.col = char_col;
+                self.clamp_cursor();
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub fn copy_to_wayland_clipboard(text: &str) {
+    if let Ok(mut child) = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+    }
+}
+
+pub fn read_wayland_clipboard() -> Option<String> {
+    let out = Command::new("wl-paste").arg("--no-newline").output().ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::tokenize_line;
+
+    #[test]
+    fn vim_editing_motions_undo_and_syntax() {
+        let mut buf = EditorBuffer::new_empty();
+        buf.lines = vec!["fn main() {".into(), "    let x = 42;".into(), "}".into()];
+        buf.lang = Language::Rust;
+
+        // Word motion + dd + p + undo
+        buf.move_word_next();
+        assert_eq!(buf.col, 3); // "main"
+        buf.row = 1;
+        buf.delete_current_line();
+        assert_eq!(buf.lines.len(), 2);
+        buf.paste_register(false);
+        assert_eq!(buf.lines.len(), 3);
+        assert!(buf.undo());
+        assert_eq!(buf.lines.len(), 2);
+        assert!(buf.redo());
+        assert_eq!(buf.lines.len(), 3);
+
+        // Search
+        buf.search_query = "42".into();
+        buf.row = 0;
+        assert!(buf.search_next(true));
+        assert!(buf.lines[buf.row].contains("42"));
+
+        // Syntax highlighting
+        let toks = tokenize_line("fn main() { // hi", Language::Rust);
+        assert_eq!(toks[0], crate::syntax::TokenKind::Keyword);
+        assert_eq!(toks[toks.len() - 1], crate::syntax::TokenKind::Comment);
+    }
+}

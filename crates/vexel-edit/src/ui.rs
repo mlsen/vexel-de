@@ -1,0 +1,548 @@
+use std::collections::HashMap;
+
+use vexel_protocol::{Appearance, Theme};
+use vexel_ui::{Canvas, Color, RasterizedGlyph, TextAlign, TextEngine, TextStyle};
+
+use crate::editor::{EditorBuffer, VimMode};
+use crate::syntax::{tokenize_line, TokenKind};
+
+pub const TAB_BAR_H: f32 = 34.0;
+pub const STATUS_H: f32 = 26.0;
+pub const CMD_BAR_H: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditHit {
+    SelectTab(usize),
+    CloseTab(usize),
+    NewTab,
+}
+
+struct HitRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    hit: EditHit,
+}
+
+pub struct EditRenderer {
+    glyphs: HashMap<(char, bool), RasterizedGlyph>,
+    cached_font: String,
+    cached_px_tenths: u32,
+    pub cell_w: i32,
+    pub cell_h: i32,
+    pub gutter_w: i32,
+    pub editor_y0: i32,
+    pub visible_rows: usize,
+    pub visible_cols: usize,
+    hits: Vec<HitRect>,
+}
+
+impl EditRenderer {
+    pub fn new() -> Self {
+        Self {
+            glyphs: HashMap::with_capacity(256),
+            cached_font: String::new(),
+            cached_px_tenths: 0,
+            cell_w: 16,
+            cell_h: 32,
+            gutter_w: 96,
+            editor_y0: 68,
+            visible_rows: 24,
+            visible_cols: 80,
+            hits: Vec::with_capacity(32),
+        }
+    }
+
+    pub fn hit_test(&self, px: f32, py: f32) -> Option<EditHit> {
+        for h in self.hits.iter().rev() {
+            if px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h {
+                return Some(h.hit);
+            }
+        }
+        None
+    }
+
+    pub fn pixel_to_doc(&self, px: f32, py: f32, scroll_row: usize, scroll_col: usize) -> Option<(usize, usize)> {
+        if (py as i32) < self.editor_y0 {
+            return None;
+        }
+        let rel_y = (py as i32 - self.editor_y0).max(0);
+        let row = scroll_row + (rel_y / self.cell_h.max(1)) as usize;
+        let rel_x = (px as i32 - self.gutter_w).max(0);
+        let col = scroll_col + (rel_x / self.cell_w.max(1)) as usize;
+        Some((row, col))
+    }
+
+    fn ensure_atlas(&mut self, text: &mut TextEngine, font: &str, size_px: f32) {
+        let key_sz = (size_px * 10.0).round() as u32;
+        if self.cached_font != font || self.cached_px_tenths != key_sz {
+            self.glyphs.clear();
+            self.cached_font = font.to_string();
+            self.cached_px_tenths = key_sz;
+            let (cw, ch) = text.measure_mono_cell(Some(font), size_px);
+            self.cell_w = cw.max(6);
+            self.cell_h = ch.max(12);
+        }
+    }
+
+    fn get_glyph(&mut self, text: &mut TextEngine, ch: char, bold: bool, size_px: f32) -> &RasterizedGlyph {
+        let key = (ch, bold);
+        if !self.glyphs.contains_key(&key) {
+            let g = text.rasterize_mono_glyph(ch, Some(&self.cached_font), size_px, bold, false);
+            self.glyphs.insert(key, g);
+        }
+        self.glyphs.get(&key).unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        theme: &Theme,
+        scale: f32,
+        font_pt: f32,
+        tabs: &[EditorBuffer],
+        active_tab: usize,
+        hovered: Option<EditHit>,
+        status_msg: &str,
+    ) {
+        self.hits.clear();
+        let w = canvas.width() as i32;
+        let h = canvas.height() as i32;
+        let s = scale.max(1.0);
+
+        let is_light = theme.meta.appearance == Appearance::Light;
+        let c_bg = Color::from_hex_or(&theme.colors.bg, Color::rgba(19, 22, 29, 255));
+        let c_surf = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 255));
+        let c_title = Color::from_hex_or(&theme.colors.titlebar, Color::rgba(22, 26, 35, 255));
+        let c_border = Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255));
+        let c_accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
+        let c_accent_txt = Color::from_hex_or(&theme.colors.accent_text, Color::WHITE);
+        let c_text = Color::from_hex_or(&theme.colors.text_primary, Color::rgba(232, 236, 244, 255));
+        let c_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let c_muted = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
+        let c_ok = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
+        let c_warn = Color::from_hex_or(&theme.colors.warn, Color::rgba(229, 160, 67, 255));
+        let c_err = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
+        let c_info = Color::from_hex_or(&theme.colors.info, Color::rgba(92, 168, 246, 255));
+
+        let ui_font = Some(theme.typography.ui_font.as_str());
+        let mono_font = theme.typography.mono_font.as_str();
+        let code_px = (font_pt * s).clamp(14.0, 56.0);
+        self.ensure_atlas(text, mono_font, code_px);
+
+        canvas.clear(c_bg);
+
+        // 1. Tab Bar
+        let tb_h = (TAB_BAR_H * s).round() as i32;
+        canvas.fill_rect_fast(0, 0, w, tb_h, c_title);
+        canvas.fill_rect_fast(0, tb_h - 1, w, 1, c_border);
+
+        let mut tx = (8.0 * s).round();
+        let tab_h = tb_h as f32 - 6.0 * s;
+        let tab_y = 3.0 * s;
+        for (idx, buf) in tabs.iter().enumerate() {
+            let active = idx == active_tab;
+            let name = buf.display_name();
+            let tw = (text.measure_width(
+                &name,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.5 * s,
+                    bold: active,
+                    ..Default::default()
+                },
+            ) + 38.0 * s)
+                .clamp(92.0 * s, 210.0 * s);
+
+            let tab_bg = if active {
+                c_bg
+            } else if hovered == Some(EditHit::SelectTab(idx)) {
+                c_surf
+            } else {
+                Color::rgba(0, 0, 0, 0)
+            };
+            if tab_bg.a > 0 {
+                canvas.fill_rounded_rect(tx, tab_y, tw, tab_h, 6.0 * s, tab_bg);
+            }
+            if active {
+                canvas.fill_rect_fast(tx as i32 + 4, (tb_h - (2.0 * s) as i32).max(0), tw as i32 - 8, (2.0 * s).max(2.0) as i32, c_accent);
+            }
+            text.draw_text(
+                canvas,
+                &name,
+                (tx + 9.0 * s) as i32,
+                tab_y as i32,
+                (tw - 28.0 * s) as i32,
+                tab_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.5 * s,
+                    bold: active,
+                    color: if active { c_text } else { c_sec },
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            self.hits.push(HitRect {
+                x: tx,
+                y: tab_y,
+                w: tw,
+                h: tab_h,
+                hit: EditHit::SelectTab(idx),
+            });
+
+            // Close tab button
+            let cx = tx + tw - 20.0 * s;
+            let cy = tab_y + (tab_h - 16.0 * s) * 0.5;
+            let close_hov = hovered == Some(EditHit::CloseTab(idx));
+            if close_hov {
+                canvas.fill_rounded_rect(cx, cy, 16.0 * s, 16.0 * s, 4.0 * s, c_err);
+            }
+            text.draw_text(
+                canvas,
+                "×",
+                cx as i32,
+                cy as i32,
+                (16.0 * s) as i32,
+                (16.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.5 * s,
+                    color: if close_hov { Color::WHITE } else { c_muted },
+                    align: TextAlign::Center,
+                    ..Default::default()
+                },
+            );
+            self.hits.push(HitRect {
+                x: cx,
+                y: cy,
+                w: 16.0 * s,
+                h: 16.0 * s,
+                hit: EditHit::CloseTab(idx),
+            });
+
+            tx += tw + 4.0 * s;
+        }
+
+        // New tab "+" button
+        let plus_w = 24.0 * s;
+        let plus_hov = hovered == Some(EditHit::NewTab);
+        canvas.fill_rounded_rect(
+            tx,
+            tab_y + 2.0 * s,
+            plus_w,
+            tab_h - 4.0 * s,
+            5.0 * s,
+            if plus_hov { c_surf } else { Color::rgba(0, 0, 0, 0) },
+        );
+        text.draw_text(
+            canvas,
+            "+",
+            tx as i32,
+            tab_y as i32,
+            plus_w as i32,
+            tab_h as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 14.0 * s,
+                bold: true,
+                color: c_sec,
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+        self.hits.push(HitRect {
+            x: tx,
+            y: tab_y,
+            w: plus_w,
+            h: tab_h,
+            hit: EditHit::NewTab,
+        });
+
+        let Some(buf) = tabs.get(active_tab) else {
+            return;
+        };
+
+        // 2. Editor Code Canvas + Line Number Gutter
+        let st_h = (STATUS_H * s).round() as i32;
+        let cmd_h = (CMD_BAR_H * s).round() as i32;
+        let editor_y0 = tb_h + (4.0 * s) as i32;
+        let editor_y1 = (h - st_h - cmd_h).max(editor_y0 + self.cell_h);
+        let editor_h = editor_y1 - editor_y0;
+
+        let digits = buf.lines.len().max(99).to_string().len().max(3);
+        let gutter_w = if buf.show_numbers {
+            ((digits + 2) as i32 * self.cell_w + (10.0 * s) as i32).max((48.0 * s) as i32)
+        } else {
+            (10.0 * s) as i32
+        };
+
+        self.editor_y0 = editor_y0;
+        self.gutter_w = gutter_w;
+        self.visible_rows = ((editor_h / self.cell_h.max(1)) as usize).max(1);
+        self.visible_cols = (((w - gutter_w - (12.0 * s) as i32) / self.cell_w.max(1)) as usize).max(8);
+
+        if buf.show_numbers {
+            canvas.fill_rect_fast(0, tb_h, gutter_w - (4.0 * s) as i32, editor_y1 - tb_h, c_title);
+            canvas.fill_rect_fast(gutter_w - (4.0 * s) as i32, tb_h, 1, editor_y1 - tb_h, c_border);
+        }
+
+        let vis_range = buf.visual_range();
+        let search_lc = buf.search_query.to_ascii_lowercase();
+
+        let tok_color = |kind: TokenKind| -> Color {
+            match kind {
+                TokenKind::Normal => c_text,
+                TokenKind::Keyword => if is_light { Color::rgba(147, 51, 234, 255) } else { Color::rgba(198, 120, 221, 255) },
+                TokenKind::Type => c_info,
+                TokenKind::String => c_ok,
+                TokenKind::Comment => c_muted,
+                TokenKind::Number => c_warn,
+                TokenKind::Macro => c_accent,
+            }
+        };
+
+        let cur_line_hl = if is_light {
+            Color::rgba(15, 23, 42, 12)
+        } else {
+            Color::rgba(255, 255, 255, 11)
+        };
+        let sel_hl = c_accent.with_alpha(if is_light { 58 } else { 82 });
+        let match_hl = c_warn.with_alpha(92);
+
+        for screen_r in 0..self.visible_rows {
+            let doc_r = buf.scroll_row + screen_r;
+            let py = editor_y0 + screen_r as i32 * self.cell_h;
+            if py + self.cell_h > editor_y1 {
+                break;
+            }
+
+            if doc_r >= buf.lines.len() {
+                // Classic Vim "~" tilde on empty lines beyond EOF
+                let g = self.get_glyph(text, '~', false, code_px);
+                canvas.blit_alpha_mask(
+                    &g.mask,
+                    g.width,
+                    g.height,
+                    (10.0 * s) as i32 + g.offset_x,
+                    py + g.offset_y,
+                    c_muted.with_alpha(130),
+                );
+                continue;
+            }
+
+            // Active line highlight
+            if doc_r == buf.row {
+                canvas.fill_rect_fast(gutter_w - (3.0 * s) as i32, py, w - gutter_w + (3.0 * s) as i32, self.cell_h, cur_line_hl);
+            }
+
+            // Line number (absolute or Vim relative!)
+            if buf.show_numbers {
+                let num = if buf.relative_numbers && doc_r != buf.row {
+                    doc_r.abs_diff(buf.row)
+                } else {
+                    doc_r + 1
+                };
+                let num_str = format!("{num:>digits$}");
+                let num_col = if doc_r == buf.row { c_accent } else { c_muted };
+                let mut nx = (8.0 * s) as i32;
+                for ch in num_str.chars() {
+                    if ch != ' ' {
+                        let g = self.get_glyph(text, ch, doc_r == buf.row, code_px);
+                        canvas.blit_alpha_mask(&g.mask, g.width, g.height, nx + g.offset_x, py + g.offset_y, num_col);
+                    }
+                    nx += self.cell_w;
+                }
+            }
+
+            let line = &buf.lines[doc_r];
+            let chars: Vec<char> = line.chars().collect();
+            let tokens = tokenize_line(line, buf.lang);
+
+            // Search match highlights on this line
+            if !search_lc.is_empty() {
+                let lower = line.to_ascii_lowercase();
+                let mut offset = 0usize;
+                while let Some(pos) = lower[offset..].find(&search_lc) {
+                    let abs_b = offset + pos;
+                    let c_start = lower[..abs_b].chars().count();
+                    let c_len = search_lc.chars().count();
+                    for mc in c_start..(c_start + c_len) {
+                        if mc >= buf.scroll_col && mc < buf.scroll_col + self.visible_cols {
+                            let sx = gutter_w + (mc - buf.scroll_col) as i32 * self.cell_w;
+                            canvas.fill_rect_fast(sx, py, self.cell_w, self.cell_h, match_hl);
+                        }
+                    }
+                    offset = abs_b + search_lc.len().max(1);
+                }
+            }
+
+            // Visual selection highlight
+            if let Some(((r0, c0), (r1, c1))) = vis_range {
+                if doc_r >= r0 && doc_r <= r1 {
+                    let (sc, ec) = if buf.mode == VimMode::VisualLine {
+                        (0, chars.len().max(1))
+                    } else if r0 == r1 {
+                        (c0, c1 + 1)
+                    } else if doc_r == r0 {
+                        (c0, chars.len().max(1))
+                    } else if doc_r == r1 {
+                        (0, c1 + 1)
+                    } else {
+                        (0, chars.len().max(1))
+                    };
+                    let s_vis = sc.max(buf.scroll_col);
+                    let e_vis = ec.min(buf.scroll_col + self.visible_cols);
+                    if e_vis > s_vis {
+                        let hx = gutter_w + (s_vis - buf.scroll_col) as i32 * self.cell_w;
+                        let hw = (e_vis - s_vis) as i32 * self.cell_w;
+                        canvas.fill_rect_fast(hx, py, hw, self.cell_h, sel_hl);
+                    }
+                }
+            }
+
+            // Draw characters via pre-cached GlyphAtlas!
+            let end_c = (buf.scroll_col + self.visible_cols).min(chars.len());
+            for doc_c in buf.scroll_col..end_c {
+                let ch = chars[doc_c];
+                if ch == ' ' || ch == '\t' {
+                    continue;
+                }
+                let px = gutter_w + (doc_c - buf.scroll_col) as i32 * self.cell_w;
+                let tok = tokens.get(doc_c).copied().unwrap_or(TokenKind::Normal);
+                let bold = tok == TokenKind::Keyword;
+                let is_block_cursor = doc_r == buf.row
+                    && doc_c == buf.col
+                    && matches!(buf.mode, VimMode::Normal | VimMode::Visual | VimMode::VisualLine);
+
+                let fg = if is_block_cursor { c_accent_txt } else { tok_color(tok) };
+                if is_block_cursor {
+                    canvas.fill_rect_fast(px, py, self.cell_w, self.cell_h, c_accent);
+                }
+                let g = self.get_glyph(text, ch, bold, code_px);
+                canvas.blit_alpha_mask(&g.mask, g.width, g.height, px + g.offset_x, py + g.offset_y, fg);
+            }
+
+            // Draw cursor when on empty/end-of-line or in INSERT mode (bar cursor)
+            if doc_r == buf.row && buf.col >= buf.scroll_col && buf.col < buf.scroll_col + self.visible_cols {
+                let px = gutter_w + (buf.col - buf.scroll_col) as i32 * self.cell_w;
+                if buf.mode == VimMode::Insert {
+                    canvas.fill_rect_fast(px, py + 2, (2.0 * s).max(2.0) as i32, self.cell_h - 4, c_ok);
+                } else if buf.col >= chars.len() || chars[buf.col] == ' ' {
+                    canvas.fill_rect_fast(px, py, self.cell_w, self.cell_h, c_accent.with_alpha(210));
+                }
+            }
+        }
+
+        // 3. Lualine-Style Vim Statusline
+        let st_y = h - st_h - cmd_h;
+        canvas.fill_rect_fast(0, st_y, w, st_h, c_surf);
+        canvas.fill_rect_fast(0, st_y, w, 1, c_border);
+
+        let mode_bg = match buf.mode {
+            VimMode::Normal => c_accent,
+            VimMode::Insert => c_ok,
+            VimMode::Visual | VimMode::VisualLine => c_warn,
+            VimMode::Command | VimMode::Search => c_info,
+        };
+        let mode_w = (76.0 * s).round() as i32;
+        canvas.fill_rect_fast(0, st_y, mode_w, st_h, mode_bg);
+        text.draw_text(
+            canvas,
+            buf.mode.label(),
+            0,
+            st_y,
+            mode_w,
+            st_h,
+            TextStyle {
+                font_family: Some(mono_font),
+                monospace: true,
+                size: 11.0 * s,
+                bold: true,
+                color: Color::rgba(14, 18, 26, 255),
+                align: TextAlign::Center,
+            },
+        );
+
+        let pending_txt = buf
+            .pending_op
+            .map(|c| format!("  [{c}..]"))
+            .unwrap_or_default();
+        let left_info = format!("  {}  ·  {}{}", buf.display_name(), buf.lang.label(), pending_txt);
+        text.draw_text(
+            canvas,
+            &left_info,
+            mode_w + 4,
+            st_y,
+            (w - mode_w - (220.0 * s) as i32).max(80),
+            st_h,
+            TextStyle {
+                font_family: Some(mono_font),
+                monospace: true,
+                size: 11.0 * s,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let pct = ((buf.row + 1) * 100 / buf.lines.len().max(1)).min(100);
+        let right_info = format!(
+            "{}Ln {}, Col {}  ·  {}%  ",
+            if buf.relative_numbers { "rnu · " } else { "" },
+            buf.row + 1,
+            buf.col + 1,
+            pct
+        );
+        text.draw_text(
+            canvas,
+            &right_info,
+            (w - (240.0 * s) as i32).max(mode_w),
+            st_y,
+            (236.0 * s) as i32,
+            st_h,
+            TextStyle {
+                font_family: Some(mono_font),
+                monospace: true,
+                size: 11.0 * s,
+                color: c_sec,
+                align: TextAlign::Right,
+                ..Default::default()
+            },
+        );
+
+        // 4. Bottom Command / Search / Status Echo Line
+        let cmd_y = h - cmd_h;
+        canvas.fill_rect_fast(0, cmd_y, w, cmd_h, c_title);
+        let echo_txt = match buf.mode {
+            VimMode::Command => format!(":{}|", buf.command_buf),
+            VimMode::Search => format!("/{}|", buf.command_buf),
+            _ if !status_msg.is_empty() => status_msg.to_string(),
+            _ => "Vim: i Insert · v Visual · dd/yy/p · u/Ctrl+R Undo · / Suche · :w :q :wq · Ctrl+S Speichern".to_string(),
+        };
+        let echo_col = match buf.mode {
+            VimMode::Command | VimMode::Search => c_text,
+            _ if !status_msg.is_empty() => c_accent,
+            _ => c_muted,
+        };
+        text.draw_text(
+            canvas,
+            &echo_txt,
+            (10.0 * s) as i32,
+            cmd_y,
+            w - (20.0 * s) as i32,
+            cmd_h,
+            TextStyle {
+                font_family: Some(mono_font),
+                monospace: true,
+                size: 11.0 * s,
+                color: echo_col,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+    }
+}

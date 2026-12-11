@@ -454,6 +454,59 @@ pub fn open_with_default_app(path: &Path) {
         }
     }
 
+    let is_text_code = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "rs" | "nix"
+                    | "toml"
+                    | "kdl"
+                    | "json"
+                    | "jsonc"
+                    | "md"
+                    | "markdown"
+                    | "txt"
+                    | "log"
+                    | "sh"
+                    | "bash"
+                    | "zsh"
+                    | "py"
+                    | "js"
+                    | "jsx"
+                    | "ts"
+                    | "tsx"
+                    | "c"
+                    | "h"
+                    | "cpp"
+                    | "hpp"
+                    | "go"
+                    | "css"
+                    | "scss"
+                    | "html"
+                    | "xml"
+                    | "yaml"
+                    | "yml"
+                    | "conf"
+                    | "ini"
+                    | "cfg"
+                    | "env"
+            )
+        })
+        .unwrap_or(false);
+
+    if is_text_code {
+        let resolved = env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("vexel-edit")))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("vexel-edit"));
+        if Command::new(&resolved).arg(path).spawn().is_ok() {
+            return;
+        }
+    }
+
     let _ = Command::new("xdg-open").arg(path).spawn();
 }
 

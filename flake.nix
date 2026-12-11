@@ -92,7 +92,7 @@
             DesktopNames=VEXEL
             EOF
 
-            for bin in vexel-wm vexel-shell vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip; do
+            for bin in vexel-wm vexel-shell vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip vexel-edit; do
               wrapProgram $out/bin/$bin \
                 --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
                 --set-default VEXEL_THEMES_DIR "$out/share/vexel/themes"

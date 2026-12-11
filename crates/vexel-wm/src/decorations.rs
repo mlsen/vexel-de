@@ -282,6 +282,12 @@ fn app_badge_label(app_id: &str, title: &str) -> String {
     if id.contains("shot") {
         return "SS".to_string();
     }
+    if id.contains("edit") || id.contains("vim") || id.contains("nvim") {
+        return "ED".to_string();
+    }
+    if id.contains("clip") {
+        return "CB".to_string();
+    }
     if id.contains("firefox") || id.contains("chrom") || id.contains("brave") || id.contains("zen") {
         return "WB".to_string();
     }

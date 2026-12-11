@@ -57,6 +57,12 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
             badge: "CB".to_string(),
         },
         DesktopApp {
+            name: "VEXEL Edit (Vim)".to_string(),
+            comment: "Schneller Code-Editor mit Vim-Modus & Syntax-Highlighting".to_string(),
+            exec: "vexel-edit".to_string(),
+            badge: "ED".to_string(),
+        },
+        DesktopApp {
             name: "Terminal (foot)".to_string(),
             comment: "Fallback Wayland Terminal".to_string(),
             exec: "foot -f monospace:size=11".to_string(),
@@ -72,6 +78,7 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     seen_names.insert("vexel einstellungen".to_string());
     seen_names.insert("vexel snipping tool".to_string());
     seen_names.insert("vexel clipboard".to_string());
+    seen_names.insert("vexel edit (vim)".to_string());
     seen_names.insert("terminal (foot)".to_string());
 
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -109,8 +116,8 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     }
 
     // Keep pinned VEXEL core apps first, sort remaining alphabetically
-    if apps.len() > 8 {
-        apps[8..].sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    if apps.len() > 9 {
+        apps[9..].sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     }
     apps
 }
