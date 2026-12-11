@@ -307,10 +307,12 @@ impl TaskbarState {
         // SNI System Tray icons (just left of Quick Settings on primary bar)
         let mut next_right_x = qs_rect.x - gap;
         if self.show_telemetry && !self.tray_items.is_empty() {
-            let tray_btn_s = (item_h - (2.0 * s).round() as i32).clamp(22, (30.0 * s).round() as i32);
+            let tray_btn_s = ((24.0 * s).round() as i32).clamp(20, item_h);
+            let tray_icon_target = ((16.0 * s).round() as i32).clamp(12, (tray_btn_s - 4).max(12));
+            let tray_badge_s = ((18.0 * s).round() as i32).clamp(14, (tray_btn_s - 2).max(14));
             let tray_y = item_y + (item_h - tray_btn_s) / 2;
-            let tray_gap = (4.0 * s).round() as i32;
-            let max_tray = self.tray_items.len().min(6);
+            let tray_gap = (2.0 * s).round() as i32;
+            let max_tray = self.tray_items.len().min(10);
             let err_col = Color::from_hex_or(&self.theme.colors.err, Color::rgba(229, 91, 105, 255));
 
             for idx in (0..max_tray).rev() {
@@ -333,38 +335,45 @@ impl TaskbarState {
                     );
                 }
                 if let Some(ref pix) = item.pixmap {
-                    let inset = (4.0 * s).round() as i32;
-                    let icon_s = (tray_btn_s - inset * 2).max(12);
-                    canvas.draw_rgba_scaled(
+                    let dst = fit_tray_icon_rect(
+                        rect,
+                        pix.width,
+                        pix.height,
+                        pix.opaque_fill_ratio(),
+                        tray_icon_target,
+                    );
+                    canvas.draw_rgba_scaled_smooth(
                         &pix.rgba,
                         pix.width,
                         pix.height,
-                        rect.x + inset,
-                        rect.y + inset,
-                        icon_s,
-                        icon_s,
+                        dst.x,
+                        dst.y,
+                        dst.w,
+                        dst.h,
                     );
                 } else {
+                    let bx = rect.x + (rect.w - tray_badge_s) / 2;
+                    let by = rect.y + (rect.h - tray_badge_s) / 2;
                     canvas.fill_rounded_rect(
-                        rect.x as f32 + (2.0 * s),
-                        rect.y as f32 + (2.0 * s),
-                        rect.w as f32 - (4.0 * s),
-                        rect.h as f32 - (4.0 * s),
-                        (4.0 * s).clamp(2.0, 6.0),
+                        bx as f32,
+                        by as f32,
+                        tray_badge_s as f32,
+                        tray_badge_s as f32,
+                        (4.0 * s).clamp(2.0, 5.0),
                         surface,
                     );
                     let lbl = item.short_label();
                     text.draw_text(
                         canvas,
                         &lbl,
-                        rect.x,
-                        rect.y,
-                        rect.w,
-                        rect.h,
+                        bx,
+                        by,
+                        tray_badge_s,
+                        tray_badge_s,
                         TextStyle {
                             font_family: Some(&mono_font),
                             monospace: true,
-                            size: (small_size * 0.78).max(8.5),
+                            size: (small_size * 0.76).max(8.5),
                             bold: true,
                             color: text_pri,
                             align: TextAlign::Center,
@@ -768,5 +777,72 @@ fn app_badge(app_id: &str, title: &str) -> String {
         "W".to_string()
     } else {
         chars.to_ascii_uppercase()
+    }
+}
+
+/// Computes an aspect-preserving, optically balanced destination rect inside `container`
+/// for a normalized tray icon pixmap. Heavy full-bleed square/circular icons receive a
+/// subtle optical weight reduction so they visually match lighter symbolic glyphs.
+fn fit_tray_icon_rect(
+    container: HitRect,
+    pix_w: u32,
+    pix_h: u32,
+    fill_ratio: f32,
+    target_px: i32,
+) -> HitRect {
+    let target = target_px.max(1) as f32;
+    let pw = pix_w.max(1) as f32;
+    let ph = pix_h.max(1) as f32;
+    let aspect_ratio = pw.min(ph) / pw.max(ph);
+
+    let optical_scale = if aspect_ratio >= 0.75 && fill_ratio > 0.60 {
+        let t = ((fill_ratio - 0.60) / 0.25).clamp(0.0, 1.0);
+        1.0 - t * 0.12
+    } else {
+        1.0
+    };
+    let max_side = (target * optical_scale).max(8.0);
+    let scale = (max_side / pw).min(max_side / ph);
+    let dst_w = (pw * scale).round().max(1.0) as i32;
+    let dst_h = (ph * scale).round().max(1.0) as i32;
+    HitRect {
+        x: container.x + (container.w - dst_w) / 2,
+        y: container.y + (container.h - dst_h) / 2,
+        w: dst_w,
+        h: dst_h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_tray_icons_with_aspect_preservation_and_optical_balance() {
+        let btn = HitRect {
+            x: 100,
+            y: 10,
+            w: 48,
+            h: 48,
+        };
+        // Light glyph (e.g. Discord trimmed to 18x18): full 32x32 target
+        let discord = fit_tray_icon_rect(btn, 18, 18, 0.30, 32);
+        assert_eq!((discord.w, discord.h), (32, 32));
+        assert_eq!((discord.x, discord.y), (108, 18));
+
+        // Telegram trimmed to 61x56: preserves slight landscape aspect
+        let telegram = fit_tray_icon_rect(btn, 61, 56, 0.45, 32);
+        assert_eq!(telegram.w, 32);
+        assert!(telegram.h >= 28 && telegram.h <= 30);
+
+        // Flameshot full-bleed 48x48 (fill 0.78): optically compensated slightly smaller
+        let flameshot = fit_tray_icon_rect(btn, 48, 48, 0.78, 32);
+        assert_eq!(flameshot.w, flameshot.h);
+        assert!(flameshot.w < 32 && flameshot.w >= 28);
+
+        // Wide horizontal logo (e.g. Zero Trust 48x22): keeps aspect ratio without stretching
+        let wide = fit_tray_icon_rect(btn, 48, 22, 0.61, 32);
+        assert_eq!(wide.w, 32);
+        assert!(wide.h >= 14 && wide.h <= 16);
     }
 }

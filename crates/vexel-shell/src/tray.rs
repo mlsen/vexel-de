@@ -15,6 +15,70 @@ pub struct TrayIconPixmap {
     pub rgba: Vec<u8>,
 }
 
+impl TrayIconPixmap {
+    /// Trims transparent outer padding so apps that include internal margins (e.g. 18x18 inside 24x24)
+    /// and apps that draw edge-to-edge (e.g. Flameshot, Telegram) share a uniform visual scale.
+    pub fn normalize_bounds(&self) -> Self {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || self.rgba.len() < w * h * 4 {
+            return self.clone();
+        }
+        const ALPHA_THRESHOLD: u8 = 8;
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut found = false;
+
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if self.rgba[(row + x) * 4 + 3] > ALPHA_THRESHOLD {
+                    found = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if !found {
+            return self.clone();
+        }
+        let nw = max_x - min_x + 1;
+        let nh = max_y - min_y + 1;
+        if nw == w && nh == h {
+            return self.clone();
+        }
+        let mut out = Vec::with_capacity(nw * nh * 4);
+        for y in min_y..=max_y {
+            let start = (y * w + min_x) * 4;
+            let end = start + nw * 4;
+            out.extend_from_slice(&self.rgba[start..end]);
+        }
+        Self {
+            width: nw as u32,
+            height: nh as u32,
+            rgba: out,
+        }
+    }
+
+    /// Mean alpha coverage in `[0.0, 1.0]` used for subtle optical weight compensation
+    /// on heavy full-bleed icons vs. lighter symbolic/outlined glyphs.
+    pub fn opaque_fill_ratio(&self) -> f32 {
+        let pixels = (self.width as usize) * (self.height as usize);
+        if pixels == 0 || self.rgba.len() < pixels * 4 {
+            return 0.0;
+        }
+        let sum: u64 = self.rgba[..pixels * 4]
+            .chunks_exact(4)
+            .map(|px| px[3] as u64)
+            .sum();
+        (sum as f64 / (pixels as f64 * 255.0)) as f32
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayItem {
     /// Unique identifier (`bus_name/object_path`)
@@ -160,7 +224,7 @@ fn fetch_sni_item(conn: &Connection, key: &str) -> Option<TrayItem> {
     let title: String = proxy.get_property("Title").unwrap_or_default();
     let icon_name: String = proxy.get_property("IconName").unwrap_or_default();
 
-    // Pick best-sized pixmap (preferring >= 24px, largest available)
+    // Pick best-sized pixmap (preferring >= 24px, largest available) and trim transparent margins
     let pixmap = proxy
         .get_property::<Vec<(i32, i32, Vec<u8>)>>("IconPixmap")
         .ok()
@@ -169,6 +233,7 @@ fn fetch_sni_item(conn: &Connection, key: &str) -> Option<TrayItem> {
             list.into_iter()
                 .rev()
                 .find_map(|(w, h, data)| sni_argb32_to_rgba(w, h, &data))
+                .map(|pix| pix.normalize_bounds())
         });
 
     Some(TrayItem {
@@ -364,5 +429,28 @@ mod tests {
         let argb = [255u8, 10, 20, 30, 128, 40, 50, 60];
         let pix = sni_argb32_to_rgba(2, 1, &argb).expect("valid pixmap");
         assert_eq!(pix.rgba, vec![10, 20, 30, 255, 40, 50, 60, 128]);
+    }
+
+    #[test]
+    fn trims_transparent_margins_and_computes_fill_ratio() {
+        // 4x4 pixmap with a 2x2 opaque block in the center
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        for y in 1..=2 {
+            for x in 1..=2 {
+                let off = (y * 4 + x) * 4;
+                rgba[off] = 200;
+                rgba[off + 1] = 100;
+                rgba[off + 2] = 50;
+                rgba[off + 3] = 255;
+            }
+        }
+        let pix = TrayIconPixmap {
+            width: 4,
+            height: 4,
+            rgba,
+        };
+        let trimmed = pix.normalize_bounds();
+        assert_eq!((trimmed.width, trimmed.height), (2, 2));
+        assert!((trimmed.opaque_fill_ratio() - 1.0).abs() < 1e-4);
     }
 }

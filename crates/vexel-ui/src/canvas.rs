@@ -355,6 +355,142 @@ impl Canvas {
         }
     }
 
+    /// Blits a straight-alpha RGBA image with premultiplied-alpha area-box downsampling
+    /// (and premultiplied bilinear interpolation when upscaling) for crisp UI/tray icons.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rgba_scaled_smooth(
+        &mut self,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+    ) {
+        if src_w == 0 || src_h == 0 || dst_w <= 0 || dst_h <= 0 {
+            return;
+        }
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        if src_rgba.len() < sw * sh * 4 {
+            return;
+        }
+
+        let downscale = (dst_w as u32) < src_w || (dst_h as u32) < src_h;
+        let sw_f = src_w as f32;
+        let sh_f = src_h as f32;
+        let dw_f = dst_w as f32;
+        let dh_f = dst_h as f32;
+
+        if downscale {
+            for dy in 0..dst_h {
+                let fy0 = (dy as f32) * sh_f / dh_f;
+                let fy1 = ((dy + 1) as f32) * sh_f / dh_f;
+                let y_start = (fy0.floor() as usize).min(sh - 1);
+                let y_end = (fy1.ceil() as usize).clamp(y_start + 1, sh);
+
+                for dx in 0..dst_w {
+                    let fx0 = (dx as f32) * sw_f / dw_f;
+                    let fx1 = ((dx + 1) as f32) * sw_f / dw_f;
+                    let x_start = (fx0.floor() as usize).min(sw - 1);
+                    let x_end = (fx1.ceil() as usize).clamp(x_start + 1, sw);
+
+                    let mut acc_r = 0.0f32;
+                    let mut acc_g = 0.0f32;
+                    let mut acc_b = 0.0f32;
+                    let mut acc_a = 0.0f32;
+                    let mut acc_w = 0.0f32;
+
+                    for sy in y_start..y_end {
+                        let wy = ((sy + 1) as f32).min(fy1) - (sy as f32).max(fy0);
+                        if wy <= 0.0 {
+                            continue;
+                        }
+                        let row = sy * sw;
+                        for sx in x_start..x_end {
+                            let wx = ((sx + 1) as f32).min(fx1) - (sx as f32).max(fx0);
+                            if wx <= 0.0 {
+                                continue;
+                            }
+                            let w = wx * wy;
+                            let off = (row + sx) * 4;
+                            let af = src_rgba[off + 3] as f32 / 255.0;
+                            let aw = af * w;
+                            acc_r += src_rgba[off] as f32 * aw;
+                            acc_g += src_rgba[off + 1] as f32 * aw;
+                            acc_b += src_rgba[off + 2] as f32 * aw;
+                            acc_a += aw;
+                            acc_w += w;
+                        }
+                    }
+
+                    if acc_w > 0.0 && acc_a > 0.0 {
+                        let out_a = ((acc_a / acc_w).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        if out_a > 0 {
+                            let out_r = (acc_r / acc_a).round().clamp(0.0, 255.0) as u8;
+                            let out_g = (acc_g / acc_a).round().clamp(0.0, 255.0) as u8;
+                            let out_b = (acc_b / acc_a).round().clamp(0.0, 255.0) as u8;
+                            self.blend_pixel(
+                                dst_x + dx,
+                                dst_y + dy,
+                                Color::rgba(out_r, out_g, out_b, out_a),
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            for dy in 0..dst_h {
+                let fy = ((dy as f32 + 0.5) * sh_f / dh_f - 0.5).clamp(0.0, (sh - 1) as f32);
+                let y0 = fy.floor() as usize;
+                let y1 = (y0 + 1).min(sh - 1);
+                let ty = fy - y0 as f32;
+                let ity = 1.0 - ty;
+
+                for dx in 0..dst_w {
+                    let fx = ((dx as f32 + 0.5) * sw_f / dw_f - 0.5).clamp(0.0, (sw - 1) as f32);
+                    let x0 = fx.floor() as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let tx = fx - x0 as f32;
+                    let itx = 1.0 - tx;
+
+                    let samples = [
+                        ((y0 * sw + x0) * 4, itx * ity),
+                        ((y0 * sw + x1) * 4, tx * ity),
+                        ((y1 * sw + x0) * 4, itx * ty),
+                        ((y1 * sw + x1) * 4, tx * ty),
+                    ];
+                    let mut acc_r = 0.0f32;
+                    let mut acc_g = 0.0f32;
+                    let mut acc_b = 0.0f32;
+                    let mut acc_a = 0.0f32;
+                    for (off, w) in samples {
+                        let af = src_rgba[off + 3] as f32 / 255.0;
+                        let aw = af * w;
+                        acc_r += src_rgba[off] as f32 * aw;
+                        acc_g += src_rgba[off + 1] as f32 * aw;
+                        acc_b += src_rgba[off + 2] as f32 * aw;
+                        acc_a += aw;
+                    }
+                    if acc_a > 0.0 {
+                        let out_a = (acc_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        if out_a > 0 {
+                            let out_r = (acc_r / acc_a).round().clamp(0.0, 255.0) as u8;
+                            let out_g = (acc_g / acc_a).round().clamp(0.0, 255.0) as u8;
+                            let out_b = (acc_b / acc_a).round().clamp(0.0, 255.0) as u8;
+                            self.blend_pixel(
+                                dst_x + dx,
+                                dst_y + dy,
+                                Color::rgba(out_r, out_g, out_b, out_a),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// High-performance zoomed & panned RGBA image viewport blitter with bilinear filtering
     /// (and crisp nearest-neighbor at >= 4x zoom) + subtle checkerboard for transparency.
     #[allow(clippy::too_many_arguments)]
@@ -549,4 +685,48 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
     pb.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_rgba_scaled_smooth_downscales_and_upscales_without_dark_halo() {
+        // 4x4 image: left half transparent black (0,0,0,0), right half opaque white (255,255,255,255)
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 2..4 {
+                let off = (y * 4 + x) * 4;
+                src[off] = 255;
+                src[off + 1] = 255;
+                src[off + 2] = 255;
+                src[off + 3] = 255;
+            }
+        }
+        // Downscale 4x4 -> 2x2 onto black background: left col stays black, right col stays white
+        let mut c = Canvas::new(4, 4).unwrap();
+        c.clear(Color::rgba(0, 0, 0, 255));
+        c.draw_rgba_scaled_smooth(&src, 4, 4, 0, 0, 2, 2);
+        let bytes = c.as_rgba_bytes();
+        assert_eq!(&bytes[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&bytes[4..8], &[255, 255, 255, 255]);
+
+        // Downscale 4x4 -> 1x1 onto pure white background: semi-transparent white over white stays pure white (no dark fringe!)
+        let mut c2 = Canvas::new(2, 2).unwrap();
+        c2.clear(Color::WHITE);
+        c2.draw_rgba_scaled_smooth(&src, 4, 4, 0, 0, 1, 1);
+        assert_eq!(&c2.as_rgba_bytes()[0..4], &[255, 255, 255, 255]);
+
+        // Upscale 2x2 -> 4x4 onto white background: stays pure white without dark fringe
+        let src2 = [
+            0, 0, 0, 0, 255, 255, 255, 255,
+            0, 0, 0, 0, 255, 255, 255, 255,
+        ];
+        let mut c3 = Canvas::new(4, 4).unwrap();
+        c3.clear(Color::WHITE);
+        c3.draw_rgba_scaled_smooth(&src2, 2, 2, 0, 0, 4, 4);
+        assert_eq!(&c3.as_rgba_bytes()[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&c3.as_rgba_bytes()[((4 + 2) * 4)..((4 + 2) * 4 + 4)], &[255, 255, 255, 255]);
+    }
 }
