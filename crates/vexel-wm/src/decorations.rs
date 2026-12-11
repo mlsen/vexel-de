@@ -16,10 +16,10 @@ use smithay::{
     render_elements,
     utils::{Logical, Point, Rectangle, Scale, Size, Transform},
 };
-use vexel_protocol::{SnapZone, Theme};
-use vexel_ui::{Canvas, Color, TextAlign, TextStyle};
+use vexel_protocol::{Appearance, SnapZone, Theme};
+use vexel_ui::{render_theme_wallpaper, Canvas, Color, TextAlign, TextStyle};
 
-use crate::state::{parse_hex_rgba, TitleCacheKey, TitlebarTextCache, VexelState};
+use crate::state::{parse_hex_rgba, TitleCacheKey, TitlebarTextCache, VexelState, WallpaperCacheKey};
 
 render_elements! {
     pub VexelRenderElement<=GlesRenderer>;
@@ -59,7 +59,6 @@ pub struct TitlebarLayout {
     pub max_btn: Rectangle<i32, Logical>,
     pub min_btn: Rectangle<i32, Logical>,
     pub accent_badge: Rectangle<i32, Logical>,
-    pub title_area: Rectangle<i32, Logical>,
 }
 
 pub fn compute_titlebar_layout(
@@ -88,10 +87,6 @@ pub fn compute_titlebar_layout(
     let badge_x = titlebar.loc.x + 10;
     let badge_y = titlebar.loc.y + (tb_h - badge_size) / 2;
 
-    let title_x = badge_x + badge_size + 9;
-    let title_w = (min_x - 10 - title_x).max(0);
-    let title_area = Rectangle::new((title_x, titlebar.loc.y).into(), (title_w, tb_h).into());
-
     TitlebarLayout {
         titlebar,
         outer,
@@ -99,7 +94,6 @@ pub fn compute_titlebar_layout(
         max_btn: Rectangle::new((max_x, btn_y).into(), (btn_w, btn_h).into()),
         min_btn: Rectangle::new((min_x, btn_y).into(), (btn_w, btn_h).into()),
         accent_badge: Rectangle::new((badge_x, badge_y).into(), (badge_size, badge_size).into()),
-        title_area,
     }
 }
 
@@ -207,7 +201,104 @@ fn with_alpha(mut c: [f32; 4], alpha: f32) -> [f32; 4] {
     c
 }
 
-/// Push SSD titlebar (with cached cosmic-text title!) & focus border in **front-to-back** order.
+/// Renders (and caches) the procedural Mockup desktop wallpaper for the active theme.
+pub fn push_wallpaper(
+    out: &mut Vec<VexelRenderElement>,
+    renderer: &mut GlesRenderer,
+    state: &mut VexelState,
+    loc: Point<i32, Logical>,
+    logical_size: Size<i32, Logical>,
+    scale: Scale<f64>,
+) {
+    let w = logical_size.w.max(1);
+    let h = logical_size.h.max(1);
+    let key = WallpaperCacheKey {
+        width: w,
+        height: h,
+        theme_id: state.theme.meta.id.clone(),
+    };
+
+    if !state.wallpaper_cache.contains_key(&key) {
+        // Keep cache bounded (e.g. after theme switches or window resizes)
+        if state.wallpaper_cache.len() > 6 {
+            state.wallpaper_cache.clear();
+        }
+        let fb_bg = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(14, 17, 23, 255));
+        let fb_acc = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+        if let Some(canvas) = render_theme_wallpaper(
+            w as u32,
+            h as u32,
+            &state.theme.meta.id,
+            fb_bg,
+            fb_acc,
+            1.0,
+        ) {
+            let mem = MemoryRenderBuffer::from_slice(
+                canvas.as_rgba_bytes(),
+                Fourcc::Abgr8888,
+                (w, h),
+                1,
+                Transform::Normal,
+                None,
+            );
+            state.wallpaper_cache.insert(key.clone(), mem);
+        }
+    }
+
+    if let Some(buf) = state.wallpaper_cache.get(&key) {
+        if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            loc.to_f64().to_physical(scale),
+            buf,
+            None,
+            None,
+            None,
+            Kind::Unspecified,
+        ) {
+            out.push(VexelRenderElement::Memory(elem));
+        }
+    }
+}
+
+fn app_badge_label(app_id: &str, title: &str) -> String {
+    let id = app_id.to_ascii_lowercase();
+    if id.contains("term") || id.contains("foot") || id.contains("alacritty") || id.contains("kitty") {
+        return ">_".to_string();
+    }
+    if id.contains("files") || id.contains("nautilus") || id.contains("thunar") {
+        return "FS".to_string();
+    }
+    if id.contains("view") || id.contains("imv") || id.contains("loupe") {
+        return "IM".to_string();
+    }
+    if id.contains("taskmgr") || id.contains("htop") || id.contains("btop") {
+        return "TM".to_string();
+    }
+    if id.contains("settings") {
+        return "ST".to_string();
+    }
+    if id.contains("shot") {
+        return "SS".to_string();
+    }
+    if id.contains("firefox") || id.contains("chrom") || id.contains("brave") || id.contains("zen") {
+        return "WB".to_string();
+    }
+    let src = if !app_id.is_empty() { app_id } else { title };
+    let chars: String = src
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(2)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if chars.is_empty() {
+        "VX".to_string()
+    } else {
+        chars
+    }
+}
+
+/// Push SSD titlebar (full 2x HiDPI cached Mockup chrome!), focus border, and soft drop shadow
+/// in **front-to-back** order.
 pub fn push_window_chrome(
     out: &mut Vec<VexelRenderElement>,
     renderer: &mut GlesRenderer,
@@ -223,9 +314,16 @@ pub fn push_window_chrome(
         return;
     }
 
+    let is_fluent = state.theme.effects.blur_radius > 0;
+    let is_light = state.theme.meta.appearance == Appearance::Light;
+    let snapped = state.window_is_snapped(window);
+
     let bw = state.theme.geometry.border_width.max(1) as i32;
     let border_col = if is_focused {
-        color_or(&state.theme.colors.border_active, [0.3, 0.55, 0.96, 1.0])
+        let c = color_or(&state.theme.colors.border_active, [0.3, 0.55, 0.96, 1.0]);
+        if is_fluent { with_alpha(c, 0.72) } else { c }
+    } else if is_fluent {
+        [0.62, 0.72, 0.93, 0.20]
     } else {
         color_or(&state.theme.colors.border, [0.16, 0.18, 0.23, 1.0])
     };
@@ -233,6 +331,9 @@ pub fn push_window_chrome(
     if !state.window_has_ssd(window) {
         let r = Rectangle::new(local_client_loc, geo.size);
         push_border_frame(out, r, bw, border_col, scale);
+        if !snapped {
+            push_window_shadow(out, r, is_focused, is_light, state.theme.effects.shadow_strength, scale);
+        }
         return;
     }
 
@@ -242,162 +343,292 @@ pub fn push_window_chrome(
         local_pointer.y.round() as i32,
     ));
 
-    let hover_close = layout.close_btn.contains(ptr);
-    let hover_max = layout.max_btn.contains(ptr);
-    let hover_min = layout.min_btn.contains(ptr);
-
-    let tb_bg = if is_focused {
-        color_or(&state.theme.colors.titlebar, [0.09, 0.11, 0.14, 1.0])
+    let hover_btn: u8 = if layout.close_btn.contains(ptr) {
+        3
+    } else if layout.max_btn.contains(ptr) {
+        2
+    } else if layout.min_btn.contains(ptr) {
+        1
     } else {
-        color_or(&state.theme.colors.titlebar_inactive, [0.07, 0.08, 0.11, 1.0])
-    };
-    let accent = color_or(&state.theme.colors.accent, [0.3, 0.55, 0.96, 1.0]);
-    let err_col = color_or(&state.theme.colors.err, [0.9, 0.35, 0.41, 1.0]);
-    let divider_col = color_or(&state.theme.colors.border, [0.16, 0.18, 0.23, 1.0]);
-    let icon_col = if is_focused {
-        color_or(&state.theme.colors.text_primary, [0.91, 0.93, 0.96, 1.0])
-    } else {
-        color_or(&state.theme.colors.text_secondary, [0.60, 0.64, 0.71, 1.0])
-    };
-    let hover_bg = if state.theme.meta.appearance == vexel_protocol::Appearance::Light {
-        [0.06, 0.09, 0.16, 0.09]
-    } else {
-        [1.0, 1.0, 1.0, 0.10]
+        0
     };
 
-    // 1. Frontmost: crisp vector button glyphs
-    let close_icon_col = if hover_close { [1.0, 1.0, 1.0, 1.0] } else { icon_col };
-    push_close_glyph(out, layout.close_btn, close_icon_col, scale);
-    push_max_glyph(out, layout.max_btn, icon_col, scale);
-    push_min_glyph(out, layout.min_btn, icon_col, scale);
+    // 1. Full cached 2x HiDPI Mockup titlebar (rounded top corners, Fluent glass, app badge, title, buttons!)
+    if let Some(win_key) = VexelState::window_key(window) {
+        let (raw_title, app_id) = VexelState::window_title_and_app_id(window);
+        let display_title = if !raw_title.is_empty() {
+            raw_title.clone()
+        } else if !app_id.is_empty() {
+            app_id.clone()
+        } else {
+            "VEXEL Window".to_string()
+        };
 
-    // 2. Rendered window title text at full physical HiDPI pixel resolution (cached per window!)
-    if layout.title_area.size.w >= 24 {
-        if let Some(win_key) = VexelState::window_key(window) {
-            let (raw_title, app_id) = VexelState::window_title_and_app_id(window);
-            let display_title = if !raw_title.is_empty() {
-                raw_title
-            } else if !app_id.is_empty() {
-                app_id
-            } else {
-                "VEXEL Window".to_string()
-            };
+        const BUF_SCALE: i32 = 2;
+        let tb_w = layout.titlebar.size.w.max(24);
+        let tb_h = layout.titlebar.size.h.max(20);
+        let buf_w = (tb_w * BUF_SCALE) as u32;
+        let buf_h = (tb_h * BUF_SCALE) as u32;
 
-            // Render at 2x buffer_scale so Smithay maps the full buffer cleanly to exact logical
-            // title_area dimensions with crisp HiDPI supersampling at any fractional output scale!
-            const BUF_SCALE: i32 = 2;
-            let buf_w = (layout.title_area.size.w * BUF_SCALE).max(1) as u32;
-            let buf_h = (layout.title_area.size.h * BUF_SCALE).max(1) as u32;
+        let cache_key = TitleCacheKey {
+            title: display_title.clone(),
+            app_id: app_id.clone(),
+            width: tb_w,
+            height: tb_h,
+            focused: is_focused,
+            snapped,
+            hover_btn,
+            theme_id: state.theme.meta.id.clone(),
+            scale_milli: (BUF_SCALE as u32) * 1000,
+        };
 
-            let cache_key = TitleCacheKey {
-                title: display_title.clone(),
-                width: layout.title_area.size.w,
-                height: layout.title_area.size.h,
-                focused: is_focused,
-                theme_id: state.theme.meta.id.clone(),
-                scale_milli: (BUF_SCALE as u32) * 1000,
-            };
+        let needs_rebuild = state
+            .title_cache
+            .get(&win_key)
+            .map(|c| c.key != cache_key)
+            .unwrap_or(true);
 
-            let needs_rebuild = state
-                .title_cache
-                .get(&win_key)
-                .map(|c| c.key != cache_key)
-                .unwrap_or(true);
+        if needs_rebuild {
+            if let Some(mut canvas) = Canvas::new(buf_w, buf_h) {
+                let s = BUF_SCALE as f32;
+                let w = buf_w as f32;
+                let h = buf_h as f32;
+                canvas.clear(Color::TRANSPARENT);
 
-            if needs_rebuild {
-                if let Some(mut canvas) = Canvas::new(buf_w, buf_h) {
-                    let fg_hex = if is_focused {
-                        &state.theme.colors.text_primary
-                    } else {
-                        &state.theme.colors.text_secondary
-                    };
-                    let fg = Color::from_hex_or(fg_hex, Color::WHITE);
-                    let font_size =
-                        (state.theme.typography.base_size * 0.94 * BUF_SCALE as f32).clamp(16.0, 40.0);
-                    let font_family = state.theme.typography.ui_font.clone();
+                let tb_hex = if is_focused {
+                    &state.theme.colors.titlebar
+                } else {
+                    &state.theme.colors.titlebar_inactive
+                };
+                let mut tb_bg = Color::from_hex_or(tb_hex, Color::rgba(24, 27, 36, 255));
+                if is_fluent {
+                    tb_bg = tb_bg.with_alpha(if is_focused { 214 } else { 184 });
+                }
 
+                let accent = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+                let err_col = Color::from_hex_or(&state.theme.colors.err, Color::rgba(229, 91, 105, 255));
+                let divider = if is_fluent {
+                    Color::rgba(158, 184, 236, 46)
+                } else {
+                    Color::from_hex_or(&state.theme.colors.border, Color::rgba(40, 45, 59, 255))
+                };
+                let fg_pri = Color::from_hex_or(&state.theme.colors.text_primary, Color::WHITE);
+                let fg_sec = Color::from_hex_or(&state.theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+                let icon_col = if is_focused { fg_pri } else { fg_sec };
+                let hover_bg = if is_light {
+                    Color::rgba(15, 23, 42, 22)
+                } else if is_fluent {
+                    Color::rgba(160, 186, 240, 32)
+                } else {
+                    Color::rgba(255, 255, 255, 24)
+                };
+
+                // Rounded top-corners titlebar fill (flat bottom edge joins client cleanly!)
+                let radius = if snapped {
+                    0.0
+                } else {
+                    (state.theme.geometry.window_radius as f32 * s).min(h * 0.48)
+                };
+                if radius > 0.5 {
+                    canvas.fill_rounded_rect(0.0, 0.0, w, h + radius, radius, tb_bg);
+                } else {
+                    canvas.fill_rect_fast(0, 0, buf_w as i32, buf_h as i32, tb_bg);
+                }
+
+                // Subtle Frosted Fluent glass specular highlight along top edge
+                if is_fluent {
+                    canvas.fill_rect_fast(
+                        (radius * 0.6) as i32,
+                        0,
+                        (w - radius * 1.2).max(1.0) as i32,
+                        s as i32,
+                        Color::rgba(255, 255, 255, if is_focused { 26 } else { 14 }),
+                    );
+                }
+
+                // Crisp bottom divider line
+                canvas.fill_rect_fast(0, (h - s.max(1.0)) as i32, buf_w as i32, s.max(1.0) as i32, divider);
+
+                // Left Mockup App Badge (`.win-app-badge`: accent_soft pill + monospace icon!)
+                let badge_x = (layout.accent_badge.loc.x - layout.titlebar.loc.x) as f32 * s;
+                let badge_h = (tb_h as f32 * 0.62).clamp(16.0, 22.0) * s;
+                let badge_w = badge_h * 1.18;
+                let badge_y = (h - badge_h) * 0.5;
+                let badge_bg = if is_focused {
+                    accent.with_alpha(if is_light { 34 } else { 46 })
+                } else {
+                    accent.with_alpha(20)
+                };
+                canvas.fill_rounded_rect(badge_x, badge_y, badge_w, badge_h, 4.0 * s, badge_bg);
+
+                let badge_lbl = app_badge_label(&app_id, &display_title);
+                let mono_family = state.theme.typography.mono_font.clone();
+                state.text_engine.draw_text(
+                    &mut canvas,
+                    &badge_lbl,
+                    badge_x as i32,
+                    badge_y as i32,
+                    badge_w as i32,
+                    badge_h as i32,
+                    TextStyle {
+                        font_family: Some(&mono_family),
+                        monospace: true,
+                        size: (badge_h * 0.52).clamp(13.0, 24.0),
+                        bold: true,
+                        color: if is_focused { accent } else { fg_sec },
+                        align: TextAlign::Center,
+                    },
+                );
+
+                // Window title text
+                let title_x = (badge_x + badge_w + 8.0 * s).round() as i32;
+                let min_rel_x = ((layout.min_btn.loc.x - layout.titlebar.loc.x) as f32 * s).round() as i32;
+                let title_w = (min_rel_x - 8 * BUF_SCALE - title_x).max(0);
+                if title_w > 16 {
+                    let ui_family = state.theme.typography.ui_font.clone();
+                    let font_size = (state.theme.typography.base_size * 0.94 * s).clamp(16.0, 40.0);
                     state.text_engine.draw_text(
                         &mut canvas,
                         &display_title,
+                        title_x,
                         0,
-                        0,
-                        buf_w as i32,
+                        title_w,
                         buf_h as i32,
                         TextStyle {
-                            font_family: Some(&font_family),
+                            font_family: Some(&ui_family),
                             monospace: false,
                             size: font_size,
                             bold: is_focused,
-                            color: fg,
+                            color: if is_focused { fg_pri } else { fg_sec },
                             align: TextAlign::Left,
                         },
                     );
-
-                    let mem_buf = MemoryRenderBuffer::from_slice(
-                        canvas.as_rgba_bytes(),
-                        Fourcc::Abgr8888,
-                        (buf_w as i32, buf_h as i32),
-                        BUF_SCALE,
-                        Transform::Normal,
-                        None,
-                    );
-                    state.title_cache.insert(
-                        win_key,
-                        TitlebarTextCache {
-                            key: cache_key,
-                            buffer: mem_buf,
-                        },
-                    );
                 }
+
+                // Window control buttons (Minimize / Maximize / Close) with rounded hover pills
+                let draw_btn = |canvas: &mut Canvas, rect: Rectangle<i32, Logical>, kind: u8| {
+                    let bx = (rect.loc.x - layout.titlebar.loc.x) as f32 * s;
+                    let by = (rect.loc.y - layout.titlebar.loc.y) as f32 * s;
+                    let bw_f = rect.size.w as f32 * s;
+                    let bh_f = rect.size.h as f32 * s;
+                    let is_hov = hover_btn == kind;
+                    if is_hov {
+                        let bg = if kind == 3 { err_col } else { hover_bg };
+                        canvas.fill_rounded_rect(bx, by, bw_f, bh_f, 4.0 * s, bg);
+                    }
+                    let fg = if kind == 3 && is_hov { Color::WHITE } else { icon_col };
+                    let cx = (bx + bw_f * 0.5).round() as i32;
+                    let cy = (by + bh_f * 0.5).round() as i32;
+                    let t = (1.5 * s).round().max(2.0) as i32;
+                    match kind {
+                        1 => {
+                            // Minimize line
+                            let lw = (10.0 * s).round() as i32;
+                            canvas.fill_rect_fast(cx - lw / 2, cy + (2.0 * s) as i32, lw, t, fg);
+                        }
+                        2 => {
+                            // Maximize crisp hollow square
+                            let sz = (9.5 * s).round() as i32;
+                            let x0 = cx - sz / 2;
+                            let y0 = cy - sz / 2;
+                            canvas.fill_rect_fast(x0, y0, sz, t, fg);
+                            canvas.fill_rect_fast(x0, y0 + sz - t, sz, t, fg);
+                            canvas.fill_rect_fast(x0, y0, t, sz, fg);
+                            canvas.fill_rect_fast(x0 + sz - t, y0, t, sz, fg);
+                        }
+                        3 => {
+                            // Close crisp X
+                            let half = (4.5 * s).round() as i32;
+                            for d in -half..=half {
+                                canvas.fill_rect_fast(cx + d - t / 2, cy + d - t / 2, t, t, fg);
+                                canvas.fill_rect_fast(cx + d - t / 2, cy - d - t / 2, t, t, fg);
+                            }
+                        }
+                        _ => {}
+                    }
+                };
+                draw_btn(&mut canvas, layout.min_btn, 1);
+                draw_btn(&mut canvas, layout.max_btn, 2);
+                draw_btn(&mut canvas, layout.close_btn, 3);
+
+                let mem_buf = MemoryRenderBuffer::from_slice(
+                    canvas.as_rgba_bytes(),
+                    Fourcc::Abgr8888,
+                    (buf_w as i32, buf_h as i32),
+                    BUF_SCALE,
+                    Transform::Normal,
+                    None,
+                );
+                state.title_cache.insert(
+                    win_key,
+                    TitlebarTextCache {
+                        key: cache_key,
+                        buffer: mem_buf,
+                    },
+                );
             }
+        }
 
-            if let Some(cached) = state.title_cache.get(&win_key) {
-                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                    renderer,
-                    layout.title_area.loc.to_f64().to_physical(scale),
-                    &cached.buffer,
-                    None,
-                    None,
-                    None,
-                    Kind::Unspecified,
-                ) {
-                    out.push(VexelRenderElement::Memory(elem));
-                }
+        if let Some(cached) = state.title_cache.get(&win_key) {
+            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                layout.titlebar.loc.to_f64().to_physical(scale),
+                &cached.buffer,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                out.push(VexelRenderElement::Memory(elem));
             }
         }
     }
 
-    // 3. Button hover backgrounds
-    if hover_close {
-        push_solid(out, layout.close_btn, err_col, scale);
-    }
-    if hover_max {
-        push_solid(out, layout.max_btn, hover_bg, scale);
-    }
-    if hover_min {
-        push_solid(out, layout.min_btn, hover_bg, scale);
-    }
-
-    // 4. Left accent badge pill
-    let badge_col = if is_focused { accent } else { with_alpha(accent, 0.42) };
-    push_solid(out, layout.accent_badge, badge_col, scale);
-
-    // 5. Titlebar bottom 1px divider
-    push_solid(
-        out,
-        Rectangle::new(
-            (layout.titlebar.loc.x, layout.titlebar.loc.y + layout.titlebar.size.h - 1).into(),
-            (layout.titlebar.size.w, 1).into(),
-        ),
-        divider_col,
-        scale,
-    );
-
-    // 6. Titlebar background
-    push_solid(out, layout.titlebar, tb_bg, scale);
-
-    // 7. Crisp outer 1px border around entire window
+    // 2. Crisp outer 1px border around entire window
     push_border_frame(out, layout.outer, bw, border_col, scale);
+
+    // 3. Soft multi-layer Mockup drop shadow behind floating windows (front-to-back -> pushed last!)
+    if !snapped {
+        push_window_shadow(
+            out,
+            layout.outer,
+            is_focused,
+            is_light,
+            state.theme.effects.shadow_strength,
+            scale,
+        );
+    }
+}
+
+/// Renders a lightweight 4-layer soft drop shadow around a floating window matching the Mockups.
+fn push_window_shadow(
+    out: &mut Vec<VexelRenderElement>,
+    outer: Rectangle<i32, Logical>,
+    is_focused: bool,
+    is_light: bool,
+    shadow_strength: f32,
+    scale: Scale<f64>,
+) {
+    let base = shadow_strength.clamp(0.08, 0.85) * if is_focused { 1.0 } else { 0.62 };
+    let (r, g, b) = if is_light {
+        (0.06, 0.09, 0.16) // rgba(15, 23, 42, ...)
+    } else {
+        (0.01, 0.02, 0.05) // deep ink shadow
+    };
+    let layers: &[(i32, i32, f32)] = if is_focused {
+        &[(4, 3, 0.24), (10, 6, 0.16), (18, 10, 0.10), (28, 15, 0.055)]
+    } else {
+        &[(3, 2, 0.20), (8, 4, 0.12), (14, 7, 0.065)]
+    };
+
+    for &(spread, y_off, weight) in layers {
+        let a = (base * weight * 1.45).clamp(0.01, 0.45);
+        let rect = Rectangle::new(
+            (outer.loc.x - spread, outer.loc.y - spread / 2 + y_off).into(),
+            (outer.size.w + spread * 2, outer.size.h + spread + y_off / 2).into(),
+        );
+        push_solid(out, rect, [r, g, b, a], scale);
+    }
 }
 
 fn push_border_frame(
@@ -411,36 +642,6 @@ fn push_border_frame(
     push_solid(out, Rectangle::new((r.loc.x - bw, r.loc.y + r.size.h).into(), (r.size.w + bw * 2, bw).into()), col, scale);
     push_solid(out, Rectangle::new((r.loc.x - bw, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
     push_solid(out, Rectangle::new((r.loc.x + r.size.w, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
-}
-
-fn push_min_glyph(out: &mut Vec<VexelRenderElement>, btn: Rectangle<i32, Logical>, col: [f32; 4], scale: Scale<f64>) {
-    let w = 10;
-    let h = 2;
-    let x = btn.loc.x + (btn.size.w - w) / 2;
-    let y = btn.loc.y + (btn.size.h - h) / 2 + 2;
-    push_solid(out, Rectangle::new((x, y).into(), (w, h).into()), col, scale);
-}
-
-fn push_max_glyph(out: &mut Vec<VexelRenderElement>, btn: Rectangle<i32, Logical>, col: [f32; 4], scale: Scale<f64>) {
-    let s = 10;
-    let t = 2;
-    let x = btn.loc.x + (btn.size.w - s) / 2;
-    let y = btn.loc.y + (btn.size.h - s) / 2;
-    push_solid(out, Rectangle::new((x, y).into(), (s, t).into()), col, scale);
-    push_solid(out, Rectangle::new((x, y + s - t).into(), (s, t).into()), col, scale);
-    push_solid(out, Rectangle::new((x, y).into(), (t, s).into()), col, scale);
-    push_solid(out, Rectangle::new((x + s - t, y).into(), (t, s).into()), col, scale);
-}
-
-fn push_close_glyph(out: &mut Vec<VexelRenderElement>, btn: Rectangle<i32, Logical>, col: [f32; 4], scale: Scale<f64>) {
-    let cx = btn.loc.x + btn.size.w / 2;
-    let cy = btn.loc.y + btn.size.h / 2;
-    for d in [-4, -2, 0, 2, 4] {
-        push_solid(out, Rectangle::new((cx + d - 1, cy + d - 1).into(), (2, 2).into()), col, scale);
-        if d != 0 {
-            push_solid(out, Rectangle::new((cx + d - 1, cy - d - 1).into(), (2, 2).into()), col, scale);
-        }
-    }
 }
 
 pub fn push_snap_preview_at(

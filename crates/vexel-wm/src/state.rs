@@ -70,9 +70,12 @@ pub struct WindowMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleCacheKey {
     pub title: String,
+    pub app_id: String,
     pub width: i32,
     pub height: i32,
     pub focused: bool,
+    pub snapped: bool,
+    pub hover_btn: u8,
     pub theme_id: String,
     pub scale_milli: u32,
 }
@@ -80,6 +83,13 @@ pub struct TitleCacheKey {
 pub struct TitlebarTextCache {
     pub key: TitleCacheKey,
     pub buffer: MemoryRenderBuffer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WallpaperCacheKey {
+    pub width: i32,
+    pub height: i32,
+    pub theme_id: String,
 }
 
 pub struct VexelState {
@@ -126,6 +136,7 @@ pub struct VexelState {
 
     pub text_engine: TextEngine,
     pub title_cache: HashMap<u32, TitlebarTextCache>,
+    pub wallpaper_cache: HashMap<WallpaperCacheKey, MemoryRenderBuffer>,
 
     /// Active Aero-Snap preview target `(output_name, zone)`.
     pub snap_preview: Option<(String, SnapZone)>,
@@ -204,6 +215,7 @@ impl VexelState {
             apply_host_theme_sync,
             text_engine: TextEngine::new(),
             title_cache: HashMap::new(),
+            wallpaper_cache: HashMap::new(),
             snap_preview: None,
             last_titlebar_click: None,
             next_window_id: 1,

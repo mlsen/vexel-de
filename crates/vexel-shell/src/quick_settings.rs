@@ -78,9 +78,14 @@ impl QuickSettingsState {
         let h = canvas.height() as i32;
         let s = buf_scale.clamp(1.0, 3.0);
 
+        let is_fluent = theme.effects.blur_radius > 0;
         let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 252));
         let card = Color::from_hex_or(&theme.colors.titlebar, Color::rgba(20, 23, 31, 255));
-        let border = Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255));
+        let border = if is_fluent {
+            Color::rgba(158, 184, 236, 62)
+        } else {
+            Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255))
+        };
         let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let accent_txt = Color::from_hex_or(&theme.colors.accent_text, Color::WHITE);
         let err = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
@@ -90,10 +95,12 @@ impl QuickSettingsState {
 
         let hover_bg = if theme.meta.appearance == Appearance::Light {
             Color::rgba(15, 23, 42, 16)
+        } else if is_fluent {
+            Color::rgba(160, 186, 240, 28)
         } else {
             Color::rgba(255, 255, 255, 18)
         };
-        let panel_bg = bg.with_alpha(248);
+        let panel_bg = bg.with_alpha(if is_fluent { 222 } else { 248 });
 
         let ui_font = theme.typography.ui_font.clone();
         let mono_font = theme.typography.mono_font.clone();

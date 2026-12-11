@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use vexel_protocol::{BindAction, OutputInfo, SnapZone, SystemStats, Theme, VexelConfig};
-use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{render_theme_wallpaper, Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
 
@@ -611,7 +611,19 @@ impl SettingsRenderer {
             let t_txt =
                 Color::from_hex_or(&choice.theme.colors.text_primary, Color::WHITE);
 
-            canvas.fill_rounded_rect(px, py, pw, ph, 6.0 * s, t_bg);
+            if let Some(wp) = render_theme_wallpaper(120, 68, choice.id, t_bg, t_acc, 0.5) {
+                canvas.draw_rgba_scaled(
+                    wp.as_rgba_bytes(),
+                    wp.width(),
+                    wp.height(),
+                    px as i32,
+                    py as i32,
+                    pw as i32,
+                    ph as i32,
+                );
+            } else {
+                canvas.fill_rounded_rect(px, py, pw, ph, 6.0 * s, t_bg);
+            }
             // Mini window
             let wx = px + 14.0 * s;
             let wy = py + 10.0 * s;

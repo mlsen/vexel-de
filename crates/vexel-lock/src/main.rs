@@ -32,7 +32,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{render_theme_wallpaper, Canvas, Color, TextAlign, TextEngine, TextStyle};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -205,13 +205,33 @@ impl LockApp {
         let ui_font = Some(self.theme.typography.ui_font.as_str());
         let mono_font = Some(self.theme.typography.mono_font.as_str());
 
-        // Deep dark atmospheric backdrop with top accent glow band
-        canvas.clear(Color::rgba(
-            c_bg.r.saturating_sub(6),
-            c_bg.g.saturating_sub(6),
-            c_bg.b.saturating_sub(4),
-            255,
-        ));
+        // Active theme procedural Mockup wallpaper backdrop (dimmed slightly for crisp clock legibility)
+        if let Some(wp) = render_theme_wallpaper(
+            (w_log / 2).max(160),
+            (h_log / 2).max(100),
+            &self.theme.meta.id,
+            c_bg,
+            c_accent,
+            0.75,
+        ) {
+            canvas.draw_rgba_scaled(
+                wp.as_rgba_bytes(),
+                wp.width(),
+                wp.height(),
+                0,
+                0,
+                phys_w as i32,
+                phys_h as i32,
+            );
+            canvas.fill_rect_fast(0, 0, phys_w as i32, phys_h as i32, Color::rgba(6, 9, 14, 96));
+        } else {
+            canvas.clear(Color::rgba(
+                c_bg.r.saturating_sub(6),
+                c_bg.g.saturating_sub(6),
+                c_bg.b.saturating_sub(4),
+                255,
+            ));
+        }
         canvas.fill_rect_fast(0, 0, phys_w as i32, (4.0 * scale) as i32, c_accent);
 
         // Big Hero Clock

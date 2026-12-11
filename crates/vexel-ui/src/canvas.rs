@@ -427,6 +427,11 @@ impl Canvas {
         self.pixmap.data()
     }
 
+    /// Mutable access to premultiplied RGBA bytes for fast procedural fills.
+    pub fn as_rgba_bytes_mut(&mut self) -> &mut [u8] {
+        self.pixmap.data_mut()
+    }
+
     /// Swizzle premultiplied RGBA -> premultiplied BGRA for Wayland `wl_shm::Format::Argb8888`.
     pub fn write_wl_shm_argb8888(&self, dst: &mut [u8]) {
         let src = self.pixmap.data();

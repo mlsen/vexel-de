@@ -95,9 +95,16 @@ impl TaskbarState {
         let h = canvas.height() as i32;
         let s = buf_scale.clamp(1.0, 3.0);
 
-        let bg = Color::from_hex_or(&self.theme.colors.taskbar, Color::rgba(17, 19, 25, 255));
-        let surface = Color::from_hex_or(&self.theme.colors.surface, Color::rgba(26, 30, 40, 255));
-        let border = Color::from_hex_or(&self.theme.colors.border, Color::rgba(40, 45, 59, 255));
+        let is_fluent = self.theme.effects.blur_radius > 0;
+        let bg_raw = Color::from_hex_or(&self.theme.colors.taskbar, Color::rgba(17, 19, 25, 255));
+        let bg = if is_fluent { bg_raw.with_alpha(202) } else { bg_raw };
+        let surface_raw = Color::from_hex_or(&self.theme.colors.surface, Color::rgba(26, 30, 40, 255));
+        let surface = if is_fluent { surface_raw.with_alpha(188) } else { surface_raw };
+        let border = if is_fluent {
+            Color::rgba(158, 184, 236, 54)
+        } else {
+            Color::from_hex_or(&self.theme.colors.border, Color::rgba(40, 45, 59, 255))
+        };
         let accent = Color::from_hex_or(&self.theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let text_pri = Color::from_hex_or(&self.theme.colors.text_primary, Color::WHITE);
         let text_sec = Color::from_hex_or(&self.theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
@@ -105,10 +112,12 @@ impl TaskbarState {
 
         let hover_col = if self.theme.meta.appearance == Appearance::Light {
             Color::rgba(15, 23, 42, 18)
+        } else if is_fluent {
+            Color::rgba(160, 186, 240, 30)
         } else {
             Color::rgba(255, 255, 255, 20)
         };
-        let accent_soft = accent.with_alpha(44);
+        let accent_soft = accent.with_alpha(if is_fluent { 54 } else { 44 });
 
         let ui_font = self.theme.typography.ui_font.clone();
         let mono_font = self.theme.typography.mono_font.clone();
@@ -123,7 +132,7 @@ impl TaskbarState {
         let pad_x = (6.0 * s).round() as i32;
         let item_h = (h - (8.0 * s).round() as i32).max(22);
         let item_y = 1 + (h - 1 - item_h) / 2;
-        let radius = (4.0 * s).clamp(3.0, 8.0);
+        let radius = ((self.theme.geometry.window_radius as f32 * 0.78) * s).clamp(3.0, 10.0);
         let gap = (5.0 * s).round() as i32;
 
         // -----------------------------------------------------------------
@@ -498,8 +507,8 @@ impl TaskbarState {
         self.hit_zones.push((start_rect, TaskbarHit::StartBtn));
         cursor_x += start_w + gap;
 
-        // 2. Launcher Trigger Pill ("Launcher...")
-        let search_w = (128.0 * s).round() as i32;
+        // 2. Launcher Trigger Pill ("Suchen..." + kbd chip like Mockup `.tb-search-btn`)
+        let search_w = (146.0 * s).round() as i32;
         if cursor_x + search_w + 120 < right_boundary {
             let search_rect = HitRect {
                 x: cursor_x,
@@ -529,19 +538,63 @@ impl TaskbarState {
                 1.0,
                 s_border,
             );
+            let kbd_w = (50.0 * s).round() as i32;
+            let kbd_h = (search_rect.h - (8.0 * s).round() as i32).max(12);
+            let kbd_x = search_rect.x + search_rect.w - kbd_w - (5.0 * s).round() as i32;
+            let kbd_y = search_rect.y + (search_rect.h - kbd_h) / 2;
+            let kbd_bg = if self.theme.meta.appearance == Appearance::Light {
+                Color::rgba(227, 231, 239, 255)
+            } else if is_fluent {
+                Color::rgba(255, 255, 255, 22)
+            } else {
+                Color::rgba(32, 37, 50, 255)
+            };
+            canvas.fill_rounded_rect(
+                kbd_x as f32,
+                kbd_y as f32,
+                kbd_w as f32,
+                kbd_h as f32,
+                (3.0 * s).clamp(2.0, 5.0),
+                kbd_bg,
+            );
+            canvas.stroke_rounded_rect(
+                kbd_x as f32,
+                kbd_y as f32,
+                kbd_w as f32,
+                kbd_h as f32,
+                (3.0 * s).clamp(2.0, 5.0),
+                1.0,
+                border,
+            );
             text.draw_text(
                 canvas,
-                "Launcher...",
+                "Sup+Sp",
+                kbd_x,
+                kbd_y,
+                kbd_w,
+                kbd_h,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: (small_size * 0.78).max(8.5),
+                    bold: false,
+                    color: text_sec,
+                    align: TextAlign::Center,
+                },
+            );
+            text.draw_text(
+                canvas,
+                "Suchen...",
                 search_rect.x + (8.0 * s).round() as i32,
                 search_rect.y,
-                search_rect.w - (14.0 * s).round() as i32,
+                (kbd_x - search_rect.x - (10.0 * s).round() as i32).max(24),
                 search_rect.h,
                 TextStyle {
                     font_family: Some(&ui_font),
                     monospace: false,
                     size: small_size,
                     bold: false,
-                    color: text_sec,
+                    color: text_mut,
                     align: TextAlign::Left,
                 },
             );

@@ -28,7 +28,7 @@ use smithay::{
 use tracing::{error, info};
 
 use crate::decorations::{
-    push_monitor_seam, push_snap_preview, push_snap_preview_at, push_window_chrome,
+    push_monitor_seam, push_snap_preview, push_snap_preview_at, push_wallpaper, push_window_chrome,
     VexelRenderElement,
 };
 use crate::input::{process_input_event, release_all_pressed_keys};
@@ -109,6 +109,7 @@ pub fn collect_output_elements(
 
     push_layers_at(&mut elements, renderer, output, Layer::Bottom, (0, 0).into(), scale);
     push_layers_at(&mut elements, renderer, output, Layer::Background, (0, 0).into(), scale);
+    push_wallpaper(&mut elements, renderer, state, (0, 0).into(), out_geo.size, scale);
 
     elements
 }
@@ -182,11 +183,12 @@ fn collect_nested_canvas_elements(
         }
     }
 
-    // 6. Bottom & Background layers
+    // 6. Bottom & Background layers + per-output procedural Mockup wallpaper
     for out in &outputs {
-        let origin = state.output_geometry_or_default(Some(out)).loc;
-        push_layers_at(&mut elements, renderer, out, Layer::Bottom, origin, scale);
-        push_layers_at(&mut elements, renderer, out, Layer::Background, origin, scale);
+        let geo = state.output_geometry_or_default(Some(out));
+        push_layers_at(&mut elements, renderer, out, Layer::Bottom, geo.loc, scale);
+        push_layers_at(&mut elements, renderer, out, Layer::Background, geo.loc, scale);
+        push_wallpaper(&mut elements, renderer, state, geo.loc, geo.size, scale);
     }
 
     elements

@@ -372,13 +372,22 @@ impl OverlayState {
         let mono_font = theme.typography.mono_font.clone();
         let radius = (theme.geometry.popover_radius as f32 * s).max(6.0);
 
+        let is_fluent = theme.effects.blur_radius > 0;
+        let bg_draw = if is_fluent { bg.with_alpha(228) } else { bg };
+        let surf_draw = if is_fluent { surface.with_alpha(210) } else { surface };
+        let pop_border = if is_fluent {
+            Color::rgba(158, 184, 236, 70)
+        } else {
+            accent
+        };
+
         canvas.clear(Color::TRANSPARENT);
-        canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg);
-        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.5 * s).max(2.0), accent);
+        canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg_draw);
+        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.5 * s).max(2.0), pop_border);
 
         // Top search bar
         let head_h = (52.0 * s).round() as i32;
-        canvas.fill_rect(2.0, 2.0, (w - 4) as f32, (head_h - 2) as f32, surface);
+        canvas.fill_rect(2.0, 2.0, (w - 4) as f32, (head_h - 2) as f32, surf_draw);
         canvas.fill_rect(2.0, head_h as f32, (w - 4) as f32, s.max(1.0), border);
 
         let pad = (14.0 * s).round() as i32;
@@ -649,14 +658,23 @@ impl OverlayState {
         let mono_font = theme.typography.mono_font.clone();
         let radius = (theme.geometry.popover_radius as f32 * s).max(6.0);
 
+        let is_fluent = theme.effects.blur_radius > 0;
+        let bg_draw = if is_fluent { bg.with_alpha(228) } else { bg };
+        let surf_draw = if is_fluent { surface.with_alpha(206) } else { surface };
+        let pop_border = if is_fluent {
+            Color::rgba(158, 184, 236, 62)
+        } else {
+            border
+        };
+
         canvas.clear(Color::TRANSPARENT);
-        canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg);
-        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, s.max(1.0), border);
+        canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg_draw);
+        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, s.max(1.0), pop_border);
 
         // Search header
         let head_h = (40.0 * s).round() as i32;
         let pad = (10.0 * s).round() as i32;
-        canvas.fill_rect(1.0, 1.0, (w - 2) as f32, (head_h - 1) as f32, surface);
+        canvas.fill_rect(1.0, 1.0, (w - 2) as f32, (head_h - 1) as f32, surf_draw);
         canvas.fill_rect(1.0, head_h as f32, (w - 2) as f32, s.max(1.0), border);
 
         text.draw_text(
