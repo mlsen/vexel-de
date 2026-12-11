@@ -13,11 +13,32 @@ in
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
       description = "The VEXEL DE package to install.";
     };
+
+    enableXWayland = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Install xwayland-satellite for seamless X11 app & game compatibility.";
+    };
+
+    enablePortals = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Enable xdg-desktop-portal (GTK + WLR) for file dialogs, dark-mode sync, and screensharing.";
+    };
+
+    enablePolkit = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Enable PolicyKit & PAM integration for vexel-polkit and vexel-lock.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [
       cfg.package
+      pkgs.wl-clipboard
+    ] ++ lib.optionals cfg.enableXWayland [
+      pkgs.xwayland-satellite
     ];
 
     services.displayManager.sessionPackages = [
@@ -25,17 +46,35 @@ in
     ];
 
     hardware.graphics.enable = true;
-    security.polkit.enable = true;
+
+    security.polkit.enable = lib.mkIf cfg.enablePolkit true;
+    security.pam.services.vexel-lock = lib.mkIf cfg.enablePolkit { };
 
     fonts.packages = with pkgs; [
       inter
       jetbrains-mono
     ];
 
-    xdg.portal = {
+    xdg.portal = lib.mkIf cfg.enablePortals {
       enable = true;
-      extraPortals = [ pkgs.xdg-desktop-portal-gtk ];
-      config.common.default = "*";
+      extraPortals = with pkgs; [
+        xdg-desktop-portal-gtk
+        xdg-desktop-portal-wlr
+      ];
+      config = {
+        common.default = [ "gtk" ];
+        vexel = {
+          default = [ "gtk" ];
+          "org.freedesktop.impl.portal.Screenshot" = [ "wlr" ];
+          "org.freedesktop.impl.portal.ScreenCast" = [ "wlr" ];
+        };
+      };
+    };
+
+    environment.sessionVariables = {
+      XDG_CURRENT_DESKTOP = "VEXEL";
+      XDG_SESSION_TYPE = "wayland";
+      NIXOS_OZONE_WL = "1";
     };
   };
 }

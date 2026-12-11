@@ -856,6 +856,9 @@ impl VexelState {
     }
 
     pub fn spawn_shell_if_enabled(&self) {
+        if self.apply_host_theme_sync {
+            self.bootstrap_session_daemons();
+        }
         if !self.auto_spawn_shell {
             return;
         }
@@ -888,6 +891,41 @@ impl VexelState {
             info!("auto-spawned vexel-shell from PATH");
         } else {
             info!("vexel-shell binary not found — run `cargo build` to enable auto-spawned taskbar");
+        }
+    }
+
+    fn bootstrap_session_daemons(&self) {
+        std::env::set_var("XDG_CURRENT_DESKTOP", "VEXEL");
+        std::env::set_var("XDG_SESSION_TYPE", "wayland");
+
+        // 1. Export Wayland session variables to systemd/D-Bus for xdg-desktop-portal
+        let _ = Command::new("dbus-update-activation-environment")
+            .args(["--systemd", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"])
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .spawn();
+
+        // 2. Auto-start native PolicyKit agent (sibling binary or PATH)
+        let polkit_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("vexel-polkit")))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("vexel-polkit"));
+        if Command::new(&polkit_bin)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .spawn()
+            .is_ok()
+        {
+            info!(bin = %polkit_bin.display(), "auto-started vexel-polkit authentication agent");
+        }
+
+        // 3. Auto-start xwayland-satellite if available for seamless X11 app & Steam support
+        if Command::new("xwayland-satellite")
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .spawn()
+            .is_ok()
+        {
+            std::env::set_var("DISPLAY", ":0");
+            info!("auto-started xwayland-satellite bridge (DISPLAY=:0)");
         }
     }
 

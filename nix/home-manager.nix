@@ -1,0 +1,75 @@
+{ self }:
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.programs.vexel;
+
+  outputsBlock =
+    if cfg.outputScales == { } then
+      ""
+    else
+      ''
+        outputs {
+        ${lib.concatStringsSep "\n" (
+          lib.mapAttrsToList (name: scale: ''    output "${name}" { scale ${toString scale}; }'') cfg.outputScales
+        )}
+        }
+      '';
+
+  generatedKdl = ''
+    // Managed by VEXEL DE Home-Manager module
+    theme "${cfg.theme}"
+
+    ui {
+        scale ${toString cfg.scale}
+    }
+
+    ${outputsBlock}
+    ${cfg.extraConfig}
+  '';
+in
+{
+  options.programs.vexel = {
+    enable = lib.mkEnableOption "VEXEL DE user configuration";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      description = "The VEXEL DE package to install in the user profile.";
+    };
+
+    theme = lib.mkOption {
+      type = lib.types.enum [ "slate-carbon" "frosted-fluent" "crisp-daylight" ];
+      default = "slate-carbon";
+      description = "Active VEXEL DE theme.";
+    };
+
+    scale = lib.mkOption {
+      type = lib.types.float;
+      default = 1.25;
+      description = "Global UI & fractional output scale factor.";
+    };
+
+    outputScales = lib.mkOption {
+      type = lib.types.attrsOf lib.types.float;
+      default = { };
+      example = { "HDMIA-1" = 1.75; "DisplayPort-1" = 1.0; };
+      description = "Optional per-monitor fractional scale overrides.";
+    };
+
+    extraConfig = lib.mkOption {
+      type = lib.types.lines;
+      default = "";
+      description = "Additional raw KDL configuration (e.g. custom keybinds block).";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    home.packages = [
+      cfg.package
+      pkgs.wl-clipboard
+    ];
+
+    xdg.configFile."vexel/vexel.kdl".text = generatedKdl;
+  };
+}

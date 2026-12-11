@@ -134,6 +134,7 @@
               clang
               wayland-scanner
               foot
+              wl-clipboard
             ];
 
             buildInputs = runtimeLibs ++ (with pkgs; [
@@ -160,6 +161,11 @@
       nixosModules = {
         default = import ./nix/module.nix { inherit self; };
         vexel = import ./nix/module.nix { inherit self; };
+      };
+
+      homeManagerModules = {
+        default = import ./nix/home-manager.nix { inherit self; };
+        vexel = import ./nix/home-manager.nix { inherit self; };
       };
 
       # NixOS QEMU/KVM Test-VM booting directly into --release VEXEL DE!
