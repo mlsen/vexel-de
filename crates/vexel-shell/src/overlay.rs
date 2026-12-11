@@ -1,7 +1,7 @@
 use vexel_protocol::{Appearance, Theme, WindowInfo};
-use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{Canvas, Color, IconLoader, TextAlign, TextEngine, TextStyle};
 
-use crate::apps::{fuzzy_score, DesktopApp};
+use crate::apps::{find_app_for_id, fuzzy_score, DesktopApp};
 use crate::calc::evaluate_math;
 use crate::ipc_client;
 use crate::taskbar::HitRect;
@@ -22,11 +22,13 @@ pub enum OverlayAction {
     Reload,
     OpenLauncher,
     CalcResult(String),
+    PowerAction(&'static str),
 }
 
 #[derive(Debug, Clone)]
 pub struct OverlayItem {
     pub badge: String,
+    pub icon_name: String,
     pub title: String,
     pub subtitle: String,
     pub tag: &'static str,
@@ -40,9 +42,12 @@ pub struct OverlayState {
     pub selected: usize,
     pub items: Vec<OverlayItem>,
     pub right_items: Vec<(String, String, OverlayAction)>,
+    pub power_items: Vec<(&'static str, &'static str, bool)>,
     pub hit_items: Vec<(HitRect, usize)>,
     pub hit_right: Vec<(HitRect, usize)>,
+    pub hit_power: Vec<(HitRect, usize)>,
     pub hovered_right: Option<usize>,
+    pub hovered_power: Option<usize>,
     pub render_scale: f32,
 }
 
@@ -63,15 +68,26 @@ impl OverlayState {
             ("Quick Launcher".into(), "Alt+Sp".into(), OverlayAction::OpenLauncher),
         ];
 
+        let power_items = vec![
+            ("Sperren", "lock", false),
+            ("Abmelden", "logout", false),
+            ("Standby", "suspend", false),
+            ("Neustart", "reboot", false),
+            ("Aus", "poweroff", true),
+        ];
+
         let mut st = Self {
             kind,
             query: String::new(),
             selected: 0,
             items: Vec::new(),
             right_items,
+            power_items,
             hit_items: Vec::new(),
             hit_right: Vec::new(),
+            hit_power: Vec::new(),
             hovered_right: None,
+            hovered_power: None,
             render_scale: 2.0,
         };
         st.rebuild_items(apps, windows);
@@ -102,120 +118,38 @@ impl OverlayState {
         let q = self.query.trim();
         let mut results: Vec<(i32, OverlayItem)> = Vec::new();
 
+        let cmd_item = |badge: &str, title: &str, subtitle: &str, tag: &'static str, action: OverlayAction| {
+            OverlayItem {
+                badge: badge.into(),
+                icon_name: String::new(),
+                title: title.into(),
+                subtitle: subtitle.into(),
+                tag,
+                is_calc: false,
+                action,
+            }
+        };
+
         let cmds = || -> Vec<OverlayItem> {
             vec![
-                OverlayItem {
-                    badge: "T1".into(),
-                    title: "> Theme: Slate Carbon".into(),
-                    subtitle: "Dark Precision UI".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetTheme("slate-carbon".into()),
-                },
-                OverlayItem {
-                    badge: "T2".into(),
-                    title: "> Theme: Frosted Fluent".into(),
-                    subtitle: "Modern Acrylic Dark".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetTheme("frosted-fluent".into()),
-                },
-                OverlayItem {
-                    badge: "T3".into(),
-                    title: "> Theme: Crisp Daylight".into(),
-                    subtitle: "High-Contrast Light".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetTheme("crisp-daylight".into()),
-                },
-                OverlayItem {
-                    badge: "CL".into(),
-                    title: "> Theme: Catppuccin Latte".into(),
-                    subtitle: "Soothing Pastel Light".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetTheme("catppuccin-latte".into()),
-                },
-                OverlayItem {
-                    badge: "CF".into(),
-                    title: "> Theme: Catppuccin Frappé".into(),
-                    subtitle: "Soothing Pastel Dark (Frappé)".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetTheme("catppuccin-frappe".into()),
-                },
-                OverlayItem {
-                    badge: "CM".into(),
-                    title: "> Theme: Catppuccin Macchiato".into(),
-                    subtitle: "Soothing Pastel Dark (Macchiato)".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetTheme("catppuccin-macchiato".into()),
-                },
-                OverlayItem {
-                    badge: "MO".into(),
-                    title: "> Theme: Catppuccin Mocha".into(),
-                    subtitle: "Soothing Pastel Dark (Mocha)".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetTheme("catppuccin-mocha".into()),
-                },
-                OverlayItem {
-                    badge: "SC".into(),
-                    title: "> Scale: 100% (1.0)".into(),
-                    subtitle: "vexel-ctl ui scale 1.0".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetScale(1.0),
-                },
-                OverlayItem {
-                    badge: "SC".into(),
-                    title: "> Scale: 125% (1.25)".into(),
-                    subtitle: "vexel-ctl ui scale 1.25".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetScale(1.25),
-                },
-                OverlayItem {
-                    badge: "SC".into(),
-                    title: "> Scale: 140% (1.4)".into(),
-                    subtitle: "vexel-ctl ui scale 1.4".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetScale(1.4),
-                },
-                OverlayItem {
-                    badge: "SC".into(),
-                    title: "> Scale: 160% (1.6)".into(),
-                    subtitle: "vexel-ctl ui scale 1.6".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::SetScale(1.6),
-                },
-                OverlayItem {
-                    badge: "LK".into(),
-                    title: "> Bildschirm sperren".into(),
-                    subtitle: "VEXEL Lockscreen aktivieren (Super+L)".into(),
-                    tag: "SYS",
-                    is_calc: false,
-                    action: OverlayAction::Spawn("vexel-lock".into()),
-                },
-                OverlayItem {
-                    badge: "WM".into(),
-                    title: "> Desktop anzeigen".into(),
-                    subtitle: "Alle Fenster minimieren / wiederherstellen".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::ShowDesktop,
-                },
-                OverlayItem {
-                    badge: "RL".into(),
-                    title: "> Konfiguration neu laden".into(),
-                    subtitle: "vexel.kdl & aktives Theme neu einlesen".into(),
-                    tag: "CMD",
-                    is_calc: false,
-                    action: OverlayAction::Reload,
-                },
+                cmd_item("T1", "> Theme: Slate Carbon", "Dark Precision UI", "CMD", OverlayAction::SetTheme("slate-carbon".into())),
+                cmd_item("T2", "> Theme: Frosted Fluent", "Modern Acrylic Dark", "CMD", OverlayAction::SetTheme("frosted-fluent".into())),
+                cmd_item("T3", "> Theme: Crisp Daylight", "High-Contrast Light", "CMD", OverlayAction::SetTheme("crisp-daylight".into())),
+                cmd_item("CL", "> Theme: Catppuccin Latte", "Soothing Pastel Light", "CMD", OverlayAction::SetTheme("catppuccin-latte".into())),
+                cmd_item("CF", "> Theme: Catppuccin Frappé", "Soothing Pastel Dark (Frappé)", "CMD", OverlayAction::SetTheme("catppuccin-frappe".into())),
+                cmd_item("CM", "> Theme: Catppuccin Macchiato", "Soothing Pastel Dark (Macchiato)", "CMD", OverlayAction::SetTheme("catppuccin-macchiato".into())),
+                cmd_item("MO", "> Theme: Catppuccin Mocha", "Soothing Pastel Dark (Mocha)", "CMD", OverlayAction::SetTheme("catppuccin-mocha".into())),
+                cmd_item("SC", "> Scale: 100% (1.0)", "vexel-ctl ui scale 1.0", "CMD", OverlayAction::SetScale(1.0)),
+                cmd_item("SC", "> Scale: 125% (1.25)", "vexel-ctl ui scale 1.25", "CMD", OverlayAction::SetScale(1.25)),
+                cmd_item("SC", "> Scale: 140% (1.4)", "vexel-ctl ui scale 1.4", "CMD", OverlayAction::SetScale(1.4)),
+                cmd_item("SC", "> Scale: 160% (1.6)", "vexel-ctl ui scale 1.6", "CMD", OverlayAction::SetScale(1.6)),
+                cmd_item("LK", "> Bildschirm sperren", "VEXEL Lockscreen aktivieren (Super+L)", "PWR", OverlayAction::PowerAction("lock")),
+                cmd_item("LO", "> Abmelden (Logout)", "Aktuelle VEXEL-Sitzung beenden", "PWR", OverlayAction::PowerAction("logout")),
+                cmd_item("ZZ", "> Standby (Suspend)", "System in den Energiesparmodus versetzen", "PWR", OverlayAction::PowerAction("suspend")),
+                cmd_item("RB", "> Neustart (Reboot)", "Computer neu starten", "PWR", OverlayAction::PowerAction("reboot")),
+                cmd_item("PW", "> Herunterfahren (Poweroff)", "Computer ausschalten", "PWR", OverlayAction::PowerAction("poweroff")),
+                cmd_item("WM", "> Desktop anzeigen", "Alle Fenster minimieren / wiederherstellen", "CMD", OverlayAction::ShowDesktop),
+                cmd_item("RL", "> Konfiguration neu laden", "vexel.kdl & aktives Theme neu einlesen", "CMD", OverlayAction::Reload),
             ]
         };
 
@@ -227,6 +161,7 @@ impl OverlayState {
                         score,
                         OverlayItem {
                             badge: app.badge.clone(),
+                            icon_name: app.icon.clone(),
                             title: app.name.clone(),
                             subtitle: app.comment.clone(),
                             tag: "APP",
@@ -239,7 +174,7 @@ impl OverlayState {
             if !q.is_empty() {
                 results.sort_by(|a, b| b.0.cmp(&a.0));
             }
-            self.items = results.into_iter().take(7).map(|(_, i)| i).collect();
+            self.items = results.into_iter().take(8).map(|(_, i)| i).collect();
             self.selected = self.selected.min(self.items.len().saturating_sub(1));
             return;
         }
@@ -250,6 +185,7 @@ impl OverlayState {
                 2000,
                 OverlayItem {
                     badge: "=".into(),
+                    icon_name: String::new(),
                     title: format!("{expr} = {formatted}"),
                     subtitle: "Live-Rechner · Enter übernimmt Ergebnis".into(),
                     tag: "CALC",
@@ -277,10 +213,14 @@ impl OverlayState {
                 };
                 let hay = format!("{} {}", title, w.app_id);
                 if let Some(score) = fuzzy_score(sub, &hay) {
+                    let icon_name = find_app_for_id(apps, &w.app_id)
+                        .map(|a| a.icon.clone())
+                        .unwrap_or_else(|| w.app_id.clone());
                     results.push((
                         score,
                         OverlayItem {
                             badge: "@".into(),
+                            icon_name,
                             title: format!("@ {title}"),
                             subtitle: if w.minimized {
                                 "Minimiert · Enter stellt wieder her".into()
@@ -302,6 +242,7 @@ impl OverlayState {
                         score + 50,
                         OverlayItem {
                             badge: app.badge.clone(),
+                            icon_name: app.icon.clone(),
                             title: app.name.clone(),
                             subtitle: app.comment.clone(),
                             tag: "APP",
@@ -319,10 +260,14 @@ impl OverlayState {
                         w.app_id.clone()
                     };
                     if let Some(score) = fuzzy_score(q, &format!("{title} {}", w.app_id)) {
+                        let icon_name = find_app_for_id(apps, &w.app_id)
+                            .map(|a| a.icon.clone())
+                            .unwrap_or_else(|| w.app_id.clone());
                         results.push((
                             score + 30,
                             OverlayItem {
                                 badge: "@".into(),
+                                icon_name,
                                 title: format!("@ {title}"),
                                 subtitle: "Offenes Fenster fokussieren".into(),
                                 tag: "WIN",
@@ -376,18 +321,43 @@ impl OverlayState {
         None
     }
 
-    pub fn render(&mut self, canvas: &mut Canvas, text: &mut TextEngine, theme: &Theme, buf_scale: f32) {
+    pub fn hit_test_power(&self, px: f64, py: f64) -> Option<usize> {
+        let s = self.render_scale as f64;
+        for (rect, idx) in &self.hit_power {
+            if rect.contains(px * s, py * s) {
+                return Some(*idx);
+            }
+        }
+        None
+    }
+
+    pub fn render(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        icons: &mut IconLoader,
+        theme: &Theme,
+        buf_scale: f32,
+    ) {
         self.hit_items.clear();
         self.hit_right.clear();
+        self.hit_power.clear();
         self.render_scale = buf_scale;
 
         match self.kind {
-            OverlayKind::Launcher => self.render_launcher(canvas, text, theme, buf_scale),
-            OverlayKind::StartMenu => self.render_start_menu(canvas, text, theme, buf_scale),
+            OverlayKind::Launcher => self.render_launcher(canvas, text, icons, theme, buf_scale),
+            OverlayKind::StartMenu => self.render_start_menu(canvas, text, icons, theme, buf_scale),
         }
     }
 
-    fn render_launcher(&mut self, canvas: &mut Canvas, text: &mut TextEngine, theme: &Theme, s: f32) {
+    fn render_launcher(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        icons: &mut IconLoader,
+        theme: &Theme,
+        s: f32,
+    ) {
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
 
@@ -574,36 +544,59 @@ impl OverlayState {
                 );
             }
 
-            // Icon badge
+            // Real app icon if available, else styled 2-letter badge
             let bx = rect.x + (8.0 * s).round() as i32;
             let by = rect.y + (rect.h - badge_s) / 2;
-            let badge_col = if item.is_calc { ok_col } else { accent };
-            canvas.fill_rounded_rect(bx as f32, by as f32, badge_s as f32, badge_s as f32, 4.0 * s, surface);
-            canvas.stroke_rounded_rect(
-                bx as f32,
-                by as f32,
-                badge_s as f32,
-                badge_s as f32,
-                4.0 * s,
-                s.max(1.0),
-                if item.is_calc { ok_col } else { border },
-            );
-            text.draw_text(
-                canvas,
-                &item.badge,
-                bx,
-                by,
-                badge_s,
-                badge_s,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: 10.5 * s,
-                    bold: true,
-                    color: badge_col,
-                    align: TextAlign::Center,
-                },
-            );
+            let is_dark = theme.meta.appearance == Appearance::Dark;
+            let resolved_icon = if !item.icon_name.is_empty() {
+                icons.load(&item.icon_name, None, is_dark, false, 48, text_pri)
+            } else {
+                None
+            };
+            if let Some(pix) = resolved_icon {
+                let icon_s = ((20.0 * s).round() as i32).clamp(14, badge_s);
+                let scale = (icon_s as f32 / pix.width.max(1) as f32)
+                    .min(icon_s as f32 / pix.height.max(1) as f32);
+                let dw = (pix.width as f32 * scale).round().max(1.0) as i32;
+                let dh = (pix.height as f32 * scale).round().max(1.0) as i32;
+                canvas.draw_rgba_scaled_smooth(
+                    &pix.rgba,
+                    pix.width,
+                    pix.height,
+                    bx + (badge_s - dw) / 2,
+                    by + (badge_s - dh) / 2,
+                    dw,
+                    dh,
+                );
+            } else {
+                let badge_col = if item.is_calc { ok_col } else { accent };
+                canvas.fill_rounded_rect(bx as f32, by as f32, badge_s as f32, badge_s as f32, 4.0 * s, surface);
+                canvas.stroke_rounded_rect(
+                    bx as f32,
+                    by as f32,
+                    badge_s as f32,
+                    badge_s as f32,
+                    4.0 * s,
+                    s.max(1.0),
+                    if item.is_calc { ok_col } else { border },
+                );
+                text.draw_text(
+                    canvas,
+                    &item.badge,
+                    bx,
+                    by,
+                    badge_s,
+                    badge_s,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: 10.5 * s,
+                        bold: true,
+                        color: badge_col,
+                        align: TextAlign::Center,
+                    },
+                );
+            }
 
             // Tag pill right
             let tag_w = (44.0 * s).round() as i32;
@@ -669,7 +662,14 @@ impl OverlayState {
         }
     }
 
-    fn render_start_menu(&mut self, canvas: &mut Canvas, text: &mut TextEngine, theme: &Theme, s: f32) {
+    fn render_start_menu(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        icons: &mut IconLoader,
+        theme: &Theme,
+        s: f32,
+    ) {
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
 
@@ -747,43 +747,63 @@ impl OverlayState {
             },
         );
 
-        // Footer
-        let foot_h = (30.0 * s).round() as i32;
+        // Footer with clickable Power Bar (Lock / Logout / Suspend / Reboot / Poweroff)
+        let foot_h = (36.0 * s).round() as i32;
         let foot_y = h - foot_h;
         canvas.fill_rect(1.0, foot_y as f32, (w - 2) as f32, (foot_h - 1) as f32, surface);
         canvas.fill_rect(1.0, foot_y as f32, (w - 2) as f32, s.max(1.0), border);
-        text.draw_text(
-            canvas,
-            "VEXEL DE · Wayland",
-            pad,
-            foot_y,
-            w / 2,
-            foot_h,
-            TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: 10.5 * s,
-                bold: false,
-                color: text_sec,
-                align: TextAlign::Left,
-            },
-        );
-        text.draw_text(
-            canvas,
-            "ESC schließen",
-            w / 2,
-            foot_y,
-            w / 2 - pad,
-            foot_h,
-            TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: 10.0 * s,
-                bold: false,
-                color: text_mut,
-                align: TextAlign::Right,
-            },
-        );
+        let err_col = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
+        let p_gap = (5.0 * s).round() as i32;
+        let p_count = self.power_items.len() as i32;
+        let p_avail = w - pad * 2 - p_gap * (p_count - 1);
+        let p_w = (p_avail / p_count.max(1)).max(40);
+        let p_h = (foot_h - (10.0 * s).round() as i32).max(18);
+        let p_y = foot_y + (foot_h - p_h) / 2;
+        for (p_idx, &(label, _cmd, danger)) in self.power_items.iter().enumerate() {
+            let rect = HitRect {
+                x: pad + (p_idx as i32) * (p_w + p_gap),
+                y: p_y,
+                w: p_w,
+                h: p_h,
+            };
+            let is_hov = self.hovered_power == Some(p_idx);
+            let fill = if is_hov {
+                if danger {
+                    err_col.with_alpha(52)
+                } else {
+                    hover_col
+                }
+            } else {
+                bg
+            };
+            canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, 4.0 * s, fill);
+            canvas.stroke_rounded_rect(
+                rect.x as f32,
+                rect.y as f32,
+                rect.w as f32,
+                rect.h as f32,
+                4.0 * s,
+                1.0,
+                if is_hov && danger { err_col } else { border },
+            );
+            text.draw_text(
+                canvas,
+                label,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: 10.2 * s,
+                    bold: is_hov,
+                    color: if danger { err_col } else if is_hov { text_pri } else { text_sec },
+                    align: TextAlign::Center,
+                },
+            );
+            self.hit_power.push((rect, p_idx));
+        }
 
         // Two-column body
         let body_y = head_h + 1;
@@ -852,23 +872,46 @@ impl OverlayState {
             }
             let bx = rect.x + (6.0 * s) as i32;
             let by = rect.y + (rect.h - badge_s) / 2;
-            canvas.fill_rounded_rect(bx as f32, by as f32, badge_s as f32, badge_s as f32, 3.0 * s, surface);
-            text.draw_text(
-                canvas,
-                &item.badge,
-                bx,
-                by,
-                badge_s,
-                badge_s,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: 9.5 * s,
-                    bold: true,
-                    color: accent,
-                    align: TextAlign::Center,
-                },
-            );
+            let is_dark = theme.meta.appearance == Appearance::Dark;
+            let resolved_icon = if !item.icon_name.is_empty() {
+                icons.load(&item.icon_name, None, is_dark, false, 48, text_pri)
+            } else {
+                None
+            };
+            if let Some(pix) = resolved_icon {
+                let icon_s = ((18.0 * s).round() as i32).clamp(12, badge_s);
+                let scale = (icon_s as f32 / pix.width.max(1) as f32)
+                    .min(icon_s as f32 / pix.height.max(1) as f32);
+                let dw = (pix.width as f32 * scale).round().max(1.0) as i32;
+                let dh = (pix.height as f32 * scale).round().max(1.0) as i32;
+                canvas.draw_rgba_scaled_smooth(
+                    &pix.rgba,
+                    pix.width,
+                    pix.height,
+                    bx + (badge_s - dw) / 2,
+                    by + (badge_s - dh) / 2,
+                    dw,
+                    dh,
+                );
+            } else {
+                canvas.fill_rounded_rect(bx as f32, by as f32, badge_s as f32, badge_s as f32, 3.0 * s, surface);
+                text.draw_text(
+                    canvas,
+                    &item.badge,
+                    bx,
+                    by,
+                    badge_s,
+                    badge_s,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: 9.5 * s,
+                        bold: true,
+                        color: accent,
+                        align: TextAlign::Center,
+                    },
+                );
+            }
             let tx = bx + badge_s + (7.0 * s) as i32;
             let tw = (rect.x + rect.w - tx - (6.0 * s) as i32).max(12);
             text.draw_text(
@@ -982,6 +1025,10 @@ pub fn execute_action(action: OverlayAction, current_query: &mut String) -> Opti
         OverlayAction::CalcResult(res) => {
             *current_query = format!("= {res}");
             Some(OverlayKind::Launcher)
+        }
+        OverlayAction::PowerAction(cmd) => {
+            crate::run_power_action(cmd);
+            None
         }
     }
 }

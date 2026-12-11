@@ -3,16 +3,20 @@ mod calc;
 mod ipc_client;
 mod notifications;
 mod overlay;
+mod popup_menu;
 mod quick_settings;
 mod system;
 mod taskbar;
 mod time;
 mod tray;
 
+use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -39,25 +43,26 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_shell_socket_path;
-use vexel_protocol::{Theme, WindowInfo};
-use vexel_ui::{Canvas, KeyRepeater, TextEngine};
+use vexel_protocol::{Appearance, Theme, VexelConfig, WindowInfo};
+use vexel_ui::{Canvas, Color, IconLoader, KeyRepeater, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     Connection, QueueHandle,
 };
 
-use crate::apps::{scan_desktop_apps, DesktopApp};
+use crate::apps::{find_app_for_id, scan_desktop_apps, DesktopApp};
 use crate::notifications::{
     start_notification_daemon, NotificationDaemonHandle, NotificationEvent, NotificationStore,
     Urgency,
 };
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
+use crate::popup_menu::{render_tooltip, PopupMenuAction, PopupMenuEntry, PopupMenuState};
 use crate::quick_settings::{QuickSettingsHit, QuickSettingsState, QS_HEIGHT, QS_WIDTH};
 use crate::system::{NetKind, SystemStatus, SystemWorker};
-use crate::taskbar::{TaskbarHit, TaskbarState};
+use crate::taskbar::{PinnedAppEntry, TaskbarHit, TaskbarState};
 use crate::time::local_clock_strings;
-use crate::tray::{TrayItem, TrayWorker};
+use crate::tray::{TrayItem, TrayMenuEntry, TrayWorker};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -104,6 +109,26 @@ struct ActiveToastStack {
     dirty: bool,
 }
 
+struct ActivePopupMenu {
+    layer: LayerSurface,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    configured: bool,
+    dirty: bool,
+    state: PopupMenuState,
+}
+
+struct ActiveTooltip {
+    layer: LayerSurface,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    configured: bool,
+    dirty: bool,
+    label: String,
+}
+
 struct ShellApp {
     registry_state: RegistryState,
     compositor_state: CompositorState,
@@ -127,6 +152,10 @@ struct ShellApp {
     quick_settings: Option<ActiveQuickSettings>,
     /// Floating Desktop Notification Toasts (top-right, auto-created/destroyed on demand)
     toast_stack: Option<ActiveToastStack>,
+    /// On-Demand Context Menu (SNI DBusMenu, Taskbar Right-Click, Desktop Right-Click)
+    popup_menu: Option<ActivePopupMenu>,
+    /// Lightweight Hover Tooltip Pill (Tray icons / Pinned apps)
+    tooltip: Option<ActiveTooltip>,
     notifications: NotificationStore,
     notify_daemon: NotificationDaemonHandle,
     system_status: SystemStatus,
@@ -135,6 +164,9 @@ struct ShellApp {
     tray_worker: TrayWorker,
 
     apps: Vec<DesktopApp>,
+    pinned_execs: Vec<String>,
+    pinned_apps: Vec<PinnedAppEntry>,
+    icon_loader: IconLoader,
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -192,6 +224,7 @@ impl ShellApp {
         tb.notification_count = self.notifications.items.len();
         tb.quick_settings_open = self.quick_settings.is_some();
         tb.tray_items = self.tray_items.clone();
+        tb.pinned_apps = self.pinned_apps.clone();
 
         info!(output = %output_name, primary = is_primary, height = bar_h, "created per-monitor taskbar");
 
@@ -226,6 +259,180 @@ impl ShellApp {
                 bar.dirty = true;
             }
         }
+        self.refresh_window_icons();
+    }
+
+    fn reload_pinned_apps(&mut self) {
+        let cfg = load_shell_config();
+        self.pinned_execs = cfg.pinned_apps;
+        self.rebuild_pinned_entries();
+    }
+
+    fn rebuild_pinned_entries(&mut self) {
+        let is_dark = self.theme.meta.appearance == Appearance::Dark;
+        let text_col = Color::from_hex_or(&self.theme.colors.text_primary, Color::WHITE);
+        let mut entries = Vec::with_capacity(self.pinned_execs.len());
+        for exec in &self.pinned_execs {
+            if let Some(app) = find_app_for_id(&self.apps, exec) {
+                let icon = if !app.icon.is_empty() {
+                    self.icon_loader.load(&app.icon, None, is_dark, false, 48, text_col)
+                } else {
+                    None
+                };
+                entries.push(PinnedAppEntry {
+                    name: app.name.clone(),
+                    exec: app.exec.clone(),
+                    badge: app.badge.clone(),
+                    icon,
+                });
+            } else {
+                let icon = self.icon_loader.load(exec, None, is_dark, false, 48, text_col);
+                let badge: String = exec
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(2)
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                entries.push(PinnedAppEntry {
+                    name: exec.clone(),
+                    exec: exec.clone(),
+                    badge: if badge.is_empty() { "AP".into() } else { badge },
+                    icon,
+                });
+            }
+        }
+        self.pinned_apps = entries.clone();
+        for bar in &mut self.bars {
+            bar.taskbar.pinned_apps = entries.clone();
+            bar.dirty = true;
+        }
+    }
+
+    fn refresh_window_icons(&mut self) {
+        let is_dark = self.theme.meta.appearance == Appearance::Dark;
+        let text_col = Color::from_hex_or(&self.theme.colors.text_primary, Color::WHITE);
+        let mut map: HashMap<String, vexel_ui::IconPixmap> = HashMap::new();
+        for win in &self.all_windows {
+            let key = win.app_id.to_ascii_lowercase();
+            if key.is_empty() || map.contains_key(&key) {
+                continue;
+            }
+            let icon_name = find_app_for_id(&self.apps, &win.app_id)
+                .map(|a| a.icon.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&win.app_id);
+            if let Some(pix) = self.icon_loader.load(icon_name, None, is_dark, false, 48, text_col) {
+                map.insert(key, pix);
+            }
+        }
+        for bar in &mut self.bars {
+            if bar.taskbar.window_icons != map {
+                bar.taskbar.window_icons = map.clone();
+                bar.dirty = true;
+            }
+        }
+    }
+
+    fn save_pinned_execs(&mut self) {
+        let mut cfg = load_shell_config();
+        cfg.pinned_apps = self.pinned_execs.clone();
+        if let Some(path) = user_config_path() {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&path, cfg.to_kdl_string());
+        }
+        self.rebuild_pinned_entries();
+    }
+
+    fn open_desktop_context_menu(&mut self, x: i32, y: i32, qh: &QueueHandle<Self>) {
+        let entries = vec![
+            PopupMenuEntry::Item {
+                label: "Terminal öffnen".into(),
+                shortcut: Some("Sup+Ret".into()),
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: PopupMenuAction::Spawn("vexel-term".into()),
+            },
+            PopupMenuEntry::Item {
+                label: "Dateien öffnen".into(),
+                shortcut: Some("Sup+E".into()),
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: PopupMenuAction::Spawn("vexel-files".into()),
+            },
+            PopupMenuEntry::Item {
+                label: "Code-Editor (Vim)".into(),
+                shortcut: None,
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: PopupMenuAction::Spawn("vexel-edit".into()),
+            },
+            PopupMenuEntry::Item {
+                label: "Screenshot aufnehmen".into(),
+                shortcut: Some("Print".into()),
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: PopupMenuAction::Spawn("vexel-shot".into()),
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item {
+                label: "Theme: Catppuccin Mocha".into(),
+                shortcut: Some("Sup+4".into()),
+                enabled: true,
+                checked: self.theme.meta.id == "catppuccin-mocha",
+                danger: false,
+                action: PopupMenuAction::SetTheme("catppuccin-mocha".into()),
+            },
+            PopupMenuEntry::Item {
+                label: "Theme: Slate Carbon".into(),
+                shortcut: Some("Sup+1".into()),
+                enabled: true,
+                checked: self.theme.meta.id == "slate-carbon",
+                danger: false,
+                action: PopupMenuAction::SetTheme("slate-carbon".into()),
+            },
+            PopupMenuEntry::Item {
+                label: "Einstellungen & Themes".into(),
+                shortcut: Some("Sup+I".into()),
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: PopupMenuAction::Spawn("vexel-settings".into()),
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item {
+                label: "Desktop anzeigen".into(),
+                shortcut: None,
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: PopupMenuAction::ShowDesktop,
+            },
+            PopupMenuEntry::Item {
+                label: "Config neu laden".into(),
+                shortcut: Some("Sup+Sh+R".into()),
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: PopupMenuAction::Reload,
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item {
+                label: "Bildschirm sperren".into(),
+                shortcut: Some("Sup+L".into()),
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: PopupMenuAction::PowerAction("lock"),
+            },
+        ];
+        let primary_out = self.bars.first().map(|b| b.wl_output.clone());
+        self.open_popup_menu(entries, x, Some(y), primary_out.as_ref(), qh);
     }
 
     fn open_or_toggle_overlay(
@@ -311,6 +518,8 @@ impl ShellApp {
         target_output: Option<&wl_output::WlOutput>,
         qh: &QueueHandle<Self>,
     ) {
+        self.close_popup_menu();
+        self.hide_tooltip();
         if self.quick_settings.is_some() {
             self.close_quick_settings();
             return;
@@ -362,6 +571,181 @@ impl ShellApp {
         }
     }
 
+    fn open_popup_menu(
+        &mut self,
+        entries: Vec<PopupMenuEntry>,
+        anchor_x: i32,
+        anchor_top_y: Option<i32>,
+        target_output: Option<&wl_output::WlOutput>,
+        qh: &QueueHandle<Self>,
+    ) {
+        self.close_overlay();
+        self.close_quick_settings();
+        self.close_popup_menu();
+        self.hide_tooltip();
+
+        let state = PopupMenuState::new(entries);
+        if state.entries.is_empty() {
+            return;
+        }
+        let (mw, mh) = state.logical_size();
+        let bar_w = self.bars.first().map(|b| b.width as i32).unwrap_or(1280);
+        let bar_h = self.theme.geometry.taskbar_height.max(32) as i32;
+        let max_left = (bar_w - mw as i32 - 8).max(8);
+        let left = (anchor_x - (mw as i32 / 2)).clamp(8, max_left);
+
+        let surface = self.compositor_state.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some("vexel-popup-menu"),
+            target_output,
+        );
+        if let Some(top_y) = anchor_top_y {
+            layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+            layer.set_margin(top_y.max(6), 0, 0, anchor_x.clamp(8, max_left));
+        } else {
+            layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
+            layer.set_margin(0, 0, bar_h + 6, left);
+        }
+        layer.set_size(mw, mh);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.commit();
+
+        let pool = SlotPool::new((mw * mh * 4 * 4) as usize, &self.shm)
+            .expect("failed to allocate popup menu wl_shm pool");
+
+        self.popup_menu = Some(ActivePopupMenu {
+            layer,
+            pool,
+            width: mw,
+            height: mh,
+            configured: false,
+            dirty: true,
+            state,
+        });
+    }
+
+    fn close_popup_menu(&mut self) {
+        self.popup_menu = None;
+    }
+
+    fn show_tooltip(
+        &mut self,
+        label: String,
+        anchor_x: i32,
+        target_output: Option<&wl_output::WlOutput>,
+        qh: &QueueHandle<Self>,
+    ) {
+        if label.trim().is_empty() || self.popup_menu.is_some() || self.overlay.is_some() || self.quick_settings.is_some() {
+            self.hide_tooltip();
+            return;
+        }
+        if self.tooltip.as_ref().map(|t| t.label.as_str()) == Some(label.as_str()) {
+            return;
+        }
+        self.hide_tooltip();
+
+        let tw = ((label.chars().count() as u32) * 7 + 22).clamp(64, 280);
+        let th: u32 = 26;
+        let bar_w = self.bars.first().map(|b| b.width as i32).unwrap_or(1280);
+        let bar_h = self.theme.geometry.taskbar_height.max(32) as i32;
+        let max_left = (bar_w - tw as i32 - 8).max(8);
+        let left = (anchor_x - (tw as i32 / 2)).clamp(8, max_left);
+
+        let surface = self.compositor_state.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some("vexel-tooltip"),
+            target_output,
+        );
+        layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
+        layer.set_margin(0, 0, bar_h + 6, left);
+        layer.set_size(tw, th);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.commit();
+
+        let pool = SlotPool::new((tw * th * 4 * 4) as usize, &self.shm)
+            .expect("failed to allocate tooltip wl_shm pool");
+
+        self.tooltip = Some(ActiveTooltip {
+            layer,
+            pool,
+            width: tw,
+            height: th,
+            configured: false,
+            dirty: true,
+            label,
+        });
+    }
+
+    fn hide_tooltip(&mut self) {
+        self.tooltip = None;
+    }
+
+    fn execute_popup_action(&mut self, action: PopupMenuAction, qh: &QueueHandle<Self>) {
+        self.close_popup_menu();
+        match action {
+            PopupMenuAction::TrayMenuEvent {
+                service,
+                menu_path,
+                item_id,
+            } => {
+                self.tray_worker.trigger_menu_item(service, menu_path, item_id);
+            }
+            PopupMenuAction::ToggleWindow(id) => {
+                ipc_client::toggle_window(id);
+                self.sync_from_wm();
+            }
+            PopupMenuAction::MaximizeWindow(id) => {
+                ipc_client::focus_window(id);
+                ipc_client::toggle_maximize();
+                self.sync_from_wm();
+            }
+            PopupMenuAction::CloseWindow(id) => {
+                ipc_client::close_window(id);
+                self.sync_from_wm();
+            }
+            PopupMenuAction::PinApp { exec, .. } => {
+                if !exec.is_empty() && !self.pinned_execs.iter().any(|e| e.eq_ignore_ascii_case(&exec)) {
+                    self.pinned_execs.push(exec);
+                    self.save_pinned_execs();
+                }
+            }
+            PopupMenuAction::UnpinApp(exec) => {
+                let before = self.pinned_execs.len();
+                self.pinned_execs.retain(|e| !e.eq_ignore_ascii_case(&exec));
+                if self.pinned_execs.len() != before {
+                    self.save_pinned_execs();
+                }
+            }
+            PopupMenuAction::Spawn(cmd) => {
+                ipc_client::spawn(&cmd);
+            }
+            PopupMenuAction::SetTheme(name) => {
+                ipc_client::set_theme(&name);
+                self.sync_from_wm();
+            }
+            PopupMenuAction::ShowDesktop => {
+                ipc_client::show_desktop();
+                self.sync_from_wm();
+            }
+            PopupMenuAction::Reload => {
+                ipc_client::reload();
+                self.sync_from_wm();
+            }
+            PopupMenuAction::PowerAction(cmd) => {
+                run_power_action(cmd);
+            }
+        }
+        self.draw_dirty(qh);
+    }
+
     fn sync_taskbar_status_fields(&mut self) {
         let net_online = self.system_status.net_kind != NetKind::Offline;
         let count = self.notifications.items.len();
@@ -386,7 +770,7 @@ impl ShellApp {
         }
     }
 
-    fn drain_system_status(&mut self) {
+    fn drain_system_status(&mut self, qh: &QueueHandle<Self>) {
         if let Some(next) = self.sys_worker.poll_latest() {
             if next != self.system_status {
                 self.system_status = next;
@@ -406,6 +790,40 @@ impl ShellApp {
                     }
                 }
             }
+        }
+        if let Some(resp) = self.tray_worker.poll_menu() {
+            let service = resp.service.clone();
+            let menu_path = resp.menu_path.clone();
+            let entries: Vec<PopupMenuEntry> = resp
+                .entries
+                .into_iter()
+                .map(|e| match e {
+                    TrayMenuEntry::Separator => PopupMenuEntry::Separator,
+                    TrayMenuEntry::Item {
+                        id,
+                        label,
+                        enabled,
+                        checked,
+                    } => {
+                        let lower = label.to_ascii_lowercase();
+                        let danger = lower == "quit" || lower == "exit" || lower == "beenden";
+                        PopupMenuEntry::Item {
+                            label,
+                            shortcut: None,
+                            enabled,
+                            checked,
+                            danger,
+                            action: PopupMenuAction::TrayMenuEvent {
+                                service: service.clone(),
+                                menu_path: menu_path.clone(),
+                                item_id: id,
+                            },
+                        }
+                    }
+                })
+                .collect();
+            let primary_out = self.bars.first().map(|b| b.wl_output.clone());
+            self.open_popup_menu(entries, resp.anchor_x, None, primary_out.as_ref(), qh);
         }
     }
 
@@ -561,6 +979,15 @@ impl ShellApp {
                 if let Some(ts) = &mut self.toast_stack {
                     ts.dirty = true;
                 }
+                if let Some(pm) = &mut self.popup_menu {
+                    pm.dirty = true;
+                }
+                let is_dark = theme.meta.appearance == Appearance::Dark;
+                let text_col = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
+                self.tray_worker.set_appearance(is_dark, text_col);
+                self.icon_loader.clear_cache();
+                self.rebuild_pinned_entries();
+                self.refresh_window_icons();
             }
         }
 
@@ -661,7 +1088,7 @@ impl ShellApp {
 
         if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
             ov.state
-                .render(&mut canvas, &mut self.text_engine, &self.theme, buf_scale as f32);
+                .render(&mut canvas, &mut self.text_engine, &mut self.icon_loader, &self.theme, buf_scale as f32);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
@@ -770,6 +1197,79 @@ impl ShellApp {
         ts.dirty = false;
     }
 
+    fn draw_popup_menu(&mut self, qh: &QueueHandle<Self>) {
+        let Some(pm) = &mut self.popup_menu else {
+            return;
+        };
+        if !pm.configured || pm.width == 0 || pm.height == 0 {
+            return;
+        }
+        let buf_scale: u32 = 2;
+        let phys_w = pm.width * buf_scale;
+        let phys_h = pm.height * buf_scale;
+        let stride = phys_w as i32 * 4;
+        let Ok((buffer, shm_canvas)) = pm.pool.create_buffer(
+            phys_w as i32,
+            phys_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) else {
+            return;
+        };
+        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+            pm.state
+                .render(&mut canvas, &mut self.text_engine, &self.theme, buf_scale as f32);
+            canvas.write_wl_shm_argb8888(shm_canvas);
+        }
+        let surface = pm.layer.wl_surface();
+        surface.set_buffer_scale(buf_scale as i32);
+        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surface.frame(qh, surface.clone());
+        if buffer.attach_to(surface).is_ok() {
+            surface.commit();
+            pm.dirty = false;
+        }
+    }
+
+    fn draw_tooltip(&mut self, qh: &QueueHandle<Self>) {
+        let Some(tt) = &mut self.tooltip else {
+            return;
+        };
+        if !tt.configured || tt.width == 0 || tt.height == 0 {
+            return;
+        }
+        let buf_scale: u32 = 2;
+        let phys_w = tt.width * buf_scale;
+        let phys_h = tt.height * buf_scale;
+        let stride = phys_w as i32 * 4;
+        let Ok((buffer, shm_canvas)) = tt.pool.create_buffer(
+            phys_w as i32,
+            phys_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) else {
+            return;
+        };
+        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+            render_tooltip(
+                &mut canvas,
+                &mut self.text_engine,
+                &self.theme,
+                &tt.label,
+                buf_scale as f32,
+            );
+            canvas.write_wl_shm_argb8888(shm_canvas);
+        }
+        let surface = tt.layer.wl_surface();
+        surface.set_buffer_scale(buf_scale as i32);
+        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surface.frame(qh, surface.clone());
+        if buffer.attach_to(surface).is_ok() {
+            surface.commit();
+            tt.dirty = false;
+        }
+    }
+
     fn apply_overlay_key(&mut self, sym: Keysym, utf8: Option<&str>, qh: &QueueHandle<Self>) -> bool {
         if self.overlay.is_none() {
             return false;
@@ -831,6 +1331,12 @@ impl ShellApp {
         }
         if self.toast_stack.as_ref().map(|t| t.dirty).unwrap_or(false) {
             self.draw_toast_stack(qh);
+        }
+        if self.popup_menu.as_ref().map(|p| p.dirty).unwrap_or(false) {
+            self.draw_popup_menu(qh);
+        }
+        if self.tooltip.as_ref().map(|t| t.dirty).unwrap_or(false) {
+            self.draw_tooltip(qh);
         }
     }
 
@@ -966,6 +1472,20 @@ impl LayerShellHandler for ShellApp {
             .unwrap_or(false)
         {
             self.toast_stack = None;
+        } else if self
+            .popup_menu
+            .as_ref()
+            .map(|p| p.layer.wl_surface() == layer.wl_surface())
+            .unwrap_or(false)
+        {
+            self.close_popup_menu();
+        } else if self
+            .tooltip
+            .as_ref()
+            .map(|t| t.layer.wl_surface() == layer.wl_surface())
+            .unwrap_or(false)
+        {
+            self.hide_tooltip();
         } else {
             self.close_overlay();
         }
@@ -1033,6 +1553,34 @@ impl LayerShellHandler for ShellApp {
                 ts.configured = true;
                 ts.dirty = true;
                 self.draw_toast_stack(qh);
+                return;
+            }
+        }
+        if let Some(pm) = &mut self.popup_menu {
+            if layer.wl_surface() == pm.layer.wl_surface() {
+                if configure.new_size.0 > 0 {
+                    pm.width = configure.new_size.0;
+                }
+                if configure.new_size.1 > 0 {
+                    pm.height = configure.new_size.1;
+                }
+                pm.configured = true;
+                pm.dirty = true;
+                self.draw_popup_menu(qh);
+                return;
+            }
+        }
+        if let Some(tt) = &mut self.tooltip {
+            if layer.wl_surface() == tt.layer.wl_surface() {
+                if configure.new_size.0 > 0 {
+                    tt.width = configure.new_size.0;
+                }
+                if configure.new_size.1 > 0 {
+                    tt.height = configure.new_size.1;
+                }
+                tt.configured = true;
+                tt.dirty = true;
+                self.draw_tooltip(qh);
             }
         }
     }
@@ -1136,6 +1684,36 @@ impl KeyboardHandler for ShellApp {
         _serial: u32,
         event: KeyEvent,
     ) {
+        if self.popup_menu.is_some() {
+            match event.keysym {
+                Keysym::Escape => {
+                    self.close_popup_menu();
+                    self.draw_dirty(qh);
+                }
+                Keysym::Down | Keysym::Tab => {
+                    if let Some(pm) = &mut self.popup_menu {
+                        pm.state.move_selection(1);
+                        pm.dirty = true;
+                    }
+                    self.draw_dirty(qh);
+                }
+                Keysym::Up => {
+                    if let Some(pm) = &mut self.popup_menu {
+                        pm.state.move_selection(-1);
+                        pm.dirty = true;
+                    }
+                    self.draw_dirty(qh);
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    let act = self.popup_menu.as_ref().and_then(|p| p.state.selected_action());
+                    if let Some(action) = act {
+                        self.execute_popup_action(action, qh);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.quick_settings.is_some() {
             if event.keysym == Keysym::Escape {
                 self.close_quick_settings();
@@ -1366,6 +1944,57 @@ impl PointerHandler for ShellApp {
                 continue;
             }
 
+            let is_popup_menu = self
+                .popup_menu
+                .as_ref()
+                .map(|p| p.layer.wl_surface() == &event.surface)
+                .unwrap_or(false);
+
+            if is_popup_menu {
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        if let Some(pm) = &mut self.popup_menu {
+                            let next = pm.state.hit_test(event.position.0, event.position.1);
+                            if next != pm.state.hovered {
+                                pm.state.hovered = next;
+                                pm.dirty = true;
+                            }
+                        }
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if let Some(pm) = &mut self.popup_menu {
+                            if pm.state.hovered.is_some() {
+                                pm.state.hovered = None;
+                                pm.dirty = true;
+                            }
+                        }
+                    }
+                    PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                        let act = self.popup_menu.as_ref().and_then(|pm| {
+                            let idx = pm.state.hit_test(event.position.0, event.position.1)?;
+                            match pm.state.entries.get(idx) {
+                                Some(PopupMenuEntry::Item {
+                                    enabled: true,
+                                    action,
+                                    ..
+                                }) => Some(action.clone()),
+                                _ => None,
+                            }
+                        });
+                        if let Some(action) = act {
+                            self.execute_popup_action(action, qh);
+                        } else {
+                            self.close_popup_menu();
+                        }
+                    }
+                    PointerEventKind::Press { button: BTN_RIGHT, .. } => {
+                        self.close_popup_menu();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             let is_overlay = self
                 .overlay
                 .as_ref()
@@ -1377,21 +2006,42 @@ impl PointerHandler for ShellApp {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                         if let Some(ov) = &mut self.overlay {
                             if let Some(idx) = ov.state.hit_test_item(event.position.0, event.position.1) {
-                                if ov.state.selected != idx || ov.state.hovered_right.is_some() {
+                                if ov.state.selected != idx
+                                    || ov.state.hovered_right.is_some()
+                                    || ov.state.hovered_power.is_some()
+                                {
                                     ov.state.selected = idx;
+                                    ov.state.hovered_right = None;
+                                    ov.state.hovered_power = None;
+                                    ov.dirty = true;
+                                }
+                            } else if let Some(p_idx) = ov.state.hit_test_power(event.position.0, event.position.1) {
+                                if ov.state.hovered_power != Some(p_idx) || ov.state.hovered_right.is_some() {
+                                    ov.state.hovered_power = Some(p_idx);
                                     ov.state.hovered_right = None;
                                     ov.dirty = true;
                                 }
                             } else {
                                 let r_idx = ov.state.hit_test_right(event.position.0, event.position.1);
-                                if r_idx != ov.state.hovered_right {
+                                if r_idx != ov.state.hovered_right || ov.state.hovered_power.is_some() {
                                     ov.state.hovered_right = r_idx;
+                                    ov.state.hovered_power = None;
                                     ov.dirty = true;
                                 }
                             }
                         }
                     }
                     PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                        let power_act = self.overlay.as_ref().and_then(|ov| {
+                            ov.state
+                                .hit_test_power(event.position.0, event.position.1)
+                                .and_then(|idx| ov.state.power_items.get(idx))
+                                .map(|&(_, cmd, _)| crate::overlay::OverlayAction::PowerAction(cmd))
+                        });
+                        if let Some(act) = power_act {
+                            self.trigger_overlay_action(act, qh);
+                            continue;
+                        }
                         let left_act = self.overlay.as_ref().and_then(|ov| {
                             ov.state
                                 .hit_test_item(event.position.0, event.position.1)
@@ -1428,9 +2078,29 @@ impl PointerHandler for ShellApp {
                         let next = self.bars[bar_idx]
                             .taskbar
                             .hit_test(event.position.0, event.position.1);
+                        let bar_out = self.bars[bar_idx].wl_output.clone();
                         if next != self.bars[bar_idx].taskbar.hovered {
                             self.bars[bar_idx].taskbar.hovered = next;
                             self.bars[bar_idx].dirty = true;
+                            match next {
+                                Some(TaskbarHit::TrayBtn(idx)) => {
+                                    if let Some(item) = self.tray_items.get(idx) {
+                                        let lbl = item.display_title();
+                                        let ax = event.position.0.round() as i32;
+                                        self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                                    }
+                                }
+                                Some(TaskbarHit::PinnedBtn(idx)) => {
+                                    if let Some(pin) = self.pinned_apps.get(idx) {
+                                        let lbl = pin.name.clone();
+                                        let ax = event.position.0.round() as i32;
+                                        self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                                    }
+                                }
+                                _ => {
+                                    self.hide_tooltip();
+                                }
+                            }
                         }
                     }
                     PointerEventKind::Leave { .. } => {
@@ -1438,23 +2108,145 @@ impl PointerHandler for ShellApp {
                             self.bars[bar_idx].taskbar.hovered = None;
                             self.bars[bar_idx].dirty = true;
                         }
+                        self.hide_tooltip();
                     }
                     PointerEventKind::Press { button, .. } => {
+                        self.hide_tooltip();
                         let hit = self.bars[bar_idx]
                             .taskbar
                             .hit_test(event.position.0, event.position.1);
                         let bar_out = self.bars[bar_idx].wl_output.clone();
+                        let click_x = event.position.0.round() as i32;
                         match (hit, button) {
                             (Some(TaskbarHit::TaskBtn(id)), BTN_LEFT) => {
                                 self.close_overlay();
+                                self.close_popup_menu();
                                 ipc_client::toggle_window(id);
                                 self.sync_from_wm();
                             }
                             (Some(TaskbarHit::TaskBtn(id)), BTN_MIDDLE) => {
+                                self.close_popup_menu();
                                 ipc_client::close_window(id);
                                 self.sync_from_wm();
                             }
+                            (Some(TaskbarHit::PinnedBtn(idx)), BTN_LEFT) => {
+                                self.close_overlay();
+                                self.close_popup_menu();
+                                if let Some(pin) = self.pinned_apps.get(idx).cloned() {
+                                    let bin = pin.exec.split_whitespace().next().unwrap_or(&pin.exec);
+                                    if let Some(win) = self.all_windows.iter().find(|w| {
+                                        w.app_id.eq_ignore_ascii_case(bin)
+                                            || w.app_id.eq_ignore_ascii_case(&pin.exec)
+                                    }) {
+                                        ipc_client::toggle_window(win.id);
+                                    } else {
+                                        ipc_client::spawn(&pin.exec);
+                                    }
+                                    self.sync_from_wm();
+                                }
+                            }
+                            (Some(TaskbarHit::PinnedBtn(idx)), BTN_RIGHT) => {
+                                if let Some(pin) = self.pinned_apps.get(idx).cloned() {
+                                    let entries = vec![
+                                        PopupMenuEntry::Item {
+                                            label: format!("{} starten", pin.name),
+                                            shortcut: None,
+                                            enabled: true,
+                                            checked: false,
+                                            danger: false,
+                                            action: PopupMenuAction::Spawn(pin.exec.clone()),
+                                        },
+                                        PopupMenuEntry::Separator,
+                                        PopupMenuEntry::Item {
+                                            label: "Von Taskleiste lösen".into(),
+                                            shortcut: None,
+                                            enabled: true,
+                                            checked: false,
+                                            danger: true,
+                                            action: PopupMenuAction::UnpinApp(pin.exec),
+                                        },
+                                    ];
+                                    self.open_popup_menu(entries, click_x, None, Some(&bar_out), qh);
+                                }
+                            }
+                            (Some(TaskbarHit::TaskBtn(id)), BTN_RIGHT) => {
+                                if let Some(win) = self.all_windows.iter().find(|w| w.id == id).cloned() {
+                                    let toggle_lbl = if win.minimized {
+                                        "Wiederherstellen"
+                                    } else {
+                                        "Minimieren"
+                                    };
+                                    let max_lbl = if win.snap == Some(vexel_protocol::SnapZone::Maximize) {
+                                        "Verkleinern"
+                                    } else {
+                                        "Maximieren"
+                                    };
+                                    let app_exec = find_app_for_id(&self.apps, &win.app_id)
+                                        .map(|a| a.exec.clone())
+                                        .unwrap_or_else(|| win.app_id.clone());
+                                    let is_pinned = !app_exec.is_empty()
+                                        && self
+                                            .pinned_execs
+                                            .iter()
+                                            .any(|e| e.eq_ignore_ascii_case(&app_exec));
+                                    let mut entries = vec![
+                                        PopupMenuEntry::Item {
+                                            label: toggle_lbl.into(),
+                                            shortcut: None,
+                                            enabled: true,
+                                            checked: false,
+                                            danger: false,
+                                            action: PopupMenuAction::ToggleWindow(id),
+                                        },
+                                        PopupMenuEntry::Item {
+                                            label: max_lbl.into(),
+                                            shortcut: Some("Sup+↑".into()),
+                                            enabled: true,
+                                            checked: false,
+                                            danger: false,
+                                            action: PopupMenuAction::MaximizeWindow(id),
+                                        },
+                                    ];
+                                    if !app_exec.is_empty() {
+                                        entries.push(PopupMenuEntry::Separator);
+                                        if is_pinned {
+                                            entries.push(PopupMenuEntry::Item {
+                                                label: "Von Taskleiste lösen".into(),
+                                                shortcut: None,
+                                                enabled: true,
+                                                checked: false,
+                                                danger: false,
+                                                action: PopupMenuAction::UnpinApp(app_exec),
+                                            });
+                                        } else {
+                                            entries.push(PopupMenuEntry::Item {
+                                                label: "An Taskleiste anpinnen".into(),
+                                                shortcut: None,
+                                                enabled: true,
+                                                checked: false,
+                                                danger: false,
+                                                action: PopupMenuAction::PinApp {
+                                                    name: win.title.clone(),
+                                                    exec: app_exec,
+                                                    icon: win.app_id.clone(),
+                                                },
+                                            });
+                                        }
+                                    }
+                                    entries.push(PopupMenuEntry::Separator);
+                                    entries.push(PopupMenuEntry::Item {
+                                        label: "Schließen".into(),
+                                        shortcut: Some("Alt+F4".into()),
+                                        enabled: true,
+                                        checked: false,
+                                        danger: true,
+                                        action: PopupMenuAction::CloseWindow(id),
+                                    });
+                                    self.open_popup_menu(entries, click_x, None, Some(&bar_out), qh);
+                                }
+                            }
                             (Some(TaskbarHit::StartBtn), BTN_LEFT) => {
+                                self.close_popup_menu();
                                 self.open_or_toggle_overlay(
                                     OverlayKind::StartMenu,
                                     Some(&bar_out),
@@ -1462,6 +2254,7 @@ impl PointerHandler for ShellApp {
                                 );
                             }
                             (Some(TaskbarHit::LauncherBtn), BTN_LEFT) => {
+                                self.close_popup_menu();
                                 self.open_or_toggle_overlay(
                                     OverlayKind::Launcher,
                                     Some(&bar_out),
@@ -1471,10 +2264,11 @@ impl PointerHandler for ShellApp {
                             (Some(TaskbarHit::TrayBtn(idx)), BTN_LEFT) => {
                                 self.close_overlay();
                                 self.close_quick_settings();
+                                self.close_popup_menu();
                                 if let Some(item) = self.tray_items.get(idx) {
                                     self.tray_worker.activate(
                                         item,
-                                        event.position.0.round() as i32,
+                                        click_x,
                                         event.position.1.round() as i32,
                                     );
                                 }
@@ -1482,10 +2276,12 @@ impl PointerHandler for ShellApp {
                             (Some(TaskbarHit::TrayBtn(idx)), BTN_RIGHT) => {
                                 self.close_overlay();
                                 self.close_quick_settings();
+                                self.close_popup_menu();
                                 if let Some(item) = self.tray_items.get(idx) {
-                                    self.tray_worker.secondary_activate(
+                                    self.tray_worker.open_context_menu(
                                         item,
-                                        event.position.0.round() as i32,
+                                        click_x,
+                                        click_x,
                                         event.position.1.round() as i32,
                                     );
                                 }
@@ -1493,20 +2289,24 @@ impl PointerHandler for ShellApp {
                             (Some(TaskbarHit::TelemetryBtn), BTN_LEFT) => {
                                 self.close_overlay();
                                 self.close_quick_settings();
+                                self.close_popup_menu();
                                 ipc_client::spawn("vexel-taskmgr --tab vexel");
                             }
                             (Some(TaskbarHit::QuickSettingsBtn), BTN_LEFT) => {
+                                self.close_popup_menu();
                                 self.open_or_toggle_quick_settings(Some(&bar_out), qh);
                             }
                             (Some(TaskbarHit::ShowDesktop), BTN_LEFT) => {
                                 self.close_overlay();
                                 self.close_quick_settings();
+                                self.close_popup_menu();
                                 ipc_client::show_desktop();
                                 self.sync_from_wm();
                             }
                             _ => {
                                 self.close_overlay();
                                 self.close_quick_settings();
+                                self.close_popup_menu();
                             }
                         }
                     }
@@ -1576,6 +2376,20 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                         app.open_or_toggle_overlay(OverlayKind::StartMenu, None, qh);
                     } else if trimmed == "toggle_quick_settings" {
                         app.open_or_toggle_quick_settings(None, qh);
+                    } else if trimmed == "close_popups" {
+                        app.close_overlay();
+                        app.close_quick_settings();
+                        app.close_popup_menu();
+                        app.hide_tooltip();
+                    } else if trimmed == "reload_config" {
+                        app.reload_pinned_apps();
+                    } else if let Some(rest) = trimmed.strip_prefix("desktop_menu ") {
+                        let mut parts = rest.split_whitespace();
+                        if let (Some(xs), Some(ys)) = (parts.next(), parts.next()) {
+                            if let (Ok(x), Ok(y)) = (xs.parse::<i32>(), ys.parse::<i32>()) {
+                                app.open_desktop_context_menu(x, y, qh);
+                            }
+                        }
                     } else if let Some(rest) = trimmed.strip_prefix("notify ") {
                         let (title, body) = rest
                             .split_once('|')
@@ -1622,7 +2436,10 @@ fn main() {
     let ctrl_socket = bind_shell_control_socket();
     let notify_daemon = start_notification_daemon();
     let sys_worker = SystemWorker::spawn();
-    let tray_worker = TrayWorker::spawn();
+    let tray_worker = TrayWorker::spawn(
+        theme.meta.appearance == Appearance::Dark,
+        Color::from_hex_or(&theme.colors.text_primary, Color::WHITE),
+    );
     let system_status = SystemStatus::default();
 
     let mut app = ShellApp {
@@ -1642,6 +2459,8 @@ fn main() {
         overlay: None,
         quick_settings: None,
         toast_stack: None,
+        popup_menu: None,
+        tooltip: None,
         notifications: NotificationStore::new(),
         notify_daemon,
         system_status,
@@ -1649,6 +2468,9 @@ fn main() {
         tray_items: Vec::new(),
         tray_worker,
         apps,
+        pinned_execs: Vec::new(),
+        pinned_apps: Vec::new(),
+        icon_loader: IconLoader::new(),
         pointer: None,
         keyboard: None,
         key_repeater: KeyRepeater::desktop_default(),
@@ -1660,6 +2482,7 @@ fn main() {
     };
 
     // Initial roundtrip discovers all connected wl_outputs and creates one taskbar per monitor
+    app.reload_pinned_apps();
     if let Err(err) = event_queue.roundtrip(&mut app) {
         error!(error = %err, "initial Wayland roundtrip failed");
         std::process::exit(1);
@@ -1686,7 +2509,7 @@ fn main() {
         }
 
         app.drain_notifications(&qh);
-        app.drain_system_status();
+        app.drain_system_status(&qh);
 
         if app.last_ipc_poll.elapsed() >= Duration::from_millis(180) {
             app.last_ipc_poll = Instant::now();
@@ -1722,7 +2545,7 @@ fn main() {
                     revents: 0,
                 });
             }
-            let idle_ms = if app.toast_stack.is_some() { 120 } else { 180 };
+            let idle_ms = if app.toast_stack.is_some() || app.popup_menu.is_some() { 80 } else { 180 };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
@@ -1733,5 +2556,60 @@ fn main() {
                 drop(guard);
             }
         }
+    }
+}
+
+fn user_config_path() -> Option<PathBuf> {
+    env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".config/vexel/vexel.kdl"))
+}
+
+fn load_shell_config() -> VexelConfig {
+    if let Some(p) = user_config_path() {
+        if p.exists() {
+            if let Ok(cfg) = VexelConfig::from_file(&p) {
+                return cfg;
+            }
+        }
+    }
+    let repo_cfg = PathBuf::from("config/vexel.kdl");
+    if repo_cfg.exists() {
+        if let Ok(cfg) = VexelConfig::from_file(&repo_cfg) {
+            return cfg;
+        }
+    }
+    VexelConfig::default()
+}
+
+pub(crate) fn run_power_action(action: &str) {
+    match action {
+        "lock" => ipc_client::spawn("vexel-lock"),
+        "logout" => {
+            let _ = std::process::Command::new("loginctl")
+                .args(["terminate-session", ""])
+                .spawn()
+                .or_else(|_| {
+                    std::process::Command::new("pkill")
+                        .args(["-TERM", "vexel-wm"])
+                        .spawn()
+                });
+        }
+        "suspend" => {
+            let _ = std::process::Command::new("systemctl")
+                .arg("suspend")
+                .spawn();
+        }
+        "reboot" => {
+            let _ = std::process::Command::new("systemctl")
+                .arg("reboot")
+                .spawn();
+        }
+        "poweroff" => {
+            let _ = std::process::Command::new("systemctl")
+                .arg("poweroff")
+                .spawn();
+        }
+        _ => {}
     }
 }

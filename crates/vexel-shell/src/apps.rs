@@ -9,6 +9,29 @@ pub struct DesktopApp {
     pub comment: String,
     pub exec: String,
     pub badge: String,
+    pub icon: String,
+    pub desktop_id: String,
+}
+
+/// Matches a window `app_id` or pinned command (e.g. `vexel-term`, `firefox`, `org.telegram.desktop`)
+/// against discovered `.desktop` entries so taskbar/launcher can show real icons & names.
+pub fn find_app_for_id<'a>(apps: &'a [DesktopApp], needle: &str) -> Option<&'a DesktopApp> {
+    let q = needle.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let q_bin = q.split_whitespace().next().unwrap_or(&q);
+    apps.iter().find(|a| {
+        a.exec.eq_ignore_ascii_case(&q)
+            || a.exec
+                .split_whitespace()
+                .next()
+                .map(|b| b.eq_ignore_ascii_case(q_bin))
+                .unwrap_or(false)
+            || a.desktop_id.eq_ignore_ascii_case(&q)
+            || a.name.eq_ignore_ascii_case(&q)
+            || (!a.desktop_id.is_empty() && q.ends_with(&format!(".{}", a.desktop_id.to_ascii_lowercase())))
+    })
 }
 
 /// Scans standard XDG & NixOS `.desktop` directories once on startup.
@@ -19,54 +42,72 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
             comment: "Natives Rust-Terminal (Tabs, TrueColor, Scrollback)".to_string(),
             exec: "vexel-term".to_string(),
             badge: ">_".to_string(),
+            icon: "utilities-terminal".to_string(),
+            desktop_id: "vexel-term".to_string(),
         },
         DesktopApp {
             name: "VEXEL Files".to_string(),
             comment: "Nativer High-Performance Dateimanager (Tabs, Dual-Pane)".to_string(),
             exec: "vexel-files".to_string(),
             badge: "FS".to_string(),
+            icon: "system-file-manager".to_string(),
+            desktop_id: "vexel-files".to_string(),
         },
         DesktopApp {
             name: "VEXEL View".to_string(),
             comment: "Schneller Bildbetrachter & Editor (Zoom, Drehen, Spiegeln)".to_string(),
             exec: "vexel-view".to_string(),
             badge: "IM".to_string(),
+            icon: "image-x-generic".to_string(),
+            desktop_id: "vexel-view".to_string(),
         },
         DesktopApp {
             name: "VEXEL Task Manager".to_string(),
             comment: "Prozesse, Live CPU/RAM-Graphen & VEXEL PSS-Telemetrie".to_string(),
             exec: "vexel-taskmgr".to_string(),
             badge: "TM".to_string(),
+            icon: "utilities-system-monitor".to_string(),
+            desktop_id: "vexel-taskmgr".to_string(),
         },
         DesktopApp {
             name: "VEXEL Einstellungen".to_string(),
             comment: "Themes, Bildschirme, Tastenkürzel, Audio & System".to_string(),
             exec: "vexel-settings".to_string(),
             badge: "ST".to_string(),
+            icon: "preferences-system".to_string(),
+            desktop_id: "vexel-settings".to_string(),
         },
         DesktopApp {
             name: "VEXEL Snipping Tool".to_string(),
             comment: "Screenshots & Annotationen (Super+Shift+S / Print)".to_string(),
             exec: "vexel-shot".to_string(),
             badge: "SS".to_string(),
+            icon: "applets-screenshooter".to_string(),
+            desktop_id: "vexel-shot".to_string(),
         },
         DesktopApp {
             name: "VEXEL Clipboard".to_string(),
             comment: "Zwischenablage-Verlauf & Pins (Super+V)".to_string(),
             exec: "vexel-clip".to_string(),
             badge: "CB".to_string(),
+            icon: "edit-paste".to_string(),
+            desktop_id: "vexel-clip".to_string(),
         },
         DesktopApp {
             name: "VEXEL Edit (Vim)".to_string(),
             comment: "Schneller Code-Editor mit Vim-Modus & Syntax-Highlighting".to_string(),
             exec: "vexel-edit".to_string(),
             badge: "ED".to_string(),
+            icon: "accessories-text-editor".to_string(),
+            desktop_id: "vexel-edit".to_string(),
         },
         DesktopApp {
             name: "Terminal (foot)".to_string(),
             comment: "Fallback Wayland Terminal".to_string(),
             exec: "foot -f monospace:size=11".to_string(),
             badge: "FT".to_string(),
+            icon: "foot".to_string(),
+            desktop_id: "foot".to_string(),
         },
     ];
 
@@ -128,6 +169,7 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
     let mut name: Option<String> = None;
     let mut comment: Option<String> = None;
     let mut exec: Option<String> = None;
+    let mut icon: Option<String> = None;
     let mut is_app = false;
     let mut hidden = false;
     let mut terminal = false;
@@ -152,6 +194,7 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
             "Name" if name.is_none() => name = Some(v.trim().to_string()),
             "Comment" if comment.is_none() => comment = Some(v.trim().to_string()),
             "Exec" if exec.is_none() => exec = Some(clean_exec(v.trim())),
+            "Icon" if icon.is_none() => icon = Some(v.trim().to_string()),
             "NoDisplay" | "Hidden" => {
                 if v.trim().eq_ignore_ascii_case("true") {
                     hidden = true;
@@ -183,12 +226,19 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
 
     let badge = make_badge(&name);
     let comment = comment.unwrap_or_else(|| "Anwendung starten".to_string());
+    let desktop_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
 
     Some(DesktopApp {
         name,
         comment,
         exec: final_exec,
         badge,
+        icon: icon.unwrap_or_default(),
+        desktop_id,
     })
 }
 

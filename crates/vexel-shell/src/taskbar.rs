@@ -1,7 +1,17 @@
+use std::collections::HashMap;
+
 use vexel_protocol::{Appearance, Theme, WindowInfo};
-use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{Canvas, Color, IconPixmap, TextAlign, TextEngine, TextStyle};
 
 use crate::tray::TrayItem;
+
+#[derive(Debug, Clone)]
+pub struct PinnedAppEntry {
+    pub name: String,
+    pub exec: String,
+    pub badge: String,
+    pub icon: Option<IconPixmap>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HitRect {
@@ -23,6 +33,7 @@ impl HitRect {
 pub enum TaskbarHit {
     StartBtn,
     LauncherBtn,
+    PinnedBtn(usize),
     TaskBtn(u64),
     TelemetryBtn,
     TrayBtn(usize),
@@ -33,6 +44,8 @@ pub enum TaskbarHit {
 pub struct TaskbarState {
     pub theme: Theme,
     pub windows: Vec<WindowInfo>,
+    pub pinned_apps: Vec<PinnedAppEntry>,
+    pub window_icons: HashMap<String, IconPixmap>,
     pub tray_items: Vec<TrayItem>,
     pub wm_pss_kib: u64,
     pub shell_pss_kib: u64,
@@ -57,6 +70,8 @@ impl TaskbarState {
         Self {
             theme,
             windows: Vec::new(),
+            pinned_apps: Vec::new(),
+            window_icons: HashMap::new(),
             tray_items: Vec::new(),
             wm_pss_kib: 0,
             shell_pss_kib: 0,
@@ -611,6 +626,86 @@ impl TaskbarState {
             cursor_x += search_w + gap;
         }
 
+        // 2b. Pinned Quick-Launch Apps (configurable via vexel.kdl `pinned { app "..."; }`)
+        if !self.pinned_apps.is_empty() && cursor_x + ((36.0 * s) as i32) < right_boundary {
+            let pin_btn_s = ((28.0 * s).round() as i32).clamp(22, item_h);
+            let pin_y = item_y + (item_h - pin_btn_s) / 2;
+            let pin_icon_target = ((18.0 * s).round() as i32).clamp(14, (pin_btn_s - 4).max(14));
+            let pin_gap = (3.0 * s).round() as i32;
+
+            for (p_idx, pin) in self.pinned_apps.iter().enumerate() {
+                if cursor_x + pin_btn_s + 80 > right_boundary {
+                    break;
+                }
+                let rect = HitRect {
+                    x: cursor_x,
+                    y: pin_y,
+                    w: pin_btn_s,
+                    h: pin_btn_s,
+                };
+                let is_hov = self.hovered == Some(TaskbarHit::PinnedBtn(p_idx));
+                if is_hov {
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        radius,
+                        hover_col,
+                    );
+                }
+                if let Some(ref pix) = pin.icon {
+                    let dst = fit_tray_icon_rect(
+                        rect,
+                        pix.width,
+                        pix.height,
+                        pix.opaque_fill_ratio(),
+                        pin_icon_target,
+                    );
+                    canvas.draw_rgba_scaled_smooth(
+                        &pix.rgba,
+                        pix.width,
+                        pix.height,
+                        dst.x,
+                        dst.y,
+                        dst.w,
+                        dst.h,
+                    );
+                } else {
+                    let b_sz = ((20.0 * s).round() as i32).clamp(14, pin_btn_s - 2);
+                    let bx = rect.x + (rect.w - b_sz) / 2;
+                    let by = rect.y + (rect.h - b_sz) / 2;
+                    canvas.fill_rounded_rect(
+                        bx as f32,
+                        by as f32,
+                        b_sz as f32,
+                        b_sz as f32,
+                        (4.0 * s).clamp(2.0, 5.0),
+                        accent_soft,
+                    );
+                    text.draw_text(
+                        canvas,
+                        &pin.badge,
+                        bx,
+                        by,
+                        b_sz,
+                        b_sz,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (small_size * 0.78).max(8.5),
+                            bold: true,
+                            color: accent,
+                            align: TextAlign::Center,
+                        },
+                    );
+                }
+                self.hit_zones.push((rect, TaskbarHit::PinnedBtn(p_idx)));
+                cursor_x += pin_btn_s + pin_gap;
+            }
+            cursor_x += (2.0 * s).round() as i32;
+        }
+
         // Separator before task list
         canvas.fill_rect(cursor_x as f32, (item_y + 4) as f32, 1.0, (item_h - 8).max(6) as f32, border);
         cursor_x += gap + 2;
@@ -682,34 +777,60 @@ impl TaskbarState {
                 let ind_y = rect.y + rect.h - (3.0 * s).round() as i32;
                 canvas.fill_rounded_rect(ind_x as f32, ind_y as f32, ind_w as f32, ind_h, ind_h * 0.5, ind_col);
 
-                // Mini app badge
+                // Mini app icon (real Freedesktop PNG/SVG if available, else crisp badge fallback)
                 let bx = rect.x + (7.0 * s).round() as i32;
                 let by = rect.y + (rect.h - badge_s) / 2;
-                let badge_bg = if win.minimized {
-                    accent.with_alpha(24)
+                let app_key = win.app_id.to_ascii_lowercase();
+                if let Some(pix) = self.window_icons.get(&app_key) {
+                    let slot = HitRect {
+                        x: bx,
+                        y: by,
+                        w: badge_s,
+                        h: badge_s,
+                    };
+                    let dst = fit_tray_icon_rect(
+                        slot,
+                        pix.width,
+                        pix.height,
+                        pix.opaque_fill_ratio(),
+                        ((16.0 * s).round() as i32).clamp(12, badge_s),
+                    );
+                    canvas.draw_rgba_scaled_smooth(
+                        &pix.rgba,
+                        pix.width,
+                        pix.height,
+                        dst.x,
+                        dst.y,
+                        dst.w,
+                        dst.h,
+                    );
                 } else {
-                    accent_soft
-                };
-                let badge_fg = if win.minimized { text_mut } else { accent };
-                canvas.fill_rounded_rect(bx as f32, by as f32, badge_s as f32, badge_s as f32, badge_r, badge_bg);
+                    let badge_bg = if win.minimized {
+                        accent.with_alpha(24)
+                    } else {
+                        accent_soft
+                    };
+                    let badge_fg = if win.minimized { text_mut } else { accent };
+                    canvas.fill_rounded_rect(bx as f32, by as f32, badge_s as f32, badge_s as f32, badge_r, badge_bg);
 
-                let badge_txt = app_badge(&win.app_id, &win.title);
-                text.draw_text(
-                    canvas,
-                    &badge_txt,
-                    bx,
-                    by,
-                    badge_s,
-                    badge_s,
-                    TextStyle {
-                        font_family: Some(&mono_font),
-                        monospace: true,
-                        size: (small_size * 0.78).max(8.5),
-                        bold: true,
-                        color: badge_fg,
-                        align: TextAlign::Center,
-                    },
-                );
+                    let badge_txt = app_badge(&win.app_id, &win.title);
+                    text.draw_text(
+                        canvas,
+                        &badge_txt,
+                        bx,
+                        by,
+                        badge_s,
+                        badge_s,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (small_size * 0.78).max(8.5),
+                            bold: true,
+                            color: badge_fg,
+                            align: TextAlign::Center,
+                        },
+                    );
+                }
 
                 // Window title label
                 let lbl_x = bx + badge_s + (6.0 * s).round() as i32;

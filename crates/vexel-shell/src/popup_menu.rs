@@ -1,0 +1,381 @@
+use vexel_protocol::{Appearance, Theme};
+use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+
+use crate::taskbar::HitRect;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupMenuAction {
+    TrayMenuEvent {
+        service: String,
+        menu_path: String,
+        item_id: i32,
+    },
+    ToggleWindow(u64),
+    MaximizeWindow(u64),
+    CloseWindow(u64),
+    PinApp {
+        name: String,
+        exec: String,
+        icon: String,
+    },
+    UnpinApp(String),
+    Spawn(String),
+    SetTheme(String),
+    ShowDesktop,
+    Reload,
+    PowerAction(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupMenuEntry {
+    Separator,
+    Item {
+        label: String,
+        shortcut: Option<String>,
+        enabled: bool,
+        checked: bool,
+        danger: bool,
+        action: PopupMenuAction,
+    },
+}
+
+pub struct PopupMenuState {
+    pub entries: Vec<PopupMenuEntry>,
+    pub hovered: Option<usize>,
+    pub hit_zones: Vec<(HitRect, usize)>,
+    pub render_scale: f32,
+}
+
+impl PopupMenuState {
+    pub fn new(entries: Vec<PopupMenuEntry>) -> Self {
+        Self {
+            entries: sanitize_entries(entries),
+            hovered: None,
+            hit_zones: Vec::new(),
+            render_scale: 2.0,
+        }
+    }
+
+    pub fn logical_size(&self) -> (u32, u32) {
+        let mut max_chars: usize = 18;
+        let mut h: u32 = 12;
+        for entry in &self.entries {
+            match entry {
+                PopupMenuEntry::Separator => h += 9,
+                PopupMenuEntry::Item { label, shortcut, .. } => {
+                    let extra = shortcut.as_ref().map(|s| s.len() + 3).unwrap_or(0);
+                    max_chars = max_chars.max(label.chars().count() + extra);
+                    h += 28;
+                }
+            }
+        }
+        let w = (max_chars as u32 * 7 + 44).clamp(192, 300);
+        (w, h.clamp(38, 420))
+    }
+
+    pub fn hit_test(&self, px: f64, py: f64) -> Option<usize> {
+        let s = self.render_scale as f64;
+        for (rect, idx) in &self.hit_zones {
+            if rect.contains(px * s, py * s) {
+                return Some(*idx);
+            }
+        }
+        None
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let enabled: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                PopupMenuEntry::Item { enabled: true, .. } => Some(i),
+                _ => None,
+            })
+            .collect();
+        if enabled.is_empty() {
+            self.hovered = None;
+            return;
+        }
+        let next = match self.hovered.and_then(|cur| enabled.iter().position(|&i| i == cur)) {
+            Some(pos) => {
+                let len = enabled.len() as isize;
+                let np = (pos as isize + delta).rem_euclid(len) as usize;
+                enabled[np]
+            }
+            None => {
+                if delta >= 0 {
+                    enabled[0]
+                } else {
+                    *enabled.last().unwrap()
+                }
+            }
+        };
+        self.hovered = Some(next);
+    }
+
+    pub fn selected_action(&self) -> Option<PopupMenuAction> {
+        let idx = self.hovered?;
+        match self.entries.get(idx) {
+            Some(PopupMenuEntry::Item {
+                enabled: true,
+                action,
+                ..
+            }) => Some(action.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn render(&mut self, canvas: &mut Canvas, text: &mut TextEngine, theme: &Theme, buf_scale: f32) {
+        self.hit_zones.clear();
+        self.render_scale = buf_scale;
+
+        let w = canvas.width() as i32;
+        let h = canvas.height() as i32;
+        let s = buf_scale.clamp(1.0, 3.0);
+
+        let is_fluent = theme.effects.blur_radius > 0;
+        let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 255))
+            .with_alpha(if is_fluent { 232 } else { 250 });
+        let border = if is_fluent {
+            Color::rgba(158, 184, 236, 68)
+        } else {
+            Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255))
+        };
+        let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
+        let err_col = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
+        let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
+        let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(110, 118, 136, 255));
+
+        let hover_bg = if theme.meta.appearance == Appearance::Light {
+            Color::rgba(15, 23, 42, 18)
+        } else {
+            accent.with_alpha(46)
+        };
+        let danger_hover_bg = err_col.with_alpha(46);
+
+        let ui_font = theme.typography.ui_font.clone();
+        let mono_font = theme.typography.mono_font.clone();
+        let radius = (theme.geometry.popover_radius.max(6) as f32) * s;
+        let item_r = (4.0 * s).clamp(3.0, 7.0);
+        let pad = (6.0 * s).round() as i32;
+        let row_h = (28.0 * s).round() as i32;
+        let sep_h = (9.0 * s).round() as i32;
+
+        canvas.clear(Color::TRANSPARENT);
+        canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg);
+        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.0 * s).max(1.0), border);
+
+        let mut y = pad;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            match entry {
+                PopupMenuEntry::Separator => {
+                    let sy = y + sep_h / 2;
+                    canvas.fill_rect(
+                        (pad + (4.0 * s) as i32) as f32,
+                        sy as f32,
+                        (w - pad * 2 - (8.0 * s) as i32).max(1) as f32,
+                        (1.0 * s).max(1.0),
+                        border,
+                    );
+                    y += sep_h;
+                }
+                PopupMenuEntry::Item {
+                    label,
+                    shortcut,
+                    enabled,
+                    checked,
+                    danger,
+                    ..
+                } => {
+                    if y + row_h > h - pad + 2 {
+                        break;
+                    }
+                    let rect = HitRect {
+                        x: pad,
+                        y,
+                        w: (w - pad * 2).max(16),
+                        h: row_h,
+                    };
+                    let is_hov = *enabled && self.hovered == Some(idx);
+                    if is_hov {
+                        canvas.fill_rounded_rect(
+                            rect.x as f32,
+                            rect.y as f32,
+                            rect.w as f32,
+                            rect.h as f32,
+                            item_r,
+                            if *danger { danger_hover_bg } else { hover_bg },
+                        );
+                    }
+
+                    let check_w = (16.0 * s).round() as i32;
+                    if *checked {
+                        text.draw_text(
+                            canvas,
+                            "✓",
+                            rect.x + (4.0 * s) as i32,
+                            rect.y,
+                            check_w,
+                            rect.h,
+                            TextStyle {
+                                font_family: Some(&ui_font),
+                                monospace: false,
+                                size: (11.5 * s).clamp(10.0, 32.0),
+                                bold: true,
+                                color: accent,
+                                align: TextAlign::Center,
+                            },
+                        );
+                    }
+
+                    let sc_w = if shortcut.is_some() {
+                        (62.0 * s).round() as i32
+                    } else {
+                        0
+                    };
+                    let lbl_x = rect.x + (8.0 * s) as i32 + if *checked { check_w } else { 0 };
+                    let lbl_w = (rect.x + rect.w - lbl_x - sc_w - (8.0 * s) as i32).max(16);
+                    let fg = if !*enabled {
+                        text_mut
+                    } else if *danger {
+                        err_col
+                    } else {
+                        text_pri
+                    };
+
+                    text.draw_text(
+                        canvas,
+                        label,
+                        lbl_x,
+                        rect.y,
+                        lbl_w,
+                        rect.h,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: (12.0 * s).clamp(10.5, 36.0),
+                            bold: false,
+                            color: fg,
+                            align: TextAlign::Left,
+                        },
+                    );
+
+                    if let Some(sc) = shortcut {
+                        text.draw_text(
+                            canvas,
+                            sc,
+                            rect.x + rect.w - sc_w - (8.0 * s) as i32,
+                            rect.y,
+                            sc_w,
+                            rect.h,
+                            TextStyle {
+                                font_family: Some(&mono_font),
+                                monospace: true,
+                                size: (10.0 * s).clamp(9.0, 28.0),
+                                bold: false,
+                                color: text_mut,
+                                align: TextAlign::Right,
+                            },
+                        );
+                    }
+
+                    if *enabled {
+                        self.hit_zones.push((rect, idx));
+                    }
+                    y += row_h;
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_entries(entries: Vec<PopupMenuEntry>) -> Vec<PopupMenuEntry> {
+    let mut out: Vec<PopupMenuEntry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            PopupMenuEntry::Separator => {
+                if !out.is_empty() && !matches!(out.last(), Some(PopupMenuEntry::Separator)) {
+                    out.push(PopupMenuEntry::Separator);
+                }
+            }
+            item => out.push(item),
+        }
+    }
+    while matches!(out.last(), Some(PopupMenuEntry::Separator)) {
+        out.pop();
+    }
+    out
+}
+
+/// Renders a crisp floating tooltip pill (e.g. for hovered tray icons or pinned apps).
+pub fn render_tooltip(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    theme: &Theme,
+    label: &str,
+    buf_scale: f32,
+) {
+    let w = canvas.width() as i32;
+    let h = canvas.height() as i32;
+    let s = buf_scale.clamp(1.0, 3.0);
+
+    let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 255)).with_alpha(248);
+    let border = Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255));
+    let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
+    let ui_font = theme.typography.ui_font.clone();
+    let radius = (5.0 * s).clamp(4.0, 9.0);
+
+    canvas.clear(Color::TRANSPARENT);
+    canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg);
+    canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.0 * s).max(1.0), border);
+    text.draw_text(
+        canvas,
+        label,
+        (8.0 * s) as i32,
+        0,
+        (w - (16.0 * s) as i32).max(12),
+        h,
+        TextStyle {
+            font_family: Some(&ui_font),
+            monospace: false,
+            size: (11.2 * s).clamp(10.0, 32.0),
+            bold: false,
+            color: text_pri,
+            align: TextAlign::Center,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_leading_trailing_and_duplicate_separators() {
+        let menu = PopupMenuState::new(vec![
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item {
+                label: "Open".into(),
+                shortcut: None,
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: PopupMenuAction::ShowDesktop,
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item {
+                label: "Quit".into(),
+                shortcut: None,
+                enabled: true,
+                checked: false,
+                danger: true,
+                action: PopupMenuAction::Reload,
+            },
+            PopupMenuEntry::Separator,
+        ]);
+        assert_eq!(menu.entries.len(), 3);
+        assert!(matches!(menu.entries[1], PopupMenuEntry::Separator));
+    }
+}

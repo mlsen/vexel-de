@@ -5,79 +5,11 @@ use std::thread;
 use std::time::Duration;
 
 use tracing::{info, warn};
+use vexel_ui::{Color, IconLoader, IconPixmap};
 use zbus::blocking::{Connection, Proxy};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Structure, Value};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrayIconPixmap {
-    pub width: u32,
-    pub height: u32,
-    /// Straight-alpha RGBA8888 pixel data
-    pub rgba: Vec<u8>,
-}
-
-impl TrayIconPixmap {
-    /// Trims transparent outer padding so apps that include internal margins (e.g. 18x18 inside 24x24)
-    /// and apps that draw edge-to-edge (e.g. Flameshot, Telegram) share a uniform visual scale.
-    pub fn normalize_bounds(&self) -> Self {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        if w == 0 || h == 0 || self.rgba.len() < w * h * 4 {
-            return self.clone();
-        }
-        const ALPHA_THRESHOLD: u8 = 8;
-        let mut min_x = w;
-        let mut min_y = h;
-        let mut max_x = 0usize;
-        let mut max_y = 0usize;
-        let mut found = false;
-
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                if self.rgba[(row + x) * 4 + 3] > ALPHA_THRESHOLD {
-                    found = true;
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
-        if !found {
-            return self.clone();
-        }
-        let nw = max_x - min_x + 1;
-        let nh = max_y - min_y + 1;
-        if nw == w && nh == h {
-            return self.clone();
-        }
-        let mut out = Vec::with_capacity(nw * nh * 4);
-        for y in min_y..=max_y {
-            let start = (y * w + min_x) * 4;
-            let end = start + nw * 4;
-            out.extend_from_slice(&self.rgba[start..end]);
-        }
-        Self {
-            width: nw as u32,
-            height: nh as u32,
-            rgba: out,
-        }
-    }
-
-    /// Mean alpha coverage in `[0.0, 1.0]` used for subtle optical weight compensation
-    /// on heavy full-bleed icons vs. lighter symbolic/outlined glyphs.
-    pub fn opaque_fill_ratio(&self) -> f32 {
-        let pixels = (self.width as usize) * (self.height as usize);
-        if pixels == 0 || self.rgba.len() < pixels * 4 {
-            return 0.0;
-        }
-        let sum: u64 = self.rgba[..pixels * 4]
-            .chunks_exact(4)
-            .map(|px| px[3] as u64)
-            .sum();
-        (sum as f64 / (pixels as f64 * 255.0)) as f32
-    }
-}
+pub type TrayIconPixmap = IconPixmap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayItem {
@@ -88,11 +20,23 @@ pub struct TrayItem {
     pub id: String,
     pub title: String,
     pub icon_name: String,
+    pub icon_theme_path: String,
+    pub menu_path: Option<String>,
     pub needs_attention: bool,
     pub pixmap: Option<TrayIconPixmap>,
 }
 
 impl TrayItem {
+    pub fn display_title(&self) -> String {
+        if !self.title.is_empty() {
+            self.title.clone()
+        } else if !self.id.is_empty() {
+            self.id.clone()
+        } else {
+            self.icon_name.clone()
+        }
+    }
+
     pub fn short_label(&self) -> String {
         let src = if !self.title.is_empty() {
             self.title.as_str()
@@ -114,6 +58,25 @@ impl TrayItem {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayMenuEntry {
+    Separator,
+    Item {
+        id: i32,
+        label: String,
+        enabled: bool,
+        checked: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TrayMenuResponse {
+    pub service: String,
+    pub menu_path: String,
+    pub anchor_x: i32,
+    pub entries: Vec<TrayMenuEntry>,
+}
+
 #[derive(Debug)]
 pub enum TrayCommand {
     Activate {
@@ -127,6 +90,23 @@ pub enum TrayCommand {
         object_path: String,
         x: i32,
         y: i32,
+    },
+    FetchMenu {
+        service: String,
+        object_path: String,
+        menu_path: String,
+        anchor_x: i32,
+        x: i32,
+        y: i32,
+    },
+    TriggerMenuItem {
+        service: String,
+        menu_path: String,
+        item_id: i32,
+    },
+    SetAppearance {
+        prefer_dark: bool,
+        text_color: Color,
     },
     Refresh,
 }
@@ -188,6 +168,23 @@ pub fn split_sni_key(key: &str) -> (&str, &str) {
     }
 }
 
+/// Strips single GTK/Qt mnemonic underscores (`_Take Screenshot` -> `Take Screenshot`, `a__b` -> `a_b`).
+pub fn strip_mnemonic(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            if chars.peek() == Some(&'_') {
+                out.push('_');
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Converts Freedesktop SNI `IconPixmap` (big-endian ARGB32 network byte order) into straight RGBA8888.
 pub fn sni_argb32_to_rgba(width: i32, height: i32, argb: &[u8]) -> Option<TrayIconPixmap> {
     if width <= 0 || height <= 0 || width > 256 || height > 256 {
@@ -212,7 +209,13 @@ pub fn sni_argb32_to_rgba(width: i32, height: i32, argb: &[u8]) -> Option<TrayIc
     })
 }
 
-fn fetch_sni_item(conn: &Connection, key: &str) -> Option<TrayItem> {
+fn fetch_sni_item(
+    conn: &Connection,
+    key: &str,
+    icons: &mut IconLoader,
+    prefer_dark: bool,
+    text_color: Color,
+) -> Option<TrayItem> {
     let (service, path) = split_sni_key(key);
     let proxy = Proxy::new(conn, service, path, "org.kde.StatusNotifierItem").ok()?;
 
@@ -223,9 +226,15 @@ fn fetch_sni_item(conn: &Connection, key: &str) -> Option<TrayItem> {
     let id: String = proxy.get_property("Id").unwrap_or_default();
     let title: String = proxy.get_property("Title").unwrap_or_default();
     let icon_name: String = proxy.get_property("IconName").unwrap_or_default();
+    let icon_theme_path: String = proxy.get_property("IconThemePath").unwrap_or_default();
+    let menu_path: Option<String> = proxy
+        .get_property::<OwnedObjectPath>("Menu")
+        .ok()
+        .map(|p| p.as_str().to_string())
+        .filter(|p| !p.is_empty() && p != "/NO_DBUSMENU");
 
-    // Pick best-sized pixmap (preferring >= 24px, largest available) and trim transparent margins
-    let pixmap = proxy
+    // 1. Prefer SNI IconPixmap (largest available), trimmed to visible bounds
+    let mut pixmap = proxy
         .get_property::<Vec<(i32, i32, Vec<u8>)>>("IconPixmap")
         .ok()
         .and_then(|mut list| {
@@ -236,6 +245,21 @@ fn fetch_sni_item(conn: &Connection, key: &str) -> Option<TrayItem> {
                 .map(|pix| pix.normalize_bounds())
         });
 
+    // 2. Fallback: resolve PNG/SVG from IconThemePath & system XDG icon themes
+    if pixmap.is_none() {
+        let extra = if icon_theme_path.is_empty() {
+            None
+        } else {
+            Some(icon_theme_path.as_str())
+        };
+        if !icon_name.is_empty() {
+            pixmap = icons.load(&icon_name, extra, prefer_dark, true, 48, text_color);
+        }
+        if pixmap.is_none() && !id.is_empty() && id != icon_name {
+            pixmap = icons.load(&id, extra, prefer_dark, true, 48, text_color);
+        }
+    }
+
     Some(TrayItem {
         key: key.to_string(),
         service: service.to_string(),
@@ -243,9 +267,86 @@ fn fetch_sni_item(conn: &Connection, key: &str) -> Option<TrayItem> {
         id,
         title,
         icon_name,
+        icon_theme_path,
+        menu_path,
         needs_attention: status.eq_ignore_ascii_case("NeedsAttention"),
         pixmap,
     })
+}
+
+fn fetch_dbusmenu_entries(conn: &Connection, service: &str, menu_path: &str) -> Vec<TrayMenuEntry> {
+    let Ok(proxy) = Proxy::new(conn, service, menu_path, "com.canonical.dbusmenu") else {
+        return Vec::new();
+    };
+    // Notify app before reading layout (some Qt/GTK apps populate lazily in AboutToShow)
+    let _: Result<bool, _> = proxy.call("AboutToShow", &(0i32,));
+
+    let prop_names: Vec<&str> = Vec::new();
+    let Ok((_rev, root)) = proxy.call::<_, _, (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>))>(
+        "GetLayout",
+        &(0i32, 2i32, prop_names),
+    ) else {
+        return Vec::new();
+    };
+
+    let mut entries = Vec::new();
+    for child_val in root.2 {
+        let Ok(st) = Structure::try_from(child_val) else {
+            continue;
+        };
+        let fields = st.fields();
+        if fields.len() < 2 {
+            continue;
+        }
+        let Ok(id) = i32::try_from(&fields[0]) else {
+            continue;
+        };
+        let Ok(props) = HashMap::<String, Value<'_>>::try_from(fields[1].clone()) else {
+            continue;
+        };
+
+        // Skip invisible items
+        if let Some(v) = props.get("visible") {
+            if bool::try_from(v).ok() == Some(false) {
+                continue;
+            }
+        }
+        // Separators
+        if let Some(v) = props.get("type") {
+            if let Ok(t) = <&str>::try_from(v) {
+                if t == "separator" {
+                    entries.push(TrayMenuEntry::Separator);
+                    continue;
+                }
+            }
+        }
+
+        let label = props
+            .get("label")
+            .and_then(|v| <&str>::try_from(v).ok())
+            .map(strip_mnemonic)
+            .unwrap_or_default();
+        if label.is_empty() {
+            continue;
+        }
+        let enabled = props
+            .get("enabled")
+            .and_then(|v| bool::try_from(v).ok())
+            .unwrap_or(true);
+        let checked = props
+            .get("toggle-state")
+            .and_then(|v| i32::try_from(v).ok())
+            .map(|n| n == 1)
+            .unwrap_or(false);
+
+        entries.push(TrayMenuEntry::Item {
+            id,
+            label,
+            enabled,
+            checked,
+        });
+    }
+    entries
 }
 
 fn query_host_watcher_items(conn: &Connection) -> Vec<String> {
@@ -265,12 +366,14 @@ fn query_host_watcher_items(conn: &Connection) -> Vec<String> {
 pub struct TrayWorker {
     cmd_tx: Sender<TrayCommand>,
     items_rx: Receiver<Vec<TrayItem>>,
+    menu_rx: Receiver<TrayMenuResponse>,
 }
 
 impl TrayWorker {
-    pub fn spawn() -> Self {
+    pub fn spawn(initial_dark: bool, initial_text_color: Color) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<TrayCommand>();
         let (items_tx, items_rx) = mpsc::channel::<Vec<TrayItem>>();
+        let (menu_tx, menu_rx) = mpsc::channel::<TrayMenuResponse>();
         let trigger_tx = cmd_tx.clone();
 
         let _ = thread::Builder::new()
@@ -305,6 +408,9 @@ impl TrayWorker {
                     }
                 };
 
+                let mut icons = IconLoader::new();
+                let mut prefer_dark = initial_dark;
+                let mut text_color = initial_text_color;
                 let mut last_sent: Vec<TrayItem> = Vec::new();
                 let mut dead_counts: HashMap<String, u8> = HashMap::new();
 
@@ -318,7 +424,9 @@ impl TrayWorker {
                     let mut resolved = Vec::new();
                     let mut dead_keys = Vec::new();
                     for key in &keys {
-                        if let Some(item) = fetch_sni_item(&conn, key) {
+                        if let Some(item) =
+                            fetch_sni_item(&conn, key, &mut icons, prefer_dark, text_color)
+                        {
                             dead_counts.remove(key);
                             resolved.push(item);
                         } else {
@@ -345,15 +453,28 @@ impl TrayWorker {
 
                     match cmd_rx.recv_timeout(Duration::from_secs(3)) {
                         Ok(TrayCommand::Refresh) => {}
+                        Ok(TrayCommand::SetAppearance {
+                            prefer_dark: next_dark,
+                            text_color: next_col,
+                        }) => {
+                            if prefer_dark != next_dark || text_color != next_col {
+                                prefer_dark = next_dark;
+                                text_color = next_col;
+                                icons.clear_cache();
+                            }
+                        }
                         Ok(TrayCommand::Activate {
                             service,
                             object_path,
                             x,
                             y,
                         }) => {
-                            if let Ok(proxy) =
-                                Proxy::new(&conn, service.as_str(), object_path.as_str(), "org.kde.StatusNotifierItem")
-                            {
+                            if let Ok(proxy) = Proxy::new(
+                                &conn,
+                                service.as_str(),
+                                object_path.as_str(),
+                                "org.kde.StatusNotifierItem",
+                            ) {
                                 let _: Result<(), _> = proxy.call("Activate", &(x, y));
                             }
                         }
@@ -363,12 +484,59 @@ impl TrayWorker {
                             x,
                             y,
                         }) => {
-                            if let Ok(proxy) =
-                                Proxy::new(&conn, service.as_str(), object_path.as_str(), "org.kde.StatusNotifierItem")
-                            {
+                            if let Ok(proxy) = Proxy::new(
+                                &conn,
+                                service.as_str(),
+                                object_path.as_str(),
+                                "org.kde.StatusNotifierItem",
+                            ) {
                                 if proxy.call::<_, _, ()>("ContextMenu", &(x, y)).is_err() {
                                     let _: Result<(), _> = proxy.call("SecondaryActivate", &(x, y));
                                 }
+                            }
+                        }
+                        Ok(TrayCommand::FetchMenu {
+                            service,
+                            object_path,
+                            menu_path,
+                            anchor_x,
+                            x,
+                            y,
+                        }) => {
+                            let entries = fetch_dbusmenu_entries(&conn, &service, &menu_path);
+                            if !entries.is_empty() {
+                                let _ = menu_tx.send(TrayMenuResponse {
+                                    service,
+                                    menu_path,
+                                    anchor_x,
+                                    entries,
+                                });
+                            } else if let Ok(proxy) = Proxy::new(
+                                &conn,
+                                service.as_str(),
+                                object_path.as_str(),
+                                "org.kde.StatusNotifierItem",
+                            ) {
+                                if proxy.call::<_, _, ()>("ContextMenu", &(x, y)).is_err() {
+                                    let _: Result<(), _> = proxy.call("SecondaryActivate", &(x, y));
+                                }
+                            }
+                        }
+                        Ok(TrayCommand::TriggerMenuItem {
+                            service,
+                            menu_path,
+                            item_id,
+                        }) => {
+                            if let Ok(proxy) = Proxy::new(
+                                &conn,
+                                service.as_str(),
+                                menu_path.as_str(),
+                                "com.canonical.dbusmenu",
+                            ) {
+                                let _: Result<(), _> = proxy.call(
+                                    "Event",
+                                    &(item_id, "clicked", Value::from(0i32), 0u32),
+                                );
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -377,7 +545,11 @@ impl TrayWorker {
                 }
             });
 
-        Self { cmd_tx, items_rx }
+        Self {
+            cmd_tx,
+            items_rx,
+            menu_rx,
+        }
     }
 
     pub fn poll_latest(&self) -> Option<Vec<TrayItem>> {
@@ -386,6 +558,21 @@ impl TrayWorker {
             latest = Some(items);
         }
         latest
+    }
+
+    pub fn poll_menu(&self) -> Option<TrayMenuResponse> {
+        let mut latest = None;
+        while let Ok(menu) = self.menu_rx.try_recv() {
+            latest = Some(menu);
+        }
+        latest
+    }
+
+    pub fn set_appearance(&self, prefer_dark: bool, text_color: Color) {
+        let _ = self.cmd_tx.send(TrayCommand::SetAppearance {
+            prefer_dark,
+            text_color,
+        });
     }
 
     pub fn activate(&self, item: &TrayItem, x: i32, y: i32) {
@@ -397,12 +584,31 @@ impl TrayWorker {
         });
     }
 
-    pub fn secondary_activate(&self, item: &TrayItem, x: i32, y: i32) {
-        let _ = self.cmd_tx.send(TrayCommand::SecondaryActivate {
-            service: item.service.clone(),
-            object_path: item.object_path.clone(),
-            x,
-            y,
+    pub fn open_context_menu(&self, item: &TrayItem, anchor_x: i32, x: i32, y: i32) {
+        if let Some(ref menu_path) = item.menu_path {
+            let _ = self.cmd_tx.send(TrayCommand::FetchMenu {
+                service: item.service.clone(),
+                object_path: item.object_path.clone(),
+                menu_path: menu_path.clone(),
+                anchor_x,
+                x,
+                y,
+            });
+        } else {
+            let _ = self.cmd_tx.send(TrayCommand::SecondaryActivate {
+                service: item.service.clone(),
+                object_path: item.object_path.clone(),
+                x,
+                y,
+            });
+        }
+    }
+
+    pub fn trigger_menu_item(&self, service: String, menu_path: String, item_id: i32) {
+        let _ = self.cmd_tx.send(TrayCommand::TriggerMenuItem {
+            service,
+            menu_path,
+            item_id,
         });
     }
 }
@@ -421,7 +627,10 @@ mod tests {
             normalize_sni_service("org.kde.StatusNotifierItem-123-1", None),
             "org.kde.StatusNotifierItem-123-1/StatusNotifierItem"
         );
-        assert_eq!(split_sni_key(":1.42/org/ayatana/item"), (":1.42", "/org/ayatana/item"));
+        assert_eq!(
+            split_sni_key(":1.42/org/ayatana/item"),
+            (":1.42", "/org/ayatana/item")
+        );
     }
 
     #[test]
@@ -433,7 +642,6 @@ mod tests {
 
     #[test]
     fn trims_transparent_margins_and_computes_fill_ratio() {
-        // 4x4 pixmap with a 2x2 opaque block in the center
         let mut rgba = vec![0u8; 4 * 4 * 4];
         for y in 1..=2 {
             for x in 1..=2 {
@@ -452,5 +660,11 @@ mod tests {
         let trimmed = pix.normalize_bounds();
         assert_eq!((trimmed.width, trimmed.height), (2, 2));
         assert!((trimmed.opaque_fill_ratio() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn strips_dbusmenu_mnemonics() {
+        assert_eq!(strip_mnemonic("_Take Screenshot"), "Take Screenshot");
+        assert_eq!(strip_mnemonic("Foo__Bar"), "Foo_Bar");
     }
 }

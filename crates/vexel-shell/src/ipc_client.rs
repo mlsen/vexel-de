@@ -4,7 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, SystemStats, Theme, WindowInfo};
+use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, SnapZone, SystemStats, Theme, WindowInfo};
 
 fn call_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
     let socket = default_socket_path();
@@ -53,6 +53,12 @@ pub fn toggle_window(id: u64) {
 
 pub fn close_window(id: u64) {
     let _ = call_ipc(IpcMethod::CloseWindow { id });
+}
+
+pub fn toggle_maximize() {
+    let _ = call_ipc(IpcMethod::SnapFocused {
+        zone: SnapZone::Maximize,
+    });
 }
 
 pub fn show_desktop() {
