@@ -1,0 +1,89 @@
+use std::time::{Duration, Instant};
+
+/// Reusable Wayland client key-repeat scheduler.
+/// Wayland compositors advertise repeat rate/delay but do not emit repeated key events;
+/// clients drive repeats cleanly using this lightweight timer in their `poll()` loop.
+#[derive(Debug, Clone)]
+pub struct KeyRepeater<T> {
+    delay: Duration,
+    interval: Duration,
+    held: Option<(T, Instant, Instant)>,
+}
+
+impl<T: Clone> KeyRepeater<T> {
+    /// Default desktop typing feel: 280ms initial delay, ~29 chars/sec repeat rate.
+    pub fn new(delay_ms: u64, interval_ms: u64) -> Self {
+        Self {
+            delay: Duration::from_millis(delay_ms.max(50)),
+            interval: Duration::from_millis(interval_ms.max(10)),
+            held: None,
+        }
+    }
+
+    pub fn desktop_default() -> Self {
+        Self::new(280, 34)
+    }
+
+    pub fn on_press(&mut self, key: T) {
+        let now = Instant::now();
+        self.held = Some((key, now, now));
+    }
+
+    pub fn on_release_if(&mut self, predicate: impl FnOnce(&T) -> bool) {
+        if let Some((ref cur, _, _)) = self.held {
+            if predicate(cur) {
+                self.held = None;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.held = None;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Suggested `poll()` timeout in ms: crisp 14ms while a key is held, otherwise `idle_ms`.
+    pub fn poll_timeout_ms(&self, idle_ms: i32) -> i32 {
+        if self.held.is_some() {
+            14
+        } else {
+            idle_ms
+        }
+    }
+
+    /// Returns `Some(key)` whenever a repeat step is due.
+    pub fn poll(&mut self) -> Option<T> {
+        let (ref key, pressed_at, ref mut last_fire) = self.held.as_mut()?;
+        let now = Instant::now();
+        if now.duration_since(*pressed_at) >= self.delay
+            && now.duration_since(*last_fire) >= self.interval
+        {
+            *last_fire = now;
+            return Some(key.clone());
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeats_after_delay_and_clears_on_release() {
+        let mut rep = KeyRepeater::new(50, 15);
+        rep.on_press('a');
+        assert!(rep.is_active());
+        assert_eq!(rep.poll(), None);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(rep.poll(), Some('a'));
+        assert_eq!(rep.poll(), None);
+        rep.on_release_if(|&c| c == 'b');
+        assert!(rep.is_active());
+        rep.on_release_if(|&c| c == 'a');
+        assert!(!rep.is_active());
+    }
+}

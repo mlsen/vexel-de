@@ -32,7 +32,7 @@ use vexel_protocol::{
     BindAction, Keybind, Modifiers as VexelMods, OutputInfo, SnapZone, SystemStats, Theme,
     VexelConfig,
 };
-use vexel_ui::{Canvas, TextEngine};
+use vexel_ui::{Canvas, KeyRepeater, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -124,6 +124,7 @@ struct SettingsApp {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
+    key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
 }
 
 impl SettingsApp {
@@ -676,6 +677,7 @@ impl KeyboardHandler for SettingsApp {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        self.key_repeater.clear();
     }
 
     fn press_key(
@@ -749,22 +751,20 @@ impl KeyboardHandler for SettingsApp {
                     if self.new_cmd_input.pop().is_some() {
                         self.dirty = true;
                     }
+                    self.key_repeater.on_press((event.raw_code, sym, None));
                 }
                 Keysym::Return | Keysym::KP_Enter => {
                     self.new_cmd_focused = false;
+                    self.key_repeater.clear();
                     self.handle_click(SettingsHit::AddKeybind, 0.0);
                 }
                 _ => {
                     if let Some(txt) = event.utf8.as_deref() {
-                        let mut changed = false;
-                        for ch in txt.chars() {
-                            if !ch.is_control() {
-                                self.new_cmd_input.push(ch);
-                                changed = true;
-                            }
-                        }
-                        if changed {
+                        let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            self.new_cmd_input.push_str(&clean);
                             self.dirty = true;
+                            self.key_repeater.on_press((event.raw_code, sym, Some(clean)));
                         }
                     }
                 }
@@ -806,8 +806,9 @@ impl KeyboardHandler for SettingsApp {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: KeyEvent,
+        event: KeyEvent,
     ) {
+        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
     }
 
     fn update_modifiers(
@@ -1012,6 +1013,7 @@ fn main() {
         pointer: None,
         keyboard: None,
         modifiers: Modifiers::default(),
+        key_repeater: KeyRepeater::desktop_default(),
     };
 
     info!("vexel-settings started (page={:?})", app.page);
@@ -1020,6 +1022,19 @@ fn main() {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
             error!("Wayland dispatch error: {e}");
             break;
+        }
+
+        if let Some((_, sym, utf8)) = app.key_repeater.poll() {
+            if app.new_cmd_focused {
+                if sym == Keysym::BackSpace {
+                    if app.new_cmd_input.pop().is_some() {
+                        app.dirty = true;
+                    }
+                } else if let Some(txt) = utf8 {
+                    app.new_cmd_input.push_str(&txt);
+                    app.dirty = true;
+                }
+            }
         }
 
         if let Some(an) = app.sys_worker.poll_latest() {
@@ -1063,7 +1078,8 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ret = unsafe { libc::poll(&mut pfd, 1, 120) };
+            let poll_ms = app.key_repeater.poll_timeout_ms(120);
+            let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 let _ = guard.read();
             } else {

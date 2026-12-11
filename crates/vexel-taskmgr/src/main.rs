@@ -31,7 +31,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, TextEngine};
+use vexel_ui::{Canvas, KeyRepeater, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -108,7 +108,7 @@ struct TaskMgrApp {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
     pointer_pos: (f64, f64),
-    held_nav: Option<(Keysym, Instant, Instant)>,
+    key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
 }
 
 impl TaskMgrApp {
@@ -229,7 +229,7 @@ impl TaskMgrApp {
         self.dirty = true;
     }
 
-    fn handle_nav_key(&mut self, sym: Keysym) {
+    fn handle_repeat_key(&mut self, sym: Keysym, utf8: Option<&str>) {
         let page = (self.renderer.visible_rows.saturating_sub(2)).max(4) as isize;
         match sym {
             Keysym::Up => self.move_selection(-1),
@@ -240,6 +240,21 @@ impl TaskMgrApp {
                 if self.filter.pop().is_some() {
                     self.scroll_row = 0;
                     self.resample_now();
+                }
+            }
+            _ if self.filter_focused => {
+                if let Some(txt) = utf8 {
+                    let mut changed = false;
+                    for ch in txt.chars() {
+                        if !ch.is_control() {
+                            self.filter.push(ch);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.scroll_row = 0;
+                        self.resample_now();
+                    }
                 }
             }
             _ => {}
@@ -526,7 +541,7 @@ impl KeyboardHandler for TaskMgrApp {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
-        self.held_nav = None;
+        self.key_repeater.clear();
     }
 
     fn press_key(
@@ -567,28 +582,16 @@ impl KeyboardHandler for TaskMgrApp {
                     self.filter_focused = false;
                     self.dirty = true;
                 }
-                Keysym::BackSpace => {
-                    self.handle_nav_key(sym);
-                    let now = Instant::now();
-                    self.held_nav = Some((sym, now, now));
-                }
-                Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
-                    self.handle_nav_key(sym);
-                    let now = Instant::now();
-                    self.held_nav = Some((sym, now, now));
+                Keysym::BackSpace | Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
+                    self.handle_repeat_key(sym, None);
+                    self.key_repeater.on_press((event.raw_code, sym, None));
                 }
                 _ => {
                     if let Some(txt) = event.utf8.as_deref() {
-                        let mut changed = false;
-                        for ch in txt.chars() {
-                            if !ch.is_control() {
-                                self.filter.push(ch);
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            self.scroll_row = 0;
-                            self.resample_now();
+                        let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            self.handle_repeat_key(sym, Some(&clean));
+                            self.key_repeater.on_press((event.raw_code, sym, Some(clean)));
                         }
                     }
                 }
@@ -637,9 +640,8 @@ impl KeyboardHandler for TaskMgrApp {
                 self.dirty = true;
             }
             Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
-                self.handle_nav_key(sym);
-                let now = Instant::now();
-                self.held_nav = Some((sym, now, now));
+                self.handle_repeat_key(sym, None);
+                self.key_repeater.on_press((event.raw_code, sym, None));
             }
             Keysym::Home => {
                 let pids = self.current_list_pids();
@@ -680,11 +682,7 @@ impl KeyboardHandler for TaskMgrApp {
         _: u32,
         event: KeyEvent,
     ) {
-        if let Some((held, _, _)) = self.held_nav {
-            if held == event.keysym {
-                self.held_nav = None;
-            }
-        }
+        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
     }
 
     fn update_modifiers(
@@ -868,7 +866,7 @@ fn main() {
         keyboard: None,
         modifiers: Modifiers::default(),
         pointer_pos: (0.0, 0.0),
-        held_nav: None,
+        key_repeater: KeyRepeater::desktop_default(),
     };
 
     info!("vexel-taskmgr started (tab={:?})", app.tab);
@@ -879,15 +877,9 @@ fn main() {
             break;
         }
 
-        // Held-key repeat for fast list navigation & backspace
-        if let Some((sym, pressed_at, last_step)) = app.held_nav {
-            let now = Instant::now();
-            if now.duration_since(pressed_at) >= Duration::from_millis(240)
-                && now.duration_since(last_step) >= Duration::from_millis(40)
-            {
-                app.held_nav = Some((sym, pressed_at, now));
-                app.handle_nav_key(sym);
-            }
+        // Held-key repeat for fast typing, backspace & list navigation
+        if let Some((_, sym, utf8)) = app.key_repeater.poll() {
+            app.handle_repeat_key(sym, utf8.as_deref());
         }
 
         // Periodic 1s /proc telemetry sample
@@ -912,14 +904,10 @@ fn main() {
 
         let _ = conn.flush();
 
-        let timeout_ms = if app.held_nav.is_some() {
-            20
-        } else {
-            let rem = SAMPLE_INTERVAL
-                .saturating_sub(app.last_sample.elapsed())
-                .as_millis() as i32;
-            rem.clamp(25, 250)
-        };
+        let rem = SAMPLE_INTERVAL
+            .saturating_sub(app.last_sample.elapsed())
+            .as_millis() as i32;
+        let timeout_ms = app.key_repeater.poll_timeout_ms(rem.clamp(25, 250));
 
         if let Some(guard) = event_queue.prepare_read() {
             let mut pfd = libc::pollfd {

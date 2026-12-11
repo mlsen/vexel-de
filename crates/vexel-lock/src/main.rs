@@ -32,7 +32,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{render_theme_wallpaper, Canvas, Color, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{render_theme_wallpaper, Canvas, Color, KeyRepeater, TextAlign, TextEngine, TextStyle};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -86,6 +86,7 @@ struct LockApp {
     text_engine: TextEngine,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
 }
 
 impl LockApp {
@@ -665,15 +666,21 @@ impl SeatHandler for LockApp {
 
 impl KeyboardHandler for LockApp {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.key_repeater.clear();
+    }
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
         if self.checking {
             return;
         }
         match event.keysym {
-            Keysym::Return | Keysym::KP_Enter => self.submit_password(),
+            Keysym::Return | Keysym::KP_Enter => {
+                self.key_repeater.clear();
+                self.submit_password();
+            }
             Keysym::Escape => {
+                self.key_repeater.clear();
                 self.password.clear();
                 self.error_msg.clear();
                 self.mark_all_dirty();
@@ -682,26 +689,25 @@ impl KeyboardHandler for LockApp {
                 if self.password.pop().is_some() {
                     self.mark_all_dirty();
                 }
+                self.key_repeater.on_press((event.raw_code, event.keysym, None));
             }
             _ => {
                 if let Some(txt) = event.utf8.as_deref() {
-                    let mut changed = false;
-                    for ch in txt.chars() {
-                        if !ch.is_control() {
-                            self.password.push(ch);
-                            changed = true;
-                        }
-                    }
-                    if changed {
+                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.password.push_str(&clean);
                         self.error_msg.clear();
                         self.mark_all_dirty();
+                        self.key_repeater.on_press((event.raw_code, event.keysym, Some(clean)));
                     }
                 }
             }
         }
     }
 
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+    }
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: u32) {}
 }
 
@@ -820,6 +826,7 @@ fn main() {
         text_engine: TextEngine::new(),
         pointer: None,
         keyboard: None,
+        key_repeater: KeyRepeater::desktop_default(),
     };
 
     let _ = event_queue.roundtrip(&mut app);
@@ -834,6 +841,20 @@ fn main() {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
             error!("Wayland dispatch error: {e}");
             break;
+        }
+
+        if !app.checking {
+            if let Some((_, sym, utf8)) = app.key_repeater.poll() {
+                if sym == Keysym::BackSpace {
+                    if app.password.pop().is_some() {
+                        app.mark_all_dirty();
+                    }
+                } else if let Some(txt) = utf8 {
+                    app.password.push_str(&txt);
+                    app.error_msg.clear();
+                    app.mark_all_dirty();
+                }
+            }
         }
 
         // Check async auth result
@@ -888,7 +909,8 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ret = unsafe { libc::poll(&mut pfd, 1, 100) };
+            let poll_ms = app.key_repeater.poll_timeout_ms(100);
+            let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 let _ = guard.read();
             } else {

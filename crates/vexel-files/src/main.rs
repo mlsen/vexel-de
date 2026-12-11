@@ -34,7 +34,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, TextEngine};
+use vexel_ui::{Canvas, KeyRepeater, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -262,12 +262,54 @@ struct FilesApp {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
-    held_nav: Option<(Keysym, Instant)>,
+    key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
     last_pointer_pos: (f64, f64),
     last_click: Option<(Instant, usize, usize)>,
 }
 
 impl FilesApp {
+    fn apply_input_mode_key(&mut self, sym: Keysym, utf8: Option<&str>) -> bool {
+        if self.input_mode == InputMode::None {
+            return false;
+        }
+        match sym {
+            Keysym::BackSpace => {
+                self.input_buf.pop();
+                if self.input_mode == InputMode::Filter {
+                    let q = self.input_buf.clone();
+                    let show = self.show_hidden;
+                    let p = self.tab_mut().active_mut();
+                    p.filter = q;
+                    p.selected = 0;
+                    p.scroll = 0;
+                    p.reload(show);
+                }
+                self.dirty = true;
+                true
+            }
+            _ => {
+                if let Some(txt) = utf8 {
+                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.input_buf.push_str(&clean);
+                        if self.input_mode == InputMode::Filter {
+                            let q = self.input_buf.clone();
+                            let show = self.show_hidden;
+                            let p = self.tab_mut().active_mut();
+                            p.filter = q;
+                            p.selected = 0;
+                            p.scroll = 0;
+                            p.reload(show);
+                        }
+                        self.dirty = true;
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
     fn tab(&self) -> &TabData {
         &self.tabs[self.active_tab]
     }
@@ -673,7 +715,7 @@ impl KeyboardHandler for FilesApp {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
         self.modifiers = Modifiers::default();
-        self.held_nav = None;
+        self.key_repeater.clear();
     }
 
     fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
@@ -692,40 +734,16 @@ impl KeyboardHandler for FilesApp {
                     }
                     self.input_mode = InputMode::None;
                     self.input_buf.clear();
+                    self.key_repeater.clear();
                     self.dirty = true;
                 }
                 Keysym::Return | Keysym::KP_Enter => {
+                    self.key_repeater.clear();
                     self.submit_input_mode();
                 }
-                Keysym::BackSpace => {
-                    self.input_buf.pop();
-                    if self.input_mode == InputMode::Filter {
-                        let q = self.input_buf.clone();
-                        let show = self.show_hidden;
-                        let p = self.tab_mut().active_mut();
-                        p.filter = q;
-                        p.selected = 0;
-                        p.scroll = 0;
-                        p.reload(show);
-                    }
-                    self.dirty = true;
-                }
                 _ => {
-                    if let Some(txt) = event.utf8 {
-                        let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                        if !clean.is_empty() {
-                            self.input_buf.push_str(&clean);
-                            if self.input_mode == InputMode::Filter {
-                                let q = self.input_buf.clone();
-                                let show = self.show_hidden;
-                                let p = self.tab_mut().active_mut();
-                                p.filter = q;
-                                p.selected = 0;
-                                p.scroll = 0;
-                                p.reload(show);
-                            }
-                            self.dirty = true;
-                        }
+                    if self.apply_input_mode_key(event.keysym, event.utf8.as_deref()) {
+                        self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
                     }
                 }
             }
@@ -916,7 +934,7 @@ impl KeyboardHandler for FilesApp {
             Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down
         ) && !ctrl && !alt
         {
-            self.held_nav = Some((event.keysym, Instant::now() + Duration::from_millis(220)));
+            self.key_repeater.on_press((event.raw_code, event.keysym, None));
         }
 
         if self.dirty {
@@ -925,11 +943,7 @@ impl KeyboardHandler for FilesApp {
     }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        if let Some((sym, _)) = self.held_nav {
-            if sym == event.keysym {
-                self.held_nav = None;
-            }
-        }
+        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
     }
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
@@ -1219,7 +1233,7 @@ fn main() {
         pointer: None,
         keyboard: None,
         modifiers: Modifiers::default(),
-        held_nav: None,
+        key_repeater: KeyRepeater::desktop_default(),
         last_pointer_pos: (0.0, 0.0),
         last_click: None,
     };
@@ -1238,10 +1252,10 @@ fn main() {
             break;
         }
 
-        if let Some((sym, next_at)) = app.held_nav {
-            let now = Instant::now();
-            if now >= next_at && app.input_mode == InputMode::None {
-                app.held_nav = Some((sym, now + Duration::from_millis(40)));
+        if let Some((_, sym, utf8)) = app.key_repeater.poll() {
+            if app.input_mode != InputMode::None {
+                app.apply_input_mode_key(sym, utf8.as_deref());
+            } else {
                 let vis = app.renderer.visible_rows_per_pane;
                 let p = app.tab_mut().active_mut();
                 match sym {
@@ -1291,7 +1305,7 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let poll_ms = if app.held_nav.is_some() { 15 } else { 150 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(150);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {

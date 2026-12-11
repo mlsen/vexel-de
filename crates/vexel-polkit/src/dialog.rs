@@ -28,7 +28,7 @@ use smithay_client_toolkit::{
 };
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{Canvas, Color, KeyRepeater, TextAlign, TextEngine, TextStyle};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -88,6 +88,7 @@ struct PromptApp {
     canvas: Option<Canvas>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
 }
 
 impl PromptApp {
@@ -450,11 +451,22 @@ pub fn show_auth_prompt(req: AuthPromptRequest, cancelled: Arc<AtomicBool>) -> P
         canvas: None,
         pointer: None,
         keyboard: None,
+        key_repeater: KeyRepeater::desktop_default(),
     };
 
     while app.done.is_none() && !cancelled.load(Ordering::Relaxed) {
         if event_queue.dispatch_pending(&mut app).is_err() {
             break;
+        }
+        if let Some((_, sym, utf8)) = app.key_repeater.poll() {
+            if sym == Keysym::BackSpace {
+                if app.password.pop().is_some() {
+                    app.dirty = true;
+                }
+            } else if let Some(txt) = utf8 {
+                app.password.push_str(&txt);
+                app.dirty = true;
+            }
         }
         if app.dirty && app.configured {
             app.render();
@@ -467,7 +479,8 @@ pub fn show_auth_prompt(req: AuthPromptRequest, cancelled: Arc<AtomicBool>) -> P
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ret = unsafe { libc::poll(&mut pfd, 1, 80) };
+            let poll_ms = app.key_repeater.poll_timeout_ms(80);
+            let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 let _ = guard.read();
             } else {
@@ -534,11 +547,17 @@ impl SeatHandler for PromptApp {
 
 impl KeyboardHandler for PromptApp {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.key_repeater.clear();
+    }
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
         match event.keysym {
-            Keysym::Escape => self.done = Some(PromptOutcome::Cancelled),
+            Keysym::Escape => {
+                self.key_repeater.clear();
+                self.done = Some(PromptOutcome::Cancelled);
+            }
             Keysym::Return | Keysym::KP_Enter => {
+                self.key_repeater.clear();
                 let pw = std::mem::take(&mut self.password);
                 self.done = Some(PromptOutcome::Submitted(pw));
             }
@@ -546,24 +565,23 @@ impl KeyboardHandler for PromptApp {
                 if self.password.pop().is_some() {
                     self.dirty = true;
                 }
+                self.key_repeater.on_press((event.raw_code, event.keysym, None));
             }
             _ => {
                 if let Some(txt) = event.utf8.as_deref() {
-                    let mut changed = false;
-                    for ch in txt.chars() {
-                        if !ch.is_control() {
-                            self.password.push(ch);
-                            changed = true;
-                        }
-                    }
-                    if changed {
+                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.password.push_str(&clean);
                         self.dirty = true;
+                        self.key_repeater.on_press((event.raw_code, event.keysym, Some(clean)));
                     }
                 }
             }
         }
     }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+    }
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: u32) {}
 }
 

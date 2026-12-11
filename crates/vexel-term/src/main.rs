@@ -41,7 +41,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, TextEngine};
+use vexel_ui::{Canvas, KeyRepeater, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_data_device_manager::DndAction, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -182,7 +182,7 @@ struct TermApp {
     clipboard_source: Option<CopyPasteSource>,
     clipboard_text: String,
     modifiers: Modifiers,
-    held_key: Option<(Keysym, Option<String>, Instant)>,
+    key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
     selecting: bool,
     last_click: Option<(Instant, GridPos)>,
     last_serial: u32,
@@ -515,7 +515,7 @@ impl KeyboardHandler for TermApp {
         self.last_serial = serial;
         self.focused = false;
         self.modifiers = Modifiers::default();
-        self.held_key = None;
+        self.key_repeater.clear();
         self.dirty = true;
         self.draw(qh);
     }
@@ -627,20 +627,12 @@ impl KeyboardHandler for TermApp {
                 tab.send_bytes(&bytes);
                 self.dirty = true;
             }
-            self.held_key = Some((
-                event.keysym,
-                event.utf8,
-                Instant::now() + Duration::from_millis(240),
-            ));
+            self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
         }
     }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        if let Some((sym, _, _)) = &self.held_key {
-            if *sym == event.keysym {
-                self.held_key = None;
-            }
-        }
+        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
     }
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
@@ -989,7 +981,7 @@ fn main() {
         clipboard_source: None,
         clipboard_text: String::new(),
         modifiers: Modifiers::default(),
-        held_key: None,
+        key_repeater: KeyRepeater::desktop_default(),
         selecting: false,
         last_click: None,
         last_serial: 0,
@@ -1015,26 +1007,22 @@ fn main() {
             break;
         }
 
-        if let Some((sym, utf8, next_at)) = app.held_key.clone() {
-            let now = Instant::now();
-            if now >= next_at {
-                app.held_key = Some((sym, utf8.clone(), now + Duration::from_millis(35)));
-                let app_cursor = app
-                    .active_tab_ref()
-                    .map(|t| t.grid.app_cursor_keys)
-                    .unwrap_or(false);
-                if let Some(bytes) = encode_key(
-                    sym,
-                    utf8.as_deref(),
-                    app.modifiers.ctrl,
-                    app.modifiers.alt,
-                    app.modifiers.shift,
-                    app_cursor,
-                ) {
-                    if let Some(tab) = app.active_tab_mut() {
-                        tab.send_bytes(&bytes);
-                        app.dirty = true;
-                    }
+        if let Some((_, sym, utf8)) = app.key_repeater.poll() {
+            let app_cursor = app
+                .active_tab_ref()
+                .map(|t| t.grid.app_cursor_keys)
+                .unwrap_or(false);
+            if let Some(bytes) = encode_key(
+                sym,
+                utf8.as_deref(),
+                app.modifiers.ctrl,
+                app.modifiers.alt,
+                app.modifiers.shift,
+                app_cursor,
+            ) {
+                if let Some(tab) = app.active_tab_mut() {
+                    tab.send_bytes(&bytes);
+                    app.dirty = true;
                 }
             }
         }
@@ -1087,7 +1075,7 @@ fn main() {
                 });
             }
 
-            let poll_ms = if app.held_key.is_some() { 15 } else { 50 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(50);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {

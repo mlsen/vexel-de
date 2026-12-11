@@ -40,7 +40,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_shell_socket_path;
 use vexel_protocol::{Theme, WindowInfo};
-use vexel_ui::{Canvas, TextEngine};
+use vexel_ui::{Canvas, KeyRepeater, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -138,6 +138,7 @@ struct ShellApp {
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
     exit: bool,
 
     text_engine: TextEngine,
@@ -295,6 +296,7 @@ impl ShellApp {
     }
 
     fn close_overlay(&mut self) {
+        self.key_repeater.clear();
         if self.overlay.take().is_some() {
             for bar in &mut self.bars {
                 bar.taskbar.start_open = false;
@@ -768,6 +770,53 @@ impl ShellApp {
         ts.dirty = false;
     }
 
+    fn apply_overlay_key(&mut self, sym: Keysym, utf8: Option<&str>, qh: &QueueHandle<Self>) -> bool {
+        if self.overlay.is_none() {
+            return false;
+        }
+        match sym {
+            Keysym::Down | Keysym::Tab => {
+                if let Some(ov) = &mut self.overlay {
+                    ov.state.move_selection(1);
+                    ov.dirty = true;
+                }
+                self.draw_dirty(qh);
+                return true;
+            }
+            Keysym::Up => {
+                if let Some(ov) = &mut self.overlay {
+                    ov.state.move_selection(-1);
+                    ov.dirty = true;
+                }
+                self.draw_dirty(qh);
+                return true;
+            }
+            Keysym::BackSpace => {
+                if let Some(ov) = &mut self.overlay {
+                    ov.state.query.pop();
+                    ov.state.rebuild_items(&self.apps, &self.all_windows);
+                    ov.dirty = true;
+                }
+                self.draw_dirty(qh);
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(txt) = utf8 {
+            let printable: String = txt.chars().filter(|c| !c.is_control()).collect();
+            if !printable.is_empty() {
+                if let Some(ov) = &mut self.overlay {
+                    ov.state.query.push_str(&printable);
+                    ov.state.rebuild_items(&self.apps, &self.all_windows);
+                    ov.dirty = true;
+                }
+                self.draw_dirty(qh);
+                return true;
+            }
+        }
+        false
+    }
+
     fn draw_dirty(&mut self, qh: &QueueHandle<Self>) {
         for idx in 0..self.bars.len() {
             if self.bars[idx].dirty {
@@ -1063,6 +1112,7 @@ impl KeyboardHandler for ShellApp {
             .as_ref()
             .map(|o| o.layer.wl_surface() == surface)
             .unwrap_or(false);
+        self.key_repeater.clear();
         if is_overlay {
             self.close_overlay();
             self.draw_dirty(qh);
@@ -1103,22 +1153,6 @@ impl KeyboardHandler for ShellApp {
                 self.draw_dirty(qh);
                 return;
             }
-            Keysym::Down | Keysym::Tab => {
-                if let Some(ov) = &mut self.overlay {
-                    ov.state.move_selection(1);
-                    ov.dirty = true;
-                }
-                self.draw_dirty(qh);
-                return;
-            }
-            Keysym::Up => {
-                if let Some(ov) = &mut self.overlay {
-                    ov.state.move_selection(-1);
-                    ov.dirty = true;
-                }
-                self.draw_dirty(qh);
-                return;
-            }
             Keysym::Return | Keysym::KP_Enter => {
                 let action = self
                     .overlay
@@ -1130,28 +1164,11 @@ impl KeyboardHandler for ShellApp {
                 }
                 return;
             }
-            Keysym::BackSpace => {
-                if let Some(ov) = &mut self.overlay {
-                    ov.state.query.pop();
-                    ov.state.rebuild_items(&self.apps, &self.all_windows);
-                    ov.dirty = true;
-                }
-                self.draw_dirty(qh);
-                return;
-            }
             _ => {}
         }
 
-        if let Some(txt) = event.utf8 {
-            let printable: String = txt.chars().filter(|c| !c.is_control()).collect();
-            if !printable.is_empty() {
-                if let Some(ov) = &mut self.overlay {
-                    ov.state.query.push_str(&printable);
-                    ov.state.rebuild_items(&self.apps, &self.all_windows);
-                    ov.dirty = true;
-                }
-                self.draw_dirty(qh);
-            }
+        if self.apply_overlay_key(event.keysym, event.utf8.as_deref(), qh) {
+            self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
         }
     }
 
@@ -1161,8 +1178,9 @@ impl KeyboardHandler for ShellApp {
         _qh: &QueueHandle<Self>,
         _keyboard: &wl_keyboard::WlKeyboard,
         _serial: u32,
-        _event: KeyEvent,
+        event: KeyEvent,
     ) {
+        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
     }
 
     fn update_modifiers(
@@ -1633,6 +1651,7 @@ fn main() {
         apps,
         pointer: None,
         keyboard: None,
+        key_repeater: KeyRepeater::desktop_default(),
         exit: false,
         text_engine: TextEngine::new(),
         last_ipc_poll: Instant::now() - Duration::from_secs(1),
@@ -1658,6 +1677,10 @@ fn main() {
             break;
         }
 
+        if let Some((_, sym, utf8)) = app.key_repeater.poll() {
+            app.apply_overlay_key(sym, utf8.as_deref(), &qh);
+        }
+
         if let Some(ref listener) = ctrl_socket {
             drain_control_socket(listener, &mut app, &qh);
         }
@@ -1681,7 +1704,11 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             }];
-            if let Some(ref listener) = ctrl_socket {
+            if let Some((_, sym, utf8)) = app.key_repeater.poll() {
+            app.apply_overlay_key(sym, utf8.as_deref(), &qh);
+        }
+
+        if let Some(ref listener) = ctrl_socket {
                 fds.push(libc::pollfd {
                     fd: listener.as_raw_fd(),
                     events: libc::POLLIN,
@@ -1695,7 +1722,8 @@ fn main() {
                     revents: 0,
                 });
             }
-            let poll_ms = if app.toast_stack.is_some() { 120 } else { 180 };
+            let idle_ms = if app.toast_stack.is_some() { 120 } else { 180 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {
