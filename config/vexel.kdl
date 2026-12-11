@@ -76,6 +76,19 @@ keybinds {
     bind "Super+9" { scale 1.75; }
     bind "Super+0" { scale 2.0; }
 
+    // Virtuelle Desktops (Windows-Stil: Super+Ctrl+←/→ & Super+Ctrl+1..4)
+    bind "Super+Ctrl+Left" { desktop-prev; }
+    bind "Super+Ctrl+Right" { desktop-next; }
+    bind "Super+Ctrl+1" { desktop 1; }
+    bind "Super+Ctrl+2" { desktop 2; }
+    bind "Super+Ctrl+3" { desktop 3; }
+    bind "Super+Ctrl+4" { desktop 4; }
+    bind "Super+Ctrl+Shift+1" { move-to-desktop 1; }
+    bind "Super+Ctrl+Shift+2" { move-to-desktop 2; }
+    bind "Super+Ctrl+Shift+3" { move-to-desktop 3; }
+    bind "Super+Ctrl+Shift+4" { move-to-desktop 4; }
+    bind "Super+Ctrl+s" { toggle-sticky; }
+
     // Konfiguration & Theme neu laden
     bind "Super+Shift+r" { reload; }
 }

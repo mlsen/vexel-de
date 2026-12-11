@@ -35,6 +35,11 @@ enum Command {
         #[command(subcommand)]
         action: WindowAction,
     },
+    /// Inspect and switch virtual desktops (1..9)
+    Desktop {
+        #[command(subcommand)]
+        action: DesktopAction,
+    },
     /// Send a desktop notification toast directly to vexel-shell
     Notify {
         /// Notification title / summary
@@ -81,6 +86,18 @@ enum WindowAction {
     Close { id: u64 },
     /// Snap the focused window to a screen zone
     Snap { zone: CliSnapZone },
+}
+
+#[derive(Debug, Subcommand)]
+enum DesktopAction {
+    /// Show active desktop, count, and occupied desktops
+    List,
+    /// Switch to virtual desktop (1..9)
+    Switch { desktop: u8 },
+    /// Move a window by ID to a virtual desktop (1..9)
+    Move { id: u64, desktop: u8 },
+    /// Toggle sticky ("on all desktops") for a window by ID
+    Sticky { id: u64 },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -216,6 +233,12 @@ fn main() {
             WindowAction::Toggle { id } => IpcMethod::ToggleWindow { id },
             WindowAction::Close { id } => IpcMethod::CloseWindow { id },
             WindowAction::Snap { zone } => IpcMethod::SnapFocused { zone: zone.into() },
+        },
+        Command::Desktop { action } => match action {
+            DesktopAction::List => IpcMethod::GetDesktops,
+            DesktopAction::Switch { desktop } => IpcMethod::SwitchDesktop { desktop },
+            DesktopAction::Move { id, desktop } => IpcMethod::MoveWindowToDesktop { id, desktop },
+            DesktopAction::Sticky { id } => IpcMethod::ToggleWindowSticky { id },
         },
         Command::Notify { .. } | Command::QuickSettings => unreachable!(),
     };

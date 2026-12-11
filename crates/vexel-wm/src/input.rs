@@ -8,16 +8,18 @@ use smithay::{
     input::{
         keyboard::{keysyms, FilterResult, ModifiersState},
         pointer::{
-            AxisFrame, ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent,
+            AxisFrame, ButtonEvent, CursorIcon, Focus, GrabStartData as PointerGrabStartData,
+            MotionEvent,
         },
     },
-    utils::{Rectangle, SERIAL_COUNTER},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
 };
 use tracing::{info, warn};
 use vexel_protocol::{BindAction, Modifiers, SnapZone};
 
+use crate::cursors::cursor_icon_for_resize_edges;
 use crate::decorations::{hit_test, HitResult};
-use crate::grabs::{MoveSurfaceGrab, ResizeSurfaceGrab};
+use crate::grabs::{MoveSurfaceGrab, ResizeSurfaceGrab, SnapDividerGrab};
 use crate::state::{TitlebarBtn, VexelState};
 
 const BTN_LEFT: u32 = 0x110;
@@ -115,6 +117,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
     let mut alt_tab_step: Option<(bool, bool)> = None; // (reverse, hold_logo)
     let mut alt_tab_commit = false;
     let mut alt_tab_cancel = false;
+    let mut super_tap_fire = false;
 
     keyboard.input::<(), _>(state, keycode, key_state, serial, time, |state, modifiers, handle| {
         state.modifiers_logo = modifiers.logo;
@@ -122,6 +125,32 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
 
         if !state.is_screen_locked() {
             let sym = handle.modified_sym().raw();
+            let is_super_key = sym == keysyms::KEY_Super_L || sym == keysyms::KEY_Super_R;
+
+            if key_state == KeyState::Pressed {
+                if is_super_key
+                    && !modifiers.alt
+                    && !modifiers.ctrl
+                    && !modifiers.shift
+                    && state.pressed_keys.len() <= 1
+                {
+                    state.super_tap_armed = true;
+                    state.super_tap_pressed_at = Some(Instant::now());
+                } else {
+                    state.super_tap_armed = false;
+                    state.super_tap_pressed_at = None;
+                }
+            } else if is_super_key {
+                let quick_tap = state
+                    .super_tap_pressed_at
+                    .map(|t| t.elapsed() <= Duration::from_millis(450))
+                    .unwrap_or(false);
+                if state.super_tap_armed && quick_tap && state.alt_tab.is_none() {
+                    super_tap_fire = true;
+                }
+                state.super_tap_armed = false;
+                state.super_tap_pressed_at = None;
+            }
 
             // Commit Alt+Tab / Super+Tab as soon as the held modifier key is released!
             if key_state == KeyState::Released {
@@ -193,6 +222,8 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
         state.open_or_step_alt_tab(reverse, hold_logo);
     } else if let Some(action) = matched_action {
         execute_bind_action(state, action);
+    } else if super_tap_fire {
+        state.notify_shell("toggle_start");
     }
 }
 
@@ -251,10 +282,80 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
                 info!(scale, "updated fractional output & UI scale via keybind");
             }
         }
+        BindAction::SwitchDesktop(d) => state.switch_desktop(d),
+        BindAction::MoveWindowToDesktop(d) => {
+            if let Some(win) = state.focused_window() {
+                state.move_window_to_desktop(&win, d);
+            }
+        }
+        BindAction::SwitchDesktopDelta(delta) => state.switch_desktop_delta(delta),
+        BindAction::ToggleSticky => {
+            if let Some(win) = state.focused_window() {
+                state.toggle_window_sticky(&win);
+            }
+        }
         BindAction::Reload => {
             if let Err(err) = state.reload_config_and_theme() {
                 warn!(error = %err, "reload keybind failed");
             }
+        }
+    }
+}
+
+fn update_pointer_hover(state: &mut VexelState, pos: Point<f64, Logical>, serial: smithay::utils::Serial) {
+    if state
+        .seat
+        .get_pointer()
+        .map(|p| p.is_grabbed())
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    if state
+        .layer_surface_under(
+            pos,
+            &[
+                smithay::wayland::shell::wlr_layer::Layer::Overlay,
+                smithay::wayland::shell::wlr_layer::Layer::Top,
+            ],
+        )
+        .is_some()
+    {
+        state.wm_cursor_override = None;
+        state.snap_divider_hovered = None;
+        return;
+    }
+
+    match hit_test(state, pos) {
+        Some(HitResult::SnapDivider { output_name }) => {
+            state.wm_cursor_override = Some(CursorIcon::EwResize);
+            state.snap_divider_hovered = Some(output_name);
+        }
+        Some(HitResult::Resize { edges, .. }) => {
+            state.wm_cursor_override = Some(cursor_icon_for_resize_edges(edges));
+            state.snap_divider_hovered = None;
+        }
+        Some(HitResult::CloseButton(_) | HitResult::MaximizeButton(_) | HitResult::MinimizeButton(_)) => {
+            state.wm_cursor_override = Some(CursorIcon::Pointer);
+            state.snap_divider_hovered = None;
+        }
+        Some(HitResult::Titlebar(_)) => {
+            state.wm_cursor_override = Some(CursorIcon::Default);
+            state.snap_divider_hovered = None;
+        }
+        Some(HitResult::Client(window)) => {
+            state.wm_cursor_override = None;
+            state.snap_divider_hovered = None;
+            if state.config.focus_follows_mouse
+                && state.focused_window().as_ref() != Some(&window)
+            {
+                state.focus_window(&window, serial);
+            }
+        }
+        None => {
+            state.wm_cursor_override = None;
+            state.snap_divider_hovered = None;
         }
     }
 }
@@ -278,6 +379,7 @@ fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::Poin
     state.pointer_location = pos;
 
     let serial = SERIAL_COUNTER.next_serial();
+    update_pointer_hover(state, pos, serial);
     let under = state.surface_under(pos);
 
     if let Some(pointer) = state.seat.get_pointer() {
@@ -314,6 +416,7 @@ fn handle_pointer_motion_abs<I: InputBackend>(
     state.pointer_location = pos;
 
     let serial = SERIAL_COUNTER.next_serial();
+    update_pointer_hover(state, pos, serial);
     let under = state.surface_under(pos);
 
     if let Some(pointer) = state.seat.get_pointer() {
@@ -331,6 +434,8 @@ fn handle_pointer_motion_abs<I: InputBackend>(
 }
 
 fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::PointerButtonEvent) {
+    state.super_tap_armed = false;
+    state.super_tap_pressed_at = None;
     let Some(pointer) = state.seat.get_pointer() else {
         return;
     };
@@ -401,6 +506,22 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
         }
 
         match hit_test(state, pos) {
+            Some(HitResult::SnapDivider { output_name }) if button == BTN_LEFT => {
+                let start_data = PointerGrabStartData {
+                    focus: None,
+                    button,
+                    location: pos,
+                };
+                state.wm_cursor_override = Some(CursorIcon::EwResize);
+                state.snap_divider_hovered = Some(output_name.clone());
+                let grab = SnapDividerGrab {
+                    start_data,
+                    output_name,
+                    last_update: Instant::now() - Duration::from_millis(20),
+                };
+                pointer.set_grab(state, grab, serial, Focus::Clear);
+                return;
+            }
             Some(HitResult::CloseButton(window)) if button == BTN_LEFT => {
                 if let Some(key) = VexelState::window_key(&window) {
                     state.focus_window(&window, serial);
@@ -457,6 +578,7 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                     drag_started: false,
                     pending_unsnap,
                 };
+                state.wm_cursor_override = Some(CursorIcon::Grabbing);
                 pointer.set_grab(state, grab, serial, Focus::Clear);
                 return;
             }
@@ -479,6 +601,7 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                         pending_size: size,
                         last_configure: Instant::now() - Duration::from_millis(16),
                     };
+                    state.wm_cursor_override = Some(cursor_icon_for_resize_edges(edges));
                     pointer.set_grab(state, grab, serial, Focus::Clear);
                     return;
                 }
@@ -502,6 +625,7 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                         drag_started: false,
                         pending_unsnap,
                     };
+                    state.wm_cursor_override = Some(CursorIcon::Grabbing);
                     pointer.set_grab(state, grab, serial, Focus::Clear);
                     return;
                 }
@@ -538,6 +662,8 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
 }
 
 fn handle_pointer_axis<I: InputBackend>(state: &mut VexelState, event: I::PointerAxisEvent) {
+    state.super_tap_armed = false;
+    state.super_tap_pressed_at = None;
     let Some(pointer) = state.seat.get_pointer() else {
         return;
     };

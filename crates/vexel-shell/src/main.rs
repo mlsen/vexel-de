@@ -141,6 +141,7 @@ struct ShellApp {
     bars: Vec<OutputTaskbar>,
     theme: Theme,
     all_windows: Vec<WindowInfo>,
+    desktop_state: vexel_protocol::DesktopStateInfo,
     wm_pss_kib: u64,
     shell_pss_kib: u64,
     clock_time: String,
@@ -245,18 +246,21 @@ impl ShellApp {
 
     fn apply_window_filters(&mut self) {
         let multi = self.bars.len() > 1;
+        let active_desk = self.desktop_state.active;
         for bar in &mut self.bars {
-            let filtered: Vec<WindowInfo> = if multi && !bar.output_name.is_empty() {
-                self.all_windows
-                    .iter()
-                    .filter(|w| w.output == bar.output_name)
-                    .cloned()
-                    .collect()
-            } else {
-                self.all_windows.clone()
-            };
-            if serde_json::to_string(&filtered).ok() != serde_json::to_string(&bar.taskbar.windows).ok() {
+            let filtered: Vec<WindowInfo> = self
+                .all_windows
+                .iter()
+                .filter(|w| w.sticky || w.desktop == active_desk)
+                .filter(|w| !multi || bar.output_name.is_empty() || w.output == bar.output_name)
+                .cloned()
+                .collect();
+            if filtered != bar.taskbar.windows {
                 bar.taskbar.windows = filtered;
+                bar.dirty = true;
+            }
+            if bar.taskbar.desktop_state != self.desktop_state {
+                bar.taskbar.desktop_state = self.desktop_state.clone();
                 bar.dirty = true;
             }
         }
@@ -708,6 +712,14 @@ impl ShellApp {
                 ipc_client::toggle_maximize();
                 self.sync_from_wm();
             }
+            PopupMenuAction::ToggleSticky(id) => {
+                ipc_client::toggle_window_sticky(id);
+                self.sync_windows_from_wm();
+            }
+            PopupMenuAction::MoveToDesktop { id, desktop } => {
+                ipc_client::move_window_to_desktop(id, desktop);
+                self.sync_windows_from_wm();
+            }
             PopupMenuAction::CloseWindow(id) => {
                 ipc_client::close_window(id);
                 self.sync_from_wm();
@@ -942,11 +954,21 @@ impl ShellApp {
     }
 
     fn sync_windows_from_wm(&mut self) {
+        let mut changed = false;
+        if let Some(ds) = ipc_client::get_desktops() {
+            if ds != self.desktop_state {
+                self.desktop_state = ds;
+                changed = true;
+            }
+        }
         if let Some(windows) = ipc_client::list_windows() {
             if windows != self.all_windows {
                 self.all_windows = windows;
-                self.apply_window_filters();
+                changed = true;
             }
+        }
+        if changed {
+            self.apply_window_filters();
         }
     }
 
@@ -2218,7 +2240,30 @@ impl PointerHandler for ShellApp {
                                             danger: false,
                                             action: PopupMenuAction::MaximizeWindow(id),
                                         },
+                                        PopupMenuEntry::Item {
+                                            label: "Auf allen Desktops".into(),
+                                            shortcut: Some("Sup+Ctl+S".into()),
+                                            enabled: true,
+                                            checked: win.sticky,
+                                            danger: false,
+                                            action: PopupMenuAction::ToggleSticky(id),
+                                        },
                                     ];
+                                    if self.desktop_state.count > 1 {
+                                        entries.push(PopupMenuEntry::Separator);
+                                        for d in 1..=self.desktop_state.count.min(4) {
+                                            if d != win.desktop || win.sticky {
+                                                entries.push(PopupMenuEntry::Item {
+                                                    label: format!("Auf Desktop {d} verschieben"),
+                                                    shortcut: None,
+                                                    enabled: true,
+                                                    checked: false,
+                                                    danger: false,
+                                                    action: PopupMenuAction::MoveToDesktop { id, desktop: d },
+                                                });
+                                            }
+                                        }
+                                    }
                                     if !app_exec.is_empty() {
                                         entries.push(PopupMenuEntry::Separator);
                                         if is_pinned {
@@ -2272,6 +2317,13 @@ impl PointerHandler for ShellApp {
                                     Some(&bar_out),
                                     qh,
                                 );
+                            }
+                            (Some(TaskbarHit::DesktopBtn(d)), BTN_LEFT) => {
+                                self.close_overlay();
+                                self.close_quick_settings();
+                                self.close_popup_menu();
+                                ipc_client::switch_desktop(d);
+                                self.sync_windows_from_wm();
                             }
                             (Some(TaskbarHit::TrayBtn(idx)), BTN_LEFT) => {
                                 self.close_overlay();
@@ -2472,6 +2524,11 @@ fn main() {
         bars: Vec::new(),
         theme,
         all_windows: Vec::new(),
+        desktop_state: vexel_protocol::DesktopStateInfo {
+            active: 1,
+            count: 4,
+            occupied: Vec::new(),
+        },
         wm_pss_kib: 0,
         shell_pss_kib: 0,
         clock_time,

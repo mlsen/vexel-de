@@ -43,7 +43,16 @@ pub struct WindowInfo {
     pub desktop: u8,
     pub focused: bool,
     pub minimized: bool,
+    #[serde(default)]
+    pub sticky: bool,
     pub snap: Option<SnapZone>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopStateInfo {
+    pub active: u8,
+    pub count: u8,
+    pub occupied: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +84,10 @@ pub enum IpcMethod {
     GetTheme,
     ListWindows,
     ListOutputs,
+    GetDesktops,
+    SwitchDesktop { desktop: u8 },
+    MoveWindowToDesktop { id: u64, desktop: u8 },
+    ToggleWindowSticky { id: u64 },
     FocusWindow { id: u64 },
     MinimizeWindow { id: u64 },
     ToggleWindow { id: u64 },

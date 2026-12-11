@@ -196,6 +196,7 @@ impl PointerGrab<VexelState> for MoveSurfaceGrab {
 
     fn unset(&mut self, data: &mut VexelState) {
         data.snap_preview = None;
+        data.wm_cursor_override = None;
     }
 }
 
@@ -377,7 +378,8 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut VexelState) {
+    fn unset(&mut self, data: &mut VexelState) {
+        data.wm_cursor_override = None;
         if let Some(toplevel) = self.window.toplevel() {
             toplevel.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Resizing);
@@ -387,5 +389,163 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
             });
             toplevel.send_pending_configure();
         }
+    }
+}
+
+/// Interactive grab for dragging the shared divider between Left + Right snapped windows.
+pub struct SnapDividerGrab {
+    pub start_data: PointerGrabStartData<VexelState>,
+    pub output_name: String,
+    pub last_update: Instant,
+}
+
+impl PointerGrab<VexelState> for SnapDividerGrab {
+    fn motion(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+        data.pointer_location = event.location;
+        data.snap_divider_hovered = Some(self.output_name.clone());
+
+        if self.last_update.elapsed() < Duration::from_millis(10) {
+            return;
+        }
+        if let Some(out) = data.output_by_name(&self.output_name) {
+            let area = data.usable_work_area_for(Some(&out));
+            if area.size.w > 0 {
+                let ratio = ((event.location.x - area.loc.x as f64) / area.size.w as f64) as f32;
+                data.set_snap_split_ratio(&self.output_name, ratio);
+                self.last_update = Instant::now();
+            }
+        }
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if !handle.current_pressed().contains(&BTN_LEFT) {
+            if let Some(out) = data.output_by_name(&self.output_name) {
+                let area = data.usable_work_area_for(Some(&out));
+                if area.size.w > 0 {
+                    let ratio =
+                        ((handle.current_location().x - area.loc.x as f64) / area.size.w as f64)
+                            as f32;
+                    data.set_snap_split_ratio(&self.output_name, ratio);
+                }
+            }
+            handle.unset_grab(self, data, event.serial, event.time, true);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        details: AxisFrame,
+    ) {
+        handle.axis(data, details);
+    }
+
+    fn frame(&mut self, data: &mut VexelState, handle: &mut PointerInnerHandle<'_, VexelState>) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        handle.gesture_swipe_begin(data, event);
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        handle.gesture_swipe_update(data, event);
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        event: &GestureSwipeEndEvent,
+    ) {
+        handle.gesture_swipe_end(data, event);
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        event: &GesturePinchBeginEvent,
+    ) {
+        handle.gesture_pinch_begin(data, event);
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        handle.gesture_pinch_update(data, event);
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        event: &GesturePinchEndEvent,
+    ) {
+        handle.gesture_pinch_end(data, event);
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        event: &GestureHoldBeginEvent,
+    ) {
+        handle.gesture_hold_begin(data, event);
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut VexelState,
+        handle: &mut PointerInnerHandle<'_, VexelState>,
+        event: &GestureHoldEndEvent,
+    ) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn start_data(&self) -> &PointerGrabStartData<VexelState> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, data: &mut VexelState) {
+        data.wm_cursor_override = None;
+        data.snap_divider_hovered = None;
     }
 }

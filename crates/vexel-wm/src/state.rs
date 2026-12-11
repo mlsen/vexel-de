@@ -11,7 +11,10 @@ use serde_json::json;
 use smithay::{
     backend::renderer::element::{memory::MemoryRenderBuffer, solid::SolidColorBuffer},
     desktop::{layer_map_for_output, PopupManager, Space, Window, WindowSurfaceType},
-    input::{Seat, SeatState},
+    input::{
+        pointer::{CursorIcon, CursorImageStatus},
+        Seat, SeatState,
+    },
     output::Output,
     reexports::{
         calloop::{LoopHandle, LoopSignal},
@@ -25,6 +28,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Serial, Size},
     wayland::{
         compositor::{with_states, CompositorClientState, CompositorState},
+        cursor_shape::CursorShapeManagerState,
         fractional_scale::{with_fractional_scale, FractionalScaleManagerState},
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
@@ -41,7 +45,8 @@ use smithay::{
 };
 use tracing::{info, warn};
 use vexel_protocol::{
-    IpcMethod, IpcRequest, IpcResponse, SnapZone, SystemStats, Theme, VexelConfig, WindowInfo,
+    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, SnapZone, SystemStats, Theme,
+    VexelConfig, WindowInfo,
 };
 use vexel_ui::TextEngine;
 
@@ -62,6 +67,9 @@ pub struct WindowMeta {
     pub snap: Option<SnapZone>,
     pub saved_geometry: Option<Rectangle<i32, Logical>>,
     pub minimized: bool,
+    pub desktop: u8,
+    pub sticky: bool,
+    pub rules_applied: bool,
     /// Deferred atomic move applied on the exact wl_surface.commit that acks `serial`!
     pub pending_location: Option<(smithay::utils::Serial, Point<i32, Logical>, Instant)>,
     pub last_acked_serial: Option<smithay::utils::Serial>,
@@ -172,16 +180,31 @@ pub struct VexelState {
     pub shm_state: ShmState,
     #[allow(dead_code)]
     pub output_manager_state: OutputManagerState,
+    #[allow(dead_code)]
+    pub cursor_shape_manager_state: CursorShapeManagerState,
     pub seat_state: SeatState<VexelState>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
 
     pub seat: Seat<VexelState>,
     pub pointer_location: Point<f64, Logical>,
+    pub cursor_status: CursorImageStatus,
+    pub wm_cursor_override: Option<CursorIcon>,
     pub modifiers_logo: bool,
     pub modifiers_alt: bool,
+    /// Dedicated Super-Tap-on-Release state machine (tap Super -> Start Menu, chords never trigger).
+    pub super_tap_armed: bool,
+    pub super_tap_pressed_at: Option<Instant>,
     /// Tracks currently pressed keycodes so nested window focus-loss can release stuck modifiers!
     pub pressed_keys: Vec<smithay::input::keyboard::Keycode>,
+
+    /// Active virtual desktop (1..=desktop_count)
+    pub active_desktop: u8,
+    pub desktop_count: u8,
+    /// Per-output split ratio (0.25..=0.75, default 0.5) for 50/50 Snap-Groups
+    pub snap_split_ratio: HashMap<String, f32>,
+    pub snap_divider_buf: SolidColorBuffer,
+    pub snap_divider_hovered: Option<String>,
 
     pub config_path: Option<PathBuf>,
     pub config: VexelConfig,
@@ -245,8 +268,10 @@ impl VexelState {
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
+        let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let desktop_count = config.desktops.clamp(1, 9);
 
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 250, 25)
@@ -268,14 +293,24 @@ impl VexelState {
             viewporter_state,
             shm_state,
             output_manager_state,
+            cursor_shape_manager_state,
             seat_state,
             data_device_state,
             popups: PopupManager::default(),
             seat,
             pointer_location: Point::from((0.0, 0.0)),
+            cursor_status: CursorImageStatus::default_named(),
+            wm_cursor_override: None,
             modifiers_logo: false,
             modifiers_alt: false,
+            super_tap_armed: false,
+            super_tap_pressed_at: None,
             pressed_keys: Vec::new(),
+            active_desktop: 1,
+            desktop_count,
+            snap_split_ratio: HashMap::new(),
+            snap_divider_buf: SolidColorBuffer::default(),
+            snap_divider_hovered: None,
             config_path,
             config,
             themes_dir,
@@ -519,11 +554,14 @@ impl VexelState {
             .unwrap_or(false)
     }
 
-    pub fn window_is_snapped(&self, window: &Window) -> bool {
+    pub fn window_snap(&self, window: &Window) -> Option<SnapZone> {
         Self::window_key(window)
             .and_then(|k| self.window_meta.get(&k))
-            .map(|m| m.snap.is_some())
-            .unwrap_or(false)
+            .and_then(|m| m.snap)
+    }
+
+    pub fn window_is_snapped(&self, window: &Window) -> bool {
+        self.window_snap(window).is_some()
     }
 
     pub fn clear_window_snap(&mut self, window: &Window) {
@@ -620,7 +658,7 @@ impl VexelState {
         }
 
         for window in self.space.elements().rev() {
-            if self.window_is_minimized(window) {
+            if !self.window_is_visible(window) {
                 continue;
             }
             if let Some(location) = self.space.element_location(window) {
@@ -633,6 +671,222 @@ impl VexelState {
         }
 
         self.layer_surface_under(pos, &[Layer::Bottom, Layer::Background])
+    }
+
+    pub fn window_desktop(&self, window: &Window) -> u8 {
+        Self::window_key(window)
+            .and_then(|k| self.window_meta.get(&k))
+            .map(|m| m.desktop.clamp(1, 9))
+            .unwrap_or(1)
+    }
+
+    pub fn window_is_sticky(&self, window: &Window) -> bool {
+        Self::window_key(window)
+            .and_then(|k| self.window_meta.get(&k))
+            .map(|m| m.sticky)
+            .unwrap_or(false)
+    }
+
+    pub fn window_is_visible(&self, window: &Window) -> bool {
+        !self.window_is_minimized(window)
+            && (self.window_is_sticky(window) || self.window_desktop(window) == self.active_desktop)
+    }
+
+    pub fn desktop_state_info(&self) -> DesktopStateInfo {
+        let mut occupied = Vec::new();
+        for w in self.space.elements() {
+            if self.window_is_sticky(w) {
+                for d in 1..=self.desktop_count {
+                    if !occupied.contains(&d) {
+                        occupied.push(d);
+                    }
+                }
+            } else {
+                let d = self.window_desktop(w);
+                if !occupied.contains(&d) {
+                    occupied.push(d);
+                }
+            }
+        }
+        occupied.sort_unstable();
+        DesktopStateInfo {
+            active: self.active_desktop,
+            count: self.desktop_count,
+            occupied,
+        }
+    }
+
+    pub fn switch_desktop(&mut self, desktop: u8) {
+        let target = desktop.clamp(1, 9);
+        if target > self.desktop_count {
+            self.desktop_count = target;
+        }
+        if target == self.active_desktop {
+            return;
+        }
+        self.active_desktop = target;
+        self.snap_preview = None;
+        self.alt_tab = None;
+        self.alt_tab_cache = None;
+
+        // Focus topmost visible window on the new desktop (preferring MRU order)
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        let next_win = self
+            .window_mru
+            .iter()
+            .find_map(|&id| {
+                let w = self.find_window_by_id(id)?;
+                if self.window_is_visible(&w) {
+                    Some(w)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                self.space
+                    .elements()
+                    .rev()
+                    .find(|w| self.window_is_visible(w))
+                    .cloned()
+            });
+
+        if let Some(win) = next_win {
+            self.focus_window(&win, serial);
+        } else {
+            if let Some(kb) = self.seat.get_keyboard() {
+                kb.set_focus(self, None, serial);
+            }
+            self.refresh_toplevel_activation();
+            self.notify_shell("windows_changed");
+        }
+        self.mark_dirty();
+    }
+
+    pub fn switch_desktop_delta(&mut self, delta: i8) {
+        let count = self.desktop_count.clamp(1, 9) as i16;
+        let cur = self.active_desktop as i16;
+        let next = ((cur - 1 + delta as i16).rem_euclid(count) + 1) as u8;
+        self.switch_desktop(next);
+    }
+
+    pub fn move_window_to_desktop(&mut self, window: &Window, desktop: u8) {
+        let target = desktop.clamp(1, 9);
+        if target > self.desktop_count {
+            self.desktop_count = target;
+        }
+        let Some(key) = Self::window_key(window) else {
+            return;
+        };
+        if let Some(meta) = self.window_meta.get_mut(&key) {
+            meta.desktop = target;
+            meta.sticky = false;
+        }
+        if target != self.active_desktop {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            let next = self
+                .space
+                .elements()
+                .rev()
+                .find(|w| *w != window && self.window_is_visible(w))
+                .cloned();
+            if let Some(win) = next {
+                self.focus_window(&win, serial);
+            } else if let Some(kb) = self.seat.get_keyboard() {
+                kb.set_focus(self, None, serial);
+                self.refresh_toplevel_activation();
+            }
+        }
+        self.mark_dirty();
+        self.notify_shell("windows_changed");
+    }
+
+    pub fn toggle_window_sticky(&mut self, window: &Window) {
+        let Some(key) = Self::window_key(window) else {
+            return;
+        };
+        if let Some(meta) = self.window_meta.get_mut(&key) {
+            meta.sticky = !meta.sticky;
+            if !meta.sticky {
+                meta.desktop = self.active_desktop;
+            }
+        }
+        self.mark_dirty();
+        self.notify_shell("windows_changed");
+    }
+
+    pub fn snap_split_ratio_for(&self, output: Option<&Output>) -> f32 {
+        output
+            .and_then(|o| self.snap_split_ratio.get(&o.name()).copied())
+            .unwrap_or(0.5)
+            .clamp(0.25, 0.75)
+    }
+
+    /// Returns `(divider_x, area_y, area_h, left_window, right_window)` if `output` currently
+    /// has a visible Left+Right 50/50 snap pair on the active desktop.
+    pub fn snap_group_on_output(
+        &self,
+        output: &Output,
+    ) -> Option<(i32, i32, i32, Window, Window)> {
+        let out_name = output.name();
+        let mut left_win: Option<Window> = None;
+        let mut right_win: Option<Window> = None;
+        for w in self.space.elements().rev() {
+            if !self.window_is_visible(w) {
+                continue;
+            }
+            if self.output_for_window(w).map(|o| o.name()).as_deref() != Some(out_name.as_str()) {
+                continue;
+            }
+            match self.window_snap(w) {
+                Some(SnapZone::Left) if left_win.is_none() => left_win = Some(w.clone()),
+                Some(SnapZone::Right) if right_win.is_none() => right_win = Some(w.clone()),
+                _ => {}
+            }
+            if left_win.is_some() && right_win.is_some() {
+                break;
+            }
+        }
+        let (lw, rw) = (left_win?, right_win?);
+        let area = self.usable_work_area_for(Some(output));
+        let ratio = self.snap_split_ratio_for(Some(output));
+        let split_w = ((area.size.w as f32) * ratio).round() as i32;
+        Some((area.loc.x + split_w, area.loc.y, area.size.h, lw, rw))
+    }
+
+    pub fn set_snap_split_ratio(&mut self, output_name: &str, ratio: f32) {
+        let clamped = ratio.clamp(0.25, 0.75);
+        self.snap_split_ratio.insert(output_name.to_string(), clamped);
+        let Some(output) = self.output_by_name(output_name) else {
+            return;
+        };
+        let to_update: Vec<(Window, SnapZone)> = self
+            .space
+            .elements()
+            .filter(|w| {
+                self.window_is_visible(w)
+                    && self.output_for_window(w).map(|o| o.name()).as_deref() == Some(output_name)
+            })
+            .filter_map(|w| {
+                let z = self.window_snap(w)?;
+                if matches!(
+                    z,
+                    SnapZone::Left
+                        | SnapZone::Right
+                        | SnapZone::TopLeft
+                        | SnapZone::TopRight
+                        | SnapZone::BottomLeft
+                        | SnapZone::BottomRight
+                ) {
+                    Some((w.clone(), z))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (win, zone) in to_update {
+            self.snap_window_on_output(&win, Some(&output), zone);
+        }
+        self.mark_dirty();
     }
 
     pub fn find_window_by_id(&self, id: u64) -> Option<Window> {
@@ -652,7 +906,7 @@ impl VexelState {
         self.space
             .elements()
             .find(|w| {
-                !self.window_is_minimized(w)
+                self.window_is_visible(w)
                     && w.toplevel()
                         .map(|t| t.wl_surface() == &focused_surface)
                         .unwrap_or(false)
@@ -662,11 +916,18 @@ impl VexelState {
 
     pub fn focus_window(&mut self, window: &Window, serial: Serial) {
         if let Some(key) = Self::window_key(window) {
+            let mut target_desktop = None;
             if let Some(meta) = self.window_meta.get_mut(&key) {
                 meta.minimized = false;
+                if !meta.sticky && meta.desktop != self.active_desktop {
+                    target_desktop = Some(meta.desktop.clamp(1, 9));
+                }
                 let wid = meta.id;
                 self.window_mru.retain(|&id| id != wid);
                 self.window_mru.insert(0, wid);
+            }
+            if let Some(d) = target_desktop {
+                self.active_desktop = d;
             }
         }
         self.space.raise_element(window, true);
@@ -821,19 +1082,22 @@ impl VexelState {
         let y = area.loc.y;
         let w = area.size.w.max(320);
         let h = area.size.h.max(240);
+        let ratio = self.snap_split_ratio_for(output);
+        let left_w = ((w as f32) * ratio).round().clamp(160.0, (w - 160).max(160) as f32) as i32;
+        let right_w = (w - left_w).max(160);
         match zone {
-            SnapZone::Left => Rectangle::new((x, y).into(), (w / 2, h).into()),
-            SnapZone::Right => Rectangle::new((x + w / 2, y).into(), (w - w / 2, h).into()),
+            SnapZone::Left => Rectangle::new((x, y).into(), (left_w, h).into()),
+            SnapZone::Right => Rectangle::new((x + left_w, y).into(), (right_w, h).into()),
             SnapZone::Maximize => Rectangle::new((x, y).into(), (w, h).into()),
-            SnapZone::TopLeft => Rectangle::new((x, y).into(), (w / 2, h / 2).into()),
+            SnapZone::TopLeft => Rectangle::new((x, y).into(), (left_w, h / 2).into()),
             SnapZone::TopRight => {
-                Rectangle::new((x + w / 2, y).into(), (w - w / 2, h / 2).into())
+                Rectangle::new((x + left_w, y).into(), (right_w, h / 2).into())
             }
             SnapZone::BottomLeft => {
-                Rectangle::new((x, y + h / 2).into(), (w / 2, h - h / 2).into())
+                Rectangle::new((x, y + h / 2).into(), (left_w, h - h / 2).into())
             }
             SnapZone::BottomRight => {
-                Rectangle::new((x + w / 2, y + h / 2).into(), (w - w / 2, h - h / 2).into())
+                Rectangle::new((x + left_w, y + h / 2).into(), (right_w, h - h / 2).into())
             }
         }
     }
@@ -878,6 +1142,9 @@ impl VexelState {
                 snap: None,
                 saved_geometry: None,
                 minimized: false,
+                desktop: self.active_desktop,
+                sticky: false,
+                rules_applied: false,
                 pending_location: None,
                 last_acked_serial: None,
             }
@@ -991,7 +1258,7 @@ impl VexelState {
             .space
             .elements()
             .rev()
-            .find(|w| *w != window && !self.window_is_minimized(w))
+            .find(|w| *w != window && self.window_is_visible(w))
             .cloned();
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         if let Some(next_win) = next {
@@ -1004,10 +1271,13 @@ impl VexelState {
     }
 
     pub fn show_desktop_toggle(&mut self) {
-        let any_visible = self.space.elements().any(|w| !self.window_is_minimized(w));
+        let active = self.active_desktop;
+        let any_visible = self.space.elements().any(|w| self.window_is_visible(w));
         if any_visible {
             for meta in self.window_meta.values_mut() {
-                meta.minimized = true;
+                if meta.sticky || meta.desktop == active {
+                    meta.minimized = true;
+                }
             }
             if let Some(kb) = self.seat.get_keyboard() {
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
@@ -1017,9 +1287,17 @@ impl VexelState {
             self.notify_shell("windows_changed");
         } else {
             for meta in self.window_meta.values_mut() {
-                meta.minimized = false;
+                if meta.sticky || meta.desktop == active {
+                    meta.minimized = false;
+                }
             }
-            if let Some(top) = self.space.elements().last().cloned() {
+            let top = self
+                .space
+                .elements()
+                .rev()
+                .find(|w| self.window_is_visible(w))
+                .cloned();
+            if let Some(top) = top {
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
                 self.focus_window(&top, serial);
             }
@@ -1219,6 +1497,7 @@ impl VexelState {
             let _ = self.apply_single_output_scale(&name, out_scale);
         }
         self.wallpaper_cache.clear();
+        self.desktop_count = self.config.desktops.clamp(1, 9).max(self.active_desktop);
         self.notify_shell("reload_config");
         self.mark_dirty();
         Ok(())
@@ -1266,9 +1545,10 @@ impl VexelState {
                     app_id,
                     title,
                     output: output_name,
-                    desktop: 1,
+                    desktop: meta.map(|m| m.desktop.clamp(1, 9)).unwrap_or(1),
                     focused: !minimized && focused.as_ref().map(|s| s == surface).unwrap_or(false),
                     minimized,
+                    sticky: meta.map(|m| m.sticky).unwrap_or(false),
                     snap: meta.and_then(|m| m.snap),
                 })
             })
@@ -1286,6 +1566,7 @@ impl VexelState {
                 | IpcMethod::GetTheme
                 | IpcMethod::ListWindows
                 | IpcMethod::ListOutputs
+                | IpcMethod::GetDesktops
         ) {
             self.mark_dirty();
         }
@@ -1316,6 +1597,29 @@ impl VexelState {
             }
             IpcMethod::ListOutputs => {
                 IpcResponse::ok(req.id, serde_json::to_value(self.list_output_infos()).unwrap())
+            }
+            IpcMethod::GetDesktops => {
+                IpcResponse::ok(req.id, serde_json::to_value(self.desktop_state_info()).unwrap())
+            }
+            IpcMethod::SwitchDesktop { desktop } => {
+                self.switch_desktop(desktop);
+                IpcResponse::ok(req.id, serde_json::to_value(self.desktop_state_info()).unwrap())
+            }
+            IpcMethod::MoveWindowToDesktop { id, desktop } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    self.move_window_to_desktop(&win, desktop);
+                    IpcResponse::ok(req.id, json!({ "id": id, "desktop": desktop.clamp(1, 9) }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::ToggleWindowSticky { id } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    self.toggle_window_sticky(&win);
+                    IpcResponse::ok(req.id, json!({ "id": id, "sticky": self.window_is_sticky(&win) }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
             }
             IpcMethod::FocusWindow { id } => {
                 if let Some(win) = self.find_window_by_id(id) {
@@ -1477,6 +1781,9 @@ impl VexelState {
                 snap: None,
                 saved_geometry: None,
                 minimized: false,
+                desktop: self.active_desktop,
+                sticky: false,
+                rules_applied: false,
                 pending_location: None,
                 last_acked_serial: None,
             },
@@ -1499,6 +1806,92 @@ impl VexelState {
         self.focus_window(&window, serial);
     }
 
+    pub fn apply_window_rules_if_needed(&mut self, window: &Window) {
+        let Some(key) = Self::window_key(window) else {
+            return;
+        };
+        if self
+            .window_meta
+            .get(&key)
+            .map(|m| m.rules_applied)
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let (title, app_id) = Self::window_title_and_app_id(window);
+        if app_id.is_empty() && title.is_empty() {
+            return;
+        }
+        if let Some(meta) = self.window_meta.get_mut(&key) {
+            meta.rules_applied = true;
+        }
+        let matching: Vec<vexel_protocol::WindowRule> = self
+            .config
+            .window_rules
+            .iter()
+            .filter(|r| r.matches(&app_id, &title))
+            .cloned()
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
+
+        let target_out = self.output_for_window(window).or_else(|| self.active_output());
+        let area = self.usable_work_area_for(target_out.as_ref());
+
+        for rule in matching {
+            if let Some(ssd) = rule.ssd {
+                if let Some(meta) = self.window_meta.get_mut(&key) {
+                    meta.ssd = ssd;
+                }
+            }
+            if let Some(d) = rule.desktop {
+                let target_d = d.clamp(1, 9);
+                if target_d > self.desktop_count {
+                    self.desktop_count = target_d;
+                }
+                if let Some(meta) = self.window_meta.get_mut(&key) {
+                    meta.desktop = target_d;
+                }
+            }
+            if let Some(sticky) = rule.sticky {
+                if let Some(meta) = self.window_meta.get_mut(&key) {
+                    meta.sticky = sticky;
+                }
+            }
+            if rule.width.is_some() || rule.height.is_some() {
+                let geo = window.geometry().size;
+                let w = rule.width.unwrap_or(geo.w.max(640)).clamp(160, area.size.w.max(320));
+                let h = rule.height.unwrap_or(geo.h.max(420)).clamp(120, area.size.h.max(240));
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.with_pending_state(|s| {
+                        s.size = Some(Size::from((w, h)));
+                    });
+                    toplevel.send_pending_configure();
+                }
+            }
+            if rule.center == Some(true) {
+                let geo = window.geometry().size;
+                let w = rule.width.unwrap_or(geo.w.max(640));
+                let h = rule.height.unwrap_or(geo.h.max(420));
+                let tb_h = if self.window_has_ssd(window) {
+                    self.theme.geometry.titlebar_height.max(26) as i32
+                } else {
+                    0
+                };
+                let cx = area.loc.x + ((area.size.w - w) / 2).max(0);
+                let cy = area.loc.y + tb_h + ((area.size.h - h - tb_h) / 2).max(0);
+                self.space.map_element(window.clone(), Point::from((cx, cy)), true);
+            }
+            if let Some(zone) = rule.snap {
+                if rule.floating != Some(true) {
+                    self.snap_window_on_output(window, target_out.as_ref(), zone);
+                }
+            }
+        }
+        self.notify_shell("windows_changed");
+    }
+
     pub fn handle_xdg_commit(&mut self, surface: &WlSurface) {
         let window = self
             .space
@@ -1519,6 +1912,8 @@ impl VexelState {
                     toplevel.send_configure();
                 }
             }
+
+            self.apply_window_rules_if_needed(&window);
 
             let _ = with_states(surface, |states| {
                 let _guard = states.cached_state.get::<SurfaceCachedState>();

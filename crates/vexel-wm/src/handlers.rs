@@ -1,8 +1,8 @@
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_data_device, delegate_fractional_scale, delegate_layer_shell,
-    delegate_output, delegate_seat, delegate_shm, delegate_viewporter, delegate_xdg_decoration,
-    delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_fractional_scale,
+    delegate_layer_shell, delegate_output, delegate_seat, delegate_shm, delegate_viewporter,
+    delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface as DesktopLayerSurface, PopupKind},
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
@@ -43,6 +43,7 @@ use smithay::{
             },
         },
         shm::{ShmHandler, ShmState},
+        tablet_manager::TabletSeatHandler,
     },
 };
 use tracing::{info, warn};
@@ -145,8 +146,10 @@ impl SeatHandler for VexelState {
     fn cursor_image(
         &mut self,
         _seat: &Seat<Self>,
-        _image: smithay::input::pointer::CursorImageStatus,
+        image: smithay::input::pointer::CursorImageStatus,
     ) {
+        self.cursor_status = image;
+        self.mark_dirty();
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
@@ -478,7 +481,7 @@ impl XdgShellHandler for VexelState {
             .space
             .elements()
             .rev()
-            .find(|w| !self.window_is_minimized(w))
+            .find(|w| self.window_is_visible(w))
             .cloned();
         if let Some(top) = top {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
@@ -524,9 +527,12 @@ impl XdgDecorationHandler for VexelState {
     }
 }
 
+impl TabletSeatHandler for VexelState {}
+
 delegate_compositor!(VexelState);
 delegate_shm!(VexelState);
 delegate_seat!(VexelState);
+delegate_cursor_shape!(VexelState);
 delegate_data_device!(VexelState);
 delegate_output!(VexelState);
 delegate_fractional_scale!(VexelState);

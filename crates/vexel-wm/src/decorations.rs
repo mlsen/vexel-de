@@ -52,6 +52,7 @@ pub enum HitResult {
     MinimizeButton(Window),
     Titlebar(Window),
     Resize { window: Window, edges: ResizeEdges },
+    SnapDivider { output_name: String },
     Client(Window),
 }
 
@@ -106,8 +107,19 @@ pub fn hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<HitResul
     let pt = Point::from((px, py));
     let resize_margin = 6;
 
+    // Check active Snap-Group divider seam (Left+Right 50/50 snapped pair on hovered output)
+    if let Some(out) = state.output_at(pos) {
+        if let Some((div_x, area_y, area_h, _, _)) = state.snap_group_on_output(&out) {
+            if (px - div_x).abs() <= 5 && py >= area_y && py <= area_y + area_h {
+                return Some(HitResult::SnapDivider {
+                    output_name: out.name(),
+                });
+            }
+        }
+    }
+
     for window in state.space.elements().rev() {
-        if state.window_is_minimized(window) {
+        if !state.window_is_visible(window) {
             continue;
         }
         let Some(loc) = state.space.element_location(window) else {
@@ -1062,6 +1074,33 @@ pub fn push_snap_preview(
     push_snap_preview_at(out, state, output, zone, out_origin, scale);
 }
 
+pub fn push_snap_divider(
+    out: &mut Vec<VexelRenderElement>,
+    state: &mut VexelState,
+    output: &Output,
+    origin_offset: Point<i32, Logical>,
+    scale: Scale<f64>,
+) {
+    if state.snap_divider_hovered.as_deref() != Some(output.name().as_str()) {
+        return;
+    }
+    let Some((div_x, area_y, area_h, _, _)) = state.snap_group_on_output(output) else {
+        return;
+    };
+    let accent = color_or(&state.theme.colors.accent, [0.3, 0.55, 0.96, 1.0]);
+    let rect = Rectangle::new(
+        (div_x - origin_offset.x - 2, area_y - origin_offset.y).into(),
+        (4, area_h.max(1)).into(),
+    );
+    push_solid_cached(
+        out,
+        &mut state.snap_divider_buf,
+        rect,
+        with_alpha(accent, 0.82),
+        scale,
+    );
+}
+
 pub fn push_monitor_seam(
     out: &mut Vec<VexelRenderElement>,
     state: &mut VexelState,
@@ -1081,94 +1120,4 @@ pub fn push_monitor_seam(
         with_alpha(col, 0.45),
         scale,
     );
-}
-
-/// Creates a crisp 2x HiDPI pointer arrow cursor buffer for DRM/KMS rendering.
-pub fn build_cursor_buffer() -> MemoryRenderBuffer {
-    const S: usize = 2; // 2x buffer_scale -> 18x22 logical cursor
-    let w = 18 * S;
-    let h = 22 * S;
-    let mut canvas = Canvas::new(w as u32, h as u32).expect("cursor canvas");
-    canvas.clear(Color::TRANSPARENT);
-
-    // Classic sharp arrow cursor polygon rasterized by scanline width per row
-    let rows: &[(i32, i32)] = &[
-        (0, 1),
-        (0, 2),
-        (0, 3),
-        (0, 4),
-        (0, 5),
-        (0, 6),
-        (0, 7),
-        (0, 8),
-        (0, 9),
-        (0, 10),
-        (0, 11),
-        (0, 12),
-        (0, 13),
-        (0, 8),
-        (0, 4),
-        (0, 3),
-        (0, 2),
-        (0, 1),
-    ];
-    let outline = Color::rgba(14, 17, 24, 255);
-    let fill = Color::rgba(248, 250, 255, 255);
-
-    for (ry, &(x0, x1)) in rows.iter().enumerate() {
-        let y = (ry as i32) * (S as i32);
-        // Dark border
-        canvas.fill_rect(
-            (x0 * S as i32) as f32,
-            y as f32,
-            ((x1 - x0 + 1) * S as i32) as f32,
-            S as f32,
-            outline,
-        );
-        // Crisp white core
-        if x1 - x0 >= 2 && ry > 1 && ry + 2 < rows.len() {
-            canvas.fill_rect(
-                ((x0 + 1) * S as i32) as f32,
-                y as f32,
-                ((x1 - x0 - 1) * S as i32) as f32,
-                S as f32,
-                fill,
-            );
-        }
-    }
-
-    MemoryRenderBuffer::from_slice(
-        canvas.as_rgba_bytes(),
-        Fourcc::Abgr8888,
-        (w as i32, h as i32),
-        S as i32,
-        Transform::Normal,
-        None,
-    )
-}
-
-pub fn push_software_cursor(
-    out: &mut Vec<VexelRenderElement>,
-    renderer: &mut GlesRenderer,
-    cursor_buf: &MemoryRenderBuffer,
-    local_pointer: Point<f64, Logical>,
-    scale: Scale<f64>,
-    use_hw_cursor_hint: bool,
-) {
-    let kind = if use_hw_cursor_hint {
-        Kind::Cursor
-    } else {
-        Kind::Unspecified
-    };
-    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-        renderer,
-        local_pointer.to_physical(scale),
-        cursor_buf,
-        None,
-        None,
-        None,
-        kind,
-    ) {
-        out.push(VexelRenderElement::Memory(elem));
-    }
 }

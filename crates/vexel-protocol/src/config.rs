@@ -36,7 +36,48 @@ pub enum BindAction {
     ToggleStartMenu,
     SetTheme(String),
     SetScale(f32),
+    SwitchDesktop(u8),
+    MoveWindowToDesktop(u8),
+    SwitchDesktopDelta(i8),
+    ToggleSticky,
     Reload,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRule {
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub floating: Option<bool>,
+    pub center: Option<bool>,
+    pub desktop: Option<u8>,
+    pub sticky: Option<bool>,
+    pub snap: Option<SnapZone>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub ssd: Option<bool>,
+}
+
+impl WindowRule {
+    pub fn matches(&self, app_id: &str, title: &str) -> bool {
+        if self.app_id.is_none() && self.title.is_none() {
+            return false;
+        }
+        if let Some(ref pat) = self.app_id {
+            if !app_id.to_ascii_lowercase().contains(&pat.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        if let Some(ref pat) = self.title {
+            if !title.to_ascii_lowercase().contains(&pat.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn default_desktop_count() -> u8 {
+    4
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +119,12 @@ pub struct VexelConfig {
     pub wallpaper: Option<String>,
     #[serde(default)]
     pub idle_lock_secs: Option<u64>,
+    #[serde(default = "default_desktop_count")]
+    pub desktops: u8,
+    #[serde(default)]
+    pub focus_follows_mouse: bool,
+    #[serde(default)]
+    pub window_rules: Vec<WindowRule>,
     pub keybinds: Vec<Keybind>,
 }
 
@@ -94,6 +141,9 @@ impl Default for VexelConfig {
             ],
             wallpaper: None,
             idle_lock_secs: None,
+            desktops: default_desktop_count(),
+            focus_follows_mouse: false,
+            window_rules: Vec::new(),
             keybinds: vec![
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
@@ -231,6 +281,61 @@ impl Default for VexelConfig {
                     action: BindAction::SetTheme("catppuccin-frappe".into()),
                 },
                 Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, ..Default::default() },
+                    key: "Left".into(),
+                    action: BindAction::SwitchDesktopDelta(-1),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, ..Default::default() },
+                    key: "Right".into(),
+                    action: BindAction::SwitchDesktopDelta(1),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, ..Default::default() },
+                    key: "1".into(),
+                    action: BindAction::SwitchDesktop(1),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, ..Default::default() },
+                    key: "2".into(),
+                    action: BindAction::SwitchDesktop(2),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, ..Default::default() },
+                    key: "3".into(),
+                    action: BindAction::SwitchDesktop(3),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, ..Default::default() },
+                    key: "4".into(),
+                    action: BindAction::SwitchDesktop(4),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, shift: true, ..Default::default() },
+                    key: "1".into(),
+                    action: BindAction::MoveWindowToDesktop(1),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, shift: true, ..Default::default() },
+                    key: "2".into(),
+                    action: BindAction::MoveWindowToDesktop(2),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, shift: true, ..Default::default() },
+                    key: "3".into(),
+                    action: BindAction::MoveWindowToDesktop(3),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, shift: true, ..Default::default() },
+                    key: "4".into(),
+                    action: BindAction::MoveWindowToDesktop(4),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, ..Default::default() },
+                    key: "s".into(),
+                    action: BindAction::ToggleSticky,
+                },
+                Keybind {
                     mods: Modifiers { super_key: true, shift: true, ..Default::default() },
                     key: "r".into(),
                     action: BindAction::Reload,
@@ -307,6 +412,63 @@ impl VexelConfig {
                         cfg.ui_scale = Some(scale);
                     }
                 }
+                if let Some(d_node) = children.get("desktops") {
+                    if let Some(n) = d_node.entries().first().and_then(|e| e.value().as_i64()) {
+                        cfg.desktops = (n as u8).clamp(1, 9);
+                    }
+                }
+                if let Some(ffm_node) = children.get("focus-follows-mouse") {
+                    if let Some(b) = ffm_node.entries().first().and_then(|e| e.value().as_bool()) {
+                        cfg.focus_follows_mouse = b;
+                    }
+                }
+            }
+        }
+
+        if let Some(rules_node) = doc.get("window-rules") {
+            if let Some(children) = rules_node.children() {
+                let mut rules = Vec::new();
+                for node in children.nodes() {
+                    if node.name().value() != "rule" {
+                        continue;
+                    }
+                    let mut rule = WindowRule::default();
+                    for entry in node.entries() {
+                        let Some(prop) = entry.name().map(|n| n.value()) else {
+                            continue;
+                        };
+                        match prop {
+                            "app-id" => rule.app_id = entry.value().as_string().map(str::to_string),
+                            "title" => rule.title = entry.value().as_string().map(str::to_string),
+                            "floating" => rule.floating = entry.value().as_bool(),
+                            "center" => rule.center = entry.value().as_bool(),
+                            "sticky" => rule.sticky = entry.value().as_bool(),
+                            "ssd" => rule.ssd = entry.value().as_bool(),
+                            "desktop" => {
+                                rule.desktop = entry
+                                    .value()
+                                    .as_i64()
+                                    .map(|v| (v as u8).clamp(1, 9));
+                            }
+                            "width" => {
+                                rule.width = entry.value().as_i64().map(|v| (v as i32).clamp(160, 7680));
+                            }
+                            "height" => {
+                                rule.height = entry.value().as_i64().map(|v| (v as i32).clamp(120, 4320));
+                            }
+                            "snap" => {
+                                if let Some(z) = entry.value().as_string() {
+                                    rule.snap = parse_snap_zone(z).ok();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if rule.app_id.is_some() || rule.title.is_some() {
+                        rules.push(rule);
+                    }
+                }
+                cfg.window_rules = rules;
             }
         }
 
@@ -389,9 +551,56 @@ impl VexelConfig {
         }
         out.push('\n');
 
-        if let Some(scale) = self.ui_scale {
+        if self.ui_scale.is_some() || self.desktops != default_desktop_count() || self.focus_follows_mouse {
             out.push_str("ui {\n");
-            out.push_str(&format!("    scale {:.2}\n", scale.clamp(0.5, 3.0)));
+            if let Some(scale) = self.ui_scale {
+                out.push_str(&format!("    scale {:.2}\n", scale.clamp(0.5, 3.0)));
+            }
+            if self.desktops != default_desktop_count() {
+                out.push_str(&format!("    desktops {}\n", self.desktops.clamp(1, 9)));
+            }
+            if self.focus_follows_mouse {
+                out.push_str("    focus-follows-mouse true\n");
+            }
+            out.push_str("}\n\n");
+        }
+
+        if !self.window_rules.is_empty() {
+            out.push_str("window-rules {\n");
+            for r in &self.window_rules {
+                out.push_str("    rule");
+                if let Some(ref a) = r.app_id {
+                    out.push_str(&format!(" app-id=\"{}\"", escape_kdl_str(a)));
+                }
+                if let Some(ref t) = r.title {
+                    out.push_str(&format!(" title=\"{}\"", escape_kdl_str(t)));
+                }
+                if let Some(v) = r.floating {
+                    out.push_str(&format!(" floating={v}"));
+                }
+                if let Some(v) = r.center {
+                    out.push_str(&format!(" center={v}"));
+                }
+                if let Some(v) = r.desktop {
+                    out.push_str(&format!(" desktop={}", v.clamp(1, 9)));
+                }
+                if let Some(v) = r.sticky {
+                    out.push_str(&format!(" sticky={v}"));
+                }
+                if let Some(z) = r.snap {
+                    out.push_str(&format!(" snap=\"{}\"", snap_zone_name(z)));
+                }
+                if let Some(w) = r.width {
+                    out.push_str(&format!(" width={w}"));
+                }
+                if let Some(h) = r.height {
+                    out.push_str(&format!(" height={h}"));
+                }
+                if let Some(v) = r.ssd {
+                    out.push_str(&format!(" ssd={v}"));
+                }
+                out.push('\n');
+            }
             out.push_str("}\n\n");
         }
 
@@ -451,27 +660,51 @@ fn escape_kdl_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+fn snap_zone_name(zone: SnapZone) -> &'static str {
+    match zone {
+        SnapZone::Left => "left",
+        SnapZone::Right => "right",
+        SnapZone::Maximize => "maximize",
+        SnapZone::TopLeft => "top-left",
+        SnapZone::TopRight => "top-right",
+        SnapZone::BottomLeft => "bottom-left",
+        SnapZone::BottomRight => "bottom-right",
+    }
+}
+
+fn parse_snap_zone(zone_str: &str) -> Result<SnapZone, ConfigError> {
+    match zone_str.to_ascii_lowercase().as_str() {
+        "left" => Ok(SnapZone::Left),
+        "right" => Ok(SnapZone::Right),
+        "max" | "maximize" => Ok(SnapZone::Maximize),
+        "top-left" | "tl" => Ok(SnapZone::TopLeft),
+        "top-right" | "tr" => Ok(SnapZone::TopRight),
+        "bottom-left" | "bl" => Ok(SnapZone::BottomLeft),
+        "bottom-right" | "br" => Ok(SnapZone::BottomRight),
+        other => Err(ConfigError::Invalid(format!("unknown snap zone \"{other}\""))),
+    }
+}
+
 fn format_action_kdl(action: &BindAction) -> String {
     match action {
         BindAction::Spawn(cmd) => format!("spawn \"{}\"", escape_kdl_str(cmd)),
-        BindAction::Snap(zone) => {
-            let z = match zone {
-                SnapZone::Left => "left",
-                SnapZone::Right => "right",
-                SnapZone::Maximize => "maximize",
-                SnapZone::TopLeft => "top-left",
-                SnapZone::TopRight => "top-right",
-                SnapZone::BottomLeft => "bottom-left",
-                SnapZone::BottomRight => "bottom-right",
-            };
-            format!("snap \"{z}\"")
-        }
+        BindAction::Snap(zone) => format!("snap \"{}\"", snap_zone_name(*zone)),
         BindAction::ToggleMaximize => "toggle-maximize".to_string(),
         BindAction::CloseFocused => "close-focused".to_string(),
         BindAction::ToggleLauncher => "toggle-launcher".to_string(),
         BindAction::ToggleStartMenu => "toggle-start-menu".to_string(),
         BindAction::SetTheme(t) => format!("theme \"{}\"", escape_kdl_str(t)),
         BindAction::SetScale(s) => format!("scale {:.2}", s.clamp(0.5, 3.0)),
+        BindAction::SwitchDesktop(d) => format!("desktop {}", (*d).clamp(1, 9)),
+        BindAction::MoveWindowToDesktop(d) => format!("move-to-desktop {}", (*d).clamp(1, 9)),
+        BindAction::SwitchDesktopDelta(delta) => {
+            if *delta >= 0 {
+                "desktop-next".to_string()
+            } else {
+                "desktop-prev".to_string()
+            }
+        }
+        BindAction::ToggleSticky => "toggle-sticky".to_string(),
         BindAction::Reload => "reload".to_string(),
     }
 }
@@ -509,17 +742,7 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
         }
         "snap" => {
             let zone_str = arg_str().ok_or_else(|| ConfigError::Invalid("snap requires zone".into()))?;
-            let zone = match zone_str.to_ascii_lowercase().as_str() {
-                "left" => SnapZone::Left,
-                "right" => SnapZone::Right,
-                "max" | "maximize" => SnapZone::Maximize,
-                "top-left" | "tl" => SnapZone::TopLeft,
-                "top-right" | "tr" => SnapZone::TopRight,
-                "bottom-left" | "bl" => SnapZone::BottomLeft,
-                "bottom-right" | "br" => SnapZone::BottomRight,
-                other => return Err(ConfigError::Invalid(format!("unknown snap zone \"{other}\""))),
-            };
-            Ok(BindAction::Snap(zone))
+            Ok(BindAction::Snap(parse_snap_zone(&zone_str)?))
         }
         "toggle-maximize" => Ok(BindAction::ToggleMaximize),
         "toggle-launcher" => Ok(BindAction::ToggleLauncher),
@@ -538,6 +761,25 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
                 .ok_or_else(|| ConfigError::Invalid("scale requires numeric factor".into()))?;
             Ok(BindAction::SetScale(val))
         }
+        "desktop" => {
+            let d = node
+                .entries()
+                .first()
+                .and_then(|e| e.value().as_i64())
+                .ok_or_else(|| ConfigError::Invalid("desktop requires number 1..9".into()))?;
+            Ok(BindAction::SwitchDesktop((d as u8).clamp(1, 9)))
+        }
+        "move-to-desktop" => {
+            let d = node
+                .entries()
+                .first()
+                .and_then(|e| e.value().as_i64())
+                .ok_or_else(|| ConfigError::Invalid("move-to-desktop requires number 1..9".into()))?;
+            Ok(BindAction::MoveWindowToDesktop((d as u8).clamp(1, 9)))
+        }
+        "desktop-next" => Ok(BindAction::SwitchDesktopDelta(1)),
+        "desktop-prev" => Ok(BindAction::SwitchDesktopDelta(-1)),
+        "toggle-sticky" => Ok(BindAction::ToggleSticky),
         "reload" => Ok(BindAction::Reload),
         other => Err(ConfigError::Invalid(format!("unknown bind action \"{other}\""))),
     }
@@ -567,6 +809,20 @@ mod tests {
         cfg.wallpaper = Some("/home/ml/Pictures/catppuccin.png".to_string());
         cfg.pinned_apps = vec!["vexel-term".into(), "firefox".into()];
         cfg.idle_lock_secs = Some(300);
+        cfg.desktops = 6;
+        cfg.focus_follows_mouse = true;
+        cfg.window_rules.push(WindowRule {
+            app_id: Some("pavucontrol".into()),
+            title: None,
+            floating: Some(true),
+            center: Some(true),
+            desktop: Some(2),
+            sticky: Some(false),
+            snap: None,
+            width: Some(820),
+            height: Some(540),
+            ssd: Some(true),
+        });
 
         let kdl = cfg.to_kdl_string();
         let parsed = VexelConfig::from_kdl_str(&kdl).expect("serialized KDL must re-parse");
@@ -577,6 +833,11 @@ mod tests {
         assert_eq!(parsed.wallpaper.as_deref(), Some("/home/ml/Pictures/catppuccin.png"));
         assert_eq!(parsed.pinned_apps, vec!["vexel-term", "firefox"]);
         assert_eq!(parsed.idle_lock_secs, Some(300));
+        assert_eq!(parsed.desktops, 6);
+        assert!(parsed.focus_follows_mouse);
+        assert_eq!(parsed.window_rules, cfg.window_rules);
+        assert!(parsed.window_rules[0].matches("org.pulseaudio.pavucontrol", "Volume"));
+        assert!(!parsed.window_rules[0].matches("firefox", "Volume"));
         assert_eq!(parsed.keybinds.len(), cfg.keybinds.len());
     }
 }

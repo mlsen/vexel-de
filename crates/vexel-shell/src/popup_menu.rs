@@ -12,6 +12,8 @@ pub enum PopupMenuAction {
     },
     ToggleWindow(u64),
     MaximizeWindow(u64),
+    ToggleSticky(u64),
+    MoveToDesktop { id: u64, desktop: u8 },
     CloseWindow(u64),
     PinApp {
         name: String,

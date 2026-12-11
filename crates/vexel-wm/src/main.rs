@@ -1,3 +1,4 @@
+mod cursors;
 mod decorations;
 mod drm;
 mod grabs;

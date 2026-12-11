@@ -2078,6 +2078,16 @@ fn describe_action(action: &BindAction) -> String {
         BindAction::ToggleStartMenu => "Startmenü umschalten".into(),
         BindAction::SetTheme(t) => format!("Theme wechseln: {t}"),
         BindAction::SetScale(sc) => format!("Skalierung setzen: {:.0}%", sc * 100.0),
+        BindAction::SwitchDesktop(d) => format!("Zu Desktop {d} wechseln"),
+        BindAction::MoveWindowToDesktop(d) => format!("Fenster auf Desktop {d} verschieben"),
+        BindAction::SwitchDesktopDelta(delta) => {
+            if *delta >= 0 {
+                "Nächster virtueller Desktop".into()
+            } else {
+                "Vorheriger virtueller Desktop".into()
+            }
+        }
+        BindAction::ToggleSticky => "Fenster auf allen Desktops (Sticky)".into(),
         BindAction::Reload => "Konfiguration & Theme neu laden".into(),
     }
 }

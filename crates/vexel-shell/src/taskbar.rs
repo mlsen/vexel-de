@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use vexel_protocol::{Appearance, Theme, WindowInfo};
+use vexel_protocol::{Appearance, DesktopStateInfo, Theme, WindowInfo};
 use vexel_ui::{Canvas, Color, IconPixmap, TextAlign, TextEngine, TextStyle};
 
 use crate::tray::TrayItem;
@@ -33,6 +33,7 @@ impl HitRect {
 pub enum TaskbarHit {
     StartBtn,
     LauncherBtn,
+    DesktopBtn(u8),
     PinnedBtn(usize),
     TaskBtn(u64),
     TelemetryBtn,
@@ -44,6 +45,7 @@ pub enum TaskbarHit {
 pub struct TaskbarState {
     pub theme: Theme,
     pub windows: Vec<WindowInfo>,
+    pub desktop_state: DesktopStateInfo,
     pub pinned_apps: Vec<PinnedAppEntry>,
     pub window_icons: HashMap<String, IconPixmap>,
     pub tray_items: Vec<TrayItem>,
@@ -70,6 +72,11 @@ impl TaskbarState {
         Self {
             theme,
             windows: Vec::new(),
+            desktop_state: DesktopStateInfo {
+                active: 1,
+                count: 4,
+                occupied: Vec::new(),
+            },
             pinned_apps: Vec::new(),
             window_icons: HashMap::new(),
             tray_items: Vec::new(),
@@ -624,6 +631,105 @@ impl TaskbarState {
             );
             self.hit_zones.push((search_rect, TaskbarHit::LauncherBtn));
             cursor_x += search_w + gap;
+        }
+
+        // 2a. Virtual Desktop Switcher Pills (1..=desktop_count)
+        let desk_count = self.desktop_state.count.clamp(1, 9);
+        if desk_count > 1 {
+            let pill_w = (22.0 * s).round() as i32;
+            let pill_gap = (3.0 * s).round() as i32;
+            let total_desk_w = (desk_count as i32) * pill_w + ((desk_count as i32) - 1) * pill_gap;
+            if cursor_x + total_desk_w + 80 < right_boundary {
+                for d in 1..=desk_count {
+                    let rect = HitRect {
+                        x: cursor_x,
+                        y: item_y + 2,
+                        w: pill_w,
+                        h: (item_h - 4).max(16),
+                    };
+                    let is_active = d == self.desktop_state.active;
+                    let is_hovered = self.hovered == Some(TaskbarHit::DesktopBtn(d));
+                    let is_occupied = self.desktop_state.occupied.contains(&d);
+
+                    if is_active {
+                        canvas.fill_rounded_rect(
+                            rect.x as f32,
+                            rect.y as f32,
+                            rect.w as f32,
+                            rect.h as f32,
+                            (4.0 * s).clamp(3.0, 7.0),
+                            accent_soft,
+                        );
+                        canvas.stroke_rounded_rect(
+                            rect.x as f32,
+                            rect.y as f32,
+                            rect.w as f32,
+                            rect.h as f32,
+                            (4.0 * s).clamp(3.0, 7.0),
+                            1.0,
+                            accent,
+                        );
+                    } else if is_hovered {
+                        canvas.fill_rounded_rect(
+                            rect.x as f32,
+                            rect.y as f32,
+                            rect.w as f32,
+                            rect.h as f32,
+                            (4.0 * s).clamp(3.0, 7.0),
+                            hover_col,
+                        );
+                    }
+
+                    let lbl = d.to_string();
+                    text.draw_text(
+                        canvas,
+                        &lbl,
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (small_size * 0.90).max(9.0),
+                            bold: is_active,
+                            color: if is_active {
+                                text_pri
+                            } else if is_occupied {
+                                text_sec
+                            } else {
+                                text_mut
+                            },
+                            align: TextAlign::Center,
+                        },
+                    );
+
+                    if is_occupied && !is_active {
+                        let dot_w = (4.0 * s).round().max(3.0);
+                        let dot_h = (2.0 * s).round().max(2.0);
+                        canvas.fill_rect(
+                            rect.x as f32 + (rect.w as f32 - dot_w) * 0.5,
+                            (rect.y + rect.h) as f32 - dot_h - 1.0,
+                            dot_w,
+                            dot_h,
+                            accent.with_alpha(180),
+                        );
+                    }
+
+                    self.hit_zones.push((rect, TaskbarHit::DesktopBtn(d)));
+                    cursor_x += pill_w + pill_gap;
+                }
+                // Subtle separator after desktop switcher
+                let sep_h = (item_h - (10.0 * s).round() as i32).max(10);
+                canvas.fill_rect(
+                    (cursor_x + (2.0 * s).round() as i32) as f32,
+                    (item_y + (item_h - sep_h) / 2) as f32,
+                    s.max(1.0),
+                    sep_h as f32,
+                    border,
+                );
+                cursor_x += (7.0 * s).round() as i32;
+            }
         }
 
         // 2b. Pinned Quick-Launch Apps (configurable via vexel.kdl `pinned { app "..."; }`)

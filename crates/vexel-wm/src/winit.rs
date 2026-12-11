@@ -28,8 +28,8 @@ use smithay::{
 use tracing::{error, info};
 
 use crate::decorations::{
-    push_alt_tab_overlay, push_monitor_seam, push_snap_preview, push_snap_preview_at,
-    push_wallpaper, push_window_chrome, VexelRenderElement,
+    push_alt_tab_overlay, push_monitor_seam, push_snap_divider, push_snap_preview,
+    push_snap_preview_at, push_wallpaper, push_window_chrome, VexelRenderElement,
 };
 use crate::input::{process_input_event, release_all_pressed_keys};
 use crate::state::VexelState;
@@ -86,12 +86,13 @@ pub fn collect_output_elements(
     }
 
     push_layers_at(&mut elements, renderer, output, Layer::Top, (0, 0).into(), scale);
+    push_snap_divider(&mut elements, state, output, out_origin, scale);
 
     let visible_windows: Vec<_> = state
         .space
         .elements()
         .rev()
-        .filter(|w| !state.window_is_minimized(w))
+        .filter(|w| state.window_is_visible(w))
         .filter_map(|w| state.space.element_location(w).map(|loc| (w.clone(), loc)))
         .collect();
 
@@ -161,12 +162,16 @@ fn collect_nested_canvas_elements(
         push_layers_at(&mut elements, renderer, out, Layer::Top, origin, scale);
     }
 
+    for out in &outputs {
+        push_snap_divider(&mut elements, state, out, (0, 0).into(), scale);
+    }
+
     // 4. All visible windows in global Space coords (can glide seamlessly across monitor seam!)
     let visible_windows: Vec<_> = state
         .space
         .elements()
         .rev()
-        .filter(|w| !state.window_is_minimized(w))
+        .filter(|w| state.window_is_visible(w))
         .filter_map(|w| state.space.element_location(w).map(|loc| (w.clone(), loc)))
         .collect();
 

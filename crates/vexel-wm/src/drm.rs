@@ -41,7 +41,8 @@ use smithay::{
 };
 use tracing::{error, info, warn};
 
-use crate::decorations::{build_cursor_buffer, push_software_cursor, VexelRenderElement};
+use crate::cursors::CursorAtlas;
+use crate::decorations::VexelRenderElement;
 use crate::input::process_input_event;
 use crate::state::VexelState;
 use crate::winit::collect_output_elements;
@@ -462,7 +463,7 @@ pub fn run_drm_backend(
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
     state.spawn_shell_if_enabled();
 
-    let cursor_buf = build_cursor_buffer();
+    let mut cursor_atlas = CursorAtlas::new();
     info!(
         outputs = surfaces.len(),
         wayland_display = %state.socket_name,
@@ -599,20 +600,21 @@ pub fn run_drm_backend(
                 );
             }
 
-            // Software cursor (frontmost!) when pointer is on this output
+            // Dynamic cursor (WM override, client wl_surface, or wp-cursor-shape-v1!) when pointer is on this output
             if out_geo.to_f64().contains(state.pointer_location) {
                 let local_ptr = state.pointer_location - out_geo.loc.to_f64();
-                let mut cursor_elems = Vec::with_capacity(1);
-                push_software_cursor(
+                let mut cursor_elems = Vec::with_capacity(2);
+                cursor_atlas.push_active_cursor(
                     &mut cursor_elems,
                     &mut renderer,
-                    &cursor_buf,
+                    &state.cursor_status,
+                    state.wm_cursor_override,
                     local_ptr,
                     scale,
                     !no_hw_cursors,
                 );
-                if let Some(ce) = cursor_elems.pop() {
-                    elements.insert(0, ce);
+                for (idx, ce) in cursor_elems.into_iter().enumerate() {
+                    elements.insert(idx, ce);
                 }
             }
 

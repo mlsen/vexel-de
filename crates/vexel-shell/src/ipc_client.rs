@@ -4,7 +4,9 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, SnapZone, SystemStats, Theme, WindowInfo};
+use vexel_protocol::{
+    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, SnapZone, SystemStats, Theme, WindowInfo,
+};
 
 fn call_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
     let socket = default_socket_path();
@@ -41,6 +43,25 @@ pub fn get_theme() -> Option<Theme> {
 pub fn get_stats() -> Option<SystemStats> {
     let val = call_ipc(IpcMethod::GetStats).ok()?;
     serde_json::from_value(val).ok()
+}
+
+pub fn get_desktops() -> Option<DesktopStateInfo> {
+    let val = call_ipc(IpcMethod::GetDesktops).ok()?;
+    serde_json::from_value(val).ok()
+}
+
+pub fn switch_desktop(desktop: u8) {
+    let _ = call_ipc(IpcMethod::SwitchDesktop { desktop });
+}
+
+#[allow(dead_code)]
+pub fn move_window_to_desktop(id: u64, desktop: u8) {
+    let _ = call_ipc(IpcMethod::MoveWindowToDesktop { id, desktop });
+}
+
+#[allow(dead_code)]
+pub fn toggle_window_sticky(id: u64) {
+    let _ = call_ipc(IpcMethod::ToggleWindowSticky { id });
 }
 
 pub fn focus_window(id: u64) {
