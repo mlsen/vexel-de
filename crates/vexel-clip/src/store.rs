@@ -267,43 +267,31 @@ impl ClipStore {
     }
 }
 
-/// Reads current Wayland clipboard via `wl-paste` (supports both text and `image/png`).
-pub fn read_live_clipboard() -> Option<LiveClipboard> {
-    let types_out = Command::new("wl-paste").arg("--list-types").output().ok()?;
-    if !types_out.status.success() {
-        return None;
-    }
-    let types_str = String::from_utf8_lossy(&types_out.stdout);
-    let has_png = types_str.lines().any(|l| l.trim() == "image/png");
-    let has_text = types_str
-        .lines()
-        .any(|l| l.trim().starts_with("text/plain") || l.trim() == "UTF8_STRING");
-
-    if has_png && !has_text {
-        let out = Command::new("wl-paste")
-            .args(["--type", "image/png"])
-            .output()
-            .ok()?;
-        if out.status.success() && !out.stdout.is_empty() {
-            return Some(LiveClipboard::Png(out.stdout));
-        }
-    }
-    if has_text {
-        let out = Command::new("wl-paste").arg("--no-newline").output().ok()?;
-        if out.status.success() && !out.stdout.is_empty() {
-            let s = String::from_utf8_lossy(&out.stdout).into_owned();
-            return Some(LiveClipboard::Text(s));
-        }
-    }
-    None
-}
-
-pub enum LiveClipboard {
-    Text(String),
-    Png(Vec<u8>),
-}
-
 pub fn restore_to_clipboard(entry: &ClipEntry) -> bool {
+    // Primary path: ask vexel-wm directly via IPC to set compositor-owned Wayland selection!
+    // Zero helper windows, zero focus-stealing, persists after popup closes!
+    let method = match &entry.content {
+        ClipContent::Text { text } => vexel_protocol::IpcMethod::SetClipboard {
+            text: Some(text.clone()),
+            png_path: None,
+        },
+        ClipContent::Image { path, .. } => vexel_protocol::IpcMethod::SetClipboard {
+            text: None,
+            png_path: Some(path.display().to_string()),
+        },
+    };
+    let sock = vexel_protocol::ipc::default_socket_path();
+    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+        let req = vexel_protocol::IpcRequest::new(1, method);
+        if let Ok(line) = serde_json::to_string(&req) {
+            if writeln!(stream, "{line}").is_ok() {
+                let _ = stream.flush();
+                return true;
+            }
+        }
+    }
+
+    // Fallback when running outside vexel-wm
     match &entry.content {
         ClipContent::Text { text } => {
             let Ok(mut child) = Command::new("wl-copy")

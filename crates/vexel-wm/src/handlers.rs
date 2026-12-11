@@ -27,10 +27,10 @@ use smithay::{
         output::OutputHandler,
         selection::{
             data_device::{
-                set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
-                ServerDndGrabHandler,
+                request_data_device_client_selection, set_data_device_focus, ClientDndGrabHandler,
+                DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
             },
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
         },
         shell::{
             wlr_layer::{
@@ -156,8 +156,105 @@ impl SeatHandler for VexelState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ServerClipboardData {
+    pub bytes: Vec<u8>,
+}
+
 impl SelectionHandler for VexelState {
-    type SelectionUserData = ();
+    type SelectionUserData = ServerClipboardData;
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        seat: Seat<Self>,
+    ) {
+        if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        let Some(src) = source else {
+            return;
+        };
+        let mimes = src.mime_types();
+        let has_png = mimes.iter().any(|m| m == "image/png");
+        let text_mime = mimes
+            .iter()
+            .find(|m| {
+                m.as_str() == "text/plain;charset=utf-8"
+                    || m.as_str() == "UTF8_STRING"
+                    || m.as_str() == "text/plain"
+            })
+            .cloned();
+
+        let (chosen_mime, ingest_flag) = if let Some(tm) = text_mime {
+            (tm, "--ingest-text")
+        } else if has_png {
+            ("image/png".to_string(), "--ingest-png")
+        } else {
+            return;
+        };
+
+        // Open OS pipe to receive clipboard payload without spawning any helper windows!
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return;
+        }
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        if request_data_device_client_selection(&seat, chosen_mime, write_fd).is_err() {
+            return;
+        }
+
+        let clip_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("vexel-clip")))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| std::path::PathBuf::from("vexel-clip"));
+
+        let _ = std::thread::Builder::new()
+            .name("vexel-clip-ingest".into())
+            .spawn(move || {
+                use std::io::{Read, Write};
+                let reader = std::fs::File::from(read_fd);
+                let mut buf = Vec::new();
+                let mut limited = reader.take(8 * 1024 * 1024);
+                if limited.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    if let Ok(mut child) = std::process::Command::new(&clip_bin)
+                        .arg(ingest_flag)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(&buf);
+                        }
+                        let _ = child.wait();
+                    }
+                }
+            });
+    }
+
+    fn send_selection(
+        &mut self,
+        _ty: SelectionTarget,
+        _mime_type: String,
+        fd: std::os::fd::OwnedFd,
+        _seat: Seat<Self>,
+        user_data: &Self::SelectionUserData,
+    ) {
+        let bytes = user_data.bytes.clone();
+        let _ = std::thread::Builder::new()
+            .name("vexel-clip-send".into())
+            .spawn(move || {
+                use std::io::Write;
+                let mut writer = std::fs::File::from(fd);
+                let _ = writer.write_all(&bytes);
+            });
+    }
 }
 
 impl DataDeviceHandler for VexelState {

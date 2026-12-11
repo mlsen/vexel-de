@@ -314,6 +314,45 @@ pub fn save_png_file(path: &Path, png_bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> bool {
+    // Primary path: write to temp PNG & hand directly to vexel-wm server-side clipboard (zero ghost window!)
+    let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let clip_png = PathBuf::from(runtime).join("vexel-shot-clip.png");
+    if fs::write(&clip_png, png_bytes).is_ok() {
+        let sock = default_socket_path();
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let req = IpcRequest::new(
+                3,
+                IpcMethod::SetClipboard {
+                    text: None,
+                    png_path: Some(clip_png.display().to_string()),
+                },
+            );
+            if let Ok(line) = serde_json::to_string(&req) {
+                if writeln!(stream, "{line}").is_ok() {
+                    let _ = stream.flush();
+                    // Also record screenshot directly in vexel-clip history
+                    let clip_bin = env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join("vexel-clip")))
+                        .filter(|p| p.exists())
+                        .unwrap_or_else(|| PathBuf::from("vexel-clip"));
+                    if let Ok(mut child) = Command::new(&clip_bin)
+                        .arg("--ingest-png")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(png_bytes);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
     let Ok(mut child) = Command::new("wl-copy")
         .args(["--type", "image/png"])
         .stdin(Stdio::piped())

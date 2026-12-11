@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 clap.workspace = true
+libc = "0.2"
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

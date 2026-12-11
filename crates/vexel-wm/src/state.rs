@@ -985,21 +985,6 @@ impl VexelState {
         if self.apply_host_theme_sync {
             self.bootstrap_session_daemons();
         }
-        // Start lightweight clipboard history watcher in both nested & DRM sessions
-        let clip_bin = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|dir| dir.join("vexel-clip")))
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| PathBuf::from("vexel-clip"));
-        if Command::new(&clip_bin)
-            .arg("--daemon")
-            .env("WAYLAND_DISPLAY", &self.socket_name)
-            .env_remove("DISPLAY")
-            .spawn()
-            .is_ok()
-        {
-            info!(bin = %clip_bin.display(), "auto-started vexel-clip history daemon");
-        }
         if !self.auto_spawn_shell {
             return;
         }
@@ -1351,6 +1336,40 @@ impl VexelState {
                 self.pending_screenshot = Some(PathBuf::from(&path));
                 self.mark_dirty();
                 IpcResponse::ok(req.id, json!({ "queued": path }))
+            }
+            IpcMethod::SetClipboard { text, png_path } => {
+                use smithay::wayland::selection::data_device::set_data_device_selection;
+                use crate::handlers::ServerClipboardData;
+
+                if let Some(txt) = text {
+                    let bytes = txt.into_bytes();
+                    set_data_device_selection(
+                        &self.display_handle,
+                        &self.seat,
+                        vec![
+                            "text/plain;charset=utf-8".to_string(),
+                            "UTF8_STRING".to_string(),
+                            "text/plain".to_string(),
+                        ],
+                        ServerClipboardData { bytes },
+                    );
+                    IpcResponse::ok(req.id, json!({ "ok": true }))
+                } else if let Some(path) = png_path {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            set_data_device_selection(
+                                &self.display_handle,
+                                &self.seat,
+                                vec!["image/png".to_string()],
+                                ServerClipboardData { bytes },
+                            );
+                            IpcResponse::ok(req.id, json!({ "ok": true }))
+                        }
+                        Err(e) => IpcResponse::err(req.id, -32000, format!("read png failed: {e}")),
+                    }
+                } else {
+                    IpcResponse::err(req.id, -32602, "missing text or png_path")
+                }
             }
             IpcMethod::Reload => match self.reload_config_and_theme() {
                 Ok(()) => IpcResponse::ok(

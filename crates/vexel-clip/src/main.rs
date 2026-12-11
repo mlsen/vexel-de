@@ -1,9 +1,8 @@
 mod store;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::thread;
 use std::time::Duration;
 
 use smithay_client_toolkit::{
@@ -38,9 +37,7 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::store::{
-    read_live_clipboard, restore_to_clipboard, ClipContent, ClipEntry, ClipStore, LiveClipboard,
-};
+use crate::store::{restore_to_clipboard, ClipContent, ClipEntry, ClipStore};
 
 const BTN_LEFT: u32 = 0x110;
 const BUF_SCALE: u32 = 2;
@@ -572,45 +569,20 @@ fn query_wm_theme() -> Option<Theme> {
     resp.result.and_then(|v| serde_json::from_value(v).ok())
 }
 
-fn run_daemon() {
-    info!("vexel-clip daemon running (watching Wayland clipboard)");
-    let mut last_hash: u64 = 0;
-    loop {
-        if let Some(live) = read_live_clipboard() {
-            let mut store = ClipStore::load();
-            let changed = match live {
-                LiveClipboard::Text(t) => {
-                    use std::collections::hash_map::DefaultHasher;
-                    use std::hash::{Hash, Hasher};
-                    let mut h = DefaultHasher::new();
-                    t.hash(&mut h);
-                    let cur = h.finish();
-                    if cur != last_hash {
-                        last_hash = cur;
-                        store.push_text(t)
-                    } else {
-                        false
-                    }
-                }
-                LiveClipboard::Png(bytes) => {
-                    use std::collections::hash_map::DefaultHasher;
-                    use std::hash::{Hash, Hasher};
-                    let mut h = DefaultHasher::new();
-                    bytes.hash(&mut h);
-                    let cur = h.finish();
-                    if cur != last_hash {
-                        last_hash = cur;
-                        store.push_png(&bytes)
-                    } else {
-                        false
-                    }
-                }
-            };
-            if changed {
-                store.save();
-            }
-        }
-        thread::sleep(Duration::from_millis(450));
+fn ingest_from_stdin(is_png: bool) {
+    let mut buf = Vec::new();
+    if std::io::stdin().read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return;
+    }
+    let mut store = ClipStore::load();
+    let changed = if is_png {
+        store.push_png(&buf)
+    } else {
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        store.push_text(text)
+    };
+    if changed {
+        store.save();
     }
 }
 
@@ -807,22 +779,16 @@ fn main() {
         )
         .init();
 
-    if std::env::args().any(|a| a == "--daemon") {
-        run_daemon();
+    if std::env::args().any(|a| a == "--ingest-text") {
+        ingest_from_stdin(false);
+        return;
+    }
+    if std::env::args().any(|a| a == "--ingest-png") {
+        ingest_from_stdin(true);
         return;
     }
 
-    // Snapshot live clipboard immediately on open so even brand-new copies appear right away
-    let mut store = ClipStore::load();
-    if let Some(live) = read_live_clipboard() {
-        let changed = match live {
-            LiveClipboard::Text(t) => store.push_text(t),
-            LiveClipboard::Png(b) => store.push_png(&b),
-        };
-        if changed {
-            store.save();
-        }
-    }
+    let store = ClipStore::load();
 
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,

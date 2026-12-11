@@ -86,6 +86,7 @@ pub enum IpcMethod {
     SnapFocused { zone: SnapZone },
     Spawn { command: String },
     CaptureScreen { path: String },
+    SetClipboard { text: Option<String>, png_path: Option<String> },
     Reload,
 }
 

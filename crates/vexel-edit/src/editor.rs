@@ -616,6 +616,39 @@ impl EditorBuffer {
 }
 
 pub fn copy_to_wayland_clipboard(text: &str) {
+    let sock = vexel_protocol::ipc::default_socket_path();
+    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+        let req = vexel_protocol::IpcRequest::new(
+            2,
+            vexel_protocol::IpcMethod::SetClipboard {
+                text: Some(text.to_string()),
+                png_path: None,
+            },
+        );
+        if let Ok(line) = serde_json::to_string(&req) {
+            if writeln!(stream, "{line}").is_ok() {
+                let _ = stream.flush();
+                // Also ingest into vexel-clip history
+                let clip_bin = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("vexel-clip")))
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| PathBuf::from("vexel-clip"));
+                if let Ok(mut child) = Command::new(&clip_bin)
+                    .arg("--ingest-text")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                }
+                return;
+            }
+        }
+    }
     if let Ok(mut child) = Command::new("wl-copy")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
