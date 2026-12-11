@@ -27,6 +27,9 @@ keybinds {
     bind "Super+i" { spawn "vexel-settings"; }
     bind "Alt+i" { spawn "vexel-settings"; }
     bind "Super+l" { spawn "vexel-lock"; }
+    bind "Super+Shift+s" { spawn "vexel-shot"; }
+    bind "Alt+Shift+s" { spawn "vexel-shot"; }
+    bind "Print" { spawn "vexel-shot"; }
     bind "Ctrl+Shift+Escape" { spawn "vexel-taskmgr"; }
     bind "Super+Escape" { spawn "vexel-taskmgr"; }
 

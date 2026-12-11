@@ -1,11 +1,14 @@
+use std::path::Path;
 use std::time::Duration;
 
 use smithay::{
     backend::{
+        allocator::Fourcc,
         renderer::{
             damage::OutputDamageTracker,
             element::AsRenderElements,
-            gles::GlesRenderer,
+            gles::{GlesRenderbuffer, GlesRenderer, GlesTarget},
+            Bind, ExportMem, Offscreen,
         },
         winit::{self, WinitEvent},
     },
@@ -344,6 +347,8 @@ pub fn run_winit_backend(
                         clear_color,
                     ) {
                         error!(error = ?err, "render_output failed");
+                    } else if let Some(shot_path) = state.pending_screenshot.take() {
+                        save_raw_framebuffer(renderer, &framebuffer, size, true, &shot_path);
                     }
                 }
                 Err(err) => {
@@ -378,4 +383,94 @@ pub fn run_winit_backend(
     }
 
     Ok(())
+}
+
+/// Dumps a rendered GLES framebuffer to a lightweight raw RGBA file (`VXSH` magic + u32 w + u32 h + RGBA8)
+/// atomically via `.tmp` -> rename. Takes < 2ms with zero PNG compression overhead in the compositor.
+pub fn save_raw_framebuffer(
+    renderer: &mut GlesRenderer,
+    framebuffer: &GlesTarget<'_>,
+    size: Size<i32, smithay::utils::Physical>,
+    flip_y: bool,
+    path: &Path,
+) {
+    let w = size.w.max(1) as usize;
+    let h = size.h.max(1) as usize;
+    let region = Rectangle::from_size((size.w, size.h).into());
+    let mapping = match renderer.copy_framebuffer(framebuffer, region, Fourcc::Abgr8888) {
+        Ok(m) => m,
+        Err(err) => {
+            error!(error = ?err, "screenshot copy_framebuffer failed");
+            return;
+        }
+    };
+    let pixels = match renderer.map_texture(&mapping) {
+        Ok(p) => p,
+        Err(err) => {
+            error!(error = ?err, "screenshot map_texture failed");
+            return;
+        }
+    };
+
+    let row_bytes = w * 4;
+    if pixels.len() < row_bytes * h {
+        error!(got = pixels.len(), want = row_bytes * h, "screenshot buffer too short");
+        return;
+    }
+
+    let mut out = Vec::with_capacity(12 + row_bytes * h);
+    out.extend_from_slice(b"VXSH");
+    out.extend_from_slice(&(w as u32).to_le_bytes());
+    out.extend_from_slice(&(h as u32).to_le_bytes());
+    if flip_y {
+        for y in (0..h).rev() {
+            let off = y * row_bytes;
+            out.extend_from_slice(&pixels[off..off + row_bytes]);
+        }
+    } else {
+        out.extend_from_slice(&pixels[..row_bytes * h]);
+    }
+
+    let tmp = path.with_extension("rgba.tmp");
+    if let Err(err) = std::fs::write(&tmp, &out) {
+        error!(error = %err, path = %tmp.display(), "failed to write screenshot temp file");
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        error!(error = %err, path = %path.display(), "failed to finalize screenshot file");
+    } else {
+        info!(path = %path.display(), width = w, height = h, "captured screen frame");
+    }
+}
+
+/// Renders an output's elements to an offscreen GLES renderbuffer and saves a raw RGBA frame (DRM/KMS).
+pub fn capture_offscreen_elements(
+    renderer: &mut GlesRenderer,
+    size: Size<i32, smithay::utils::Physical>,
+    scale: Scale<f64>,
+    elements: &[VexelRenderElement],
+    clear_color: [f32; 4],
+    path: &Path,
+) {
+    let mut rbuf: GlesRenderbuffer =
+        match Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, (size.w, size.h).into()) {
+            Ok(b) => b,
+            Err(err) => {
+                error!(error = ?err, "offscreen screenshot buffer creation failed");
+                return;
+            }
+        };
+    let mut fb = match renderer.bind(&mut rbuf) {
+        Ok(fb) => fb,
+        Err(err) => {
+            error!(error = ?err, "offscreen screenshot bind failed");
+            return;
+        }
+    };
+    let mut tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
+    if let Err(err) = tracker.render_output(renderer, &mut fb, 0, elements, clear_color) {
+        error!(error = ?err, "offscreen screenshot render failed");
+        return;
+    }
+    save_raw_framebuffer(renderer, &fb, size, false, path);
 }

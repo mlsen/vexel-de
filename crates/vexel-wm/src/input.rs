@@ -52,6 +52,7 @@ fn key_name_to_sym(name: &str) -> Option<u32> {
         "space" => Some(keysyms::KEY_space),
         "tab" => Some(keysyms::KEY_Tab),
         "escape" | "esc" => Some(keysyms::KEY_Escape),
+        "print" | "sys_req" => Some(keysyms::KEY_Print),
         "f1" => Some(keysyms::KEY_F1),
         "f2" => Some(keysyms::KEY_F2),
         "f3" => Some(keysyms::KEY_F3),

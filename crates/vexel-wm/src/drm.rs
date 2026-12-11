@@ -532,6 +532,17 @@ pub fn run_drm_backend(
             let scale = Scale::from(s.output.current_scale().fractional_scale());
             let mut elements = collect_output_elements(&mut renderer, state, &s.output);
 
+            if let Some(shot_path) = state.pending_screenshot.take() {
+                crate::winit::capture_offscreen_elements(
+                    &mut renderer,
+                    s.phys_size,
+                    scale,
+                    &elements,
+                    clear_color,
+                    &shot_path,
+                );
+            }
+
             // Software cursor (frontmost!) when pointer is on this output
             if out_geo.to_f64().contains(state.pointer_location) {
                 let local_ptr = state.pointer_location - out_geo.loc.to_f64();

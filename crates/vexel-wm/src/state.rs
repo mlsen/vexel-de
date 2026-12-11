@@ -136,6 +136,8 @@ pub struct VexelState {
     pub window_meta: HashMap<u32, WindowMeta>,
     /// Incremented whenever input, Wayland commits, or WM state mutates visual output.
     pub damage_generation: u64,
+    /// When set via `CaptureScreen` IPC, next rendered frame writes a raw RGBA dump to this path.
+    pub pending_screenshot: Option<PathBuf>,
 }
 
 impl VexelState {
@@ -208,6 +210,7 @@ impl VexelState {
             cascade_step: 0,
             window_meta: HashMap::new(),
             damage_generation: 1,
+            pending_screenshot: None,
         }
     }
 
@@ -1164,6 +1167,11 @@ impl VexelState {
             IpcMethod::Spawn { command } => {
                 self.spawn_command(&command);
                 IpcResponse::ok(req.id, json!({ "spawned": command }))
+            }
+            IpcMethod::CaptureScreen { path } => {
+                self.pending_screenshot = Some(PathBuf::from(&path));
+                self.mark_dirty();
+                IpcResponse::ok(req.id, json!({ "queued": path }))
             }
             IpcMethod::Reload => match self.reload_config_and_theme() {
                 Ok(()) => IpcResponse::ok(

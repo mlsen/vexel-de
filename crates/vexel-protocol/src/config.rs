@@ -118,6 +118,21 @@ impl Default for VexelConfig {
                     action: BindAction::Spawn("vexel-lock".into()),
                 },
                 Keybind {
+                    mods: Modifiers { super_key: true, shift: true, ..Default::default() },
+                    key: "s".into(),
+                    action: BindAction::Spawn("vexel-shot".into()),
+                },
+                Keybind {
+                    mods: Modifiers { alt: true, shift: true, ..Default::default() },
+                    key: "s".into(),
+                    action: BindAction::Spawn("vexel-shot".into()),
+                },
+                Keybind {
+                    mods: Modifiers::default(),
+                    key: "Print".into(),
+                    action: BindAction::Spawn("vexel-shot".into()),
+                },
+                Keybind {
                     mods: Modifiers { ctrl: true, shift: true, ..Default::default() },
                     key: "Escape".into(),
                     action: BindAction::Spawn("vexel-taskmgr".into()),

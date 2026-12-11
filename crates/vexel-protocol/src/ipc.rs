@@ -85,6 +85,7 @@ pub enum IpcMethod {
     SetOutputScale { name: String, scale: f32 },
     SnapFocused { zone: SnapZone },
     Spawn { command: String },
+    CaptureScreen { path: String },
     Reload,
 }
 
