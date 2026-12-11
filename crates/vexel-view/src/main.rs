@@ -136,7 +136,7 @@ impl ViewApp {
         let sx = avail_w / img.width.max(1) as f64;
         let sy = avail_h / img.height.max(1) as f64;
         // Never upscale tiny icons above 1.0x on initial fit; shrink huge photos cleanly
-        let z = sx.min(sy).min(1.0).max(0.05);
+        let z = sx.min(sy).clamp(0.05, 1.0);
         self.zoom = z;
         self.pan_x = (vw - img.width as f64 * z) * 0.5;
         self.pan_y = (vh - img.height as f64 * z) * 0.5;

@@ -560,8 +560,8 @@ impl EditRenderer {
 
             // Draw characters via pre-cached GlyphAtlas!
             let end_c = (buf.scroll_col + self.visible_cols).min(chars.len());
-            for doc_c in buf.scroll_col..end_c {
-                let ch = chars[doc_c];
+            for (rel_c, &ch) in chars[buf.scroll_col..end_c].iter().enumerate() {
+                let doc_c = buf.scroll_col + rel_c;
                 if ch == ' ' || ch == '\t' {
                     continue;
                 }

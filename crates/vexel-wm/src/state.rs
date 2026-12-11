@@ -2037,7 +2037,7 @@ impl VexelState {
 
             self.apply_window_rules_if_needed(&window);
 
-            let _ = with_states(surface, |states| {
+            with_states(surface, |states| {
                 let _guard = states.cached_state.get::<SurfaceCachedState>();
             });
 
@@ -2092,4 +2092,130 @@ pub fn parse_hex_rgba(hex: &str) -> Option<[f32; 4]> {
 
 pub fn new_client_state() -> Arc<ClientState> {
     Arc::new(ClientState::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::backend::renderer::element::{solid::SolidColorRenderElement, Element, Kind};
+    use smithay::output::{Mode as OutputMode, PhysicalProperties, Subpixel};
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::utils::{Scale, Transform};
+
+    fn make_test_state() -> (EventLoop<'static, VexelState>, Display<VexelState>, VexelState) {
+        let event_loop: EventLoop<'static, VexelState> = EventLoop::try_new().unwrap();
+        let mut display: Display<VexelState> = Display::new().unwrap();
+        let themes_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes");
+        let theme = Theme::from_file(themes_dir.join("slate-carbon.toml")).unwrap();
+        let config = VexelConfig::default();
+
+        let mut state = VexelState::new(
+            &mut display,
+            event_loop.handle(),
+            event_loop.get_signal(),
+            None,
+            config,
+            themes_dir,
+            theme,
+            "wayland-vexel-test".into(),
+            false,
+            false,
+        );
+
+        let output = Output::new(
+            "TEST-1".into(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "VEXEL".into(),
+                model: "Test".into(),
+            },
+        );
+        let mode = OutputMode {
+            size: (2560, 1440).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(smithay::output::Scale::Fractional(1.0)),
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        state.outputs.push(output);
+        state.relayout_outputs();
+        (event_loop, display, state)
+    }
+
+    #[test]
+    fn chrome_solid_buffers_preserve_ids_and_commit_counter_for_partial_damage() {
+        let mut chrome = WindowChromeBuffers::default();
+        let scale = Scale::from(1.0);
+        let size = Size::from((800, 2));
+        let col = [0.3f32, 0.55, 0.96, 1.0];
+
+        chrome.borders[0].update(size, col);
+        let e1 = SolidColorRenderElement::from_buffer(&chrome.borders[0], (10, 20), scale, col[3], Kind::Unspecified);
+
+        // Unchanged second frame MUST keep exact same Id and CommitCounter (zero damage!)
+        chrome.borders[0].update(size, col);
+        let e2 = SolidColorRenderElement::from_buffer(&chrome.borders[0], (10, 20), scale, col[3], Kind::Unspecified);
+        assert_eq!(e1.id(), e2.id());
+        assert_eq!(e1.current_commit(), e2.current_commit());
+
+        // Changing size MUST keep the same Id but increment CommitCounter
+        chrome.borders[0].update((900, 2), col);
+        let e3 = SolidColorRenderElement::from_buffer(&chrome.borders[0], (10, 20), scale, col[3], Kind::Unspecified);
+        assert_eq!(e1.id(), e3.id());
+        assert_ne!(e1.current_commit(), e3.current_commit());
+    }
+
+    #[test]
+    fn virtual_desktops_snap_ratios_and_ipc_work_end_to_end() {
+        let (_ev, _disp, mut state) = make_test_state();
+        let out = state.primary_output().unwrap();
+
+        // Virtual desktop IPC & wraparound
+        assert_eq!(state.desktop_state_info().active, 1);
+        let resp = state.handle_ipc_request(IpcRequest::new(1, IpcMethod::SwitchDesktop { desktop: 3 }));
+        assert!(resp.error.is_none());
+        assert_eq!(state.active_desktop, 3);
+        state.switch_desktop_delta(2); // 3 -> 1 on 4 desktops
+        assert_eq!(state.active_desktop, 1);
+        state.switch_desktop_delta(-1); // 1 -> 4
+        assert_eq!(state.active_desktop, 4);
+
+        // Snap-group split ratio clamping & geometry calculation
+        let left_default = state.snap_zone_outer_rect_for(Some(&out), SnapZone::Left);
+        let right_default = state.snap_zone_outer_rect_for(Some(&out), SnapZone::Right);
+        assert_eq!(left_default.size.w, 1280);
+        assert_eq!(right_default.size.w, 1280);
+        assert_eq!(left_default.loc.x + left_default.size.w, right_default.loc.x);
+
+        state.set_snap_split_ratio("TEST-1", 0.35);
+        let left_35 = state.snap_zone_outer_rect_for(Some(&out), SnapZone::Left);
+        let right_35 = state.snap_zone_outer_rect_for(Some(&out), SnapZone::Right);
+        assert_eq!(left_35.size.w + right_35.size.w, 2560);
+        assert!((left_35.size.w - 896).abs() <= 1);
+
+        // Out-of-bounds ratio gets clamped to 0.25..=0.75
+        state.set_snap_split_ratio("TEST-1", 0.05);
+        assert!((state.snap_split_ratio_for(Some(&out)) - 0.25).abs() < 1e-4);
+
+        // IPC Ping & invalid scale rejection
+        let ping = state.handle_ipc_request(IpcRequest::new(2, IpcMethod::Ping));
+        assert!(ping.error.is_none());
+        let bad_scale = state.handle_ipc_request(IpcRequest::new(3, IpcMethod::SetScale { scale: 9.0 }));
+        assert!(bad_scale.error.is_some());
+    }
+
+    #[test]
+    fn parses_hex_colors_cleanly() {
+        let c = parse_hex_rgba("#4c8bf5").unwrap();
+        assert!((c[0] - 76.0 / 255.0).abs() < 1e-4);
+        assert!((c[1] - 139.0 / 255.0).abs() < 1e-4);
+        assert!((c[2] - 245.0 / 255.0).abs() < 1e-4);
+        assert!((c[3] - 1.0).abs() < 1e-4);
+        assert!(parse_hex_rgba("bad").is_none());
+    }
 }

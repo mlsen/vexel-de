@@ -313,14 +313,14 @@ vexel-de/
 
 ---
 
-## 11. Entwicklungs-Roadmap
+## 11. Entwicklungs-Roadmap & Umsetzungsstand
 
-| Meilenstein | Ziel | Ergebnis |
+| Meilenstein | Ziel | Status & Ergebnis |
 |---|---|---|
-| **M0 — Design & Architektur** *(aktuell)* | UI-Design, Token-/Scaling-System & Architektur festzurren | Interaktiver HTML/CSS-Prototyp + `ARCHITECTURE.md` |
-| **M1a — Minimaler Stacking-Compositor (Nested) + Flake** | Cargo-Workspace, `flake.nix` (`devShell`), `vexel-wm` auf `smithay` (winit-Backend auf X11/Wayland) | Fenster öffnen, verschieben, Kanten-Resize, Z-Order, Hybrid SSD/CSD, 50/50-Snap + Preview |
-| **M1b — DRM/KMS, VM-Workflow & Multi-Output** | `nix run .#vm` (QEMU/NixOS + `virtio-gpu` + Software-Fallback) & Bare-Metal-Output-Abstraktion | DRM/KMS-Backend, Multi-Monitor-Koordinaten, Fractional Scaling, VRR-Basis |
-| **M2 — `vexel-ui`, Shell, Taskbar & Launcher** | Gemeinsame `vexel-ui`-Basis + `vexel-shell` (`wl_shm`) + `foreign-toplevel`/IPC | Multi-Monitor-Taskbar (`per-monitor` Fenster), `Super`-Tap Startmenü, `Super+Space` Quick Launcher, Alt+Tab-Switcher, Uhr, Show-Desktop, Clipboard-Persistenz |
-| **M3 — System-Integration & Themes** | SNI-System-Tray, Notifications/OSD, Quick Settings (`zbus`), `vexel-theme-sync` (inkl. NixOS-Mode) | Echte Tray-Icons, Hot-Reload der 3 Themes inkl. GTK/Qt/Portal-Sync, PipeWire/Wi-Fi/Akku |
-| **M4 — Daily-Driver-Session & NixOS-Module** | `vexel-lock`, `vexel-polkit`, `vexel-portal`, `xwayland-satellite`, `nixosModules`/`homeManagerModules` | Vollständige Login-Session (TTY / greetd / SDDM / NixOS) unter ~50 MiB PSS |
-| **M5 — Native High-Performance Core-Apps** | `vexel-files`, `vexel-term`, `vexel-taskmgr` auf Basis von `vexel-ui` | Eigenes, blitzschnelles App-Trio im 100 % einheitlichen VEXEL-Design |
+| **M0 — Design & Architektur** | UI-Design, Token-/Scaling-System & Architektur festzurren | ✅ Interaktiver HTML/CSS-Prototyp + `ARCHITECTURE.md` |
+| **M1a — Stacking-Compositor (Nested) + Flake** | Cargo-Workspace, `flake.nix` (`devShell`), `vexel-wm` auf `smithay` | ✅ Fenster, Kanten-Resize, Z-Order, Hybrid SSD/CSD, Aero-Snap + Preview, Snap-Group-Divider |
+| **M1b — DRM/KMS, VM-Workflow & Multi-Output** | `nix run .#vm` (QEMU/KVM + `virtio-vga-gl` VirGL + `virtio-tablet-pci`) | ✅ DRM/KMS, `udev`-Hotplug, VBlank-Pacing, Partial-Damage-Caches, Multi-Monitor, Fractional Scaling |
+| **M2 — `vexel-ui`, Shell, Taskbar & Launcher** | `vexel-ui` + `vexel-shell` (`wl_shm`) + IPC + Virtuelle Desktops | ✅ Multi-Monitor-Taskbar, Desktops 1–9, `Super`-Tap Startmenü, Quick Launcher, Alt+Tab, Dynamische Cursor (`wp-cursor-shape-v1`), Window-Rules |
+| **M3 — System-Integration & Themes** | SNI-Tray, Notifications/OSD, Quick Settings, Theme-Sync | ✅ SNI-Tray + DBusMenu, Media-/Brightness-OSD, 7 Themes (inkl. Frosted-Fluent-Blur & Catppuccin), GTK/Qt/Portal-Sync |
+| **M4 — Daily-Driver-Session & NixOS-Module** | `vexel-lock`, `vexel-polkit`, `vexel-clip`, `vexel-shot`, `nixosModules` | ✅ `ext-session-lock-v1`, `zwp-idle-inhibit-manager-v1`, PAM-Lockscreen, Polkit, XWayland, NixOS & Home-Manager Module |
+| **M5 — Native High-Performance Core-Apps** | `vexel-files`, `vexel-term`, `vexel-edit`, `vexel-taskmgr`, `vexel-view`, `vexel-settings` | ✅ Komplette native App-Suite (Dual-Pane, SMB/NFS, Thumbnails, Archive, Split-Panes, Git-Diff-Gutter, Projektsuche) mit `Xrgb8888`-Occlusion-Culling |

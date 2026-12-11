@@ -225,7 +225,12 @@ fn load_custom_wallpaper_canvas(path: &str, w: u32, h: u32) -> Option<Canvas> {
     let dst = canvas.as_rgba_bytes_mut();
     let src = resized.as_raw();
     let len = dst.len().min(src.len()) & !3;
-    for (s, d) in src[..len].chunks_exact(4).zip(dst[..len].chunks_exact_mut(4)) {
+    for (s, d) in src[..len]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst[..len].as_chunks_mut::<4>().0.iter_mut())
+    {
         // Opaque wallpaper bytes (premultiplied == straight when alpha = 255)
         d[0] = s[0];
         d[1] = s[1];
@@ -375,6 +380,7 @@ fn app_badge_label(app_id: &str, title: &str) -> String {
 
 /// Push SSD titlebar (full 2x HiDPI cached Mockup chrome!), focus border, and soft drop shadow
 /// in **front-to-back** order.
+#[allow(clippy::too_many_arguments)]
 pub fn push_window_chrome(
     out: &mut Vec<VexelRenderElement>,
     renderer: &mut GlesRenderer,

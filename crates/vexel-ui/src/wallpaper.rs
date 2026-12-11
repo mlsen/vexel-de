@@ -40,6 +40,16 @@ struct RadialGlow {
     alpha: f32,
 }
 
+type WallpaperSpec = (
+    [f32; 3],
+    [f32; 3],
+    [f32; 3],
+    f32,
+    Vec<RadialGlow>,
+    Option<i32>,
+    [f32; 4],
+);
+
 /// Procedurally renders the exact VEXEL Mockup desktop wallpaper (multi-stop gradient,
 /// soft radial aurora glows, and subtle precision dot-grid) directly into a `Canvas`.
 /// Runs once per theme/resolution change and is cached as a GPU texture in `vexel-wm`.
@@ -56,15 +66,7 @@ pub fn render_theme_wallpaper(
     let mut canvas = Canvas::new(w, h)?;
 
     let preset = WallpaperPreset::from_theme_id(theme_id);
-    let (c0, c1, c2, angle_deg, glows, dot_step, dot_rgba): (
-        [f32; 3],
-        [f32; 3],
-        [f32; 3],
-        f32,
-        Vec<RadialGlow>,
-        Option<i32>,
-        [f32; 4],
-    ) = match preset {
+    let (c0, c1, c2, angle_deg, glows, dot_step, dot_rgba): WallpaperSpec = match preset {
         WallpaperPreset::SlateCarbon => (
             [13.0, 16.0, 22.0], // #0d1016
             [18.0, 23.0, 34.0], // #121722

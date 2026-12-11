@@ -79,6 +79,7 @@ struct OutputTaskbar {
     height: u32,
     configured: bool,
     dirty: bool,
+    canvas: Option<Canvas>,
     taskbar: TaskbarState,
 }
 
@@ -254,6 +255,7 @@ impl ShellApp {
             height: bar_h,
             configured: false,
             dirty: true,
+            canvas: None,
             taskbar: tb,
         });
         self.apply_window_filters();
@@ -1094,9 +1096,17 @@ impl ShellApp {
             return;
         };
 
-        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+        let need_new = bar
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
+            bar.canvas = Canvas::new(phys_w, phys_h);
+        }
+        if let Some(ref mut canvas) = bar.canvas {
             bar.taskbar
-                .render(&mut canvas, &mut self.text_engine, buf_scale as f32);
+                .render(canvas, &mut self.text_engine, buf_scale as f32);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 

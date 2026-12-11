@@ -282,10 +282,10 @@ pub fn encode_cropped_png(
     // Un-premultiply RGBA for clean PNG output
     let premul = canvas.as_rgba_bytes();
     let mut straight = vec![0u8; premul.len()];
-    for (s, d) in premul.chunks_exact(4).zip(straight.chunks_exact_mut(4)) {
+    for (s, d) in premul.as_chunks::<4>().0.iter().zip(straight.as_chunks_mut::<4>().0.iter_mut()) {
         let a = s[3];
         if a == 255 || a == 0 {
-            d.copy_from_slice(s);
+            *d = *s;
         } else {
             let af = a as f32 / 255.0;
             d[0] = ((s[0] as f32 / af).round()).min(255.0) as u8;

@@ -204,6 +204,7 @@ impl NotificationStore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
         id: u32,

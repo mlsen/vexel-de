@@ -172,7 +172,7 @@ impl OverlayState {
                 }
             }
             if !q.is_empty() {
-                results.sort_by(|a, b| b.0.cmp(&a.0));
+                results.sort_by_key(|a| std::cmp::Reverse(a.0));
             }
             self.items = results.into_iter().take(8).map(|(_, i)| i).collect();
             self.selected = self.selected.min(self.items.len().saturating_sub(1));
@@ -286,7 +286,7 @@ impl OverlayState {
         }
 
         if !q.is_empty() {
-            results.sort_by(|a, b| b.0.cmp(&a.0));
+            results.sort_by_key(|a| std::cmp::Reverse(a.0));
         }
         self.items = results.into_iter().take(7).map(|(_, i)| i).collect();
         self.selected = self.selected.min(self.items.len().saturating_sub(1));

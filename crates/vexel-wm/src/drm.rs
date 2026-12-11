@@ -153,7 +153,7 @@ fn recommend_output_scale(
     // Auto-DPI scaling for real physical monitors with EDID dimensions:
     // e.g. 28" 3840x2560 (164 DPI) -> 1.5x, 27" 2560x1440 (109 DPI) -> 1.0x, 14" 2880x1800 -> 2.25x
     if let Some(d) = dpi {
-        if d >= 70.0 && d <= 400.0 {
+        if (70.0..=400.0).contains(&d) {
             let snapped = ((d / 108.0) * 4.0).round() / 4.0;
             return (snapped.clamp(1.0, 2.5), Some(d));
         }

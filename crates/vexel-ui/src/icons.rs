@@ -71,7 +71,9 @@ impl IconPixmap {
             return 0.0;
         }
         let sum: u64 = self.rgba[..pixels * 4]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| px[3] as u64)
             .sum();
         (sum as f64 / (pixels as f64 * 255.0)) as f32
@@ -96,14 +98,14 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Option<IconPixmap> {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((w * h * 4) as usize);
-            for px in raw.chunks_exact(3) {
+            for px in raw.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity((w * h * 4) as usize);
-            for px in raw.chunks_exact(2) {
+            for px in raw.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             out
@@ -166,7 +168,7 @@ pub fn decode_svg_bytes(
     // Convert premultiplied RGBA -> straight RGBA
     let premul = pixmap.data();
     let mut rgba = Vec::with_capacity(premul.len());
-    for px in premul.chunks_exact(4) {
+    for px in premul.as_chunks::<4>().0 {
         let a = px[3];
         if a == 0 {
             rgba.extend_from_slice(&[0, 0, 0, 0]);
@@ -203,9 +205,7 @@ pub fn load_icon_file(
 
     let raw = if ext == "svg" || ext == "svgz" {
         decode_svg_bytes(&bytes, target_px, symbolic_tint)?
-    } else if ext == "png" {
-        decode_png_bytes(&bytes)?
-    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    } else if ext == "png" || bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         decode_png_bytes(&bytes)?
     } else if bytes.windows(4).take(128).any(|w| w == b"<svg") {
         decode_svg_bytes(&bytes, target_px, symbolic_tint)?

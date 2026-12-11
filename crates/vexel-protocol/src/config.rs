@@ -801,16 +801,18 @@ mod tests {
 
     #[test]
     fn kdl_serialization_roundtrips_cleanly() {
-        let mut cfg = VexelConfig::default();
-        cfg.theme = "frosted-fluent".to_string();
-        cfg.ui_scale = Some(1.5);
+        let mut cfg = VexelConfig {
+            theme: "frosted-fluent".to_string(),
+            ui_scale: Some(1.5),
+            wallpaper: Some("/home/ml/Pictures/catppuccin.png".to_string()),
+            pinned_apps: vec!["vexel-term".into(), "firefox".into()],
+            idle_lock_secs: Some(300),
+            desktops: 6,
+            focus_follows_mouse: true,
+            ..Default::default()
+        };
         cfg.output_scales.insert("HDMIA-1".to_string(), 1.75);
         cfg.output_scales.insert("DisplayPort-1".to_string(), 1.0);
-        cfg.wallpaper = Some("/home/ml/Pictures/catppuccin.png".to_string());
-        cfg.pinned_apps = vec!["vexel-term".into(), "firefox".into()];
-        cfg.idle_lock_secs = Some(300);
-        cfg.desktops = 6;
-        cfg.focus_follows_mouse = true;
         cfg.window_rules.push(WindowRule {
             app_id: Some("pavucontrol".into()),
             title: None,

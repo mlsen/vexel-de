@@ -1038,8 +1038,6 @@ impl TaskMgrRenderer {
                 n
             } else if n <= 8 {
                 4
-            } else if n <= 16 {
-                8
             } else {
                 8
             };

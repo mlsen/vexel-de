@@ -345,9 +345,7 @@ impl EditorBuffer {
         }
         let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
         let mut c = self.col.min(line.len().saturating_sub(1));
-        if c > 0 {
-            c -= 1;
-        }
+        c = c.saturating_sub(1);
         while c > 0 && line[c].is_whitespace() {
             c -= 1;
         }

@@ -353,11 +353,11 @@ impl TerminalGrid {
             end += 1;
         }
         let token: String = chars[start..end].iter().collect();
-        let trimmed = token.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ']' | '}'));
-        if trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("file://") {
-            if trimmed.len() > 8 {
-                return Some(trimmed.to_string());
-            }
+        let trimmed = token.trim_end_matches(['.', ',', ';', ':', '!', '?', ']', '}']);
+        if (trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("file://"))
+            && trimmed.len() > 8
+        {
+            return Some(trimmed.to_string());
         }
         None
     }
@@ -739,15 +739,10 @@ impl Perform for TerminalGrid {
                 let blank = self.blank_cell();
                 let row = &mut self.cells[self.cursor_row];
                 match mode {
-                    0 => {
-                        for c in self.cursor_col..self.cols {
-                            row[c] = blank;
-                        }
-                    }
+                    0 => row[self.cursor_col..self.cols].fill(blank),
                     1 => {
-                        for c in 0..=self.cursor_col.min(self.cols - 1) {
-                            row[c] = blank;
-                        }
+                        let end = self.cursor_col.min(self.cols - 1);
+                        row[..=end].fill(blank);
                     }
                     2 => row.fill(blank),
                     _ => {}
@@ -787,9 +782,7 @@ impl Perform for TerminalGrid {
                 let n = param_or(params, 0, 1).min(self.cols - self.cursor_col);
                 let blank = self.blank_cell();
                 let row = &mut self.cells[self.cursor_row];
-                for c in self.cursor_col..(self.cursor_col + n) {
-                    row[c] = blank;
-                }
+                row[self.cursor_col..(self.cursor_col + n)].fill(blank);
             }
             'S' => {
                 let n = param_or(params, 0, 1);
@@ -842,10 +835,8 @@ impl Perform for TerminalGrid {
                     self.outgoing_responses.push(b"\x1b[0n".to_vec());
                 }
             }
-            'c' => {
-                if intermediates.is_empty() {
-                    self.outgoing_responses.push(b"\x1b[?62;c".to_vec());
-                }
+            'c' if intermediates.is_empty() => {
+                self.outgoing_responses.push(b"\x1b[?62;c".to_vec());
             }
             _ => {}
         }

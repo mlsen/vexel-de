@@ -18,7 +18,7 @@ impl Pty {
     ) -> io::Result<Self> {
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
-        let mut ws = libc::winsize {
+        let ws = libc::winsize {
             ws_row: rows.max(2),
             ws_col: cols.max(10),
             ws_xpixel: 0,
@@ -31,7 +31,7 @@ impl Pty {
                 &mut slave_fd,
                 std::ptr::null_mut(),
                 std::ptr::null(),
-                &mut ws,
+                &ws,
             )
         };
         if ret != 0 {

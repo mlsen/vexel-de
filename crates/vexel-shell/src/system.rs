@@ -100,10 +100,8 @@ impl SystemWorker {
                         toggle_wifi_blocking(cur);
                         want_refresh = true;
                     }
-                    if want_refresh {
-                        if status_tx.send(query_system_status()).is_err() {
-                            break;
-                        }
+                    if want_refresh && status_tx.send(query_system_status()).is_err() {
+                        break;
                     }
                 }
             });
@@ -334,8 +332,8 @@ fn read_backlight_pct() -> Option<u8> {
             .trim()
             .parse()
             .ok()?;
-        if max > 0 {
-            return Some(((cur * 100 + max / 2) / max).min(100) as u8);
+        if let Some(pct) = (cur * 100 + max / 2).checked_div(max) {
+            return Some(pct.min(100) as u8);
         }
     }
     None

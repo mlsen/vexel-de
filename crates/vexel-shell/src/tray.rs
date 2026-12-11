@@ -195,7 +195,7 @@ pub fn sni_argb32_to_rgba(width: i32, height: i32, argb: &[u8]) -> Option<TrayIc
         return None;
     }
     let mut rgba = Vec::with_capacity(expected);
-    for px in argb[..expected].chunks_exact(4) {
+    for px in argb[..expected].as_chunks::<4>().0 {
         let a = px[0];
         let r = px[1];
         let g = px[2];

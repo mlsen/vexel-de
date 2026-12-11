@@ -232,6 +232,7 @@ impl TextEngine {
     }
 
     /// Draws single-line text vertically centered inside `(x, y, max_w, max_h)`, clipped cleanly.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &mut self,
         canvas: &mut Canvas,

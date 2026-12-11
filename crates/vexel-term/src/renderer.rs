@@ -27,6 +27,7 @@ impl Rect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum TabBarHit {
     SelectTab(usize),
     CloseTab(usize),
@@ -165,6 +166,7 @@ impl TermRenderer {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_grid_dims(
         &mut self,
         text: &mut TextEngine,
@@ -469,8 +471,7 @@ impl TermRenderer {
                 }
                 let abs_line = p_grid.abs_line_for_visible_row(row);
 
-                for col in 0..p_grid.cols.min(line.len()) {
-                    let cell = line[col];
+                for (col, &cell) in line.iter().enumerate().take(p_grid.cols) {
                     let cell_x = ox + (col as i32) * cw;
                     if cell_x >= slot_right {
                         break;

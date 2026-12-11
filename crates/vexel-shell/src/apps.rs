@@ -158,7 +158,7 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
 
     // Keep pinned VEXEL core apps first, sort remaining alphabetically
     if apps.len() > 9 {
-        apps[9..].sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        apps[9..].sort_by_key(|a| a.name.to_ascii_lowercase());
     }
     apps
 }
@@ -195,16 +195,8 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
             "Comment" if comment.is_none() => comment = Some(v.trim().to_string()),
             "Exec" if exec.is_none() => exec = Some(clean_exec(v.trim())),
             "Icon" if icon.is_none() => icon = Some(v.trim().to_string()),
-            "NoDisplay" | "Hidden" => {
-                if v.trim().eq_ignore_ascii_case("true") {
-                    hidden = true;
-                }
-            }
-            "Terminal" => {
-                if v.trim().eq_ignore_ascii_case("true") {
-                    terminal = true;
-                }
-            }
+            "NoDisplay" | "Hidden" if v.trim().eq_ignore_ascii_case("true") => hidden = true,
+            "Terminal" if v.trim().eq_ignore_ascii_case("true") => terminal = true,
             _ => {}
         }
     }

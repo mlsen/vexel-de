@@ -64,6 +64,7 @@ impl Canvas {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stroke_rounded_rect(
         &mut self,
         x: f32,
@@ -322,6 +323,7 @@ impl Canvas {
     }
 
     /// Blits a straight-alpha RGBA image scaled cleanly into `(dst_x, dst_y, dst_w, dst_h)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_rgba_scaled(
         &mut self,
         src_rgba: &[u8],
@@ -851,8 +853,8 @@ impl Canvas {
                     }
                 }
                 let doff = (y * dw + x) * 4;
-                if count > 0 {
-                    dst[doff] = (r / count) as u8;
+                if let Some(rc) = r.checked_div(count) {
+                    dst[doff] = rc as u8;
                     dst[doff + 1] = (g / count) as u8;
                     dst[doff + 2] = (b / count) as u8;
                     dst[doff + 3] = 255;
@@ -1049,10 +1051,10 @@ impl Canvas {
         let len = src.len().min(dst.len()) & !3;
         let src = &src[..len];
         let dst = &mut dst[..len];
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            let px = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+        for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+            let px = u32::from_ne_bytes(*s);
             let bgra = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
-            d.copy_from_slice(&bgra.to_ne_bytes());
+            *d = bgra.to_ne_bytes();
         }
     }
 }
