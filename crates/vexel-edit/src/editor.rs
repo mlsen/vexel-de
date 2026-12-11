@@ -1,9 +1,33 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::syntax::Language;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitLineMark {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectEntry {
+    pub path: PathBuf,
+    pub rel_name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectHit {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub line_idx: usize,
+    pub preview: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VimMode {
@@ -56,6 +80,7 @@ pub struct EditorBuffer {
     pub search_query: String,
     pub relative_numbers: bool,
     pub show_numbers: bool,
+    pub git_marks: HashMap<usize, GitLineMark>,
 
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
@@ -81,6 +106,7 @@ impl EditorBuffer {
             search_query: String::new(),
             relative_numbers: true,
             show_numbers: true,
+            git_marks: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -99,6 +125,7 @@ impl EditorBuffer {
             buf.lines = lines;
         }
         buf.path = Some(path);
+        buf.refresh_git_diff();
         Ok(buf)
     }
 
@@ -135,6 +162,7 @@ impl EditorBuffer {
         fs::write(&tmp, content.as_bytes()).map_err(|e| format!("Schreibfehler: {e}"))?;
         fs::rename(&tmp, &path).map_err(|e| format!("Rename-Fehler: {e}"))?;
         self.modified = false;
+        self.refresh_git_diff();
         Ok(format!(
             "\"{}\" {} Zeilen geschrieben",
             path.display(),
@@ -361,14 +389,107 @@ impl EditorBuffer {
     pub fn insert_newline_autoindent(&mut self) {
         self.push_undo();
         let line = &self.lines[self.row];
-        let indent: String = line.chars().take_while(|&c| c == ' ' || c == '\t').collect();
+        let mut indent: String = line.chars().take_while(|&c| c == ' ' || c == '\t').collect();
         let b = Self::byte_idx(line, self.col);
+        let head_trimmed = line[..b].trim_end();
+        if matches!(
+            head_trimmed.chars().last(),
+            Some('{' | ':' | '(' | '[')
+        ) {
+            indent.push_str("    ");
+        }
         let tail = self.lines[self.row].split_off(b);
         let new_line = format!("{indent}{tail}");
         self.row += 1;
         self.col = indent.chars().count();
         self.lines.insert(self.row, new_line);
         self.modified = true;
+    }
+
+    /// Finds the matching `()`, `[]`, or `{}` partner for the bracket under the cursor.
+    pub fn find_matching_bracket(&self) -> Option<(usize, usize)> {
+        let line = self.lines.get(self.row)?;
+        let ch = line.chars().nth(self.col)?;
+        let (target, forward) = match ch {
+            '(' => (')', true),
+            '[' => (']', true),
+            '{' => ('}', true),
+            ')' => ('(', false),
+            ']' => ('[', false),
+            '}' => ('{', false),
+            _ => return None,
+        };
+        let mut depth = 0i32;
+        if forward {
+            for r in self.row..self.lines.len() {
+                let start_c = if r == self.row { self.col } else { 0 };
+                for (c, cur) in self.lines[r].chars().enumerate().skip(start_c) {
+                    if cur == ch {
+                        depth += 1;
+                    } else if cur == target {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((r, c));
+                        }
+                    }
+                }
+            }
+        } else {
+            for r in (0..=self.row).rev() {
+                let chars: Vec<char> = self.lines[r].chars().collect();
+                let end_c = if r == self.row {
+                    self.col.min(chars.len().saturating_sub(1))
+                } else if chars.is_empty() {
+                    continue;
+                } else {
+                    chars.len() - 1
+                };
+                for c in (0..=end_c).rev() {
+                    let cur = chars[c];
+                    if cur == ch {
+                        depth += 1;
+                    } else if cur == target {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((r, c));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn jump_matching_bracket(&mut self) -> bool {
+        if let Some((r, c)) = self.find_matching_bracket() {
+            self.row = r;
+            self.col = c;
+            self.clamp_cursor();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn refresh_git_diff(&mut self) {
+        self.git_marks.clear();
+        let Some(ref path) = self.path else {
+            return;
+        };
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        let Ok(out) = Command::new("git")
+            .current_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
+            .args(["diff", "-U0", "--no-color", "--"])
+            .arg(path)
+            .output()
+        else {
+            return;
+        };
+        if out.status.success() {
+            self.git_marks = parse_git_diff_hunks(&String::from_utf8_lossy(&out.stdout));
+        }
     }
 
     pub fn backspace(&mut self) {
@@ -661,6 +782,135 @@ pub fn copy_to_wayland_clipboard(text: &str) {
     }
 }
 
+pub fn parse_git_diff_hunks(diff: &str) -> HashMap<usize, GitLineMark> {
+    let mut marks = HashMap::new();
+    for line in diff.lines() {
+        let Some(rest) = line.strip_prefix("@@ -") else {
+            continue;
+        };
+        let Some(header) = rest.split(" @@").next() else {
+            continue;
+        };
+        let mut parts = header.split_whitespace();
+        let Some(old_part) = parts.next() else {
+            continue;
+        };
+        let Some(new_part) = parts.next().and_then(|s| s.strip_prefix('+')) else {
+            continue;
+        };
+        let old_count: usize = old_part
+            .split_once(',')
+            .and_then(|(_, c)| c.parse().ok())
+            .unwrap_or(1);
+        let (new_start, new_count): (usize, usize) = match new_part.split_once(',') {
+            Some((s, c)) => (s.parse().unwrap_or(1), c.parse().unwrap_or(1)),
+            None => (new_part.parse().unwrap_or(1), 1),
+        };
+        if new_count == 0 {
+            marks.insert(new_start.saturating_sub(1), GitLineMark::Deleted);
+        } else {
+            let kind = if old_count == 0 {
+                GitLineMark::Added
+            } else {
+                GitLineMark::Modified
+            };
+            for offset in 0..new_count {
+                let row = new_start.saturating_sub(1) + offset;
+                marks.insert(row, kind);
+            }
+        }
+    }
+    marks
+}
+
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".cache", "dist", "build"];
+
+pub fn scan_project_files(root: &Path, max_entries: usize) -> Vec<ProjectEntry> {
+    let mut out = Vec::new();
+    fn walk(dir: &Path, root: &Path, depth: usize, max_entries: usize, out: &mut Vec<ProjectEntry>) {
+        if depth > 4 || out.len() >= max_entries {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut items: Vec<(bool, String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') && name != ".gitignore" {
+                    return None;
+                }
+                let path = e.path();
+                let is_dir = path.is_dir();
+                if is_dir && SKIP_DIRS.contains(&name.as_str()) {
+                    return None;
+                }
+                Some((is_dir, name, path))
+            })
+            .collect();
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        for (is_dir, name, path) in items {
+            if out.len() >= max_entries {
+                break;
+            }
+            let rel_name = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .map(str::to_string)
+                .unwrap_or(name);
+            out.push(ProjectEntry {
+                path: path.clone(),
+                rel_name,
+                is_dir,
+                depth,
+            });
+            if is_dir {
+                walk(&path, root, depth + 1, max_entries, out);
+            }
+        }
+    }
+    walk(root, root, 0, max_entries, &mut out);
+    out
+}
+
+pub fn search_project(root: &Path, query: &str, max_hits: usize) -> Vec<ProjectHit> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let files = scan_project_files(root, 400);
+    let mut hits = Vec::new();
+    for entry in files {
+        if entry.is_dir {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&entry.path) {
+            if meta.len() > 512 * 1024 {
+                continue;
+            }
+        }
+        let Ok(content) = fs::read_to_string(&entry.path) else {
+            continue;
+        };
+        for (idx, line) in content.lines().enumerate() {
+            if line.to_ascii_lowercase().contains(&q) {
+                hits.push(ProjectHit {
+                    path: entry.path.clone(),
+                    rel_path: entry.rel_name.clone(),
+                    line_idx: idx,
+                    preview: line.trim().chars().take(72).collect(),
+                });
+                if hits.len() >= max_hits {
+                    return hits;
+                }
+            }
+        }
+    }
+    hits
+}
+
 pub fn read_wayland_clipboard() -> Option<String> {
     let out = Command::new("wl-paste").arg("--no-newline").output().ok()?;
     if out.status.success() {
@@ -704,5 +954,28 @@ mod tests {
         let toks = tokenize_line("fn main() { // hi", Language::Rust);
         assert_eq!(toks[0], crate::syntax::TokenKind::Keyword);
         assert_eq!(toks[toks.len() - 1], crate::syntax::TokenKind::Comment);
+
+        // Bracket matching + smart auto-indent
+        buf.lines = vec!["fn main() {".into(), "    let x = 42;".into(), "}".into()];
+        buf.row = 0;
+        buf.col = 10; // '{'
+        assert_eq!(buf.find_matching_bracket(), Some((2, 0)));
+        assert!(buf.jump_matching_bracket());
+        assert_eq!((buf.row, buf.col), (2, 0));
+
+        buf.mode = VimMode::Insert;
+        buf.row = 0;
+        buf.col = 11; // right after '{'
+        buf.insert_newline_autoindent();
+        assert_eq!(buf.row, 1);
+        assert_eq!(buf.lines[1], "    ");
+
+        // Git diff hunk parsing
+        let diff = "@@ -1,0 +2,2 @@\n+added1\n+added2\n@@ -5,1 +7,1 @@\n-old\n+mod\n@@ -10,2 +11,0 @@\n";
+        let marks = parse_git_diff_hunks(diff);
+        assert_eq!(marks.get(&1), Some(&GitLineMark::Added));
+        assert_eq!(marks.get(&2), Some(&GitLineMark::Added));
+        assert_eq!(marks.get(&6), Some(&GitLineMark::Modified));
+        assert_eq!(marks.get(&10), Some(&GitLineMark::Deleted));
     }
 }

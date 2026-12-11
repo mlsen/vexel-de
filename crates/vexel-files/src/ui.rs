@@ -40,6 +40,9 @@ pub enum ContextAction {
     Duplicate,
     Rename,
     CopyPath,
+    ExtractArchive,
+    CompressTarGz,
+    RecursiveSearch,
     Trash,
     PermanentDelete,
     NewFolder,
@@ -242,6 +245,7 @@ pub enum InputMode {
     None,
     PathEdit,
     Filter,
+    RecursiveSearch,
     NewFolder,
     NewFile,
     Rename,
@@ -989,13 +993,18 @@ impl FilesRenderer {
         let mut body_y = tb_y + tb_h;
         if matches!(
             input_mode,
-            InputMode::Filter | InputMode::NewFolder | InputMode::NewFile | InputMode::Rename
+            InputMode::Filter
+                | InputMode::RecursiveSearch
+                | InputMode::NewFolder
+                | InputMode::NewFile
+                | InputMode::Rename
         ) {
             let bar_h = (32.0 * s).round() as i32;
             canvas.fill_rect_fast(0, body_y, w, bar_h, bar_bg);
             canvas.fill_rect_fast(0, body_y + bar_h - line_t, w, line_t, accent);
             let prompt = match input_mode {
                 InputMode::Filter => "Filter:",
+                InputMode::RecursiveSearch => "Suche (rekursiv):",
                 InputMode::NewFolder => "Neuer Ordner:",
                 InputMode::NewFile => "Neue Datei:",
                 InputMode::Rename => "Umbenennen:",

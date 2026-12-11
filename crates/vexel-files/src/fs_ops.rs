@@ -2,6 +2,7 @@ use std::env;
 use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -546,6 +547,215 @@ pub fn open_terminal_in(dir: &Path) {
     let _ = Command::new("foot").current_dir(dir).spawn();
 }
 
+pub fn is_archive_path(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    lower.ends_with(".zip")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".7z")
+}
+
+fn archive_folder_stem(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("extracted");
+    let lower = name.to_ascii_lowercase();
+    for suffix in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz", ".tbz2", ".zip", ".tar", ".7z"] {
+        if lower.ends_with(suffix) && name.len() > suffix.len() {
+            return name[..name.len() - suffix.len()].to_string();
+        }
+    }
+    format!("{name}_extracted")
+}
+
+/// Extracts `.zip`, `.tar.*`, `.tar`, or `.7z` into a fresh subfolder inside `dest_dir`.
+pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !archive.is_file() {
+        return Err("Archivdatei existiert nicht".into());
+    }
+    let stem = archive_folder_stem(archive);
+    let out_dir = unique_dest_path(dest_dir, &stem);
+    fs::create_dir_all(&out_dir).map_err(|e| format!("Zielordner-Fehler: {e}"))?;
+
+    let lower = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let status = if lower.ends_with(".zip") {
+        Command::new("unzip")
+            .args(["-q", "-o"])
+            .arg(archive)
+            .arg("-d")
+            .arg(&out_dir)
+            .status()
+            .or_else(|_| {
+                Command::new("bsdtar")
+                    .arg("-xf")
+                    .arg(archive)
+                    .arg("-C")
+                    .arg(&out_dir)
+                    .status()
+            })
+    } else if lower.ends_with(".7z") {
+        Command::new("7z")
+            .arg("x")
+            .arg("-y")
+            .arg(format!("-o{}", out_dir.display()))
+            .arg(archive)
+            .status()
+    } else {
+        Command::new("tar")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&out_dir)
+            .status()
+    };
+
+    match status {
+        Ok(s) if s.success() => Ok(out_dir),
+        Ok(s) => {
+            let _ = fs::remove_dir_all(&out_dir);
+            Err(format!("Entpacken fehlgeschlagen (Exit {:?})", s.code()))
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&out_dir);
+            Err(format!("Archiv-Tool nicht gefunden: {e}"))
+        }
+    }
+}
+
+/// Compresses a file or directory `src` into `<name>.tar.gz` inside `dest_dir`.
+pub fn compress_to_tar_gz(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Ungültiger Quellpfad".to_string())?;
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let out_file = unique_dest_path(dest_dir, &format!("{name}.tar.gz"));
+
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&out_file)
+        .arg("-C")
+        .arg(parent)
+        .arg(name)
+        .status()
+        .map_err(|e| format!("tar konnte nicht gestartet werden: {e}"))?;
+
+    if status.success() {
+        Ok(out_file)
+    } else {
+        let _ = fs::remove_file(&out_file);
+        Err(format!("Archivieren fehlgeschlagen (Exit {:?})", status.code()))
+    }
+}
+
+/// Fast depth-bounded recursive filename search across subfolders (skips `.git`, `target`, `node_modules`).
+pub fn search_recursive(
+    root: &Path,
+    query: &str,
+    show_hidden: bool,
+    max_results: usize,
+) -> Vec<FileEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    fn walk(
+        dir: &Path,
+        root: &Path,
+        q: &str,
+        show_hidden: bool,
+        depth: usize,
+        max_results: usize,
+        out: &mut Vec<FileEntry>,
+    ) {
+        if depth > 6 || out.len() >= max_results {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            if out.len() >= max_results {
+                break;
+            }
+            let raw_name = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && raw_name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).ok();
+            let is_symlink = meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+            let target_meta = if is_symlink { fs::metadata(&path).ok() } else { meta };
+            let is_dir = target_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+
+            if is_dir && matches!(raw_name.as_str(), ".git" | "target" | "node_modules") {
+                continue;
+            }
+
+            if raw_name.to_ascii_lowercase().contains(q) {
+                let is_exec = target_meta
+                    .as_ref()
+                    .map(|m| !is_dir && (m.permissions().mode() & 0o111) != 0)
+                    .unwrap_or(false);
+                let size = if is_dir {
+                    0
+                } else {
+                    target_meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                };
+                let modified_secs = target_meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let (kind, ext_badge) = classify_entry(&raw_name, is_dir, is_exec);
+                let rel_display = path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .map(str::to_string)
+                    .unwrap_or(raw_name.clone());
+                out.push(FileEntry {
+                    name: rel_display,
+                    path: path.clone(),
+                    is_dir,
+                    is_symlink,
+                    is_hidden: raw_name.starts_with('.'),
+                    size,
+                    modified_secs,
+                    modified_str: format_timestamp(modified_secs),
+                    kind,
+                    ext_badge,
+                });
+            }
+
+            if is_dir && !is_symlink {
+                walk(&path, root, q, show_hidden, depth + 1, max_results, out);
+            }
+        }
+    }
+    walk(root, root, &q, show_hidden, 0, max_results, &mut results);
+    results.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +777,32 @@ mod tests {
         assert!(!list.is_empty());
         assert!(list[0].is_dir);
         assert!(list.iter().any(|e| e.name == "Cargo.toml"));
+    }
+
+    #[test]
+    fn archive_roundtrip_and_recursive_search_work() {
+        assert!(is_archive_path(Path::new("backup.tar.gz")));
+        assert!(is_archive_path(Path::new("bundle.ZIP")));
+        assert!(!is_archive_path(Path::new("notes.txt")));
+
+        let tmp = env::temp_dir().join(format!("vexel-files-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sub = tmp.join("alpha/beta");
+        fs::create_dir_all(&sub).unwrap();
+        let sample = sub.join("needle_report.txt");
+        fs::write(&sample, "hello archive").unwrap();
+
+        // Recursive search finds nested file
+        let found = search_recursive(&tmp, "needle", false, 20);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].name.ends_with("needle_report.txt"));
+
+        // Compress + extract roundtrip
+        let archive = compress_to_tar_gz(&sample, &tmp).expect("tar.gz compress");
+        assert!(archive.is_file());
+        let extracted = extract_archive(&archive, &tmp).expect("tar.gz extract");
+        assert!(extracted.join("needle_report.txt").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

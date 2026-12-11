@@ -48,10 +48,10 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::grid::{GridPos, TerminalGrid};
+use crate::grid::{GridPos, SearchMatch, TerminalGrid};
 use crate::palette::TerminalPalette;
 use crate::pty::Pty;
-use crate::renderer::{TabBarHit, TermRenderer};
+use crate::renderer::{SearchOverlay, TabBarHit, TermRenderer};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_MIDDLE: u32 = 0x112;
@@ -72,13 +72,13 @@ struct Cli {
     command: Vec<String>,
 }
 
-struct TabSession {
+struct PaneSession {
     pty: Pty,
     parser: vte::Parser,
     grid: TerminalGrid,
 }
 
-impl TabSession {
+impl PaneSession {
     fn spawn(cols: usize, rows: usize, command: Option<&[String]>, cwd: Option<&str>) -> std::io::Result<Self> {
         let pty = Pty::spawn(cols as u16, rows as u16, command, cwd)?;
         Ok(Self {
@@ -143,6 +143,30 @@ impl TabSession {
     }
 }
 
+struct TabSession {
+    panes: Vec<PaneSession>,
+    active_pane: usize,
+}
+
+impl TabSession {
+    fn spawn(cols: usize, rows: usize, command: Option<&[String]>, cwd: Option<&str>) -> std::io::Result<Self> {
+        let pane = PaneSession::spawn(cols, rows, command, cwd)?;
+        Ok(Self {
+            panes: vec![pane],
+            active_pane: 0,
+        })
+    }
+
+    fn active_pane(&self) -> &PaneSession {
+        &self.panes[self.active_pane.min(self.panes.len().saturating_sub(1))]
+    }
+
+    fn active_pane_mut(&mut self) -> &mut PaneSession {
+        let idx = self.active_pane.min(self.panes.len().saturating_sub(1));
+        &mut self.panes[idx]
+    }
+}
+
 struct TermApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -170,6 +194,11 @@ struct TermApp {
     tabs: Vec<TabSession>,
     active_tab: usize,
 
+    search_open: bool,
+    search_query: String,
+    search_matches: Vec<SearchMatch>,
+    search_idx: usize,
+
     text_engine: TextEngine,
     renderer: TermRenderer,
     canvas: Option<Canvas>,
@@ -189,15 +218,15 @@ struct TermApp {
 }
 
 impl TermApp {
-    fn active_tab_mut(&mut self) -> Option<&mut TabSession> {
-        self.tabs.get_mut(self.active_tab)
+    fn active_pane_mut(&mut self) -> Option<&mut PaneSession> {
+        self.tabs.get_mut(self.active_tab).map(TabSession::active_pane_mut)
     }
 
-    fn active_tab_ref(&self) -> Option<&TabSession> {
-        self.tabs.get(self.active_tab)
+    fn active_pane_ref(&self) -> Option<&PaneSession> {
+        self.tabs.get(self.active_tab).map(TabSession::active_pane)
     }
 
-    fn current_grid_dims(&mut self) -> (usize, usize) {
+    fn grid_dims_for_panes(&mut self, pane_count: usize) -> (usize, usize) {
         self.renderer.compute_grid_dims(
             &mut self.text_engine,
             &self.theme,
@@ -205,19 +234,23 @@ impl TermApp {
             self.height.max(200),
             self.font_pt,
             2.0,
+            pane_count,
         )
     }
 
     fn sync_all_tab_sizes(&mut self) {
-        let (cols, rows) = self.current_grid_dims();
-        for tab in &mut self.tabs {
-            tab.resize(cols, rows);
+        for idx in 0..self.tabs.len() {
+            let n = self.tabs[idx].panes.len().clamp(1, 2);
+            let (cols, rows) = self.grid_dims_for_panes(n);
+            for pane in &mut self.tabs[idx].panes {
+                pane.resize(cols, rows);
+            }
         }
         self.dirty = true;
     }
 
     fn spawn_new_tab(&mut self, command: Option<&[String]>) {
-        let (cols, rows) = self.current_grid_dims();
+        let (cols, rows) = self.grid_dims_for_panes(1);
         match TabSession::spawn(cols, rows, command, self.cwd.as_deref()) {
             Ok(tab) => {
                 self.tabs.push(tab);
@@ -226,6 +259,89 @@ impl TermApp {
             }
             Err(err) => error!(error = %err, "failed to spawn terminal PTY tab"),
         }
+    }
+
+    fn toggle_split_pane(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.panes.len() >= 2 {
+            if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
+                let remove_idx = tab_mut.active_pane.min(tab_mut.panes.len() - 1);
+                tab_mut.panes.remove(remove_idx);
+                tab_mut.active_pane = 0;
+            }
+            self.sync_all_tab_sizes();
+            return;
+        }
+        let (cols, rows) = self.grid_dims_for_panes(2);
+        match PaneSession::spawn(cols, rows, None, self.cwd.as_deref()) {
+            Ok(pane) => {
+                if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
+                    tab_mut.panes.push(pane);
+                    tab_mut.active_pane = tab_mut.panes.len() - 1;
+                }
+                self.sync_all_tab_sizes();
+            }
+            Err(err) => error!(error = %err, "failed to spawn split pane PTY"),
+        }
+    }
+
+    fn close_active_pane_or_tab(&mut self) {
+        let multi = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| t.panes.len() > 1)
+            .unwrap_or(false);
+        if multi {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                let idx = tab.active_pane.min(tab.panes.len() - 1);
+                tab.panes.remove(idx);
+                tab.active_pane = tab.active_pane.min(tab.panes.len().saturating_sub(1));
+            }
+            self.sync_all_tab_sizes();
+        } else {
+            self.close_tab(self.active_tab);
+        }
+    }
+
+    fn update_search_matches(&mut self, jump_last: bool) {
+        let matches = self
+            .active_pane_ref()
+            .map(|p| p.grid.search(&self.search_query))
+            .unwrap_or_default();
+        self.search_matches = matches;
+        if self.search_matches.is_empty() {
+            self.search_idx = 0;
+        } else {
+            self.search_idx = if jump_last {
+                self.search_matches.len() - 1
+            } else {
+                self.search_idx.min(self.search_matches.len() - 1)
+            };
+            let line = self.search_matches[self.search_idx].abs_line;
+            if let Some(p) = self.active_pane_mut() {
+                p.grid.scroll_to_abs_line(line);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn step_search(&mut self, reverse: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len();
+        self.search_idx = if reverse {
+            (self.search_idx + len - 1) % len
+        } else {
+            (self.search_idx + 1) % len
+        };
+        let line = self.search_matches[self.search_idx].abs_line;
+        if let Some(p) = self.active_pane_mut() {
+            p.grid.scroll_to_abs_line(line);
+        }
+        self.dirty = true;
     }
 
     fn close_tab(&mut self, idx: usize) {
@@ -245,8 +361,8 @@ impl TermApp {
 
     fn update_window_title(&mut self) {
         let desired = self
-            .active_tab_ref()
-            .map(|t| t.grid.title.clone())
+            .active_pane_ref()
+            .map(|p| p.grid.title.clone())
             .unwrap_or_else(|| "vexel-term".to_string());
         if desired != self.last_title {
             self.last_title = desired.clone();
@@ -266,8 +382,8 @@ impl TermApp {
 
     fn copy_selection(&mut self, qh: &QueueHandle<Self>) {
         let text = self
-            .active_tab_ref()
-            .and_then(|t| t.grid.extract_selected_text());
+            .active_pane_ref()
+            .and_then(|p| p.grid.extract_selected_text());
         let Some(text) = text else {
             return;
         };
@@ -303,15 +419,15 @@ impl TermApp {
         }
 
         if let Some(txt) = pasted {
-            if let Some(tab) = self.active_tab_mut() {
-                if tab.grid.bracketed_paste {
+            if let Some(pane) = self.active_pane_mut() {
+                if pane.grid.bracketed_paste {
                     let mut framed = Vec::with_capacity(txt.len() + 16);
                     framed.extend_from_slice(b"\x1b[200~");
                     framed.extend_from_slice(txt.as_bytes());
                     framed.extend_from_slice(b"\x1b[201~");
-                    tab.send_bytes(&framed);
+                    pane.send_bytes(&framed);
                 } else {
-                    tab.send_bytes(txt.as_bytes());
+                    pane.send_bytes(txt.as_bytes());
                 }
                 self.dirty = true;
             }
@@ -342,10 +458,16 @@ impl TermApp {
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                if t.grid.title.is_empty() || t.grid.title == "vexel-term" {
+                let title = &t.active_pane().grid.title;
+                let base = if title.is_empty() || title == "vexel-term" {
                     format!("Shell {}", i + 1)
                 } else {
-                    t.grid.title.clone()
+                    title.clone()
+                };
+                if t.panes.len() > 1 {
+                    format!("{base} [2]")
+                } else {
+                    base
                 }
             })
             .collect();
@@ -361,6 +483,16 @@ impl TermApp {
 
         if let Some(ref mut canvas) = self.canvas {
             if let Some(tab) = self.tabs.get(self.active_tab) {
+                let pane_grids: Vec<&TerminalGrid> = tab.panes.iter().map(|p| &p.grid).collect();
+                let search_ov = if self.search_open {
+                    Some(SearchOverlay {
+                        query: &self.search_query,
+                        matches: &self.search_matches,
+                        active_idx: self.search_idx,
+                    })
+                } else {
+                    None
+                };
                 self.renderer.render(
                     canvas,
                     &mut self.text_engine,
@@ -368,7 +500,9 @@ impl TermApp {
                     &self.palette,
                     &tab_titles,
                     self.active_tab,
-                    &tab.grid,
+                    &pane_grids,
+                    tab.active_pane,
+                    search_ov,
                     self.font_pt,
                     self.focused,
                     buf_scale as f32,
@@ -526,7 +660,44 @@ impl KeyboardHandler for TermApp {
         let shift = self.modifiers.shift;
         let alt = self.modifiers.alt;
 
-        // Terminal shortcuts: Tabs, Clipboard, Zoom, Scrollback
+        // Scrollback Search Mode (Ctrl+Shift+F)
+        if self.search_open {
+            match event.keysym {
+                Keysym::Escape => {
+                    self.search_open = false;
+                    self.search_matches.clear();
+                    self.dirty = true;
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Return | Keysym::KP_Enter | Keysym::F3 => {
+                    self.step_search(shift);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::BackSpace => {
+                    self.search_query.pop();
+                    self.update_search_matches(true);
+                    self.draw(qh);
+                    return;
+                }
+                _ => {
+                    if !ctrl && !alt {
+                        if let Some(txt) = event.utf8.as_deref() {
+                            let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                            if !clean.is_empty() {
+                                self.search_query.push_str(&clean);
+                                self.update_search_matches(true);
+                                self.draw(qh);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Terminal shortcuts: Tabs, Split-Panes, Search, Clipboard, Zoom, Scrollback
         if ctrl && shift {
             match event.keysym {
                 Keysym::T | Keysym::t => {
@@ -534,8 +705,34 @@ impl KeyboardHandler for TermApp {
                     self.draw(qh);
                     return;
                 }
+                Keysym::D | Keysym::d => {
+                    self.toggle_split_pane();
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::O | Keysym::o => {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                        if tab.panes.len() > 1 {
+                            tab.active_pane = (tab.active_pane + 1) % tab.panes.len();
+                            self.dirty = true;
+                            self.draw(qh);
+                        }
+                    }
+                    return;
+                }
+                Keysym::F | Keysym::f => {
+                    self.search_open = !self.search_open;
+                    if self.search_open {
+                        self.update_search_matches(true);
+                    } else {
+                        self.search_matches.clear();
+                        self.dirty = true;
+                    }
+                    self.draw(qh);
+                    return;
+                }
                 Keysym::W | Keysym::w => {
-                    self.close_tab(self.active_tab);
+                    self.close_active_pane_or_tab();
                     self.draw(qh);
                     return;
                 }
@@ -595,18 +792,18 @@ impl KeyboardHandler for TermApp {
         if shift {
             match event.keysym {
                 Keysym::Page_Up => {
-                    if let Some(tab) = self.active_tab_mut() {
-                        let step = (tab.grid.rows / 2).max(4) as isize;
-                        tab.grid.scroll_view(step);
+                    if let Some(pane) = self.active_pane_mut() {
+                        let step = (pane.grid.rows / 2).max(4) as isize;
+                        pane.grid.scroll_view(step);
                         self.dirty = true;
                     }
                     self.draw(qh);
                     return;
                 }
                 Keysym::Page_Down => {
-                    if let Some(tab) = self.active_tab_mut() {
-                        let step = (tab.grid.rows / 2).max(4) as isize;
-                        tab.grid.scroll_view(-step);
+                    if let Some(pane) = self.active_pane_mut() {
+                        let step = (pane.grid.rows / 2).max(4) as isize;
+                        pane.grid.scroll_view(-step);
                         self.dirty = true;
                     }
                     self.draw(qh);
@@ -617,14 +814,14 @@ impl KeyboardHandler for TermApp {
         }
 
         let app_cursor = self
-            .active_tab_ref()
-            .map(|t| t.grid.app_cursor_keys)
+            .active_pane_ref()
+            .map(|p| p.grid.app_cursor_keys)
             .unwrap_or(false);
 
         if let Some(bytes) = encode_key(event.keysym, event.utf8.as_deref(), ctrl, alt, shift, app_cursor) {
-            if let Some(tab) = self.active_tab_mut() {
-                tab.grid.selection = None;
-                tab.send_bytes(&bytes);
+            if let Some(pane) = self.active_pane_mut() {
+                pane.grid.selection = None;
+                pane.send_bytes(&bytes);
                 self.dirty = true;
             }
             self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
@@ -653,14 +850,17 @@ impl PointerHandler for TermApp {
                     if self.selecting {
                         let active = self.active_tab;
                         if let Some(tab) = self.tabs.get_mut(active) {
-                            if let Some(pos) = self.renderer.pixel_to_cell(
+                            let p_idx = tab.active_pane.min(tab.panes.len().saturating_sub(1));
+                            let pane = &mut tab.panes[p_idx];
+                            if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
+                                p_idx,
                                 event.position.0,
                                 event.position.1,
-                                tab.grid.cols,
-                                tab.grid.rows,
+                                pane.grid.cols,
+                                pane.grid.rows,
                             ) {
-                                if let Some((start, _)) = tab.grid.selection {
-                                    tab.grid.selection = Some((start, pos));
+                                if let Some((start, _)) = pane.grid.selection {
+                                    pane.grid.selection = Some((start, pos));
                                     self.dirty = true;
                                 }
                             }
@@ -689,13 +889,31 @@ impl PointerHandler for TermApp {
                         continue;
                     }
                     let active = self.active_tab;
+                    let clicked_pane = self.renderer.hit_test_pane(event.position.0, event.position.1);
                     if let Some(tab) = self.tabs.get_mut(active) {
-                        if let Some(pos) = self.renderer.pixel_to_cell(
+                        if let Some(pi) = clicked_pane {
+                            if pi < tab.panes.len() && pi != tab.active_pane {
+                                tab.active_pane = pi;
+                                self.dirty = true;
+                            }
+                        }
+                        let p_idx = tab.active_pane.min(tab.panes.len().saturating_sub(1));
+                        let pane = &mut tab.panes[p_idx];
+                        if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
+                            p_idx,
                             event.position.0,
                             event.position.1,
-                            tab.grid.cols,
-                            tab.grid.rows,
+                            pane.grid.cols,
+                            pane.grid.rows,
                         ) {
+                            // Ctrl+Click opens clickable URLs directly in the default browser
+                            if self.modifiers.ctrl {
+                                if let Some(url) = pane.grid.extract_url_at(pos.row, pos.col) {
+                                    info!(url = %url, "opening clicked terminal URL");
+                                    let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                                    continue;
+                                }
+                            }
                             let is_dbl = self
                                 .last_click
                                 .map(|(t, p)| t.elapsed() < Duration::from_millis(350) && p == pos)
@@ -703,7 +921,7 @@ impl PointerHandler for TermApp {
                             self.last_click = Some((Instant::now(), pos));
                             if is_dbl {
                                 // Select whole word around cursor
-                                if let Some(line) = tab.grid.visible_row(pos.row) {
+                                if let Some(line) = pane.grid.visible_row(pos.row) {
                                     let is_word = |c: char| !c.is_whitespace();
                                     let mut c0 = pos.col;
                                     let mut c1 = pos.col;
@@ -713,14 +931,14 @@ impl PointerHandler for TermApp {
                                     while c1 + 1 < line.len() && is_word(line[c1 + 1].ch) {
                                         c1 += 1;
                                     }
-                                    tab.grid.selection = Some((
+                                    pane.grid.selection = Some((
                                         GridPos { row: pos.row, col: c0 },
                                         GridPos { row: pos.row, col: c1 },
                                     ));
                                 }
                                 self.selecting = false;
                             } else {
-                                tab.grid.selection = Some((pos, pos));
+                                pane.grid.selection = Some((pos, pos));
                                 self.selecting = true;
                             }
                             self.dirty = true;
@@ -731,10 +949,10 @@ impl PointerHandler for TermApp {
                     if self.selecting {
                         self.selecting = false;
                         // Clear trivial 1-cell click without drag
-                        if let Some(tab) = self.active_tab_mut() {
-                            if let Some((a, b)) = tab.grid.selection {
+                        if let Some(pane) = self.active_pane_mut() {
+                            if let Some((a, b)) = pane.grid.selection {
                                 if a == b {
-                                    tab.grid.selection = None;
+                                    pane.grid.selection = None;
                                     self.dirty = true;
                                 }
                             }
@@ -754,8 +972,8 @@ impl PointerHandler for TermApp {
                         0
                     };
                     if delta != 0 {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.grid.scroll_view(delta as isize);
+                        if let Some(pane) = self.active_pane_mut() {
+                            pane.grid.scroll_view(delta as isize);
                             self.dirty = true;
                         }
                     }
@@ -970,6 +1188,10 @@ fn main() {
         cwd: cli.cwd,
         tabs: Vec::new(),
         active_tab: 0,
+        search_open: false,
+        search_query: String::new(),
+        search_matches: Vec::new(),
+        search_idx: 0,
         text_engine: TextEngine::new(),
         renderer: TermRenderer::new(),
         canvas: None,
@@ -1009,8 +1231,8 @@ fn main() {
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             let app_cursor = app
-                .active_tab_ref()
-                .map(|t| t.grid.app_cursor_keys)
+                .active_pane_ref()
+                .map(|p| p.grid.app_cursor_keys)
                 .unwrap_or(false);
             if let Some(bytes) = encode_key(
                 sym,
@@ -1020,26 +1242,45 @@ fn main() {
                 app.modifiers.shift,
                 app_cursor,
             ) {
-                if let Some(tab) = app.active_tab_mut() {
-                    tab.send_bytes(&bytes);
+                if let Some(pane) = app.active_pane_mut() {
+                    pane.send_bytes(&bytes);
                     app.dirty = true;
                 }
             }
         }
 
-        // Drain all open tab PTYs (non-blocking)
-        let mut closed_indices = Vec::new();
+        // Drain all open tab & split-pane PTYs (non-blocking)
+        let mut closed_tabs = Vec::new();
+        let mut resized_any = false;
         for idx in 0..app.tabs.len() {
-            let (got_data, eof) = app.tabs[idx].drain_pty();
-            if got_data && idx == app.active_tab {
-                app.dirty = true;
+            let mut closed_panes = Vec::new();
+            for p_idx in 0..app.tabs[idx].panes.len() {
+                let (got_data, eof) = app.tabs[idx].panes[p_idx].drain_pty();
+                if got_data && idx == app.active_tab {
+                    app.dirty = true;
+                }
+                if eof {
+                    closed_panes.push(p_idx);
+                }
             }
-            if eof {
-                closed_indices.push(idx);
+            for p_idx in closed_panes.into_iter().rev() {
+                app.tabs[idx].panes.remove(p_idx);
+                resized_any = true;
+            }
+            if app.tabs[idx].panes.is_empty() {
+                closed_tabs.push(idx);
+            } else {
+                let max_p = app.tabs[idx].panes.len() - 1;
+                if app.tabs[idx].active_pane > max_p {
+                    app.tabs[idx].active_pane = max_p;
+                }
             }
         }
-        for idx in closed_indices.into_iter().rev() {
+        for idx in closed_tabs.into_iter().rev() {
             app.close_tab(idx);
+        }
+        if resized_any && !app.exit {
+            app.sync_all_tab_sizes();
         }
         if app.exit {
             break;
@@ -1061,18 +1302,21 @@ fn main() {
         }
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut fds = Vec::with_capacity(1 + app.tabs.len());
+            let total_panes: usize = app.tabs.iter().map(|t| t.panes.len()).sum();
+            let mut fds = Vec::with_capacity(1 + total_panes);
             fds.push(libc::pollfd {
                 fd: guard.connection_fd().as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
             for tab in &app.tabs {
-                fds.push(libc::pollfd {
-                    fd: tab.pty.raw_fd(),
-                    events: libc::POLLIN | libc::POLLHUP,
-                    revents: 0,
-                });
+                for pane in &tab.panes {
+                    fds.push(libc::pollfd {
+                        fd: pane.pty.raw_fd(),
+                        events: libc::POLLIN | libc::POLLHUP,
+                        revents: 0,
+                    });
+                }
             }
 
             let poll_ms = app.key_repeater.poll_timeout_ms(50);

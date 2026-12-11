@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use vexel_protocol::Theme;
 use vexel_ui::{Canvas, Color, RasterizedGlyph, TextAlign, TextEngine, TextStyle};
 
-use crate::grid::{GridPos, TermColor, TerminalGrid};
+use crate::grid::{GridPos, SearchMatch, TermColor, TerminalGrid};
 use crate::palette::TerminalPalette;
 
 pub const TABBAR_HEIGHT_LOGICAL: i32 = 30;
@@ -90,12 +90,20 @@ impl GlyphAtlas {
     }
 }
 
+pub struct SearchOverlay<'a> {
+    pub query: &'a str,
+    pub matches: &'a [SearchMatch],
+    pub active_idx: usize,
+}
+
 pub struct TermRenderer {
     pub atlas: GlyphAtlas,
     pub tab_hits: Vec<(Rect, TabBarHit)>,
     pub hovered_tab: Option<TabBarHit>,
     pub render_scale: f32,
     pub grid_origin_phys: (i32, i32),
+    /// Per-pane `(origin_x, origin_y, width_px)` in physical pixels for click-to-focus & hit-testing
+    pub pane_rects_phys: Vec<(i32, i32, i32)>,
 }
 
 impl TermRenderer {
@@ -106,7 +114,45 @@ impl TermRenderer {
             hovered_tab: None,
             render_scale: 2.0,
             grid_origin_phys: (20, 76),
+            pane_rects_phys: Vec::new(),
         }
+    }
+
+    pub fn hit_test_pane(&self, logical_x: f64, logical_y: f64) -> Option<usize> {
+        let px = (logical_x * self.render_scale as f64).round() as i32;
+        let py = (logical_y * self.render_scale as f64).round() as i32;
+        for (i, &(ox, oy, pw)) in self.pane_rects_phys.iter().enumerate() {
+            if py >= oy && px >= ox - 8 && px <= ox + pw + 8 {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn pixel_to_cell_in_pane(
+        &self,
+        pane_idx: usize,
+        logical_x: f64,
+        logical_y: f64,
+        cols: usize,
+        rows: usize,
+    ) -> Option<GridPos> {
+        let px = (logical_x * self.render_scale as f64).round() as i32;
+        let py = (logical_y * self.render_scale as f64).round() as i32;
+        let (ox, oy) = self
+            .pane_rects_phys
+            .get(pane_idx)
+            .map(|&(x, y, _)| (x, y))
+            .unwrap_or(self.grid_origin_phys);
+        if py < oy {
+            return None;
+        }
+        let col = ((px - ox).max(0) / self.atlas.cell_w.max(1)) as usize;
+        let row = ((py - oy).max(0) / self.atlas.cell_h.max(1)) as usize;
+        Some(GridPos {
+            row: row.min(rows.saturating_sub(1)),
+            col: col.min(cols.saturating_sub(1)),
+        })
     }
 
     pub fn hit_test_tabbar(&self, logical_x: f64, logical_y: f64) -> Option<TabBarHit> {
@@ -119,27 +165,6 @@ impl TermRenderer {
         None
     }
 
-    pub fn pixel_to_cell(
-        &self,
-        logical_x: f64,
-        logical_y: f64,
-        cols: usize,
-        rows: usize,
-    ) -> Option<GridPos> {
-        let px = (logical_x * self.render_scale as f64).round() as i32;
-        let py = (logical_y * self.render_scale as f64).round() as i32;
-        let (ox, oy) = self.grid_origin_phys;
-        if py < oy {
-            return None;
-        }
-        let col = ((px - ox).max(0) / self.atlas.cell_w.max(1)) as usize;
-        let row = ((py - oy).max(0) / self.atlas.cell_h.max(1)) as usize;
-        Some(GridPos {
-            row: row.min(rows.saturating_sub(1)),
-            col: col.min(cols.saturating_sub(1)),
-        })
-    }
-
     pub fn compute_grid_dims(
         &mut self,
         text: &mut TextEngine,
@@ -148,6 +173,7 @@ impl TermRenderer {
         logical_h: u32,
         font_pt: f32,
         buf_scale: f32,
+        pane_count: usize,
     ) -> (usize, usize) {
         let phys_w = (logical_w as f32 * buf_scale).round() as i32;
         let phys_h = (logical_h as f32 * buf_scale).round() as i32;
@@ -159,8 +185,10 @@ impl TermRenderer {
         let pad_y = (GRID_PAD_Y_LOGICAL as f32 * buf_scale).round() as i32;
         let tab_h = (TABBAR_HEIGHT_LOGICAL as f32 * buf_scale).round() as i32;
         let sb_reserve = (8.0 * buf_scale).round() as i32;
+        let n = pane_count.clamp(1, 2) as i32;
+        let pane_phys_w = phys_w / n;
 
-        let usable_w = (phys_w - pad_x * 2 - sb_reserve).max(self.atlas.cell_w * 10);
+        let usable_w = (pane_phys_w - pad_x * 2 - sb_reserve).max(self.atlas.cell_w * 10);
         let usable_h = (phys_h - tab_h - pad_y * 2).max(self.atlas.cell_h * 2);
 
         let cols = (usable_w / self.atlas.cell_w).max(10) as usize;
@@ -177,13 +205,20 @@ impl TermRenderer {
         palette: &TerminalPalette,
         tab_titles: &[String],
         active_tab: usize,
-        grid: &TerminalGrid,
+        panes: &[&TerminalGrid],
+        active_pane: usize,
+        search: Option<SearchOverlay<'_>>,
         font_pt: f32,
         window_focused: bool,
         buf_scale: f32,
     ) {
         self.tab_hits.clear();
+        self.pane_rects_phys.clear();
         self.render_scale = buf_scale;
+
+        let Some(&grid) = panes.get(active_pane).or_else(|| panes.first()) else {
+            return;
+        };
 
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
@@ -391,116 +426,209 @@ impl TermRenderer {
         );
         self.tab_hits.push((plus_rect, TabBarHit::NewTab));
 
-        // 2. Terminal Cell Grid
+        // 2. Terminal Cell Grid(s) — single pane or side-by-side split panes!
         let pad_x = (GRID_PAD_X_LOGICAL as f32 * s).round() as i32;
         let pad_y = (GRID_PAD_Y_LOGICAL as f32 * s).round() as i32;
-        let ox = pad_x;
         let oy = tab_h + pad_y;
-        self.grid_origin_phys = (ox, oy);
+        self.grid_origin_phys = (pad_x, oy);
 
         let cw = self.atlas.cell_w;
         let ch = self.atlas.cell_h;
-        let cursor_vis = grid.cursor_visible && grid.scroll_offset == 0;
+        let pane_count = panes.len().max(1);
+        let pane_slot_w = w / pane_count as i32;
 
-        for row in 0..grid.rows {
-            let Some(line) = grid.visible_row(row) else {
-                continue;
-            };
-            let cell_y = oy + (row as i32) * ch;
-            if cell_y >= h {
-                break;
+        for (p_idx, p_grid) in panes.iter().enumerate() {
+            let slot_x = (p_idx as i32) * pane_slot_w;
+            let slot_right = if p_idx + 1 == pane_count { w } else { slot_x + pane_slot_w };
+            let ox = slot_x + pad_x;
+            self.pane_rects_phys.push((ox, oy, slot_right - slot_x - pad_x * 2));
+
+            let is_active_pane = p_idx == active_pane;
+            let pane_focused = window_focused && is_active_pane;
+            if pane_count > 1 {
+                if p_idx > 0 {
+                    let div_w = (2.0 * s).round().max(2.0) as i32;
+                    canvas.fill_rect_fast(slot_x, tab_h, div_w, h - tab_h, palette.border);
+                }
+                if is_active_pane {
+                    let bar_h = (2.0 * s).round().max(2.0) as i32;
+                    canvas.fill_rect_fast(slot_x, tab_h, slot_right - slot_x, bar_h, palette.accent);
+                }
             }
 
-            for col in 0..grid.cols.min(line.len()) {
-                let cell = line[col];
-                let cell_x = ox + (col as i32) * cw;
-                if cell_x >= w {
+            let cursor_vis = p_grid.cursor_visible && p_grid.scroll_offset == 0;
+            let pane_search = if is_active_pane { search.as_ref() } else { None };
+
+            for row in 0..p_grid.rows {
+                let Some(line) = p_grid.visible_row(row) else {
+                    continue;
+                };
+                let cell_y = oy + (row as i32) * ch;
+                if cell_y >= h {
                     break;
                 }
+                let abs_line = p_grid.abs_line_for_visible_row(row);
 
-                let is_cursor = cursor_vis && row == grid.cursor_row && col == grid.cursor_col;
-                let is_sel = grid.is_selected(row, col);
-
-                let mut fg_col = resolve_color(cell.fg, palette, true, cell.flags.bold);
-                let mut bg_col = resolve_color(cell.bg, palette, false, false);
-                if cell.flags.inverse {
-                    std::mem::swap(&mut fg_col, &mut bg_col);
-                }
-                if cell.flags.dim {
-                    fg_col = fg_col.with_alpha(155);
-                }
-
-                // Cell background fill (skip default bg unless inverted/selected/cursor!)
-                if is_cursor && window_focused {
-                    canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.cursor);
-                    fg_col = palette.bg;
-                } else {
-                    if bg_col != palette.bg || cell.flags.inverse {
-                        canvas.fill_rect_fast(cell_x, cell_y, cw, ch, bg_col);
+                for col in 0..p_grid.cols.min(line.len()) {
+                    let cell = line[col];
+                    let cell_x = ox + (col as i32) * cw;
+                    if cell_x >= slot_right {
+                        break;
                     }
-                    if is_sel {
-                        canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.selection_bg);
-                    }
-                }
 
-                if cell.ch != ' ' && cell.ch != '\0' {
-                    let glyph = self.atlas.get_or_rasterize(
-                        text,
-                        cell.ch,
-                        size_px,
-                        cell.flags.bold,
-                        cell.flags.italic,
-                    );
-                    if glyph.width > 0 && glyph.height > 0 {
-                        canvas.blit_alpha_mask(
-                            &glyph.mask,
-                            glyph.width,
-                            glyph.height,
-                            cell_x + glyph.offset_x,
-                            cell_y + glyph.offset_y,
-                            fg_col,
+                    let is_cursor = cursor_vis && row == p_grid.cursor_row && col == p_grid.cursor_col;
+                    let is_sel = p_grid.is_selected(row, col);
+
+                    let mut match_kind: u8 = 0; // 1 = match, 2 = active match
+                    if let Some(so) = pane_search {
+                        for (mi, m) in so.matches.iter().enumerate() {
+                            if m.abs_line == abs_line && col >= m.col_start && col < m.col_end {
+                                match_kind = if mi == so.active_idx { 2 } else { 1 };
+                                break;
+                            }
+                        }
+                    }
+
+                    let mut fg_col = resolve_color(cell.fg, palette, true, cell.flags.bold);
+                    let mut bg_col = resolve_color(cell.bg, palette, false, false);
+                    if cell.flags.inverse {
+                        std::mem::swap(&mut fg_col, &mut bg_col);
+                    }
+                    if cell.flags.dim {
+                        fg_col = fg_col.with_alpha(155);
+                    }
+
+                    // Cell background fill (skip default bg unless inverted/selected/match/cursor!)
+                    if is_cursor && pane_focused {
+                        canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.cursor);
+                        fg_col = palette.bg;
+                    } else {
+                        if bg_col != palette.bg || cell.flags.inverse {
+                            canvas.fill_rect_fast(cell_x, cell_y, cw, ch, bg_col);
+                        }
+                        if match_kind == 2 {
+                            canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.accent);
+                            fg_col = palette.bg;
+                        } else if match_kind == 1 {
+                            canvas.fill_rect_fast(cell_x, cell_y, cw, ch, Color::rgba(229, 160, 67, 130));
+                        }
+                        if is_sel {
+                            canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.selection_bg);
+                        }
+                    }
+
+                    if cell.ch != ' ' && cell.ch != '\0' {
+                        let glyph = self.atlas.get_or_rasterize(
+                            text,
+                            cell.ch,
+                            size_px,
+                            cell.flags.bold,
+                            cell.flags.italic,
                         );
+                        if glyph.width > 0 && glyph.height > 0 {
+                            canvas.blit_alpha_mask(
+                                &glyph.mask,
+                                glyph.width,
+                                glyph.height,
+                                cell_x + glyph.offset_x,
+                                cell_y + glyph.offset_y,
+                                fg_col,
+                            );
+                        }
+                    }
+
+                    if cell.flags.underline {
+                        let line_t = (1.0 * s).round().max(1.0) as i32;
+                        canvas.fill_rect_fast(cell_x, cell_y + ch - line_t - 1, cw, line_t, fg_col);
+                    }
+                    if cell.flags.strikethrough {
+                        let line_t = (1.0 * s).round().max(1.0) as i32;
+                        canvas.fill_rect_fast(cell_x, cell_y + ch / 2, cw, line_t, fg_col);
+                    }
+
+                    // Unfocused cursor: crisp hollow accent frame
+                    if is_cursor && !pane_focused {
+                        let t = (1.0 * s).round().max(1.0) as i32;
+                        canvas.fill_rect_fast(cell_x, cell_y, cw, t, palette.cursor);
+                        canvas.fill_rect_fast(cell_x, cell_y + ch - t, cw, t, palette.cursor);
+                        canvas.fill_rect_fast(cell_x, cell_y, t, ch, palette.cursor);
+                        canvas.fill_rect_fast(cell_x + cw - t, cell_y, t, ch, palette.cursor);
                     }
                 }
+            }
 
-                if cell.flags.underline {
-                    let line_t = (1.0 * s).round().max(1.0) as i32;
-                    canvas.fill_rect_fast(cell_x, cell_y + ch - line_t - 1, cw, line_t, fg_col);
-                }
-                if cell.flags.strikethrough {
-                    let line_t = (1.0 * s).round().max(1.0) as i32;
-                    canvas.fill_rect_fast(cell_x, cell_y + ch / 2, cw, line_t, fg_col);
-                }
-
-                // Unfocused cursor: crisp hollow accent frame
-                if is_cursor && !window_focused {
-                    let t = (1.0 * s).round().max(1.0) as i32;
-                    canvas.fill_rect_fast(cell_x, cell_y, cw, t, palette.cursor);
-                    canvas.fill_rect_fast(cell_x, cell_y + ch - t, cw, t, palette.cursor);
-                    canvas.fill_rect_fast(cell_x, cell_y, t, ch, palette.cursor);
-                    canvas.fill_rect_fast(cell_x + cw - t, cell_y, t, ch, palette.cursor);
-                }
+            // 3. Subtle right-edge scrollback indicator per pane
+            let sb_len = p_grid.scrollback.len();
+            if sb_len > 0 && !p_grid.is_alt_screen() {
+                let track_y = tab_h + pad_y;
+                let track_h = (h - track_y - pad_y).max(20);
+                let total_lines = (sb_len + p_grid.rows) as f32;
+                let thumb_h = ((p_grid.rows as f32 / total_lines) * track_h as f32)
+                    .clamp(24.0 * s, track_h as f32);
+                let pos_frac = 1.0 - (p_grid.scroll_offset as f32 / sb_len as f32).clamp(0.0, 1.0);
+                let thumb_y = track_y as f32 + pos_frac * (track_h as f32 - thumb_h);
+                let bar_w = (4.0 * s).round().max(3.0);
+                let bar_x = (slot_right as f32) - bar_w - (3.0 * s);
+                let col = if p_grid.scroll_offset > 0 {
+                    palette.accent.with_alpha(190)
+                } else {
+                    palette.text_sec.with_alpha(70)
+                };
+                canvas.fill_rounded_rect(bar_x, thumb_y, bar_w, thumb_h, bar_w * 0.5, col);
             }
         }
 
-        // 3. Subtle right-edge scrollback indicator when scrollback is non-empty
-        let sb_len = grid.scrollback.len();
-        if sb_len > 0 && !grid.is_alt_screen() {
-            let track_y = tab_h + pad_y;
-            let track_h = (h - track_y - pad_y).max(20);
-            let total_lines = (sb_len + grid.rows) as f32;
-            let thumb_h = ((grid.rows as f32 / total_lines) * track_h as f32)
-                .clamp(24.0 * s, track_h as f32);
-            let pos_frac = 1.0 - (grid.scroll_offset as f32 / sb_len as f32).clamp(0.0, 1.0);
-            let thumb_y = track_y as f32 + pos_frac * (track_h as f32 - thumb_h);
-            let bar_w = (4.0 * s).round().max(3.0);
-            let bar_x = (w as f32) - bar_w - (3.0 * s);
-            let col = if grid.scroll_offset > 0 {
-                palette.accent.with_alpha(190)
+        // 4. Floating Scrollback Search Bar (Ctrl+Shift+F)
+        if let Some(so) = search {
+            let bar_w = (310.0 * s).min((w as f32) - 24.0 * s).max(160.0);
+            let bar_h = 32.0 * s;
+            let bar_x = (w as f32) - bar_w - 12.0 * s;
+            let bar_y = tab_h as f32 + 8.0 * s;
+            canvas.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 6.0 * s, palette.tabbar_bg.with_alpha(244));
+            canvas.stroke_rounded_rect(bar_x, bar_y, bar_w, bar_h, 6.0 * s, (1.25 * s).max(1.5), palette.accent);
+
+            let count_lbl = if so.matches.is_empty() {
+                if so.query.is_empty() {
+                    "Suchen...".to_string()
+                } else {
+                    "0/0".to_string()
+                }
             } else {
-                palette.text_sec.with_alpha(70)
+                format!("{}/{}", so.active_idx + 1, so.matches.len())
             };
-            canvas.fill_rounded_rect(bar_x, thumb_y, bar_w, thumb_h, bar_w * 0.5, col);
+            let query_disp = format!("🔍 {}_", so.query);
+            text.draw_text(
+                canvas,
+                &query_disp,
+                (bar_x + 10.0 * s) as i32,
+                bar_y as i32,
+                (bar_w * 0.68) as i32,
+                bar_h as i32,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: 11.5 * s,
+                    bold: false,
+                    color: palette.fg,
+                    align: TextAlign::Left,
+                },
+            );
+            text.draw_text(
+                canvas,
+                &count_lbl,
+                (bar_x + bar_w * 0.68) as i32,
+                bar_y as i32,
+                (bar_w * 0.30 - 6.0 * s) as i32,
+                bar_h as i32,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: 10.5 * s,
+                    bold: true,
+                    color: if so.matches.is_empty() { palette.text_sec } else { palette.accent },
+                    align: TextAlign::Right,
+                },
+            );
         }
     }
 }

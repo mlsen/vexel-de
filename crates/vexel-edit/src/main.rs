@@ -40,8 +40,11 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::editor::{read_wayland_clipboard, EditorBuffer, VimMode};
-use crate::ui::{EditHit, EditRenderer};
+use crate::editor::{
+    read_wayland_clipboard, scan_project_files, search_project, EditorBuffer, ProjectEntry,
+    ProjectHit, VimMode,
+};
+use crate::ui::{EditHit, EditRenderer, ProjectSearchOverlay};
 
 const BTN_LEFT: u32 = 0x110;
 const BUF_SCALE: u32 = 2;
@@ -70,6 +73,15 @@ struct EditApp {
     tabs: Vec<EditorBuffer>,
     active_tab: usize,
     hovered: Option<EditHit>,
+
+    project_root: PathBuf,
+    sidebar_open: bool,
+    project_entries: Vec<ProjectEntry>,
+    sidebar_scroll: usize,
+    proj_search_open: bool,
+    proj_search_query: String,
+    proj_search_hits: Vec<ProjectHit>,
+    proj_search_sel: usize,
 
     status_msg: String,
     status_until: Option<Instant>,
@@ -105,6 +117,57 @@ impl EditApp {
         let vr = self.renderer.visible_rows;
         let vc = self.renderer.visible_cols;
         self.buf_mut().ensure_visible(vr, vc);
+    }
+
+    fn refresh_project_entries(&mut self) {
+        self.project_entries = scan_project_files(&self.project_root, 200);
+    }
+
+    fn open_or_focus_file(&mut self, path: PathBuf, jump_line: Option<usize>) {
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|b| b.path.as_ref() == Some(&path))
+        {
+            self.active_tab = idx;
+        } else {
+            match EditorBuffer::from_file(path.clone()) {
+                Ok(buf) => {
+                    // Replace a single pristine untitled tab instead of cluttering tabbar
+                    if self.tabs.len() == 1
+                        && self.tabs[0].path.is_none()
+                        && !self.tabs[0].modified
+                        && self.tabs[0].lines.len() == 1
+                        && self.tabs[0].lines[0].is_empty()
+                    {
+                        self.tabs[0] = buf;
+                        self.active_tab = 0;
+                    } else {
+                        self.tabs.push(buf);
+                        self.active_tab = self.tabs.len() - 1;
+                    }
+                }
+                Err(e) => {
+                    self.set_status(e);
+                    return;
+                }
+            }
+        }
+        if let Some(ln) = jump_line {
+            let max_r = self.buf().lines.len().saturating_sub(1);
+            self.buf_mut().row = ln.min(max_r);
+            self.buf_mut().col = 0;
+            self.buf_mut().move_first_non_blank();
+            self.sync_visible();
+        }
+        self.dirty = true;
+    }
+
+    fn open_selected_search_hit(&mut self) {
+        if let Some(hit) = self.proj_search_hits.get(self.proj_search_sel).cloned() {
+            self.proj_search_open = false;
+            self.open_or_focus_file(hit.path, Some(hit.line_idx));
+        }
     }
 
     fn close_tab(&mut self, idx: usize, force: bool) {
@@ -221,9 +284,73 @@ impl EditApp {
         let shift = self.modifiers.shift;
         let mode = self.buf().mode;
 
+        // Project-Wide Search Overlay (Ctrl+Shift+F)
+        if self.proj_search_open {
+            match sym {
+                Keysym::Escape => {
+                    self.proj_search_open = false;
+                    self.dirty = true;
+                    return false;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.open_selected_search_hit();
+                    return false;
+                }
+                Keysym::Up => {
+                    self.proj_search_sel = self.proj_search_sel.saturating_sub(1);
+                    self.dirty = true;
+                    return true;
+                }
+                Keysym::Down => {
+                    if !self.proj_search_hits.is_empty() {
+                        self.proj_search_sel = (self.proj_search_sel + 1).min(self.proj_search_hits.len() - 1);
+                        self.dirty = true;
+                    }
+                    return true;
+                }
+                Keysym::BackSpace => {
+                    self.proj_search_query.pop();
+                    self.proj_search_hits = search_project(&self.project_root, &self.proj_search_query, 60);
+                    self.proj_search_sel = 0;
+                    self.dirty = true;
+                    return true;
+                }
+                _ => {
+                    if !ctrl {
+                        if let Some(t) = utf8 {
+                            let clean: String = t.chars().filter(|c| !c.is_control()).collect();
+                            if !clean.is_empty() {
+                                self.proj_search_query.push_str(&clean);
+                                self.proj_search_hits = search_project(&self.project_root, &self.proj_search_query, 60);
+                                self.proj_search_sel = 0;
+                                self.dirty = true;
+                                return false;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+
         // Global shortcuts (work in any mode)
         if ctrl {
             match sym {
+                Keysym::b | Keysym::B => {
+                    self.sidebar_open = !self.sidebar_open;
+                    if self.sidebar_open {
+                        self.refresh_project_entries();
+                    }
+                    self.dirty = true;
+                    return false;
+                }
+                Keysym::f | Keysym::F if shift => {
+                    self.proj_search_open = true;
+                    self.proj_search_hits = search_project(&self.project_root, &self.proj_search_query, 60);
+                    self.proj_search_sel = 0;
+                    self.dirty = true;
+                    return false;
+                }
                 Keysym::s | Keysym::S => {
                     match self.buf_mut().save(None) {
                         Ok(m) => self.set_status(m),
@@ -552,6 +679,13 @@ impl EditApp {
         }
 
         match ch {
+            '%' => {
+                if self.buf_mut().jump_matching_bracket() {
+                    self.sync_visible();
+                    self.dirty = true;
+                }
+                false
+            }
             'h' => {
                 self.buf_mut().move_left();
                 self.sync_visible();
@@ -777,6 +911,16 @@ impl EditApp {
             ""
         };
 
+        let proj_search = if self.proj_search_open {
+            Some(ProjectSearchOverlay {
+                query: &self.proj_search_query,
+                hits: &self.proj_search_hits,
+                selected: self.proj_search_sel,
+            })
+        } else {
+            None
+        };
+
         self.renderer.render(
             canvas,
             &mut self.text_engine,
@@ -785,6 +929,10 @@ impl EditApp {
             self.font_pt,
             &self.tabs,
             self.active_tab,
+            self.sidebar_open,
+            &self.project_entries,
+            self.sidebar_scroll,
+            proj_search,
             self.hovered,
             status_now,
         );
@@ -919,6 +1067,13 @@ impl PointerHandler for EditApp {
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     if let Some(hit) = self.renderer.hit_test(px, py) {
                         match hit {
+                            EditHit::ToggleSidebar => {
+                                self.sidebar_open = !self.sidebar_open;
+                                if self.sidebar_open {
+                                    self.refresh_project_entries();
+                                }
+                                self.dirty = true;
+                            }
                             EditHit::SelectTab(i) if i < self.tabs.len() => {
                                 self.active_tab = i;
                                 self.dirty = true;
@@ -928,6 +1083,17 @@ impl PointerHandler for EditApp {
                                 self.tabs.push(EditorBuffer::new_empty());
                                 self.active_tab = self.tabs.len() - 1;
                                 self.dirty = true;
+                            }
+                            EditHit::OpenProjectFile(i) => {
+                                if let Some(entry) = self.project_entries.get(i).cloned() {
+                                    if !entry.is_dir {
+                                        self.open_or_focus_file(entry.path, None);
+                                    }
+                                }
+                            }
+                            EditHit::SelectSearchHit(i) => {
+                                self.proj_search_sel = i;
+                                self.open_selected_search_hit();
                             }
                             _ => {}
                         }
@@ -1032,6 +1198,15 @@ fn main() {
         Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
     });
 
+    let project_root = tabs
+        .first()
+        .and_then(|b| b.path.as_ref())
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+
     let mut app = EditApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -1051,6 +1226,14 @@ fn main() {
         tabs,
         active_tab: 0,
         hovered: None,
+        project_root,
+        sidebar_open: false,
+        project_entries: Vec::new(),
+        sidebar_scroll: 0,
+        proj_search_open: false,
+        proj_search_query: String::new(),
+        proj_search_hits: Vec::new(),
+        proj_search_sel: 0,
         status_msg: String::new(),
         status_until: None,
         last_title: String::new(),

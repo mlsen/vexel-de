@@ -3,18 +3,28 @@ use std::collections::HashMap;
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{Canvas, Color, RasterizedGlyph, TextAlign, TextEngine, TextStyle};
 
-use crate::editor::{EditorBuffer, VimMode};
+use crate::editor::{EditorBuffer, GitLineMark, ProjectEntry, ProjectHit, VimMode};
 use crate::syntax::{tokenize_line, TokenKind};
 
 pub const TAB_BAR_H: f32 = 34.0;
 pub const STATUS_H: f32 = 26.0;
 pub const CMD_BAR_H: f32 = 24.0;
+pub const SIDEBAR_W: f32 = 210.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditHit {
+    ToggleSidebar,
     SelectTab(usize),
     CloseTab(usize),
     NewTab,
+    OpenProjectFile(usize),
+    SelectSearchHit(usize),
+}
+
+pub struct ProjectSearchOverlay<'a> {
+    pub query: &'a str,
+    pub hits: &'a [ProjectHit],
+    pub selected: usize,
 }
 
 struct HitRect {
@@ -31,6 +41,7 @@ pub struct EditRenderer {
     cached_px_tenths: u32,
     pub cell_w: i32,
     pub cell_h: i32,
+    pub sidebar_w: i32,
     pub gutter_w: i32,
     pub editor_y0: i32,
     pub visible_rows: usize,
@@ -46,6 +57,7 @@ impl EditRenderer {
             cached_px_tenths: 0,
             cell_w: 16,
             cell_h: 32,
+            sidebar_w: 0,
             gutter_w: 96,
             editor_y0: 68,
             visible_rows: 24,
@@ -64,12 +76,12 @@ impl EditRenderer {
     }
 
     pub fn pixel_to_doc(&self, px: f32, py: f32, scroll_row: usize, scroll_col: usize) -> Option<(usize, usize)> {
-        if (py as i32) < self.editor_y0 {
+        if (py as i32) < self.editor_y0 || (px as i32) < self.sidebar_w {
             return None;
         }
         let rel_y = (py as i32 - self.editor_y0).max(0);
         let row = scroll_row + (rel_y / self.cell_h.max(1)) as usize;
-        let rel_x = (px as i32 - self.gutter_w).max(0);
+        let rel_x = (px as i32 - self.sidebar_w - self.gutter_w).max(0);
         let col = scroll_col + (rel_x / self.cell_w.max(1)) as usize;
         Some((row, col))
     }
@@ -105,6 +117,10 @@ impl EditRenderer {
         font_pt: f32,
         tabs: &[EditorBuffer],
         active_tab: usize,
+        sidebar_open: bool,
+        project_entries: &[ProjectEntry],
+        sidebar_scroll: usize,
+        project_search: Option<ProjectSearchOverlay<'_>>,
         hovered: Option<EditHit>,
         status_msg: &str,
     ) {
@@ -140,9 +156,47 @@ impl EditRenderer {
         canvas.fill_rect_fast(0, 0, w, tb_h, c_title);
         canvas.fill_rect_fast(0, tb_h - 1, w, 1, c_border);
 
-        let mut tx = (8.0 * s).round();
         let tab_h = tb_h as f32 - 6.0 * s;
         let tab_y = 3.0 * s;
+
+        // Sidebar toggle button ("≡") on far left of tab bar
+        let sb_btn_w = 28.0 * s;
+        let sb_btn_x = 6.0 * s;
+        if sidebar_open || hovered == Some(EditHit::ToggleSidebar) {
+            canvas.fill_rounded_rect(
+                sb_btn_x,
+                tab_y,
+                sb_btn_w,
+                tab_h,
+                5.0 * s,
+                if sidebar_open { c_accent.with_alpha(44) } else { c_surf },
+            );
+        }
+        text.draw_text(
+            canvas,
+            "≡",
+            sb_btn_x as i32,
+            tab_y as i32,
+            sb_btn_w as i32,
+            tab_h as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.0 * s,
+                bold: true,
+                color: if sidebar_open { c_accent } else { c_sec },
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+        self.hits.push(HitRect {
+            x: sb_btn_x,
+            y: tab_y,
+            w: sb_btn_w,
+            h: tab_h,
+            hit: EditHit::ToggleSidebar,
+        });
+
+        let mut tx = sb_btn_x + sb_btn_w + 6.0 * s;
         for (idx, buf) in tabs.iter().enumerate() {
             let active = idx == active_tab;
             let name = buf.display_name();
@@ -266,32 +320,122 @@ impl EditRenderer {
             return;
         };
 
-        // 2. Editor Code Canvas + Line Number Gutter
+        // 2. Optional Collapsible Project File Explorer Sidebar (Ctrl+B)
         let st_h = (STATUS_H * s).round() as i32;
         let cmd_h = (CMD_BAR_H * s).round() as i32;
         let editor_y0 = tb_h + (4.0 * s) as i32;
         let editor_y1 = (h - st_h - cmd_h).max(editor_y0 + self.cell_h);
         let editor_h = editor_y1 - editor_y0;
 
+        let sidebar_w = if sidebar_open && w > (420.0 * s) as i32 {
+            (SIDEBAR_W * s).round() as i32
+        } else {
+            0
+        };
+        self.sidebar_w = sidebar_w;
+
+        if sidebar_w > 0 {
+            canvas.fill_rect_fast(0, tb_h, sidebar_w, editor_y1 - tb_h, c_title);
+            canvas.fill_rect_fast(sidebar_w - 1, tb_h, 1, editor_y1 - tb_h, c_border);
+            let hdr_h = (24.0 * s).round() as i32;
+            text.draw_text(
+                canvas,
+                "EXPLORER",
+                (10.0 * s) as i32,
+                tb_h + (2.0 * s) as i32,
+                sidebar_w - (20.0 * s) as i32,
+                hdr_h,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 9.5 * s,
+                    bold: true,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            let row_h = (22.0 * s).round() as i32;
+            let mut sy = tb_h + hdr_h;
+            let active_path = buf.path.as_ref();
+            for (idx, entry) in project_entries.iter().enumerate().skip(sidebar_scroll) {
+                if sy + row_h > editor_y1 {
+                    break;
+                }
+                let is_cur = active_path.map(|p| p == &entry.path).unwrap_or(false);
+                let is_hov = hovered == Some(EditHit::OpenProjectFile(idx));
+                if is_cur {
+                    canvas.fill_rect_fast(0, sy, sidebar_w - 1, row_h, c_accent.with_alpha(44));
+                } else if is_hov {
+                    canvas.fill_rect_fast(0, sy, sidebar_w - 1, row_h, c_surf);
+                }
+                let indent = ((10.0 + entry.depth as f32 * 12.0) * s).round() as i32;
+                let base_name = entry
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&entry.rel_name);
+                let label = if entry.is_dir {
+                    format!("▸ {base_name}/")
+                } else {
+                    base_name.to_string()
+                };
+                text.draw_text(
+                    canvas,
+                    &label,
+                    indent,
+                    sy,
+                    (sidebar_w - indent - (8.0 * s) as i32).max(20),
+                    row_h,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.0 * s,
+                        bold: is_cur || entry.is_dir,
+                        color: if is_cur {
+                            c_accent
+                        } else if entry.is_dir {
+                            c_sec
+                        } else {
+                            c_text
+                        },
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+                if !entry.is_dir {
+                    self.hits.push(HitRect {
+                        x: 0.0,
+                        y: sy as f32,
+                        w: (sidebar_w - 1) as f32,
+                        h: row_h as f32,
+                        hit: EditHit::OpenProjectFile(idx),
+                    });
+                }
+                sy += row_h;
+            }
+        }
+
+        // 2b. Editor Code Canvas + Line Number Gutter + Git Diff Markers
         let digits = buf.lines.len().max(99).to_string().len().max(3);
         let gutter_w = if buf.show_numbers {
-            ((digits + 2) as i32 * self.cell_w + (10.0 * s) as i32).max((48.0 * s) as i32)
+            ((digits + 2) as i32 * self.cell_w + (12.0 * s) as i32).max((50.0 * s) as i32)
         } else {
             (10.0 * s) as i32
         };
 
+        let code_x0 = sidebar_w + gutter_w;
         self.editor_y0 = editor_y0;
         self.gutter_w = gutter_w;
         self.visible_rows = ((editor_h / self.cell_h.max(1)) as usize).max(1);
-        self.visible_cols = (((w - gutter_w - (12.0 * s) as i32) / self.cell_w.max(1)) as usize).max(8);
+        self.visible_cols = (((w - code_x0 - (12.0 * s) as i32) / self.cell_w.max(1)) as usize).max(8);
 
         if buf.show_numbers {
-            canvas.fill_rect_fast(0, tb_h, gutter_w - (4.0 * s) as i32, editor_y1 - tb_h, c_title);
-            canvas.fill_rect_fast(gutter_w - (4.0 * s) as i32, tb_h, 1, editor_y1 - tb_h, c_border);
+            canvas.fill_rect_fast(sidebar_w, tb_h, gutter_w - (4.0 * s) as i32, editor_y1 - tb_h, c_title);
+            canvas.fill_rect_fast(code_x0 - (4.0 * s) as i32, tb_h, 1, editor_y1 - tb_h, c_border);
         }
 
         let vis_range = buf.visual_range();
         let search_lc = buf.search_query.to_ascii_lowercase();
+        let matching_bracket = buf.find_matching_bracket();
 
         let tok_color = |kind: TokenKind| -> Color {
             match kind {
@@ -327,7 +471,7 @@ impl EditRenderer {
                     &g.mask,
                     g.width,
                     g.height,
-                    (10.0 * s) as i32 + g.offset_x,
+                    sidebar_w + (10.0 * s) as i32 + g.offset_x,
                     py + g.offset_y,
                     c_muted.with_alpha(130),
                 );
@@ -336,10 +480,10 @@ impl EditRenderer {
 
             // Active line highlight
             if doc_r == buf.row {
-                canvas.fill_rect_fast(gutter_w - (3.0 * s) as i32, py, w - gutter_w + (3.0 * s) as i32, self.cell_h, cur_line_hl);
+                canvas.fill_rect_fast(code_x0 - (3.0 * s) as i32, py, w - code_x0 + (3.0 * s) as i32, self.cell_h, cur_line_hl);
             }
 
-            // Line number (absolute or Vim relative!)
+            // Line number (absolute or Vim relative!) + Git diff gutter bar
             if buf.show_numbers {
                 let num = if buf.relative_numbers && doc_r != buf.row {
                     doc_r.abs_diff(buf.row)
@@ -348,13 +492,23 @@ impl EditRenderer {
                 };
                 let num_str = format!("{num:>digits$}");
                 let num_col = if doc_r == buf.row { c_accent } else { c_muted };
-                let mut nx = (8.0 * s) as i32;
+                let mut nx = sidebar_w + (8.0 * s) as i32;
                 for ch in num_str.chars() {
                     if ch != ' ' {
                         let g = self.get_glyph(text, ch, doc_r == buf.row, code_px);
                         canvas.blit_alpha_mask(&g.mask, g.width, g.height, nx + g.offset_x, py + g.offset_y, num_col);
                     }
                     nx += self.cell_w;
+                }
+
+                if let Some(mark) = buf.git_marks.get(&doc_r) {
+                    let mark_col = match mark {
+                        GitLineMark::Added => c_ok,
+                        GitLineMark::Modified => c_warn,
+                        GitLineMark::Deleted => c_err,
+                    };
+                    let bar_w = (3.0 * s).round().max(3.0) as i32;
+                    canvas.fill_rect_fast(code_x0 - (4.0 * s) as i32 - bar_w, py + 1, bar_w, self.cell_h - 2, mark_col);
                 }
             }
 
@@ -372,7 +526,7 @@ impl EditRenderer {
                     let c_len = search_lc.chars().count();
                     for mc in c_start..(c_start + c_len) {
                         if mc >= buf.scroll_col && mc < buf.scroll_col + self.visible_cols {
-                            let sx = gutter_w + (mc - buf.scroll_col) as i32 * self.cell_w;
+                            let sx = code_x0 + (mc - buf.scroll_col) as i32 * self.cell_w;
                             canvas.fill_rect_fast(sx, py, self.cell_w, self.cell_h, match_hl);
                         }
                     }
@@ -397,7 +551,7 @@ impl EditRenderer {
                     let s_vis = sc.max(buf.scroll_col);
                     let e_vis = ec.min(buf.scroll_col + self.visible_cols);
                     if e_vis > s_vis {
-                        let hx = gutter_w + (s_vis - buf.scroll_col) as i32 * self.cell_w;
+                        let hx = code_x0 + (s_vis - buf.scroll_col) as i32 * self.cell_w;
                         let hw = (e_vis - s_vis) as i32 * self.cell_w;
                         canvas.fill_rect_fast(hx, py, hw, self.cell_h, sel_hl);
                     }
@@ -411,16 +565,23 @@ impl EditRenderer {
                 if ch == ' ' || ch == '\t' {
                     continue;
                 }
-                let px = gutter_w + (doc_c - buf.scroll_col) as i32 * self.cell_w;
+                let px = code_x0 + (doc_c - buf.scroll_col) as i32 * self.cell_w;
                 let tok = tokens.get(doc_c).copied().unwrap_or(TokenKind::Normal);
                 let bold = tok == TokenKind::Keyword;
                 let is_block_cursor = doc_r == buf.row
                     && doc_c == buf.col
                     && matches!(buf.mode, VimMode::Normal | VimMode::Visual | VimMode::VisualLine);
 
+                let is_match_bracket = matching_bracket == Some((doc_r, doc_c))
+                    || (matching_bracket.is_some() && doc_r == buf.row && doc_c == buf.col);
+
                 let fg = if is_block_cursor { c_accent_txt } else { tok_color(tok) };
                 if is_block_cursor {
                     canvas.fill_rect_fast(px, py, self.cell_w, self.cell_h, c_accent);
+                } else if is_match_bracket {
+                    canvas.fill_rect_fast(px, py, self.cell_w, self.cell_h, c_accent.with_alpha(48));
+                    let bt = (1.0 * s).round().max(1.0) as i32;
+                    canvas.fill_rect_fast(px, py + self.cell_h - bt, self.cell_w, bt, c_accent);
                 }
                 let g = self.get_glyph(text, ch, bold, code_px);
                 canvas.blit_alpha_mask(&g.mask, g.width, g.height, px + g.offset_x, py + g.offset_y, fg);
@@ -428,7 +589,7 @@ impl EditRenderer {
 
             // Draw cursor when on empty/end-of-line or in INSERT mode (bar cursor)
             if doc_r == buf.row && buf.col >= buf.scroll_col && buf.col < buf.scroll_col + self.visible_cols {
-                let px = gutter_w + (buf.col - buf.scroll_col) as i32 * self.cell_w;
+                let px = code_x0 + (buf.col - buf.scroll_col) as i32 * self.cell_w;
                 if buf.mode == VimMode::Insert {
                     canvas.fill_rect_fast(px, py + 2, (2.0 * s).max(2.0) as i32, self.cell_h - 4, c_ok);
                 } else if buf.col >= chars.len() || chars[buf.col] == ' ' {
@@ -544,5 +705,122 @@ impl EditRenderer {
                 ..Default::default()
             },
         );
+
+        // 5. Floating Project-Wide Search Overlay (Ctrl+Shift+F)
+        if let Some(ps) = project_search {
+            let pw = (520.0 * s).min((w as f32) - 48.0 * s).max(260.0);
+            let max_vis = ps.hits.len().min(9);
+            let row_h = 30.0 * s;
+            let hdr_h = 40.0 * s;
+            let ph = hdr_h + (max_vis.max(1) as f32) * row_h + 14.0 * s;
+            let px0 = ((w as f32) - pw) * 0.5;
+            let py0 = tb_h as f32 + 20.0 * s;
+
+            canvas.fill_rounded_rect(px0, py0, pw, ph, 8.0 * s, c_title.with_alpha(248));
+            canvas.stroke_rounded_rect(px0, py0, pw, ph, 8.0 * s, (1.5 * s).max(1.5), c_accent);
+
+            let q_disp = format!("Projektsuche: {}|", ps.query);
+            text.draw_text(
+                canvas,
+                &q_disp,
+                (px0 + 12.0 * s) as i32,
+                (py0 + 4.0 * s) as i32,
+                (pw - 90.0 * s) as i32,
+                (hdr_h - 6.0 * s) as i32,
+                TextStyle {
+                    font_family: Some(mono_font),
+                    monospace: true,
+                    size: 12.0 * s,
+                    bold: true,
+                    color: c_text,
+                    align: TextAlign::Left,
+                },
+            );
+            let cnt = format!("{} Treffer", ps.hits.len());
+            text.draw_text(
+                canvas,
+                &cnt,
+                (px0 + pw - 96.0 * s) as i32,
+                (py0 + 4.0 * s) as i32,
+                (84.0 * s) as i32,
+                (hdr_h - 6.0 * s) as i32,
+                TextStyle {
+                    font_family: Some(mono_font),
+                    monospace: true,
+                    size: 10.5 * s,
+                    color: c_accent,
+                    align: TextAlign::Right,
+                    ..Default::default()
+                },
+            );
+            canvas.fill_rect_fast(px0 as i32 + 8, (py0 + hdr_h) as i32, pw as i32 - 16, 1, c_border);
+
+            if ps.hits.is_empty() {
+                text.draw_text(
+                    canvas,
+                    if ps.query.is_empty() { "Suchbegriff eingeben (Enter = Öffnen, Esc = Schließen)" } else { "Keine Treffer im Projekt" },
+                    (px0 + 12.0 * s) as i32,
+                    (py0 + hdr_h + 6.0 * s) as i32,
+                    (pw - 24.0 * s) as i32,
+                    row_h as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.0 * s,
+                        color: c_muted,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+            } else {
+                let start = ps.selected.saturating_sub(max_vis / 2).min(ps.hits.len().saturating_sub(max_vis));
+                for (vis_i, hit) in ps.hits.iter().enumerate().skip(start).take(max_vis) {
+                    let ry = py0 + hdr_h + 6.0 * s + (vis_i - start) as f32 * row_h;
+                    let is_sel = vis_i == ps.selected || hovered == Some(EditHit::SelectSearchHit(vis_i));
+                    if is_sel {
+                        canvas.fill_rounded_rect(px0 + 6.0 * s, ry, pw - 12.0 * s, row_h - 2.0 * s, 5.0 * s, c_accent.with_alpha(48));
+                    }
+                    let loc_lbl = format!("{}:{}", hit.rel_path, hit.line_idx + 1);
+                    text.draw_text(
+                        canvas,
+                        &loc_lbl,
+                        (px0 + 12.0 * s) as i32,
+                        ry as i32,
+                        (pw * 0.42) as i32,
+                        (row_h - 2.0 * s) as i32,
+                        TextStyle {
+                            font_family: Some(mono_font),
+                            monospace: true,
+                            size: 10.5 * s,
+                            bold: is_sel,
+                            color: c_accent,
+                            align: TextAlign::Left,
+                        },
+                    );
+                    text.draw_text(
+                        canvas,
+                        &hit.preview,
+                        (px0 + pw * 0.44) as i32,
+                        ry as i32,
+                        (pw * 0.54 - 12.0 * s) as i32,
+                        (row_h - 2.0 * s) as i32,
+                        TextStyle {
+                            font_family: Some(mono_font),
+                            monospace: true,
+                            size: 10.5 * s,
+                            color: c_text,
+                            align: TextAlign::Left,
+                            ..Default::default()
+                        },
+                    );
+                    self.hits.push(HitRect {
+                        x: px0 + 6.0 * s,
+                        y: ry,
+                        w: pw - 12.0 * s,
+                        h: row_h - 2.0 * s,
+                        hit: EditHit::SelectSearchHit(vis_i),
+                    });
+                }
+            }
+        }
     }
 }

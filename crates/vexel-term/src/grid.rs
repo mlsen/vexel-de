@@ -50,6 +50,14 @@ struct SavedCursor {
     flags: CellFlags,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Absolute line index across `scrollback` (0..scrollback.len()) + `cells` (scrollback.len()..)
+    pub abs_line: usize,
+    pub col_start: usize,
+    pub col_end: usize, // exclusive
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GridPos {
     pub row: usize,
@@ -256,6 +264,102 @@ impl TerminalGrid {
             }
         }
         if out.is_empty() { None } else { Some(out) }
+    }
+
+    pub fn abs_line_for_visible_row(&self, vis_row: usize) -> usize {
+        if self.is_alt_screen() {
+            return vis_row;
+        }
+        let sb_len = self.scrollback.len();
+        let start = sb_len.saturating_sub(self.scroll_offset);
+        start + vis_row
+    }
+
+    /// Searches scrollback + active screen case-insensitively and returns all matches.
+    pub fn search(&self, query: &str) -> Vec<SearchMatch> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let q_chars: Vec<char> = q.to_ascii_lowercase().chars().collect();
+        let q_len = q_chars.len();
+        let mut results = Vec::new();
+
+        let search_line = |abs_line: usize, row: &[Cell], out: &mut Vec<SearchMatch>| {
+            if row.len() < q_len {
+                return;
+            }
+            let lower: Vec<char> = row.iter().map(|c| c.ch.to_ascii_lowercase()).collect();
+            let mut col = 0;
+            while col + q_len <= lower.len() {
+                if lower[col..col + q_len] == q_chars[..] {
+                    out.push(SearchMatch {
+                        abs_line,
+                        col_start: col,
+                        col_end: col + q_len,
+                    });
+                    col += q_len;
+                } else {
+                    col += 1;
+                }
+            }
+        };
+
+        if self.is_alt_screen() {
+            for (r, row) in self.cells.iter().enumerate() {
+                search_line(r, row, &mut results);
+            }
+        } else {
+            let sb_len = self.scrollback.len();
+            for (r, row) in self.scrollback.iter().enumerate() {
+                search_line(r, row, &mut results);
+            }
+            for (r, row) in self.cells.iter().enumerate() {
+                search_line(sb_len + r, row, &mut results);
+            }
+        }
+        results
+    }
+
+    /// Scrolls the viewport so `abs_line` is comfortably visible (centered when possible).
+    pub fn scroll_to_abs_line(&mut self, abs_line: usize) {
+        if self.is_alt_screen() {
+            self.scroll_offset = 0;
+            return;
+        }
+        let sb_len = self.scrollback.len();
+        let desired_top = abs_line.saturating_sub(self.rows / 2);
+        let offset = sb_len.saturating_sub(desired_top);
+        self.scroll_offset = offset.min(sb_len);
+    }
+
+    /// Extracts an `http://`, `https://`, or `file://` URL under `(vis_row, col)`, if any.
+    pub fn extract_url_at(&self, vis_row: usize, col: usize) -> Option<String> {
+        let line = self.visible_row(vis_row)?;
+        if col >= line.len() {
+            return None;
+        }
+        let text: String = line.iter().map(|c| c.ch).collect();
+        let chars: Vec<char> = text.chars().collect();
+        if chars.get(col).map(|c| c.is_whitespace()).unwrap_or(true) {
+            return None;
+        }
+        let mut start = col;
+        while start > 0 && !chars[start - 1].is_whitespace() && !matches!(chars[start - 1], '<' | '"' | '\'' | '(' | '[') {
+            start -= 1;
+        }
+        let mut end = col + 1;
+        while end < chars.len() && !chars[end].is_whitespace() && !matches!(chars[end], '>' | '"' | '\'' | ')') {
+            end += 1;
+        }
+        let token: String = chars[start..end].iter().collect();
+        let trimmed = token.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ']' | '}'));
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("file://") {
+            if trimmed.len() > 8 {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
     }
 
     fn scroll_up_region(&mut self, top: usize, bottom: usize, count: usize) {
@@ -820,5 +924,21 @@ mod tests {
 
         grid.selection = Some((GridPos { row: 0, col: 0 }, GridPos { row: 0, col: 6 }));
         assert_eq!(grid.extract_selected_text().as_deref(), Some("Primary"));
+    }
+
+    #[test]
+    fn searches_scrollback_and_extracts_urls() {
+        let mut grid = TerminalGrid::new(60, 4);
+        feed(
+            &mut grid,
+            b"Visit https://vexel.dev/docs, right now!\r\nline 2\r\nline 3\r\nline 4\r\nline 5 vexel\r\nline 6\r\n",
+        );
+        let matches = grid.search("VEXEL");
+        assert_eq!(matches.len(), 2);
+        grid.scroll_to_abs_line(matches[0].abs_line);
+        assert!(grid.scroll_offset > 0);
+        // Line 0 in scrollback should now be visible at row 0
+        let url = grid.extract_url_at(0, 12);
+        assert_eq!(url.as_deref(), Some("https://vexel.dev/docs"));
     }
 }

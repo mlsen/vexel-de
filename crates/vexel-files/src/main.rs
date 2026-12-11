@@ -45,9 +45,10 @@ use wayland_client::{
 };
 
 use crate::fs_ops::{
-    copy_recursive, discover_sidebar_places, format_size, free_space_bytes, home_dir, move_entry,
-    move_to_trash, open_in_editor, open_terminal_in, open_with_default_app, permanent_delete,
-    read_directory, unique_dest_path, FileEntry, SidebarPlace, SortColumn,
+    compress_to_tar_gz, copy_recursive, discover_sidebar_places, extract_archive, format_size,
+    free_space_bytes, home_dir, is_archive_path, move_entry, move_to_trash, open_in_editor,
+    open_terminal_in, open_with_default_app, permanent_delete, read_directory, search_recursive,
+    unique_dest_path, FileEntry, SidebarPlace, SortColumn,
 };
 use crate::network::{
     discover_network_mounts, find_network_mount_for_path, load_bookmarks, parse_network_uri,
@@ -304,6 +305,8 @@ struct FilesApp {
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
     last_pointer_pos: (f64, f64),
     last_click: Option<(Instant, usize, usize)>,
+    /// Active mouse drag-and-drop source: `(source_pane_idx, source_path, press_logical_pos)`
+    drag_source: Option<(usize, PathBuf, (f64, f64))>,
 }
 
 impl FilesApp {
@@ -359,6 +362,8 @@ impl FilesApp {
                     p.selected = 0;
                     p.scroll = 0;
                     p.reload(show);
+                } else if self.input_mode == InputMode::RecursiveSearch {
+                    self.run_recursive_search();
                 }
                 self.dirty = true;
                 true
@@ -376,6 +381,8 @@ impl FilesApp {
                             p.selected = 0;
                             p.scroll = 0;
                             p.reload(show);
+                        } else if self.input_mode == InputMode::RecursiveSearch {
+                            self.run_recursive_search();
                         }
                         self.dirty = true;
                         return true;
@@ -918,6 +925,22 @@ impl FilesApp {
             v.push(ContextMenuEntry::Separator);
             v.push(item(ContextAction::Rename, "Umbenennen", "F2", true, false));
             v.push(item(ContextAction::CopyPath, "Pfad kopieren", "", true, false));
+            if !entry.is_dir && is_archive_path(&entry.path) {
+                v.push(item(
+                    ContextAction::ExtractArchive,
+                    "Hier entpacken",
+                    "Ctrl+E",
+                    true,
+                    false,
+                ));
+            }
+            v.push(item(
+                ContextAction::CompressTarGz,
+                "Als .tar.gz archivieren",
+                "",
+                true,
+                false,
+            ));
             if !is_remote {
                 v.push(item(
                     ContextAction::Trash,
@@ -984,6 +1007,13 @@ impl FilesApp {
                     false,
                 ),
                 item(ContextAction::NewFile, "Neue Datei...", "", true, false),
+                item(
+                    ContextAction::RecursiveSearch,
+                    "Rekursiv suchen...",
+                    "Ctrl+Shift+F",
+                    true,
+                    false,
+                ),
                 item(ContextAction::Paste, "Einfügen", "Ctrl+V", has_clip, false),
                 ContextMenuEntry::Separator,
                 item(ContextAction::ToggleViewMode, view_lbl, view_sc, true, false),
@@ -1123,6 +1153,13 @@ impl FilesApp {
                 } else {
                     self.set_status(format!("Zwischenablage nicht erreichbar: {path_str}"));
                 }
+            }
+            ContextAction::ExtractArchive => self.extract_selected_archive(),
+            ContextAction::CompressTarGz => self.compress_selected_tar_gz(),
+            ContextAction::RecursiveSearch => {
+                self.input_mode = InputMode::RecursiveSearch;
+                self.input_buf.clear();
+                self.dirty = true;
             }
             ContextAction::Trash => self.trash_selected(),
             ContextAction::PermanentDelete => self.permanent_delete_selected(),
@@ -1331,9 +1368,109 @@ impl FilesApp {
                     }
                 }
             }
-            InputMode::Filter | InputMode::None => {}
+            InputMode::Filter | InputMode::RecursiveSearch | InputMode::None => {}
         }
         self.dirty = true;
+    }
+
+    fn run_recursive_search(&mut self) {
+        let q = self.input_buf.trim().to_string();
+        let show = self.show_hidden;
+        if q.is_empty() {
+            let p = self.tab_mut().active_mut();
+            p.reload(show);
+        } else {
+            let root = self.tab().active().dir.clone();
+            let hits = search_recursive(&root, &q, show, 300);
+            let count = hits.len();
+            let p = self.tab_mut().active_mut();
+            p.entries = hits;
+            p.selected = 0;
+            p.scroll = 0;
+            self.set_status(format!("Rekursive Suche \"{q}\": {count} Treffer"));
+        }
+    }
+
+    fn extract_selected_archive(&mut self) {
+        let Some(entry) = self
+            .tab()
+            .active()
+            .entries
+            .get(self.tab().active().selected)
+            .cloned()
+        else {
+            return;
+        };
+        if entry.is_dir || !is_archive_path(&entry.path) {
+            self.set_status("Keine unterstützte Archivdatei ausgewählt");
+            return;
+        }
+        let dest_dir = self.tab().active().dir.clone();
+        match extract_archive(&entry.path, &dest_dir) {
+            Ok(out_dir) => {
+                self.reload_active_tab();
+                self.set_status(format!(
+                    "Entpackt nach {}",
+                    out_dir.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                ));
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn compress_selected_tar_gz(&mut self) {
+        let Some(entry) = self
+            .tab()
+            .active()
+            .entries
+            .get(self.tab().active().selected)
+            .cloned()
+        else {
+            return;
+        };
+        let dest_dir = self.tab().active().dir.clone();
+        match compress_to_tar_gz(&entry.path, &dest_dir) {
+            Ok(out_file) => {
+                self.reload_active_tab();
+                self.set_status(format!(
+                    "Archiv erstellt: {}",
+                    out_file.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                ));
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn complete_drag_drop(&mut self, src_pane: usize, src_path: PathBuf, dst_dir: PathBuf, is_copy: bool) {
+        if src_path == dst_dir || src_path.parent() == Some(dst_dir.as_path()) {
+            return;
+        }
+        if dst_dir.starts_with(&src_path) {
+            self.set_status("Kann Ordner nicht in sich selbst verschieben");
+            return;
+        }
+        let Some(name) = src_path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let dest = unique_dest_path(&dst_dir, name);
+        let res = if is_copy {
+            copy_recursive(&src_path, &dest)
+        } else {
+            move_entry(&src_path, &dest)
+        };
+        let _ = src_pane;
+        match res {
+            Ok(()) => {
+                self.reload_active_tab();
+                self.set_status(format!(
+                    "{}: {} -> {}",
+                    if is_copy { "Kopiert" } else { "Verschoben" },
+                    name,
+                    dst_dir.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                ));
+            }
+            Err(e) => self.set_status(format!("Drag & Drop Fehler: {e}")),
+        }
     }
 
     fn apply_navigation_key(&mut self, sym: Keysym) -> bool {
@@ -1799,7 +1936,7 @@ impl KeyboardHandler for FilesApp {
         if self.input_mode != InputMode::None {
             match event.keysym {
                 Keysym::Escape => {
-                    if self.input_mode == InputMode::Filter {
+                    if matches!(self.input_mode, InputMode::Filter | InputMode::RecursiveSearch) {
                         let show = self.show_hidden;
                         self.tab_mut().active_mut().filter.clear();
                         self.tab_mut().active_mut().reload(show);
@@ -1872,9 +2009,17 @@ impl KeyboardHandler for FilesApp {
                     self.dirty = true;
                 }
                 Keysym::f | Keysym::F => {
-                    self.input_mode = InputMode::Filter;
-                    self.input_buf = self.tab().active().filter.clone();
+                    if shift {
+                        self.input_mode = InputMode::RecursiveSearch;
+                        self.input_buf.clear();
+                    } else {
+                        self.input_mode = InputMode::Filter;
+                        self.input_buf = self.tab().active().filter.clone();
+                    }
                     self.dirty = true;
+                }
+                Keysym::e | Keysym::E => {
+                    self.extract_selected_archive();
                 }
                 Keysym::c | Keysym::C => {
                     if let Some(e) = self
@@ -2308,6 +2453,13 @@ impl PointerHandler for FilesApp {
                             self.last_click = Some((Instant::now(), p_idx, row_idx));
                             self.tab_mut().active_pane = p_idx;
                             self.tab_mut().panes[p_idx].selected = row_idx;
+                            if !is_dbl {
+                                if let Some(entry) = self.tab().panes[p_idx].entries.get(row_idx) {
+                                    self.drag_source = Some((p_idx, entry.path.clone(), event.position));
+                                }
+                            } else {
+                                self.drag_source = None;
+                            }
                             self.dirty = true;
                             if is_dbl {
                                 self.open_selected_entry();
@@ -2319,6 +2471,37 @@ impl PointerHandler for FilesApp {
                             self.dirty = true;
                         }
                         _ => {}
+                    }
+                }
+                PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                    if let Some((src_pane, src_path, press_pos)) = self.drag_source.take() {
+                        let dist = (event.position.0 - press_pos.0).hypot(event.position.1 - press_pos.1);
+                        if dist >= 14.0 {
+                            let target_dir = match self.renderer.hit_test(event.position.0, event.position.1) {
+                                Some(UiHit::PaneRow(dp, dr)) => self
+                                    .tab()
+                                    .panes
+                                    .get(dp)
+                                    .and_then(|p| p.entries.get(dr))
+                                    .filter(|e| e.is_dir)
+                                    .map(|e| e.path.clone())
+                                    .or_else(|| {
+                                        if dp != src_pane {
+                                            Some(self.tab().panes[dp].dir.clone())
+                                        } else {
+                                            None
+                                        }
+                                    }),
+                                Some(UiHit::PaneArea(dp)) if dp != src_pane => {
+                                    Some(self.tab().panes[dp].dir.clone())
+                                }
+                                _ => None,
+                            };
+                            if let Some(dst_dir) = target_dir {
+                                let is_copy = self.modifiers.ctrl;
+                                self.complete_drag_drop(src_pane, src_path, dst_dir, is_copy);
+                            }
+                        }
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
@@ -2558,6 +2741,7 @@ fn main() {
         key_repeater: KeyRepeater::desktop_default(),
         last_pointer_pos: (0.0, 0.0),
         last_click: None,
+        drag_source: None,
     };
     app.refresh_free_space();
 
