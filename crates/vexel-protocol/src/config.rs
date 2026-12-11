@@ -118,6 +118,16 @@ impl Default for VexelConfig {
                     action: BindAction::Spawn("vexel-lock".into()),
                 },
                 Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "v".into(),
+                    action: BindAction::Spawn("vexel-clip".into()),
+                },
+                Keybind {
+                    mods: Modifiers { alt: true, ..Default::default() },
+                    key: "v".into(),
+                    action: BindAction::Spawn("vexel-clip".into()),
+                },
+                Keybind {
                     mods: Modifiers { super_key: true, shift: true, ..Default::default() },
                     key: "s".into(),
                     action: BindAction::Spawn("vexel-shot".into()),

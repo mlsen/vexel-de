@@ -985,6 +985,21 @@ impl VexelState {
         if self.apply_host_theme_sync {
             self.bootstrap_session_daemons();
         }
+        // Start lightweight clipboard history watcher in both nested & DRM sessions
+        let clip_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join("vexel-clip")))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("vexel-clip"));
+        if Command::new(&clip_bin)
+            .arg("--daemon")
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .env_remove("DISPLAY")
+            .spawn()
+            .is_ok()
+        {
+            info!(bin = %clip_bin.display(), "auto-started vexel-clip history daemon");
+        }
         if !self.auto_spawn_shell {
             return;
         }

@@ -1,0 +1,367 @@
+use std::collections::hash_map::DefaultHasher;
+use std::env;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+const MAX_HISTORY: usize = 80;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ClipContent {
+    Text { text: String },
+    Image { path: PathBuf, bytes_len: usize },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipEntry {
+    pub id: u64,
+    pub hash: u64,
+    pub created_unix: u64,
+    pub pinned: bool,
+    pub content: ClipContent,
+}
+
+impl ClipEntry {
+    pub fn preview_lines(&self) -> (String, String) {
+        match &self.content {
+            ClipContent::Text { text } => {
+                let mut lines = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty());
+                let l1 = lines.next().unwrap_or("(Leer)").to_string();
+                let l2 = lines.next().unwrap_or("").to_string();
+                let line_count = text.lines().count();
+                let meta = if l2.is_empty() {
+                    format!("{} Zeichen", text.chars().count())
+                } else if line_count > 2 {
+                    format!("{l2}  (+{} Zeilen)", line_count - 2)
+                } else {
+                    l2
+                };
+                (l1, meta)
+            }
+            ClipContent::Image { path, bytes_len } => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Bild.png");
+                let kb = (*bytes_len + 512) / 1024;
+                (
+                    format!("Bild (PNG): {name}"),
+                    format!("{kb} KiB · Enter kopiert Bild in Zwischenablage"),
+                )
+            }
+        }
+    }
+
+    pub fn matches_query(&self, q: &str) -> bool {
+        let q = q.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        match &self.content {
+            ClipContent::Text { text } => text.to_ascii_lowercase().contains(&q),
+            ClipContent::Image { path, .. } => {
+                "bild image png screenshot".contains(&q)
+                    || path.to_string_lossy().to_ascii_lowercase().contains(&q)
+            }
+        }
+    }
+
+    pub fn age_label(&self) -> String {
+        let now = unix_now();
+        let diff = now.saturating_sub(self.created_unix);
+        if diff < 60 {
+            format!("vor {diff}s")
+        } else if diff < 3600 {
+            format!("vor {}m", diff / 60)
+        } else if diff < 86400 {
+            format!("vor {}h", diff / 3600)
+        } else {
+            format!("vor {}d", diff / 86400)
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ClipStore {
+    pub next_id: u64,
+    pub entries: Vec<ClipEntry>,
+}
+
+pub fn state_dir() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("vexel");
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".local/state/vexel")
+}
+
+pub fn store_path() -> PathBuf {
+    state_dir().join("clipboard.json")
+}
+
+pub fn images_dir() -> PathBuf {
+    state_dir().join("clip-imgs")
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+impl ClipStore {
+    pub fn load() -> Self {
+        let path = store_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(mut store) = serde_json::from_str::<ClipStore>(&raw) {
+                store.sort_entries();
+                return store;
+            }
+        }
+        Self {
+            next_id: 1,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn save(&self) {
+        let path = store_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn sort_entries(&mut self) {
+        self.entries
+            .sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.created_unix.cmp(&a.created_unix)).then_with(|| b.id.cmp(&a.id)));
+    }
+
+    pub fn push_text(&mut self, text: String) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        let h = hash_bytes(text.as_bytes());
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.hash == h) {
+            existing.created_unix = unix_now();
+            self.sort_entries();
+            return true;
+        }
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        self.entries.insert(
+            0,
+            ClipEntry {
+                id,
+                hash: h,
+                created_unix: unix_now(),
+                pinned: false,
+                content: ClipContent::Text { text },
+            },
+        );
+        self.trim_and_sort();
+        true
+    }
+
+    pub fn push_png(&mut self, png_bytes: &[u8]) -> bool {
+        if png_bytes.len() < 16 {
+            return false;
+        }
+        let h = hash_bytes(png_bytes);
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.hash == h) {
+            existing.created_unix = unix_now();
+            self.sort_entries();
+            return true;
+        }
+        let dir = images_dir();
+        let _ = fs::create_dir_all(&dir);
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        let path = dir.join(format!("clip-{id}.png"));
+        if fs::write(&path, png_bytes).is_err() {
+            return false;
+        }
+        self.entries.insert(
+            0,
+            ClipEntry {
+                id,
+                hash: h,
+                created_unix: unix_now(),
+                pinned: false,
+                content: ClipContent::Image {
+                    path,
+                    bytes_len: png_bytes.len(),
+                },
+            },
+        );
+        self.trim_and_sort();
+        true
+    }
+
+    pub fn toggle_pin(&mut self, id: u64) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            e.pinned = !e.pinned;
+        }
+        self.sort_entries();
+        self.save();
+    }
+
+    pub fn delete(&mut self, id: u64) {
+        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
+            let removed = self.entries.remove(pos);
+            if let ClipContent::Image { path, .. } = removed.content {
+                let _ = fs::remove_file(path);
+            }
+            self.save();
+        }
+    }
+
+    pub fn clear_unpinned(&mut self) {
+        let mut keep = Vec::new();
+        for e in self.entries.drain(..) {
+            if e.pinned {
+                keep.push(e);
+            } else if let ClipContent::Image { path, .. } = e.content {
+                let _ = fs::remove_file(path);
+            }
+        }
+        self.entries = keep;
+        self.save();
+    }
+
+    fn trim_and_sort(&mut self) {
+        self.sort_entries();
+        while self.entries.len() > MAX_HISTORY {
+            if let Some(idx) = self.entries.iter().rposition(|e| !e.pinned) {
+                let removed = self.entries.remove(idx);
+                if let ClipContent::Image { path, .. } = removed.content {
+                    let _ = fs::remove_file(path);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Reads current Wayland clipboard via `wl-paste` (supports both text and `image/png`).
+pub fn read_live_clipboard() -> Option<LiveClipboard> {
+    let types_out = Command::new("wl-paste").arg("--list-types").output().ok()?;
+    if !types_out.status.success() {
+        return None;
+    }
+    let types_str = String::from_utf8_lossy(&types_out.stdout);
+    let has_png = types_str.lines().any(|l| l.trim() == "image/png");
+    let has_text = types_str
+        .lines()
+        .any(|l| l.trim().starts_with("text/plain") || l.trim() == "UTF8_STRING");
+
+    if has_png && !has_text {
+        let out = Command::new("wl-paste")
+            .args(["--type", "image/png"])
+            .output()
+            .ok()?;
+        if out.status.success() && !out.stdout.is_empty() {
+            return Some(LiveClipboard::Png(out.stdout));
+        }
+    }
+    if has_text {
+        let out = Command::new("wl-paste").arg("--no-newline").output().ok()?;
+        if out.status.success() && !out.stdout.is_empty() {
+            let s = String::from_utf8_lossy(&out.stdout).into_owned();
+            return Some(LiveClipboard::Text(s));
+        }
+    }
+    None
+}
+
+pub enum LiveClipboard {
+    Text(String),
+    Png(Vec<u8>),
+}
+
+pub fn restore_to_clipboard(entry: &ClipEntry) -> bool {
+    match &entry.content {
+        ClipContent::Text { text } => {
+            let Ok(mut child) = Command::new("wl-copy")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            true
+        }
+        ClipContent::Image { path, .. } => {
+            let Ok(bytes) = fs::read(path) else {
+                return false;
+            };
+            let Ok(mut child) = Command::new("wl-copy")
+                .args(["--type", "image/png"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&bytes);
+            }
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplicates_pins_and_clears_unpinned() {
+        let mut store = ClipStore {
+            next_id: 1,
+            entries: Vec::new(),
+        };
+        assert!(store.push_text("hello world".into()));
+        assert!(store.push_text("second item".into()));
+        assert!(store.push_text("hello world".into()));
+        assert_eq!(store.entries.len(), 2);
+
+        let id = store.entries[1].id;
+        store.entries[1].pinned = true;
+        store.sort_entries();
+        assert!(store.entries[0].pinned);
+        assert_eq!(store.entries[0].id, id);
+
+        store.entries.retain(|e| e.pinned);
+        assert_eq!(store.entries.len(), 1);
+    }
+}

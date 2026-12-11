@@ -2803,6 +2803,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vexel-clip"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "smithay-client-toolkit",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "vexel-protocol",
+ "vexel-ui",
+ "wayland-client",
+]
+
+[[package]]
 name = "vexel-ctl"
 version = "0.1.0"
 dependencies = [

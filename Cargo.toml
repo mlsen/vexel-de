@@ -14,6 +14,7 @@ members = [
   "crates/vexel-lock",
   "crates/vexel-polkit",
   "crates/vexel-shot",
+  "crates/vexel-clip",
 ]
 
 [workspace.package]

@@ -51,6 +51,12 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
             badge: "SS".to_string(),
         },
         DesktopApp {
+            name: "VEXEL Clipboard".to_string(),
+            comment: "Zwischenablage-Verlauf & Pins (Super+V)".to_string(),
+            exec: "vexel-clip".to_string(),
+            badge: "CB".to_string(),
+        },
+        DesktopApp {
             name: "Terminal (foot)".to_string(),
             comment: "Fallback Wayland Terminal".to_string(),
             exec: "foot -f monospace:size=11".to_string(),
@@ -65,6 +71,7 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     seen_names.insert("vexel task manager".to_string());
     seen_names.insert("vexel einstellungen".to_string());
     seen_names.insert("vexel snipping tool".to_string());
+    seen_names.insert("vexel clipboard".to_string());
     seen_names.insert("terminal (foot)".to_string());
 
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -102,8 +109,8 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     }
 
     // Keep pinned VEXEL core apps first, sort remaining alphabetically
-    if apps.len() > 7 {
-        apps[7..].sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    if apps.len() > 8 {
+        apps[8..].sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     }
     apps
 }
