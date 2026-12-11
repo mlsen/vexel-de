@@ -1,4 +1,6 @@
 mod fs_ops;
+mod network;
+mod thumbs;
 mod ui;
 
 use std::fs;
@@ -6,6 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -43,11 +46,18 @@ use wayland_client::{
 
 use crate::fs_ops::{
     copy_recursive, discover_sidebar_places, format_size, free_space_bytes, home_dir, move_entry,
-    move_to_trash, open_in_editor, open_terminal_in, open_with_default_app, read_directory,
-    unique_dest_path, FileEntry, SidebarPlace, SortColumn,
+    move_to_trash, open_in_editor, open_terminal_in, open_with_default_app, permanent_delete,
+    read_directory, unique_dest_path, FileEntry, SidebarPlace, SortColumn,
 };
+use crate::network::{
+    discover_network_mounts, find_network_mount_for_path, load_bookmarks, parse_network_uri,
+    save_bookmarks, spawn_discover_shares_task, spawn_mount_task, spawn_unmount_task,
+    ConnectRequest, NetworkBookmark, NetworkEvent, NetworkMount, NetworkProtocol,
+};
+use crate::thumbs::ThumbnailCache;
 use crate::ui::{
-    ContextAction, ContextMenuEntry, ContextMenuState, FilesRenderer, InputMode, PaneView, UiHit,
+    ContextAction, ContextMenuEntry, ContextMenuState, FilesRenderer, InputMode, NetField,
+    NetworkDialogState, PaneView, UiHit, ViewMode,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -73,15 +83,17 @@ struct PaneState {
     history_fwd: Vec<PathBuf>,
     entries: Vec<FileEntry>,
     selected: usize,
+    /// First visible row index (1 item per row in List mode; `grid_cols` items per row in Icons mode).
     scroll: usize,
     sort_col: SortColumn,
     sort_asc: bool,
     filter: String,
     error: Option<String>,
+    view_mode: ViewMode,
 }
 
 impl PaneState {
-    fn new(dir: PathBuf, show_hidden: bool) -> Self {
+    fn new(dir: PathBuf, show_hidden: bool, view_mode: ViewMode) -> Self {
         let mut p = Self {
             dir,
             history_back: Vec::new(),
@@ -93,6 +105,7 @@ impl PaneState {
             sort_asc: true,
             filter: String::new(),
             error: None,
+            view_mode,
         };
         p.reload(show_hidden);
         p
@@ -100,7 +113,13 @@ impl PaneState {
 
     fn reload(&mut self, show_hidden: bool) {
         let prev_name = self.entries.get(self.selected).map(|e| e.name.clone());
-        match read_directory(&self.dir, show_hidden, &self.filter, self.sort_col, self.sort_asc) {
+        match read_directory(
+            &self.dir,
+            show_hidden,
+            &self.filter,
+            self.sort_col,
+            self.sort_asc,
+        ) {
             Ok(list) => {
                 self.entries = list;
                 self.error = None;
@@ -175,17 +194,20 @@ impl PaneState {
         }
     }
 
-    fn ensure_selected_visible(&mut self, vis_rows: usize) {
+    fn ensure_selected_visible(&mut self, vis_rows: usize, cols: usize) {
+        let cols = cols.max(1);
         if vis_rows == 0 || self.entries.is_empty() {
             self.scroll = 0;
             return;
         }
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + vis_rows {
-            self.scroll = self.selected + 1 - vis_rows;
+        let total_rows = self.entries.len().div_ceil(cols);
+        let sel_row = self.selected / cols;
+        if sel_row < self.scroll {
+            self.scroll = sel_row;
+        } else if sel_row >= self.scroll + vis_rows {
+            self.scroll = sel_row + 1 - vis_rows;
         }
-        let max_scroll = self.entries.len().saturating_sub(vis_rows);
+        let max_scroll = total_rows.saturating_sub(vis_rows);
         self.scroll = self.scroll.min(max_scroll);
     }
 
@@ -205,11 +227,11 @@ struct TabData {
 }
 
 impl TabData {
-    fn new(dir: PathBuf, show_hidden: bool) -> Self {
+    fn new(dir: PathBuf, show_hidden: bool, view_mode: ViewMode) -> Self {
         Self {
             panes: [
-                PaneState::new(dir.clone(), show_hidden),
-                PaneState::new(dir, show_hidden),
+                PaneState::new(dir.clone(), show_hidden, view_mode),
+                PaneState::new(dir, show_hidden, view_mode),
             ],
             active_pane: 0,
             dual_pane: false,
@@ -246,20 +268,31 @@ struct FilesApp {
 
     theme: Theme,
     places: Vec<SidebarPlace>,
+    net_mounts: Vec<NetworkMount>,
+    net_bookmarks: Vec<NetworkBookmark>,
     tabs: Vec<TabData>,
     active_tab: usize,
     show_hidden: bool,
+    thumbnails_enabled: bool,
+    icon_scale: f32,
+
+    thumbs: ThumbnailCache,
+    net_tx: Sender<NetworkEvent>,
+    net_rx: Receiver<NetworkEvent>,
+    net_busy: bool,
 
     input_mode: InputMode,
     input_buf: String,
     clipboard: Option<FileClipOp>,
     context_menu: Option<ContextMenuState>,
     context_target: Option<PathBuf>,
+    net_dialog: Option<NetworkDialogState>,
     status_msg: String,
     status_msg_until: Option<Instant>,
     free_space_str: String,
     last_title: String,
     last_theme_poll: Instant,
+    last_mounts_poll: Instant,
 
     text_engine: TextEngine,
     renderer: FilesRenderer,
@@ -274,6 +307,43 @@ struct FilesApp {
 }
 
 impl FilesApp {
+    fn active_pane_dims(&self) -> (usize, usize) {
+        let p_idx = self.tab().active_pane;
+        let vis = self.renderer.visible_rows_per_pane[p_idx].max(1);
+        let cols = if self.tab().active().view_mode == ViewMode::Icons {
+            self.renderer.grid_cols_per_pane[p_idx].max(1)
+        } else {
+            1
+        };
+        (vis, cols)
+    }
+
+    fn apply_net_dialog_key(&mut self, sym: Keysym, utf8: Option<&str>) -> bool {
+        let Some(ref mut dlg) = self.net_dialog else {
+            return false;
+        };
+        match sym {
+            Keysym::BackSpace => {
+                dlg.active_buf_mut().pop();
+                dlg.error_msg = None;
+                self.dirty = true;
+                true
+            }
+            _ => {
+                if let Some(txt) = utf8 {
+                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        dlg.active_buf_mut().push_str(&clean);
+                        dlg.error_msg = None;
+                        self.dirty = true;
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
     fn apply_input_mode_key(&mut self, sym: Keysym, utf8: Option<&str>) -> bool {
         if self.input_mode == InputMode::None {
             return false;
@@ -326,7 +396,7 @@ impl FilesApp {
 
     fn set_status(&mut self, msg: impl Into<String>) {
         self.status_msg = msg.into();
-        self.status_msg_until = Some(Instant::now() + Duration::from_secs(4));
+        self.status_msg_until = Some(Instant::now() + Duration::from_secs(5));
         self.dirty = true;
     }
 
@@ -337,23 +407,115 @@ impl FilesApp {
             .unwrap_or_else(|| "—".to_string());
     }
 
+    fn refresh_mounts(&mut self) {
+        let next_mounts = discover_network_mounts();
+        let next_places = discover_sidebar_places();
+        if next_mounts != self.net_mounts {
+            self.net_mounts = next_mounts;
+            self.dirty = true;
+        }
+        if next_places.len() != self.places.len()
+            || next_places
+                .iter()
+                .zip(self.places.iter())
+                .any(|(a, b)| a.path != b.path)
+        {
+            self.places = next_places;
+            self.dirty = true;
+        }
+    }
+
+    fn navigate_active(&mut self, target: PathBuf) {
+        let show = self.show_hidden;
+        let (vis, cols) = self.active_pane_dims();
+        self.thumbs.bump_generation();
+        let p = self.tab_mut().active_mut();
+        p.navigate(target, show);
+        p.ensure_selected_visible(vis, cols);
+        self.refresh_free_space();
+        self.dirty = true;
+    }
+
+    fn set_active_view_mode(&mut self, mode: ViewMode) {
+        if self.tab().active().view_mode == mode {
+            return;
+        }
+        self.tab_mut().active_mut().view_mode = mode;
+        self.tab_mut().active_mut().scroll = 0;
+        let (vis, cols) = self.active_pane_dims();
+        self.tab_mut()
+            .active_mut()
+            .ensure_selected_visible(vis, cols);
+        self.dirty = true;
+    }
+
+    fn adjust_zoom(&mut self, pane_idx: usize, dir: i32) {
+        const MIN_SCALE: f32 = 0.65;
+        const MAX_SCALE: f32 = 1.85;
+        const STEP: f32 = 0.12;
+
+        let p_idx = pane_idx.min(1);
+        let cur_mode = self.tab().panes[p_idx].view_mode;
+
+        if dir == 0 {
+            self.icon_scale = 1.0;
+            self.set_status("Zoom: 100%");
+            return;
+        }
+
+        // Windows-Explorer-style smooth transition between List <-> Icons when zooming with Ctrl+Wheel / Ctrl+/-
+        if cur_mode == ViewMode::List {
+            if dir > 0 {
+                self.tab_mut().panes[p_idx].view_mode = ViewMode::Icons;
+                self.tab_mut().panes[p_idx].scroll = 0;
+                self.icon_scale = 0.85;
+                self.set_status("Icon-Ansicht (85%)");
+            }
+            return;
+        }
+
+        if dir < 0 && self.icon_scale <= MIN_SCALE + 0.02 {
+            self.tab_mut().panes[p_idx].view_mode = ViewMode::List;
+            self.tab_mut().panes[p_idx].scroll = 0;
+            self.set_status("Listen-Ansicht");
+            return;
+        }
+
+        let next = (self.icon_scale + (dir as f32) * STEP).clamp(MIN_SCALE, MAX_SCALE);
+        if (next - self.icon_scale).abs() > 0.001 {
+            self.icon_scale = next;
+            let pct = (self.icon_scale * 100.0).round() as i32;
+            self.set_status(format!("Icon-Zoom: {pct}%"));
+        }
+    }
+
     fn reload_active_tab(&mut self) {
         let show = self.show_hidden;
-        let vis = self.renderer.visible_rows_per_pane;
+        let vis0 = self.renderer.visible_rows_per_pane[0];
+        let cols0 = if self.tabs[self.active_tab].panes[0].view_mode == ViewMode::Icons {
+            self.renderer.grid_cols_per_pane[0]
+        } else {
+            1
+        };
+        let vis1 = self.renderer.visible_rows_per_pane[1];
+        let cols1 = if self.tabs[self.active_tab].panes[1].view_mode == ViewMode::Icons {
+            self.renderer.grid_cols_per_pane[1]
+        } else {
+            1
+        };
         let tab = &mut self.tabs[self.active_tab];
         tab.panes[0].reload(show);
-        tab.panes[0].ensure_selected_visible(vis);
+        tab.panes[0].ensure_selected_visible(vis0, cols0);
         if tab.dual_pane {
             tab.panes[1].reload(show);
-            tab.panes[1].ensure_selected_visible(vis);
+            tab.panes[1].ensure_selected_visible(vis1, cols1);
         }
+        self.refresh_mounts();
         self.refresh_free_space();
         self.dirty = true;
     }
 
     fn open_selected_entry(&mut self) {
-        let show = self.show_hidden;
-        let vis = self.renderer.visible_rows_per_pane;
         let entry = {
             let p = self.tab().active();
             p.entries.get(p.selected).cloned()
@@ -362,10 +524,7 @@ impl FilesApp {
             return;
         };
         if entry.is_dir {
-            self.tab_mut().active_mut().navigate(entry.path, show);
-            self.tab_mut().active_mut().ensure_selected_visible(vis);
-            self.refresh_free_space();
-            self.dirty = true;
+            self.navigate_active(entry.path);
         } else {
             open_with_default_app(&entry.path);
             self.set_status(format!("Geöffnet: {}", entry.name));
@@ -374,7 +533,8 @@ impl FilesApp {
 
     fn new_tab(&mut self) {
         let dir = self.tab().active().dir.clone();
-        self.tabs.push(TabData::new(dir, self.show_hidden));
+        let mode = self.tab().active().view_mode;
+        self.tabs.push(TabData::new(dir, self.show_hidden, mode));
         self.active_tab = self.tabs.len() - 1;
         self.refresh_free_space();
         self.dirty = true;
@@ -459,11 +619,11 @@ impl FilesApp {
     }
 
     fn select_entry_by_name(&mut self, name: &str) {
-        let vis = self.renderer.visible_rows_per_pane;
+        let (vis, cols) = self.active_pane_dims();
         let pane = self.tab_mut().active_mut();
         if let Some(idx) = pane.entries.iter().position(|e| e.name == name) {
             pane.selected = idx;
-            pane.ensure_selected_visible(vis);
+            pane.ensure_selected_visible(vis, cols);
         }
     }
 
@@ -472,6 +632,212 @@ impl FilesApp {
             self.context_target = None;
             self.renderer.clear_context_menu();
             self.dirty = true;
+        }
+    }
+
+    fn open_network_dialog(&mut self, dlg: NetworkDialogState) {
+        self.close_context_menu();
+        self.input_mode = InputMode::None;
+        self.input_buf.clear();
+        self.key_repeater.clear();
+        self.net_dialog = Some(dlg);
+        self.dirty = true;
+    }
+
+    fn close_network_dialog(&mut self) {
+        if self.net_dialog.take().is_some() {
+            self.renderer.clear_modal();
+            self.key_repeater.clear();
+            self.dirty = true;
+        }
+    }
+
+    fn probe_network_dialog_shares(&mut self) {
+        let Some(ref mut dlg) = self.net_dialog else {
+            return;
+        };
+        let host = dlg.host.trim().to_string();
+        if host.is_empty() {
+            dlg.error_msg = Some("Bitte zuerst Server / IP eingeben.".into());
+            self.dirty = true;
+            return;
+        }
+        dlg.error_msg = None;
+        dlg.busy_msg = Some(format!("Suche Freigaben auf {host} …"));
+        let proto = dlg.protocol;
+        let user = dlg.username.clone();
+        let dom = dlg.domain.clone();
+        let pass = dlg.password.clone();
+        self.net_busy = true;
+        spawn_discover_shares_task(proto, host, user, dom, pass, self.net_tx.clone());
+        self.dirty = true;
+    }
+
+    fn submit_network_dialog(&mut self) {
+        let Some(ref mut dlg) = self.net_dialog else {
+            return;
+        };
+        let host = dlg.host.trim().to_string();
+        let share = dlg.share.trim().to_string();
+        if host.is_empty() {
+            dlg.error_msg = Some("Bitte einen Server / IP angeben.".into());
+            self.dirty = true;
+            return;
+        }
+        if dlg.protocol == NetworkProtocol::Smb && share.is_empty() {
+            // Auto-probe shares when user hits Enter with only host filled!
+            self.probe_network_dialog_shares();
+            return;
+        }
+        let req = ConnectRequest {
+            protocol: dlg.protocol,
+            host: host.clone(),
+            share: share.clone(),
+            subpath: dlg.subpath.clone(),
+            username: dlg.username.trim().to_string(),
+            domain: dlg.domain.trim().to_string(),
+            password: dlg.password.clone(),
+            save_bookmark: dlg.save_bookmark,
+        };
+        dlg.error_msg = None;
+        dlg.busy_msg = Some(format!(
+            "Verbinde mit {}://{host}/{share} …",
+            dlg.protocol.badge().to_ascii_lowercase()
+        ));
+        self.net_busy = true;
+        spawn_mount_task(req, self.net_tx.clone());
+        self.dirty = true;
+    }
+
+    fn start_unmount_network(&mut self, idx: usize) {
+        let Some(mnt) = self.net_mounts.get(idx).cloned() else {
+            return;
+        };
+        // Move any open tab/pane out of the mountpoint so `umount` won't fail with EBUSY!
+        let home = home_dir();
+        let show = self.show_hidden;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                if pane.dir.starts_with(&mnt.mount_point) {
+                    pane.navigate(home.clone(), show);
+                }
+            }
+        }
+        self.set_status(format!("Hänge {} aus …", mnt.label));
+        self.net_busy = true;
+        spawn_unmount_task(mnt, self.net_tx.clone());
+    }
+
+    fn connect_bookmark(&mut self, idx: usize) {
+        let Some(bm) = self.net_bookmarks.get(idx).cloned() else {
+            return;
+        };
+        if bm.protocol == NetworkProtocol::Smb && !bm.username.is_empty() {
+            // Prompt for password cleanly (never stored on disk!)
+            let mut dlg = NetworkDialogState::new(NetworkProtocol::Smb);
+            dlg.host = bm.host;
+            dlg.share = bm.share;
+            dlg.username = bm.username;
+            dlg.domain = bm.domain;
+            dlg.save_bookmark = true;
+            dlg.active_field = NetField::Password;
+            self.open_network_dialog(dlg);
+        } else {
+            self.set_status(format!("Verbinde mit {} …", bm.display_uri()));
+            self.net_busy = true;
+            let req = ConnectRequest {
+                protocol: bm.protocol,
+                host: bm.host,
+                share: bm.share,
+                subpath: String::new(),
+                username: bm.username,
+                domain: bm.domain,
+                password: String::new(),
+                save_bookmark: false,
+            };
+            spawn_mount_task(req, self.net_tx.clone());
+        }
+    }
+
+    fn drain_network_events(&mut self) {
+        while let Ok(ev) = self.net_rx.try_recv() {
+            self.net_busy = false;
+            match ev {
+                NetworkEvent::Mounted {
+                    target_path,
+                    label,
+                    bookmark,
+                } => {
+                    if let Some(bm) = bookmark {
+                        if !self.net_bookmarks.iter().any(|existing| {
+                            existing.protocol == bm.protocol
+                                && existing.host.eq_ignore_ascii_case(&bm.host)
+                                && existing.share.eq_ignore_ascii_case(&bm.share)
+                        }) {
+                            self.net_bookmarks.push(bm);
+                            save_bookmarks(&self.net_bookmarks);
+                        }
+                    }
+                    self.close_network_dialog();
+                    self.refresh_mounts();
+                    self.navigate_active(target_path);
+                    self.set_status(format!("Verbunden: {label}"));
+                }
+                NetworkEvent::MountError(err) => {
+                    if let Some(ref mut dlg) = self.net_dialog {
+                        dlg.busy_msg = None;
+                        dlg.error_msg = Some(err.clone());
+                        self.dirty = true;
+                    } else {
+                        self.set_status(err);
+                    }
+                }
+                NetworkEvent::Unmounted { mount_point, label } => {
+                    self.refresh_mounts();
+                    let show = self.show_hidden;
+                    let home = home_dir();
+                    for tab in &mut self.tabs {
+                        for pane in &mut tab.panes {
+                            if pane.dir.starts_with(&mount_point) {
+                                pane.navigate(home.clone(), show);
+                            }
+                        }
+                    }
+                    self.refresh_free_space();
+                    self.set_status(format!("Ausgehängt: {label}"));
+                }
+                NetworkEvent::UnmountError(err) => {
+                    self.set_status(err);
+                }
+                NetworkEvent::SharesDiscovered {
+                    protocol,
+                    host,
+                    shares,
+                } => {
+                    if let Some(ref mut dlg) = self.net_dialog {
+                        if dlg.protocol == protocol && dlg.host.trim().eq_ignore_ascii_case(&host) {
+                            dlg.busy_msg = None;
+                            dlg.error_msg = None;
+                            if dlg.share.trim().is_empty() {
+                                if let Some(first) = shares.first() {
+                                    dlg.share = first.clone();
+                                }
+                            }
+                            dlg.discovered_shares = shares;
+                            self.dirty = true;
+                        }
+                    }
+                }
+                NetworkEvent::DiscoverError(err) => {
+                    if let Some(ref mut dlg) = self.net_dialog {
+                        dlg.busy_msg = None;
+                        dlg.error_msg = Some(err);
+                        self.dirty = true;
+                    } else {
+                        self.set_status(err);
+                    }
+                }
+            }
         }
     }
 
@@ -507,6 +873,8 @@ impl FilesApp {
         };
 
         let has_clip = self.clipboard.is_some();
+        let is_remote =
+            find_network_mount_for_path(&self.tab().active().dir, &self.net_mounts).is_some();
         let item = |action: ContextAction,
                     label: &str,
                     shortcut: &'static str,
@@ -523,7 +891,7 @@ impl FilesApp {
 
         let entries = if let Some(ref entry) = target_entry {
             self.context_target = Some(entry.path.clone());
-            let mut v = Vec::with_capacity(16);
+            let mut v = Vec::with_capacity(18);
             v.push(item(ContextAction::Open, "Öffnen", "Enter", true, false));
             if entry.is_dir {
                 v.push(item(
@@ -550,10 +918,19 @@ impl FilesApp {
             v.push(ContextMenuEntry::Separator);
             v.push(item(ContextAction::Rename, "Umbenennen", "F2", true, false));
             v.push(item(ContextAction::CopyPath, "Pfad kopieren", "", true, false));
+            if !is_remote {
+                v.push(item(
+                    ContextAction::Trash,
+                    "In den Papierkorb",
+                    "Entf",
+                    true,
+                    true,
+                ));
+            }
             v.push(item(
-                ContextAction::Trash,
-                "In den Papierkorb",
-                "Entf",
+                ContextAction::PermanentDelete,
+                "Endgültig löschen",
+                "Shift+Entf",
                 true,
                 true,
             ));
@@ -585,6 +962,19 @@ impl FilesApp {
             } else {
                 "Versteckte Dateien"
             };
+            let view_lbl = match self.tab().active().view_mode {
+                ViewMode::List => "Icon-Ansicht",
+                ViewMode::Icons => "Listen-Ansicht",
+            };
+            let view_sc = match self.tab().active().view_mode {
+                ViewMode::List => "Ctrl+2",
+                ViewMode::Icons => "Ctrl+1",
+            };
+            let thumb_lbl = if self.thumbnails_enabled {
+                "✓ Vorschaubilder (Thumbnails)"
+            } else {
+                "Vorschaubilder (Thumbnails)"
+            };
             vec![
                 item(
                     ContextAction::NewFolder,
@@ -595,6 +985,16 @@ impl FilesApp {
                 ),
                 item(ContextAction::NewFile, "Neue Datei...", "", true, false),
                 item(ContextAction::Paste, "Einfügen", "Ctrl+V", has_clip, false),
+                ContextMenuEntry::Separator,
+                item(ContextAction::ToggleViewMode, view_lbl, view_sc, true, false),
+                item(ContextAction::ToggleThumbnails, thumb_lbl, "", true, false),
+                item(
+                    ContextAction::OpenNetworkDialog,
+                    "Netzwerk verbinden (SMB/NFS)...",
+                    "Ctrl+K",
+                    true,
+                    false,
+                ),
                 ContextMenuEntry::Separator,
                 item(
                     ContextAction::OpenTerminal,
@@ -655,7 +1055,8 @@ impl FilesApp {
                 let dir = target
                     .filter(|p| p.is_dir())
                     .unwrap_or_else(|| self.tab().active().dir.clone());
-                self.tabs.push(TabData::new(dir, self.show_hidden));
+                let mode = self.tab().active().view_mode;
+                self.tabs.push(TabData::new(dir, self.show_hidden, mode));
                 self.active_tab = self.tabs.len() - 1;
                 self.refresh_free_space();
                 self.dirty = true;
@@ -724,6 +1125,7 @@ impl FilesApp {
                 }
             }
             ContextAction::Trash => self.trash_selected(),
+            ContextAction::PermanentDelete => self.permanent_delete_selected(),
             ContextAction::NewFolder => {
                 self.input_mode = InputMode::NewFolder;
                 self.input_buf.clear();
@@ -741,11 +1143,33 @@ impl FilesApp {
                 open_terminal_in(&dir);
                 self.set_status(format!("Terminal gestartet in {}", dir.display()));
             }
+            ContextAction::ToggleViewMode => {
+                let next = match self.tab().active().view_mode {
+                    ViewMode::List => ViewMode::Icons,
+                    ViewMode::Icons => ViewMode::List,
+                };
+                self.set_active_view_mode(next);
+            }
+            ContextAction::ToggleThumbnails => {
+                self.thumbnails_enabled = !self.thumbnails_enabled;
+                if !self.thumbnails_enabled {
+                    self.thumbs.bump_generation();
+                }
+                self.set_status(if self.thumbnails_enabled {
+                    "Vorschaubilder aktiviert"
+                } else {
+                    "Vorschaubilder deaktiviert"
+                });
+            }
+            ContextAction::OpenNetworkDialog => {
+                self.open_network_dialog(NetworkDialogState::new(NetworkProtocol::Smb));
+            }
             ContextAction::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
                 self.reload_active_tab();
             }
             ContextAction::Refresh => {
+                self.thumbs.clear();
                 self.reload_active_tab();
                 self.set_status("Ansicht aktualisiert");
             }
@@ -753,13 +1177,44 @@ impl FilesApp {
     }
 
     fn trash_selected(&mut self) {
-        let Some(entry) = self.tab().active().entries.get(self.tab().active().selected).cloned() else {
+        let Some(entry) = self
+            .tab()
+            .active()
+            .entries
+            .get(self.tab().active().selected)
+            .cloned()
+        else {
             return;
         };
+        if find_network_mount_for_path(&entry.path, &self.net_mounts).is_some() {
+            self.set_status(
+                "Netzwerkfreigabe: Zum direkten Löschen Shift+Entf oder Rechtsklick nutzen.",
+            );
+            return;
+        }
         match move_to_trash(&entry.path) {
             Ok(_) => {
                 self.reload_active_tab();
                 self.set_status(format!("In Papierkorb verschoben: {}", entry.name));
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn permanent_delete_selected(&mut self) {
+        let Some(entry) = self
+            .tab()
+            .active()
+            .entries
+            .get(self.tab().active().selected)
+            .cloned()
+        else {
+            return;
+        };
+        match permanent_delete(&entry.path) {
+            Ok(()) => {
+                self.reload_active_tab();
+                self.set_status(format!("Endgültig gelöscht: {}", entry.name));
             }
             Err(e) => self.set_status(e),
         }
@@ -773,6 +1228,45 @@ impl FilesApp {
 
         match mode {
             InputMode::PathEdit => {
+                // Support smb://..., \\host\share, nfs://host/export, host:/export directly in address bar!
+                if let Some(parsed) = parse_network_uri(&text) {
+                    if parsed.share.is_empty() {
+                        let mut dlg = NetworkDialogState::new(parsed.protocol);
+                        dlg.host = parsed.host;
+                        dlg.username = parsed.username;
+                        dlg.domain = parsed.domain;
+                        dlg.active_field = NetField::Share;
+                        self.open_network_dialog(dlg);
+                        self.probe_network_dialog_shares();
+                    } else if parsed.protocol == NetworkProtocol::Smb && !parsed.username.is_empty()
+                    {
+                        let mut dlg = NetworkDialogState::new(NetworkProtocol::Smb);
+                        dlg.host = parsed.host;
+                        dlg.share = parsed.share;
+                        dlg.subpath = parsed.subpath;
+                        dlg.username = parsed.username;
+                        dlg.domain = parsed.domain;
+                        dlg.active_field = NetField::Password;
+                        self.open_network_dialog(dlg);
+                    } else {
+                        self.set_status(format!("Verbinde mit {text} …"));
+                        self.net_busy = true;
+                        let req = ConnectRequest {
+                            protocol: parsed.protocol,
+                            host: parsed.host,
+                            share: parsed.share,
+                            subpath: parsed.subpath,
+                            username: parsed.username,
+                            domain: parsed.domain,
+                            password: String::new(),
+                            save_bookmark: true,
+                        };
+                        spawn_mount_task(req, self.net_tx.clone());
+                    }
+                    self.dirty = true;
+                    return;
+                }
+
                 let expanded = if text == "~" {
                     home_dir()
                 } else if let Some(rest) = text.strip_prefix("~/") {
@@ -781,9 +1275,7 @@ impl FilesApp {
                     PathBuf::from(&text)
                 };
                 if expanded.is_dir() {
-                    let show = self.show_hidden;
-                    self.tab_mut().active_mut().navigate(expanded, show);
-                    self.refresh_free_space();
+                    self.navigate_active(expanded);
                 } else {
                     self.set_status(format!("Pfad nicht gefunden: {text}"));
                 }
@@ -820,7 +1312,13 @@ impl FilesApp {
             }
             InputMode::Rename => {
                 if !text.is_empty() && !text.contains('/') {
-                    if let Some(entry) = self.tab().active().entries.get(self.tab().active().selected).cloned() {
+                    if let Some(entry) = self
+                        .tab()
+                        .active()
+                        .entries
+                        .get(self.tab().active().selected)
+                        .cloned()
+                    {
                         let dst = self.tab().active().dir.join(&text);
                         match fs::rename(&entry.path, &dst) {
                             Ok(()) => {
@@ -836,6 +1334,53 @@ impl FilesApp {
             InputMode::Filter | InputMode::None => {}
         }
         self.dirty = true;
+    }
+
+    fn apply_navigation_key(&mut self, sym: Keysym) -> bool {
+        let (vis, cols) = self.active_pane_dims();
+        let is_icons = self.tab().active().view_mode == ViewMode::Icons;
+        let p = self.tab_mut().active_mut();
+        let len = p.entries.len();
+        if len == 0 {
+            return false;
+        }
+        let prev = p.selected;
+        match sym {
+            Keysym::Left if is_icons => {
+                p.selected = p.selected.saturating_sub(1);
+            }
+            Keysym::Right if is_icons => {
+                if p.selected + 1 < len {
+                    p.selected += 1;
+                }
+            }
+            Keysym::Up => {
+                p.selected = p.selected.saturating_sub(cols);
+            }
+            Keysym::Down => {
+                p.selected = (p.selected + cols).min(len - 1);
+            }
+            Keysym::Page_Up => {
+                p.selected = p.selected.saturating_sub((vis * cols).max(4));
+            }
+            Keysym::Page_Down => {
+                p.selected = (p.selected + (vis * cols).max(4)).min(len - 1);
+            }
+            Keysym::Home => {
+                p.selected = 0;
+            }
+            Keysym::End => {
+                p.selected = len - 1;
+            }
+            _ => return false,
+        }
+        if p.selected != prev {
+            p.ensure_selected_visible(vis, cols);
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     fn update_title(&mut self) {
@@ -876,7 +1421,7 @@ impl FilesApp {
             phys_w as i32,
             phys_h as i32,
             stride,
-            wl_shm::Format::Argb8888,
+            wl_shm::Format::Xrgb8888,
         ) else {
             warn!("failed to allocate wl_shm buffer for vexel-files");
             return;
@@ -893,6 +1438,10 @@ impl FilesApp {
 
         let tab_titles: Vec<String> = self.tabs.iter().map(|t| t.active().tab_title()).collect();
         let tab = &self.tabs[self.active_tab];
+        let proto0 = find_network_mount_for_path(&tab.panes[0].dir, &self.net_mounts)
+            .map(|m| m.protocol);
+        let proto1 = find_network_mount_for_path(&tab.panes[1].dir, &self.net_mounts)
+            .map(|m| m.protocol);
         let panes = [
             PaneView {
                 dir: &tab.panes[0].dir,
@@ -903,6 +1452,8 @@ impl FilesApp {
                 sort_asc: tab.panes[0].sort_asc,
                 filter: &tab.panes[0].filter,
                 error: tab.panes[0].error.as_deref(),
+                view_mode: tab.panes[0].view_mode,
+                network_proto: proto0,
             },
             PaneView {
                 dir: &tab.panes[1].dir,
@@ -913,17 +1464,23 @@ impl FilesApp {
                 sort_asc: tab.panes[1].sort_asc,
                 filter: &tab.panes[1].filter,
                 error: tab.panes[1].error.as_deref(),
+                view_mode: tab.panes[1].view_mode,
+                network_proto: proto1,
             },
         ];
 
         let clip_desc = self.clipboard.as_ref().map(|op| match op {
             FileClipOp::Copy(p) => format!(
                 "Kopiert: {}",
-                p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             ),
             FileClipOp::Cut(p) => format!(
                 "Ausgeschn.: {}",
-                p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             ),
         });
 
@@ -938,10 +1495,15 @@ impl FilesApp {
                 &tab_titles,
                 self.active_tab,
                 &self.places,
+                &self.net_mounts,
+                &self.net_bookmarks,
                 &panes,
                 tab.active_pane,
                 tab.dual_pane,
                 self.show_hidden,
+                self.thumbnails_enabled,
+                self.icon_scale,
+                &self.thumbs,
                 can_back,
                 can_fwd,
                 self.input_mode,
@@ -950,9 +1512,18 @@ impl FilesApp {
                 &self.free_space_str,
                 clip_desc.as_deref(),
                 self.context_menu.as_ref(),
+                self.net_dialog.as_ref(),
                 buf_scale as f32,
             );
             canvas.write_wl_shm_argb8888(shm_canvas);
+        }
+
+        // Dispatch async thumbnail decodes for newly visible image entries (LIFO so top items pop in first!)
+        if self.thumbnails_enabled && !self.renderer.visible_thumb_requests.is_empty() {
+            let reqs = std::mem::take(&mut self.renderer.visible_thumb_requests);
+            for (key, is_remote) in reqs.into_iter().rev() {
+                self.thumbs.request(key, is_remote);
+            }
         }
 
         let surface = self.window.wl_surface();
@@ -970,13 +1541,47 @@ impl FilesApp {
 }
 
 impl CompositorHandler for FilesApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: i32,
+    ) {
+    }
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.frame_pending_since = None;
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for FilesApp {
@@ -1001,8 +1606,18 @@ impl WindowHandler for FilesApp {
         configure: WindowConfigure,
         _: u32,
     ) {
-        self.width = configure.new_size.0.map(|v| v.get()).unwrap_or(self.width).max(480);
-        self.height = configure.new_size.1.map(|v| v.get()).unwrap_or(self.height).max(300);
+        self.width = configure
+            .new_size
+            .0
+            .map(|v| v.get())
+            .unwrap_or(self.width)
+            .max(480);
+        self.height = configure
+            .new_size
+            .1
+            .map(|v| v.get())
+            .unwrap_or(self.height)
+            .max(300);
         self.configured = true;
         self.dirty = true;
         self.draw(qh);
@@ -1014,7 +1629,13 @@ impl SeatHandler for FilesApp {
         &mut self.seat_state
     }
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
         }
@@ -1022,7 +1643,13 @@ impl SeatHandler for FilesApp {
             self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
         if cap == Capability::Pointer {
             if let Some(p) = self.pointer.take() {
                 p.release();
@@ -1038,18 +1665,79 @@ impl SeatHandler for FilesApp {
 }
 
 impl KeyboardHandler for FilesApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.modifiers = Modifiers::default();
         self.key_repeater.clear();
     }
 
-    fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
         let alt = self.modifiers.alt;
 
-        // Context menu keyboard navigation
+        // 1. Network Connect Modal Keyboard Handling
+        if self.net_dialog.is_some() {
+            match event.keysym {
+                Keysym::Escape => self.close_network_dialog(),
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.key_repeater.clear();
+                    self.submit_network_dialog();
+                }
+                Keysym::Tab | Keysym::Down => {
+                    if let Some(ref mut dlg) = self.net_dialog {
+                        dlg.active_field = if shift {
+                            dlg.active_field.prev(dlg.protocol)
+                        } else {
+                            dlg.active_field.next(dlg.protocol)
+                        };
+                        self.dirty = true;
+                    }
+                }
+                Keysym::ISO_Left_Tab | Keysym::Up => {
+                    if let Some(ref mut dlg) = self.net_dialog {
+                        dlg.active_field = dlg.active_field.prev(dlg.protocol);
+                        self.dirty = true;
+                    }
+                }
+                _ => {
+                    if self.apply_net_dialog_key(event.keysym, event.utf8.as_deref()) {
+                        self.key_repeater
+                            .on_press((event.raw_code, event.keysym, event.utf8));
+                    }
+                }
+            }
+            if self.dirty {
+                self.draw(qh);
+            }
+            return;
+        }
+
+        // 2. Context Menu Keyboard Navigation
         if self.context_menu.is_some() {
             match event.keysym {
                 Keysym::Escape => {
@@ -1068,7 +1756,10 @@ impl KeyboardHandler for FilesApp {
                     }
                 }
                 Keysym::Return | Keysym::KP_Enter => {
-                    let action = self.context_menu.as_ref().and_then(|m| m.selected_action());
+                    let action = self
+                        .context_menu
+                        .as_ref()
+                        .and_then(|m| m.selected_action());
                     if let Some(act) = action {
                         self.execute_context_action(act);
                     } else {
@@ -1104,7 +1795,7 @@ impl KeyboardHandler for FilesApp {
             return;
         }
 
-        // Inline input modes (Path / Filter / Rename / NewFolder / NewFile)
+        // 3. Inline Input Modes (Path / Filter / Rename / NewFolder / NewFile)
         if self.input_mode != InputMode::None {
             match event.keysym {
                 Keysym::Escape => {
@@ -1124,7 +1815,8 @@ impl KeyboardHandler for FilesApp {
                 }
                 _ => {
                     if self.apply_input_mode_key(event.keysym, event.utf8.as_deref()) {
-                        self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
+                        self.key_repeater
+                            .on_press((event.raw_code, event.keysym, event.utf8));
                     }
                 }
             }
@@ -1134,7 +1826,7 @@ impl KeyboardHandler for FilesApp {
             return;
         }
 
-        // Ctrl / Shift / Alt shortcuts
+        // 4. Ctrl / Shift / Alt Shortcuts
         if ctrl && shift && matches!(event.keysym, Keysym::N | Keysym::n) {
             self.input_mode = InputMode::NewFolder;
             self.input_buf.clear();
@@ -1144,6 +1836,23 @@ impl KeyboardHandler for FilesApp {
         }
         if ctrl {
             match event.keysym {
+                Keysym::_1 => self.set_active_view_mode(ViewMode::List),
+                Keysym::_2 => self.set_active_view_mode(ViewMode::Icons),
+                Keysym::plus | Keysym::equal | Keysym::KP_Add => {
+                    let p_idx = self.tab().active_pane;
+                    self.adjust_zoom(p_idx, 1);
+                }
+                Keysym::minus | Keysym::KP_Subtract => {
+                    let p_idx = self.tab().active_pane;
+                    self.adjust_zoom(p_idx, -1);
+                }
+                Keysym::_0 => {
+                    let p_idx = self.tab().active_pane;
+                    self.adjust_zoom(p_idx, 0);
+                }
+                Keysym::k | Keysym::K => {
+                    self.open_network_dialog(NetworkDialogState::new(NetworkProtocol::Smb));
+                }
                 Keysym::t | Keysym::T => self.new_tab(),
                 Keysym::w | Keysym::W => self.close_tab(self.active_tab),
                 Keysym::Tab => {
@@ -1168,19 +1877,34 @@ impl KeyboardHandler for FilesApp {
                     self.dirty = true;
                 }
                 Keysym::c | Keysym::C => {
-                    if let Some(e) = self.tab().active().entries.get(self.tab().active().selected).cloned() {
+                    if let Some(e) = self
+                        .tab()
+                        .active()
+                        .entries
+                        .get(self.tab().active().selected)
+                        .cloned()
+                    {
                         self.clipboard = Some(FileClipOp::Copy(e.path));
                         self.set_status(format!("Kopiert: {}", e.name));
                     }
                 }
                 Keysym::x | Keysym::X => {
-                    if let Some(e) = self.tab().active().entries.get(self.tab().active().selected).cloned() {
+                    if let Some(e) = self
+                        .tab()
+                        .active()
+                        .entries
+                        .get(self.tab().active().selected)
+                        .cloned()
+                    {
                         self.clipboard = Some(FileClipOp::Cut(e.path));
                         self.set_status(format!("Ausgeschnitten: {}", e.name));
                     }
                 }
                 Keysym::v | Keysym::V => self.paste_clipboard(),
-                Keysym::r | Keysym::R => self.reload_active_tab(),
+                Keysym::r | Keysym::R => {
+                    self.thumbs.clear();
+                    self.reload_active_tab();
+                }
                 _ => {}
             }
             if self.dirty {
@@ -1193,16 +1917,19 @@ impl KeyboardHandler for FilesApp {
             let show = self.show_hidden;
             match event.keysym {
                 Keysym::Left => {
+                    self.thumbs.bump_generation();
                     self.tab_mut().active_mut().go_back(show);
                     self.refresh_free_space();
                     self.dirty = true;
                 }
                 Keysym::Right => {
+                    self.thumbs.bump_generation();
                     self.tab_mut().active_mut().go_forward(show);
                     self.refresh_free_space();
                     self.dirty = true;
                 }
                 Keysym::Up => {
+                    self.thumbs.bump_generation();
                     self.tab_mut().active_mut().go_up(show);
                     self.refresh_free_space();
                     self.dirty = true;
@@ -1215,51 +1942,35 @@ impl KeyboardHandler for FilesApp {
             return;
         }
 
-        let vis = self.renderer.visible_rows_per_pane;
         let show = self.show_hidden;
+        if self.apply_navigation_key(event.keysym) {
+            if matches!(
+                event.keysym,
+                Keysym::Left
+                    | Keysym::Right
+                    | Keysym::Up
+                    | Keysym::Down
+                    | Keysym::Page_Up
+                    | Keysym::Page_Down
+            ) {
+                self.key_repeater
+                    .on_press((event.raw_code, event.keysym, None));
+            }
+            if self.dirty {
+                self.draw(qh);
+            }
+            return;
+        }
+
         match event.keysym {
-            Keysym::Up => {
-                let p = self.tab_mut().active_mut();
-                p.selected = p.selected.saturating_sub(1);
-                p.ensure_selected_visible(vis);
-                self.dirty = true;
-            }
-            Keysym::Down => {
-                let p = self.tab_mut().active_mut();
-                if p.selected + 1 < p.entries.len() {
-                    p.selected += 1;
-                }
-                p.ensure_selected_visible(vis);
-                self.dirty = true;
-            }
-            Keysym::Page_Up => {
-                let p = self.tab_mut().active_mut();
-                p.selected = p.selected.saturating_sub(vis.max(4));
-                p.ensure_selected_visible(vis);
-                self.dirty = true;
-            }
-            Keysym::Page_Down => {
-                let p = self.tab_mut().active_mut();
-                p.selected = (p.selected + vis.max(4)).min(p.entries.len().saturating_sub(1));
-                p.ensure_selected_visible(vis);
-                self.dirty = true;
-            }
-            Keysym::Home => {
-                let p = self.tab_mut().active_mut();
-                p.selected = 0;
-                p.ensure_selected_visible(vis);
-                self.dirty = true;
-            }
-            Keysym::End => {
-                let p = self.tab_mut().active_mut();
-                p.selected = p.entries.len().saturating_sub(1);
-                p.ensure_selected_visible(vis);
-                self.dirty = true;
-            }
             Keysym::Return | Keysym::KP_Enter => self.open_selected_entry(),
             Keysym::BackSpace => {
+                let (vis, cols) = self.active_pane_dims();
+                self.thumbs.bump_generation();
                 self.tab_mut().active_mut().go_up(show);
-                self.tab_mut().active_mut().ensure_selected_visible(vis);
+                self.tab_mut()
+                    .active_mut()
+                    .ensure_selected_visible(vis, cols);
                 self.refresh_free_space();
                 self.dirty = true;
             }
@@ -1285,9 +1996,11 @@ impl KeyboardHandler for FilesApp {
             }
             Keysym::F3 => {
                 let cur_dir = self.tab().active().dir.clone();
+                let cur_mode = self.tab().active().view_mode;
                 let tab = self.tab_mut();
                 tab.dual_pane = !tab.dual_pane;
                 if tab.dual_pane {
+                    tab.panes[1].view_mode = cur_mode;
                     tab.panes[1].navigate(cur_dir, show);
                 } else {
                     tab.active_pane = 0;
@@ -1301,7 +2014,13 @@ impl KeyboardHandler for FilesApp {
             }
             Keysym::F5 => self.copy_or_move_to_other_pane(false),
             Keysym::F6 => self.copy_or_move_to_other_pane(true),
-            Keysym::Delete => self.trash_selected(),
+            Keysym::Delete => {
+                if shift {
+                    self.permanent_delete_selected();
+                } else {
+                    self.trash_selected();
+                }
+            }
             Keysym::slash => {
                 self.input_mode = InputMode::Filter;
                 self.input_buf = self.tab().active().filter.clone();
@@ -1310,30 +2029,44 @@ impl KeyboardHandler for FilesApp {
             _ => {}
         }
 
-        if matches!(
-            event.keysym,
-            Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down
-        ) && !ctrl && !alt
-        {
-            self.key_repeater.on_press((event.raw_code, event.keysym, None));
-        }
-
         if self.dirty {
             self.draw(qh);
         }
     }
 
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
     }
 
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
         self.modifiers = modifiers;
     }
 }
 
 impl PointerHandler for FilesApp {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -1358,7 +2091,12 @@ impl PointerHandler for FilesApp {
                         self.dirty = true;
                     }
                 }
-                PointerEventKind::Press { button: BTN_RIGHT, .. } => {
+                PointerEventKind::Press {
+                    button: BTN_RIGHT, ..
+                } => {
+                    if self.net_dialog.is_some() {
+                        continue;
+                    }
                     self.close_context_menu();
                     let hit = self.renderer.hit_test(event.position.0, event.position.1);
                     match hit {
@@ -1387,7 +2125,69 @@ impl PointerHandler for FilesApp {
                         }
                     }
                 }
-                PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                PointerEventKind::Press {
+                    button: BTN_LEFT, ..
+                } => {
+                    // Modal dialog intercepts all left clicks
+                    if self.net_dialog.is_some() {
+                        let hit = self.renderer.hit_test(event.position.0, event.position.1);
+                        match hit {
+                            Some(UiHit::NetDialogProto(proto)) => {
+                                if let Some(ref mut dlg) = self.net_dialog {
+                                    dlg.protocol = proto;
+                                    dlg.discovered_shares.clear();
+                                    dlg.error_msg = None;
+                                    if proto == NetworkProtocol::Nfs
+                                        && matches!(
+                                            dlg.active_field,
+                                            NetField::Username | NetField::Password
+                                        )
+                                    {
+                                        dlg.active_field = NetField::Host;
+                                    }
+                                    self.dirty = true;
+                                }
+                            }
+                            Some(UiHit::NetDialogField(field)) => {
+                                if let Some(ref mut dlg) = self.net_dialog {
+                                    dlg.active_field = field;
+                                    self.dirty = true;
+                                }
+                            }
+                            Some(UiHit::NetDialogProbe) => {
+                                self.probe_network_dialog_shares();
+                            }
+                            Some(UiHit::NetDialogPickShare(sh)) => {
+                                if let Some(ref mut dlg) = self.net_dialog {
+                                    dlg.share = sh;
+                                    dlg.error_msg = None;
+                                    self.dirty = true;
+                                }
+                            }
+                            Some(UiHit::NetDialogToggleSave) => {
+                                if let Some(ref mut dlg) = self.net_dialog {
+                                    dlg.save_bookmark = !dlg.save_bookmark;
+                                    self.dirty = true;
+                                }
+                            }
+                            Some(UiHit::NetDialogSubmit) => {
+                                self.submit_network_dialog();
+                            }
+                            Some(UiHit::NetDialogCancel) => {
+                                self.close_network_dialog();
+                            }
+                            _ => {
+                                if !self
+                                    .renderer
+                                    .is_inside_modal(event.position.0, event.position.1)
+                                {
+                                    self.close_network_dialog();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
                     if self.context_menu.is_some() {
                         let hit = self.renderer.hit_test(event.position.0, event.position.1);
                         if let Some(UiHit::ContextItem(action)) = hit {
@@ -1400,6 +2200,7 @@ impl PointerHandler for FilesApp {
                         }
                         continue;
                     }
+
                     let hit = self.renderer.hit_test(event.position.0, event.position.1);
                     let show = self.show_hidden;
                     match hit {
@@ -1413,29 +2214,35 @@ impl PointerHandler for FilesApp {
                         Some(UiHit::CloseTab(i)) => self.close_tab(i),
                         Some(UiHit::NewTab) => self.new_tab(),
                         Some(UiHit::Back) => {
+                            self.thumbs.bump_generation();
                             self.tab_mut().active_mut().go_back(show);
                             self.refresh_free_space();
                             self.dirty = true;
                         }
                         Some(UiHit::Forward) => {
+                            self.thumbs.bump_generation();
                             self.tab_mut().active_mut().go_forward(show);
                             self.refresh_free_space();
                             self.dirty = true;
                         }
                         Some(UiHit::Up) => {
+                            self.thumbs.bump_generation();
                             self.tab_mut().active_mut().go_up(show);
                             self.refresh_free_space();
                             self.dirty = true;
                         }
+                        Some(UiHit::SetViewMode(mode)) => self.set_active_view_mode(mode),
                         Some(UiHit::ToggleHidden) => {
                             self.show_hidden = !self.show_hidden;
                             self.reload_active_tab();
                         }
                         Some(UiHit::ToggleDualPane) => {
                             let cur_dir = self.tab().active().dir.clone();
+                            let cur_mode = self.tab().active().view_mode;
                             let tab = self.tab_mut();
                             tab.dual_pane = !tab.dual_pane;
                             if tab.dual_pane {
+                                tab.panes[1].view_mode = cur_mode;
                                 tab.panes[1].navigate(cur_dir, show);
                             } else {
                                 tab.active_pane = 0;
@@ -1458,9 +2265,23 @@ impl PointerHandler for FilesApp {
                             self.dirty = true;
                         }
                         Some(UiHit::Breadcrumb(p)) | Some(UiHit::Sidebar(p)) => {
-                            self.tab_mut().active_mut().navigate(p, show);
-                            self.refresh_free_space();
-                            self.dirty = true;
+                            self.navigate_active(p);
+                        }
+                        Some(UiHit::UnmountNetwork(idx)) => {
+                            self.start_unmount_network(idx);
+                        }
+                        Some(UiHit::ConnectBookmark(idx)) => {
+                            self.connect_bookmark(idx);
+                        }
+                        Some(UiHit::RemoveBookmark(idx)) => {
+                            if idx < self.net_bookmarks.len() {
+                                let removed = self.net_bookmarks.remove(idx);
+                                save_bookmarks(&self.net_bookmarks);
+                                self.set_status(format!("Lesezeichen entfernt: {}", removed.label));
+                            }
+                        }
+                        Some(UiHit::OpenNetworkDialog) => {
+                            self.open_network_dialog(NetworkDialogState::new(NetworkProtocol::Smb));
                         }
                         Some(UiHit::SortBy(p_idx, col)) => {
                             let tab = self.tab_mut();
@@ -1492,36 +2313,66 @@ impl PointerHandler for FilesApp {
                                 self.open_selected_entry();
                             }
                         }
-                        Some(UiHit::PaneArea(p_idx)) => {
-                            if self.tab().active_pane != p_idx {
-                                self.tab_mut().active_pane = p_idx;
-                                self.refresh_free_space();
-                                self.dirty = true;
-                            }
+                        Some(UiHit::PaneArea(p_idx)) if self.tab().active_pane != p_idx => {
+                            self.tab_mut().active_pane = p_idx;
+                            self.refresh_free_space();
+                            self.dirty = true;
                         }
-                        Some(UiHit::ContextItem(_)) | None => {}
+                        _ => {}
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.net_dialog.is_some() {
+                        continue;
+                    }
                     if self.context_menu.is_some() {
                         self.close_context_menu();
                     }
+                    let p_idx = self
+                        .renderer
+                        .pane_under(self.last_pointer_pos.0, self.last_pointer_pos.1)
+                        .unwrap_or(self.tab().active_pane);
+
+                    // Ctrl + Mouse Wheel: smooth zoom (and seamless List <-> Icons switch!)
+                    if self.modifiers.ctrl {
+                        let zoom_dir = if vertical.discrete != 0 {
+                            if vertical.discrete < 0 { 1 } else { -1 }
+                        } else if vertical.absolute.abs() > 0.1 {
+                            if vertical.absolute < 0.0 { 1 } else { -1 }
+                        } else {
+                            0
+                        };
+                        if zoom_dir != 0 {
+                            self.adjust_zoom(p_idx, zoom_dir);
+                        }
+                        continue;
+                    }
+
+                    let is_icons = self.tab().panes[p_idx].view_mode == ViewMode::Icons;
+                    let step_mag = if is_icons { 1 } else { 3 };
                     let step = if vertical.discrete != 0 {
-                        vertical.discrete * 3
+                        vertical.discrete * step_mag
                     } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 { 3 } else { -3 }
+                        if vertical.absolute > 0.0 {
+                            step_mag
+                        } else {
+                            -step_mag
+                        }
                     } else {
                         0
                     };
                     if step != 0 {
-                        let p_idx = self
-                            .renderer
-                            .pane_under(self.last_pointer_pos.0, self.last_pointer_pos.1)
-                            .unwrap_or(self.tab().active_pane);
-                        let vis = self.renderer.visible_rows_per_pane;
+                        let vis = self.renderer.visible_rows_per_pane[p_idx].max(1);
+                        let cols = if is_icons {
+                            self.renderer.grid_cols_per_pane[p_idx].max(1)
+                        } else {
+                            1
+                        };
                         let pane = &mut self.tab_mut().panes[p_idx];
-                        let max_scroll = pane.entries.len().saturating_sub(vis);
-                        let next = (pane.scroll as isize + step as isize).clamp(0, max_scroll as isize);
+                        let total_rows = pane.entries.len().div_ceil(cols);
+                        let max_scroll = total_rows.saturating_sub(vis);
+                        let next =
+                            (pane.scroll as isize + step as isize).clamp(0, max_scroll as isize);
                         if next as usize != pane.scroll {
                             pane.scroll = next as usize;
                             self.dirty = true;
@@ -1635,15 +2486,19 @@ fn main() {
     });
     let qh = event_queue.handle();
 
-    let compositor_state = CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
+    let compositor_state =
+        CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
     let xdg_shell = XdgShell::bind(&globals, &qh).expect("xdg_wm_base unavailable");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
 
     let theme = load_initial_theme();
     let places = discover_sidebar_places();
+    let net_mounts = discover_network_mounts();
+    let net_bookmarks = load_bookmarks();
+    let (net_tx, net_rx) = mpsc::channel::<NetworkEvent>();
 
-    let init_w: u32 = 1040;
-    let init_h: u32 = 640;
+    let init_w: u32 = 1080;
+    let init_h: u32 = 660;
     let surface = compositor_state.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title("VEXEL Files");
@@ -1671,19 +2526,29 @@ fn main() {
         exit: false,
         theme,
         places,
-        tabs: vec![TabData::new(start_dir, false)],
+        net_mounts,
+        net_bookmarks,
+        tabs: vec![TabData::new(start_dir, false, ViewMode::List)],
         active_tab: 0,
         show_hidden: false,
+        thumbnails_enabled: true,
+        icon_scale: 1.0,
+        thumbs: ThumbnailCache::spawn(320, 2),
+        net_tx,
+        net_rx,
+        net_busy: false,
         input_mode: InputMode::None,
         input_buf: String::new(),
         clipboard: None,
         context_menu: None,
         context_target: None,
+        net_dialog: None,
         status_msg: String::new(),
         status_msg_until: None,
         free_space_str: "—".to_string(),
         last_title: "VEXEL Files".to_string(),
         last_theme_poll: Instant::now(),
+        last_mounts_poll: Instant::now(),
         text_engine: TextEngine::new(),
         renderer: FilesRenderer::new(),
         canvas: None,
@@ -1701,7 +2566,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    info!("vexel-files ready (tabs + dual-pane + breadcrumbs + live filter + trash)");
+    info!("vexel-files ready (list + icon grid + async thumbnails + SMB/NFS + dual-pane)");
 
     while !app.exit {
         if let Err(err) = event_queue.dispatch_pending(&mut app) {
@@ -1709,27 +2574,18 @@ fn main() {
             break;
         }
 
+        if app.thumbs.drain_ready() {
+            app.dirty = true;
+        }
+        app.drain_network_events();
+
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
-            if app.input_mode != InputMode::None {
+            if app.net_dialog.is_some() {
+                app.apply_net_dialog_key(sym, utf8.as_deref());
+            } else if app.input_mode != InputMode::None {
                 app.apply_input_mode_key(sym, utf8.as_deref());
             } else {
-                let vis = app.renderer.visible_rows_per_pane;
-                let p = app.tab_mut().active_mut();
-                match sym {
-                    Keysym::Up => p.selected = p.selected.saturating_sub(1),
-                    Keysym::Down => {
-                        if p.selected + 1 < p.entries.len() {
-                            p.selected += 1;
-                        }
-                    }
-                    Keysym::Page_Up => p.selected = p.selected.saturating_sub(vis.max(4)),
-                    Keysym::Page_Down => {
-                        p.selected = (p.selected + vis.max(4)).min(p.entries.len().saturating_sub(1));
-                    }
-                    _ => {}
-                }
-                p.ensure_selected_visible(vis);
-                app.dirty = true;
+                app.apply_navigation_key(sym);
             }
         }
 
@@ -1748,6 +2604,11 @@ fn main() {
             app.sync_theme_from_wm();
         }
 
+        if app.last_mounts_poll.elapsed() >= Duration::from_secs(3) {
+            app.last_mounts_poll = Instant::now();
+            app.refresh_mounts();
+        }
+
         if app.dirty && app.can_draw_now() {
             app.draw(&qh);
         }
@@ -1762,7 +2623,13 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let base_timeout = if app.dirty { 16 } else { 150 };
+            let base_timeout = if app.dirty {
+                16
+            } else if app.thumbs.has_in_flight() || app.net_busy {
+                25
+            } else {
+                150
+            };
             let poll_ms = app.key_repeater.poll_timeout_ms(base_timeout);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {

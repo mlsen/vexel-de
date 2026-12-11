@@ -31,6 +31,12 @@ in
       default = true;
       description = "Enable PolicyKit & PAM integration for vexel-polkit and vexel-lock.";
     };
+
+    enableNetworkShares = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Install SMB/CIFS and NFS client utilities (cifs-utils, nfs-utils, gvfs) for vexel-files network share mounting.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -39,7 +45,13 @@ in
       pkgs.wl-clipboard
     ] ++ lib.optionals cfg.enableXWayland [
       pkgs.xwayland-satellite
+    ] ++ lib.optionals cfg.enableNetworkShares [
+      pkgs.cifs-utils
+      pkgs.nfs-utils
+      pkgs.samba
     ];
+
+    services.gvfs.enable = lib.mkIf cfg.enableNetworkShares true;
 
     services.displayManager.sessionPackages = [
       cfg.package

@@ -491,6 +491,168 @@ impl Canvas {
         }
     }
 
+    /// High-performance rounded-corner RGBA thumbnail blitter with fixed-point bilinear filtering
+    /// and anti-aliased corner rounding. Interior pixels skip corner SDF math completely.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rgba_rounded(
+        &mut self,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        radius: f32,
+    ) {
+        if src_w == 0 || src_h == 0 || dst_w <= 0 || dst_h <= 0 {
+            return;
+        }
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        if src_rgba.len() < sw * sh * 4 {
+            return;
+        }
+        let cw = self.pixmap.width() as i32;
+        let ch = self.pixmap.height() as i32;
+        let x0 = dst_x.max(0).min(cw);
+        let y0 = dst_y.max(0).min(ch);
+        let x1 = (dst_x + dst_w).max(0).min(cw);
+        let y1 = (dst_y + dst_h).max(0).min(ch);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let r = radius
+            .clamp(0.0, (dst_w.min(dst_h) as f32) * 0.5)
+            .max(0.0);
+        let r_ceil = r.ceil() as i32;
+        let dw_f = dst_w as f32;
+        let dh_f = dst_h as f32;
+        let sw_max = (src_w - 1) as i32;
+        let sh_max = (src_h - 1) as i32;
+        let sw_f = src_w as f32;
+        let sh_f = src_h as f32;
+        let exact_1to1 = src_w as i32 == dst_w && src_h as i32 == dst_h;
+        let cw_usize = cw as usize;
+        let data = self.pixmap.data_mut();
+
+        for py in y0..y1 {
+            let dy = py - dst_y;
+            let in_corner_y = r > 0.5 && (dy < r_ceil || dy >= dst_h - r_ceil);
+            let row_dst = (py as usize) * cw_usize;
+
+            // Precompute vertical sampling coordinates
+            let (sy0, sy1, wy, iwy) = if exact_1to1 {
+                let s = (dy as usize).min(sh - 1);
+                (s, s, 0u32, 256u32)
+            } else {
+                let fy = ((dy as f32 + 0.5) * sh_f / dh_f - 0.5).clamp(0.0, sh_max as f32);
+                let y0i = fy.floor() as i32;
+                let y1i = (y0i + 1).min(sh_max);
+                let wy = ((fy - y0i as f32).clamp(0.0, 1.0) * 256.0) as u32;
+                (y0i as usize, y1i as usize, wy, 256 - wy)
+            };
+            let row0 = sy0 * sw;
+            let row1 = sy1 * sw;
+
+            for px in x0..x1 {
+                let dx = px - dst_x;
+                let corner_cov: u32 = if in_corner_y && (dx < r_ceil || dx >= dst_w - r_ceil) {
+                    let cx = if dx < r_ceil { r } else { dw_f - r };
+                    let cy = if dy < r_ceil { r } else { dh_f - r };
+                    let ddx = (dx as f32 + 0.5) - cx;
+                    let ddy = (dy as f32 + 0.5) - cy;
+                    let dist = (ddx * ddx + ddy * ddy).sqrt();
+                    let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+                    (cov * 255.0).round() as u32
+                } else {
+                    255
+                };
+                if corner_cov == 0 {
+                    continue;
+                }
+
+                let (sr, sg, sb, sa_raw) = if exact_1to1 {
+                    let off = (row0 + (dx as usize).min(sw - 1)) * 4;
+                    (
+                        src_rgba[off] as u32,
+                        src_rgba[off + 1] as u32,
+                        src_rgba[off + 2] as u32,
+                        src_rgba[off + 3] as u32,
+                    )
+                } else {
+                    let fx = ((dx as f32 + 0.5) * sw_f / dw_f - 0.5).clamp(0.0, sw_max as f32);
+                    let x0i = fx.floor() as i32;
+                    let x1i = (x0i + 1).min(sw_max);
+                    let wx = ((fx - x0i as f32).clamp(0.0, 1.0) * 256.0) as u32;
+                    let iwx = 256 - wx;
+
+                    let o00 = (row0 + x0i as usize) * 4;
+                    let o10 = (row0 + x1i as usize) * 4;
+                    let o01 = (row1 + x0i as usize) * 4;
+                    let o11 = (row1 + x1i as usize) * 4;
+
+                    let w00 = iwx * iwy;
+                    let w10 = wx * iwy;
+                    let w01 = iwx * wy;
+                    let w11 = wx * wy;
+
+                    (
+                        (src_rgba[o00] as u32 * w00
+                            + src_rgba[o10] as u32 * w10
+                            + src_rgba[o01] as u32 * w01
+                            + src_rgba[o11] as u32 * w11)
+                            >> 16,
+                        (src_rgba[o00 + 1] as u32 * w00
+                            + src_rgba[o10 + 1] as u32 * w10
+                            + src_rgba[o01 + 1] as u32 * w01
+                            + src_rgba[o11 + 1] as u32 * w11)
+                            >> 16,
+                        (src_rgba[o00 + 2] as u32 * w00
+                            + src_rgba[o10 + 2] as u32 * w10
+                            + src_rgba[o01 + 2] as u32 * w01
+                            + src_rgba[o11 + 2] as u32 * w11)
+                            >> 16,
+                        (src_rgba[o00 + 3] as u32 * w00
+                            + src_rgba[o10 + 3] as u32 * w10
+                            + src_rgba[o01 + 3] as u32 * w01
+                            + src_rgba[o11 + 3] as u32 * w11)
+                            >> 16,
+                    )
+                };
+
+                let sa = if corner_cov == 255 {
+                    sa_raw
+                } else {
+                    (sa_raw * corner_cov + 127) / 255
+                };
+                if sa == 0 {
+                    continue;
+                }
+                let doff = (row_dst + px as usize) * 4;
+                if sa == 255 {
+                    data[doff] = sr as u8;
+                    data[doff + 1] = sg as u8;
+                    data[doff + 2] = sb as u8;
+                    data[doff + 3] = 255;
+                } else {
+                    let inv = 255 - sa;
+                    let pr = (sr * sa + 127) / 255;
+                    let pg = (sg * sa + 127) / 255;
+                    let pb = (sb * sa + 127) / 255;
+                    data[doff] = (pr + (data[doff] as u32 * inv + 127) / 255).min(255) as u8;
+                    data[doff + 1] =
+                        (pg + (data[doff + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                    data[doff + 2] =
+                        (pb + (data[doff + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                    data[doff + 3] =
+                        (sa + (data[doff + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+
     /// High-performance zoomed & panned RGBA image viewport blitter with bilinear filtering
     /// (and crisp nearest-neighbor at >= 4x zoom) + subtle checkerboard for transparency.
     #[allow(clippy::too_many_arguments)]
@@ -728,5 +890,19 @@ mod tests {
         c3.draw_rgba_scaled_smooth(&src2, 2, 2, 0, 0, 4, 4);
         assert_eq!(&c3.as_rgba_bytes()[0..4], &[255, 255, 255, 255]);
         assert_eq!(&c3.as_rgba_bytes()[((4 + 2) * 4)..((4 + 2) * 4 + 4)], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn draw_rgba_rounded_clips_corners_and_preserves_center() {
+        let src = vec![255u8; 16 * 16 * 4]; // solid white 16x16
+        let mut c = Canvas::new(16, 16).unwrap();
+        c.clear(Color::rgba(0, 0, 0, 255));
+        c.draw_rgba_rounded(&src, 16, 16, 0, 0, 16, 16, 6.0);
+        let bytes = c.as_rgba_bytes();
+        // Top-left corner (0,0) must stay black (clipped out by radius 6)
+        assert_eq!(&bytes[0..4], &[0, 0, 0, 255]);
+        // Center pixel (8,8) must be opaque white
+        let center = (8 * 16 + 8) * 4;
+        assert_eq!(&bytes[center..center + 4], &[255, 255, 255, 255]);
     }
 }

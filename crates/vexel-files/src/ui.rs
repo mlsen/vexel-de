@@ -4,6 +4,14 @@ use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::fs_ops::{format_size, EntryKind, FileEntry, SidebarPlace, SortColumn};
+use crate::network::{NetworkBookmark, NetworkMount, NetworkProtocol};
+use crate::thumbs::{is_thumbnailable_name, ThumbBitmap, ThumbKey, ThumbnailCache};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    List,
+    Icons,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -33,9 +41,13 @@ pub enum ContextAction {
     Rename,
     CopyPath,
     Trash,
+    PermanentDelete,
     NewFolder,
     NewFile,
     OpenTerminal,
+    ToggleViewMode,
+    ToggleThumbnails,
+    OpenNetworkDialog,
     ToggleHidden,
     Refresh,
 }
@@ -75,7 +87,10 @@ impl ContextMenuState {
             self.selected = None;
             return;
         }
-        let next = match self.selected.and_then(|s| selectable.iter().position(|&i| i == s)) {
+        let next = match self
+            .selected
+            .and_then(|s| selectable.iter().position(|&i| i == s))
+        {
             Some(pos) => {
                 let len = selectable.len() as isize;
                 let idx = (pos as isize + delta).rem_euclid(len) as usize;
@@ -95,8 +110,96 @@ impl ContextMenuState {
     pub fn selected_action(&self) -> Option<ContextAction> {
         let idx = self.selected?;
         match self.entries.get(idx)? {
-            ContextMenuEntry::Item { action, enabled: true, .. } => Some(*action),
+            ContextMenuEntry::Item {
+                action,
+                enabled: true,
+                ..
+            } => Some(*action),
             _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetField {
+    Host,
+    Share,
+    Username,
+    Password,
+}
+
+impl NetField {
+    pub fn next(self, proto: NetworkProtocol) -> Self {
+        match proto {
+            NetworkProtocol::Smb => match self {
+                NetField::Host => NetField::Share,
+                NetField::Share => NetField::Username,
+                NetField::Username => NetField::Password,
+                NetField::Password => NetField::Host,
+            },
+            NetworkProtocol::Nfs => match self {
+                NetField::Host => NetField::Share,
+                NetField::Share | NetField::Username | NetField::Password => NetField::Host,
+            },
+        }
+    }
+
+    pub fn prev(self, proto: NetworkProtocol) -> Self {
+        match proto {
+            NetworkProtocol::Smb => match self {
+                NetField::Host => NetField::Password,
+                NetField::Share => NetField::Host,
+                NetField::Username => NetField::Share,
+                NetField::Password => NetField::Username,
+            },
+            NetworkProtocol::Nfs => match self {
+                NetField::Host => NetField::Share,
+                NetField::Share | NetField::Username | NetField::Password => NetField::Host,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NetworkDialogState {
+    pub protocol: NetworkProtocol,
+    pub host: String,
+    pub share: String,
+    pub subpath: String,
+    pub username: String,
+    pub domain: String,
+    pub password: String,
+    pub save_bookmark: bool,
+    pub active_field: NetField,
+    pub discovered_shares: Vec<String>,
+    pub busy_msg: Option<String>,
+    pub error_msg: Option<String>,
+}
+
+impl NetworkDialogState {
+    pub fn new(proto: NetworkProtocol) -> Self {
+        Self {
+            protocol: proto,
+            host: String::new(),
+            share: String::new(),
+            subpath: String::new(),
+            username: String::new(),
+            domain: String::new(),
+            password: String::new(),
+            save_bookmark: true,
+            active_field: NetField::Host,
+            discovered_shares: Vec::new(),
+            busy_msg: None,
+            error_msg: None,
+        }
+    }
+
+    pub fn active_buf_mut(&mut self) -> &mut String {
+        match self.active_field {
+            NetField::Host => &mut self.host,
+            NetField::Share => &mut self.share,
+            NetField::Username => &mut self.username,
+            NetField::Password => &mut self.password,
         }
     }
 }
@@ -109,6 +212,7 @@ pub enum UiHit {
     Back,
     Forward,
     Up,
+    SetViewMode(ViewMode),
     ToggleHidden,
     ToggleDualPane,
     NewFolder,
@@ -116,10 +220,21 @@ pub enum UiHit {
     FocusPathEdit,
     Breadcrumb(PathBuf),
     Sidebar(PathBuf),
+    UnmountNetwork(usize),
+    ConnectBookmark(usize),
+    RemoveBookmark(usize),
+    OpenNetworkDialog,
     SortBy(usize, SortColumn), // (pane_idx, col)
     PaneRow(usize, usize),     // (pane_idx, entry_idx)
     PaneArea(usize),
     ContextItem(ContextAction),
+    NetDialogProto(NetworkProtocol),
+    NetDialogField(NetField),
+    NetDialogProbe,
+    NetDialogPickShare(String),
+    NetDialogToggleSave,
+    NetDialogSubmit,
+    NetDialogCancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,21 +252,29 @@ pub struct PaneView<'a> {
     pub dir: &'a PathBuf,
     pub entries: &'a [FileEntry],
     pub selected: usize,
+    /// First visible row index (1 item per row in List mode; `grid_cols` items per row in Icons mode).
     pub scroll: usize,
     pub sort_col: SortColumn,
     pub sort_asc: bool,
     pub filter: &'a str,
     pub error: Option<&'a str>,
+    pub view_mode: ViewMode,
+    pub network_proto: Option<NetworkProtocol>,
 }
 
 pub struct FilesRenderer {
     pub hit_zones: Vec<(Rect, UiHit)>,
     pub ctx_hit_zones: Vec<(Rect, UiHit)>,
     pub ctx_rect: Option<Rect>,
+    pub modal_hit_zones: Vec<(Rect, UiHit)>,
+    pub modal_rect: Option<Rect>,
     pub hovered: Option<UiHit>,
     pub render_scale: f32,
     pub pane_rects: [Option<Rect>; 2],
-    pub visible_rows_per_pane: usize,
+    pub visible_rows_per_pane: [usize; 2],
+    pub grid_cols_per_pane: [usize; 2],
+    /// Thumbnails needed for the currently visible viewport (+ 1 prefetch row).
+    pub visible_thumb_requests: Vec<(ThumbKey, bool)>,
 }
 
 impl FilesRenderer {
@@ -160,10 +283,14 @@ impl FilesRenderer {
             hit_zones: Vec::new(),
             ctx_hit_zones: Vec::new(),
             ctx_rect: None,
+            modal_hit_zones: Vec::new(),
+            modal_rect: None,
             hovered: None,
             render_scale: 2.0,
             pane_rects: [None, None],
-            visible_rows_per_pane: 18,
+            visible_rows_per_pane: [18, 18],
+            grid_cols_per_pane: [1, 1],
+            visible_thumb_requests: Vec::new(),
         }
     }
 
@@ -175,8 +302,21 @@ impl FilesRenderer {
         }
     }
 
+    pub fn clear_modal(&mut self) {
+        self.modal_hit_zones.clear();
+        self.modal_rect = None;
+    }
+
     pub fn is_inside_context_menu(&self, logical_x: f64, logical_y: f64) -> bool {
         let Some(r) = self.ctx_rect else {
+            return false;
+        };
+        let s = self.render_scale as f64;
+        r.contains(logical_x * s, logical_y * s)
+    }
+
+    pub fn is_inside_modal(&self, logical_x: f64, logical_y: f64) -> bool {
+        let Some(r) = self.modal_rect else {
             return false;
         };
         let s = self.render_scale as f64;
@@ -187,6 +327,16 @@ impl FilesRenderer {
         let s = self.render_scale as f64;
         let px = logical_x * s;
         let py = logical_y * s;
+
+        if self.modal_rect.is_some() {
+            for (rect, hit) in &self.modal_hit_zones {
+                if rect.contains(px, py) {
+                    return Some(hit.clone());
+                }
+            }
+            return None;
+        }
+
         if let Some(menu_r) = self.ctx_rect {
             if menu_r.contains(px, py) {
                 for (rect, hit) in &self.ctx_hit_zones {
@@ -226,10 +376,15 @@ impl FilesRenderer {
         tab_titles: &[String],
         active_tab: usize,
         places: &[SidebarPlace],
+        net_mounts: &[NetworkMount],
+        net_bookmarks: &[NetworkBookmark],
         panes: &[PaneView<'_>],
         active_pane: usize,
         dual_pane: bool,
         show_hidden: bool,
+        thumbnails_enabled: bool,
+        icon_scale: f32,
+        thumbs: &ThumbnailCache,
         can_back: bool,
         can_forward: bool,
         input_mode: InputMode,
@@ -238,12 +393,16 @@ impl FilesRenderer {
         free_space_str: &str,
         clipboard_desc: Option<&str>,
         context_menu: Option<&ContextMenuState>,
+        net_dialog: Option<&NetworkDialogState>,
         buf_scale: f32,
     ) {
         self.hit_zones.clear();
         self.ctx_hit_zones.clear();
         self.ctx_rect = None;
+        self.modal_hit_zones.clear();
+        self.modal_rect = None;
         self.pane_rects = [None, None];
+        self.visible_thumb_requests.clear();
         self.render_scale = buf_scale;
 
         let w = canvas.width() as i32;
@@ -257,7 +416,8 @@ impl FilesRenderer {
         let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let accent_txt = Color::from_hex_or(&theme.colors.accent_text, Color::WHITE);
         let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
-        let text_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let text_sec =
+            Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
         let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
         let ok_col = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
         let warn_col = Color::from_hex_or(&theme.colors.warn, Color::rgba(229, 160, 67, 255));
@@ -316,12 +476,41 @@ impl FilesRenderer {
             };
             let active = idx == active_tab;
             if active {
-                canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, r_sm, surface);
-                canvas.stroke_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, r_sm, line_t as f32, border);
+                canvas.fill_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    r_sm,
+                    surface,
+                );
+                canvas.stroke_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    r_sm,
+                    line_t as f32,
+                    border,
+                );
                 let bh = (2.0 * s).round().max(2.0);
-                canvas.fill_rounded_rect(rect.x as f32 + 8.0 * s, (rect.y + rect.h) as f32 - bh, (rect.w as f32 - 16.0 * s).max(8.0), bh, bh * 0.5, accent);
+                canvas.fill_rounded_rect(
+                    rect.x as f32 + 8.0 * s,
+                    (rect.y + rect.h) as f32 - bh,
+                    (rect.w as f32 - 16.0 * s).max(8.0),
+                    bh,
+                    bh * 0.5,
+                    accent,
+                );
             } else if self.hovered == Some(UiHit::SelectTab(idx)) {
-                canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, r_sm, hover_bg);
+                canvas.fill_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    r_sm,
+                    hover_bg,
+                );
             }
 
             let close_w = (20.0 * s).round() as i32;
@@ -332,7 +521,14 @@ impl FilesRenderer {
                 h: (rect.h - (4.0 * s).round() as i32).max(12),
             };
             if self.hovered == Some(UiHit::CloseTab(idx)) {
-                canvas.fill_rounded_rect(close_r.x as f32, close_r.y as f32, close_r.w as f32, close_r.h as f32, r_sm, hover_bg);
+                canvas.fill_rounded_rect(
+                    close_r.x as f32,
+                    close_r.y as f32,
+                    close_r.w as f32,
+                    close_r.h as f32,
+                    r_sm,
+                    hover_bg,
+                );
             }
 
             text.draw_text(
@@ -372,9 +568,21 @@ impl FilesRenderer {
             tx += rect.w + tgap;
         }
 
-        let plus_r = Rect { x: tx + (2.0 * s).round() as i32, y: ty, w: plus_w, h: th };
+        let plus_r = Rect {
+            x: tx + (2.0 * s).round() as i32,
+            y: ty,
+            w: plus_w,
+            h: th,
+        };
         if self.hovered == Some(UiHit::NewTab) {
-            canvas.fill_rounded_rect(plus_r.x as f32, plus_r.y as f32, plus_r.w as f32, plus_r.h as f32, r_sm, hover_bg);
+            canvas.fill_rounded_rect(
+                plus_r.x as f32,
+                plus_r.y as f32,
+                plus_r.w as f32,
+                plus_r.h as f32,
+                r_sm,
+                hover_bg,
+            );
         }
         text.draw_text(
             canvas,
@@ -395,7 +603,7 @@ impl FilesRenderer {
         self.hit_zones.push((plus_r, UiHit::NewTab));
 
         // =====================================================================
-        // 2. TOOLBAR: Nav + Breadcrumbs + Action Buttons
+        // 2. TOOLBAR: Nav + Breadcrumbs + View Mode & Action Buttons
         // =====================================================================
         let tb_y = tab_h;
         let tb_h = (38.0 * s).round() as i32;
@@ -414,9 +622,21 @@ impl FilesRenderer {
             ("↑", UiHit::Up, true),
         ] {
             let bw = (28.0 * s).round() as i32;
-            let r = Rect { x: lx, y: btn_y, w: bw, h: btn_h };
+            let r = Rect {
+                x: lx,
+                y: btn_y,
+                w: bw,
+                h: btn_h,
+            };
             if enabled && self.hovered.as_ref() == Some(&hit) {
-                canvas.fill_rounded_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg);
+                canvas.fill_rounded_rect(
+                    r.x as f32,
+                    r.y as f32,
+                    r.w as f32,
+                    r.h as f32,
+                    r_sm,
+                    hover_bg,
+                );
             }
             text.draw_text(
                 canvas,
@@ -440,8 +660,100 @@ impl FilesRenderer {
             lx += bw + btn_gap;
         }
 
-        // Right-side toolbar actions: Terminal (F4), +Ordner, Hidden (.), Dual-Pane (F3)
+        // Right-side toolbar actions (drawn right-to-left)
+        let active_view_mode = panes
+            .get(active_pane)
+            .map(|p| p.view_mode)
+            .unwrap_or(ViewMode::List);
         let mut rx = w - (8.0 * s).round() as i32;
+
+        // Segmented View Mode toggle: [≡ Liste | ⊞ Icons]
+        let seg_w_each = (46.0 * s).round() as i32;
+        let seg_total_w = seg_w_each * 2;
+        rx -= seg_total_w;
+        let seg_bg_r = Rect {
+            x: rx,
+            y: btn_y,
+            w: seg_total_w,
+            h: btn_h,
+        };
+        canvas.fill_rounded_rect(
+            seg_bg_r.x as f32,
+            seg_bg_r.y as f32,
+            seg_bg_r.w as f32,
+            seg_bg_r.h as f32,
+            r_sm,
+            bg,
+        );
+        canvas.stroke_rounded_rect(
+            seg_bg_r.x as f32,
+            seg_bg_r.y as f32,
+            seg_bg_r.w as f32,
+            seg_bg_r.h as f32,
+            r_sm,
+            line_t as f32,
+            border,
+        );
+        for (i, (lbl, mode)) in [("Liste", ViewMode::List), ("Icons", ViewMode::Icons)]
+            .into_iter()
+            .enumerate()
+        {
+            let sr = Rect {
+                x: seg_bg_r.x + (i as i32) * seg_w_each,
+                y: btn_y,
+                w: seg_w_each,
+                h: btn_h,
+            };
+            let hit = UiHit::SetViewMode(mode);
+            let active = active_view_mode == mode;
+            if active {
+                canvas.fill_rounded_rect(
+                    sr.x as f32 + 1.0,
+                    sr.y as f32 + 1.0,
+                    sr.w as f32 - 2.0,
+                    sr.h as f32 - 2.0,
+                    (r_sm - 1.0).max(2.0),
+                    accent.with_alpha(54),
+                );
+                canvas.stroke_rounded_rect(
+                    sr.x as f32 + 0.5,
+                    sr.y as f32 + 0.5,
+                    sr.w as f32 - 1.0,
+                    sr.h as f32 - 1.0,
+                    (r_sm - 0.5).max(2.0),
+                    line_t as f32,
+                    accent,
+                );
+            } else if self.hovered.as_ref() == Some(&hit) {
+                canvas.fill_rounded_rect(
+                    sr.x as f32 + 1.0,
+                    sr.y as f32 + 1.0,
+                    sr.w as f32 - 2.0,
+                    sr.h as f32 - 2.0,
+                    (r_sm - 1.0).max(2.0),
+                    hover_bg,
+                );
+            }
+            text.draw_text(
+                canvas,
+                lbl,
+                sr.x,
+                sr.y,
+                sr.w,
+                sr.h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: (small_sz * 0.92).max(9.0),
+                    bold: active,
+                    color: if active { accent } else { text_sec },
+                    align: TextAlign::Center,
+                },
+            );
+            self.hit_zones.push((sr, hit));
+        }
+        rx -= btn_gap;
+
         let right_btns: [(&str, UiHit, bool); 4] = [
             ("Split", UiHit::ToggleDualPane, dual_pane),
             (".Dot", UiHit::ToggleHidden, show_hidden),
@@ -449,20 +761,27 @@ impl FilesRenderer {
             (">_ Term", UiHit::OpenTerminal, false),
         ];
         for (lbl, hit, active) in right_btns {
-            let tw = text.measure_width(
-                lbl,
-                TextStyle {
-                    font_family: Some(&ui_font),
-                    monospace: false,
-                    size: small_sz,
-                    bold: active,
-                    color: text_pri,
-                    align: TextAlign::Center,
-                },
-            ).ceil() as i32;
-            let bw = (tw + (16.0 * s).round() as i32).max((44.0 * s).round() as i32);
+            let tw = text
+                .measure_width(
+                    lbl,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: small_sz,
+                        bold: active,
+                        color: text_pri,
+                        align: TextAlign::Center,
+                    },
+                )
+                .ceil() as i32;
+            let bw = (tw + (14.0 * s).round() as i32).max((42.0 * s).round() as i32);
             rx -= bw;
-            let r = Rect { x: rx, y: btn_y, w: bw, h: btn_h };
+            let r = Rect {
+                x: rx,
+                y: btn_y,
+                w: bw,
+                h: btn_h,
+            };
             let bg_c = if active {
                 accent.with_alpha(48)
             } else if self.hovered.as_ref() == Some(&hit) {
@@ -503,8 +822,20 @@ impl FilesRenderer {
         // Breadcrumb / Path Bar between nav & right action buttons
         let crumb_x = lx + (4.0 * s).round() as i32;
         let crumb_w = (rx - crumb_x - (4.0 * s).round() as i32).max(100);
-        let crumb_r = Rect { x: crumb_x, y: btn_y, w: crumb_w, h: btn_h };
-        canvas.fill_rounded_rect(crumb_r.x as f32, crumb_r.y as f32, crumb_r.w as f32, crumb_r.h as f32, r_sm, bg);
+        let crumb_r = Rect {
+            x: crumb_x,
+            y: btn_y,
+            w: crumb_w,
+            h: btn_h,
+        };
+        canvas.fill_rounded_rect(
+            crumb_r.x as f32,
+            crumb_r.y as f32,
+            crumb_r.w as f32,
+            crumb_r.h as f32,
+            r_sm,
+            bg,
+        );
         canvas.stroke_rounded_rect(
             crumb_r.x as f32,
             crumb_r.y as f32,
@@ -512,7 +843,11 @@ impl FilesRenderer {
             crumb_r.h as f32,
             r_sm,
             line_t as f32,
-            if input_mode == InputMode::PathEdit { accent } else { border },
+            if input_mode == InputMode::PathEdit {
+                accent
+            } else {
+                border
+            },
         );
 
         if input_mode == InputMode::PathEdit {
@@ -534,7 +869,46 @@ impl FilesRenderer {
                 },
             );
         } else if let Some(active_p) = panes.get(active_pane) {
-            // Render clickable breadcrumb segments!
+            let mut cx = crumb_r.x + (6.0 * s).round() as i32;
+            let max_cx = crumb_r.x + crumb_r.w - (8.0 * s).round() as i32;
+
+            // Show SMB / NFS pill badge when browsing a mounted network share!
+            if let Some(proto) = active_p.network_proto {
+                let pill_w = (34.0 * s).round() as i32;
+                let pill_h = (18.0 * s).round() as i32;
+                let pill_y = crumb_r.y + (crumb_r.h - pill_h) / 2;
+                let pill_col = match proto {
+                    NetworkProtocol::Smb => info_col,
+                    NetworkProtocol::Nfs => ok_col,
+                };
+                canvas.fill_rounded_rect(
+                    cx as f32,
+                    pill_y as f32,
+                    pill_w as f32,
+                    pill_h as f32,
+                    (3.0 * s).clamp(2.0, 5.0),
+                    pill_col.with_alpha(46),
+                );
+                text.draw_text(
+                    canvas,
+                    proto.badge(),
+                    cx,
+                    pill_y,
+                    pill_w,
+                    pill_h,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: (small_sz * 0.76).max(8.5),
+                        bold: true,
+                        color: pill_col,
+                        align: TextAlign::Center,
+                    },
+                );
+                cx += pill_w + (6.0 * s).round() as i32;
+            }
+
+            // Render clickable breadcrumb segments
             let mut segs: Vec<(String, PathBuf)> = Vec::new();
             let mut accum = PathBuf::new();
             for comp in active_p.dir.components() {
@@ -545,10 +919,7 @@ impl FilesRenderer {
                 };
                 segs.push((lbl, accum.clone()));
             }
-            // Show rightmost segments if path is deep
             let start_seg = segs.len().saturating_sub(6);
-            let mut cx = crumb_r.x + (6.0 * s).round() as i32;
-            let max_cx = crumb_r.x + crumb_r.w - (8.0 * s).round() as i32;
             for (i, (lbl, target_path)) in segs[start_seg..].iter().enumerate() {
                 if i > 0 {
                     let sep_w = (12.0 * s).round() as i32;
@@ -582,7 +953,8 @@ impl FilesRenderer {
                     color: if is_last { text_pri } else { text_sec },
                     align: TextAlign::Center,
                 };
-                let sw = (text.measure_width(lbl, seg_style).ceil() as i32 + (12.0 * s).round() as i32)
+                let sw = (text.measure_width(lbl, seg_style).ceil() as i32
+                    + (12.0 * s).round() as i32)
                     .min(max_cx - cx);
                 if sw <= 12 {
                     break;
@@ -595,7 +967,14 @@ impl FilesRenderer {
                 };
                 let hit = UiHit::Breadcrumb(target_path.clone());
                 if self.hovered.as_ref() == Some(&hit) {
-                    canvas.fill_rounded_rect(sr.x as f32, sr.y as f32, sr.w as f32, sr.h as f32, r_sm, hover_bg);
+                    canvas.fill_rounded_rect(
+                        sr.x as f32,
+                        sr.y as f32,
+                        sr.w as f32,
+                        sr.h as f32,
+                        r_sm,
+                        hover_bg,
+                    );
                 }
                 text.draw_text(canvas, lbl, sr.x, sr.y, sr.w, sr.h, seg_style);
                 self.hit_zones.push((sr, hit));
@@ -700,16 +1079,25 @@ impl FilesRenderer {
                     }
                 })
                 .unwrap_or_default();
-            format!("{dirs} Ordner, {files} Dateien ({}){sel_info}", format_size(total_sz))
+            let net_tag = p
+                .network_proto
+                .map(|pr| format!("[{}]  ", pr.badge()))
+                .unwrap_or_default();
+            format!(
+                "{net_tag}{dirs} Ordner, {files} Dateien ({}){sel_info}",
+                format_size(total_sz)
+            )
         } else {
             String::new()
         };
 
         let right_status = match clipboard_desc {
             Some(cb) => format!("{cb}  ·  Frei: {free_space_str}"),
-            None => format!("F3 Split  ·  F4 Term  ·  Ctrl+F Filter  ·  Frei: {free_space_str}"),
+            None => format!(
+                "Ctrl+1/2 Ansicht  ·  Ctrl+K Netz  ·  F3 Split  ·  Frei: {free_space_str}"
+            ),
         };
-        let rs_w = (w as f32 * 0.44).round() as i32;
+        let rs_w = (w as f32 * 0.48).round() as i32;
         text.draw_text(
             canvas,
             &left_status,
@@ -736,7 +1124,7 @@ impl FilesRenderer {
             TextStyle {
                 font_family: Some(&mono_font),
                 monospace: true,
-                size: (small_sz * 0.88).max(9.0),
+                size: (small_sz * 0.86).max(9.0),
                 bold: false,
                 color: text_mut,
                 align: TextAlign::Right,
@@ -744,11 +1132,11 @@ impl FilesRenderer {
         );
 
         // =====================================================================
-        // 5. MAIN BODY: LEFT SIDEBAR + 1 OR 2 FILE PANES
+        // 5. MAIN BODY: LEFT SIDEBAR (PLACES + NETZWERK) + 1 OR 2 FILE PANES
         // =====================================================================
         let body_h = (status_y - body_y).max(60);
         let sidebar_w = if w >= (680.0 * s) as i32 {
-            (178.0 * s).round() as i32
+            (194.0 * s).round() as i32
         } else {
             0
         };
@@ -768,20 +1156,24 @@ impl FilesRenderer {
                 TextStyle {
                     font_family: Some(&mono_font),
                     monospace: true,
-                    size: (small_sz * 0.84).max(9.0),
+                    size: (small_sz * 0.82).max(8.5),
                     bold: true,
                     color: text_mut,
                     align: TextAlign::Left,
                 },
             );
-            sy += (24.0 * s).round() as i32;
+            sy += (22.0 * s).round() as i32;
 
             let active_dir = panes.get(active_pane).map(|p| p.dir);
-            let item_h = (30.0 * s).round() as i32;
+            let item_h = (28.0 * s).round() as i32;
             let badge_s = (20.0 * s).round() as i32;
 
+            // Reserve enough space at the bottom for the NETZWERK section (+ Verbinden)
+            let net_reserve = (120.0 * s).round() as i32;
+            let places_limit_y = (status_y - net_reserve).max(sy + item_h * 2);
+
             for place in places {
-                if sy + item_h > status_y - 4 {
+                if sy + item_h > places_limit_y {
                     break;
                 }
                 let r = Rect {
@@ -793,12 +1185,26 @@ impl FilesRenderer {
                 let is_cur = active_dir == Some(&place.path);
                 let hit = UiHit::Sidebar(place.path.clone());
                 if is_cur {
-                    canvas.fill_rounded_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, sel_bg);
+                    canvas.fill_rounded_rect(
+                        r.x as f32,
+                        r.y as f32,
+                        r.w as f32,
+                        r.h as f32,
+                        r_sm,
+                        sel_bg,
+                    );
                 } else if self.hovered.as_ref() == Some(&hit) {
-                    canvas.fill_rounded_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg);
+                    canvas.fill_rounded_rect(
+                        r.x as f32,
+                        r.y as f32,
+                        r.w as f32,
+                        r.h as f32,
+                        r_sm,
+                        hover_bg,
+                    );
                 }
 
-                let bx = r.x + (7.0 * s).round() as i32;
+                let bx = r.x + (6.0 * s).round() as i32;
                 let by = r.y + (r.h - badge_s) / 2;
                 canvas.fill_rounded_rect(
                     bx as f32,
@@ -818,7 +1224,7 @@ impl FilesRenderer {
                     TextStyle {
                         font_family: Some(&mono_font),
                         monospace: true,
-                        size: (small_sz * 0.78).max(8.5),
+                        size: (small_sz * 0.76).max(8.5),
                         bold: true,
                         color: if is_cur { accent_txt } else { accent },
                         align: TextAlign::Center,
@@ -829,7 +1235,7 @@ impl FilesRenderer {
                     &place.label,
                     bx + badge_s + (8.0 * s).round() as i32,
                     r.y,
-                    r.w - badge_s - (22.0 * s).round() as i32,
+                    r.w - badge_s - (20.0 * s).round() as i32,
                     r.h,
                     TextStyle {
                         font_family: Some(&ui_font),
@@ -843,17 +1249,350 @@ impl FilesRenderer {
                 self.hit_zones.push((r, hit));
                 sy += item_h + (2.0 * s).round() as i32;
             }
+
+            // --- NETZWERK (SMB / NFS) SECTION ---
+            sy += (8.0 * s).round() as i32;
+            if sy + (48.0 * s).round() as i32 <= status_y {
+                canvas.fill_rect_fast(
+                    (10.0 * s).round() as i32,
+                    sy,
+                    sidebar_w - (20.0 * s).round() as i32,
+                    line_t,
+                    border,
+                );
+                sy += (8.0 * s).round() as i32;
+
+                text.draw_text(
+                    canvas,
+                    "NETZWERK (SMB/NFS)",
+                    (12.0 * s).round() as i32,
+                    sy,
+                    sidebar_w - (20.0 * s).round() as i32,
+                    (18.0 * s).round() as i32,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: (small_sz * 0.80).max(8.5),
+                        bold: true,
+                        color: text_mut,
+                        align: TextAlign::Left,
+                    },
+                );
+                sy += (22.0 * s).round() as i32;
+
+                let btn_connect_h = (28.0 * s).round() as i32;
+                let max_net_y = status_y - btn_connect_h - (10.0 * s).round() as i32;
+                let proto_bw = (28.0 * s).round() as i32;
+                let eject_w = (20.0 * s).round() as i32;
+
+                // Mounted SMB/NFS shares
+                for (m_idx, mnt) in net_mounts.iter().enumerate() {
+                    if sy + item_h > max_net_y {
+                        break;
+                    }
+                    let r = Rect {
+                        x: (6.0 * s).round() as i32,
+                        y: sy,
+                        w: sidebar_w - (12.0 * s).round() as i32,
+                        h: item_h,
+                    };
+                    let is_cur = active_dir
+                        .map(|d| d.starts_with(&mnt.mount_point))
+                        .unwrap_or(false);
+                    let row_hit = UiHit::Sidebar(mnt.mount_point.clone());
+                    let eject_hit = UiHit::UnmountNetwork(m_idx);
+                    let eject_r = Rect {
+                        x: r.x + r.w - eject_w - (3.0 * s).round() as i32,
+                        y: r.y + (3.0 * s).round() as i32,
+                        w: eject_w,
+                        h: (r.h - (6.0 * s).round() as i32).max(14),
+                    };
+
+                    if is_cur {
+                        canvas.fill_rounded_rect(
+                            r.x as f32,
+                            r.y as f32,
+                            r.w as f32,
+                            r.h as f32,
+                            r_sm,
+                            sel_bg,
+                        );
+                    } else if self.hovered.as_ref() == Some(&row_hit) {
+                        canvas.fill_rounded_rect(
+                            r.x as f32,
+                            r.y as f32,
+                            r.w as f32,
+                            r.h as f32,
+                            r_sm,
+                            hover_bg,
+                        );
+                    }
+
+                    let bx = r.x + (5.0 * s).round() as i32;
+                    let by = r.y + (r.h - (18.0 * s).round() as i32) / 2;
+                    let pcol = match mnt.protocol {
+                        NetworkProtocol::Smb => info_col,
+                        NetworkProtocol::Nfs => ok_col,
+                    };
+                    canvas.fill_rounded_rect(
+                        bx as f32,
+                        by as f32,
+                        proto_bw as f32,
+                        (18.0 * s).round(),
+                        (3.0 * s).clamp(2.0, 5.0),
+                        pcol.with_alpha(if is_cur { 95 } else { 42 }),
+                    );
+                    text.draw_text(
+                        canvas,
+                        mnt.protocol.badge(),
+                        bx,
+                        by,
+                        proto_bw,
+                        (18.0 * s).round() as i32,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (small_sz * 0.72).max(8.0),
+                            bold: true,
+                            color: pcol,
+                            align: TextAlign::Center,
+                        },
+                    );
+
+                    // Small green connected dot
+                    let dot_sz = (5.0 * s).round().max(4.0);
+                    canvas.fill_rounded_rect(
+                        (bx + proto_bw - dot_sz as i32 + 1) as f32,
+                        (by - 1) as f32,
+                        dot_sz,
+                        dot_sz,
+                        dot_sz * 0.5,
+                        ok_col,
+                    );
+
+                    text.draw_text(
+                        canvas,
+                        &mnt.label,
+                        bx + proto_bw + (6.0 * s).round() as i32,
+                        r.y,
+                        (eject_r.x - (bx + proto_bw + (8.0 * s).round() as i32)).max(24),
+                        r.h,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: (small_sz * 0.94).max(9.0),
+                            bold: is_cur,
+                            color: if is_cur { text_pri } else { text_sec },
+                            align: TextAlign::Left,
+                        },
+                    );
+
+                    if self.hovered.as_ref() == Some(&eject_hit) {
+                        canvas.fill_rounded_rect(
+                            eject_r.x as f32,
+                            eject_r.y as f32,
+                            eject_r.w as f32,
+                            eject_r.h as f32,
+                            r_sm,
+                            err_col.with_alpha(45),
+                        );
+                    }
+                    text.draw_text(
+                        canvas,
+                        "⏏",
+                        eject_r.x,
+                        eject_r.y,
+                        eject_r.w,
+                        eject_r.h,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: (small_sz * 0.88).max(9.0),
+                            bold: false,
+                            color: if self.hovered.as_ref() == Some(&eject_hit) {
+                                err_col
+                            } else {
+                                text_mut
+                            },
+                            align: TextAlign::Center,
+                        },
+                    );
+
+                    self.hit_zones.push((eject_r, eject_hit));
+                    self.hit_zones.push((r, row_hit));
+                    sy += item_h + (2.0 * s).round() as i32;
+                }
+
+                // Saved unmounted bookmarks
+                for (b_idx, bm) in net_bookmarks.iter().enumerate() {
+                    if net_mounts.iter().any(|m| bm.matches_mount(m)) {
+                        continue;
+                    }
+                    if sy + item_h > max_net_y {
+                        break;
+                    }
+                    let r = Rect {
+                        x: (6.0 * s).round() as i32,
+                        y: sy,
+                        w: sidebar_w - (12.0 * s).round() as i32,
+                        h: item_h,
+                    };
+                    let row_hit = UiHit::ConnectBookmark(b_idx);
+                    let rm_hit = UiHit::RemoveBookmark(b_idx);
+                    let rm_r = Rect {
+                        x: r.x + r.w - eject_w - (3.0 * s).round() as i32,
+                        y: r.y + (3.0 * s).round() as i32,
+                        w: eject_w,
+                        h: (r.h - (6.0 * s).round() as i32).max(14),
+                    };
+
+                    if self.hovered.as_ref() == Some(&row_hit) {
+                        canvas.fill_rounded_rect(
+                            r.x as f32,
+                            r.y as f32,
+                            r.w as f32,
+                            r.h as f32,
+                            r_sm,
+                            hover_bg,
+                        );
+                    }
+
+                    let bx = r.x + (5.0 * s).round() as i32;
+                    let by = r.y + (r.h - (18.0 * s).round() as i32) / 2;
+                    canvas.fill_rounded_rect(
+                        bx as f32,
+                        by as f32,
+                        proto_bw as f32,
+                        (18.0 * s).round(),
+                        (3.0 * s).clamp(2.0, 5.0),
+                        surface,
+                    );
+                    text.draw_text(
+                        canvas,
+                        bm.protocol.badge(),
+                        bx,
+                        by,
+                        proto_bw,
+                        (18.0 * s).round() as i32,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (small_sz * 0.72).max(8.0),
+                            bold: true,
+                            color: text_mut,
+                            align: TextAlign::Center,
+                        },
+                    );
+                    text.draw_text(
+                        canvas,
+                        &bm.label,
+                        bx + proto_bw + (6.0 * s).round() as i32,
+                        r.y,
+                        (rm_r.x - (bx + proto_bw + (8.0 * s).round() as i32)).max(24),
+                        r.h,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: (small_sz * 0.94).max(9.0),
+                            bold: false,
+                            color: text_mut,
+                            align: TextAlign::Left,
+                        },
+                    );
+                    if self.hovered.as_ref() == Some(&rm_hit) {
+                        canvas.fill_rounded_rect(
+                            rm_r.x as f32,
+                            rm_r.y as f32,
+                            rm_r.w as f32,
+                            rm_r.h as f32,
+                            r_sm,
+                            err_col.with_alpha(40),
+                        );
+                    }
+                    text.draw_text(
+                        canvas,
+                        "×",
+                        rm_r.x,
+                        rm_r.y,
+                        rm_r.w,
+                        rm_r.h,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: small_sz,
+                            bold: false,
+                            color: if self.hovered.as_ref() == Some(&rm_hit) {
+                                err_col
+                            } else {
+                                text_mut.with_alpha(150)
+                            },
+                            align: TextAlign::Center,
+                        },
+                    );
+
+                    self.hit_zones.push((rm_r, rm_hit));
+                    self.hit_zones.push((r, row_hit));
+                    sy += item_h + (2.0 * s).round() as i32;
+                }
+
+                // "+ Verbinden..." action button
+                let conn_r = Rect {
+                    x: (8.0 * s).round() as i32,
+                    y: (sy + (4.0 * s).round() as i32).min(status_y - btn_connect_h - (6.0 * s).round() as i32),
+                    w: sidebar_w - (16.0 * s).round() as i32,
+                    h: btn_connect_h,
+                };
+                let conn_hit = UiHit::OpenNetworkDialog;
+                let conn_hov = self.hovered.as_ref() == Some(&conn_hit);
+                canvas.fill_rounded_rect(
+                    conn_r.x as f32,
+                    conn_r.y as f32,
+                    conn_r.w as f32,
+                    conn_r.h as f32,
+                    r_sm,
+                    if conn_hov {
+                        accent.with_alpha(44)
+                    } else {
+                        surface
+                    },
+                );
+                canvas.stroke_rounded_rect(
+                    conn_r.x as f32,
+                    conn_r.y as f32,
+                    conn_r.w as f32,
+                    conn_r.h as f32,
+                    r_sm,
+                    line_t as f32,
+                    if conn_hov { accent } else { border },
+                );
+                text.draw_text(
+                    canvas,
+                    "+ Verbinden...",
+                    conn_r.x,
+                    conn_r.y,
+                    conn_r.w,
+                    conn_r.h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: (small_sz * 0.94).max(9.0),
+                        bold: true,
+                        color: if conn_hov { accent } else { text_sec },
+                        align: TextAlign::Center,
+                    },
+                );
+                self.hit_zones.push((conn_r, conn_hit));
+            }
         }
 
-        // File Panes (1 in single mode, 2 side-by-side in Dual-Pane mode!)
+        // =====================================================================
+        // 6. FILE PANES (LIST VIEW WITH THUMBNAILS OR ICON GRID VIEW)
+        // =====================================================================
         let panes_x = sidebar_w;
         let panes_total_w = (w - panes_x).max(160);
         let pane_count = if dual_pane { panes.len().min(2) } else { 1 };
         let pane_w = panes_total_w / pane_count as i32;
-
         let hdr_h = (26.0 * s).round() as i32;
-        let row_h = (28.0 * s).round() as i32;
-        self.visible_rows_per_pane = ((body_h - hdr_h) / row_h.max(1)).max(1) as usize;
 
         for (p_idx, pane) in panes.iter().take(pane_count).enumerate() {
             let px = panes_x + (p_idx as i32) * pane_w;
@@ -870,43 +1609,93 @@ impl FilesRenderer {
             };
             self.pane_rects[p_idx] = Some(pane_rect);
             let is_active_pane = p_idx == active_pane;
+            let is_remote = pane.network_proto.is_some();
 
             if p_idx > 0 {
                 canvas.fill_rect_fast(px, body_y, line_t, body_h, border);
             }
 
-            // Column Header Row
+            // Column / Sort Header Row
             canvas.fill_rect_fast(px, body_y, pw, hdr_h, surface);
             canvas.fill_rect_fast(
                 px,
                 body_y + hdr_h - line_t,
                 pw,
                 line_t,
-                if dual_pane && is_active_pane { accent } else { border },
+                if dual_pane && is_active_pane {
+                    accent
+                } else {
+                    border
+                },
             );
 
-            let mod_w = if pw >= (520.0 * s) as i32 { (132.0 * s).round() as i32 } else { 0 };
-            let kind_w = if pw >= (400.0 * s) as i32 { (76.0 * s).round() as i32 } else { 0 };
+            let mod_w = if pw >= (520.0 * s) as i32 {
+                (132.0 * s).round() as i32
+            } else {
+                0
+            };
+            let kind_w = if pw >= (400.0 * s) as i32 {
+                (76.0 * s).round() as i32
+            } else {
+                0
+            };
             let size_w = (84.0 * s).round() as i32;
             let sb_w = (10.0 * s).round() as i32;
-            let name_w = (pw - size_w - kind_w - mod_w - sb_w - (12.0 * s).round() as i32).max(90);
+            let name_w =
+                (pw - size_w - kind_w - mod_w - sb_w - (12.0 * s).round() as i32).max(90);
 
             let arrow = if pane.sort_asc { " ▲" } else { " ▼" };
             let cols: [(SortColumn, &str, i32, i32, TextAlign); 4] = [
-                (SortColumn::Name, "Name", px + (10.0 * s).round() as i32, name_w, TextAlign::Left),
-                (SortColumn::Size, "Größe", px + (10.0 * s).round() as i32 + name_w, size_w, TextAlign::Right),
-                (SortColumn::Kind, "Typ", px + (10.0 * s).round() as i32 + name_w + size_w, kind_w, TextAlign::Center),
-                (SortColumn::Modified, "Geändert", px + (10.0 * s).round() as i32 + name_w + size_w + kind_w, mod_w, TextAlign::Right),
+                (
+                    SortColumn::Name,
+                    "Name",
+                    px + (10.0 * s).round() as i32,
+                    name_w,
+                    TextAlign::Left,
+                ),
+                (
+                    SortColumn::Size,
+                    "Größe",
+                    px + (10.0 * s).round() as i32 + name_w,
+                    size_w,
+                    TextAlign::Right,
+                ),
+                (
+                    SortColumn::Kind,
+                    "Typ",
+                    px + (10.0 * s).round() as i32 + name_w + size_w,
+                    kind_w,
+                    TextAlign::Center,
+                ),
+                (
+                    SortColumn::Modified,
+                    "Geändert",
+                    px + (10.0 * s).round() as i32 + name_w + size_w + kind_w,
+                    mod_w,
+                    TextAlign::Right,
+                ),
             ];
 
             for (col_id, label, cx, cw, align) in cols {
                 if cw <= 0 {
                     continue;
                 }
-                let r = Rect { x: cx, y: body_y, w: cw, h: hdr_h };
+                let r = Rect {
+                    x: cx,
+                    y: body_y,
+                    w: cw,
+                    h: hdr_h,
+                };
                 let hit = UiHit::SortBy(p_idx, col_id);
                 if self.hovered.as_ref() == Some(&hit) {
-                    canvas.fill_rounded_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg);
+                    canvas.fill_rounded_rect(
+                        r.x as f32,
+                        r.y as f32,
+                        r.w as f32,
+                        r.h as f32,
+                        r_sm,
+                        hover_bg,
+                    );
                 }
                 let txt = if pane.sort_col == col_id {
                     format!("{label}{arrow}")
@@ -925,18 +1714,23 @@ impl FilesRenderer {
                         monospace: false,
                         size: (small_sz * 0.92).max(9.5),
                         bold: pane.sort_col == col_id,
-                        color: if pane.sort_col == col_id { accent } else { text_sec },
+                        color: if pane.sort_col == col_id {
+                            accent
+                        } else {
+                            text_sec
+                        },
                         align,
                     },
                 );
                 self.hit_zones.push((r, hit));
             }
 
-            // Rows
             let list_y = body_y + hdr_h;
             let list_h = (body_h - hdr_h).max(20);
 
             if let Some(err) = pane.error {
+                self.grid_cols_per_pane[p_idx] = 1;
+                self.visible_rows_per_pane[p_idx] = 1;
                 text.draw_text(
                     canvas,
                     err,
@@ -954,6 +1748,8 @@ impl FilesRenderer {
                     },
                 );
             } else if pane.entries.is_empty() {
+                self.grid_cols_per_pane[p_idx] = 1;
+                self.visible_rows_per_pane[p_idx] = 1;
                 let empty_lbl = if !pane.filter.is_empty() {
                     "Keine Treffer für diesen Filter"
                 } else {
@@ -975,11 +1771,22 @@ impl FilesRenderer {
                         align: TextAlign::Center,
                     },
                 );
-            } else {
-                let badge_w = (32.0 * s).round() as i32;
+            } else if pane.view_mode == ViewMode::List {
+                // -------------------------------------------------------------
+                // LIST VIEW (WITH SMALL ASYNC IMAGE THUMBNAILS + MINI FOLDERS)
+                // -------------------------------------------------------------
+                let row_h = (30.0 * s).round() as i32;
+                let vis_rows = (list_h / row_h.max(1)).max(1) as usize;
+                self.grid_cols_per_pane[p_idx] = 1;
+                self.visible_rows_per_pane[p_idx] = vis_rows;
+
+                let slot_w = (32.0 * s).round() as i32;
+                let slot_h = (22.0 * s).round() as i32;
                 let badge_h = (18.0 * s).round() as i32;
 
-                for vis_i in 0..self.visible_rows_per_pane {
+                // Prefetch 2 rows beyond visible range for silky scrolling
+                let end_prefetch = (pane.scroll + vis_rows + 2).min(pane.entries.len());
+                for vis_i in 0..vis_rows {
                     let e_idx = pane.scroll + vis_i;
                     let Some(entry) = pane.entries.get(e_idx) else {
                         break;
@@ -1020,59 +1827,85 @@ impl FilesRenderer {
                         canvas.fill_rect_fast(row_r.x, row_r.y, row_r.w, row_r.h, row_alt);
                     }
 
-                    // Color-coded type badge
-                    let badge_col = match entry.kind {
-                        EntryKind::Dir => warn_col,
-                        EntryKind::Code => accent,
-                        EntryKind::Config => info_col,
-                        EntryKind::Image => ok_col,
-                        EntryKind::Archive => Color::rgba(196, 132, 252, 255),
-                        EntryKind::Binary => err_col,
-                        EntryKind::AudioVideo => Color::rgba(76, 209, 224, 255),
-                        _ => text_sec,
-                    };
+                    let badge_col = kind_color(entry.kind, accent, warn_col, ok_col, err_col, info_col, text_sec);
                     let bx = px + (10.0 * s).round() as i32;
-                    let by = ry + (row_h - badge_h) / 2;
-                    canvas.fill_rounded_rect(
-                        bx as f32,
-                        by as f32,
-                        badge_w as f32,
-                        badge_h as f32,
-                        (3.0 * s).clamp(2.0, 5.0),
-                        badge_col.with_alpha(if is_light { 36 } else { 42 }),
-                    );
-                    text.draw_text(
-                        canvas,
-                        &entry.ext_badge,
-                        bx,
-                        by,
-                        badge_w,
-                        badge_h,
-                        TextStyle {
-                            font_family: Some(&mono_font),
-                            monospace: true,
-                            size: (small_sz * 0.76).max(8.5),
-                            bold: true,
-                            color: badge_col,
-                            align: TextAlign::Center,
-                        },
-                    );
+
+                    let mut drew_thumb = false;
+                    if thumbnails_enabled && !entry.is_dir && is_thumbnailable_name(&entry.name) {
+                        let key = ThumbKey {
+                            path: entry.path.clone(),
+                            size: entry.size,
+                            modified_secs: entry.modified_secs,
+                        };
+                        if let Some(t) = thumbs.get(&key) {
+                            let ty_slot = ry + (row_h - slot_h) / 2;
+                            draw_thumb_in_box(
+                                canvas,
+                                &t.small,
+                                bx,
+                                ty_slot,
+                                slot_w,
+                                slot_h,
+                                (3.0 * s).clamp(2.0, 5.0),
+                                border,
+                                line_t as f32,
+                            );
+                            drew_thumb = true;
+                        } else {
+                            self.visible_thumb_requests.push((key, is_remote));
+                        }
+                    }
+
+                    if !drew_thumb {
+                        if entry.is_dir {
+                            let fy = ry + (row_h - slot_h) / 2;
+                            draw_folder_icon(
+                                canvas,
+                                bx + (4.0 * s).round() as i32,
+                                fy + (2.0 * s).round() as i32,
+                                slot_w - (8.0 * s).round() as i32,
+                                slot_h - (4.0 * s).round() as i32,
+                                warn_col,
+                                s,
+                            );
+                        } else {
+                            let by = ry + (row_h - badge_h) / 2;
+                            canvas.fill_rounded_rect(
+                                bx as f32,
+                                by as f32,
+                                slot_w as f32,
+                                badge_h as f32,
+                                (3.0 * s).clamp(2.0, 5.0),
+                                badge_col.with_alpha(if is_light { 36 } else { 42 }),
+                            );
+                            text.draw_text(
+                                canvas,
+                                &entry.ext_badge,
+                                bx,
+                                by,
+                                slot_w,
+                                badge_h,
+                                TextStyle {
+                                    font_family: Some(&mono_font),
+                                    monospace: true,
+                                    size: (small_sz * 0.76).max(8.5),
+                                    bold: true,
+                                    color: badge_col,
+                                    align: TextAlign::Center,
+                                },
+                            );
+                        }
+                    }
 
                     // Name
-                    let nx = bx + badge_w + (8.0 * s).round() as i32;
+                    let nx = bx + slot_w + (8.0 * s).round() as i32;
                     let nw = (px + (10.0 * s).round() as i32 + name_w - nx).max(40);
                     let display_name = if entry.is_symlink {
                         format!("{} ↗", entry.name)
                     } else {
                         entry.name.clone()
                     };
-                    let name_col = if entry.is_hidden {
-                        text_sec
-                    } else if entry.is_dir {
-                        text_pri
-                    } else {
-                        text_pri
-                    };
+                    let name_col = if entry.is_hidden { text_sec } else { text_pri };
                     text.draw_text(
                         canvas,
                         &display_name,
@@ -1156,22 +1989,294 @@ impl FilesRenderer {
                     self.hit_zones.push((row_r, hit));
                 }
 
-                // Scrollbar thumb when entries exceed visible rows
-                if pane.entries.len() > self.visible_rows_per_pane {
-                    let max_scroll = pane.entries.len() - self.visible_rows_per_pane;
-                    let thumb_h = ((self.visible_rows_per_pane as f32 / pane.entries.len() as f32)
-                        * list_h as f32)
-                        .clamp(24.0 * s, list_h as f32);
-                    let frac = (pane.scroll as f32 / max_scroll as f32).clamp(0.0, 1.0);
-                    let thumb_y = list_y as f32 + frac * (list_h as f32 - thumb_h);
-                    let sw = (4.0 * s).round().max(3.0);
-                    canvas.fill_rounded_rect(
-                        (px + pw) as f32 - sw - (3.0 * s),
-                        thumb_y,
-                        sw,
-                        thumb_h,
-                        sw * 0.5,
-                        text_sec.with_alpha(120),
+                // Enqueue prefetch rows
+                if thumbnails_enabled {
+                    for e_idx in (pane.scroll + vis_rows)..end_prefetch {
+                        if let Some(entry) = pane.entries.get(e_idx) {
+                            if !entry.is_dir && is_thumbnailable_name(&entry.name) {
+                                let key = ThumbKey {
+                                    path: entry.path.clone(),
+                                    size: entry.size,
+                                    modified_secs: entry.modified_secs,
+                                };
+                                if thumbs.get(&key).is_none() {
+                                    self.visible_thumb_requests.push((key, is_remote));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Scrollbar
+                if pane.entries.len() > vis_rows {
+                    draw_scrollbar(
+                        canvas,
+                        px + pw,
+                        list_y,
+                        list_h,
+                        pane.scroll,
+                        vis_rows,
+                        pane.entries.len(),
+                        s,
+                        text_sec,
+                    );
+                }
+            } else {
+                // -------------------------------------------------------------
+                // ICON GRID VIEW (WITH LARGE ASYNC THUMBNAILS + VECTOR ICONS)
+                // -------------------------------------------------------------
+                let sc = icon_scale.clamp(0.65, 1.85);
+                let pad_x = (12.0 * s).round() as i32;
+                let pad_y = (10.0 * s).round() as i32;
+                let gap_x = (8.0 * s).round() as i32;
+                let gap_y = (10.0 * s).round() as i32;
+                let tile_w = (106.0 * sc * s).round() as i32;
+                let tile_h = (112.0 * sc * s).round() as i32;
+
+                let inner_w = (pw - pad_x * 2 - sb_w).max(tile_w);
+                let cols = ((inner_w + gap_x) / (tile_w + gap_x).max(1)).max(1) as usize;
+                let vis_rows = ((list_h - pad_y + gap_y) / (tile_h + gap_y).max(1)).max(1) as usize;
+                self.grid_cols_per_pane[p_idx] = cols;
+                self.visible_rows_per_pane[p_idx] = vis_rows;
+
+                // Distribute remaining horizontal slack gently across tiles or center grid cleanly
+                let grid_total_w =
+                    (cols as i32) * tile_w + ((cols as i32) - 1).max(0) * gap_x;
+                let grid_x0 = px + pad_x + ((inner_w - grid_total_w).max(0) / 2);
+
+                let total_rows = pane.entries.len().div_ceil(cols);
+                let scroll_row = pane.scroll.min(total_rows.saturating_sub(vis_rows));
+                let r_tile = (7.0 * s).clamp(5.0, 12.0);
+                let lbl_sz = (small_sz * (0.86 + 0.08 * sc)).clamp(9.0, 26.0);
+                let lbl_line_h = (lbl_sz * 1.28).round() as i32;
+
+                for vis_r in 0..vis_rows {
+                    let grid_r = scroll_row + vis_r;
+                    if grid_r >= total_rows {
+                        break;
+                    }
+                    let ty_tile = list_y + pad_y + (vis_r as i32) * (tile_h + gap_y);
+                    if ty_tile + (tile_h / 2) > status_y {
+                        break;
+                    }
+
+                    for c in 0..cols {
+                        let e_idx = grid_r * cols + c;
+                        let Some(entry) = pane.entries.get(e_idx) else {
+                            break;
+                        };
+                        let tx_tile = grid_x0 + (c as i32) * (tile_w + gap_x);
+                        let tile_r = Rect {
+                            x: tx_tile,
+                            y: ty_tile,
+                            w: tile_w,
+                            h: tile_h,
+                        };
+                        let hit = UiHit::PaneRow(p_idx, e_idx);
+                        let is_sel = e_idx == pane.selected;
+                        let is_hov = self.hovered.as_ref() == Some(&hit);
+
+                        if is_sel {
+                            canvas.fill_rounded_rect(
+                                tile_r.x as f32,
+                                tile_r.y as f32,
+                                tile_r.w as f32,
+                                tile_r.h as f32,
+                                r_tile,
+                                if is_active_pane { sel_bg } else { hover_bg },
+                            );
+                            canvas.stroke_rounded_rect(
+                                tile_r.x as f32,
+                                tile_r.y as f32,
+                                tile_r.w as f32,
+                                tile_r.h as f32,
+                                r_tile,
+                                line_t as f32,
+                                if is_active_pane {
+                                    accent.with_alpha(180)
+                                } else {
+                                    border
+                                },
+                            );
+                        } else if is_hov {
+                            canvas.fill_rounded_rect(
+                                tile_r.x as f32,
+                                tile_r.y as f32,
+                                tile_r.w as f32,
+                                tile_r.h as f32,
+                                r_tile,
+                                hover_bg,
+                            );
+                        }
+
+                        // Preview box (top ~60% of tile)
+                        let prev_pad_x = (10.0 * s).round() as i32;
+                        let prev_pad_top = (8.0 * s).round() as i32;
+                        let prev_w = (tile_w - prev_pad_x * 2).max(24);
+                        let prev_h = (tile_h - lbl_line_h * 2 - (20.0 * s).round() as i32).max(28);
+                        let prev_x = tx_tile + prev_pad_x;
+                        let prev_y = ty_tile + prev_pad_top;
+
+                        let badge_col = kind_color(
+                            entry.kind,
+                            accent,
+                            warn_col,
+                            ok_col,
+                            err_col,
+                            info_col,
+                            text_sec,
+                        );
+
+                        let mut drew_thumb = false;
+                        if thumbnails_enabled && !entry.is_dir && is_thumbnailable_name(&entry.name)
+                        {
+                            let key = ThumbKey {
+                                path: entry.path.clone(),
+                                size: entry.size,
+                                modified_secs: entry.modified_secs,
+                            };
+                            if let Some(t) = thumbs.get(&key) {
+                                draw_thumb_in_box(
+                                    canvas,
+                                    &t.large,
+                                    prev_x,
+                                    prev_y,
+                                    prev_w,
+                                    prev_h,
+                                    (5.0 * s).clamp(3.0, 9.0),
+                                    border,
+                                    line_t as f32,
+                                );
+                                drew_thumb = true;
+                            } else {
+                                self.visible_thumb_requests.push((key, is_remote));
+                            }
+                        }
+
+                        if !drew_thumb {
+                            if entry.is_dir {
+                                let fw = (prev_w as f32 * 0.72).round() as i32;
+                                let fh = (fw as f32 * 0.76).round().min(prev_h as f32 * 0.86) as i32;
+                                let fx = prev_x + (prev_w - fw) / 2;
+                                let fy = prev_y + (prev_h - fh) / 2;
+                                draw_folder_icon(canvas, fx, fy, fw, fh, warn_col, s);
+                            } else {
+                                let doc_h = (prev_h as f32 * 0.88).round() as i32;
+                                let doc_w = ((doc_h as f32 * 0.78).round() as i32).min(prev_w);
+                                let dx = prev_x + (prev_w - doc_w) / 2;
+                                let dy = prev_y + (prev_h - doc_h) / 2;
+                                draw_file_card_icon(
+                                    canvas,
+                                    text,
+                                    dx,
+                                    dy,
+                                    doc_w,
+                                    doc_h,
+                                    &entry.ext_badge,
+                                    badge_col,
+                                    surface,
+                                    border,
+                                    is_light,
+                                    &mono_font,
+                                    (small_sz * 0.82 * sc).clamp(9.0, 26.0),
+                                    s,
+                                );
+                            }
+                        }
+
+                        // Symlink arrow badge
+                        if entry.is_symlink {
+                            let sym_s = (16.0 * s).round() as i32;
+                            let sx = prev_x + prev_w - sym_s;
+                            let sy_b = prev_y;
+                            canvas.fill_rounded_rect(
+                                sx as f32,
+                                sy_b as f32,
+                                sym_s as f32,
+                                sym_s as f32,
+                                (3.0 * s).clamp(2.0, 5.0),
+                                bar_bg.with_alpha(220),
+                            );
+                            text.draw_text(
+                                canvas,
+                                "↗",
+                                sx,
+                                sy_b,
+                                sym_s,
+                                sym_s,
+                                TextStyle {
+                                    font_family: Some(&ui_font),
+                                    monospace: false,
+                                    size: (small_sz * 0.82).max(8.5),
+                                    bold: true,
+                                    color: accent,
+                                    align: TextAlign::Center,
+                                },
+                            );
+                        }
+
+                        // 2-line centered filename
+                        let text_x = tx_tile + (5.0 * s).round() as i32;
+                        let text_w = (tile_w - (10.0 * s).round() as i32).max(20);
+                        let text_y = prev_y + prev_h + (5.0 * s).round() as i32;
+                        let lbl_style = TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: lbl_sz,
+                            bold: entry.is_dir || is_sel,
+                            color: if entry.is_hidden { text_sec } else { text_pri },
+                            align: TextAlign::Center,
+                        };
+                        let (line1, line2) =
+                            wrap_filename_two_lines(&entry.name, text_w as f32, text, lbl_style);
+                        text.draw_text(canvas, &line1, text_x, text_y, text_w, lbl_line_h, lbl_style);
+                        if let Some(l2) = line2 {
+                            text.draw_text(
+                                canvas,
+                                &l2,
+                                text_x,
+                                text_y + lbl_line_h,
+                                text_w,
+                                lbl_line_h,
+                                lbl_style,
+                            );
+                        }
+
+                        self.hit_zones.push((tile_r, hit));
+                    }
+                }
+
+                // Prefetch 1 extra grid row ahead
+                if thumbnails_enabled {
+                    let pref_start = (scroll_row + vis_rows) * cols;
+                    let pref_end = ((scroll_row + vis_rows + 1) * cols).min(pane.entries.len());
+                    for e_idx in pref_start..pref_end {
+                        if let Some(entry) = pane.entries.get(e_idx) {
+                            if !entry.is_dir && is_thumbnailable_name(&entry.name) {
+                                let key = ThumbKey {
+                                    path: entry.path.clone(),
+                                    size: entry.size,
+                                    modified_secs: entry.modified_secs,
+                                };
+                                if thumbs.get(&key).is_none() {
+                                    self.visible_thumb_requests.push((key, is_remote));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if total_rows > vis_rows {
+                    draw_scrollbar(
+                        canvas,
+                        px + pw,
+                        list_y,
+                        list_h,
+                        scroll_row,
+                        vis_rows,
+                        total_rows,
+                        s,
+                        text_sec,
                     );
                 }
             }
@@ -1188,7 +2293,9 @@ impl FilesRenderer {
                 let pad_x = (5.0 * s).round() as i32;
                 let item_h = (28.0 * s).round() as i32;
                 let sep_h = (9.0 * s).round() as i32;
-                let menu_w = ((246.0 * s).round() as i32).min(w - (16.0 * s).round() as i32).max(160);
+                let menu_w = ((256.0 * s).round() as i32)
+                    .min(w - (16.0 * s).round() as i32)
+                    .max(160);
 
                 let content_h: i32 = menu
                     .entries
@@ -1221,7 +2328,6 @@ impl FilesRenderer {
                 self.ctx_rect = Some(menu_r);
 
                 let r_menu = (8.0 * s).clamp(6.0, 14.0);
-                // Soft 2-layer drop shadow
                 canvas.fill_rounded_rect(
                     mx as f32 - 2.0 * s,
                     my as f32 + 4.0 * s,
@@ -1239,7 +2345,6 @@ impl FilesRenderer {
                     Color::rgba(0, 0, 0, if is_light { 36 } else { 95 }),
                 );
 
-                // Elevated card surface
                 let menu_bg = if is_light {
                     Color::rgba(252, 253, 255, 250)
                 } else {
@@ -1388,7 +2493,880 @@ impl FilesRenderer {
                 }
             }
         }
+
+        // =====================================================================
+        // 8. FLOATING NETWORK CONNECT MODAL (SMB / NFS)
+        // =====================================================================
+        if let Some(dlg) = net_dialog {
+            // Subtle backdrop scrim
+            canvas.fill_rect_fast(0, 0, w, h, Color::rgba(0, 0, 0, if is_light { 70 } else { 135 }));
+
+            let is_smb = dlg.protocol == NetworkProtocol::Smb;
+            let has_shares = !dlg.discovered_shares.is_empty();
+            let modal_w = ((440.0 * s).round() as i32)
+                .min(w - (24.0 * s).round() as i32)
+                .max(280);
+            let base_h = if is_smb { 342.0 } else { 250.0 } + if has_shares { 34.0 } else { 0.0 };
+            let modal_h = ((base_h * s).round() as i32).min(h - (24.0 * s).round() as i32);
+            let mx = (w - modal_w) / 2;
+            let my = (h - modal_h) / 2;
+            let modal_r = Rect {
+                x: mx,
+                y: my,
+                w: modal_w,
+                h: modal_h,
+            };
+            self.modal_rect = Some(modal_r);
+
+            let r_mod = (10.0 * s).clamp(7.0, 16.0);
+            canvas.fill_rounded_rect(
+                mx as f32 - 3.0 * s,
+                my as f32 + 6.0 * s,
+                modal_w as f32 + 6.0 * s,
+                modal_h as f32 + 6.0 * s,
+                r_mod + 2.0 * s,
+                Color::rgba(0, 0, 0, if is_light { 42 } else { 110 }),
+            );
+            canvas.fill_rounded_rect(
+                mx as f32,
+                my as f32,
+                modal_w as f32,
+                modal_h as f32,
+                r_mod,
+                surface,
+            );
+            canvas.stroke_rounded_rect(
+                mx as f32,
+                my as f32,
+                modal_w as f32,
+                modal_h as f32,
+                r_mod,
+                line_t as f32,
+                border,
+            );
+
+            let pad = (16.0 * s).round() as i32;
+            let inner_w = modal_w - pad * 2;
+            let mut cy = my + (14.0 * s).round() as i32;
+
+            // Header title
+            text.draw_text(
+                canvas,
+                "Mit Netzwerk verbinden (SMB / NFS)",
+                mx + pad,
+                cy,
+                inner_w,
+                (24.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: ui_sz * 1.06,
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Left,
+                },
+            );
+            cy += (30.0 * s).round() as i32;
+
+            // Protocol tabs: [SMB / CIFS] [NFS]
+            let ptab_h = (28.0 * s).round() as i32;
+            let ptab_gap = (8.0 * s).round() as i32;
+            let ptab_w = (inner_w - ptab_gap) / 2;
+            for (i, proto) in [NetworkProtocol::Smb, NetworkProtocol::Nfs].into_iter().enumerate() {
+                let pr = Rect {
+                    x: mx + pad + (i as i32) * (ptab_w + ptab_gap),
+                    y: cy,
+                    w: ptab_w,
+                    h: ptab_h,
+                };
+                let hit = UiHit::NetDialogProto(proto);
+                let active = dlg.protocol == proto;
+                canvas.fill_rounded_rect(
+                    pr.x as f32,
+                    pr.y as f32,
+                    pr.w as f32,
+                    pr.h as f32,
+                    r_sm,
+                    if active {
+                        accent.with_alpha(52)
+                    } else if self.hovered.as_ref() == Some(&hit) {
+                        hover_bg
+                    } else {
+                        bg
+                    },
+                );
+                canvas.stroke_rounded_rect(
+                    pr.x as f32,
+                    pr.y as f32,
+                    pr.w as f32,
+                    pr.h as f32,
+                    r_sm,
+                    line_t as f32,
+                    if active { accent } else { border },
+                );
+                text.draw_text(
+                    canvas,
+                    proto.label(),
+                    pr.x,
+                    pr.y,
+                    pr.w,
+                    pr.h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: small_sz,
+                        bold: active,
+                        color: if active { accent } else { text_sec },
+                        align: TextAlign::Center,
+                    },
+                );
+                self.modal_hit_zones.push((pr, hit));
+            }
+            cy += ptab_h + (12.0 * s).round() as i32;
+
+            // Input fields
+            let field_h = (28.0 * s).round() as i32;
+            let lbl_h = (16.0 * s).round() as i32;
+
+            let draw_field = |canvas: &mut Canvas,
+                              text: &mut TextEngine,
+                              zones: &mut Vec<(Rect, UiHit)>,
+                              label: &str,
+                              val: &str,
+                              placeholder: &str,
+                              masked: bool,
+                              field: NetField,
+                              fx: i32,
+                              fy: i32,
+                              fw: i32| {
+                text.draw_text(
+                    canvas,
+                    label,
+                    fx,
+                    fy,
+                    fw,
+                    lbl_h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: (small_sz * 0.90).max(9.0),
+                        bold: false,
+                        color: text_sec,
+                        align: TextAlign::Left,
+                    },
+                );
+                let box_r = Rect {
+                    x: fx,
+                    y: fy + lbl_h + (2.0 * s).round() as i32,
+                    w: fw,
+                    h: field_h,
+                };
+                let focused = dlg.active_field == field;
+                canvas.fill_rounded_rect(
+                    box_r.x as f32,
+                    box_r.y as f32,
+                    box_r.w as f32,
+                    box_r.h as f32,
+                    r_sm,
+                    bg,
+                );
+                canvas.stroke_rounded_rect(
+                    box_r.x as f32,
+                    box_r.y as f32,
+                    box_r.w as f32,
+                    box_r.h as f32,
+                    r_sm,
+                    line_t as f32,
+                    if focused { accent } else { border },
+                );
+                let shown = if val.is_empty() && !focused {
+                    placeholder.to_string()
+                } else {
+                    let display_val = if masked {
+                        "•".repeat(val.chars().count())
+                    } else {
+                        val.to_string()
+                    };
+                    if focused {
+                        format!("{display_val}▏")
+                    } else {
+                        display_val
+                    }
+                };
+                text.draw_text(
+                    canvas,
+                    &shown,
+                    box_r.x + (8.0 * s).round() as i32,
+                    box_r.y,
+                    box_r.w - (16.0 * s).round() as i32,
+                    box_r.h,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: mono_sz,
+                        bold: false,
+                        color: if val.is_empty() && !focused {
+                            text_mut
+                        } else {
+                            text_pri
+                        },
+                        align: TextAlign::Left,
+                    },
+                );
+                zones.push((box_r, UiHit::NetDialogField(field)));
+            };
+
+            // Field 1: Host
+            draw_field(
+                canvas,
+                text,
+                &mut self.modal_hit_zones,
+                "Server / IP",
+                &dlg.host,
+                "z. B. 192.168.1.10 oder nas.local",
+                false,
+                NetField::Host,
+                mx + pad,
+                cy,
+                inner_w,
+            );
+            cy += lbl_h + field_h + (10.0 * s).round() as i32;
+
+            // Field 2: Share / Export + inline "Suchen" probe button
+            let probe_w = (76.0 * s).round() as i32;
+            let share_w = inner_w - probe_w - (8.0 * s).round() as i32;
+            let share_lbl = if is_smb { "Freigabe (Share)" } else { "Export-Pfad" };
+            let share_ph = if is_smb { "z. B. media" } else { "z. B. /export/media" };
+            draw_field(
+                canvas,
+                text,
+                &mut self.modal_hit_zones,
+                share_lbl,
+                &dlg.share,
+                share_ph,
+                false,
+                NetField::Share,
+                mx + pad,
+                cy,
+                share_w,
+            );
+            let probe_r = Rect {
+                x: mx + pad + share_w + (8.0 * s).round() as i32,
+                y: cy + lbl_h + (2.0 * s).round() as i32,
+                w: probe_w,
+                h: field_h,
+            };
+            let probe_hit = UiHit::NetDialogProbe;
+            let probe_hov = self.hovered.as_ref() == Some(&probe_hit);
+            canvas.fill_rounded_rect(
+                probe_r.x as f32,
+                probe_r.y as f32,
+                probe_r.w as f32,
+                probe_r.h as f32,
+                r_sm,
+                if probe_hov { accent.with_alpha(45) } else { bg },
+            );
+            canvas.stroke_rounded_rect(
+                probe_r.x as f32,
+                probe_r.y as f32,
+                probe_r.w as f32,
+                probe_r.h as f32,
+                r_sm,
+                line_t as f32,
+                if probe_hov { accent } else { border },
+            );
+            text.draw_text(
+                canvas,
+                "Suchen",
+                probe_r.x,
+                probe_r.y,
+                probe_r.w,
+                probe_r.h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: true,
+                    color: if probe_hov { accent } else { text_pri },
+                    align: TextAlign::Center,
+                },
+            );
+            self.modal_hit_zones.push((probe_r, probe_hit));
+            cy += lbl_h + field_h + (8.0 * s).round() as i32;
+
+            // Discovered share chips (if any)
+            if has_shares {
+                let chip_h = (22.0 * s).round() as i32;
+                let mut chip_x = mx + pad;
+                let max_chip_x = mx + pad + inner_w;
+                for sh in dlg.discovered_shares.iter().take(6) {
+                    let chip_style = TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: (small_sz * 0.86).max(8.5),
+                        bold: false,
+                        color: accent,
+                        align: TextAlign::Center,
+                    };
+                    let cw = (text.measure_width(sh, chip_style).ceil() as i32
+                        + (14.0 * s).round() as i32)
+                        .min(max_chip_x - chip_x);
+                    if cw < (28.0 * s) as i32 {
+                        break;
+                    }
+                    let cr = Rect {
+                        x: chip_x,
+                        y: cy,
+                        w: cw,
+                        h: chip_h,
+                    };
+                    let hit = UiHit::NetDialogPickShare(sh.clone());
+                    let active = dlg.share == *sh;
+                    canvas.fill_rounded_rect(
+                        cr.x as f32,
+                        cr.y as f32,
+                        cr.w as f32,
+                        cr.h as f32,
+                        r_sm,
+                        if active || self.hovered.as_ref() == Some(&hit) {
+                            accent.with_alpha(52)
+                        } else {
+                            bg
+                        },
+                    );
+                    canvas.stroke_rounded_rect(
+                        cr.x as f32,
+                        cr.y as f32,
+                        cr.w as f32,
+                        cr.h as f32,
+                        r_sm,
+                        line_t as f32,
+                        if active { accent } else { border },
+                    );
+                    text.draw_text(canvas, sh, cr.x, cr.y, cr.w, cr.h, chip_style);
+                    self.modal_hit_zones.push((cr, hit));
+                    chip_x += cw + (6.0 * s).round() as i32;
+                }
+                cy += chip_h + (8.0 * s).round() as i32;
+            }
+
+            // SMB credentials (side-by-side: Benutzer + Passwort)
+            if is_smb {
+                let half_gap = (10.0 * s).round() as i32;
+                let half_w = (inner_w - half_gap) / 2;
+                draw_field(
+                    canvas,
+                    text,
+                    &mut self.modal_hit_zones,
+                    "Benutzer (leer = Gast)",
+                    &dlg.username,
+                    "gast",
+                    false,
+                    NetField::Username,
+                    mx + pad,
+                    cy,
+                    half_w,
+                );
+                draw_field(
+                    canvas,
+                    text,
+                    &mut self.modal_hit_zones,
+                    "Passwort (optional)",
+                    &dlg.password,
+                    "••••••",
+                    true,
+                    NetField::Password,
+                    mx + pad + half_w + half_gap,
+                    cy,
+                    half_w,
+                );
+                cy += lbl_h + field_h + (10.0 * s).round() as i32;
+            }
+
+            // Save bookmark checkbox
+            let chk_h = (22.0 * s).round() as i32;
+            let chk_r = Rect {
+                x: mx + pad,
+                y: cy,
+                w: (230.0 * s).round() as i32,
+                h: chk_h,
+            };
+            let chk_lbl = if dlg.save_bookmark {
+                "[✓] Als Lesezeichen speichern"
+            } else {
+                "[  ] Als Lesezeichen speichern"
+            };
+            text.draw_text(
+                canvas,
+                chk_lbl,
+                chk_r.x,
+                chk_r.y,
+                chk_r.w,
+                chk_r.h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: false,
+                    color: text_sec,
+                    align: TextAlign::Left,
+                },
+            );
+            self.modal_hit_zones
+                .push((chk_r, UiHit::NetDialogToggleSave));
+            cy += chk_h + (6.0 * s).round() as i32;
+
+            // Busy / Error message
+            if let Some(ref msg) = dlg.busy_msg {
+                text.draw_text(
+                    canvas,
+                    msg,
+                    mx + pad,
+                    cy,
+                    inner_w,
+                    (20.0 * s).round() as i32,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: (small_sz * 0.92).max(9.0),
+                        bold: false,
+                        color: info_col,
+                        align: TextAlign::Left,
+                    },
+                );
+            } else if let Some(ref err) = dlg.error_msg {
+                text.draw_text(
+                    canvas,
+                    err,
+                    mx + pad,
+                    cy,
+                    inner_w,
+                    (20.0 * s).round() as i32,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: (small_sz * 0.92).max(9.0),
+                        bold: false,
+                        color: err_col,
+                        align: TextAlign::Left,
+                    },
+                );
+            }
+
+            // Footer buttons: Abbrechen + Verbinden
+            let fbtn_h = (30.0 * s).round() as i32;
+            let fbtn_w = (104.0 * s).round() as i32;
+            let fy = my + modal_h - fbtn_h - (14.0 * s).round() as i32;
+
+            let sub_r = Rect {
+                x: mx + modal_w - pad - fbtn_w,
+                y: fy,
+                w: fbtn_w,
+                h: fbtn_h,
+            };
+            let cancel_r = Rect {
+                x: sub_r.x - fbtn_w - (8.0 * s).round() as i32,
+                y: fy,
+                w: fbtn_w,
+                h: fbtn_h,
+            };
+
+            canvas.fill_rounded_rect(
+                cancel_r.x as f32,
+                cancel_r.y as f32,
+                cancel_r.w as f32,
+                cancel_r.h as f32,
+                r_sm,
+                if self.hovered == Some(UiHit::NetDialogCancel) {
+                    hover_bg
+                } else {
+                    bg
+                },
+            );
+            canvas.stroke_rounded_rect(
+                cancel_r.x as f32,
+                cancel_r.y as f32,
+                cancel_r.w as f32,
+                cancel_r.h as f32,
+                r_sm,
+                line_t as f32,
+                border,
+            );
+            text.draw_text(
+                canvas,
+                "Abbrechen",
+                cancel_r.x,
+                cancel_r.y,
+                cancel_r.w,
+                cancel_r.h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: false,
+                    color: text_pri,
+                    align: TextAlign::Center,
+                },
+            );
+            self.modal_hit_zones.push((cancel_r, UiHit::NetDialogCancel));
+
+            canvas.fill_rounded_rect(
+                sub_r.x as f32,
+                sub_r.y as f32,
+                sub_r.w as f32,
+                sub_r.h as f32,
+                r_sm,
+                accent,
+            );
+            text.draw_text(
+                canvas,
+                "Verbinden",
+                sub_r.x,
+                sub_r.y,
+                sub_r.w,
+                sub_r.h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: true,
+                    color: accent_txt,
+                    align: TextAlign::Center,
+                },
+            );
+            self.modal_hit_zones.push((sub_r, UiHit::NetDialogSubmit));
+        }
     }
+}
+
+fn kind_color(
+    kind: EntryKind,
+    accent: Color,
+    warn_col: Color,
+    ok_col: Color,
+    err_col: Color,
+    info_col: Color,
+    text_sec: Color,
+) -> Color {
+    match kind {
+        EntryKind::Dir => warn_col,
+        EntryKind::Code => accent,
+        EntryKind::Config => info_col,
+        EntryKind::Image => ok_col,
+        EntryKind::Archive => Color::rgba(196, 132, 252, 255),
+        EntryKind::Binary => err_col,
+        EntryKind::AudioVideo => Color::rgba(76, 209, 224, 255),
+        _ => text_sec,
+    }
+}
+
+/// Blits an aspect-fit thumbnail centered inside `(bx, by, bw, bh)` with rounded corners & border.
+#[allow(clippy::too_many_arguments)]
+fn draw_thumb_in_box(
+    canvas: &mut Canvas,
+    thumb: &ThumbBitmap,
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+    radius: f32,
+    border: Color,
+    stroke_w: f32,
+) {
+    if thumb.width == 0 || thumb.height == 0 || bw <= 0 || bh <= 0 {
+        return;
+    }
+    let scale = (bw as f32 / thumb.width as f32)
+        .min(bh as f32 / thumb.height as f32)
+        .min(1.0);
+    let dw = ((thumb.width as f32 * scale).round() as i32).clamp(4, bw);
+    let dh = ((thumb.height as f32 * scale).round() as i32).clamp(4, bh);
+    let dx = bx + (bw - dw) / 2;
+    let dy = by + (bh - dh) / 2;
+
+    canvas.draw_rgba_rounded(
+        &thumb.rgba,
+        thumb.width,
+        thumb.height,
+        dx,
+        dy,
+        dw,
+        dh,
+        radius,
+    );
+    canvas.stroke_rounded_rect(
+        dx as f32,
+        dy as f32,
+        dw as f32,
+        dh as f32,
+        radius,
+        stroke_w,
+        border.with_alpha(180),
+    );
+}
+
+/// Crisp vector folder icon (tab + body + subtle highlight sheen).
+fn draw_folder_icon(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    col: Color,
+    s: f32,
+) {
+    if w < 8 || h < 6 {
+        return;
+    }
+    let tab_w = (w as f32 * 0.44).round();
+    let tab_h = (h as f32 * 0.24).round().max(3.0);
+    let r = (3.5 * s).clamp(2.0, (w.min(h) as f32) * 0.18);
+
+    // Darker back folder flap + tab
+    let back_col = Color::rgba(
+        (col.r as u16 * 82 / 100) as u8,
+        (col.g as u16 * 82 / 100) as u8,
+        (col.b as u16 * 82 / 100) as u8,
+        245,
+    );
+    canvas.fill_rounded_rect(x as f32, y as f32, tab_w, tab_h + r, r * 0.8, back_col);
+    canvas.fill_rounded_rect(
+        x as f32,
+        y as f32 + tab_h * 0.55,
+        w as f32,
+        (h as f32 - tab_h * 0.55).max(4.0),
+        r,
+        back_col,
+    );
+
+    // Front folder body
+    let body_y = y as f32 + tab_h * 0.92;
+    let body_h = (h as f32 - tab_h * 0.92).max(4.0);
+    canvas.fill_rounded_rect(x as f32, body_y, w as f32, body_h, r, col);
+
+    // Subtle top highlight line on front flap
+    let hl_h = (1.5 * s).clamp(1.0, 3.0);
+    canvas.fill_rounded_rect(
+        x as f32 + r * 0.5,
+        body_y + hl_h * 0.5,
+        (w as f32 - r).max(4.0),
+        hl_h,
+        hl_h * 0.5,
+        Color::rgba(255, 255, 255, 64),
+    );
+}
+
+/// Crisp stylized document card icon with accent header strip & centered extension badge.
+#[allow(clippy::too_many_arguments)]
+fn draw_file_card_icon(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    badge: &str,
+    badge_col: Color,
+    surface: Color,
+    border: Color,
+    is_light: bool,
+    mono_font: &str,
+    font_sz: f32,
+    s: f32,
+) {
+    let r = (5.0 * s).clamp(3.0, 9.0);
+    let card_bg = if is_light {
+        Color::rgba(255, 255, 255, 240)
+    } else {
+        Color::rgba(
+            surface.r.saturating_add(10),
+            surface.g.saturating_add(12),
+            surface.b.saturating_add(16),
+            245,
+        )
+    };
+    canvas.fill_rounded_rect(x as f32, y as f32, w as f32, h as f32, r, card_bg);
+    canvas.stroke_rounded_rect(
+        x as f32,
+        y as f32,
+        w as f32,
+        h as f32,
+        r,
+        (1.0 * s).max(1.0),
+        border,
+    );
+
+    // Accent strip along top
+    let strip_h = (5.0 * s).clamp(3.0, 8.0);
+    canvas.fill_rounded_rect(
+        x as f32 + 3.0 * s,
+        y as f32 + 3.0 * s,
+        (w as f32 - 6.0 * s).max(4.0),
+        strip_h,
+        strip_h * 0.5,
+        badge_col.with_alpha(190),
+    );
+
+    // Subtle decorative text lines
+    let line_h = (2.0 * s).clamp(1.5, 3.0);
+    let ly0 = y as f32 + strip_h + (8.0 * s);
+    if ly0 + line_h * 3.0 < (y + h) as f32 - (18.0 * s) {
+        canvas.fill_rounded_rect(
+            x as f32 + 6.0 * s,
+            ly0,
+            (w as f32 * 0.58).max(4.0),
+            line_h,
+            1.0,
+            border.with_alpha(140),
+        );
+        canvas.fill_rounded_rect(
+            x as f32 + 6.0 * s,
+            ly0 + line_h + 3.0 * s,
+            (w as f32 * 0.42).max(4.0),
+            line_h,
+            1.0,
+            border.with_alpha(100),
+        );
+    }
+
+    // Extension pill at bottom half of card
+    let pill_h = (18.0 * s).round().min(h as f32 * 0.45) as i32;
+    let pill_w = (w - (8.0 * s).round() as i32).max(16);
+    let px = x + (w - pill_w) / 2;
+    let py = y + h - pill_h - (6.0 * s).round() as i32;
+    canvas.fill_rounded_rect(
+        px as f32,
+        py as f32,
+        pill_w as f32,
+        pill_h as f32,
+        (3.0 * s).clamp(2.0, 6.0),
+        badge_col.with_alpha(if is_light { 38 } else { 48 }),
+    );
+    text.draw_text(
+        canvas,
+        badge,
+        px,
+        py,
+        pill_w,
+        pill_h,
+        TextStyle {
+            font_family: Some(mono_font),
+            monospace: true,
+            size: font_sz,
+            bold: true,
+            color: badge_col,
+            align: TextAlign::Center,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_scrollbar(
+    canvas: &mut Canvas,
+    pane_right: i32,
+    list_y: i32,
+    list_h: i32,
+    scroll: usize,
+    vis_rows: usize,
+    total_rows: usize,
+    s: f32,
+    color: Color,
+) {
+    let max_scroll = total_rows.saturating_sub(vis_rows).max(1);
+    let thumb_h = ((vis_rows as f32 / total_rows as f32) * list_h as f32)
+        .clamp(24.0 * s, list_h as f32);
+    let frac = (scroll as f32 / max_scroll as f32).clamp(0.0, 1.0);
+    let thumb_y = list_y as f32 + frac * (list_h as f32 - thumb_h);
+    let sw = (4.0 * s).round().max(3.0);
+    canvas.fill_rounded_rect(
+        pane_right as f32 - sw - (3.0 * s),
+        thumb_y,
+        sw,
+        thumb_h,
+        sw * 0.5,
+        color.with_alpha(120),
+    );
+}
+
+/// Wraps a filename onto at most 2 centered lines for Icon Grid tiles, ellipsizing line 2 if needed.
+fn wrap_filename_two_lines(
+    name: &str,
+    max_w: f32,
+    text: &mut TextEngine,
+    style: TextStyle<'_>,
+) -> (String, Option<String>) {
+    if text.measure_width(name, style) <= max_w {
+        return (name.to_string(), None);
+    }
+
+    let chars: Vec<(usize, char)> = name.char_indices().collect();
+    if chars.is_empty() {
+        return (String::new(), None);
+    }
+
+    // Find split index for line 1
+    let mut split_char_idx = 1usize;
+    for i in 1..=chars.len() {
+        let byte_end = if i < chars.len() {
+            chars[i].0
+        } else {
+            name.len()
+        };
+        if text.measure_width(&name[..byte_end], style) > max_w {
+            split_char_idx = (i - 1).max(1);
+            break;
+        }
+        split_char_idx = i;
+    }
+
+    if split_char_idx >= chars.len() {
+        return (name.to_string(), None);
+    }
+
+    // Prefer splitting cleanly after space / '-' / '_' / '.' near end of line 1
+    let search_start = split_char_idx.saturating_sub(6).max(1);
+    let mut nice_split = split_char_idx;
+    for i in (search_start..split_char_idx).rev() {
+        let ch = chars[i].1;
+        if ch == ' ' || ch == '-' || ch == '_' || ch == '.' {
+            nice_split = i + 1;
+            break;
+        }
+    }
+
+    let split_byte = chars[nice_split].0;
+    let line1 = name[..split_byte].trim_end().to_string();
+    let rest = name[split_byte..].trim_start();
+
+    if rest.is_empty() {
+        return (line1, None);
+    }
+
+    if text.measure_width(rest, style) <= max_w {
+        return (line1, Some(rest.to_string()));
+    }
+
+    // Ellipsize line 2 cleanly
+    let rest_chars: Vec<(usize, char)> = rest.char_indices().collect();
+    let mut fit_byte = 0usize;
+    for i in 1..=rest_chars.len() {
+        let byte_end = if i < rest_chars.len() {
+            rest_chars[i].0
+        } else {
+            rest.len()
+        };
+        let cand = format!("{}…", &rest[..byte_end]);
+        if text.measure_width(&cand, style) > max_w {
+            break;
+        }
+        fit_byte = byte_end;
+    }
+    let line2 = if fit_byte == 0 {
+        "…".to_string()
+    } else {
+        format!("{}…", &rest[..fit_byte])
+    };
+    (line1, Some(line2))
 }
 
 #[cfg(test)]
@@ -1438,5 +3416,14 @@ mod tests {
 
         menu.move_selection(-1);
         assert_eq!(menu.selected_action(), Some(ContextAction::Trash));
+    }
+
+    #[test]
+    fn net_field_cycles_appropriately_per_protocol() {
+        assert_eq!(NetField::Host.next(NetworkProtocol::Smb), NetField::Share);
+        assert_eq!(NetField::Share.next(NetworkProtocol::Smb), NetField::Username);
+        assert_eq!(NetField::Password.next(NetworkProtocol::Smb), NetField::Host);
+        assert_eq!(NetField::Host.next(NetworkProtocol::Nfs), NetField::Share);
+        assert_eq!(NetField::Share.next(NetworkProtocol::Nfs), NetField::Host);
     }
 }

@@ -431,6 +431,16 @@ pub fn move_to_trash(path: &Path) -> Result<PathBuf, String> {
     Ok(dst)
 }
 
+/// Permanently deletes a file or directory (useful on SMB/NFS shares to avoid copying to local Trash).
+pub fn permanent_delete(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("Löschen fehlgeschlagen: {e}"))?;
+    if meta.is_dir() {
+        fs::remove_dir_all(path).map_err(|e| format!("Ordner löschen fehlgeschlagen: {e}"))
+    } else {
+        fs::remove_file(path).map_err(|e| format!("Datei löschen fehlgeschlagen: {e}"))
+    }
+}
+
 pub fn open_with_default_app(path: &Path) {
     let is_raster_img = path
         .extension()
