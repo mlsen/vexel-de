@@ -12,6 +12,7 @@ members = [
   "crates/vexel-taskmgr",
   "crates/vexel-settings",
   "crates/vexel-lock",
+  "crates/vexel-polkit",
 ]
 
 [workspace.package]

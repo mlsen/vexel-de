@@ -2843,6 +2843,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vexel-polkit"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "smithay-client-toolkit",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "vexel-protocol",
+ "vexel-ui",
+ "wayland-client",
+ "zbus",
+]
+
+[[package]]
 name = "vexel-protocol"
 version = "0.1.0"
 dependencies = [
