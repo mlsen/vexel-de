@@ -178,6 +178,91 @@ impl Canvas {
         }
     }
 
+    /// Fast alpha-mask glyph blit clipped strictly to `(clip_x0..clip_x1, clip_y0..clip_y1)`
+    /// with all bounds clipping hoisted outside the inner loops.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_alpha_mask_clipped(
+        &mut self,
+        mask: &[u8],
+        mw: u32,
+        mh: u32,
+        dst_x: i32,
+        dst_y: i32,
+        clip_x0: i32,
+        clip_y0: i32,
+        clip_x1: i32,
+        clip_y1: i32,
+        color: Color,
+    ) {
+        if mw == 0 || mh == 0 || color.a == 0 {
+            return;
+        }
+        let cw = self.pixmap.width() as i32;
+        let ch = self.pixmap.height() as i32;
+        let cx0 = clip_x0.max(0).min(cw);
+        let cy0 = clip_y0.max(0).min(ch);
+        let cx1 = clip_x1.max(0).min(cw);
+        let cy1 = clip_y1.max(0).min(ch);
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+
+        let x_start = (cx0 - dst_x).max(0);
+        let y_start = (cy0 - dst_y).max(0);
+        let x_end = (cx1 - dst_x).min(mw as i32);
+        let y_end = (cy1 - dst_y).min(mh as i32);
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+
+        let data = self.pixmap.data_mut();
+        let base_a = color.a as u32;
+        let cr = color.r as u32;
+        let cg = color.g as u32;
+        let cb = color.b as u32;
+        let mw_usize = mw as usize;
+        let cw_usize = cw as usize;
+
+        for gy in y_start..y_end {
+            let py = (dst_y + gy) as usize;
+            let row_dst = py * cw_usize;
+            let row_src = (gy as usize) * mw_usize;
+            for gx in x_start..x_end {
+                let cov = mask[row_src + gx as usize] as u32;
+                if cov == 0 {
+                    continue;
+                }
+                let sa = if base_a == 255 {
+                    cov
+                } else {
+                    (cov * base_a + 127) / 255
+                };
+                if sa == 0 {
+                    continue;
+                }
+                let off = (row_dst + (dst_x + gx) as usize) * 4;
+                if sa == 255 {
+                    data[off] = color.r;
+                    data[off + 1] = color.g;
+                    data[off + 2] = color.b;
+                    data[off + 3] = 255;
+                } else {
+                    let inv_sa = 255 - sa;
+                    let sr = (cr * sa + 127) / 255;
+                    let sg = (cg * sa + 127) / 255;
+                    let sb = (cb * sa + 127) / 255;
+                    data[off] = (sr + (data[off] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 1] =
+                        (sg + (data[off + 1] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 2] =
+                        (sb + (data[off + 2] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 3] =
+                        (sa + (data[off + 3] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+
     /// Fast alpha-mask glyph blit directly onto the premultiplied RGBA buffer.
     pub fn blit_alpha_mask(
         &mut self,
@@ -435,12 +520,13 @@ impl Canvas {
     /// Swizzle premultiplied RGBA -> premultiplied BGRA for Wayland `wl_shm::Format::Argb8888`.
     pub fn write_wl_shm_argb8888(&self, dst: &mut [u8]) {
         let src = self.pixmap.data();
-        debug_assert!(dst.len() >= src.len());
+        let len = src.len().min(dst.len()) & !3;
+        let src = &src[..len];
+        let dst = &mut dst[..len];
         for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            d[0] = s[2]; // B
-            d[1] = s[1]; // G
-            d[2] = s[0]; // R
-            d[3] = s[3]; // A
+            let px = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+            let bgra = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+            d.copy_from_slice(&bgra.to_ne_bytes());
         }
     }
 }

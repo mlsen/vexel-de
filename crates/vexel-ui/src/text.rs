@@ -1,7 +1,32 @@
+use std::collections::HashMap;
+
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as FontStyle, SwashCache, Weight, Wrap};
 
 use crate::canvas::Canvas;
 use crate::color::Color;
+
+const MAX_LABEL_CACHE_ENTRIES: usize = 1536;
+const MAX_CACHED_TEXT_BYTES: usize = 180;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextCacheKey {
+    text: String,
+    family: String,
+    monospace: bool,
+    size_tenths: u32,
+    bold: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedLabel {
+    text_w: f32,
+    line_h: f32,
+    offset_x: i32,
+    offset_y: i32,
+    width: u32,
+    height: u32,
+    mask: Vec<u8>,
+}
 
 /// Pre-rasterized single-cell alpha mask for ultra-fast monospace terminal grid rendering.
 #[derive(Debug, Clone)]
@@ -46,6 +71,7 @@ impl<'a> Default for TextStyle<'a> {
 pub struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    label_cache: HashMap<TextCacheKey, CachedLabel>,
 }
 
 impl Default for TextEngine {
@@ -59,6 +85,99 @@ impl TextEngine {
         Self {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
+            label_cache: HashMap::with_capacity(256),
+        }
+    }
+
+    fn cache_key(text: &str, style: &TextStyle<'_>) -> TextCacheKey {
+        TextCacheKey {
+            text: text.to_string(),
+            family: style.font_family.unwrap_or("").to_string(),
+            monospace: style.monospace,
+            size_tenths: (style.size.max(8.0) * 10.0).round() as u32,
+            bold: style.bold,
+        }
+    }
+
+    fn rasterize_label(&mut self, text: &str, style: &TextStyle<'_>) -> CachedLabel {
+        let size = style.size.max(8.0);
+        let line_h = (size * 1.32).ceil();
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
+        buffer.set_wrap(&mut self.font_system, Wrap::None);
+        buffer.set_size(&mut self.font_system, Some(4096.0), Some(line_h * 2.0));
+        buffer.set_text(
+            &mut self.font_system,
+            text,
+            Self::build_attrs(style),
+            Shaping::Advanced,
+        );
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let text_w = buffer
+            .layout_runs()
+            .next()
+            .map(|r| r.line_w)
+            .unwrap_or(0.0);
+
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        let mut samples: Vec<(i32, i32, u8)> = Vec::new();
+
+        buffer.draw(
+            &mut self.font_system,
+            &mut self.swash_cache,
+            Color::WHITE.to_cosmic(),
+            |gx, gy, w, h, color| {
+                let a = color.a();
+                if a == 0 {
+                    return;
+                }
+                for dy in 0..h as i32 {
+                    let py = gy + dy;
+                    for dx in 0..w as i32 {
+                        let px = gx + dx;
+                        min_x = min_x.min(px);
+                        min_y = min_y.min(py);
+                        max_x = max_x.max(px);
+                        max_y = max_y.max(py);
+                        samples.push((px, py, a));
+                    }
+                }
+            },
+        );
+
+        if samples.is_empty() {
+            return CachedLabel {
+                text_w,
+                line_h,
+                offset_x: 0,
+                offset_y: 0,
+                width: 0,
+                height: 0,
+                mask: Vec::new(),
+            };
+        }
+
+        let width = (max_x - min_x + 1) as u32;
+        let height = (max_y - min_y + 1) as u32;
+        let mut mask = vec![0u8; (width * height) as usize];
+        for (px, py, a) in samples {
+            let idx = ((py - min_y) as u32 * width + (px - min_x) as u32) as usize;
+            if a > mask[idx] {
+                mask[idx] = a;
+            }
+        }
+
+        CachedLabel {
+            text_w,
+            line_h,
+            offset_x: min_x,
+            offset_y: min_y,
+            width,
+            height,
+            mask,
         }
     }
 
@@ -79,6 +198,19 @@ impl TextEngine {
     pub fn measure_width(&mut self, text: &str, style: TextStyle<'_>) -> f32 {
         if text.is_empty() {
             return 0.0;
+        }
+        if text.len() <= MAX_CACHED_TEXT_BYTES {
+            let key = Self::cache_key(text, &style);
+            if let Some(cached) = self.label_cache.get(&key) {
+                return cached.text_w;
+            }
+            if self.label_cache.len() >= MAX_LABEL_CACHE_ENTRIES {
+                self.label_cache.clear();
+            }
+            let cached = self.rasterize_label(text, &style);
+            let w = cached.text_w;
+            self.label_cache.insert(key, cached);
+            return w;
         }
         let size = style.size.max(8.0);
         let line_h = (size * 1.35).ceil();
@@ -112,6 +244,38 @@ impl TextEngine {
     ) {
         if text.is_empty() || max_w <= 2 || max_h <= 2 || style.color.a == 0 {
             return;
+        }
+
+        if text.len() <= MAX_CACHED_TEXT_BYTES {
+            let key = Self::cache_key(text, &style);
+            if !self.label_cache.contains_key(&key) {
+                if self.label_cache.len() >= MAX_LABEL_CACHE_ENTRIES {
+                    self.label_cache.clear();
+                }
+                let cached = self.rasterize_label(text, &style);
+                self.label_cache.insert(key.clone(), cached);
+            }
+            if let Some(cached) = self.label_cache.get(&key) {
+                let offset_x = match style.align {
+                    TextAlign::Left => x,
+                    TextAlign::Center => x + ((max_w as f32 - cached.text_w) * 0.5).round() as i32,
+                    TextAlign::Right => x + (max_w as f32 - cached.text_w).round() as i32,
+                };
+                let offset_y = y + ((max_h as f32 - cached.line_h) * 0.5).round() as i32;
+                canvas.blit_alpha_mask_clipped(
+                    &cached.mask,
+                    cached.width,
+                    cached.height,
+                    offset_x + cached.offset_x,
+                    offset_y + cached.offset_y,
+                    x,
+                    y,
+                    x + max_w,
+                    y + max_h,
+                    style.color,
+                );
+                return;
+            }
         }
 
         let size = style.size.max(8.0);

@@ -241,6 +241,7 @@ struct FilesApp {
     height: u32,
     configured: bool,
     dirty: bool,
+    frame_pending_since: Option<Instant>,
     exit: bool,
 
     theme: Theme,
@@ -855,6 +856,13 @@ impl FilesApp {
         }
     }
 
+    fn can_draw_now(&self) -> bool {
+        match self.frame_pending_since {
+            None => true,
+            Some(since) => since.elapsed() >= Duration::from_millis(34),
+        }
+    }
+
     fn draw(&mut self, qh: &QueueHandle<Self>) {
         if !self.configured || self.width == 0 || self.height == 0 {
             return;
@@ -957,16 +965,15 @@ impl FilesApp {
         }
         surface.commit();
         self.dirty = false;
+        self.frame_pending_since = Some(Instant::now());
     }
 }
 
 impl CompositorHandler for FilesApp {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
-        if self.dirty {
-            self.draw(qh);
-        }
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending_since = None;
     }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
@@ -1326,7 +1333,7 @@ impl KeyboardHandler for FilesApp {
 }
 
 impl PointerHandler for FilesApp {
-    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -1524,10 +1531,6 @@ impl PointerHandler for FilesApp {
                 _ => {}
             }
         }
-
-        if self.dirty {
-            self.draw(qh);
-        }
     }
 }
 
@@ -1664,6 +1667,7 @@ fn main() {
         height: init_h,
         configured: false,
         dirty: true,
+        frame_pending_since: None,
         exit: false,
         theme,
         places,
@@ -1744,7 +1748,7 @@ fn main() {
             app.sync_theme_from_wm();
         }
 
-        if app.dirty {
+        if app.dirty && app.can_draw_now() {
             app.draw(&qh);
         }
 
@@ -1758,7 +1762,8 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let poll_ms = app.key_repeater.poll_timeout_ms(150);
+            let base_timeout = if app.dirty { 16 } else { 150 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(base_timeout);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {
