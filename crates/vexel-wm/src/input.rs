@@ -110,24 +110,86 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
     }
 
     let mut matched_action: Option<BindAction> = None;
+    let mut alt_tab_step: Option<(bool, bool)> = None; // (reverse, hold_logo)
+    let mut alt_tab_commit = false;
+    let mut alt_tab_cancel = false;
 
     keyboard.input::<(), _>(state, keycode, key_state, serial, time, |state, modifiers, handle| {
         state.modifiers_logo = modifiers.logo;
         state.modifiers_alt = modifiers.alt;
 
-        if key_state == KeyState::Pressed && !state.is_screen_locked() {
+        if !state.is_screen_locked() {
             let sym = handle.modified_sym().raw();
-            for bind in &state.config.keybinds {
-                if mods_match(bind.mods, modifiers) && sym_matches(&bind.key, sym) {
-                    matched_action = Some(bind.action.clone());
+
+            // Commit Alt+Tab / Super+Tab as soon as the held modifier key is released!
+            if key_state == KeyState::Released {
+                if let Some(ref at) = state.alt_tab {
+                    let mod_released = if at.hold_logo {
+                        !modifiers.logo
+                    } else {
+                        !modifiers.alt
+                    };
+                    if mod_released {
+                        alt_tab_commit = true;
+                        return FilterResult::Intercept(());
+                    }
+                }
+            }
+
+            if key_state == KeyState::Pressed {
+                // Start or step Alt+Tab / Super+Tab MRU window switcher
+                if (modifiers.alt || modifiers.logo)
+                    && !modifiers.ctrl
+                    && (sym == keysyms::KEY_Tab || sym == keysyms::KEY_ISO_Left_Tab)
+                {
+                    let reverse = modifiers.shift || sym == keysyms::KEY_ISO_Left_Tab;
+                    let hold_logo = modifiers.logo && !modifiers.alt;
+                    alt_tab_step = Some((reverse, hold_logo));
                     return FilterResult::Intercept(());
+                }
+
+                // While Alt+Tab overlay is open, arrows / Esc / Enter control it cleanly
+                if let Some(ref at) = state.alt_tab {
+                    let hold_logo = at.hold_logo;
+                    match sym {
+                        keysyms::KEY_Escape => {
+                            alt_tab_cancel = true;
+                            return FilterResult::Intercept(());
+                        }
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                            alt_tab_commit = true;
+                            return FilterResult::Intercept(());
+                        }
+                        keysyms::KEY_Left | keysyms::KEY_Up => {
+                            alt_tab_step = Some((true, hold_logo));
+                            return FilterResult::Intercept(());
+                        }
+                        keysyms::KEY_Right | keysyms::KEY_Down => {
+                            alt_tab_step = Some((false, hold_logo));
+                            return FilterResult::Intercept(());
+                        }
+                        _ => {}
+                    }
+                }
+
+                for bind in &state.config.keybinds {
+                    if mods_match(bind.mods, modifiers) && sym_matches(&bind.key, sym) {
+                        matched_action = Some(bind.action.clone());
+                        return FilterResult::Intercept(());
+                    }
                 }
             }
         }
         FilterResult::Forward
     });
 
-    if let Some(action) = matched_action {
+    if alt_tab_cancel {
+        state.cancel_alt_tab();
+    } else if alt_tab_commit {
+        state.commit_alt_tab(serial);
+    } else if let Some((reverse, hold_logo)) = alt_tab_step {
+        state.open_or_step_alt_tab(reverse, hold_logo);
+    } else if let Some(action) = matched_action {
         execute_bind_action(state, action);
     }
 }
@@ -135,6 +197,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
 /// Releases all held keys (especially Alt/Super modifiers!) when the nested winit host window
 /// loses focus, preventing stuck modifiers that hijack Enter or block terminal typing.
 pub fn release_all_pressed_keys(state: &mut VexelState) {
+    state.cancel_alt_tab();
     let keys = std::mem::take(&mut state.pressed_keys);
     if keys.is_empty() {
         state.modifiers_logo = false;

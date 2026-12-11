@@ -28,8 +28,8 @@ use smithay::{
 use tracing::{error, info};
 
 use crate::decorations::{
-    push_monitor_seam, push_snap_preview, push_snap_preview_at, push_wallpaper, push_window_chrome,
-    VexelRenderElement,
+    push_alt_tab_overlay, push_monitor_seam, push_snap_preview, push_snap_preview_at,
+    push_wallpaper, push_window_chrome, VexelRenderElement,
 };
 use crate::input::{process_input_event, release_all_pressed_keys};
 use crate::state::VexelState;
@@ -65,6 +65,17 @@ pub fn collect_output_elements(
     let out_origin = out_geo.loc;
     let local_pointer = state.pointer_location - out_origin.to_f64();
     let focused_surface = state.seat.get_keyboard().and_then(|kb| kb.current_focus());
+
+    // 0. Alt+Tab / Super+Tab MRU Window Switcher (frontmost on active monitor!)
+    if state.alt_tab.is_some()
+        && state
+            .active_output()
+            .as_ref()
+            .map(|ao| ao.name() == output.name())
+            .unwrap_or(true)
+    {
+        push_alt_tab_overlay(&mut elements, renderer, state, output, out_origin, scale);
+    }
 
     push_layers_at(&mut elements, renderer, output, Layer::Overlay, (0, 0).into(), scale);
 
@@ -123,6 +134,13 @@ fn collect_nested_canvas_elements(
     let mut elements: Vec<VexelRenderElement> = Vec::new();
     let outputs = state.outputs.clone();
     let focused_surface = state.seat.get_keyboard().and_then(|kb| kb.current_focus());
+
+    // 0. Alt+Tab / Super+Tab MRU Window Switcher (frontmost on active output!)
+    if state.alt_tab.is_some() {
+        if let Some(active_out) = state.active_output().or_else(|| state.primary_output()) {
+            push_alt_tab_overlay(&mut elements, renderer, state, &active_out, (0, 0).into(), scale);
+        }
+    }
 
     // 1. Overlay layers across all simulated monitors
     for out in &outputs {

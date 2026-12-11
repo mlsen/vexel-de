@@ -67,6 +67,22 @@ pub struct WindowMeta {
     pub last_acked_serial: Option<smithay::utils::Serial>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AltTabEntry {
+    pub id: u64,
+    pub title: String,
+    pub app_id: String,
+    pub minimized: bool,
+    pub output: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AltTabState {
+    pub entries: Vec<AltTabEntry>,
+    pub selected: usize,
+    pub hold_logo: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitlebarBtn {
     Minimize,
@@ -151,6 +167,10 @@ pub struct VexelState {
     pub last_titlebar_click: Option<(u32, Instant)>,
     /// Tracks a held left-click on a titlebar button so Close/Max/Min trigger on Release (cancellable!).
     pub pressed_titlebar_btn: Option<(u32, TitlebarBtn)>,
+    /// Most-Recently-Used window IDs (index 0 = most recently focused) for Windows-style Alt+Tab.
+    pub window_mru: Vec<u64>,
+    /// Active Alt+Tab / Super+Tab window switcher overlay state.
+    pub alt_tab: Option<AltTabState>,
 
     pub next_window_id: u64,
     pub cascade_step: i32,
@@ -229,6 +249,8 @@ impl VexelState {
             snap_preview: None,
             last_titlebar_click: None,
             pressed_titlebar_btn: None,
+            window_mru: Vec::new(),
+            alt_tab: None,
             next_window_id: 1,
             cascade_step: 0,
             window_meta: HashMap::new(),
@@ -594,6 +616,9 @@ impl VexelState {
         if let Some(key) = Self::window_key(window) {
             if let Some(meta) = self.window_meta.get_mut(&key) {
                 meta.minimized = false;
+                let wid = meta.id;
+                self.window_mru.retain(|&id| id != wid);
+                self.window_mru.insert(0, wid);
             }
         }
         self.space.raise_element(window, true);
@@ -603,6 +628,84 @@ impl VexelState {
             }
         }
         self.refresh_toplevel_activation();
+    }
+
+    pub fn open_or_step_alt_tab(&mut self, reverse: bool, hold_logo: bool) {
+        if let Some(ref mut at) = self.alt_tab {
+            let len = at.entries.len();
+            if len > 0 {
+                at.selected = if reverse {
+                    (at.selected + len - 1) % len
+                } else {
+                    (at.selected + 1) % len
+                };
+            }
+            self.mark_dirty();
+            return;
+        }
+
+        let mut infos = self.list_window_infos();
+        if infos.is_empty() {
+            return;
+        }
+
+        // Sort strictly by MRU order (most recently focused first, then remaining by id)
+        let mru = &self.window_mru;
+        infos.sort_by_key(|w| {
+            mru.iter()
+                .position(|&id| id == w.id)
+                .unwrap_or(usize::MAX)
+        });
+
+        let entries: Vec<AltTabEntry> = infos
+            .into_iter()
+            .map(|w| AltTabEntry {
+                id: w.id,
+                title: if !w.title.is_empty() {
+                    w.title
+                } else if !w.app_id.is_empty() {
+                    w.app_id.clone()
+                } else {
+                    "VEXEL Window".to_string()
+                },
+                app_id: w.app_id,
+                minimized: w.minimized,
+                output: w.output,
+            })
+            .collect();
+
+        let len = entries.len();
+        let selected = if len <= 1 {
+            0
+        } else if reverse {
+            len - 1
+        } else {
+            1
+        };
+
+        self.alt_tab = Some(AltTabState {
+            entries,
+            selected,
+            hold_logo,
+        });
+        self.mark_dirty();
+    }
+
+    pub fn commit_alt_tab(&mut self, serial: Serial) {
+        if let Some(at) = self.alt_tab.take() {
+            if let Some(entry) = at.entries.get(at.selected) {
+                if let Some(win) = self.find_window_by_id(entry.id) {
+                    self.focus_window(&win, serial);
+                }
+            }
+            self.mark_dirty();
+        }
+    }
+
+    pub fn cancel_alt_tab(&mut self) {
+        if self.alt_tab.take().is_some() {
+            self.mark_dirty();
+        }
     }
 
     pub fn refresh_toplevel_activation(&self) {

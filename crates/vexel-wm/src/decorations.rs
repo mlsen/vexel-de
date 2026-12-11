@@ -667,6 +667,264 @@ fn push_border_frame(
     push_solid(out, Rectangle::new((r.loc.x + r.size.w, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
 }
 
+/// Renders the Windows-style Alt+Tab / Super+Tab MRU Window Switcher centered on the active output.
+pub fn push_alt_tab_overlay(
+    out: &mut Vec<VexelRenderElement>,
+    renderer: &mut GlesRenderer,
+    state: &mut VexelState,
+    target_output: &Output,
+    origin_offset: Point<i32, Logical>,
+    scale: Scale<f64>,
+) {
+    let Some(at) = state.alt_tab.clone() else {
+        return;
+    };
+    if at.entries.is_empty() {
+        return;
+    }
+
+    let out_geo = state.output_geometry_or_default(Some(target_output));
+    const S: i32 = 2;
+    let s = S as f32;
+
+    let max_cards = at.entries.len().min(7);
+    let card_w_log: i32 = 136;
+    let card_h_log: i32 = 96;
+    let gap_log: i32 = 10;
+    let pad_log: i32 = 16;
+    let header_log: i32 = 34;
+    let footer_log: i32 = 24;
+
+    let raw_w = pad_log * 2 + (max_cards as i32) * card_w_log + ((max_cards as i32) - 1) * gap_log;
+    let panel_w_log = raw_w.clamp(320, (out_geo.size.w - 48).max(320));
+    let panel_h_log = header_log + card_h_log + footer_log + pad_log * 2;
+
+    let buf_w = (panel_w_log * S) as u32;
+    let buf_h = (panel_h_log * S) as u32;
+    let Some(mut canvas) = Canvas::new(buf_w, buf_h) else {
+        return;
+    };
+
+    let is_fluent = state.theme.effects.blur_radius > 0;
+    let is_light = state.theme.meta.appearance == Appearance::Light;
+    let c_bg_raw = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(20, 23, 31, 255));
+    let c_bg = if is_fluent { c_bg_raw.with_alpha(232) } else { c_bg_raw.with_alpha(248) };
+    let c_surf = Color::from_hex_or(&state.theme.colors.surface, Color::rgba(28, 33, 44, 255));
+    let c_border = if is_fluent {
+        Color::rgba(158, 184, 236, 76)
+    } else {
+        Color::from_hex_or(&state.theme.colors.border, Color::rgba(46, 52, 68, 255))
+    };
+    let c_accent = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+    let c_text = Color::from_hex_or(&state.theme.colors.text_primary, Color::WHITE);
+    let c_sec = Color::from_hex_or(&state.theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+    let c_muted = Color::from_hex_or(&state.theme.colors.text_muted, Color::rgba(104, 114, 134, 255));
+
+    let ui_font = state.theme.typography.ui_font.clone();
+    let mono_font = state.theme.typography.mono_font.clone();
+    let radius = (state.theme.geometry.popover_radius as f32 * s).max(10.0);
+
+    canvas.clear(Color::TRANSPARENT);
+    canvas.fill_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, c_bg);
+    canvas.stroke_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, (1.5 * s).max(2.0), c_border);
+
+    // Header: full selected window title
+    let sel_entry = &at.entries[at.selected.min(at.entries.len() - 1)];
+    let pad = pad_log as f32 * s;
+    let hdr_h = header_log as f32 * s;
+    state.text_engine.draw_text(
+        &mut canvas,
+        &sel_entry.title,
+        pad as i32,
+        (pad * 0.5) as i32,
+        (buf_w as f32 - pad * 2.0) as i32,
+        hdr_h as i32,
+        TextStyle {
+            font_family: Some(&ui_font),
+            monospace: false,
+            size: 14.0 * s,
+            bold: true,
+            color: c_text,
+            align: TextAlign::Center,
+        },
+    );
+
+    // Visible slice centered around selected item if > 7 windows
+    let start = if at.entries.len() <= max_cards {
+        0
+    } else {
+        at.selected
+            .saturating_sub(max_cards / 2)
+            .min(at.entries.len() - max_cards)
+    };
+    let slice = &at.entries[start..start + max_cards];
+
+    let inner_w = buf_w as f32 - pad * 2.0;
+    let gap = gap_log as f32 * s;
+    let cw = ((inner_w - gap * (slice.len().saturating_sub(1)) as f32) / slice.len().max(1) as f32)
+        .min(card_w_log as f32 * s);
+    let total_row_w = cw * slice.len() as f32 + gap * slice.len().saturating_sub(1) as f32;
+    let row_x0 = (buf_w as f32 - total_row_w) * 0.5;
+    let row_y = pad * 0.5 + hdr_h + 4.0 * s;
+    let ch = card_h_log as f32 * s;
+
+    for (i, entry) in slice.iter().enumerate() {
+        let abs_idx = start + i;
+        let is_sel = abs_idx == at.selected;
+        let cx = row_x0 + i as f32 * (cw + gap);
+
+        let card_bg = if is_sel {
+            c_accent.with_alpha(if is_light { 36 } else { 54 })
+        } else {
+            c_surf.with_alpha(if is_fluent { 196 } else { 245 })
+        };
+        canvas.fill_rounded_rect(cx, row_y, cw, ch, 8.0 * s, card_bg);
+        canvas.stroke_rounded_rect(
+            cx,
+            row_y,
+            cw,
+            ch,
+            8.0 * s,
+            if is_sel { 2.0 * s } else { 1.0 },
+            if is_sel { c_accent } else { c_border },
+        );
+
+        // Large centered app badge
+        let b_sz = 34.0 * s;
+        let bx = cx + (cw - b_sz) * 0.5;
+        let by = row_y + 14.0 * s;
+        canvas.fill_rounded_rect(
+            bx,
+            by,
+            b_sz,
+            b_sz,
+            8.0 * s,
+            if is_sel { c_accent } else { c_accent.with_alpha(38) },
+        );
+        let badge = app_badge_label(&entry.app_id, &entry.title);
+        let badge_fg = if is_sel {
+            Color::from_hex_or(&state.theme.colors.accent_text, Color::WHITE)
+        } else {
+            c_accent
+        };
+        state.text_engine.draw_text(
+            &mut canvas,
+            &badge,
+            bx as i32,
+            by as i32,
+            b_sz as i32,
+            b_sz as i32,
+            TextStyle {
+                font_family: Some(&mono_font),
+                monospace: true,
+                size: 13.5 * s,
+                bold: true,
+                color: badge_fg,
+                align: TextAlign::Center,
+            },
+        );
+
+        // Window short label
+        state.text_engine.draw_text(
+            &mut canvas,
+            &entry.title,
+            (cx + 6.0 * s) as i32,
+            (by + b_sz + 8.0 * s) as i32,
+            (cw - 12.0 * s) as i32,
+            (18.0 * s) as i32,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: 11.0 * s,
+                bold: is_sel,
+                color: if is_sel { c_text } else { c_sec },
+                align: TextAlign::Center,
+            },
+        );
+
+        let sub = if entry.minimized {
+            "Minimiert".to_string()
+        } else if state.outputs.len() > 1 && !entry.output.is_empty() {
+            format!("{} · {}", entry.app_id, entry.output)
+        } else {
+            entry.app_id.clone()
+        };
+        state.text_engine.draw_text(
+            &mut canvas,
+            &sub,
+            (cx + 6.0 * s) as i32,
+            (by + b_sz + 24.0 * s) as i32,
+            (cw - 12.0 * s) as i32,
+            (14.0 * s) as i32,
+            TextStyle {
+                font_family: Some(&mono_font),
+                monospace: true,
+                size: 9.0 * s,
+                bold: false,
+                color: c_muted,
+                align: TextAlign::Center,
+            },
+        );
+    }
+
+    // Footer shortcut hints
+    let hint = if at.hold_logo {
+        "Tab Weiter · Shift+Tab Zurück · Super loslassen = Fokus · Esc Abbruch"
+    } else {
+        "Tab Weiter · Shift+Tab Zurück · Alt loslassen = Fokus · Esc Abbruch"
+    };
+    state.text_engine.draw_text(
+        &mut canvas,
+        hint,
+        pad as i32,
+        (buf_h as f32 - footer_log as f32 * s - 4.0 * s) as i32,
+        (buf_w as f32 - pad * 2.0) as i32,
+        (footer_log as f32 * s) as i32,
+        TextStyle {
+            font_family: Some(&ui_font),
+            monospace: false,
+            size: 10.0 * s,
+            bold: false,
+            color: c_muted,
+            align: TextAlign::Center,
+        },
+    );
+
+    let mem = MemoryRenderBuffer::from_slice(
+        canvas.as_rgba_bytes(),
+        Fourcc::Abgr8888,
+        (buf_w as i32, buf_h as i32),
+        S,
+        Transform::Normal,
+        None,
+    );
+
+    let draw_loc = Point::from((
+        out_geo.loc.x - origin_offset.x + (out_geo.size.w - panel_w_log) / 2,
+        out_geo.loc.y - origin_offset.y + (out_geo.size.h - panel_h_log) / 2,
+    ));
+
+    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        draw_loc.to_f64().to_physical(scale),
+        &mem,
+        None,
+        None,
+        None,
+        Kind::Unspecified,
+    ) {
+        out.push(VexelRenderElement::Memory(elem));
+    }
+    push_window_shadow(
+        out,
+        Rectangle::new(draw_loc, (panel_w_log, panel_h_log).into()),
+        true,
+        is_light,
+        state.theme.effects.shadow_strength,
+        scale,
+    );
+}
+
 pub fn push_snap_preview_at(
     out: &mut Vec<VexelRenderElement>,
     state: &VexelState,
