@@ -6,7 +6,7 @@ use smithay::{
         allocator::Fourcc,
         renderer::{
             damage::OutputDamageTracker,
-            element::AsRenderElements,
+            element::{surface::render_elements_from_surface_tree, AsRenderElements, Kind},
             gles::{GlesRenderbuffer, GlesRenderer, GlesTarget},
             Bind, ExportMem, Offscreen,
         },
@@ -63,6 +63,23 @@ pub fn collect_output_elements(
     let scale = Scale::from(output.current_scale().fractional_scale());
     let out_geo = state.output_geometry_or_default(Some(output));
     let out_origin = out_geo.loc;
+
+    // Security boundary: when ext-session-lock-v1 is active, render ONLY the lock surface!
+    if let Some(ref lock) = state.session_lock {
+        if let Some(lock_surf) = lock.surfaces.get(&output.name()) {
+            let elems: Vec<VexelRenderElement> = render_elements_from_surface_tree(
+                renderer,
+                lock_surf.wl_surface(),
+                (0, 0),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            );
+            elements.extend(elems);
+        }
+        return elements;
+    }
+
     let local_pointer = state.pointer_location - out_origin.to_f64();
     let focused_surface = state.seat.get_keyboard().and_then(|kb| kb.current_focus());
 
@@ -97,7 +114,8 @@ pub fn collect_output_elements(
         .collect();
 
     for (window, global_loc) in visible_windows {
-        let local_loc = global_loc - out_origin;
+        let anim_off = state.animation_offset_for(&window);
+        let local_loc = global_loc - out_origin + anim_off;
         let is_focused = focused_surface
             .as_ref()
             .and_then(|fs| window.toplevel().map(|t| t.wl_surface() == fs))
@@ -134,6 +152,26 @@ fn collect_nested_canvas_elements(
 ) -> Vec<VexelRenderElement> {
     let mut elements: Vec<VexelRenderElement> = Vec::new();
     let outputs = state.outputs.clone();
+
+    if let Some(ref lock) = state.session_lock {
+        for out in &outputs {
+            if let Some(lock_surf) = lock.surfaces.get(&out.name()) {
+                let origin = state.output_geometry_or_default(Some(out)).loc;
+                let loc = origin.to_physical_precise_round(scale);
+                let elems: Vec<VexelRenderElement> = render_elements_from_surface_tree(
+                    renderer,
+                    lock_surf.wl_surface(),
+                    loc,
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                );
+                elements.extend(elems);
+            }
+        }
+        return elements;
+    }
+
     let focused_surface = state.seat.get_keyboard().and_then(|kb| kb.current_focus());
 
     // 0. Alt+Tab / Super+Tab MRU Window Switcher (frontmost on active output!)
@@ -177,12 +215,14 @@ fn collect_nested_canvas_elements(
 
     let pointer = state.pointer_location;
     for (window, global_loc) in visible_windows {
+        let anim_off = state.animation_offset_for(&window);
+        let draw_loc = global_loc + anim_off;
         let is_focused = focused_surface
             .as_ref()
             .and_then(|fs| window.toplevel().map(|t| t.wl_surface() == fs))
             .unwrap_or(false);
 
-        let render_loc = (global_loc - window.geometry().loc).to_physical_precise_round(scale);
+        let render_loc = (draw_loc - window.geometry().loc).to_physical_precise_round(scale);
         let win_elems = window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
         elements.extend(win_elems);
 
@@ -191,7 +231,7 @@ fn collect_nested_canvas_elements(
             renderer,
             state,
             &window,
-            global_loc,
+            draw_loc,
             pointer,
             is_focused,
             scale,

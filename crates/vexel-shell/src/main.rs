@@ -2,6 +2,7 @@ mod apps;
 mod calc;
 mod ipc_client;
 mod notifications;
+mod osd;
 mod overlay;
 mod popup_menu;
 mod quick_settings;
@@ -56,6 +57,7 @@ use crate::notifications::{
     start_notification_daemon, NotificationDaemonHandle, NotificationEvent, NotificationStore,
     Urgency,
 };
+use crate::osd::{adjust_backlight, render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
 use crate::popup_menu::{render_tooltip, PopupMenuAction, PopupMenuEntry, PopupMenuState};
 use crate::quick_settings::{QuickSettingsHit, QuickSettingsState, QS_HEIGHT, QS_WIDTH};
@@ -129,6 +131,17 @@ struct ActiveTooltip {
     label: String,
 }
 
+struct ActiveOsd {
+    layer: LayerSurface,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    configured: bool,
+    dirty: bool,
+    kind: OsdKind,
+    expires_at: Instant,
+}
+
 struct ShellApp {
     registry_state: RegistryState,
     compositor_state: CompositorState,
@@ -157,6 +170,8 @@ struct ShellApp {
     popup_menu: Option<ActivePopupMenu>,
     /// Lightweight Hover Tooltip Pill (Tray icons / Pinned apps)
     tooltip: Option<ActiveTooltip>,
+    /// Floating Volume / Brightness Hardware OSD Pill (auto-hides after 1.6s)
+    osd: Option<ActiveOsd>,
     notifications: NotificationStore,
     notify_daemon: NotificationDaemonHandle,
     system_status: SystemStatus,
@@ -1304,6 +1319,127 @@ impl ShellApp {
         }
     }
 
+    fn show_osd(&mut self, kind: OsdKind, qh: &QueueHandle<Self>) {
+        let expires_at = Instant::now() + Duration::from_millis(1600);
+        if let Some(osd) = &mut self.osd {
+            osd.kind = kind;
+            osd.expires_at = expires_at;
+            osd.dirty = true;
+            return;
+        }
+        let w = OSD_WIDTH;
+        let h = OSD_HEIGHT;
+        let bar_h = self.theme.geometry.taskbar_height.max(32);
+        let surface = self.compositor_state.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some("vexel-osd"),
+            None,
+        );
+        layer.set_anchor(Anchor::BOTTOM);
+        layer.set_margin(0, 0, (bar_h as i32) + 28, 0);
+        layer.set_size(w, h);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.commit();
+
+        if let Ok(pool) = SlotPool::new((w * h * 4 * 4) as usize, &self.shm) {
+            self.osd = Some(ActiveOsd {
+                layer,
+                pool,
+                width: w,
+                height: h,
+                configured: false,
+                dirty: true,
+                kind,
+                expires_at,
+            });
+        }
+    }
+
+    fn handle_osd_command(&mut self, cmd: &str, qh: &QueueHandle<Self>) {
+        match cmd {
+            "vol_up" => {
+                let next = self.system_status.volume_pct.saturating_add(5).min(100);
+                self.system_status.volume_pct = next;
+                self.system_status.muted = false;
+                self.sys_worker.set_volume(next);
+                self.sync_taskbar_status_fields();
+                self.show_osd(OsdKind::Volume { pct: next, muted: false }, qh);
+            }
+            "vol_down" => {
+                let next = self.system_status.volume_pct.saturating_sub(5);
+                self.system_status.volume_pct = next;
+                self.system_status.muted = false;
+                self.sys_worker.set_volume(next);
+                self.sync_taskbar_status_fields();
+                self.show_osd(OsdKind::Volume { pct: next, muted: false }, qh);
+            }
+            "vol_mute" => {
+                self.system_status.muted = !self.system_status.muted;
+                self.sys_worker.toggle_mute();
+                self.sync_taskbar_status_fields();
+                self.show_osd(
+                    OsdKind::Volume {
+                        pct: self.system_status.volume_pct,
+                        muted: self.system_status.muted,
+                    },
+                    qh,
+                );
+            }
+            "bright_up" => {
+                let pct = adjust_backlight(5).unwrap_or(100);
+                self.show_osd(OsdKind::Brightness { pct }, qh);
+            }
+            "bright_down" => {
+                let pct = adjust_backlight(-5).unwrap_or(50);
+                self.show_osd(OsdKind::Brightness { pct }, qh);
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_osd(&mut self, qh: &QueueHandle<Self>) {
+        let Some(osd) = &mut self.osd else {
+            return;
+        };
+        if !osd.configured || osd.width == 0 || osd.height == 0 {
+            return;
+        }
+        let buf_scale: u32 = 2;
+        let phys_w = osd.width * buf_scale;
+        let phys_h = osd.height * buf_scale;
+        let stride = phys_w as i32 * 4;
+        let Ok((buffer, shm_canvas)) = osd.pool.create_buffer(
+            phys_w as i32,
+            phys_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) else {
+            return;
+        };
+        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+            render_osd(
+                &mut canvas,
+                &mut self.text_engine,
+                &self.theme,
+                osd.kind,
+                buf_scale as f32,
+            );
+            canvas.write_wl_shm_argb8888(shm_canvas);
+        }
+        let surface = osd.layer.wl_surface();
+        surface.set_buffer_scale(buf_scale as i32);
+        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surface.frame(qh, surface.clone());
+        if buffer.attach_to(surface).is_ok() {
+            surface.commit();
+            osd.dirty = false;
+        }
+    }
+
     fn apply_overlay_key(&mut self, sym: Keysym, utf8: Option<&str>, qh: &QueueHandle<Self>) -> bool {
         if self.overlay.is_none() {
             return false;
@@ -1371,6 +1507,9 @@ impl ShellApp {
         }
         if self.tooltip.as_ref().map(|t| t.dirty).unwrap_or(false) {
             self.draw_tooltip(qh);
+        }
+        if self.osd.as_ref().map(|o| o.dirty).unwrap_or(false) {
+            self.draw_osd(qh);
         }
     }
 
@@ -1520,6 +1659,13 @@ impl LayerShellHandler for ShellApp {
             .unwrap_or(false)
         {
             self.hide_tooltip();
+        } else if self
+            .osd
+            .as_ref()
+            .map(|o| o.layer.wl_surface() == layer.wl_surface())
+            .unwrap_or(false)
+        {
+            self.osd = None;
         } else {
             self.close_overlay();
         }
@@ -1615,6 +1761,19 @@ impl LayerShellHandler for ShellApp {
                 tt.configured = true;
                 tt.dirty = true;
                 self.draw_tooltip(qh);
+            }
+        }
+        if let Some(osd) = &mut self.osd {
+            if layer.wl_surface() == osd.layer.wl_surface() {
+                if configure.new_size.0 > 0 {
+                    osd.width = configure.new_size.0;
+                }
+                if configure.new_size.1 > 0 {
+                    osd.height = configure.new_size.1;
+                }
+                osd.configured = true;
+                osd.dirty = true;
+                self.draw_osd(qh);
             }
         }
     }
@@ -2462,6 +2621,8 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                                 app.open_desktop_context_menu(x, y, qh);
                             }
                         }
+                    } else if let Some(rest) = trimmed.strip_prefix("osd ") {
+                        app.handle_osd_command(rest.trim(), qh);
                     } else if let Some(rest) = trimmed.strip_prefix("notify ") {
                         let (title, body) = rest
                             .split_once('|')
@@ -2538,6 +2699,7 @@ fn main() {
         toast_stack: None,
         popup_menu: None,
         tooltip: None,
+        osd: None,
         notifications: NotificationStore::new(),
         notify_daemon,
         system_status,
@@ -2588,6 +2750,9 @@ fn main() {
 
         app.drain_notifications(&qh);
         app.drain_system_status(&qh);
+        if app.osd.as_ref().map(|o| Instant::now() >= o.expires_at).unwrap_or(false) {
+            app.osd = None;
+        }
 
         if app.last_ipc_poll.elapsed() >= Duration::from_millis(750) {
             app.last_ipc_poll = Instant::now();
@@ -2619,7 +2784,7 @@ fn main() {
                     revents: 0,
                 });
             }
-            let idle_ms = if app.toast_stack.is_some() || app.popup_menu.is_some() { 100 } else { 400 };
+            let idle_ms = if app.toast_stack.is_some() || app.popup_menu.is_some() || app.osd.is_some() { 100 } else { 400 };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {

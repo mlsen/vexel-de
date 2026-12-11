@@ -277,6 +277,14 @@ pub fn push_wallpaper(
             )
         });
         if let Some(canvas) = canvas {
+            if state.theme.effects.blur_radius > 0 {
+                if state.blurred_wallpaper_cache.len() > 6 {
+                    state.blurred_wallpaper_cache.clear();
+                }
+                if let Some(blurred) = canvas.blur_downsampled(state.theme.effects.blur_radius) {
+                    state.blurred_wallpaper_cache.insert(key.clone(), blurred);
+                }
+            }
             let mem = MemoryRenderBuffer::from_slice(
                 canvas.as_rgba_bytes(),
                 Fourcc::Xbgr8888,
@@ -286,6 +294,24 @@ pub fn push_wallpaper(
                 Some(vec![Rectangle::from_size((w, h).into())]),
             );
             state.wallpaper_cache.insert(key.clone(), mem);
+        }
+    } else if state.theme.effects.blur_radius > 0
+        && !state.blurred_wallpaper_cache.contains_key(&key)
+    {
+        // Theme switched to Frosted Fluent while wallpaper_cache already had an entry
+        let fb_bg = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(14, 17, 23, 255));
+        let fb_acc = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+        let custom_canvas = if !wp_path.is_empty() {
+            load_custom_wallpaper_canvas(&wp_path, w as u32, h as u32)
+        } else {
+            None
+        };
+        if let Some(canvas) = custom_canvas.or_else(|| {
+            render_theme_wallpaper(w as u32, h as u32, &state.theme.meta.id, fb_bg, fb_acc, 1.0)
+        }) {
+            if let Some(blurred) = canvas.blur_downsampled(state.theme.effects.blur_radius) {
+                state.blurred_wallpaper_cache.insert(key.clone(), blurred);
+            }
         }
     }
 
@@ -441,6 +467,12 @@ pub fn push_window_chrome(
             _ => 0,
         };
 
+        let blur_pos_q = if is_fluent {
+            (layout.titlebar.loc.x / 16, layout.titlebar.loc.y / 16)
+        } else {
+            (0, 0)
+        };
+
         let cache_key = TitleCacheKey {
             title: display_title.clone(),
             app_id: app_id.clone(),
@@ -452,6 +484,7 @@ pub fn push_window_chrome(
             pressed_btn,
             theme_id: state.theme.meta.id.clone(),
             scale_milli: (BUF_SCALE as u32) * 1000,
+            blur_pos_q,
         };
 
         let needs_rebuild = state
@@ -495,13 +528,28 @@ pub fn push_window_chrome(
                     Color::rgba(255, 255, 255, 24)
                 };
 
-                // Rounded top-corners titlebar fill (flat bottom edge joins client cleanly!)
+                // Rounded top-corners titlebar fill (with real Frosted Fluent blurred wallpaper backdrop!)
                 let radius = if snapped {
                     0.0
                 } else {
                     (state.theme.geometry.window_radius as f32 * s).min(h * 0.48)
                 };
-                if radius > 0.5 {
+                let blurred_match = if is_fluent {
+                    state
+                        .blurred_wallpaper_cache
+                        .iter()
+                        .find(|(k, _)| k.theme_id == state.theme.meta.id)
+                        .map(|(k, c)| ((k.width.max(1) as f32, k.height.max(1) as f32), c))
+                } else {
+                    None
+                };
+                if let Some(((ow, oh), blurred_wp)) = blurred_match {
+                    let u0 = (layout.titlebar.loc.x as f32 / ow).clamp(0.0, 1.0);
+                    let v0 = (layout.titlebar.loc.y as f32 / oh).clamp(0.0, 1.0);
+                    let u1 = ((layout.titlebar.loc.x + tb_w) as f32 / ow).clamp(0.0, 1.0);
+                    let v1 = ((layout.titlebar.loc.y + tb_h) as f32 / oh).clamp(0.0, 1.0);
+                    canvas.fill_frosted_backdrop(blurred_wp, u0, v0, u1, v1, tb_bg, radius, false);
+                } else if radius > 0.5 {
                     canvas.fill_rounded_rect(0.0, 0.0, w, h + radius, radius, tb_bg);
                 } else {
                     canvas.fill_rect_fast(0, 0, buf_w as i32, buf_h as i32, tb_bg);
@@ -814,7 +862,31 @@ pub fn push_alt_tab_overlay(
         let radius = (state.theme.geometry.popover_radius as f32 * s).max(10.0);
 
         canvas.clear(Color::TRANSPARENT);
-        canvas.fill_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, c_bg);
+        let blurred_at = if is_fluent {
+            state
+                .blurred_wallpaper_cache
+                .iter()
+                .find(|(k, _)| k.theme_id == state.theme.meta.id)
+                .map(|(k, c)| ((k.width.max(1) as f32, k.height.max(1) as f32), c))
+        } else {
+            None
+        };
+        if let Some(((ow, oh), blurred_wp)) = blurred_at {
+            let cx0 = ((out_geo.size.w - panel_w_log) / 2) as f32;
+            let cy0 = ((out_geo.size.h - panel_h_log) / 2) as f32;
+            canvas.fill_frosted_backdrop(
+                blurred_wp,
+                (cx0 / ow).clamp(0.0, 1.0),
+                (cy0 / oh).clamp(0.0, 1.0),
+                ((cx0 + panel_w_log as f32) / ow).clamp(0.0, 1.0),
+                ((cy0 + panel_h_log as f32) / oh).clamp(0.0, 1.0),
+                c_bg,
+                radius,
+                true,
+            );
+        } else {
+            canvas.fill_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, c_bg);
+        }
         canvas.stroke_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, (1.5 * s).max(2.0), c_border);
 
         // Header: full selected window title

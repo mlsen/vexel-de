@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm,
+    delegate_registry, delegate_seat, delegate_session_lock, delegate_shm,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -18,6 +18,10 @@ use smithay_client_toolkit::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
+    },
+    session_lock::{
+        SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface,
+        SessionLockSurfaceConfigure,
     },
     shell::{
         wlr_layer::{
@@ -45,9 +49,23 @@ const BTN_LEFT: u32 = 0x110;
 const BUF_SCALE: u32 = 2;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
 
+enum LockSurfaceKind {
+    SessionLock(SessionLockSurface),
+    Layer(LayerSurface),
+}
+
+impl LockSurfaceKind {
+    fn wl_surface(&self) -> &wl_surface::WlSurface {
+        match self {
+            Self::SessionLock(s) => s.wl_surface(),
+            Self::Layer(l) => l.wl_surface(),
+        }
+    }
+}
+
 struct LockSurface {
     wl_output: wl_output::WlOutput,
-    layer: LayerSurface,
+    kind: LockSurfaceKind,
     pool: SlotPool,
     width: u32,
     height: u32,
@@ -63,7 +81,10 @@ struct LockApp {
     output_state: OutputState,
     seat_state: SeatState,
     shm: Shm,
-    layer_shell: LayerShell,
+    #[allow(dead_code)]
+    session_lock_state: SessionLockState,
+    session_lock: Option<SessionLock>,
+    layer_shell: Option<LayerShell>,
 
     surfaces: Vec<LockSurface>,
     theme: Theme,
@@ -101,18 +122,26 @@ impl LockApp {
             return;
         }
         let wl_surface = self.compositor_state.create_surface(qh);
-        let layer = self.layer_shell.create_layer_surface(
-            qh,
-            wl_surface,
-            Layer::Overlay,
-            Some("vexel-lock"),
-            Some(&output),
-        );
-        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-        layer.set_size(0, 0);
-        layer.commit();
+        let kind = if let Some(ref lock) = self.session_lock {
+            let surf = lock.create_lock_surface(wl_surface, &output, qh);
+            LockSurfaceKind::SessionLock(surf)
+        } else if let Some(ref layer_shell) = self.layer_shell {
+            let layer = layer_shell.create_layer_surface(
+                qh,
+                wl_surface,
+                Layer::Overlay,
+                Some("vexel-lock"),
+                Some(&output),
+            );
+            layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+            layer.set_size(0, 0);
+            layer.commit();
+            LockSurfaceKind::Layer(layer)
+        } else {
+            return;
+        };
 
         let Ok(pool) = SlotPool::new(1920 * 1080 * 4, &self.shm) else {
             warn!("failed to create shm pool for lock surface");
@@ -121,7 +150,7 @@ impl LockApp {
 
         self.surfaces.push(LockSurface {
             wl_output: output,
-            layer,
+            kind,
             pool,
             width: 1280,
             height: 720,
@@ -501,7 +530,7 @@ impl LockApp {
             wl_shm::Format::Xrgb8888,
         ) {
             canvas.write_wl_shm_argb8888(shm_slice);
-            let wl_surf = surf_slot.layer.wl_surface();
+            let wl_surf = surf_slot.kind.wl_surface();
             wl_surf.set_buffer_scale(BUF_SCALE as i32);
             let _ = buffer.attach_to(wl_surf);
             wl_surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
@@ -610,7 +639,42 @@ impl LayerShellHandler for LockApp {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
-        if let Some(s) = self.surfaces.iter_mut().find(|s| &s.layer == layer) {
+        if let Some(s) = self.surfaces.iter_mut().find(|s| {
+            matches!(&s.kind, LockSurfaceKind::Layer(l) if l == layer)
+        }) {
+            if configure.new_size.0 > 0 {
+                s.width = configure.new_size.0;
+            }
+            if configure.new_size.1 > 0 {
+                s.height = configure.new_size.1;
+            }
+            s.configured = true;
+            s.dirty = true;
+        }
+    }
+}
+
+impl SessionLockHandler for LockApp {
+    fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        info!("ext-session-lock-v1 lock confirmed by compositor");
+    }
+
+    fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        warn!("ext-session-lock-v1 rejected or finished by compositor");
+        self.unlocked = true;
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: SessionLockSurface,
+        configure: SessionLockSurfaceConfigure,
+        _: u32,
+    ) {
+        if let Some(s) = self.surfaces.iter_mut().find(|s| {
+            matches!(&s.kind, LockSurfaceKind::SessionLock(ls) if ls.wl_surface() == surface.wl_surface())
+        }) {
             if configure.new_size.0 > 0 {
                 s.width = configure.new_size.0;
             }
@@ -753,6 +817,7 @@ impl ShmHandler for LockApp {
 
 delegate_compositor!(LockApp);
 delegate_output!(LockApp);
+delegate_session_lock!(LockApp);
 delegate_shm!(LockApp);
 delegate_seat!(LockApp);
 delegate_keyboard!(LockApp);
@@ -789,7 +854,19 @@ fn main() {
     let qh = event_queue.handle();
 
     let compositor_state = CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
-    let layer_shell = LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1 unavailable");
+    let session_lock_state = SessionLockState::new(&globals, &qh);
+    let session_lock = match session_lock_state.lock(&qh) {
+        Ok(lock) => {
+            info!("using ext-session-lock-v1 for vexel-lock");
+            Some(lock)
+        }
+        Err(_) => None,
+    };
+    let layer_shell = if session_lock.is_none() {
+        Some(LayerShell::bind(&globals, &qh).expect("neither ext-session-lock-v1 nor zwlr_layer_shell_v1 available"))
+    } else {
+        None
+    };
     let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
 
     let theme = query_wm_theme().unwrap_or_else(|| {
@@ -803,6 +880,8 @@ fn main() {
         output_state: OutputState::new(&globals, &qh),
         seat_state: SeatState::new(&globals, &qh),
         shm,
+        session_lock_state,
+        session_lock,
         layer_shell,
 
         surfaces: Vec::new(),
@@ -865,6 +944,10 @@ fn main() {
                 match res {
                     AuthResult::Success => {
                         info!("vexel-lock unlocked successfully");
+                        if let Some(lock) = app.session_lock.take() {
+                            lock.unlock();
+                            let _ = event_queue.roundtrip(&mut app);
+                        }
                         app.unlocked = true;
                         break;
                     }

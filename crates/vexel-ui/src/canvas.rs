@@ -815,6 +815,234 @@ impl Canvas {
         self.pixmap.data_mut()
     }
 
+    /// Produces a fast, smooth Gaussian-approximated blurred downscale (`1/4` resolution, 3-pass
+    /// O(N) sliding-window separable box blur) suitable for Frosted Fluent acrylic glass backdrops.
+    pub fn blur_downsampled(&self, radius: u32) -> Option<Canvas> {
+        let sw = self.width() as usize;
+        let sh = self.height() as usize;
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let dw = (sw / 4).max(1);
+        let dh = (sh / 4).max(1);
+        let mut out = Canvas::new(dw as u32, dh as u32)?;
+
+        // Fast 4x4 box downsample into out
+        let src = self.as_rgba_bytes();
+        let dst = out.as_rgba_bytes_mut();
+        for y in 0..dh {
+            let sy0 = (y * 4).min(sh - 1);
+            let sy1 = (sy0 + 4).min(sh);
+            for x in 0..dw {
+                let sx0 = (x * 4).min(sw - 1);
+                let sx1 = (sx0 + 4).min(sw);
+                let mut r = 0u32;
+                let mut g = 0u32;
+                let mut b = 0u32;
+                let mut count = 0u32;
+                for sy in sy0..sy1 {
+                    let row = sy * sw;
+                    for sx in sx0..sx1 {
+                        let off = (row + sx) * 4;
+                        r += src[off] as u32;
+                        g += src[off + 1] as u32;
+                        b += src[off + 2] as u32;
+                        count += 1;
+                    }
+                }
+                let doff = (y * dw + x) * 4;
+                if count > 0 {
+                    dst[doff] = (r / count) as u8;
+                    dst[doff + 1] = (g / count) as u8;
+                    dst[doff + 2] = (b / count) as u8;
+                    dst[doff + 3] = 255;
+                }
+            }
+        }
+
+        let r = ((radius / 4).clamp(1, 24)) as usize;
+        let mut tmp = vec![0u8; dw * dh * 4];
+        let win = (2 * r + 1) as u32;
+
+        // 3 separable passes approximate a true Gaussian kernel cleanly in O(N)
+        for _ in 0..3 {
+            let cur = out.as_rgba_bytes();
+            // Horizontal pass -> tmp
+            for y in 0..dh {
+                let row = y * dw;
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                for dx in -(r as isize)..=(r as isize) {
+                    let sx = dx.clamp(0, (dw - 1) as isize) as usize;
+                    let off = (row + sx) * 4;
+                    sr += cur[off] as u32;
+                    sg += cur[off + 1] as u32;
+                    sb += cur[off + 2] as u32;
+                }
+                for x in 0..dw {
+                    let doff = (row + x) * 4;
+                    tmp[doff] = (sr / win) as u8;
+                    tmp[doff + 1] = (sg / win) as u8;
+                    tmp[doff + 2] = (sb / win) as u8;
+                    tmp[doff + 3] = 255;
+
+                    let sub_x = x.saturating_sub(r);
+                    let add_x = (x + r + 1).min(dw - 1);
+                    let sub_off = (row + sub_x) * 4;
+                    let add_off = (row + add_x) * 4;
+                    sr = sr + cur[add_off] as u32 - cur[sub_off] as u32;
+                    sg = sg + cur[add_off + 1] as u32 - cur[sub_off + 1] as u32;
+                    sb = sb + cur[add_off + 2] as u32 - cur[sub_off + 2] as u32;
+                }
+            }
+
+            // Vertical pass -> out
+            let cur_mut = out.as_rgba_bytes_mut();
+            for x in 0..dw {
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                for dy in -(r as isize)..=(r as isize) {
+                    let sy = dy.clamp(0, (dh - 1) as isize) as usize;
+                    let off = (sy * dw + x) * 4;
+                    sr += tmp[off] as u32;
+                    sg += tmp[off + 1] as u32;
+                    sb += tmp[off + 2] as u32;
+                }
+                for y in 0..dh {
+                    let doff = (y * dw + x) * 4;
+                    cur_mut[doff] = (sr / win) as u8;
+                    cur_mut[doff + 1] = (sg / win) as u8;
+                    cur_mut[doff + 2] = (sb / win) as u8;
+                    cur_mut[doff + 3] = 255;
+
+                    let sub_y = y.saturating_sub(r);
+                    let add_y = (y + r + 1).min(dh - 1);
+                    let sub_off = (sub_y * dw + x) * 4;
+                    let add_off = (add_y * dw + x) * 4;
+                    sr = sr + tmp[add_off] as u32 - tmp[sub_off] as u32;
+                    sg = sg + tmp[add_off + 1] as u32 - tmp[sub_off + 1] as u32;
+                    sb = sb + tmp[add_off + 2] as u32 - tmp[sub_off + 2] as u32;
+                }
+            }
+        }
+
+        Some(out)
+    }
+
+    /// Samples a normalized sub-rectangle `[u0..u1, v0..v1]` from a pre-blurred backdrop canvas
+    /// with bilinear interpolation, blends `tint` over it, and writes it into `self` with optional
+    /// rounded top corners (or all-around rounded corners when `round_bottom` is true).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_frosted_backdrop(
+        &mut self,
+        backdrop: &Canvas,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        tint: Color,
+        radius: f32,
+        round_bottom: bool,
+    ) {
+        let dw = self.width() as usize;
+        let dh = self.height() as usize;
+        let sw = backdrop.width() as usize;
+        let sh = backdrop.height() as usize;
+        if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+            return;
+        }
+        let src = backdrop.as_rgba_bytes();
+        let dst = self.as_rgba_bytes_mut();
+        let ta = (tint.a as f32) / 255.0;
+        let inv_ta = 1.0 - ta;
+        let tr = tint.r as f32 * ta;
+        let tg = tint.g as f32 * ta;
+        let tb = tint.b as f32 * ta;
+        let r_clamped = radius.max(0.0).min((dw.min(dh) as f32) * 0.5);
+
+        for y in 0..dh {
+            let fy = if dh > 1 { y as f32 / (dh - 1) as f32 } else { 0.0 };
+            let sv = (v0 + (v1 - v0) * fy).clamp(0.0, 1.0) * (sh.saturating_sub(1)) as f32;
+            let sy0 = (sv.floor() as usize).min(sh - 1);
+            let sy1 = (sy0 + 1).min(sh - 1);
+            let wy = sv - sy0 as f32;
+            let inv_wy = 1.0 - wy;
+
+            for x in 0..dw {
+                // Fast analytic corner alpha for crisp rounded edges
+                let mut cov = 1.0f32;
+                if r_clamped > 0.5 {
+                    let px = x as f32 + 0.5;
+                    let py = y as f32 + 0.5;
+                    let cx = if px < r_clamped {
+                        Some(r_clamped)
+                    } else if px > dw as f32 - r_clamped {
+                        Some(dw as f32 - r_clamped)
+                    } else {
+                        None
+                    };
+                    let cy = if py < r_clamped {
+                        Some(r_clamped)
+                    } else if round_bottom && py > dh as f32 - r_clamped {
+                        Some(dh as f32 - r_clamped)
+                    } else {
+                        None
+                    };
+                    if let (Some(cx), Some(cy)) = (cx, cy) {
+                        let dist = (px - cx).hypot(py - cy);
+                        if dist >= r_clamped + 0.5 {
+                            continue;
+                        } else if dist > r_clamped - 0.5 {
+                            cov = (r_clamped + 0.5 - dist).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+
+                let fx = if dw > 1 { x as f32 / (dw - 1) as f32 } else { 0.0 };
+                let su = (u0 + (u1 - u0) * fx).clamp(0.0, 1.0) * (sw.saturating_sub(1)) as f32;
+                let sx0 = (su.floor() as usize).min(sw - 1);
+                let sx1 = (sx0 + 1).min(sw - 1);
+                let wx = su - sx0 as f32;
+                let inv_wx = 1.0 - wx;
+
+                let o00 = (sy0 * sw + sx0) * 4;
+                let o10 = (sy0 * sw + sx1) * 4;
+                let o01 = (sy1 * sw + sx0) * 4;
+                let o11 = (sy1 * sw + sx1) * 4;
+
+                let w00 = inv_wx * inv_wy;
+                let w10 = wx * inv_wy;
+                let w01 = inv_wx * wy;
+                let w11 = wx * wy;
+
+                let br = src[o00] as f32 * w00
+                    + src[o10] as f32 * w10
+                    + src[o01] as f32 * w01
+                    + src[o11] as f32 * w11;
+                let bg = src[o00 + 1] as f32 * w00
+                    + src[o10 + 1] as f32 * w10
+                    + src[o01 + 1] as f32 * w01
+                    + src[o11 + 1] as f32 * w11;
+                let bb = src[o00 + 2] as f32 * w00
+                    + src[o10 + 2] as f32 * w10
+                    + src[o01 + 2] as f32 * w01
+                    + src[o11 + 2] as f32 * w11;
+
+                let fr = (tr + br * inv_ta).clamp(0.0, 255.0);
+                let fg = (tg + bg * inv_ta).clamp(0.0, 255.0);
+                let fb = (tb + bb * inv_ta).clamp(0.0, 255.0);
+
+                let doff = (y * dw + x) * 4;
+                dst[doff] = (fr * cov).round() as u8;
+                dst[doff + 1] = (fg * cov).round() as u8;
+                dst[doff + 2] = (fb * cov).round() as u8;
+                dst[doff + 3] = (255.0 * cov).round() as u8;
+            }
+        }
+    }
+
     /// Swizzle premultiplied RGBA -> premultiplied BGRA for Wayland `wl_shm::Format::Argb8888`.
     pub fn write_wl_shm_argb8888(&self, dst: &mut [u8]) {
         let src = self.pixmap.data();
@@ -904,5 +1132,26 @@ mod tests {
         // Center pixel (8,8) must be opaque white
         let center = (8 * 16 + 8) * 4;
         assert_eq!(&bytes[center..center + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn blur_downsampled_and_frosted_backdrop_smooth_gradient() {
+        let mut wp = Canvas::new(64, 64).unwrap();
+        wp.clear(Color::rgba(20, 40, 80, 255));
+        wp.fill_rect_fast(32, 0, 32, 64, Color::rgba(220, 120, 40, 255));
+        let blurred = wp.blur_downsampled(16).expect("blur_downsampled");
+        assert_eq!(blurred.width(), 16);
+        assert_eq!(blurred.height(), 16);
+        // Center seam should be smoothly blended between left & right colors
+        let mid = (8 * 16 + 8) * 4;
+        let b = blurred.as_rgba_bytes();
+        assert!(b[mid] > 40 && b[mid] < 200, "expected blurred red channel, got {}", b[mid]);
+
+        let mut bar = Canvas::new(32, 16).unwrap();
+        bar.clear(Color::TRANSPARENT);
+        bar.fill_frosted_backdrop(&blurred, 0.0, 0.0, 1.0, 1.0, Color::rgba(20, 24, 34, 180), 4.0, false);
+        assert_eq!(bar.as_rgba_bytes()[3], 0); // top-left corner clipped
+        let mid_bar = (8 * 32 + 16) * 4;
+        assert_eq!(bar.as_rgba_bytes()[mid_bar + 3], 255); // interior opaque frosted glass
     }
 }

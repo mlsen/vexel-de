@@ -683,17 +683,18 @@ pub fn run_drm_backend(
         }
 
         state.check_idle_lock();
+        let animating = state.prune_finished_animations();
         state.space.refresh();
         state.popups.cleanup();
 
         let _ = state.display_handle.flush_clients();
         // All inputs, DRM VBlanks, Wayland clients, IPC & udev wake calloop immediately (0ms).
-        // Use a longer idle sleep when no VBlank is in flight to eliminate idle CPU wakeups.
+        // Use a longer idle sleep when no VBlank or animation is in flight to eliminate idle CPU wakeups.
         let any_waiting_vblank = surfaces.iter().any(|s| s.waiting_vblank);
         let any_pending_frame = surfaces
             .iter()
             .any(|s| state.damage_generation != s.last_frame_sent_gen);
-        let sleep_ms = if any_waiting_vblank {
+        let sleep_ms = if animating || any_waiting_vblank {
             8
         } else if any_pending_frame {
             12

@@ -25,13 +25,15 @@ use smithay::{
             Display, DisplayHandle, Resource,
         },
     },
-    utils::{Logical, Point, Rectangle, Serial, Size},
+    utils::{IsAlive, Logical, Point, Rectangle, Serial, Size},
     wayland::{
         compositor::{with_states, CompositorClientState, CompositorState},
         cursor_shape::CursorShapeManagerState,
         fractional_scale::{with_fractional_scale, FractionalScaleManagerState},
+        idle_inhibit::IdleInhibitManagerState,
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
+        session_lock::{LockSurface, SessionLockManagerState},
         shell::{
             wlr_layer::{Layer, WlrLayerShellState},
             xdg::{
@@ -110,6 +112,21 @@ pub struct TitleCacheKey {
     pub pressed_btn: u8,
     pub theme_id: String,
     pub scale_milli: u32,
+    /// Quantized (x/16, y/16) position when Frosted Fluent backdrop blur is active, else (0, 0).
+    pub blur_pos_q: (i32, i32),
+}
+
+#[derive(Default)]
+pub struct ActiveSessionLock {
+    pub surfaces: HashMap<String, LockSurface>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WindowAnim {
+    pub start: Instant,
+    pub duration_ms: u32,
+    pub from_dx: f32,
+    pub from_dy: f32,
 }
 
 pub struct TitlebarTextCache {
@@ -182,6 +199,9 @@ pub struct VexelState {
     pub output_manager_state: OutputManagerState,
     #[allow(dead_code)]
     pub cursor_shape_manager_state: CursorShapeManagerState,
+    pub session_lock_state: SessionLockManagerState,
+    #[allow(dead_code)]
+    pub idle_inhibit_state: IdleInhibitManagerState,
     pub seat_state: SeatState<VexelState>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
@@ -205,6 +225,14 @@ pub struct VexelState {
     pub snap_split_ratio: HashMap<String, f32>,
     pub snap_divider_buf: SolidColorBuffer,
     pub snap_divider_hovered: Option<String>,
+    /// Active ext-session-lock-v1 lock (when Some, ONLY lock surfaces are rendered/focused!)
+    pub session_lock: Option<ActiveSessionLock>,
+    /// Surfaces holding a zwp-idle-inhibit-manager-v1 inhibitor (prevents idle auto-lock!)
+    pub idle_inhibitors: Vec<WlSurface>,
+    /// Active cubic ease-out micro-animations per window (respects theme.effects.animation_ms)
+    pub window_anims: HashMap<u32, WindowAnim>,
+    /// Active workspace-switch slide animation `(started, direction_sign)`
+    pub desktop_slide_anim: Option<(Instant, i8)>,
 
     pub config_path: Option<PathBuf>,
     pub config: VexelConfig,
@@ -222,6 +250,7 @@ pub struct VexelState {
     pub snap_preview_buffers: SnapPreviewBuffers,
     pub seam_buffers: Vec<SolidColorBuffer>,
     pub wallpaper_cache: HashMap<WallpaperCacheKey, MemoryRenderBuffer>,
+    pub blurred_wallpaper_cache: HashMap<WallpaperCacheKey, vexel_ui::Canvas>,
 
     /// Active Aero-Snap preview target `(output_name, zone)`.
     pub snap_preview: Option<(String, SnapZone)>,
@@ -269,6 +298,8 @@ impl VexelState {
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
+        let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
+        let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let desktop_count = config.desktops.clamp(1, 9);
@@ -294,6 +325,8 @@ impl VexelState {
             shm_state,
             output_manager_state,
             cursor_shape_manager_state,
+            session_lock_state,
+            idle_inhibit_state,
             seat_state,
             data_device_state,
             popups: PopupManager::default(),
@@ -311,6 +344,10 @@ impl VexelState {
             snap_split_ratio: HashMap::new(),
             snap_divider_buf: SolidColorBuffer::default(),
             snap_divider_hovered: None,
+            session_lock: None,
+            idle_inhibitors: Vec::new(),
+            window_anims: HashMap::new(),
+            desktop_slide_anim: None,
             config_path,
             config,
             themes_dir,
@@ -325,6 +362,7 @@ impl VexelState {
             snap_preview_buffers: SnapPreviewBuffers::default(),
             seam_buffers: Vec::new(),
             wallpaper_cache: HashMap::new(),
+            blurred_wallpaper_cache: HashMap::new(),
             snap_preview: None,
             last_titlebar_click: None,
             pressed_titlebar_btn: None,
@@ -522,6 +560,9 @@ impl VexelState {
     }
 
     pub fn is_screen_locked(&self) -> bool {
+        if self.session_lock.is_some() {
+            return true;
+        }
         self.outputs.iter().any(|out| {
             let map = layer_map_for_output(out);
             let locked = map.layers().any(|l| {
@@ -530,6 +571,72 @@ impl VexelState {
             });
             locked
         })
+    }
+
+    pub fn has_active_idle_inhibitor(&mut self) -> bool {
+        self.idle_inhibitors.retain(|s| s.alive());
+        !self.idle_inhibitors.is_empty()
+    }
+
+    pub fn trigger_window_anim(&mut self, window: &Window, from_dx: f32, from_dy: f32) {
+        let ms = self.theme.effects.animation_ms;
+        if ms == 0 {
+            return;
+        }
+        if let Some(key) = Self::window_key(window) {
+            self.window_anims.insert(
+                key,
+                WindowAnim {
+                    start: Instant::now(),
+                    duration_ms: ms.clamp(40, 400),
+                    from_dx,
+                    from_dy,
+                },
+            );
+        }
+    }
+
+    pub fn animation_offset_for(&self, window: &Window) -> Point<i32, Logical> {
+        let mut dx = 0.0f32;
+        let mut dy = 0.0f32;
+
+        if let Some(key) = Self::window_key(window) {
+            if let Some(anim) = self.window_anims.get(&key) {
+                let dur = anim.duration_ms.max(1) as f32;
+                let t = (anim.start.elapsed().as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0);
+                let inv = 1.0 - t;
+                let ease = inv * inv * inv; // cubic ease-out
+                dx += anim.from_dx * ease;
+                dy += anim.from_dy * ease;
+            }
+        }
+
+        if let Some((start, dir)) = self.desktop_slide_anim {
+            let dur = self.theme.effects.animation_ms.max(1) as f32;
+            let t = (start.elapsed().as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0);
+            let inv = 1.0 - t;
+            let ease = inv * inv * inv;
+            dx += (dir as f32) * 48.0 * ease;
+        }
+
+        Point::from((dx.round() as i32, dy.round() as i32))
+    }
+
+    pub fn prune_finished_animations(&mut self) -> bool {
+        let anim_ms = self.theme.effects.animation_ms;
+        if anim_ms == 0 {
+            self.window_anims.clear();
+            self.desktop_slide_anim = None;
+            return false;
+        }
+        self.window_anims
+            .retain(|_, a| a.start.elapsed().as_millis() < a.duration_ms as u128);
+        if let Some((start, _)) = self.desktop_slide_anim {
+            if start.elapsed().as_millis() >= anim_ms as u128 {
+                self.desktop_slide_anim = None;
+            }
+        }
+        !self.window_anims.is_empty() || self.desktop_slide_anim.is_some()
     }
 
     pub fn bg_clear_color(&self) -> [f32; 4] {
@@ -653,6 +760,15 @@ impl VexelState {
     }
 
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if let Some(ref lock) = self.session_lock {
+            if let Some(out) = self.output_at(pos) {
+                if let Some(lock_surf) = lock.surfaces.get(&out.name()) {
+                    let geo = self.output_geometry_or_default(Some(&out));
+                    return Some((lock_surf.wl_surface().clone(), geo.loc.to_f64()));
+                }
+            }
+            return None;
+        }
         if let Some(hit) = self.layer_surface_under(pos, &[Layer::Overlay, Layer::Top]) {
             return Some(hit);
         }
@@ -724,7 +840,11 @@ impl VexelState {
         if target == self.active_desktop {
             return;
         }
+        let dir = if target > self.active_desktop { 1i8 } else { -1i8 };
         self.active_desktop = target;
+        if self.theme.effects.animation_ms > 0 {
+            self.desktop_slide_anim = Some((Instant::now(), dir));
+        }
         self.snap_preview = None;
         self.alt_tab = None;
         self.alt_tab_cache = None;
@@ -1497,6 +1617,7 @@ impl VexelState {
             let _ = self.apply_single_output_scale(&name, out_scale);
         }
         self.wallpaper_cache.clear();
+        self.blurred_wallpaper_cache.clear();
         self.desktop_count = self.config.desktops.clamp(1, 9).max(self.active_desktop);
         self.notify_shell("reload_config");
         self.mark_dirty();
@@ -1511,7 +1632,7 @@ impl VexelState {
         let Some(secs) = self.config.idle_lock_secs.filter(|&s| s >= 15) else {
             return;
         };
-        if self.is_screen_locked() {
+        if self.is_screen_locked() || self.has_active_idle_inhibitor() {
             self.last_user_activity = Instant::now();
             return;
         }
@@ -1802,6 +1923,7 @@ impl VexelState {
         let loc = Point::from((area.loc.x + 48 + offset, area.loc.y + tb_h + 36 + offset));
 
         self.space.map_element(window.clone(), loc, true);
+        self.trigger_window_anim(&window, 0.0, 14.0);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         self.focus_window(&window, serial);
     }

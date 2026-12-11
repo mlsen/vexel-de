@@ -118,6 +118,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
     let mut alt_tab_commit = false;
     let mut alt_tab_cancel = false;
     let mut super_tap_fire = false;
+    let mut osd_cmd: Option<&'static str> = None;
 
     keyboard.input::<(), _>(state, keycode, key_state, serial, time, |state, modifiers, handle| {
         state.modifiers_logo = modifiers.logo;
@@ -168,6 +169,31 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
             }
 
             if key_state == KeyState::Pressed {
+                // Hardware media & brightness keys -> instant OSD pill in vexel-shell
+                match sym {
+                    keysyms::KEY_XF86AudioRaiseVolume => {
+                        osd_cmd = Some("osd vol_up");
+                        return FilterResult::Intercept(());
+                    }
+                    keysyms::KEY_XF86AudioLowerVolume => {
+                        osd_cmd = Some("osd vol_down");
+                        return FilterResult::Intercept(());
+                    }
+                    keysyms::KEY_XF86AudioMute => {
+                        osd_cmd = Some("osd vol_mute");
+                        return FilterResult::Intercept(());
+                    }
+                    keysyms::KEY_XF86MonBrightnessUp => {
+                        osd_cmd = Some("osd bright_up");
+                        return FilterResult::Intercept(());
+                    }
+                    keysyms::KEY_XF86MonBrightnessDown => {
+                        osd_cmd = Some("osd bright_down");
+                        return FilterResult::Intercept(());
+                    }
+                    _ => {}
+                }
+
                 // Start or step Alt+Tab / Super+Tab MRU window switcher
                 if (modifiers.alt || modifiers.logo)
                     && !modifiers.ctrl
@@ -214,7 +240,9 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
         FilterResult::Forward
     });
 
-    if alt_tab_cancel {
+    if let Some(cmd) = osd_cmd {
+        state.notify_shell(cmd);
+    } else if alt_tab_cancel {
         state.cancel_alt_tab();
     } else if alt_tab_commit {
         state.commit_alt_tab(serial);

@@ -1,8 +1,9 @@
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_fractional_scale,
-    delegate_layer_shell, delegate_output, delegate_seat, delegate_shm, delegate_viewporter,
-    delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_idle_inhibit, delegate_layer_shell, delegate_output, delegate_seat,
+    delegate_session_lock, delegate_shm, delegate_viewporter, delegate_xdg_decoration,
+    delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface as DesktopLayerSurface, PopupKind},
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
@@ -24,6 +25,7 @@ use smithay::{
             CompositorState,
         },
         fractional_scale::{with_fractional_scale, FractionalScaleHandler},
+        idle_inhibit::IdleInhibitHandler,
         output::OutputHandler,
         selection::{
             data_device::{
@@ -32,6 +34,7 @@ use smithay::{
             },
             SelectionHandler, SelectionSource, SelectionTarget,
         },
+        session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker},
         shell::{
             wlr_layer::{
                 KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface,
@@ -50,7 +53,7 @@ use tracing::{info, warn};
 use vexel_protocol::SnapZone;
 
 use crate::grabs::MoveSurfaceGrab;
-use crate::state::{ClientState, VexelState};
+use crate::state::{ActiveSessionLock, ClientState, VexelState};
 
 impl CompositorHandler for VexelState {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -469,6 +472,7 @@ impl XdgShellHandler for VexelState {
         self.window_meta.remove(&key);
         self.title_cache.remove(&key);
         self.chrome_cache.remove(&key);
+        self.window_anims.remove(&key);
         let window = self
             .space
             .elements()
@@ -527,12 +531,93 @@ impl XdgDecorationHandler for VexelState {
     }
 }
 
+impl SessionLockHandler for VexelState {
+    fn lock_state(&mut self) -> &mut SessionLockManagerState {
+        &mut self.session_lock_state
+    }
+
+    fn lock(&mut self, confirmation: SessionLocker) {
+        if self.session_lock.is_some() {
+            // Already locked; dropping confirmation sends `finished` to reject duplicate locker
+            return;
+        }
+        info!("activating ext-session-lock-v1 session lock");
+        self.session_lock = Some(ActiveSessionLock::default());
+        self.alt_tab = None;
+        self.alt_tab_cache = None;
+        self.snap_preview = None;
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        if let Some(kb) = self.seat.get_keyboard() {
+            kb.set_focus(self, None, serial);
+        }
+        confirmation.lock();
+        self.mark_dirty();
+    }
+
+    fn unlock(&mut self) {
+        info!("releasing ext-session-lock-v1 session lock");
+        self.session_lock = None;
+        let top = self
+            .space
+            .elements()
+            .rev()
+            .find(|w| self.window_is_visible(w))
+            .cloned();
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        if let Some(top) = top {
+            self.focus_window(&top, serial);
+        } else if let Some(kb) = self.seat.get_keyboard() {
+            kb.set_focus(self, None, serial);
+        }
+        self.mark_dirty();
+    }
+
+    fn new_surface(&mut self, surface: LockSurface, output: wl_output::WlOutput) {
+        let Some(out) = Output::from_resource(&output).or_else(|| self.primary_output()) else {
+            return;
+        };
+        let geo = self.output_geometry_or_default(Some(&out));
+        let scale_f64 = out.current_scale().fractional_scale();
+        with_states(surface.wl_surface(), |states| {
+            with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
+        });
+        surface.with_pending_state(|state| {
+            state.size = Some((geo.size.w.max(1) as u32, geo.size.h.max(1) as u32).into());
+        });
+        surface.send_configure();
+
+        let wl_surf = surface.wl_surface().clone();
+        if let Some(ref mut lock) = self.session_lock {
+            lock.surfaces.insert(out.name(), surface);
+        }
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        if let Some(kb) = self.seat.get_keyboard() {
+            kb.set_focus(self, Some(wl_surf), serial);
+        }
+        self.mark_dirty();
+    }
+}
+
+impl IdleInhibitHandler for VexelState {
+    fn inhibit(&mut self, surface: WlSurface) {
+        if !self.idle_inhibitors.iter().any(|s| s == &surface) {
+            self.idle_inhibitors.push(surface);
+        }
+    }
+
+    fn uninhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.retain(|s| s != &surface);
+    }
+}
+
 impl TabletSeatHandler for VexelState {}
 
 delegate_compositor!(VexelState);
 delegate_shm!(VexelState);
 delegate_seat!(VexelState);
 delegate_cursor_shape!(VexelState);
+delegate_session_lock!(VexelState);
+delegate_idle_inhibit!(VexelState);
 delegate_data_device!(VexelState);
 delegate_output!(VexelState);
 delegate_fractional_scale!(VexelState);
