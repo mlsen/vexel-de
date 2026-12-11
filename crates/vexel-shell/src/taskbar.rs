@@ -38,6 +38,7 @@ pub enum TaskbarHit {
     TaskBtn(u64),
     TelemetryBtn,
     TrayBtn(usize),
+    LayoutBtn,
     QuickSettingsBtn,
     ShowDesktop,
 }
@@ -62,6 +63,7 @@ pub struct TaskbarState {
     pub net_online: bool,
     pub dnd: bool,
     pub notification_count: usize,
+    pub kb_layout_short: String,
     pub show_telemetry: bool,
     pub hit_zones: Vec<(HitRect, TaskbarHit)>,
     pub render_scale: f32,
@@ -93,6 +95,7 @@ impl TaskbarState {
             net_online: true,
             dnd: false,
             notification_count: 0,
+            kb_layout_short: "DE".to_string(),
             show_telemetry,
             hit_zones: Vec::new(),
             render_scale: 2.0,
@@ -219,6 +222,42 @@ impl TaskbarState {
         let sep_r_x = clock_x - gap;
         canvas.fill_rect(sep_r_x as f32, (item_y + 4) as f32, 1.0, (item_h - 8).max(6) as f32, border);
 
+        // Keyboard layout pill (DE / US — click cycles XKB layout live!)
+        let kb_w = (32.0 * s).round() as i32;
+        let kb_rect = HitRect {
+            x: sep_r_x - gap - kb_w,
+            y: item_y,
+            w: kb_w,
+            h: item_h,
+        };
+        if self.hovered == Some(TaskbarHit::LayoutBtn) {
+            canvas.fill_rounded_rect(
+                kb_rect.x as f32,
+                kb_rect.y as f32,
+                kb_rect.w as f32,
+                kb_rect.h as f32,
+                radius,
+                hover_col,
+            );
+        }
+        text.draw_text(
+            canvas,
+            &self.kb_layout_short,
+            kb_rect.x,
+            kb_rect.y,
+            kb_rect.w,
+            kb_rect.h,
+            TextStyle {
+                font_family: Some(&mono_font),
+                monospace: true,
+                size: (small_size * 0.94).max(9.5),
+                bold: true,
+                color: text_pri,
+                align: TextAlign::Center,
+            },
+        );
+        self.hit_zones.push((kb_rect, TaskbarHit::LayoutBtn));
+
         // Quick Settings Cluster Pill (Audio · Network · DND / Notification Badge)
         let vol_lbl = if self.muted {
             "MUTE".to_string()
@@ -247,7 +286,7 @@ impl TaskbarState {
         let qs_txt_w = text.measure_width(&qs_txt, qs_style).ceil() as i32;
         let qs_w = (qs_txt_w + (18.0 * s).round() as i32 + badge_extra).max((88.0 * s).round() as i32);
         let qs_rect = HitRect {
-            x: sep_r_x - gap - qs_w,
+            x: kb_rect.x - gap - qs_w,
             y: item_y,
             w: qs_w,
             h: item_h,

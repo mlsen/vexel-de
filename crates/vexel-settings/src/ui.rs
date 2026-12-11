@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use vexel_protocol::{BindAction, OutputInfo, SnapZone, SystemStats, Theme, VexelConfig};
+use vexel_protocol::{BindAction, OutputInfo, SnapZone, SystemStats, Theme, VexelConfig, WindowRule};
 use vexel_ui::{render_theme_wallpaper, Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
@@ -12,6 +12,8 @@ pub const FOOTER_H: f32 = 44.0;
 pub enum SettingsPage {
     Appearance,
     Displays,
+    Input,
+    Desktop,
     Keybinds,
     AudioNet,
     System,
@@ -26,11 +28,12 @@ pub enum NewActionKind {
     CloseFocused,
     SnapLeft,
     SnapRight,
+    SwitchKeyboardLayout,
     Reload,
 }
 
 impl NewActionKind {
-    pub const ALL: [NewActionKind; 8] = [
+    pub const ALL: [NewActionKind; 9] = [
         Self::Spawn,
         Self::ToggleLauncher,
         Self::ToggleStartMenu,
@@ -38,6 +41,7 @@ impl NewActionKind {
         Self::CloseFocused,
         Self::SnapLeft,
         Self::SnapRight,
+        Self::SwitchKeyboardLayout,
         Self::Reload,
     ];
 
@@ -50,6 +54,7 @@ impl NewActionKind {
             Self::CloseFocused => "Fenster schließen",
             Self::SnapLeft => "Snap Links",
             Self::SnapRight => "Snap Rechts",
+            Self::SwitchKeyboardLayout => "Layout wechseln",
             Self::Reload => "Config Reload",
         }
     }
@@ -74,6 +79,19 @@ pub enum SettingsHit {
     SelectOutput(usize),
     SetOutputScale(u32), // 0 = Auto (remove override), else scale * 100
     RefreshOutputs,
+    // Input (XKB & libinput)
+    SetKbLayout(&'static str),
+    StepRepeatDelay(i32),
+    StepRepeatRate(i32),
+    ToggleTapToClick,
+    ToggleNaturalScroll,
+    ToggleFlatAccel,
+    StepAccelSpeed(i32), // hundredths (-100..=100)
+    // Desktop & Window Rules
+    ToggleFocusFollowsMouse,
+    SetDesktopCount(u8),
+    AddPresetRule(u8),
+    DeleteWindowRule(usize),
     // Keybinds
     StartCaptureNew,
     CycleNewActionKind,
@@ -247,6 +265,8 @@ impl SettingsRenderer {
         let nav_items = [
             (SettingsPage::Appearance, "TH", "Erscheinungsbild"),
             (SettingsPage::Displays, "DP", "Bildschirme"),
+            (SettingsPage::Input, "IN", "Eingabe & Maus"),
+            (SettingsPage::Desktop, "WM", "Fenster & Desktops"),
             (SettingsPage::Keybinds, "KB", "Tastenkürzel"),
             (SettingsPage::AudioNet, "AN", "Audio & Netzwerk"),
             (SettingsPage::System, "SY", "System & Über"),
@@ -394,6 +414,14 @@ impl SettingsRenderer {
             SettingsPage::Displays => self.render_displays(
                 canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
                 c_text, c_text_sec, c_muted, c_ok,
+            ),
+            SettingsPage::Input => self.render_input(
+                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
+                c_text, c_text_sec, c_muted,
+            ),
+            SettingsPage::Desktop => self.render_desktop(
+                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
+                c_text, c_text_sec, c_muted, c_err,
             ),
             SettingsPage::Keybinds => self.render_keybinds(
                 canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
@@ -2010,6 +2038,421 @@ impl SettingsRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_input(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        _h: f32,
+        st: &UiState<'_>,
+        c_surface: Color,
+        c_border: Color,
+        c_accent: Color,
+        c_accent_txt: Color,
+        c_text: Color,
+        c_text_sec: Color,
+        c_muted: Color,
+    ) {
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+
+        text.draw_text(
+            canvas,
+            "Eingabe & Maus",
+            x as i32,
+            y as i32,
+            w as i32,
+            (26.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 18.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        text.draw_text(
+            canvas,
+            "XKB-Tastaturlayouts, Wiederholrate und libinput-Optionen für Touchpad & Maus",
+            x as i32,
+            (y + 26.0 * s) as i32,
+            w as i32,
+            (18.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.5 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        // Card 1: Keyboard XKB
+        let kb_y = y + 54.0 * s;
+        let kb_h = 166.0 * s;
+        canvas.fill_rounded_rect(x, kb_y, w, kb_h, 8.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, kb_y, w, kb_h, 8.0 * s, 1.0, c_border);
+
+        let kb = &st.config.input.keyboard;
+        text.draw_text(
+            canvas,
+            &format!("Tastatur (XKB) — Aktiv: {}", kb.layout),
+            (x + 14.0 * s) as i32,
+            (kb_y + 12.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let layouts: &[(&str, &str)] = &[
+            ("de,us", "DE + US"),
+            ("de", "Deutsch (DE)"),
+            ("us", "English (US)"),
+            ("de,us,fr", "DE + US + FR"),
+        ];
+        let mut lx = x + 14.0 * s;
+        let ly = kb_y + 42.0 * s;
+        for &(val, lbl) in layouts {
+            let hit = SettingsHit::SetKbLayout(val);
+            let pw = 104.0 * s;
+            self.draw_pill_btn(
+                canvas, text, s, lx, ly, pw, 28.0 * s, lbl,
+                kb.layout == val, st.hovered == Some(&hit),
+                c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
+            );
+            lx += pw + 8.0 * s;
+        }
+
+        // Repeat delay & rate steppers
+        let row2_y = kb_y + 88.0 * s;
+        text.draw_text(
+            canvas,
+            &format!("Wiederhol-Verzögerung: {} ms", kb.repeat_delay),
+            (x + 14.0 * s) as i32,
+            row2_y as i32,
+            (230.0 * s) as i32,
+            (26.0 * s) as i32,
+            TextStyle {
+                font_family: mono_font,
+                monospace: true,
+                size: 11.5 * s,
+                color: c_text_sec,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let d_minus = SettingsHit::StepRepeatDelay(-50);
+        let d_plus = SettingsHit::StepRepeatDelay(50);
+        self.draw_pill_btn(
+            canvas, text, s, x + 252.0 * s, row2_y, 34.0 * s, 26.0 * s, "-",
+            false, st.hovered == Some(&d_minus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, d_minus,
+        );
+        self.draw_pill_btn(
+            canvas, text, s, x + 292.0 * s, row2_y, 34.0 * s, 26.0 * s, "+",
+            false, st.hovered == Some(&d_plus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, d_plus,
+        );
+
+        let row3_y = kb_y + 124.0 * s;
+        text.draw_text(
+            canvas,
+            &format!("Wiederhol-Rate: {} Zeichen/s", kb.repeat_rate),
+            (x + 14.0 * s) as i32,
+            row3_y as i32,
+            (230.0 * s) as i32,
+            (26.0 * s) as i32,
+            TextStyle {
+                font_family: mono_font,
+                monospace: true,
+                size: 11.5 * s,
+                color: c_text_sec,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let r_minus = SettingsHit::StepRepeatRate(-5);
+        let r_plus = SettingsHit::StepRepeatRate(5);
+        self.draw_pill_btn(
+            canvas, text, s, x + 252.0 * s, row3_y, 34.0 * s, 26.0 * s, "-",
+            false, st.hovered == Some(&r_minus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, r_minus,
+        );
+        self.draw_pill_btn(
+            canvas, text, s, x + 292.0 * s, row3_y, 34.0 * s, 26.0 * s, "+",
+            false, st.hovered == Some(&r_plus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, r_plus,
+        );
+
+        // Card 2: Pointer / Touchpad (libinput)
+        let ptr_y = kb_y + kb_h + 14.0 * s;
+        let ptr_h = 152.0 * s;
+        canvas.fill_rounded_rect(x, ptr_y, w, ptr_h, 8.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, ptr_y, w, ptr_h, 8.0 * s, 1.0, c_border);
+
+        let ptr = &st.config.input.pointer;
+        text.draw_text(
+            canvas,
+            "Maus & Touchpad (libinput)",
+            (x + 14.0 * s) as i32,
+            (ptr_y + 12.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let toggles: [(SettingsHit, &str, bool); 3] = [
+            (SettingsHit::ToggleTapToClick, if ptr.tap_to_click { "Tap-to-Click: Ein" } else { "Tap-to-Click: Aus" }, ptr.tap_to_click),
+            (SettingsHit::ToggleNaturalScroll, if ptr.natural_scroll { "Natural Scroll: Ein" } else { "Natural Scroll: Aus" }, ptr.natural_scroll),
+            (SettingsHit::ToggleFlatAccel, if ptr.flat_accel { "Profil: Flat (Raw)" } else { "Profil: Adaptive" }, ptr.flat_accel),
+        ];
+        let mut tx = x + 14.0 * s;
+        let ty = ptr_y + 44.0 * s;
+        for (hit, lbl, active) in toggles {
+            let pw = 148.0 * s;
+            self.draw_pill_btn(
+                canvas, text, s, tx, ty, pw, 30.0 * s, lbl,
+                active, st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
+            );
+            tx += pw + 8.0 * s;
+        }
+
+        let sp_y = ptr_y + 94.0 * s;
+        text.draw_text(
+            canvas,
+            &format!("Zeigergeschwindigkeit: {:+.2}", ptr.accel_speed),
+            (x + 14.0 * s) as i32,
+            sp_y as i32,
+            (230.0 * s) as i32,
+            (28.0 * s) as i32,
+            TextStyle {
+                font_family: mono_font,
+                monospace: true,
+                size: 11.5 * s,
+                color: c_text_sec,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let sp_minus = SettingsHit::StepAccelSpeed(-10);
+        let sp_zero = SettingsHit::StepAccelSpeed(0);
+        let sp_plus = SettingsHit::StepAccelSpeed(10);
+        self.draw_pill_btn(
+            canvas, text, s, x + 252.0 * s, sp_y, 36.0 * s, 28.0 * s, "-",
+            false, st.hovered == Some(&sp_minus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, sp_minus,
+        );
+        self.draw_pill_btn(
+            canvas, text, s, x + 294.0 * s, sp_y, 56.0 * s, 28.0 * s, "0.0",
+            ptr.accel_speed.abs() < 0.01, st.hovered == Some(&sp_zero), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, sp_zero,
+        );
+        self.draw_pill_btn(
+            canvas, text, s, x + 356.0 * s, sp_y, 36.0 * s, 28.0 * s, "+",
+            false, st.hovered == Some(&sp_plus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, sp_plus,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_desktop(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        _h: f32,
+        st: &UiState<'_>,
+        c_surface: Color,
+        c_border: Color,
+        c_accent: Color,
+        c_accent_txt: Color,
+        c_text: Color,
+        c_text_sec: Color,
+        c_muted: Color,
+        c_err: Color,
+    ) {
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+
+        text.draw_text(
+            canvas,
+            "Fenster & Virtuelle Desktops",
+            x as i32,
+            y as i32,
+            w as i32,
+            (26.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 18.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        text.draw_text(
+            canvas,
+            "Fokus-Verhalten, Arbeitsflächen-Anzahl und automatische Window-Rules (vexel.kdl)",
+            x as i32,
+            (y + 26.0 * s) as i32,
+            w as i32,
+            (18.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 11.5 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        // Card 1: Focus & Virtual Desktops
+        let c1_y = y + 54.0 * s;
+        let c1_h = 116.0 * s;
+        canvas.fill_rounded_rect(x, c1_y, w, c1_h, 8.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, c1_y, w, c1_h, 8.0 * s, 1.0, c_border);
+
+        let ffm_hit = SettingsHit::ToggleFocusFollowsMouse;
+        let ffm_lbl = if st.config.focus_follows_mouse {
+            "Focus-Follows-Mouse: Aktiv"
+        } else {
+            "Focus-Follows-Mouse: Aus (Click-to-Focus)"
+        };
+        self.draw_pill_btn(
+            canvas, text, s, x + 14.0 * s, c1_y + 14.0 * s, 270.0 * s, 30.0 * s, ffm_lbl,
+            st.config.focus_follows_mouse, st.hovered == Some(&ffm_hit),
+            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, ffm_hit,
+        );
+
+        text.draw_text(
+            canvas,
+            &format!("Virtuelle Desktops: {}", st.config.desktops),
+            (x + 14.0 * s) as i32,
+            (c1_y + 62.0 * s) as i32,
+            (170.0 * s) as i32,
+            (28.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 12.5 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let mut dx = x + 190.0 * s;
+        for &cnt in &[2u8, 4, 6, 8, 9] {
+            let hit = SettingsHit::SetDesktopCount(cnt);
+            let lbl = cnt.to_string();
+            self.draw_pill_btn(
+                canvas, text, s, dx, c1_y + 62.0 * s, 38.0 * s, 28.0 * s, &lbl,
+                st.config.desktops == cnt, st.hovered == Some(&hit),
+                c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, hit,
+            );
+            dx += 44.0 * s;
+        }
+
+        // Card 2: Window Rules
+        let c2_y = c1_y + c1_h + 14.0 * s;
+        let c2_h = 250.0 * s;
+        canvas.fill_rounded_rect(x, c2_y, w, c2_h, 8.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, c2_y, w, c2_h, 8.0 * s, 1.0, c_border);
+
+        text.draw_text(
+            canvas,
+            &format!("Window-Rules ({})", st.config.window_rules.len()),
+            (x + 14.0 * s) as i32,
+            (c2_y + 12.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let presets: [(u8, &str); 3] = [
+            (0, "+ pavucontrol (Center)"),
+            (1, "+ vexel-taskmgr (Desk 2)"),
+            (2, "+ vexel-clip (Sticky)"),
+        ];
+        let mut px = x + 14.0 * s;
+        let py = c2_y + 40.0 * s;
+        for (pid, lbl) in presets {
+            let hit = SettingsHit::AddPresetRule(pid);
+            let pw = 152.0 * s;
+            self.draw_pill_btn(
+                canvas, text, s, px, py, pw, 26.0 * s, lbl,
+                false, st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, hit,
+            );
+            px += pw + 8.0 * s;
+        }
+
+        let mut ry = c2_y + 78.0 * s;
+        if st.config.window_rules.is_empty() {
+            text.draw_text(
+                canvas,
+                "Noch keine Window-Rules konfiguriert — Preset anklicken oder in vexel.kdl eintragen.",
+                (x + 14.0 * s) as i32,
+                ry as i32,
+                (w - 28.0 * s) as i32,
+                (24.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.5 * s,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+        } else {
+            for (idx, rule) in st.config.window_rules.iter().take(5).enumerate() {
+                let summary = describe_window_rule(rule);
+                text.draw_text(
+                    canvas,
+                    &summary,
+                    (x + 16.0 * s) as i32,
+                    ry as i32,
+                    (w - 64.0 * s) as i32,
+                    (26.0 * s) as i32,
+                    TextStyle {
+                        font_family: mono_font,
+                        monospace: true,
+                        size: 11.0 * s,
+                        color: c_text_sec,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+                let del_hit = SettingsHit::DeleteWindowRule(idx);
+                self.draw_pill_btn(
+                    canvas, text, s, x + w - 42.0 * s, ry, 28.0 * s, 24.0 * s, "×",
+                    false, st.hovered == Some(&del_hit), c_surface, c_border, c_err, c_accent_txt, c_err, mono_font, del_hit,
+                );
+                ry += 30.0 * s;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_pill_btn(
         &mut self,
         canvas: &mut Canvas,
@@ -2088,6 +2531,32 @@ fn describe_action(action: &BindAction) -> String {
             }
         }
         BindAction::ToggleSticky => "Fenster auf allen Desktops (Sticky)".into(),
+        BindAction::SwitchKeyboardLayout => "Tastaturlayout wechseln (DE/US)".into(),
         BindAction::Reload => "Konfiguration & Theme neu laden".into(),
     }
+}
+
+fn describe_window_rule(rule: &WindowRule) -> String {
+    let target = rule
+        .app_id
+        .as_deref()
+        .or(rule.title.as_deref())
+        .unwrap_or("*");
+    let mut attrs: Vec<String> = Vec::new();
+    if rule.floating == Some(true) {
+        attrs.push("floating".into());
+    }
+    if rule.center == Some(true) {
+        attrs.push("center".into());
+    }
+    if let Some(d) = rule.desktop {
+        attrs.push(format!("desk={d}"));
+    }
+    if rule.sticky == Some(true) {
+        attrs.push("sticky".into());
+    }
+    if let (Some(w), Some(h)) = (rule.width, rule.height) {
+        attrs.push(format!("{w}x{h}"));
+    }
+    format!("{target} -> {}", attrs.join(", "))
 }

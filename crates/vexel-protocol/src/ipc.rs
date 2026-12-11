@@ -55,6 +55,13 @@ pub struct DesktopStateInfo {
     pub occupied: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardLayoutInfo {
+    pub layouts: Vec<String>,
+    pub active_index: usize,
+    pub active_short: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputInfo {
     pub name: String,
@@ -88,6 +95,8 @@ pub enum IpcMethod {
     SwitchDesktop { desktop: u8 },
     MoveWindowToDesktop { id: u64, desktop: u8 },
     ToggleWindowSticky { id: u64 },
+    GetKeyboardLayout,
+    SwitchKeyboardLayout,
     FocusWindow { id: u64 },
     MinimizeWindow { id: u64 },
     ToggleWindow { id: u64 },

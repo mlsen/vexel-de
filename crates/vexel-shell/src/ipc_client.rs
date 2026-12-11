@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{
-    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, SnapZone, SystemStats, Theme, WindowInfo,
+    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, SnapZone,
+    SystemStats, Theme, WindowInfo,
 };
 
 fn call_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
@@ -52,6 +53,16 @@ pub fn get_desktops() -> Option<DesktopStateInfo> {
 
 pub fn switch_desktop(desktop: u8) {
     let _ = call_ipc(IpcMethod::SwitchDesktop { desktop });
+}
+
+pub fn get_keyboard_layout() -> Option<KeyboardLayoutInfo> {
+    let val = call_ipc(IpcMethod::GetKeyboardLayout).ok()?;
+    serde_json::from_value(val).ok()
+}
+
+pub fn switch_keyboard_layout() -> Option<KeyboardLayoutInfo> {
+    let val = call_ipc(IpcMethod::SwitchKeyboardLayout).ok()?;
+    serde_json::from_value(val).ok()
 }
 
 #[allow(dead_code)]

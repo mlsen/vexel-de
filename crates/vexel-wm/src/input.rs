@@ -322,6 +322,9 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
                 state.toggle_window_sticky(&win);
             }
         }
+        BindAction::SwitchKeyboardLayout => {
+            state.switch_keyboard_layout();
+        }
         BindAction::Reload => {
             if let Err(err) = state.reload_config_and_theme() {
                 warn!(error = %err, "reload keybind failed");

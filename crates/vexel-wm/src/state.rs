@@ -12,12 +12,14 @@ use smithay::{
     backend::renderer::element::{memory::MemoryRenderBuffer, solid::SolidColorBuffer},
     desktop::{layer_map_for_output, PopupManager, Space, Window, WindowSurfaceType},
     input::{
+        keyboard::XkbConfig,
         pointer::{CursorIcon, CursorImageStatus},
         Seat, SeatState,
     },
     output::Output,
     reexports::{
         calloop::{LoopHandle, LoopSignal},
+        input::{AccelProfile, Device as LibinputDevice},
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason},
@@ -48,8 +50,8 @@ use smithay::{
 };
 use tracing::{info, warn};
 use vexel_protocol::{
-    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, SnapZone, SystemStats, Theme,
-    VexelConfig, WindowInfo,
+    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, PointerConfig,
+    SnapZone, SystemStats, Theme, VexelConfig, WindowInfo,
 };
 use vexel_ui::TextEngine;
 
@@ -224,6 +226,8 @@ pub struct VexelState {
     pub super_tap_pressed_at: Option<Instant>,
     /// Tracks currently pressed keycodes so nested window focus-loss can release stuck modifiers!
     pub pressed_keys: Vec<smithay::input::keyboard::Keycode>,
+    /// Tracked libinput devices (DRM/KMS session) so PointerConfig changes apply live.
+    pub libinput_devices: Vec<LibinputDevice>,
 
     /// Active virtual desktop (1..=desktop_count)
     pub active_desktop: u8,
@@ -318,8 +322,25 @@ impl VexelState {
         let desktop_count = config.desktops.clamp(1, 9);
 
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
-        seat.add_keyboard(Default::default(), 250, 25)
-            .expect("failed to initialize xkb keyboard");
+        let kb_cfg = &config.input.keyboard;
+        let xkb_cfg = XkbConfig {
+            rules: "",
+            model: "",
+            layout: kb_cfg.layout.as_str(),
+            variant: kb_cfg.variant.as_str(),
+            options: if kb_cfg.options.is_empty() {
+                None
+            } else {
+                Some(kb_cfg.options.clone())
+            },
+        };
+        let delay = kb_cfg.repeat_delay.clamp(100, 1000);
+        let rate = kb_cfg.repeat_rate.clamp(5, 100);
+        if seat.add_keyboard(xkb_cfg, delay, rate).is_err() {
+            warn!(layout = %kb_cfg.layout, "failed to compile configured XKB keymap, falling back to default");
+            seat.add_keyboard(XkbConfig::default(), delay, rate)
+                .expect("failed to initialize fallback xkb keyboard");
+        }
         seat.add_pointer();
 
         Self {
@@ -354,6 +375,7 @@ impl VexelState {
             super_tap_armed: false,
             super_tap_pressed_at: None,
             pressed_keys: Vec::new(),
+            libinput_devices: Vec::new(),
             active_desktop: 1,
             desktop_count,
             snap_split_ratio: HashMap::new(),
@@ -1616,6 +1638,118 @@ impl VexelState {
             });
     }
 
+    pub fn apply_pointer_config_to_device(cfg: &PointerConfig, device: &mut LibinputDevice) {
+        if device.config_tap_finger_count() > 0 {
+            let _ = device.config_tap_set_enabled(cfg.tap_to_click);
+        }
+        if device.config_scroll_has_natural_scroll() {
+            let _ = device.config_scroll_set_natural_scroll_enabled(cfg.natural_scroll);
+        }
+        if device.config_accel_is_available() {
+            let profile = if cfg.flat_accel {
+                AccelProfile::Flat
+            } else {
+                AccelProfile::Adaptive
+            };
+            let _ = device.config_accel_set_profile(profile);
+            let _ = device.config_accel_set_speed(cfg.accel_speed.clamp(-1.0, 1.0));
+        }
+    }
+
+    pub fn apply_input_config(&mut self) {
+        let kb_cfg = self.config.input.keyboard.clone();
+        let delay = kb_cfg.repeat_delay.clamp(100, 1000);
+        let rate = kb_cfg.repeat_rate.clamp(5, 100);
+        if let Some(kb) = self.seat.get_keyboard() {
+            let xkb_cfg = XkbConfig {
+                rules: "",
+                model: "",
+                layout: kb_cfg.layout.as_str(),
+                variant: kb_cfg.variant.as_str(),
+                options: if kb_cfg.options.is_empty() {
+                    None
+                } else {
+                    Some(kb_cfg.options.clone())
+                },
+            };
+            if let Err(err) = kb.set_xkb_config(self, xkb_cfg) {
+                warn!(layout = %kb_cfg.layout, error = ?err, "failed to apply XKB layout config");
+            }
+            kb.change_repeat_info(rate, delay);
+        }
+        let ptr_cfg = self.config.input.pointer.clone();
+        for dev in &mut self.libinput_devices {
+            Self::apply_pointer_config_to_device(&ptr_cfg, dev);
+        }
+        self.notify_shell("layout_changed");
+    }
+
+    pub fn keyboard_layout_info(&mut self) -> KeyboardLayoutInfo {
+        let configured: Vec<String> = self
+            .config
+            .input
+            .keyboard
+            .layout
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let (active_idx, xkb_names) = if let Some(kb) = self.seat.get_keyboard() {
+            kb.with_xkb_state(self, |ctx| {
+                let xkb = ctx.xkb().lock().unwrap();
+                let active = xkb.active_layout().0 as usize;
+                let names: Vec<String> = xkb
+                    .layouts()
+                    .map(|l| xkb.layout_name(l).to_string())
+                    .collect();
+                (active, names)
+            })
+        } else {
+            (0, Vec::new())
+        };
+
+        let layouts = if !configured.is_empty() {
+            configured
+        } else if !xkb_names.is_empty() {
+            xkb_names
+        } else {
+            vec!["us".to_string()]
+        };
+        let active_index = active_idx.min(layouts.len().saturating_sub(1));
+        let active_short = layouts
+            .get(active_index)
+            .map(|s| {
+                let code: String = s
+                    .chars()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .take(2)
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                if code.is_empty() { "US".to_string() } else { code }
+            })
+            .unwrap_or_else(|| "US".to_string());
+
+        KeyboardLayoutInfo {
+            layouts,
+            active_index,
+            active_short,
+        }
+    }
+
+    pub fn switch_keyboard_layout(&mut self) -> KeyboardLayoutInfo {
+        if let Some(kb) = self.seat.get_keyboard() {
+            kb.with_xkb_state(self, |mut ctx| {
+                ctx.cycle_next_layout();
+            });
+        }
+        let info = self.keyboard_layout_info();
+        info!(layout = %info.active_short, index = info.active_index, "switched XKB keyboard layout");
+        self.notify_shell("layout_changed");
+        self.mark_dirty();
+        info
+    }
+
     pub fn reload_config_and_theme(&mut self) -> Result<(), String> {
         // Prefer ~/.config/vexel/vexel.kdl if the user saved one via vexel-settings!
         if let Ok(home) = std::env::var("HOME") {
@@ -1652,6 +1786,7 @@ impl VexelState {
         self.wallpaper_cache.clear();
         self.blurred_wallpaper_cache.clear();
         self.desktop_count = self.config.desktops.clamp(1, 9).max(self.active_desktop);
+        self.apply_input_config();
         self.notify_shell("reload_config");
         self.mark_dirty();
         Ok(())
@@ -1721,6 +1856,7 @@ impl VexelState {
                 | IpcMethod::ListWindows
                 | IpcMethod::ListOutputs
                 | IpcMethod::GetDesktops
+                | IpcMethod::GetKeyboardLayout
         ) {
             self.mark_dirty();
         }
@@ -1774,6 +1910,14 @@ impl VexelState {
                 } else {
                     IpcResponse::err(req.id, -32004, format!("window {id} not found"))
                 }
+            }
+            IpcMethod::GetKeyboardLayout => {
+                let info = self.keyboard_layout_info();
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
+            IpcMethod::SwitchKeyboardLayout => {
+                let info = self.switch_keyboard_layout();
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
             }
             IpcMethod::FocusWindow { id } => {
                 if let Some(win) = self.find_window_by_id(id) {

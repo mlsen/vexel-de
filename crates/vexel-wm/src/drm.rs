@@ -16,6 +16,7 @@ use smithay::{
             DrmDevice, DrmDeviceFd, DrmEvent, DrmNode,
         },
         egl::{EGLContext, EGLDisplay},
+        input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             element::{solid::SolidColorRenderElement, Id, Kind},
@@ -254,7 +255,17 @@ pub fn run_drm_backend(
 
     let loop_handle = event_loop.handle();
     loop_handle
-        .insert_source(libinput_backend, |event, _, state| {
+        .insert_source(libinput_backend, |mut event, _, state| {
+            match &mut event {
+                InputEvent::DeviceAdded { device } => {
+                    VexelState::apply_pointer_config_to_device(&state.config.input.pointer, device);
+                    state.libinput_devices.push(device.clone());
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    state.libinput_devices.retain(|d| d != device);
+                }
+                _ => {}
+            }
             process_input_event(state, event);
         })
         .map_err(|e| format!("failed to register libinput source: {e}"))?;

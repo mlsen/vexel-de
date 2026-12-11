@@ -40,6 +40,11 @@ enum Command {
         #[command(subcommand)]
         action: DesktopAction,
     },
+    /// Inspect or cycle active XKB keyboard layout
+    Layout {
+        #[command(subcommand)]
+        action: LayoutAction,
+    },
     /// Send a desktop notification toast directly to vexel-shell
     Notify {
         /// Notification title / summary
@@ -98,6 +103,14 @@ enum DesktopAction {
     Move { id: u64, desktop: u8 },
     /// Toggle sticky ("on all desktops") for a window by ID
     Sticky { id: u64 },
+}
+
+#[derive(Debug, Subcommand)]
+enum LayoutAction {
+    /// Print active XKB keyboard layout info as JSON
+    Get,
+    /// Cycle to the next configured XKB keyboard layout
+    Switch,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -239,6 +252,10 @@ fn main() {
             DesktopAction::Switch { desktop } => IpcMethod::SwitchDesktop { desktop },
             DesktopAction::Move { id, desktop } => IpcMethod::MoveWindowToDesktop { id, desktop },
             DesktopAction::Sticky { id } => IpcMethod::ToggleWindowSticky { id },
+        },
+        Command::Layout { action } => match action {
+            LayoutAction::Get => IpcMethod::GetKeyboardLayout,
+            LayoutAction::Switch => IpcMethod::SwitchKeyboardLayout,
         },
         Command::Notify { .. } | Command::QuickSettings => unreachable!(),
     };

@@ -40,7 +40,81 @@ pub enum BindAction {
     MoveWindowToDesktop(u8),
     SwitchDesktopDelta(i8),
     ToggleSticky,
+    SwitchKeyboardLayout,
     Reload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardConfig {
+    #[serde(default = "default_kb_layout")]
+    pub layout: String,
+    #[serde(default)]
+    pub variant: String,
+    #[serde(default)]
+    pub options: String,
+    #[serde(default = "default_repeat_delay")]
+    pub repeat_delay: i32,
+    #[serde(default = "default_repeat_rate")]
+    pub repeat_rate: i32,
+}
+
+fn default_kb_layout() -> String {
+    "de,us".to_string()
+}
+
+fn default_repeat_delay() -> i32 {
+    250
+}
+
+fn default_repeat_rate() -> i32 {
+    25
+}
+
+impl Default for KeyboardConfig {
+    fn default() -> Self {
+        Self {
+            layout: default_kb_layout(),
+            variant: String::new(),
+            options: String::new(),
+            repeat_delay: default_repeat_delay(),
+            repeat_rate: default_repeat_rate(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PointerConfig {
+    #[serde(default = "default_tap_to_click")]
+    pub tap_to_click: bool,
+    #[serde(default)]
+    pub natural_scroll: bool,
+    #[serde(default)]
+    pub accel_speed: f64,
+    #[serde(default)]
+    pub flat_accel: bool,
+}
+
+fn default_tap_to_click() -> bool {
+    true
+}
+
+impl Default for PointerConfig {
+    fn default() -> Self {
+        Self {
+            tap_to_click: default_tap_to_click(),
+            natural_scroll: false,
+            accel_speed: 0.0,
+            flat_accel: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InputConfig {
+    #[serde(default)]
+    pub keyboard: KeyboardConfig,
+    #[serde(default)]
+    pub pointer: PointerConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +199,8 @@ pub struct VexelConfig {
     pub focus_follows_mouse: bool,
     #[serde(default)]
     pub window_rules: Vec<WindowRule>,
+    #[serde(default)]
+    pub input: InputConfig,
     pub keybinds: Vec<Keybind>,
 }
 
@@ -144,6 +220,7 @@ impl Default for VexelConfig {
             desktops: default_desktop_count(),
             focus_follows_mouse: false,
             window_rules: Vec::new(),
+            input: InputConfig::default(),
             keybinds: vec![
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
@@ -336,6 +413,11 @@ impl Default for VexelConfig {
                     action: BindAction::ToggleSticky,
                 },
                 Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "k".into(),
+                    action: BindAction::SwitchKeyboardLayout,
+                },
+                Keybind {
                     mods: Modifiers { super_key: true, shift: true, ..Default::default() },
                     key: "r".into(),
                     action: BindAction::Reload,
@@ -469,6 +551,47 @@ impl VexelConfig {
                     }
                 }
                 cfg.window_rules = rules;
+            }
+        }
+
+        if let Some(input_node) = doc.get("input") {
+            if let Some(children) = input_node.children() {
+                if let Some(kb) = children.get("keyboard").and_then(|n| n.children()) {
+                    if let Some(v) = kb.get("layout").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()) {
+                        let trimmed = v.trim();
+                        if !trimmed.is_empty() {
+                            cfg.input.keyboard.layout = trimmed.to_string();
+                        }
+                    }
+                    if let Some(v) = kb.get("variant").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()) {
+                        cfg.input.keyboard.variant = v.trim().to_string();
+                    }
+                    if let Some(v) = kb.get("options").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()) {
+                        cfg.input.keyboard.options = v.trim().to_string();
+                    }
+                    if let Some(v) = kb.get("repeat-delay").and_then(|n| n.entries().first()).and_then(|e| e.value().as_i64()) {
+                        cfg.input.keyboard.repeat_delay = (v as i32).clamp(100, 1000);
+                    }
+                    if let Some(v) = kb.get("repeat-rate").and_then(|n| n.entries().first()).and_then(|e| e.value().as_i64()) {
+                        cfg.input.keyboard.repeat_rate = (v as i32).clamp(5, 100);
+                    }
+                }
+                if let Some(ptr) = children.get("pointer").and_then(|n| n.children()) {
+                    if let Some(b) = ptr.get("tap-to-click").and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) {
+                        cfg.input.pointer.tap_to_click = b;
+                    }
+                    if let Some(b) = ptr.get("natural-scroll").and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) {
+                        cfg.input.pointer.natural_scroll = b;
+                    }
+                    if let Some(b) = ptr.get("flat-accel").and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) {
+                        cfg.input.pointer.flat_accel = b;
+                    }
+                    if let Some(v) = ptr.get("accel-speed").and_then(|n| n.entries().first()).map(|e| e.value()) {
+                        if let Some(s) = v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)) {
+                            cfg.input.pointer.accel_speed = s.clamp(-1.0, 1.0);
+                        }
+                    }
+                }
             }
         }
 
@@ -618,6 +741,34 @@ impl VexelConfig {
             out.push_str("}\n\n");
         }
 
+        if self.input != InputConfig::default() {
+            out.push_str("input {\n");
+            let kb = &self.input.keyboard;
+            if kb != &KeyboardConfig::default() {
+                out.push_str("    keyboard {\n");
+                out.push_str(&format!("        layout \"{}\"\n", escape_kdl_str(&kb.layout)));
+                if !kb.variant.is_empty() {
+                    out.push_str(&format!("        variant \"{}\"\n", escape_kdl_str(&kb.variant)));
+                }
+                if !kb.options.is_empty() {
+                    out.push_str(&format!("        options \"{}\"\n", escape_kdl_str(&kb.options)));
+                }
+                out.push_str(&format!("        repeat-delay {}\n", kb.repeat_delay.clamp(100, 1000)));
+                out.push_str(&format!("        repeat-rate {}\n", kb.repeat_rate.clamp(5, 100)));
+                out.push_str("    }\n");
+            }
+            let ptr = &self.input.pointer;
+            if ptr != &PointerConfig::default() {
+                out.push_str("    pointer {\n");
+                out.push_str(&format!("        tap-to-click {}\n", ptr.tap_to_click));
+                out.push_str(&format!("        natural-scroll {}\n", ptr.natural_scroll));
+                out.push_str(&format!("        accel-speed {:.2}\n", ptr.accel_speed.clamp(-1.0, 1.0)));
+                out.push_str(&format!("        flat-accel {}\n", ptr.flat_accel));
+                out.push_str("    }\n");
+            }
+            out.push_str("}\n\n");
+        }
+
         if !self.output_scales.is_empty() {
             out.push_str("outputs {\n");
             let mut entries: Vec<(&String, &f32)> = self.output_scales.iter().collect();
@@ -705,6 +856,7 @@ fn format_action_kdl(action: &BindAction) -> String {
             }
         }
         BindAction::ToggleSticky => "toggle-sticky".to_string(),
+        BindAction::SwitchKeyboardLayout => "switch-layout".to_string(),
         BindAction::Reload => "reload".to_string(),
     }
 }
@@ -780,6 +932,7 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
         "desktop-next" => Ok(BindAction::SwitchDesktopDelta(1)),
         "desktop-prev" => Ok(BindAction::SwitchDesktopDelta(-1)),
         "toggle-sticky" => Ok(BindAction::ToggleSticky),
+        "switch-layout" => Ok(BindAction::SwitchKeyboardLayout),
         "reload" => Ok(BindAction::Reload),
         other => Err(ConfigError::Invalid(format!("unknown bind action \"{other}\""))),
     }
@@ -826,6 +979,16 @@ mod tests {
             ssd: Some(true),
         });
 
+        cfg.input.keyboard.layout = "de,us,fr".into();
+        cfg.input.keyboard.variant = "nodeadkeys,,".into();
+        cfg.input.keyboard.options = "caps:escape".into();
+        cfg.input.keyboard.repeat_delay = 200;
+        cfg.input.keyboard.repeat_rate = 35;
+        cfg.input.pointer.tap_to_click = false;
+        cfg.input.pointer.natural_scroll = true;
+        cfg.input.pointer.accel_speed = 0.35;
+        cfg.input.pointer.flat_accel = true;
+
         let kdl = cfg.to_kdl_string();
         let parsed = VexelConfig::from_kdl_str(&kdl).expect("serialized KDL must re-parse");
         assert_eq!(parsed.theme, "frosted-fluent");
@@ -838,6 +1001,11 @@ mod tests {
         assert_eq!(parsed.desktops, 6);
         assert!(parsed.focus_follows_mouse);
         assert_eq!(parsed.window_rules, cfg.window_rules);
+        assert_eq!(parsed.input.keyboard, cfg.input.keyboard);
+        assert!(!parsed.input.pointer.tap_to_click);
+        assert!(parsed.input.pointer.natural_scroll);
+        assert!(parsed.input.pointer.flat_accel);
+        assert!((parsed.input.pointer.accel_speed - 0.35).abs() < 0.01);
         assert!(parsed.window_rules[0].matches("org.pulseaudio.pavucontrol", "Volume"));
         assert!(!parsed.window_rules[0].matches("firefox", "Volume"));
         assert_eq!(parsed.keybinds.len(), cfg.keybinds.len());

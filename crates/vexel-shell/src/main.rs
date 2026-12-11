@@ -160,6 +160,7 @@ struct ShellApp {
     shell_pss_kib: u64,
     clock_time: String,
     clock_date: String,
+    kb_layout_short: String,
 
     /// On-Demand Quick Launcher or Start Menu Overlay
     overlay: Option<ActiveOverlay>,
@@ -235,6 +236,7 @@ impl ShellApp {
         );
         tb.wm_pss_kib = self.wm_pss_kib;
         tb.shell_pss_kib = self.shell_pss_kib;
+        tb.kb_layout_short = self.kb_layout_short.clone();
         tb.volume_pct = self.system_status.volume_pct;
         tb.muted = self.system_status.muted;
         tb.net_online = self.system_status.net_kind != NetKind::Offline;
@@ -986,6 +988,18 @@ impl ShellApp {
         }
         if changed {
             self.apply_window_filters();
+        }
+    }
+
+    fn sync_kb_layout_from_wm(&mut self) {
+        if let Some(info) = ipc_client::get_keyboard_layout() {
+            if info.active_short != self.kb_layout_short {
+                self.kb_layout_short = info.active_short.clone();
+                for bar in &mut self.bars {
+                    bar.taskbar.kb_layout_short = info.active_short.clone();
+                    bar.dirty = true;
+                }
+            }
         }
     }
 
@@ -2525,6 +2539,15 @@ impl PointerHandler for ShellApp {
                                 self.close_popup_menu();
                                 ipc_client::spawn("vexel-taskmgr --tab vexel");
                             }
+                            (Some(TaskbarHit::LayoutBtn), BTN_LEFT) => {
+                                if let Some(info) = ipc_client::switch_keyboard_layout() {
+                                    self.kb_layout_short = info.active_short.clone();
+                                    for bar in &mut self.bars {
+                                        bar.taskbar.kb_layout_short = info.active_short.clone();
+                                        bar.dirty = true;
+                                    }
+                                }
+                            }
                             (Some(TaskbarHit::QuickSettingsBtn), BTN_LEFT) => {
                                 self.close_popup_menu();
                                 self.open_or_toggle_quick_settings(Some(&bar_out), qh);
@@ -2617,7 +2640,10 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                     } else if trimmed == "reload_config" {
                         app.reload_pinned_apps();
                         app.sync_theme_from_wm();
+                        app.sync_kb_layout_from_wm();
                         app.last_theme_poll = Instant::now();
+                    } else if trimmed == "layout_changed" {
+                        app.sync_kb_layout_from_wm();
                     } else if trimmed == "theme_changed" {
                         app.sync_theme_from_wm();
                         app.last_theme_poll = Instant::now();
@@ -2704,6 +2730,9 @@ fn main() {
         shell_pss_kib: 0,
         clock_time,
         clock_date,
+        kb_layout_short: ipc_client::get_keyboard_layout()
+            .map(|l| l.active_short)
+            .unwrap_or_else(|| "DE".to_string()),
         overlay: None,
         quick_settings: None,
         toast_stack: None,

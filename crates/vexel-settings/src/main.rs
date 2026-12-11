@@ -30,7 +30,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::{
     BindAction, Keybind, Modifiers as VexelMods, OutputInfo, SnapZone, SystemStats, Theme,
-    VexelConfig,
+    VexelConfig, WindowRule,
 };
 use vexel_ui::{Canvas, KeyRepeater, TextEngine};
 use wayland_client::{
@@ -60,6 +60,8 @@ fn parse_initial_page() -> SettingsPage {
         if let Some(v) = val {
             return match v.to_ascii_lowercase().as_str() {
                 "displays" | "display" | "monitors" => SettingsPage::Displays,
+                "input" | "keyboard" | "mouse" => SettingsPage::Input,
+                "desktop" | "windows" | "rules" => SettingsPage::Desktop,
                 "keybinds" | "keys" | "shortcuts" => SettingsPage::Keybinds,
                 "audio" | "network" | "sound" => SettingsPage::AudioNet,
                 "system" | "about" => SettingsPage::System,
@@ -308,6 +310,7 @@ impl SettingsApp {
                     NewActionKind::CloseFocused => BindAction::CloseFocused,
                     NewActionKind::SnapLeft => BindAction::Snap(SnapZone::Left),
                     NewActionKind::SnapRight => BindAction::Snap(SnapZone::Right),
+                    NewActionKind::SwitchKeyboardLayout => BindAction::SwitchKeyboardLayout,
                     NewActionKind::Reload => BindAction::Reload,
                 };
                 let kb = Keybind {
@@ -385,6 +388,85 @@ impl SettingsApp {
                     self.set_status("Auto-Lock deaktiviert");
                 } else {
                     self.set_status(format!("Auto-Lock nach {} Min aktiv", secs / 60));
+                }
+            }
+            SettingsHit::SetKbLayout(layout) => {
+                self.config.input.keyboard.layout = layout.to_string();
+                self.save_and_apply();
+                self.set_status(format!("XKB-Layout auf '{layout}' umgestellt"));
+            }
+            SettingsHit::StepRepeatDelay(delta) => {
+                let next = (self.config.input.keyboard.repeat_delay + delta).clamp(100, 1000);
+                self.config.input.keyboard.repeat_delay = next;
+                self.save_and_apply();
+            }
+            SettingsHit::StepRepeatRate(delta) => {
+                let next = (self.config.input.keyboard.repeat_rate + delta).clamp(5, 100);
+                self.config.input.keyboard.repeat_rate = next;
+                self.save_and_apply();
+            }
+            SettingsHit::ToggleTapToClick => {
+                self.config.input.pointer.tap_to_click = !self.config.input.pointer.tap_to_click;
+                self.save_and_apply();
+            }
+            SettingsHit::ToggleNaturalScroll => {
+                self.config.input.pointer.natural_scroll = !self.config.input.pointer.natural_scroll;
+                self.save_and_apply();
+            }
+            SettingsHit::ToggleFlatAccel => {
+                self.config.input.pointer.flat_accel = !self.config.input.pointer.flat_accel;
+                self.save_and_apply();
+            }
+            SettingsHit::StepAccelSpeed(delta_hundredths) => {
+                if delta_hundredths == 0 {
+                    self.config.input.pointer.accel_speed = 0.0;
+                } else {
+                    let next = ((self.config.input.pointer.accel_speed * 100.0).round() as i32
+                        + delta_hundredths)
+                        .clamp(-100, 100) as f64
+                        / 100.0;
+                    self.config.input.pointer.accel_speed = next;
+                }
+                self.save_and_apply();
+            }
+            SettingsHit::ToggleFocusFollowsMouse => {
+                self.config.focus_follows_mouse = !self.config.focus_follows_mouse;
+                self.save_and_apply();
+            }
+            SettingsHit::SetDesktopCount(cnt) => {
+                self.config.desktops = cnt.clamp(1, 9);
+                self.save_and_apply();
+            }
+            SettingsHit::AddPresetRule(pid) => {
+                let rule = match pid {
+                    0 => WindowRule {
+                        app_id: Some("pavucontrol".into()),
+                        floating: Some(true),
+                        center: Some(true),
+                        width: Some(820),
+                        height: Some(540),
+                        ..Default::default()
+                    },
+                    1 => WindowRule {
+                        app_id: Some("vexel-taskmgr".into()),
+                        desktop: Some(2),
+                        ..Default::default()
+                    },
+                    _ => WindowRule {
+                        app_id: Some("vexel-clip".into()),
+                        floating: Some(true),
+                        center: Some(true),
+                        sticky: Some(true),
+                        ..Default::default()
+                    },
+                };
+                self.config.window_rules.push(rule);
+                self.save_and_apply();
+            }
+            SettingsHit::DeleteWindowRule(idx) => {
+                if idx < self.config.window_rules.len() {
+                    self.config.window_rules.remove(idx);
+                    self.save_and_apply();
                 }
             }
             SettingsHit::ReloadWm => match ipc_reload() {
