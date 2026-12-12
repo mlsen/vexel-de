@@ -120,6 +120,12 @@ in
       description = "Install brightnessctl and backlight udev rules for laptop display brightness keys and Quick Settings slider.";
     };
 
+    enableAutoMount = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Enable udiskie user service to automatically mount removable USB drives with desktop notification toasts.";
+    };
+
     enableThemeSyncTools = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -151,6 +157,8 @@ in
       cfg.package
       pkgs.wl-clipboard
       pkgs.libnotify
+      pkgs.playerctl
+      pkgs.xdg-user-dirs
     ] ++ lib.optionals cfg.enableXWayland [
       pkgs.xwayland-satellite
     ] ++ lib.optionals cfg.enablePortals [
@@ -161,6 +169,8 @@ in
       pkgs.samba
     ] ++ lib.optionals cfg.enableBacklight [
       pkgs.brightnessctl
+    ] ++ lib.optionals cfg.enableAutoMount [
+      pkgs.udiskie
     ] ++ lib.optionals cfg.enableThemeSyncTools [
       pkgs.glib
       pkgs.dconf
@@ -172,6 +182,10 @@ in
         schemeVariants = [ "catppuccin" ];
         colorVariants = [ "purple" ];
       })
+      pkgs.bibata-cursors
+      pkgs.catppuccin-cursors.mochaDark
+      pkgs.catppuccin-cursors.mochaMauve
+      pkgs.catppuccin-cursors.latteDark
       pkgs.adwaita-icon-theme
       pkgs.papirus-icon-theme
       pkgs.hicolor-icon-theme
@@ -237,6 +251,45 @@ in
 
     services.gvfs.enable = lib.mkIf cfg.enableNetworkShares true;
     services.udisks2.enable = lib.mkDefault true;
+
+    # Ensure standard XDG user directories (~/Downloads, ~/Documents, ~/Pictures, ...) exist on first login
+    systemd.user.services.vexel-xdg-user-dirs = {
+      description = "Update XDG user directories for VEXEL DE";
+      wantedBy = [ "default.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.xdg-user-dirs}/bin/xdg-user-dirs-update";
+      };
+    };
+
+    # Headless removable-media auto-mounter with native VEXEL D-Bus notification toasts
+    systemd.user.services.vexel-udiskie = lib.mkIf cfg.enableAutoMount {
+      description = "VEXEL DE removable media auto-mounter (udiskie)";
+      wantedBy = [ "default.target" ];
+      after = [ "dbus.service" ];
+      serviceConfig = {
+        ExecStart = "${pkgs.udiskie}/bin/udiskie --no-tray --notify --automount";
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
+
+    # Sensible default MIME associations for VEXEL first-party apps (overridable by user configs)
+    xdg.mime = {
+      enable = true;
+      defaultApplications = lib.mapAttrs (_: lib.mkDefault) {
+        "inode/directory" = "vexel-files.desktop";
+        "image/png" = "vexel-view.desktop";
+        "image/jpeg" = "vexel-view.desktop";
+        "image/webp" = "vexel-view.desktop";
+        "image/gif" = "vexel-view.desktop";
+        "image/bmp" = "vexel-view.desktop";
+        "image/svg+xml" = "vexel-view.desktop";
+        "text/plain" = "vexel-edit.desktop";
+        "text/markdown" = "vexel-edit.desktop";
+        "application/json" = "vexel-edit.desktop";
+      };
+    };
 
     # Bare-metal friendly lid/power defaults (avoid accidental instant poweroff or docked lid-suspend)
     services.logind.settings.Login = {
@@ -325,7 +378,7 @@ in
       NIXOS_OZONE_WL = "1";
       MOZ_ENABLE_WAYLAND = "1";
       QT_QPA_PLATFORM = "wayland;xcb";
-      XCURSOR_THEME = lib.mkDefault "Adwaita";
+      XCURSOR_THEME = lib.mkDefault "Bibata-Modern-Classic";
       XCURSOR_SIZE = lib.mkDefault "24";
     } // lib.optionalAttrs cfg.enableThemeSyncTools {
       QT_QPA_PLATFORMTHEME = lib.mkDefault "qt6ct";
