@@ -16,6 +16,9 @@ pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
     if sys.brightness_pct.is_some() {
         h += scale_logical_u32(56);
     }
+    if sys.media.is_some() {
+        h += scale_logical_u32(60);
+    }
     // Keep Quick Settings comfortably inside a 1080p@150% (720px logical) screen above taskbar!
     h.min(648)
 }
@@ -29,6 +32,9 @@ pub enum QuickSettingsHit {
     ToggleDnd,
     ToggleNightLight,
     ToggleBluetooth,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
     VolumeSlider,
     BrightnessSlider,
     SetScale(u32), // scale * 100 (e.g. 125 -> 1.25)
@@ -679,6 +685,149 @@ impl QuickSettingsState {
             self.brightness_slider_rect = Some(br_rect);
             self.hit_zones.push((br_rect, QuickSettingsHit::BrightnessSlider));
             y += slider_hit_h + (12.0 * s).round() as i32;
+        }
+
+        // 3c. Optional MPRIS "Now Playing" Mini-Widget (only shown when a media player is active)
+        if let Some(ref media) = sys.media {
+            let media_h = (50.0 * s).round() as i32;
+            let mcard = HitRect {
+                x: pad,
+                y,
+                w: inner_w,
+                h: media_h,
+            };
+            canvas.fill_rounded_rect(
+                mcard.x as f32,
+                mcard.y as f32,
+                mcard.w as f32,
+                mcard.h as f32,
+                tile_r,
+                card,
+            );
+            canvas.stroke_rounded_rect(
+                mcard.x as f32,
+                mcard.y as f32,
+                mcard.w as f32,
+                mcard.h as f32,
+                tile_r,
+                (1.0 * s).max(1.0),
+                if media.playing { accent.with_alpha(130) } else { border },
+            );
+
+            let btn_s = (28.0 * s).round() as i32;
+            let btn_gap = (4.0 * s).round() as i32;
+            let controls_w = btn_s * 3 + btn_gap * 2;
+            let controls_x = mcard.x + mcard.w - (8.0 * s).round() as i32 - controls_w;
+            let btn_y = mcard.y + (mcard.h - btn_s) / 2;
+
+            let text_x = mcard.x + (10.0 * s).round() as i32;
+            let text_w = (controls_x - text_x - (8.0 * s).round() as i32).max(40);
+            let title_h = (20.0 * s).round() as i32;
+            let sub_h = (16.0 * s).round() as i32;
+            let title_y = mcard.y + (7.0 * s).round() as i32;
+            text.draw_text_ellipsized(
+                canvas,
+                &media.title,
+                text_x,
+                title_y,
+                text_w,
+                title_h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: body_sz,
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Left,
+                },
+            );
+            let subtitle = if !media.artist.is_empty() && !media.player.is_empty() {
+                format!("{} · {}", media.artist, media.player)
+            } else if !media.artist.is_empty() {
+                media.artist.clone()
+            } else {
+                media.player.clone()
+            };
+            text.draw_text_ellipsized(
+                canvas,
+                &subtitle,
+                text_x,
+                title_y + title_h,
+                text_w,
+                sub_h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Left,
+                },
+            );
+
+            let btns: [(&str, QuickSettingsHit, bool); 3] = [
+                ("«", QuickSettingsHit::MediaPrev, false),
+                (
+                    if media.playing { "||" } else { "▶" },
+                    QuickSettingsHit::MediaPlayPause,
+                    media.playing,
+                ),
+                ("»", QuickSettingsHit::MediaNext, false),
+            ];
+            for (idx, (glyph, hit, is_accent)) in btns.into_iter().enumerate() {
+                let bx = controls_x + (idx as i32) * (btn_s + btn_gap);
+                let brect = HitRect {
+                    x: bx,
+                    y: btn_y,
+                    w: btn_s,
+                    h: btn_s,
+                };
+                let hov = self.hovered.as_ref() == Some(&hit);
+                let bbg = if is_accent {
+                    accent
+                } else if hov {
+                    hover_bg
+                } else {
+                    panel_bg
+                };
+                let bfg = if is_accent { accent_txt } else { text_pri };
+                canvas.fill_rounded_rect(
+                    brect.x as f32,
+                    brect.y as f32,
+                    brect.w as f32,
+                    brect.h as f32,
+                    (4.0 * s).clamp(3.0, 8.0),
+                    bbg,
+                );
+                canvas.stroke_rounded_rect(
+                    brect.x as f32,
+                    brect.y as f32,
+                    brect.w as f32,
+                    brect.h as f32,
+                    (4.0 * s).clamp(3.0, 8.0),
+                    (1.0 * s).max(1.0),
+                    if is_accent || hov { accent } else { border },
+                );
+                text.draw_text(
+                    canvas,
+                    glyph,
+                    brect.x,
+                    brect.y,
+                    brect.w,
+                    brect.h,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: small_sz,
+                        bold: true,
+                        color: bfg,
+                        align: TextAlign::Center,
+                    },
+                );
+                self.hit_zones.push((brect, hit));
+            }
+
+            y += media_h + (10.0 * s).round() as i32;
         }
 
         // 4. Live UI Scale Pills

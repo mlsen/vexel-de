@@ -79,6 +79,14 @@ pub struct BluetoothStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaStatus {
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub player: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemStatus {
     pub volume_pct: u8,
     pub muted: bool,
@@ -89,6 +97,7 @@ pub struct SystemStatus {
     pub brightness_pct: Option<u8>,
     pub battery: Option<BatteryStatus>,
     pub bluetooth: BluetoothStatus,
+    pub media: Option<MediaStatus>,
 }
 
 impl Default for SystemStatus {
@@ -103,6 +112,7 @@ impl Default for SystemStatus {
             brightness_pct: None,
             battery: None,
             bluetooth: BluetoothStatus::default(),
+            media: None,
         }
     }
 }
@@ -163,6 +173,7 @@ impl SystemWorker {
                     let mut want_full_refresh = false;
                     let mut want_audio_refresh = false;
                     let mut want_bright_refresh = false;
+                    let mut want_media_refresh = false;
 
                     let mut handle = |c: SysCmd| match c {
                         SysCmd::Refresh => want_full_refresh = true,
@@ -200,6 +211,8 @@ impl SystemWorker {
                     }
                     if let Some(act) = media_ctrl {
                         let _ = run_cmd_status_timeout("playerctl", &[act], Duration::from_millis(900));
+                        thread::sleep(Duration::from_millis(120));
+                        want_media_refresh = true;
                     }
                     if let Some(cur) = toggle_wifi_arg {
                         toggle_wifi_blocking(cur);
@@ -223,8 +236,8 @@ impl SystemWorker {
                         if status_tx.send(last_status.clone()).is_err() {
                             break;
                         }
-                    } else if want_audio_refresh || want_bright_refresh {
-                        // Fast targeted update: NEVER run nmcli/bluetoothctl during volume/brightness slider drags!
+                    } else if want_audio_refresh || want_bright_refresh || want_media_refresh {
+                        // Fast targeted update: NEVER run nmcli/bluetoothctl during volume/brightness/media interactions!
                         if want_audio_refresh {
                             if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl) {
                                 last_status.volume_pct = vol;
@@ -234,6 +247,9 @@ impl SystemWorker {
                         }
                         if want_bright_refresh {
                             last_status.brightness_pct = read_backlight_pct();
+                        }
+                        if want_media_refresh {
+                            last_status.media = read_mpris_media();
                         }
                         if status_tx.send(last_status.clone()).is_err() {
                             break;
@@ -304,7 +320,51 @@ fn query_system_status_with_bt(bluetooth: BluetoothStatus) -> SystemStatus {
     st.brightness_pct = read_backlight_pct();
     st.battery = read_battery_status();
     st.bluetooth = bluetooth;
+    st.media = read_mpris_media();
     st
+}
+
+fn parse_playerctl_metadata(raw: &str) -> Option<MediaStatus> {
+    let line = raw.lines().find(|l| !l.trim().is_empty())?;
+    let mut parts = line.splitn(4, '\t');
+    let status = parts.next()?.trim();
+    let playing = match status {
+        "Playing" => true,
+        "Paused" => false,
+        _ => return None,
+    };
+    let player = parts.next().unwrap_or("").trim().to_string();
+    let artist = parts.next().unwrap_or("").trim().to_string();
+    let mut title = parts.next().unwrap_or("").trim().to_string();
+    if title.is_empty() {
+        if player.is_empty() {
+            return None;
+        }
+        title = player.clone();
+    }
+    Some(MediaStatus {
+        playing,
+        title,
+        artist,
+        player,
+    })
+}
+
+fn read_mpris_media() -> Option<MediaStatus> {
+    let out = run_cmd_output_timeout(
+        "playerctl",
+        &[
+            "metadata",
+            "--format",
+            "{{status}}\t{{playerName}}\t{{artist}}\t{{title}}",
+        ],
+        Duration::from_millis(450),
+    )?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    parse_playerctl_metadata(&s)
 }
 
 #[allow(dead_code)]
@@ -780,5 +840,21 @@ mod tests {
             parse_bluetoothctl_connected("Device 11:22:33:44:55:66 Sony WH-1000XM5\n"),
             Some("Sony WH-1000XM5".to_string())
         );
+    }
+
+    #[test]
+    fn parses_playerctl_mpris_metadata() {
+        let playing = parse_playerctl_metadata("Playing\tspotify\tDaft Punk\tVeridis Quo\n").unwrap();
+        assert!(playing.playing);
+        assert_eq!(playing.player, "spotify");
+        assert_eq!(playing.artist, "Daft Punk");
+        assert_eq!(playing.title, "Veridis Quo");
+
+        let paused = parse_playerctl_metadata("Paused\tfirefox\t\tLofi Hip Hop\n").unwrap();
+        assert!(!paused.playing);
+        assert_eq!(paused.artist, "");
+        assert_eq!(paused.title, "Lofi Hip Hop");
+
+        assert_eq!(parse_playerctl_metadata("Stopped\tspotify\t\t\n"), None);
     }
 }

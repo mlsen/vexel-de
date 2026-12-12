@@ -2994,6 +2994,21 @@ impl PointerHandler for ShellApp {
                                     qs.dirty = true;
                                 }
                             }
+                            Some(QuickSettingsHit::MediaPrev) => {
+                                self.sys_worker.media_control("previous");
+                            }
+                            Some(QuickSettingsHit::MediaPlayPause) => {
+                                self.sys_worker.media_control("play-pause");
+                                if let Some(ref mut media) = self.system_status.media {
+                                    media.playing = !media.playing;
+                                }
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
+                                }
+                            }
+                            Some(QuickSettingsHit::MediaNext) => {
+                                self.sys_worker.media_control("next");
+                            }
                             Some(QuickSettingsHit::VolumeSlider) => {
                                 if let Some(qs) = &mut self.quick_settings {
                                     qs.state.dragging_volume = true;
