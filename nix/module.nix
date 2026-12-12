@@ -132,8 +132,11 @@ in
     environment.systemPackages = [
       cfg.package
       pkgs.wl-clipboard
+      pkgs.libnotify
     ] ++ lib.optionals cfg.enableXWayland [
       pkgs.xwayland-satellite
+    ] ++ lib.optionals cfg.enablePortals [
+      pkgs.slurp
     ] ++ lib.optionals cfg.enableNetworkShares [
       pkgs.cifs-utils
       pkgs.nfs-utils
@@ -147,7 +150,10 @@ in
       pkgs.xdg-utils
       pkgs.zenity
       pkgs.adwaita-icon-theme
+      pkgs.papirus-icon-theme
       pkgs.hicolor-icon-theme
+      pkgs.qt6.qtwayland
+      pkgs.qt6Packages.qt6ct
     ] ++ lib.optionals cfg.enableFishShell [
       pkgs.starship
     ];
@@ -207,6 +213,13 @@ in
     users.defaultUserShell = lib.mkIf cfg.enableFishShell (lib.mkOverride 900 pkgs.fish);
 
     services.gvfs.enable = lib.mkIf cfg.enableNetworkShares true;
+    services.udisks2.enable = lib.mkDefault true;
+
+    # Bare-metal friendly lid/power defaults (avoid accidental instant poweroff or docked lid-suspend)
+    services.logind.settings.Login = {
+      HandlePowerKey = lib.mkDefault "suspend";
+      HandleLidSwitchDocked = lib.mkDefault "ignore";
+    };
 
     # Allow members of the `video` group direct sysfs backlight fallback alongside logind/brightnessctl
     services.udev.extraRules = lib.mkIf cfg.enableBacklight ''
@@ -222,7 +235,7 @@ in
     hardware.graphics.enable = true;
 
     security.polkit.enable = lib.mkIf cfg.enablePolkit true;
-    security.pam.services.vexel-lock = lib.mkIf cfg.enablePolkit { };
+    security.pam.services.vexel-lock = { };
 
     fonts = {
       packages = with pkgs; [
@@ -235,10 +248,13 @@ in
         fira-code
         hack-font
         source-code-pro
+        noto-fonts
+        noto-fonts-color-emoji
       ];
       fontconfig.defaultFonts = {
-        sansSerif = [ "Inter" ];
+        sansSerif = [ "Inter" "Noto Sans" ];
         monospace = [ "JetBrainsMono Nerd Font" "JetBrains Mono" ];
+        emoji = [ "Noto Color Emoji" ];
       };
     };
 
@@ -264,9 +280,13 @@ in
       NIXOS_OZONE_WL = "1";
       MOZ_ENABLE_WAYLAND = "1";
       QT_QPA_PLATFORM = "wayland;xcb";
+      XCURSOR_THEME = lib.mkDefault "Adwaita";
+      XCURSOR_SIZE = lib.mkDefault "24";
     } // lib.optionalAttrs cfg.enableThemeSyncTools {
+      QT_QPA_PLATFORMTHEME = lib.mkDefault "qt6ct";
       XDG_DATA_DIRS = [
         "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}"
+        "${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}"
       ];
     };
   };

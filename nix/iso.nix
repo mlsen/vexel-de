@@ -39,11 +39,8 @@ let
   liveDefaultKdl = pkgs.writeText "vexel-live.kdl" ''
     // VEXEL DE Live-USB Standard-Konfiguration (~/.config/vexel/vexel.kdl)
     // Super+K wechselt live zwischen US AltGr-Intl und DE!
+    // Keine feste ui { scale } -> DRM EDID Auto-DPI skaliert ThinkPad & 4K-Monitore automatisch.
     theme "slate-carbon"
-
-    ui {
-        scale 1.25
-    }
 
     input {
         keyboard {
@@ -64,10 +61,8 @@ let
 
     keybinds {
         bind "Super+Space" { toggle-launcher; }
-        bind "Alt+Space" { toggle-launcher; }
         bind "Super+d" { toggle-start-menu; }
         bind "Super+Return" { spawn "vexel-term"; }
-        bind "Alt+Return" { spawn "vexel-term"; }
         bind "Super+e" { spawn "vexel-files"; }
         bind "Super+i" { spawn "vexel-settings"; }
         bind "Super+l" { spawn "vexel-lock"; }
@@ -134,9 +129,16 @@ in
   # Broad Bare-Metal & Laptop (ThinkPad T590 Intel + Desktop Radeon RX 6800 amdgpu) support
   boot.zfs.forceImportRoot = false;
   hardware.enableRedistributableFirmware = true;
+  hardware.cpu.intel.updateMicrocode = true;
+  hardware.cpu.amd.updateMicrocode = true;
   hardware.graphics = {
     enable = true;
     enable32Bit = true;
+    extraPackages = with pkgs; [
+      intel-media-driver
+      intel-vaapi-driver
+      vpl-gpu-rt
+    ];
   };
   hardware.bluetooth = {
     enable = true;
@@ -145,7 +147,8 @@ in
   services.blueman.enable = true;
   services.upower.enable = true;
   services.power-profiles-daemon.enable = true;
-  services.libinput.enable = true;
+  services.thermald.enable = true;
+  zramSwap.enable = true;
 
   # Allow running prebuilt Linux binaries (e.g. agy / Antigravity CLI) directly in Live-USB
   programs.nix-ld = {
@@ -223,15 +226,21 @@ in
     fi
 
     if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+      RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/tmp}"
+      echo "$$" > "$RUNTIME_DIR/vexel-supervisor.pid"
+      trap 'rm -f "$RUNTIME_DIR/vexel-supervisor.pid"' EXIT
       while true; do
-        rm -f /tmp/vexel-restart-wm
+        rm -f "$RUNTIME_DIR/vexel-restart-wm" /tmp/vexel-restart-wm
         WM_BIN="vexel-wm"
-        if [ -x /tmp/vexel-dev-wm ]; then
+        if [ -x "$RUNTIME_DIR/vexel-dev-wm" ]; then
+          WM_BIN="$RUNTIME_DIR/vexel-dev-wm"
+        elif [ -x /tmp/vexel-dev-wm ]; then
           WM_BIN="/tmp/vexel-dev-wm"
         fi
-        echo "Starting VEXEL DE ($WM_BIN) on DRM/KMS..."
-        "$WM_BIN" 2>&1 | tee /tmp/vexel-wm.log
-        if [ -f /tmp/vexel-restart-wm ]; then
+        echo "Starting VEXEL DE ($WM_BIN) on DRM/KMS (log: /tmp/vexel-wm.log)..."
+        # Direct file redirect instead of `| tee` so background children cannot hold the pipe open!
+        "$WM_BIN" >/tmp/vexel-wm.log 2>&1
+        if [ -f "$RUNTIME_DIR/vexel-restart-wm" ] || [ -f /tmp/vexel-restart-wm ]; then
           echo "Restarting VEXEL WM for live dev reload..."
           sleep 0.2
           continue
@@ -249,31 +258,39 @@ in
     end
 
     if test -z "$WAYLAND_DISPLAY"; and test (tty 2>/dev/null; or echo none) = "/dev/tty1"
+      set -l RUNTIME_DIR "$XDG_RUNTIME_DIR"
+      if test -z "$RUNTIME_DIR"
+        set RUNTIME_DIR /tmp
+      end
+      echo $fish_pid > "$RUNTIME_DIR/vexel-supervisor.pid"
       while true
-        rm -f /tmp/vexel-restart-wm
+        rm -f "$RUNTIME_DIR/vexel-restart-wm" /tmp/vexel-restart-wm
         set -l WM_BIN vexel-wm
-        if test -x /tmp/vexel-dev-wm
+        if test -x "$RUNTIME_DIR/vexel-dev-wm"
+          set WM_BIN "$RUNTIME_DIR/vexel-dev-wm"
+        else if test -x /tmp/vexel-dev-wm
           set WM_BIN /tmp/vexel-dev-wm
         end
-        echo "Starting VEXEL DE ($WM_BIN) on DRM/KMS..."
-        $WM_BIN 2>&1 | tee /tmp/vexel-wm.log
-        if test -f /tmp/vexel-restart-wm
+        echo "Starting VEXEL DE ($WM_BIN) on DRM/KMS (log: /tmp/vexel-wm.log)..."
+        # Direct file redirect instead of `| tee` so background children cannot hold the pipe open!
+        $WM_BIN >/tmp/vexel-wm.log 2>&1
+        if test -f "$RUNTIME_DIR/vexel-restart-wm"; or test -f /tmp/vexel-restart-wm
           echo "Restarting VEXEL WM for live dev reload..."
           sleep 0.2
           continue
         end
         break
       end
+      rm -f "$RUNTIME_DIR/vexel-supervisor.pid"
     end
   '';
 
   # Export pkg-config, RPATH RUSTFLAGS & VEXEL asset paths so `cargo build` and
-  # `vexel-dev-reload` binaries run cleanly without leaking LD_LIBRARY_PATH to child apps
+  # `vexel-dev-reload` binaries run cleanly without overriding system /etc/fonts/fonts.conf
   environment.variables = {
     PKG_CONFIG_PATH = devPkgConfigPath;
     LIBRARY_PATH = devLibraryPath;
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = devRustFlags;
-    FONTCONFIG_FILE = "${fontsConf}";
     XKB_CONFIG_ROOT = xkbConfigRoot;
     VEXEL_THEMES_DIR = "${vexelPkg}/share/vexel/themes";
     VEXEL_LOCALES_DIR = "${vexelPkg}/share/vexel/locales";

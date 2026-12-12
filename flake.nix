@@ -45,16 +45,27 @@
           <dir>${pkgs.fira-code}/share/fonts</dir>
           <dir>${pkgs.hack-font}/share/fonts</dir>
           <dir>${pkgs.source-code-pro}/share/fonts</dir>
+          <dir>${pkgs.noto-fonts}/share/fonts</dir>
+          <dir>${pkgs.noto-fonts-color-emoji}/share/fonts</dir>
           <alias>
             <family>monospace</family>
             <prefer>
               <family>JetBrainsMono Nerd Font</family>
               <family>JetBrains Mono</family>
+              <family>Noto Color Emoji</family>
             </prefer>
           </alias>
           <alias>
             <family>sans-serif</family>
-            <prefer><family>Inter</family></prefer>
+            <prefer>
+              <family>Inter</family>
+              <family>Noto Sans</family>
+              <family>Noto Color Emoji</family>
+            </prefer>
+          </alias>
+          <alias>
+            <family>emoji</family>
+            <prefer><family>Noto Color Emoji</family></prefer>
           </alias>
         </fontconfig>
       '';
@@ -107,8 +118,13 @@ HELP
           shift
         done
 
+        RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/tmp}"
+        DEV_WM_LINK="$RUNTIME_DIR/vexel-dev-wm"
+        RESTART_FLAG="$RUNTIME_DIR/vexel-restart-wm"
+        SUPERVISOR_PID_FILE="$RUNTIME_DIR/vexel-supervisor.pid"
+
         if [ "$RESET" -eq 1 ]; then
-          rm -f /tmp/vexel-dev-wm
+          rm -f "$DEV_WM_LINK" "$RESTART_FLAG" /tmp/vexel-dev-wm /tmp/vexel-restart-wm
           vexel-ctl dev-bin --clear >/dev/null
           vexel-ctl shell restart >/dev/null
           echo "Reset VEXEL session back to system binaries."
@@ -165,10 +181,15 @@ HELP
 
         if [ "$WANT_WM" -eq 1 ] && [ -x "$BIN_DIR/vexel-wm" ]; then
           if [ "$RESTART_WM" -eq 1 ]; then
-            ln -sf "$BIN_DIR/vexel-wm" /tmp/vexel-dev-wm
-            touch /tmp/vexel-restart-wm
+            if [ ! -f "$SUPERVISOR_PID_FILE" ]; then
+              echo "Error: no VEXEL TTY supervisor detected ($SUPERVISOR_PID_FILE missing)." >&2
+              echo "Refusing to terminate vexel-wm to avoid closing your display-manager session." >&2
+              exit 1
+            fi
+            ln -sf "$BIN_DIR/vexel-wm" "$DEV_WM_LINK"
+            touch "$RESTART_FLAG"
             echo "Staged $BIN_DIR/vexel-wm -> restarting vexel-wm..."
-            pkill -TERM -x vexel-wm || pkill -TERM -x .vexel-wm-wrapped || true
+            ${pkgs.procps}/bin/pkill -TERM -x vexel-wm || ${pkgs.procps}/bin/pkill -TERM -x .vexel-wm-wrapped || true
           else
             echo "Built $BIN_DIR/vexel-wm (re-run with --restart-wm on Live-USB to swap live WM)."
           fi
@@ -320,6 +341,16 @@ HELP
             Icon=system-software-install
             Type=Application
             Categories=System;PackageManager;
+            EOF
+
+            cat > $out/share/applications/vexel-clip.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL Clipboard
+            Comment=Wayland clipboard history manager
+            Exec=$out/bin/vexel-clip
+            Icon=edit-paste
+            Type=Application
+            Categories=Utility;
             EOF
 
             rpath="${pkgs.lib.makeLibraryPath runtimeLibs}"

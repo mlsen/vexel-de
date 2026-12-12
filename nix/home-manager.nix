@@ -30,14 +30,20 @@ let
       ''locale "${cfg.locale}"
 '';
 
+  uiScaleBlock =
+    if cfg.scale == null then
+      ""
+    else
+      ''ui {
+    scale ${toString cfg.scale}
+}
+
+'';
+
   generatedKdl = ''
     // Managed by VEXEL DE Home-Manager module
     theme "${cfg.theme}"
-    ${colorSchemeLine}${localeLine}ui {
-        scale ${toString cfg.scale}
-    }
-
-    ${outputsBlock}
+    ${colorSchemeLine}${localeLine}${uiScaleBlock}${outputsBlock}
     ${cfg.extraConfig}
   '';
 in
@@ -79,9 +85,9 @@ in
     };
 
     scale = lib.mkOption {
-      type = lib.types.float;
-      default = 1.25;
-      description = "Global UI & fractional output scale factor.";
+      type = lib.types.nullOr lib.types.float;
+      default = null;
+      description = "Optional global UI & fractional output scale factor (null uses automatic per-output EDID DPI).";
     };
 
     outputScales = lib.mkOption {
