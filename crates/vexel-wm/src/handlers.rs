@@ -217,6 +217,13 @@ impl SelectionHandler for VexelState {
             return;
         };
         let mimes = src.mime_types();
+        // Respect password-manager secret hints (KeePassXC, Bitwarden, 1Password, KDE/Wayland convention)
+        if mimes.iter().any(|m| {
+            m.eq_ignore_ascii_case("x-kde-passwordManagerHint")
+                || m.eq_ignore_ascii_case("application/x-keepassxc-secret")
+        }) {
+            return;
+        }
         let has_png = mimes.iter().any(|m| m == "image/png");
         let text_mime = mimes
             .iter()
@@ -257,11 +264,48 @@ impl SelectionHandler for VexelState {
         let _ = std::thread::Builder::new()
             .name("vexel-clip-ingest".into())
             .spawn(move || {
-                use std::io::{Read, Write};
-                let reader = std::fs::File::from(read_fd);
+                use std::io::{ErrorKind, Read, Write};
+                use std::os::fd::AsRawFd;
+                let mut reader = std::fs::File::from(read_fd);
+                let fd = reader.as_raw_fd();
+                unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                }
                 let mut buf = Vec::new();
-                let mut limited = reader.take(8 * 1024 * 1024);
-                if limited.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                let mut tmp = [0u8; 8192];
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+                let max_bytes: usize = 8 * 1024 * 1024;
+                loop {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, remaining.as_millis().min(500) as i32) };
+                    if rc <= 0 {
+                        break;
+                    }
+                    match reader.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let take = n.min(max_bytes.saturating_sub(buf.len()));
+                            buf.extend_from_slice(&tmp[..take]);
+                            if buf.len() >= max_bytes {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
+                    }
+                }
+                if !buf.is_empty() {
                     if let Ok(mut child) = std::process::Command::new(&clip_bin)
                         .arg(ingest_flag)
                         .stdin(std::process::Stdio::piped())

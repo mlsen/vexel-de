@@ -109,6 +109,10 @@ pub struct PointerConfig {
     #[serde(default)]
     pub natural_scroll: bool,
     #[serde(default)]
+    pub mouse_natural_scroll: bool,
+    #[serde(default = "default_dwt")]
+    pub disable_while_typing: bool,
+    #[serde(default)]
     pub accel_speed: f64,
     #[serde(default)]
     pub flat_accel: bool,
@@ -118,11 +122,17 @@ fn default_tap_to_click() -> bool {
     true
 }
 
+fn default_dwt() -> bool {
+    true
+}
+
 impl Default for PointerConfig {
     fn default() -> Self {
         Self {
             tap_to_click: default_tap_to_click(),
             natural_scroll: false,
+            mouse_natural_scroll: false,
+            disable_while_typing: default_dwt(),
             accel_speed: 0.0,
             flat_accel: false,
         }
@@ -816,6 +826,12 @@ impl VexelConfig {
                     if let Some(b) = ptr.get("natural-scroll").and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) {
                         cfg.input.pointer.natural_scroll = b;
                     }
+                    if let Some(b) = ptr.get("mouse-natural-scroll").and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) {
+                        cfg.input.pointer.mouse_natural_scroll = b;
+                    }
+                    if let Some(b) = ptr.get("disable-while-typing").and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) {
+                        cfg.input.pointer.disable_while_typing = b;
+                    }
                     if let Some(b) = ptr.get("flat-accel").and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) {
                         cfg.input.pointer.flat_accel = b;
                     }
@@ -1141,6 +1157,12 @@ impl VexelConfig {
                 out.push_str("    pointer {\n");
                 out.push_str(&format!("        tap-to-click {}\n", ptr.tap_to_click));
                 out.push_str(&format!("        natural-scroll {}\n", ptr.natural_scroll));
+                if ptr.mouse_natural_scroll {
+                    out.push_str("        mouse-natural-scroll true\n");
+                }
+                if !ptr.disable_while_typing {
+                    out.push_str("        disable-while-typing false\n");
+                }
                 out.push_str(&format!("        accel-speed {:.2}\n", ptr.accel_speed.clamp(-1.0, 1.0)));
                 out.push_str(&format!("        flat-accel {}\n", ptr.flat_accel));
                 out.push_str("    }\n");

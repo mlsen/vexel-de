@@ -24,7 +24,7 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::{LoopHandle, LoopSignal},
-        input::{AccelProfile, Device as LibinputDevice},
+        input::{AccelProfile, ClickMethod, Device as LibinputDevice, ScrollMethod},
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
@@ -2493,20 +2493,51 @@ impl VexelState {
     }
 
     pub fn apply_pointer_config_to_device(cfg: &PointerConfig, device: &mut LibinputDevice) {
-        if device.config_tap_finger_count() > 0 {
+        let is_touchpad = device.config_tap_finger_count() > 0;
+        let name_lower = device.name().to_ascii_lowercase();
+        let is_trackpoint =
+            !is_touchpad && (name_lower.contains("trackpoint") || name_lower.contains("pointing stick"));
+
+        if is_touchpad {
             let _ = device.config_tap_set_enabled(cfg.tap_to_click);
-        }
-        if device.config_scroll_has_natural_scroll() {
-            let _ = device.config_scroll_set_natural_scroll_enabled(cfg.natural_scroll);
-        }
-        if device.config_accel_is_available() {
-            let profile = if cfg.flat_accel {
-                AccelProfile::Flat
-            } else {
-                AccelProfile::Adaptive
-            };
-            let _ = device.config_accel_set_profile(profile);
-            let _ = device.config_accel_set_speed(cfg.accel_speed.clamp(-1.0, 1.0));
+            let _ = device.config_tap_set_drag_enabled(cfg.tap_to_click);
+            if device.config_dwt_is_available() {
+                let _ = device.config_dwt_set_enabled(cfg.disable_while_typing);
+            }
+            if device.config_click_methods().contains(&ClickMethod::Clickfinger) {
+                let _ = device.config_click_set_method(ClickMethod::Clickfinger);
+            }
+            if device.config_scroll_has_natural_scroll() {
+                let _ = device.config_scroll_set_natural_scroll_enabled(cfg.natural_scroll);
+            }
+            if device.config_accel_is_available() {
+                // Keep adaptive accel on touchpads even when gaming mice request Flat accel
+                let _ = device.config_accel_set_profile(AccelProfile::Adaptive);
+                let _ = device.config_accel_set_speed(cfg.accel_speed.clamp(-1.0, 1.0));
+            }
+        } else if is_trackpoint {
+            // Enable classic ThinkPad middle-button TrackPoint scrolling out of the box!
+            if device.config_scroll_methods().contains(&ScrollMethod::OnButtonDown) {
+                let _ = device.config_scroll_set_method(ScrollMethod::OnButtonDown);
+            }
+            if device.config_accel_is_available() {
+                let _ = device.config_accel_set_profile(AccelProfile::Adaptive);
+                let _ = device.config_accel_set_speed(cfg.accel_speed.clamp(-1.0, 1.0));
+            }
+        } else {
+            // External mouse: never invert scroll wheel just because laptop touchpad uses natural scroll
+            if device.config_scroll_has_natural_scroll() {
+                let _ = device.config_scroll_set_natural_scroll_enabled(cfg.mouse_natural_scroll);
+            }
+            if device.config_accel_is_available() {
+                let profile = if cfg.flat_accel {
+                    AccelProfile::Flat
+                } else {
+                    AccelProfile::Adaptive
+                };
+                let _ = device.config_accel_set_profile(profile);
+                let _ = device.config_accel_set_speed(cfg.accel_speed.clamp(-1.0, 1.0));
+            }
         }
     }
 
