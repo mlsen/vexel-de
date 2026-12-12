@@ -52,7 +52,6 @@ use crate::loader::{
 use crate::ui::{RenderDamage, ViewHit, ViewRenderer};
 
 const BTN_LEFT: u32 = 0x110;
-const BUF_SCALE: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingAction {
@@ -92,6 +91,7 @@ struct ViewApp {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -160,10 +160,11 @@ impl ViewApp {
     }
 
     fn viewport_size_phys(&self) -> (f64, f64) {
+        let bs = self.buf_scale.clamp(1, 3);
         let vp = ViewRenderer::viewport_rect_for(
-            (self.width * BUF_SCALE) as i32,
-            (self.height * BUF_SCALE) as i32,
-            BUF_SCALE as f32,
+            (self.width * bs) as i32,
+            (self.height * bs) as i32,
+            bs as f32,
         );
         (vp.w.max(1) as f64, vp.h.max(1) as f64)
     }
@@ -173,7 +174,7 @@ impl ViewApp {
             return;
         };
         let (vw, vh) = self.viewport_size_phys();
-        let pad = 28.0 * BUF_SCALE as f64;
+        let pad = 28.0 * self.buf_scale.clamp(1, 3) as f64;
         let avail_w = (vw - pad).max(64.0);
         let avail_h = (vh - pad).max(64.0);
         let sx = avail_w / img.width.max(1) as f64;
@@ -204,13 +205,14 @@ impl ViewApp {
         if self.current_img.is_none() {
             return;
         }
+        let bs = self.buf_scale.clamp(1, 3);
         let vp = ViewRenderer::viewport_rect_for(
-            (self.width * BUF_SCALE) as i32,
-            (self.height * BUF_SCALE) as i32,
-            BUF_SCALE as f32,
+            (self.width * bs) as i32,
+            (self.height * bs) as i32,
+            bs as f32,
         );
-        let cx = cursor_logical_x * BUF_SCALE as f64 - vp.x as f64;
-        let cy = cursor_logical_y * BUF_SCALE as f64 - vp.y as f64;
+        let cx = cursor_logical_x * bs as f64 - vp.x as f64;
+        let cy = cursor_logical_y * bs as f64 - vp.y as f64;
         let old_zoom = self.zoom.max(0.02);
         let new_zoom = (old_zoom * factor).clamp(0.05, 32.0);
         if (new_zoom - old_zoom).abs() < 1e-6 {
@@ -233,7 +235,7 @@ impl ViewApp {
         let (vw, vh) = self.viewport_size_phys();
         let img_w = img.width as f64 * self.zoom;
         let img_h = img.height as f64 * self.zoom;
-        let margin = 48.0 * BUF_SCALE as f64;
+        let margin = 48.0 * self.buf_scale.clamp(1, 3) as f64;
         if img_w <= vw {
             self.pan_x = (vw - img_w) * 0.5;
         } else {
@@ -247,10 +249,13 @@ impl ViewApp {
     }
 
     fn push_undo(&mut self) {
+        const MAX_UNDO_BYTES: usize = 256 * 1024 * 1024;
         if let Some(ref img) = self.current_img {
             self.undo_stack.push(img.clone());
-            if self.undo_stack.len() > 16 {
-                self.undo_stack.remove(0);
+            let mut total: usize = self.undo_stack.iter().map(|i| i.rgba.len()).sum();
+            while self.undo_stack.len() > 1 && (self.undo_stack.len() > 16 || total > MAX_UNDO_BYTES) {
+                let removed = self.undo_stack.remove(0);
+                total = total.saturating_sub(removed.rgba.len());
             }
         }
     }
@@ -335,7 +340,12 @@ impl ViewApp {
         let Some(ref img) = self.current_img else {
             return;
         };
-        let tmp = std::env::temp_dir().join("vexel-view-clipboard.png");
+        let clip_dir = std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let tmp = clip_dir.join("vexel-view-clipboard.png");
         if img.save_to(&tmp).is_err() {
             self.set_status(vexel_i18n::t("ux.copy_failed"));
             return;
@@ -368,13 +378,14 @@ impl ViewApp {
 
     fn hit_test_crop_handle(&self, logical_x: f64, logical_y: f64) -> Option<CropDrag> {
         let (ix0, iy0, ix1, iy1) = self.crop_rect?;
+        let bs = self.buf_scale.clamp(1, 3);
         let vp = ViewRenderer::viewport_rect_for(
-            (self.width * BUF_SCALE) as i32,
-            (self.height * BUF_SCALE) as i32,
-            BUF_SCALE as f32,
+            (self.width * bs) as i32,
+            (self.height * bs) as i32,
+            bs as f32,
         );
-        let px = logical_x * BUF_SCALE as f64;
-        let py = logical_y * BUF_SCALE as f64;
+        let px = logical_x * bs as f64;
+        let py = logical_y * bs as f64;
         let sx0 = vp.x as f64 + self.pan_x + ix0.min(ix1) * self.zoom;
         let sy0 = vp.y as f64 + self.pan_y + iy0.min(iy1) * self.zoom;
         let sx1 = vp.x as f64 + self.pan_x + ix0.max(ix1) * self.zoom;
@@ -382,7 +393,7 @@ impl ViewApp {
         if (sx1 - sx0) < 8.0 || (sy1 - sy0) < 8.0 {
             return None;
         }
-        let tol = 11.0 * BUF_SCALE as f64;
+        let tol = 11.0 * bs as f64;
         let near_l = (px - sx0).abs() <= tol && py >= sy0 - tol && py <= sy1 + tol;
         let near_r = (px - sx1).abs() <= tol && py >= sy0 - tol && py <= sy1 + tol;
         let near_t = (py - sy0).abs() <= tol && px >= sx0 - tol && px <= sx1 + tol;
@@ -495,8 +506,18 @@ impl ViewApp {
         }
         self.held_nav = Some((sym, now + Duration::from_millis(45), now));
         match sym {
-            Keysym::Right | Keysym::space | Keysym::Page_Down => self.step_image(1),
-            Keysym::Left | Keysym::BackSpace | Keysym::Page_Up => self.step_image(-1),
+            Keysym::Right | Keysym::space | Keysym::Page_Down => {
+                if self.modified {
+                    self.held_nav = None;
+                }
+                self.request_step_image(1);
+            }
+            Keysym::Left | Keysym::BackSpace | Keysym::Page_Up => {
+                if self.modified {
+                    self.held_nav = None;
+                }
+                self.request_step_image(-1);
+            }
             Keysym::plus | Keysym::equal | Keysym::KP_Add => {
                 let (cx, cy) = (self.width as f64 * 0.5, self.height as f64 * 0.5);
                 self.zoom_at_cursor(1.15, cx, cy);
@@ -511,13 +532,14 @@ impl ViewApp {
 
     fn screen_to_img_coords(&self, logical_x: f64, logical_y: f64) -> Option<(f64, f64)> {
         let img = self.current_img.as_ref()?;
+        let bs = self.buf_scale.clamp(1, 3);
         let vp = ViewRenderer::viewport_rect_for(
-            (self.width * BUF_SCALE) as i32,
-            (self.height * BUF_SCALE) as i32,
-            BUF_SCALE as f32,
+            (self.width * bs) as i32,
+            (self.height * bs) as i32,
+            bs as f32,
         );
-        let px = logical_x * BUF_SCALE as f64 - vp.x as f64;
-        let py = logical_y * BUF_SCALE as f64 - vp.y as f64;
+        let px = logical_x * bs as f64 - vp.x as f64;
+        let py = logical_y * bs as f64 - vp.y as f64;
         let ix = ((px - self.pan_x) / self.zoom.max(0.02)).clamp(0.0, img.width as f64);
         let iy = ((py - self.pan_y) / self.zoom.max(0.02)).clamp(0.0, img.height as f64);
         Some((ix, iy))
@@ -849,8 +871,9 @@ impl ViewApp {
         if !self.configured || self.width == 0 || self.height == 0 || !self.can_draw_now() {
             return;
         }
-        let phys_w = self.width * BUF_SCALE;
-        let phys_h = self.height * BUF_SCALE;
+        let buf_scale = self.buf_scale.clamp(1, 3);
+        let phys_w = self.width * buf_scale;
+        let phys_h = self.height * buf_scale;
         let stride = phys_w as i32 * 4;
 
         let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
@@ -909,7 +932,7 @@ impl ViewApp {
                 self.slideshow,
                 self.pending_action.is_some(),
                 &self.status_msg,
-                BUF_SCALE as f32,
+                buf_scale as f32,
             );
             if self.settings_modal.open {
                 let title = vexel_i18n::t("ux.view_set_title");
@@ -921,7 +944,7 @@ impl ViewApp {
                     &mut self.text_engine,
                     phys_w as f32,
                     phys_h as f32,
-                    ui_layout_scale(BUF_SCALE as f32),
+                    ui_layout_scale(buf_scale as f32),
                     &self.theme,
                     &title,
                     &subtitle,
@@ -946,7 +969,7 @@ impl ViewApp {
         }
 
         let surface = self.window.wl_surface();
-        surface.set_buffer_scale(BUF_SCALE as i32);
+        surface.set_buffer_scale(buf_scale as i32);
         match damage {
             RenderDamage::Partial(ref dirty_rects) if !dirty_rects.is_empty() => {
                 for &(dx, dy, dw, dh) in dirty_rects {
@@ -975,7 +998,18 @@ impl ViewApp {
 }
 
 impl CompositorHandler for ViewApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+        let next = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != next {
+            self.buf_scale = next;
+            self.shm_full_dirty = true;
+            if self.auto_fit {
+                self.fit_to_window();
+            } else {
+                self.dirty = true;
+            }
+        }
+    }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending_since = None;
@@ -1219,12 +1253,13 @@ impl KeyboardHandler for ViewApp {
 
 impl PointerHandler for ViewApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        let bs = self.buf_scale.clamp(1, 3);
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_pos = event.position;
-                    let px_f = (event.position.0 * BUF_SCALE as f64) as f32;
-                    let py_f = (event.position.1 * BUF_SCALE as f64) as f32;
+                    let px_f = (event.position.0 * bs as f64) as f32;
+                    let py_f = (event.position.1 * bs as f64) as f32;
                     if self.pending_action.is_some() {
                         let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
                             if ok.contains(px_f, py_f) {
@@ -1242,7 +1277,7 @@ impl PointerHandler for ViewApp {
                         continue;
                     }
                     if self.settings_modal.open {
-                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let ui_s = ui_layout_scale(bs as f32);
                         if self.settings_modal.on_pointer_motion(px_f, py_f, ui_s) {
                             self.shm_full_dirty = true;
                             self.dirty = true;
@@ -1318,8 +1353,8 @@ impl PointerHandler for ViewApp {
                             self.dirty = true;
                         }
                     } else if self.dragging {
-                        let dx = (event.position.0 - self.drag_last_pos.0) * BUF_SCALE as f64;
-                        let dy = (event.position.1 - self.drag_last_pos.1) * BUF_SCALE as f64;
+                        let dx = (event.position.0 - self.drag_last_pos.0) * bs as f64;
+                        let dy = (event.position.1 - self.drag_last_pos.1) * bs as f64;
                         self.drag_last_pos = event.position;
                         self.pan_x += dx;
                         self.pan_y += dy;
@@ -1347,8 +1382,8 @@ impl PointerHandler for ViewApp {
                     }
                 }
                 PointerEventKind::Press { button: BTN_LEFT, .. } => {
-                    let px_f = (event.position.0 * BUF_SCALE as f64) as f32;
-                    let py_f = (event.position.1 * BUF_SCALE as f64) as f32;
+                    let px_f = (event.position.0 * bs as f64) as f32;
+                    let py_f = (event.position.1 * bs as f64) as f32;
                     if self.pending_action.is_some() {
                         if let Some((ok, cancel)) = self.renderer.confirm_rects {
                             if ok.contains(px_f, py_f) {
@@ -1361,7 +1396,7 @@ impl PointerHandler for ViewApp {
                         continue;
                     }
                     if self.settings_modal.open {
-                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let ui_s = ui_layout_scale(bs as f32);
                         let (redraw, action) = self.settings_modal.on_pointer_press(px_f, py_f, ui_s);
                         if let Some(act) = action {
                             self.handle_settings_action(act);
@@ -1415,9 +1450,9 @@ impl PointerHandler for ViewApp {
                             self.crop_drag = Some(handle_drag);
                         } else {
                             let vp = ViewRenderer::viewport_rect_for(
-                                (self.width * BUF_SCALE) as i32,
-                                (self.height * BUF_SCALE) as i32,
-                                BUF_SCALE as f32,
+                                (self.width * bs) as i32,
+                                (self.height * bs) as i32,
+                                bs as f32,
                             );
                             if vp.contains(px_f as f64, py_f as f64) {
                                 if let Some((ix, iy)) =
@@ -1468,9 +1503,9 @@ impl PointerHandler for ViewApp {
                 PointerEventKind::Axis { vertical, .. } => {
                     if self.settings_modal.open {
                         let px_delta = if vertical.discrete != 0 {
-                            (vertical.discrete as f32) * 36.0 * BUF_SCALE as f32
+                            (vertical.discrete as f32) * 36.0 * bs as f32
                         } else {
-                            (vertical.absolute as f32) * 2.5 * BUF_SCALE as f32
+                            (vertical.absolute as f32) * 2.5 * bs as f32
                         };
                         if self.settings_modal.scroll_by(px_delta) {
                             self.shm_full_dirty = true;
@@ -1624,6 +1659,7 @@ fn main() {
         pool,
         width: init_w,
         height: init_h,
+        buf_scale: 1,
         configured: false,
         dirty: true,
         exit: false,
@@ -1741,12 +1777,20 @@ fn main() {
             {
                 8
             } else {
-                100
+                300
             };
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                if guard.read().is_err() {
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
                     break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
                 }
             } else {
                 drop(guard);

@@ -48,7 +48,6 @@ use crate::metrics::{
 use crate::ui::{RenderState, TaskMgrHit, TaskMgrRenderer, TaskMgrTab};
 
 const BTN_LEFT: u32 = 0x110;
-const BUF_SCALE: u32 = 2;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(1000);
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
 
@@ -86,6 +85,7 @@ struct TaskMgrApp {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -132,11 +132,18 @@ impl TaskMgrApp {
         self.dirty = true;
     }
 
+    fn set_filter_focus(&mut self, focused: bool) {
+        self.filter_focused = focused;
+        self.filter_input.focused = focused;
+    }
+
     fn resample_now(&mut self) {
         let full = self.sampler.sample(self.sort_col, self.sort_asc, "");
         self.all_processes = full.processes.clone();
         self.snapshot = full;
-        self.apply_filter_from_cache();
+        if !self.filter_input.text().trim().is_empty() {
+            self.apply_filter_from_cache();
+        }
         self.last_sample = Instant::now();
         self.clamp_selection_and_scroll();
         self.dirty = true;
@@ -400,7 +407,7 @@ impl TaskMgrApp {
         match hit {
             TaskMgrHit::Tab(t) => {
                 self.tab = t;
-                self.filter_focused = false;
+                self.set_filter_focus(false);
                 self.scroll_row = 0;
                 if t == TaskMgrTab::Services {
                     self.refresh_services();
@@ -418,13 +425,12 @@ impl TaskMgrApp {
                 }
             }
             TaskMgrHit::FilterBox => {
-                self.filter_focused = true;
-                self.filter_input.focused = true;
+                self.set_filter_focus(true);
                 self.dirty = true;
             }
             TaskMgrHit::FilterClear => {
                 self.filter_input.clear();
-                self.filter_focused = false;
+                self.set_filter_focus(false);
                 self.scroll_row = 0;
                 self.apply_filter_from_cache();
             }
@@ -433,7 +439,7 @@ impl TaskMgrApp {
             TaskMgrHit::BtnPauseResume => self.toggle_pause_resume(),
             TaskMgrHit::SortCol(col) => self.toggle_sort(col),
             TaskMgrHit::ProcRow(pid) => {
-                self.filter_focused = false;
+                self.set_filter_focus(false);
                 self.selected_pid = Some(pid);
                 self.dirty = true;
             }
@@ -491,8 +497,9 @@ impl TaskMgrApp {
             return;
         }
 
-        let phys_w = self.width * BUF_SCALE;
-        let phys_h = self.height * BUF_SCALE;
+        let buf_scale = self.buf_scale.clamp(1, 3);
+        let phys_w = self.width * buf_scale;
+        let phys_h = self.height * buf_scale;
 
         let need_new = self
             .canvas
@@ -542,7 +549,7 @@ impl TaskMgrApp {
         self.renderer.render(
             canvas,
             &mut self.text_engine,
-            BUF_SCALE as f32,
+            buf_scale as f32,
             &state,
             &mut self.filter_input,
         );
@@ -561,7 +568,7 @@ impl TaskMgrApp {
         canvas.write_wl_shm_argb8888(shm_slice);
 
         let surf = self.window.wl_surface();
-        surf.set_buffer_scale(BUF_SCALE as i32);
+        surf.set_buffer_scale(buf_scale as i32);
         let _ = buffer.attach_to(surf);
         surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surf.frame(qh, surf.clone());
@@ -619,9 +626,13 @@ impl CompositorHandler for TaskMgrApp {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
-        _new_factor: i32,
+        new_factor: i32,
     ) {
-        self.dirty = true;
+        let next = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != next {
+            self.buf_scale = next;
+            self.dirty = true;
+        }
     }
 
     fn transform_changed(
@@ -815,11 +826,11 @@ impl KeyboardHandler for TaskMgrApp {
                         self.scroll_row = 0;
                         self.apply_filter_from_cache();
                     }
-                    self.filter_focused = false;
+                    self.set_filter_focus(false);
                     self.dirty = true;
                 }
                 Keysym::Return | Keysym::KP_Enter => {
-                    self.filter_focused = false;
+                    self.set_filter_focus(false);
                     self.dirty = true;
                 }
                 Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
@@ -888,7 +899,7 @@ impl KeyboardHandler for TaskMgrApp {
             }
             Keysym::slash => {
                 self.tab = TaskMgrTab::Processes;
-                self.filter_focused = true;
+                self.set_filter_focus(true);
                 self.dirty = true;
             }
             Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
@@ -958,9 +969,10 @@ impl PointerHandler for TaskMgrApp {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        let bs = self.buf_scale.clamp(1, 3);
         for ev in events {
-            let px = (ev.position.0 * BUF_SCALE as f64) as f32;
-            let py = (ev.position.1 * BUF_SCALE as f64) as f32;
+            let px = (ev.position.0 * bs as f64) as f32;
+            let py = (ev.position.1 * bs as f64) as f32;
             self.pointer_pos = ev.position;
 
             match ev.kind {
@@ -993,7 +1005,7 @@ impl PointerHandler for TaskMgrApp {
                     }
                     let sb_hov = self
                         .renderer
-                        .hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                        .hit_test_scrollbar(px, py, bs as f32)
                         .is_some();
                     if sb_hov != self.renderer.hovered_scrollbar {
                         self.renderer.hovered_scrollbar = sb_hov;
@@ -1029,7 +1041,7 @@ impl PointerHandler for TaskMgrApp {
                         continue;
                     }
                     if let Some((sb, sb_hit)) =
-                        self.renderer.hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                        self.renderer.hit_test_scrollbar(px, py, bs as f32)
                     {
                         let total = if self.tab == TaskMgrTab::Services {
                             self.services.len()
@@ -1058,7 +1070,7 @@ impl PointerHandler for TaskMgrApp {
                     if let Some(hit) = self.renderer.hit_test(px, py) {
                         self.handle_click(hit);
                     } else if self.filter_focused {
-                        self.filter_focused = false;
+                        self.set_filter_focus(false);
                         self.dirty = true;
                     }
                 }
@@ -1180,6 +1192,7 @@ fn main() {
         pool,
         width: 960,
         height: 620,
+        buf_scale: 1,
         configured: false,
         dirty: true,
         exit: false,
@@ -1264,12 +1277,14 @@ fn main() {
             break;
         }
 
-        let rem = SAMPLE_INTERVAL
-            .saturating_sub(app.last_sample.elapsed())
-            .as_millis() as i32;
         let base_ms = if app.dirty && app.frame_pending_since.is_some() {
             16
+        } else if app.paused_refresh {
+            300
         } else {
+            let rem = SAMPLE_INTERVAL
+                .saturating_sub(app.last_sample.elapsed())
+                .as_millis() as i32;
             rem.clamp(25, 250)
         };
         let timeout_ms = app.key_repeater.poll_timeout_ms(base_ms);
@@ -1281,8 +1296,18 @@ fn main() {
                 revents: 0,
             };
             let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let _ = guard.read();
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
             } else {
                 drop(guard);
             }

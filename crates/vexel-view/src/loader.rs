@@ -247,11 +247,20 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
 }
 
 /// Extracts basic EXIF metadata (Camera Make/Model, DateTime, Software, Orientation) from JPEG APP1 headers.
+/// Reads only the first 128 KiB to avoid loading multi-megabyte photos on the UI thread.
 pub fn parse_basic_exif(path: &Path) -> Vec<(String, String)> {
-    let Ok(data) = fs::read(path) else {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
-    parse_basic_exif_bytes(&data)
+    let mut header = [0u8; 2];
+    if file.read_exact(&mut header).is_err() || header != [0xFF, 0xD8] {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(64 * 1024);
+    buf.extend_from_slice(&header);
+    let _ = file.take(128 * 1024).read_to_end(&mut buf);
+    parse_basic_exif_bytes(&buf)
 }
 
 pub fn parse_basic_exif_bytes(data: &[u8]) -> Vec<(String, String)> {
@@ -376,6 +385,8 @@ pub struct ImagePrefetcher {
     lru: VecDeque<PathBuf>,
     in_flight: HashMap<PathBuf, ()>,
     max_entries: usize,
+    max_bytes: usize,
+    cached_bytes: usize,
 }
 
 impl ImagePrefetcher {
@@ -401,6 +412,8 @@ impl ImagePrefetcher {
             lru: VecDeque::new(),
             in_flight: HashMap::new(),
             max_entries: max_entries.max(3),
+            max_bytes: 256 * 1024 * 1024,
+            cached_bytes: 0,
         }
     }
 
@@ -412,7 +425,9 @@ impl ImagePrefetcher {
     }
 
     pub fn invalidate(&mut self, path: &Path) {
-        self.cache.remove(path);
+        if let Some(old) = self.cache.remove(path) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(old.rgba.len());
+        }
         self.lru.retain(|p| p != path);
     }
 
@@ -443,12 +458,18 @@ impl ImagePrefetcher {
     }
 
     fn insert(&mut self, path: PathBuf, img: Arc<DecodedImage>) {
+        if let Some(prev) = self.cache.remove(&path) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(prev.rgba.len());
+        }
         self.lru.retain(|p| p != &path);
+        self.cached_bytes = self.cached_bytes.saturating_add(img.rgba.len());
         self.lru.push_back(path.clone());
         self.cache.insert(path, img);
-        while self.lru.len() > self.max_entries {
+        while self.lru.len() > 1 && (self.lru.len() > self.max_entries || self.cached_bytes > self.max_bytes) {
             if let Some(oldest) = self.lru.pop_front() {
-                self.cache.remove(&oldest);
+                if let Some(evicted) = self.cache.remove(&oldest) {
+                    self.cached_bytes = self.cached_bytes.saturating_sub(evicted.rgba.len());
+                }
             }
         }
     }

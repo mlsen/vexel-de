@@ -53,7 +53,6 @@ use crate::editor::{
 use crate::ui::{EditHit, EditRenderer, ProjectSearchOverlay};
 
 const BTN_LEFT: u32 = 0x110;
-const BUF_SCALE: u32 = 2;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +75,7 @@ struct EditApp {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -97,6 +97,7 @@ struct EditApp {
     proj_search_input: TextInput,
     proj_search_hits: Vec<ProjectHit>,
     proj_search_sel: usize,
+    proj_search_debounce: Option<Instant>,
     cmd_input: TextInput,
 
     cua_mode: bool,
@@ -447,7 +448,8 @@ impl EditApp {
             "e" | "edit" => {
                 if let Some(p) = arg {
                     match EditorBuffer::from_file(PathBuf::from(p)) {
-                        Ok(b) => {
+                        Ok(mut b) => {
+                            Self::apply_cfg_to_buffer(&mut b, &self.app_cfg);
                             self.tabs[self.active_tab] = b;
                             self.set_status(vexel_i18n::tf("edit.opened", &[("path", p)]));
                         }
@@ -456,11 +458,12 @@ impl EditApp {
                 }
             }
             "tabnew" | "tabe" => {
-                let b = if let Some(p) = arg {
+                let mut b = if let Some(p) = arg {
                     EditorBuffer::from_file(PathBuf::from(p)).unwrap_or_else(|_| EditorBuffer::new_empty())
                 } else {
                     EditorBuffer::new_empty()
                 };
+                Self::apply_cfg_to_buffer(&mut b, &self.app_cfg);
                 self.tabs.push(b);
                 self.active_tab = self.tabs.len() - 1;
                 self.dirty = true;
@@ -557,8 +560,7 @@ impl EditApp {
                     let key = keysym_to_input_key(sym, utf8);
                     match self.proj_search_input.handle_key(key, utf8, ctrl, shift, alt) {
                         TextInputEvent::Changed => {
-                            let q = self.proj_search_input.text().to_string();
-                            self.proj_search_hits = search_project(&self.project_root, &q, 60);
+                            self.proj_search_debounce = Some(Instant::now() + Duration::from_millis(120));
                             self.proj_search_sel = 0;
                             self.dirty = true;
                             return true;
@@ -748,12 +750,7 @@ impl EditApp {
                         } else {
                             self.buf_mut().push_undo();
                         }
-                        for (i, part) in clip.split('\n').enumerate() {
-                            if i > 0 {
-                                self.buf_mut().insert_newline_autoindent();
-                            }
-                            self.buf_mut().insert_str(part);
-                        }
+                        self.buf_mut().insert_raw_multiline(&clip);
                         self.sync_visible();
                         self.dirty = true;
                     }
@@ -1280,8 +1277,9 @@ impl EditApp {
         if !self.configured || self.width < 16 || self.height < 16 {
             return;
         }
-        let phys_w = self.width * BUF_SCALE;
-        let phys_h = self.height * BUF_SCALE;
+        let buf_scale = self.buf_scale.clamp(1, 3);
+        let phys_w = self.width * buf_scale;
+        let phys_h = self.height * buf_scale;
         let need_new = self
             .canvas
             .as_ref()
@@ -1324,7 +1322,7 @@ impl EditApp {
             canvas,
             &mut self.text_engine,
             &self.theme,
-            BUF_SCALE as f32,
+            buf_scale as f32,
             self.font_pt,
             &self.tabs,
             self.active_tab,
@@ -1351,7 +1349,7 @@ impl EditApp {
                 &mut self.text_engine,
                 phys_w as f32,
                 phys_h as f32,
-                ui_layout_scale(BUF_SCALE as f32),
+                ui_layout_scale(buf_scale as f32),
                 &self.theme,
                 &title,
                 &subtitle,
@@ -1374,7 +1372,7 @@ impl EditApp {
         canvas.write_wl_shm_argb8888(shm_slice);
 
         let surf = self.window.wl_surface();
-        surf.set_buffer_scale(BUF_SCALE as i32);
+        surf.set_buffer_scale(buf_scale as i32);
         let _ = buffer.attach_to(surf);
         surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surf.frame(qh, surf.clone());
@@ -1427,8 +1425,12 @@ fn query_wm_theme() -> Option<Theme> {
 }
 
 impl CompositorHandler for EditApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {
-        self.dirty = true;
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+        let next = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != next {
+            self.buf_scale = next;
+            self.dirty = true;
+        }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
@@ -1502,9 +1504,10 @@ impl KeyboardHandler for EditApp {
 
 impl PointerHandler for EditApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        let bs = self.buf_scale.clamp(1, 3);
         for ev in events {
-            let px = (ev.position.0 * BUF_SCALE as f64) as f32;
-            let py = (ev.position.1 * BUF_SCALE as f64) as f32;
+            let px = (ev.position.0 * bs as f64) as f32;
+            let py = (ev.position.1 * bs as f64) as f32;
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.last_pointer_px = (px, py);
@@ -1525,7 +1528,7 @@ impl PointerHandler for EditApp {
                         continue;
                     }
                     if self.settings_modal.open {
-                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let ui_s = ui_layout_scale(bs as f32);
                         if self.settings_modal.on_pointer_motion(px, py, ui_s) {
                             self.dirty = true;
                         }
@@ -1561,7 +1564,7 @@ impl PointerHandler for EditApp {
                     }
                     let sb_hov = self
                         .renderer
-                        .hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                        .hit_test_scrollbar(px, py, bs as f32)
                         .is_some();
                     if sb_hov != self.renderer.hovered_scrollbar {
                         self.renderer.hovered_scrollbar = sb_hov;
@@ -1601,7 +1604,7 @@ impl PointerHandler for EditApp {
                         continue;
                     }
                     if self.settings_modal.open {
-                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let ui_s = ui_layout_scale(bs as f32);
                         let (redraw, action) = self.settings_modal.on_pointer_press(px, py, ui_s);
                         if let Some(act) = action {
                             self.handle_settings_action(act);
@@ -1622,7 +1625,7 @@ impl PointerHandler for EditApp {
                         }
                     }
                     if let Some((sb, sb_hit)) =
-                        self.renderer.hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                        self.renderer.hit_test_scrollbar(px, py, bs as f32)
                     {
                         match sb_hit {
                             ScrollbarHit::Thumb => {
@@ -1664,9 +1667,7 @@ impl PointerHandler for EditApp {
                             EditHit::CloseTab(i) => self.close_tab(i, false),
                             EditHit::NewTab => {
                                 let mut b = EditorBuffer::new_empty();
-                                if self.cua_mode {
-                                    b.mode = VimMode::Insert;
-                                }
+                                Self::apply_cfg_to_buffer(&mut b, &self.app_cfg);
                                 self.tabs.push(b);
                                 self.active_tab = self.tabs.len() - 1;
                                 self.dirty = true;
@@ -1764,9 +1765,9 @@ impl PointerHandler for EditApp {
                     }
                     if self.settings_modal.open {
                         let px_delta = if vertical.discrete != 0 {
-                            (vertical.discrete as f32) * 36.0 * BUF_SCALE as f32
+                            (vertical.discrete as f32) * 36.0 * bs as f32
                         } else {
-                            (vertical.absolute as f32) * 2.5 * BUF_SCALE as f32
+                            (vertical.absolute as f32) * 2.5 * bs as f32
                         };
                         if self.settings_modal.scroll_by(px_delta) {
                             self.dirty = true;
@@ -1909,6 +1910,7 @@ fn main() {
         pool,
         width: 980,
         height: 660,
+        buf_scale: 1,
         configured: false,
         dirty: true,
         exit: false,
@@ -1926,6 +1928,7 @@ fn main() {
         proj_search_input: TextInput::new(),
         proj_search_hits: Vec::new(),
         proj_search_sel: 0,
+        proj_search_debounce: None,
         cmd_input: TextInput::new(),
         cua_mode: app_cfg.cua_mode,
         app_cfg,
@@ -1966,6 +1969,16 @@ fn main() {
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             app.process_key(sym, utf8.as_deref());
+        }
+
+        if let Some(at) = app.proj_search_debounce {
+            if Instant::now() >= at {
+                app.proj_search_debounce = None;
+                let q = app.proj_search_input.text().to_string();
+                app.proj_search_hits = search_project(&app.project_root, &q, 60);
+                app.proj_search_sel = 0;
+                app.dirty = true;
+            }
         }
 
         if let Some(until) = app.status_until {
@@ -2011,11 +2024,27 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let base_ms = if app.dirty && app.frame_pending_since.is_some() { 16 } else { 120 };
+            let base_ms = if app.dirty && app.frame_pending_since.is_some() {
+                16
+            } else if app.proj_search_debounce.is_some() {
+                40
+            } else {
+                300
+            };
             let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let _ = guard.read();
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
             } else {
                 drop(guard);
             }

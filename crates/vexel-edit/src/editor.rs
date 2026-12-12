@@ -156,7 +156,12 @@ impl EditorBuffer {
         let Some(path) = self.path.clone() else {
             return Err(vexel_i18n::t("edit.err_no_filename"));
         };
-        if let Some(parent) = path.parent() {
+        let target_path = match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
+            _ => path.clone(),
+        };
+        let orig_perms = fs::metadata(&target_path).ok().map(|m| m.permissions());
+        if let Some(parent) = target_path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
             }
@@ -172,11 +177,23 @@ impl EditorBuffer {
         }
         let mut content = self.lines.join("\n");
         content.push('\n');
-        let tmp = path.with_extension("vexel-edit.tmp");
+        let tmp_name = format!(
+            ".{}.vexel-edit.{}.tmp",
+            target_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".into()),
+            std::process::id()
+        );
+        let tmp = target_path.with_file_name(tmp_name);
         fs::write(&tmp, content.as_bytes()).map_err(|e| {
             vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())])
         })?;
-        fs::rename(&tmp, &path).map_err(|e| {
+        if let Some(perms) = orig_perms {
+            let _ = fs::set_permissions(&tmp, perms);
+        }
+        fs::rename(&tmp, &target_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
             vexel_i18n::tf("edit.err_rename", &[("error", &e.to_string())])
         })?;
         self.modified = false;
@@ -264,6 +281,7 @@ impl EditorBuffer {
         self.lines = prev.lines;
         self.row = prev.row;
         self.col = prev.col;
+        self.visual_anchor = None;
         self.modified = self.saved_undo_depth != Some(self.undo_stack.len());
         self.clamp_cursor();
         true
@@ -281,9 +299,36 @@ impl EditorBuffer {
         self.lines = next.lines;
         self.row = next.row;
         self.col = next.col;
+        self.visual_anchor = None;
         self.modified = self.saved_undo_depth != Some(self.undo_stack.len());
         self.clamp_cursor();
         true
+    }
+
+    /// Inserts possibly-multiline text verbatim at the cursor without triggering auto-indent
+    /// or per-line undo snapshots. Caller should call `push_undo()` once before invoking.
+    pub fn insert_raw_multiline(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let parts: Vec<&str> = normalized.split('\n').collect();
+        if parts.len() <= 1 {
+            self.insert_str(parts.first().copied().unwrap_or(""));
+            return;
+        }
+        let b = Self::byte_idx(&self.lines[self.row], self.col);
+        let tail = self.lines[self.row].split_off(b);
+        self.lines[self.row].push_str(parts[0]);
+        for part in &parts[1..parts.len() - 1] {
+            self.row += 1;
+            self.lines.insert(self.row, (*part).to_string());
+        }
+        let last = parts[parts.len() - 1];
+        self.row += 1;
+        let mut last_line = String::with_capacity(last.len() + tail.len());
+        last_line.push_str(last);
+        last_line.push_str(&tail);
+        self.lines.insert(self.row, last_line);
+        self.col = last.chars().count();
+        self.modified = true;
     }
 
     pub fn select_all(&mut self) {
@@ -992,12 +1037,7 @@ pub fn search_project(root: &Path, query: &str, max_hits: usize) -> Vec<ProjectH
 }
 
 pub fn read_wayland_clipboard() -> Option<String> {
-    let out = Command::new("wl-paste").arg("--no-newline").output().ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        None
-    }
+    vexel_ui::read_clipboard_text()
 }
 
 #[cfg(test)]

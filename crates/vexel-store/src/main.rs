@@ -47,7 +47,6 @@ use crate::backend::{
 use crate::ui::{ModalInfo, RenderView, StoreHit, StoreRenderer, StoreTab};
 
 const BTN_LEFT: u32 = 0x110;
-const BUF_SCALE: u32 = 2;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
 
 #[derive(Debug, Clone)]
@@ -84,6 +83,7 @@ struct StoreApp {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -710,8 +710,9 @@ impl StoreApp {
     }
 
     fn render(&mut self, qh: &QueueHandle<Self>) {
-        let bw = (self.width * BUF_SCALE).max(1);
-        let bh = (self.height * BUF_SCALE).max(1);
+        let buf_scale = self.buf_scale.clamp(1, 3);
+        let bw = (self.width * buf_scale).max(1);
+        let bh = (self.height * buf_scale).max(1);
 
         let needs_new = self
             .canvas
@@ -811,7 +812,7 @@ impl StoreApp {
             &mut self.text_engine,
             &mut self.search_input,
             &view,
-            BUF_SCALE as f32,
+            buf_scale as f32,
         );
 
         let stride = (bw * 4) as i32;
@@ -821,7 +822,7 @@ impl StoreApp {
         {
             canvas.write_wl_shm_argb8888(shm_slice);
             let surface = self.window.wl_surface();
-            surface.set_buffer_scale(BUF_SCALE as i32);
+            surface.set_buffer_scale(buf_scale as i32);
             let _ = buffer.attach_to(surface);
             surface.damage_buffer(0, 0, bw as i32, bh as i32);
             surface.frame(qh, surface.clone());
@@ -854,7 +855,13 @@ fn keysym_to_input_key(sym: Keysym) -> InputKey {
 }
 
 impl CompositorHandler for StoreApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+        let next = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != next {
+            self.buf_scale = next;
+            self.dirty = true;
+        }
+    }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending_since = None;
@@ -1148,8 +1155,11 @@ impl KeyboardHandler for StoreApp {
         event: KeyEvent,
     ) {
         self.handle_key_action(event.keysym, event.utf8.as_deref());
-        self.key_repeater
-            .on_press((event.raw_code, event.keysym, event.utf8));
+        // Never auto-repeat Return/Escape so holding Enter cannot confirm destructive modals!
+        if !matches!(event.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::Escape) {
+            self.key_repeater
+                .on_press((event.raw_code, event.keysym, event.utf8));
+        }
     }
     fn release_key(
         &mut self,
@@ -1252,6 +1262,7 @@ fn main() {
         pool,
         width: 1020,
         height: 640,
+        buf_scale: 1,
         configured: false,
         dirty: true,
         exit: false,
@@ -1361,7 +1372,7 @@ fn main() {
         } else if app.search_debounce.is_some() {
             50
         } else {
-            100
+            300
         };
         let timeout_ms = app.key_repeater.poll_timeout_ms(base_timeout);
 
@@ -1372,8 +1383,18 @@ fn main() {
                 revents: 0,
             };
             let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let _ = guard.read();
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
             } else {
                 drop(guard);
             }
