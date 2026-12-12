@@ -31,7 +31,10 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, KeyRepeater, TextEngine};
+use vexel_ui::{
+    query_wm_locale, Canvas, InputKey, KeyRepeater, ScrollbarHit, TextEngine, TextInput,
+    TextInputEvent,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -40,7 +43,7 @@ use wayland_client::{
 
 use crate::metrics::{
     control_user_service, list_user_services, send_signal, sort_processes, MetricsSampler,
-    ProcSortCol, SystemSnapshot, UserServiceInfo,
+    ProcEntry, ProcSortCol, SystemSnapshot, UserServiceInfo,
 };
 use crate::ui::{RenderState, TaskMgrHit, TaskMgrRenderer, TaskMgrTab};
 
@@ -91,10 +94,14 @@ struct TaskMgrApp {
     tab: TaskMgrTab,
     sampler: MetricsSampler,
     snapshot: SystemSnapshot,
+    all_processes: Vec<ProcEntry>,
     sort_col: ProcSortCol,
     sort_asc: bool,
-    filter: String,
+    filter_input: TextInput,
     filter_focused: bool,
+    paused_refresh: bool,
+    pending_kill: Option<(i32, String)>,
+    dragging_scrollbar: Option<f32>,
     selected_pid: Option<i32>,
     services: Vec<UserServiceInfo>,
     selected_service: Option<usize>,
@@ -105,6 +112,7 @@ struct TaskMgrApp {
     status_until: Option<Instant>,
     last_sample: Instant,
     last_theme_poll: Instant,
+    frame_pending_since: Option<Instant>,
 
     text_engine: TextEngine,
     renderer: TaskMgrRenderer,
@@ -125,10 +133,32 @@ impl TaskMgrApp {
     }
 
     fn resample_now(&mut self) {
-        self.snapshot = self
-            .sampler
-            .sample(self.sort_col, self.sort_asc, &self.filter);
+        let full = self.sampler.sample(self.sort_col, self.sort_asc, "");
+        self.all_processes = full.processes.clone();
+        self.snapshot = full;
+        self.apply_filter_from_cache();
         self.last_sample = Instant::now();
+        self.clamp_selection_and_scroll();
+        self.dirty = true;
+    }
+
+    fn apply_filter_from_cache(&mut self) {
+        let q = self.filter_input.text().trim().to_ascii_lowercase();
+        let mut procs: Vec<ProcEntry> = if q.is_empty() {
+            self.all_processes.clone()
+        } else {
+            self.all_processes
+                .iter()
+                .filter(|p| {
+                    p.name.to_ascii_lowercase().contains(&q)
+                        || p.cmdline.to_ascii_lowercase().contains(&q)
+                        || p.pid.to_string().contains(&q)
+                })
+                .cloned()
+                .collect()
+        };
+        sort_processes(&mut procs, self.sort_col, self.sort_asc);
+        self.snapshot.processes = procs;
         self.clamp_selection_and_scroll();
         self.dirty = true;
     }
@@ -150,12 +180,52 @@ impl TaskMgrApp {
         let pids = self.current_list_pids();
         if let Some(sel) = self.selected_pid {
             if !pids.contains(&sel) {
-                self.selected_pid = pids.first().copied();
+                // Do NOT jump selection to row 0 when a process exits — avoids killing an unintended process!
+                self.selected_pid = None;
             }
         }
         let vis = self.renderer.visible_rows.max(1);
         let max_scroll = pids.len().saturating_sub(vis);
         self.scroll_row = self.scroll_row.min(max_scroll);
+    }
+
+    fn request_sigkill(&mut self) {
+        let Some(pid) = self.selected_pid else {
+            self.set_status(vexel_i18n::t("taskmgr.status_no_proc"));
+            return;
+        };
+        let proc_name = self
+            .snapshot
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| format!("PID {pid}"));
+        self.pending_kill = Some((pid, proc_name));
+        self.renderer.hovered_confirm = None;
+        self.dirty = true;
+    }
+
+    fn execute_pending_kill(&mut self) {
+        let Some((pid, proc_name)) = self.pending_kill.take() else {
+            return;
+        };
+        match send_signal(pid, libc::SIGKILL) {
+            Ok(()) => {
+                self.set_status(vexel_i18n::tf(
+                    "taskmgr.status_signal_sent",
+                    &[
+                        ("signal", "SIGKILL"),
+                        ("name", &proc_name),
+                        ("pid", &pid.to_string()),
+                    ],
+                ));
+                self.resample_now();
+            }
+            Err(e) => {
+                self.set_status(format!("{proc_name} (PID {pid}): {e}"));
+            }
+        }
     }
 
     fn refresh_services(&mut self) {
@@ -287,6 +357,7 @@ impl TaskMgrApp {
             self.sort_col = col;
             self.sort_asc = matches!(col, ProcSortCol::Name | ProcSortCol::Pid);
         }
+        sort_processes(&mut self.all_processes, self.sort_col, self.sort_asc);
         sort_processes(&mut self.snapshot.processes, self.sort_col, self.sort_asc);
         self.scroll_row = 0;
         self.dirty = true;
@@ -294,32 +365,33 @@ impl TaskMgrApp {
 
     fn handle_repeat_key(&mut self, sym: Keysym, utf8: Option<&str>) {
         let page = (self.renderer.visible_rows.saturating_sub(2)).max(4) as isize;
+        if self.filter_focused
+            && !matches!(sym, Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down)
+        {
+            let key = keysym_to_input_key(sym, utf8);
+            match self.filter_input.handle_key(
+                key,
+                utf8,
+                self.modifiers.ctrl,
+                self.modifiers.shift,
+                self.modifiers.alt,
+            ) {
+                TextInputEvent::Changed => {
+                    self.scroll_row = 0;
+                    self.apply_filter_from_cache();
+                }
+                TextInputEvent::Moved => {
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+            return;
+        }
         match sym {
             Keysym::Up => self.move_selection(-1),
             Keysym::Down => self.move_selection(1),
             Keysym::Page_Up => self.move_selection(-page),
             Keysym::Page_Down => self.move_selection(page),
-            Keysym::BackSpace if self.filter_focused => {
-                if self.filter.pop().is_some() {
-                    self.scroll_row = 0;
-                    self.resample_now();
-                }
-            }
-            _ if self.filter_focused => {
-                if let Some(txt) = utf8 {
-                    let mut changed = false;
-                    for ch in txt.chars() {
-                        if !ch.is_control() {
-                            self.filter.push(ch);
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        self.scroll_row = 0;
-                        self.resample_now();
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -337,18 +409,27 @@ impl TaskMgrApp {
                 }
                 self.dirty = true;
             }
+            TaskMgrHit::ToggleFreeze => {
+                self.paused_refresh = !self.paused_refresh;
+                if !self.paused_refresh {
+                    self.resample_now();
+                } else {
+                    self.dirty = true;
+                }
+            }
             TaskMgrHit::FilterBox => {
                 self.filter_focused = true;
+                self.filter_input.focused = true;
                 self.dirty = true;
             }
             TaskMgrHit::FilterClear => {
-                self.filter.clear();
+                self.filter_input.clear();
                 self.filter_focused = false;
                 self.scroll_row = 0;
-                self.resample_now();
+                self.apply_filter_from_cache();
             }
             TaskMgrHit::BtnTerminate => self.apply_signal(libc::SIGTERM, "SIGTERM"),
-            TaskMgrHit::BtnKill => self.apply_signal(libc::SIGKILL, "SIGKILL"),
+            TaskMgrHit::BtnKill => self.request_sigkill(),
             TaskMgrHit::BtnPauseResume => self.toggle_pause_resume(),
             TaskMgrHit::SortCol(col) => self.toggle_sort(col),
             TaskMgrHit::ProcRow(pid) => {
@@ -376,21 +457,36 @@ impl TaskMgrApp {
     }
 
     fn poll_theme(&mut self) {
-        if self.last_theme_poll.elapsed() < Duration::from_millis(1500) {
+        if self.last_theme_poll.elapsed() < Duration::from_millis(4000) {
             return;
         }
         self.last_theme_poll = Instant::now();
         if let Some(theme) = query_wm_theme() {
             if theme.meta.id != self.theme.meta.id
+                || theme.typography.ui_font != self.theme.typography.ui_font
+                || theme.typography.mono_font != self.theme.typography.mono_font
                 || (theme.typography.ui_scale - self.theme.typography.ui_scale).abs() > 0.01
             {
                 self.theme = theme;
                 self.dirty = true;
             }
         }
+        if let Some(locale_info) = query_wm_locale() {
+            if locale_info.active != vexel_i18n::current_locale() {
+                vexel_i18n::set_locale(&locale_info.active);
+                self.window.set_title(vexel_i18n::t("taskmgr.window_title"));
+                self.dirty = true;
+            }
+        }
     }
 
-    fn render(&mut self) {
+    fn can_draw_now(&self) -> bool {
+        self.frame_pending_since
+            .map(|t| t.elapsed() >= Duration::from_millis(33))
+            .unwrap_or(true)
+    }
+
+    fn render(&mut self, qh: &QueueHandle<Self>) {
         if !self.configured || self.width < 16 || self.height < 16 {
             return;
         }
@@ -420,14 +516,21 @@ impl TaskMgrApp {
             ""
         };
 
+        let confirm_kill = self
+            .pending_kill
+            .as_ref()
+            .map(|(pid, name)| (*pid, name.as_str()));
+
         let state = RenderState {
             theme: &self.theme,
             tab: self.tab,
             snapshot: &self.snapshot,
             sort_col: self.sort_col,
             sort_asc: self.sort_asc,
-            filter: &self.filter,
             filter_focused: self.filter_focused,
+            paused_refresh: self.paused_refresh,
+            dragging_scrollbar: self.dragging_scrollbar.is_some(),
+            confirm_kill,
             selected_pid: self.selected_pid,
             services: &self.services,
             selected_service: self.selected_service,
@@ -436,8 +539,13 @@ impl TaskMgrApp {
             status_msg: status_now,
         };
 
-        self.renderer
-            .render(canvas, &mut self.text_engine, BUF_SCALE as f32, &state);
+        self.renderer.render(
+            canvas,
+            &mut self.text_engine,
+            BUF_SCALE as f32,
+            &state,
+            &mut self.filter_input,
+        );
 
         let stride = (phys_w * 4) as i32;
         let Ok((buffer, shm_slice)) = self.pool.create_buffer(
@@ -456,8 +564,37 @@ impl TaskMgrApp {
         surf.set_buffer_scale(BUF_SCALE as i32);
         let _ = buffer.attach_to(surf);
         surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surf.frame(qh, surf.clone());
         surf.commit();
+        self.frame_pending_since = Some(Instant::now());
         self.dirty = false;
+    }
+}
+
+fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
+    match sym {
+        Keysym::Left => InputKey::Left,
+        Keysym::Right => InputKey::Right,
+        Keysym::Home => InputKey::Home,
+        Keysym::End => InputKey::End,
+        Keysym::BackSpace => InputKey::BackSpace,
+        Keysym::Delete => InputKey::Delete,
+        Keysym::Return | Keysym::KP_Enter => InputKey::Return,
+        Keysym::Escape => InputKey::Escape,
+        Keysym::Tab | Keysym::ISO_Left_Tab => InputKey::Tab,
+        _ => {
+            if let Some(ch) = utf8.and_then(|s| s.chars().next()) {
+                if !ch.is_control() {
+                    return InputKey::Char(ch);
+                }
+            }
+            let raw = sym.raw();
+            if (0x20..=0x7e).contains(&raw) {
+                InputKey::Char(raw as u8 as char)
+            } else {
+                InputKey::Other
+            }
+        }
     }
 }
 
@@ -503,6 +640,7 @@ impl CompositorHandler for TaskMgrApp {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        self.frame_pending_since = None;
     }
 
     fn surface_enter(
@@ -641,6 +779,21 @@ impl KeyboardHandler for TaskMgrApp {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
 
+        // SIGKILL confirmation modal
+        if self.pending_kill.is_some() {
+            match sym {
+                Keysym::Escape => {
+                    self.pending_kill = None;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.execute_pending_kill();
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if ctrl && (sym == Keysym::q || sym == Keysym::Q) {
             self.exit = true;
             return;
@@ -648,6 +801,8 @@ impl KeyboardHandler for TaskMgrApp {
         if ctrl && (sym == Keysym::f || sym == Keysym::F) {
             self.tab = TaskMgrTab::Processes;
             self.filter_focused = true;
+            self.filter_input.focused = true;
+            self.filter_input.select_all();
             self.dirty = true;
             return;
         }
@@ -655,10 +810,10 @@ impl KeyboardHandler for TaskMgrApp {
         if self.filter_focused {
             match sym {
                 Keysym::Escape => {
-                    if !self.filter.is_empty() {
-                        self.filter.clear();
+                    if !self.filter_input.is_empty() {
+                        self.filter_input.clear();
                         self.scroll_row = 0;
-                        self.resample_now();
+                        self.apply_filter_from_cache();
                     }
                     self.filter_focused = false;
                     self.dirty = true;
@@ -667,31 +822,33 @@ impl KeyboardHandler for TaskMgrApp {
                     self.filter_focused = false;
                     self.dirty = true;
                 }
-                Keysym::BackSpace | Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
+                Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
                     self.handle_repeat_key(sym, None);
                     self.key_repeater.on_press((event.raw_code, sym, None));
                 }
                 _ => {
-                    if let Some(txt) = event.utf8.as_deref() {
-                        let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                        if !clean.is_empty() {
-                            self.handle_repeat_key(sym, Some(&clean));
-                            self.key_repeater.on_press((event.raw_code, sym, Some(clean)));
-                        }
-                    }
+                    self.handle_repeat_key(sym, event.utf8.as_deref());
+                    self.key_repeater
+                        .on_press((event.raw_code, sym, event.utf8));
                 }
             }
             return;
         }
 
         match sym {
-            Keysym::Escape | Keysym::q => {
-                if !self.filter.is_empty() && sym == Keysym::Escape {
-                    self.filter.clear();
+            Keysym::Escape => {
+                if !self.filter_input.is_empty() {
+                    self.filter_input.clear();
                     self.scroll_row = 0;
+                    self.apply_filter_from_cache();
+                }
+            }
+            Keysym::space => {
+                self.paused_refresh = !self.paused_refresh;
+                if !self.paused_refresh {
                     self.resample_now();
                 } else {
-                    self.exit = true;
+                    self.dirty = true;
                 }
             }
             Keysym::_1 => {
@@ -753,13 +910,13 @@ impl KeyboardHandler for TaskMgrApp {
             }
             Keysym::Delete => {
                 if shift {
-                    self.apply_signal(libc::SIGKILL, "SIGKILL");
+                    self.request_sigkill();
                 } else {
                     self.apply_signal(libc::SIGTERM, "SIGTERM");
                 }
             }
             Keysym::k => self.apply_signal(libc::SIGTERM, "SIGTERM"),
-            Keysym::K => self.apply_signal(libc::SIGKILL, "SIGKILL"),
+            Keysym::K => self.request_sigkill(),
             Keysym::p | Keysym::P => self.toggle_pause_resume(),
             Keysym::r | Keysym::F5 => {
                 self.resample_now();
@@ -808,6 +965,40 @@ impl PointerHandler for TaskMgrApp {
 
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    if self.pending_kill.is_some() {
+                        let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
+                            if ok.contains(px, py) {
+                                Some(true)
+                            } else if cancel.contains(px, py) {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        });
+                        if next_hov != self.renderer.hovered_confirm {
+                            self.renderer.hovered_confirm = next_hov;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if let Some(grab_off) = self.dragging_scrollbar {
+                        if let Some(sb) = self.renderer.scrollbar {
+                            let next = sb.offset_for_pointer(py, grab_off);
+                            if next != self.scroll_row {
+                                self.scroll_row = next;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+                    let sb_hov = self
+                        .renderer
+                        .hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                        .is_some();
+                    if sb_hov != self.renderer.hovered_scrollbar {
+                        self.renderer.hovered_scrollbar = sb_hov;
+                        self.dirty = true;
+                    }
                     let hit = self.renderer.hit_test(px, py);
                     if hit != self.hovered {
                         self.hovered = hit;
@@ -815,16 +1006,64 @@ impl PointerHandler for TaskMgrApp {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.hovered.is_some() {
+                    if self.hovered.is_some()
+                        || self.renderer.hovered_scrollbar
+                        || self.renderer.hovered_confirm.is_some()
+                    {
                         self.hovered = None;
+                        self.renderer.hovered_scrollbar = false;
+                        self.renderer.hovered_confirm = None;
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    if self.pending_kill.is_some() {
+                        if let Some((ok, cancel)) = self.renderer.confirm_rects {
+                            if ok.contains(px, py) {
+                                self.execute_pending_kill();
+                            } else if cancel.contains(px, py) {
+                                self.pending_kill = None;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some((sb, sb_hit)) =
+                        self.renderer.hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                    {
+                        let total = if self.tab == TaskMgrTab::Services {
+                            self.services.len()
+                        } else {
+                            self.current_list_pids().len()
+                        };
+                        let vis = self.renderer.visible_rows.max(1);
+                        let max_scroll = total.saturating_sub(vis);
+                        match sb_hit {
+                            ScrollbarHit::Thumb => {
+                                self.dragging_scrollbar = Some(py - sb.thumb.y);
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::TrackAbove => {
+                                self.scroll_row = self.scroll_row.saturating_sub(vis);
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::TrackBelow => {
+                                self.scroll_row = (self.scroll_row + vis).min(max_scroll);
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::None => {}
+                        }
+                        continue;
+                    }
                     if let Some(hit) = self.renderer.hit_test(px, py) {
                         self.handle_click(hit);
                     } else if self.filter_focused {
                         self.filter_focused = false;
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if self.dragging_scrollbar.take().is_some() {
                         self.dirty = true;
                     }
                 }
@@ -924,7 +1163,10 @@ fn main() {
     });
     let mut sampler = MetricsSampler::new();
     let snapshot = sampler.sample(ProcSortCol::Cpu, false, "");
+    let all_processes = snapshot.processes.clone();
     let first_pid = snapshot.processes.first().map(|p| p.pid);
+    let mut filter_input = TextInput::new();
+    filter_input.focused = false;
 
     let mut app = TaskMgrApp {
         registry_state: RegistryState::new(&globals),
@@ -946,10 +1188,14 @@ fn main() {
         tab: initial_tab,
         sampler,
         snapshot,
+        all_processes,
         sort_col: ProcSortCol::Cpu,
         sort_asc: false,
-        filter: String::new(),
+        filter_input,
         filter_focused: false,
+        paused_refresh: false,
+        pending_kill: None,
+        dragging_scrollbar: None,
         selected_pid: first_pid,
         services: if initial_tab == TaskMgrTab::Services {
             list_user_services()
@@ -964,6 +1210,7 @@ fn main() {
         status_until: None,
         last_sample: Instant::now(),
         last_theme_poll: Instant::now(),
+        frame_pending_since: None,
 
         text_engine: TextEngine::new(),
         renderer: TaskMgrRenderer::new(),
@@ -992,8 +1239,8 @@ fn main() {
             app.handle_repeat_key(sym, utf8.as_deref());
         }
 
-        // Periodic 1s /proc telemetry sample
-        if app.last_sample.elapsed() >= SAMPLE_INTERVAL {
+        // Periodic 1s /proc telemetry sample (skipped while paused/frozen)
+        if !app.paused_refresh && app.last_sample.elapsed() >= SAMPLE_INTERVAL {
             app.resample_now();
         }
 
@@ -1008,8 +1255,8 @@ fn main() {
 
         app.poll_theme();
 
-        if app.dirty && app.configured {
-            app.render();
+        if app.dirty && app.configured && app.can_draw_now() {
+            app.render(&qh);
         }
 
         let _ = conn.flush();
@@ -1020,7 +1267,12 @@ fn main() {
         let rem = SAMPLE_INTERVAL
             .saturating_sub(app.last_sample.elapsed())
             .as_millis() as i32;
-        let timeout_ms = app.key_repeater.poll_timeout_ms(rem.clamp(25, 250));
+        let base_ms = if app.dirty && app.frame_pending_since.is_some() {
+            16
+        } else {
+            rem.clamp(25, 250)
+        };
+        let timeout_ms = app.key_repeater.poll_timeout_ms(base_ms);
 
         if let Some(guard) = event_queue.prepare_read() {
             let mut pfd = libc::pollfd {

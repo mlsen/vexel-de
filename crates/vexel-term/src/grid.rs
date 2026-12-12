@@ -69,6 +69,7 @@ pub struct TerminalGrid {
     pub rows: usize,
     pub cells: Vec<Vec<Cell>>,
     pub scrollback: VecDeque<Vec<Cell>>,
+    pub max_scrollback: usize,
     pub scroll_offset: usize,
 
     pub cursor_row: usize,
@@ -106,6 +107,7 @@ impl TerminalGrid {
             rows,
             cells: vec![vec![Cell::default(); cols]; rows],
             scrollback: VecDeque::with_capacity(256),
+            max_scrollback: MAX_SCROLLBACK,
             scroll_offset: 0,
             cursor_row: 0,
             cursor_col: 0,
@@ -191,8 +193,16 @@ impl TerminalGrid {
         }
     }
 
+    pub fn set_max_scrollback(&mut self, limit: usize) {
+        self.max_scrollback = limit.clamp(500, 50_000);
+        while self.scrollback.len() > self.max_scrollback {
+            self.scrollback.pop_front();
+        }
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+    }
+
     fn push_scrollback(&mut self, line: Vec<Cell>) {
-        if self.scrollback.len() >= MAX_SCROLLBACK {
+        while self.scrollback.len() >= self.max_scrollback {
             self.scrollback.pop_front();
         }
         self.scrollback.push_back(line);

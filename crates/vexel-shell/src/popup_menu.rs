@@ -22,7 +22,6 @@ pub enum PopupMenuAction {
     },
     UnpinApp(String),
     Spawn(String),
-    SetTheme(String),
     ShowDesktop,
     Reload,
     PowerAction(&'static str),
@@ -44,6 +43,7 @@ pub enum PopupMenuEntry {
 pub struct PopupMenuState {
     pub entries: Vec<PopupMenuEntry>,
     pub hovered: Option<usize>,
+    pub scroll_offset: usize,
     pub hit_zones: Vec<(HitRect, usize)>,
     pub render_scale: f32,
 }
@@ -53,8 +53,33 @@ impl PopupMenuState {
         Self {
             entries: sanitize_entries(entries),
             hovered: None,
+            scroll_offset: 0,
             hit_zones: Vec::new(),
             render_scale: 2.0,
+        }
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        let max_off = self.entries.len().saturating_sub(10);
+        if max_off == 0 {
+            self.scroll_offset = 0;
+            return;
+        }
+        self.scroll_offset = (self.scroll_offset as isize + delta).clamp(0, max_off as isize) as usize;
+    }
+
+    pub fn select_edge(&mut self, first: bool) {
+        let iter = self.entries.iter().enumerate().filter_map(|(i, e)| match e {
+            PopupMenuEntry::Item { enabled: true, .. } => Some(i),
+            _ => None,
+        });
+        self.hovered = if first { iter.min() } else { iter.max() };
+        if let Some(h) = self.hovered {
+            if h < self.scroll_offset {
+                self.scroll_offset = h;
+            } else if h >= self.scroll_offset + 12 {
+                self.scroll_offset = h.saturating_sub(11);
+            }
         }
     }
 
@@ -72,7 +97,10 @@ impl PopupMenuState {
             }
         }
         let w = (max_chars as u32 * 7 + 44).clamp(192, 300);
-        (w, h.clamp(38, 420))
+        (
+            vexel_ui::scale_logical_u32(w),
+            vexel_ui::scale_logical_u32(h.clamp(38, 420)),
+        )
     }
 
     pub fn hit_test(&self, px: f64, py: f64) -> Option<usize> {
@@ -114,6 +142,11 @@ impl PopupMenuState {
             }
         };
         self.hovered = Some(next);
+        if next < self.scroll_offset {
+            self.scroll_offset = next;
+        } else if next >= self.scroll_offset + 12 {
+            self.scroll_offset = next.saturating_sub(11);
+        }
     }
 
     pub fn selected_action(&self) -> Option<PopupMenuAction> {
@@ -134,7 +167,7 @@ impl PopupMenuState {
 
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
-        let s = buf_scale.clamp(1.0, 3.0);
+        let s = vexel_ui::ui_layout_scale(buf_scale);
 
         let is_fluent = theme.effects.blur_radius > 0;
         let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 255))
@@ -169,7 +202,9 @@ impl PopupMenuState {
         canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.0 * s).max(1.0), border);
 
         let mut y = pad;
-        for (idx, entry) in self.entries.iter().enumerate() {
+        let max_off = self.entries.len().saturating_sub(10);
+        let skip = self.scroll_offset.min(max_off);
+        for (idx, entry) in self.entries.iter().enumerate().skip(skip) {
             match entry {
                 PopupMenuEntry::Separator => {
                     let sy = y + sep_h / 2;
@@ -246,7 +281,7 @@ impl PopupMenuState {
                         text_pri
                     };
 
-                    text.draw_text(
+                    text.draw_text_ellipsized(
                         canvas,
                         label,
                         lbl_x,
@@ -320,7 +355,7 @@ pub fn render_tooltip(
 ) {
     let w = canvas.width() as i32;
     let h = canvas.height() as i32;
-    let s = buf_scale.clamp(1.0, 3.0);
+    let s = vexel_ui::ui_layout_scale(buf_scale);
 
     let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 255)).with_alpha(248);
     let border = Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255));

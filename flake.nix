@@ -2,7 +2,7 @@
   description = "VEXEL DE — Lightweight Windows-Style Wayland Desktop Environment in Rust";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
   };
 
   outputs = { self, nixpkgs }:
@@ -37,10 +37,20 @@
         <fontconfig>
           <cachedir prefix="xdg">vexel-fontconfig</cachedir>
           <dir>${pkgs.jetbrains-mono}/share/fonts</dir>
+          <dir>${pkgs.nerd-fonts.jetbrains-mono}/share/fonts</dir>
           <dir>${pkgs.inter}/share/fonts</dir>
+          <dir>${pkgs.roboto}/share/fonts</dir>
+          <dir>${pkgs.cantarell-fonts}/share/fonts</dir>
+          <dir>${pkgs.liberation_ttf}/share/fonts</dir>
+          <dir>${pkgs.fira-code}/share/fonts</dir>
+          <dir>${pkgs.hack-font}/share/fonts</dir>
+          <dir>${pkgs.source-code-pro}/share/fonts</dir>
           <alias>
             <family>monospace</family>
-            <prefer><family>JetBrains Mono</family></prefer>
+            <prefer>
+              <family>JetBrainsMono Nerd Font</family>
+              <family>JetBrains Mono</family>
+            </prefer>
           </alias>
           <alias>
             <family>sans-serif</family>

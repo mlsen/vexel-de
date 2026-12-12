@@ -2,8 +2,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -28,7 +29,10 @@ use smithay_client_toolkit::{
 };
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, Color, KeyRepeater, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{
+    draw_spinner, Canvas, Color, InputKey, KeyRepeater, TextAlign, TextEngine, TextInput,
+    TextInputEvent, TextStyle, UiRect,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -37,8 +41,8 @@ use wayland_client::{
 
 const BTN_LEFT: u32 = 0x110;
 const BUF_SCALE: u32 = 2;
-const DIALOG_W: u32 = 440;
-const DIALOG_H: u32 = 264;
+const DIALOG_W: u32 = 524;
+const DIALOG_H: u32 = 336;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
 
 #[derive(Debug, Clone)]
@@ -51,14 +55,17 @@ pub struct AuthPromptRequest {
 
 #[derive(Debug, Clone)]
 pub enum PromptOutcome {
-    Submitted(String),
+    Authenticated,
     Cancelled,
 }
+
+type VerifyFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogHit {
     Cancel,
     Submit,
+    Eye,
 }
 
 struct PromptApp {
@@ -79,10 +86,17 @@ struct PromptApp {
 
     theme: Theme,
     req: AuthPromptRequest,
-    password: String,
+    password_input: TextInput,
+    modifiers: Modifiers,
+    verify_fn: VerifyFn,
+    checking: bool,
+    checking_since: Option<Instant>,
+    auth_rx: Option<Receiver<Result<(), String>>>,
+    error_shake_start: Option<Instant>,
     hovered: Option<DialogHit>,
     cancel_rect: (f32, f32, f32, f32),
     submit_rect: (f32, f32, f32, f32),
+    eye_rect: Option<UiRect>,
 
     text_engine: TextEngine,
     canvas: Option<Canvas>,
@@ -92,10 +106,41 @@ struct PromptApp {
 }
 
 impl PromptApp {
+    fn submit_password(&mut self) {
+        if self.checking {
+            return;
+        }
+        if self.password_input.is_empty() {
+            self.error_shake_start = Some(Instant::now());
+            self.dirty = true;
+            return;
+        }
+        self.checking = true;
+        self.checking_since = Some(Instant::now());
+        self.req.error_hint.clear();
+        self.dirty = true;
+
+        let pw = self.password_input.text().to_string();
+        self.password_input.clear();
+        let verify = self.verify_fn.clone();
+        let (tx, rx) = mpsc::channel();
+        self.auth_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("vexel-polkit-auth".into())
+            .spawn(move || {
+                let _ = tx.send(verify(&pw));
+            });
+    }
+
     fn hit_test(&self, px: f32, py: f32) -> Option<DialogHit> {
         let inside = |(x, y, w, h): (f32, f32, f32, f32)| {
             px >= x && px <= x + w && py >= y && py <= y + h
         };
+        if let Some(eye) = self.eye_rect {
+            if eye.contains(px, py) {
+                return Some(DialogHit::Eye);
+            }
+        }
         if inside(self.submit_rect) {
             Some(DialogHit::Submit)
         } else if inside(self.cancel_rect) {
@@ -111,7 +156,7 @@ impl PromptApp {
         }
         let phys_w = DIALOG_W * BUF_SCALE;
         let phys_h = DIALOG_H * BUF_SCALE;
-        let s = BUF_SCALE as f32;
+        let s = vexel_ui::ui_layout_scale(BUF_SCALE as f32);
         let w = phys_w as f32;
         let h = phys_h as f32;
 
@@ -201,14 +246,15 @@ impl PromptApp {
             },
         );
 
-        // Message & Action ID
-        self.text_engine.draw_text(
+        // Message (wrapped up to 2-3 lines cleanly) & ellipsized User/Action ID
+        let msg_h = self.text_engine.draw_text_wrapped(
             canvas,
             &self.req.message,
             (18.0 * s) as i32,
-            (58.0 * s) as i32,
+            (56.0 * s) as i32,
             (w - 36.0 * s) as i32,
-            (24.0 * s) as i32,
+            (46.0 * s) as i32,
+            1.34,
             TextStyle {
                 font_family: ui_font,
                 size: 13.0 * s,
@@ -216,15 +262,16 @@ impl PromptApp {
                 align: TextAlign::Left,
                 ..Default::default()
             },
-        );
-        self.text_engine.draw_text(
+        ) as f32;
+        let meta_y = (58.0 * s + msg_h + 6.0 * s).min(108.0 * s);
+        self.text_engine.draw_text_ellipsized(
             canvas,
             &vexel_i18n::tf(
                 "polkit.user_action",
                 &[("user", &self.req.username), ("action", &self.req.action_id)],
             ),
             (18.0 * s) as i32,
-            (84.0 * s) as i32,
+            meta_y as i32,
             (w - 36.0 * s) as i32,
             (18.0 * s) as i32,
             TextStyle {
@@ -237,49 +284,96 @@ impl PromptApp {
             },
         );
 
-        // Password box
-        let inp_x = 18.0 * s;
-        let inp_y = 114.0 * s;
+        // Password box with horizontal shake on wrong password, spinner while checking,
+        // Caps Lock pill, caret & eye reveal toggle!
+        let shake_dx = self
+            .error_shake_start
+            .map(|st| {
+                let t = st.elapsed().as_secs_f32();
+                if t < 0.32 {
+                    let decay = 1.0 - (t / 0.32);
+                    (t * 42.0).sin() * 8.0 * decay * s
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        let inp_x = 18.0 * s + shake_dx;
+        let inp_y = (meta_y + 26.0 * s).max(134.0 * s);
         let inp_w = w - 36.0 * s;
         let inp_h = 38.0 * s;
-        canvas.fill_rounded_rect(inp_x, inp_y, inp_w, inp_h, 7.0 * s, Color::rgba(0, 0, 0, 80));
-        canvas.stroke_rounded_rect(
-            inp_x,
-            inp_y,
-            inp_w,
-            inp_h,
-            7.0 * s,
-            (1.5 * s).max(1.0),
-            if !self.req.error_hint.is_empty() { c_err } else { c_accent },
-        );
+        self.eye_rect = None;
 
-        let dots = if self.password.is_empty() {
-            vexel_i18n::t("polkit.password_placeholder")
+        if self.checking {
+            canvas.fill_rounded_rect(inp_x, inp_y, inp_w, inp_h, 7.0 * s, Color::rgba(0, 0, 0, 80));
+            canvas.stroke_rounded_rect(inp_x, inp_y, inp_w, inp_h, 7.0 * s, (1.5 * s).max(1.0), c_border);
+            let elapsed = self.checking_since.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+            draw_spinner(
+                canvas,
+                inp_x + 20.0 * s,
+                inp_y + inp_h * 0.5,
+                7.5 * s,
+                2.0 * s,
+                elapsed,
+                c_accent,
+            );
+            let chk = vexel_i18n::t("lock.checking_password");
+            self.text_engine.draw_text(
+                canvas,
+                &chk,
+                (inp_x + 36.0 * s) as i32,
+                inp_y as i32,
+                (inp_w - 46.0 * s) as i32,
+                inp_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.5 * s,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
         } else {
-            "•".repeat(self.password.chars().count().min(40))
-        };
-        self.text_engine.draw_text(
-            canvas,
-            &dots,
-            (inp_x + 12.0 * s) as i32,
-            inp_y as i32,
-            (inp_w - 24.0 * s) as i32,
-            inp_h as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: if self.password.is_empty() { 12.5 * s } else { 17.0 * s },
-                color: if self.password.is_empty() { c_muted } else { c_text },
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
+            let ph = vexel_i18n::t("polkit.password_placeholder");
+            let caps_str = vexel_i18n::t("ux.caps_lock");
+            let caps_opt = if self.modifiers.caps_lock {
+                Some(caps_str.as_str())
+            } else {
+                None
+            };
+            let res = self.password_input.render(
+                canvas,
+                &mut self.text_engine,
+                inp_x,
+                inp_y,
+                inp_w,
+                inp_h,
+                s,
+                &self.theme,
+                &ph,
+                13.5 * s,
+                caps_opt,
+            );
+            if !self.req.error_hint.is_empty() {
+                canvas.stroke_rounded_rect(
+                    inp_x,
+                    inp_y,
+                    inp_w,
+                    inp_h,
+                    (5.0 * s).min(inp_h * 0.35),
+                    1.5 * s,
+                    c_err,
+                );
+            }
+            self.eye_rect = res.action_rect;
+        }
 
         if !self.req.error_hint.is_empty() {
-            self.text_engine.draw_text(
+            self.text_engine.draw_text_ellipsized(
                 canvas,
                 &self.req.error_hint,
                 (18.0 * s) as i32,
-                (158.0 * s) as i32,
+                (inp_y + inp_h + 8.0 * s) as i32,
                 (w - 36.0 * s) as i32,
                 (20.0 * s) as i32,
                 TextStyle {
@@ -397,7 +491,11 @@ fn query_wm_theme() -> Option<Theme> {
     resp.result.and_then(|v| serde_json::from_value(v).ok())
 }
 
-pub fn show_auth_prompt(req: AuthPromptRequest, cancelled: Arc<AtomicBool>) -> PromptOutcome {
+pub fn show_auth_prompt(
+    req: AuthPromptRequest,
+    cancelled: Arc<AtomicBool>,
+    verify_fn: VerifyFn,
+) -> PromptOutcome {
     let Ok(conn) = Connection::connect_to_env() else {
         return PromptOutcome::Cancelled;
     };
@@ -449,10 +547,17 @@ pub fn show_auth_prompt(req: AuthPromptRequest, cancelled: Arc<AtomicBool>) -> P
         done: None,
         theme,
         req,
-        password: String::new(),
+        password_input: TextInput::new_password(),
+        modifiers: Modifiers::default(),
+        verify_fn,
+        checking: false,
+        checking_since: None,
+        auth_rx: None,
+        error_shake_start: None,
         hovered: None,
         cancel_rect: (0.0, 0.0, 0.0, 0.0),
         submit_rect: (0.0, 0.0, 0.0, 0.0),
+        eye_rect: None,
         text_engine: TextEngine::new(),
         canvas: None,
         pointer: None,
@@ -467,14 +572,48 @@ pub fn show_auth_prompt(req: AuthPromptRequest, cancelled: Arc<AtomicBool>) -> P
         {
             break;
         }
-        if let Some((_, sym, utf8)) = app.key_repeater.poll() {
-            if sym == Keysym::BackSpace {
-                if app.password.pop().is_some() {
+        if !app.checking {
+            if let Some((_, sym, utf8)) = app.key_repeater.poll() {
+                let key = match sym {
+                    Keysym::BackSpace => InputKey::BackSpace,
+                    Keysym::Delete => InputKey::Delete,
+                    _ => InputKey::Other,
+                };
+                if matches!(
+                    app.password_input.handle_key(key, utf8.as_deref(), false, false, false),
+                    TextInputEvent::Changed
+                ) {
+                    app.req.error_hint.clear();
                     app.dirty = true;
                 }
-            } else if let Some(txt) = utf8 {
-                app.password.push_str(&txt);
+            }
+        } else {
+            app.dirty = true;
+        }
+        if let Some(st) = app.error_shake_start {
+            if st.elapsed() < Duration::from_millis(340) {
                 app.dirty = true;
+            } else {
+                app.error_shake_start = None;
+                app.dirty = true;
+            }
+        }
+        if let Some(rx) = &app.auth_rx {
+            if let Ok(res) = rx.try_recv() {
+                app.checking = false;
+                app.checking_since = None;
+                app.auth_rx = None;
+                match res {
+                    Ok(()) => {
+                        app.done = Some(PromptOutcome::Authenticated);
+                        break;
+                    }
+                    Err(err) => {
+                        app.req.error_hint = err;
+                        app.error_shake_start = Some(Instant::now());
+                        app.dirty = true;
+                    }
+                }
             }
         }
         if app.dirty && app.configured {
@@ -491,7 +630,8 @@ pub fn show_auth_prompt(req: AuthPromptRequest, cancelled: Arc<AtomicBool>) -> P
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let poll_ms = app.key_repeater.poll_timeout_ms(80);
+            let idle = if app.checking || app.error_shake_start.is_some() { 16 } else { 80 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(idle);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 let _ = guard.read();
@@ -563,38 +703,58 @@ impl KeyboardHandler for PromptApp {
         self.key_repeater.clear();
     }
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        match event.keysym {
-            Keysym::Escape => {
+        if event.keysym == Keysym::Escape {
+            self.key_repeater.clear();
+            self.done = Some(PromptOutcome::Cancelled);
+            return;
+        }
+        if self.checking {
+            return;
+        }
+        let key = match event.keysym {
+            Keysym::Return | Keysym::KP_Enter => InputKey::Return,
+            Keysym::BackSpace => InputKey::BackSpace,
+            Keysym::Delete => InputKey::Delete,
+            Keysym::Left => InputKey::Left,
+            Keysym::Right => InputKey::Right,
+            Keysym::Home => InputKey::Home,
+            Keysym::End => InputKey::End,
+            _ => event.keysym.key_char().map(InputKey::Char).unwrap_or(InputKey::Other),
+        };
+        match self.password_input.handle_key(
+            key,
+            event.utf8.as_deref(),
+            self.modifiers.ctrl,
+            self.modifiers.shift,
+            self.modifiers.alt,
+        ) {
+            TextInputEvent::Submitted => {
                 self.key_repeater.clear();
-                self.done = Some(PromptOutcome::Cancelled);
+                self.submit_password();
             }
-            Keysym::Return | Keysym::KP_Enter => {
-                self.key_repeater.clear();
-                let pw = std::mem::take(&mut self.password);
-                self.done = Some(PromptOutcome::Submitted(pw));
-            }
-            Keysym::BackSpace => {
-                if self.password.pop().is_some() {
-                    self.dirty = true;
-                }
-                self.key_repeater.on_press((event.raw_code, event.keysym, None));
-            }
-            _ => {
-                if let Some(txt) = event.utf8.as_deref() {
-                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                    if !clean.is_empty() {
-                        self.password.push_str(&clean);
-                        self.dirty = true;
-                        self.key_repeater.on_press((event.raw_code, event.keysym, Some(clean)));
-                    }
+            TextInputEvent::Changed => {
+                self.req.error_hint.clear();
+                self.dirty = true;
+                if matches!(event.keysym, Keysym::BackSpace | Keysym::Delete) || event.utf8.is_some() {
+                    self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
                 }
             }
+            TextInputEvent::Moved => {
+                self.dirty = true;
+            }
+            TextInputEvent::Cancelled | TextInputEvent::Ignored => {}
         }
     }
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
         self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
     }
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: u32) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+        let caps_changed = self.modifiers.caps_lock != modifiers.caps_lock;
+        self.modifiers = modifiers;
+        if caps_changed {
+            self.dirty = true;
+        }
+    }
 }
 
 impl PointerHandler for PromptApp {
@@ -619,11 +779,14 @@ impl PointerHandler for PromptApp {
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     match self.hit_test(px, py) {
                         Some(DialogHit::Cancel) => self.done = Some(PromptOutcome::Cancelled),
-                        Some(DialogHit::Submit) => {
-                            let pw = std::mem::take(&mut self.password);
-                            self.done = Some(PromptOutcome::Submitted(pw));
+                        Some(DialogHit::Submit) if !self.checking => {
+                            self.submit_password();
                         }
-                        None => {}
+                        Some(DialogHit::Eye) if !self.checking => {
+                            self.password_input.toggle_reveal();
+                            self.dirty = true;
+                        }
+                        _ => {}
                     }
                 }
                 _ => {}

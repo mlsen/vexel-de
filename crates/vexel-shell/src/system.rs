@@ -79,12 +79,18 @@ impl SystemWorker {
             .name("vexel-sys-worker".into())
             .spawn(move || {
                 // Initial async status fetch
-                let _ = status_tx.send(query_system_status());
+                let mut last_bt = read_bluetooth_status();
+                let mut idle_tick: u32 = 0;
+                let _ = status_tx.send(query_system_status_with_bt(last_bt.clone()));
 
                 loop {
-                    let first = match cmd_rx.recv_timeout(Duration::from_secs(3)) {
+                    let mut is_idle_poll = false;
+                    let first = match cmd_rx.recv_timeout(Duration::from_secs(5)) {
                         Ok(cmd) => Some(cmd),
-                        Err(mpsc::RecvTimeoutError::Timeout) => Some(SysCmd::Refresh),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            is_idle_poll = true;
+                            Some(SysCmd::Refresh)
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
 
@@ -109,6 +115,7 @@ impl SystemWorker {
                         handle(c);
                     }
                     while let Ok(c) = cmd_rx.try_recv() {
+                        is_idle_poll = false;
                         handle(c);
                     }
 
@@ -132,8 +139,15 @@ impl SystemWorker {
                         toggle_bluetooth_blocking(cur);
                         want_refresh = true;
                     }
-                    if want_refresh && status_tx.send(query_system_status()).is_err() {
-                        break;
+                    if want_refresh {
+                        idle_tick = idle_tick.wrapping_add(1);
+                        // Avoid spawning bluetoothctl every 5s in idle; refresh BT on demand or every 15s
+                        if !is_idle_poll || toggle_bt_arg.is_some() || idle_tick.is_multiple_of(3) {
+                            last_bt = read_bluetooth_status();
+                        }
+                        if status_tx.send(query_system_status_with_bt(last_bt.clone())).is_err() {
+                            break;
+                        }
                     }
                 }
             });
@@ -174,7 +188,7 @@ impl SystemWorker {
     }
 }
 
-pub fn query_system_status() -> SystemStatus {
+fn query_system_status_with_bt(bluetooth: BluetoothStatus) -> SystemStatus {
     let mut st = SystemStatus::default();
 
     if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl) {
@@ -191,8 +205,13 @@ pub fn query_system_status() -> SystemStatus {
 
     st.brightness_pct = read_backlight_pct();
     st.battery = read_battery_status();
-    st.bluetooth = read_bluetooth_status();
+    st.bluetooth = bluetooth;
     st
+}
+
+#[allow(dead_code)]
+pub fn query_system_status() -> SystemStatus {
+    query_system_status_with_bt(read_bluetooth_status())
 }
 
 fn read_audio_wpctl() -> Option<(u8, bool)> {
@@ -257,10 +276,16 @@ fn set_audio_volume_blocking(pct: u8) {
         .map(|s| s.success())
         .unwrap_or(false)
     {
+        let _ = Command::new("wpctl")
+            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+            .status();
         return;
     }
     let _ = Command::new("pactl")
         .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{clamped}%")])
+        .status();
+    let _ = Command::new("pactl")
+        .args(["set-sink-mute", "@DEFAULT_SINK@", "0"])
         .status();
 }
 

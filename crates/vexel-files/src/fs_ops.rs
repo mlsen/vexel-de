@@ -195,7 +195,12 @@ pub fn read_directory(
     sort_col: SortColumn,
     sort_asc: bool,
 ) -> Result<Vec<FileEntry>, String> {
-    let rd = fs::read_dir(dir).map_err(|e| format!("Kann {} nicht lesen: {e}", dir.display()))?;
+    let rd = fs::read_dir(dir).map_err(|e| {
+        vexel_i18n::tf(
+            "ux.files_cannot_read",
+            &[("path", &dir.display().to_string()), ("err", &e.to_string())],
+        )
+    })?;
     let filter_lower = filter.trim().to_ascii_lowercase();
     let mut entries = Vec::new();
 
@@ -428,6 +433,44 @@ pub fn move_to_trash(path: &Path) -> Result<PathBuf, String> {
 
     move_entry(path, &dst).map_err(|e| format!("Konnte nicht in Papierkorb verschieben: {e}"))?;
     Ok(dst)
+}
+
+/// Restores a previously trashed item back to its original path (or a unique sibling if occupied)
+/// and removes the corresponding `.trashinfo` metadata file.
+pub fn restore_from_trash(trash_path: &Path, orig_path: &Path) -> Result<PathBuf, String> {
+    if !trash_path.exists() {
+        return Err(vexel_i18n::tf(
+            "files.status.path_not_found",
+            &[("path", &trash_path.display().to_string())],
+        ));
+    }
+    let parent = orig_path
+        .parent()
+        .ok_or_else(|| vexel_i18n::t("files.err.invalid_filename"))?;
+    let name = orig_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| vexel_i18n::t("files.err.invalid_filename"))?;
+    let target = if orig_path.exists() {
+        unique_dest_path(parent, &name)
+    } else {
+        orig_path.to_path_buf()
+    };
+    move_entry(trash_path, &target)
+        .map_err(|e| vexel_i18n::tf("files.status.error", &[("error", &e.to_string())]))?;
+
+    if let Some(trash_name) = trash_path.file_name().and_then(|n| n.to_str()) {
+        let data_home = env::var("XDG_DATA_HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".local/share"));
+        let info_file = data_home
+            .join("Trash/info")
+            .join(format!("{trash_name}.trashinfo"));
+        let _ = fs::remove_file(info_file);
+    }
+    Ok(target)
 }
 
 /// Permanently deletes a file or directory (useful on SMB/NFS shares to avoid copying to local Trash).

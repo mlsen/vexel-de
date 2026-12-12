@@ -239,6 +239,32 @@ in
     fi
   '';
 
+  programs.fish.loginShellInit = ''
+    if not test -f "$HOME/.config/vexel/vexel.kdl"
+      mkdir -p "$HOME/.config/vexel"
+      cp ${liveDefaultKdl} "$HOME/.config/vexel/vexel.kdl"
+      chmod 644 "$HOME/.config/vexel/vexel.kdl"
+    end
+
+    if test -z "$WAYLAND_DISPLAY"; and test (tty 2>/dev/null; or echo none) = "/dev/tty1"
+      while true
+        rm -f /tmp/vexel-restart-wm
+        set -l WM_BIN vexel-wm
+        if test -x /tmp/vexel-dev-wm
+          set WM_BIN /tmp/vexel-dev-wm
+        end
+        echo "Starting VEXEL DE ($WM_BIN) on DRM/KMS..."
+        $WM_BIN 2>&1 | tee /tmp/vexel-wm.log
+        if test -f /tmp/vexel-restart-wm
+          echo "Restarting VEXEL WM for live dev reload..."
+          sleep 0.2
+          continue
+        end
+        break
+      end
+    end
+  '';
+
   # Export pkg-config, RPATH RUSTFLAGS & VEXEL asset paths so `cargo build` and
   # `vexel-dev-reload` binaries run cleanly without leaking LD_LIBRARY_PATH to child apps
   environment.variables = {

@@ -22,8 +22,10 @@ pub struct TrayItem {
     pub icon_name: String,
     pub icon_theme_path: String,
     pub menu_path: Option<String>,
+    pub item_is_menu: bool,
     pub needs_attention: bool,
     pub pixmap: Option<TrayIconPixmap>,
+    pub fill_ratio_milli: u16,
 }
 
 impl TrayItem {
@@ -90,6 +92,12 @@ pub enum TrayCommand {
         object_path: String,
         x: i32,
         y: i32,
+    },
+    Scroll {
+        service: String,
+        object_path: String,
+        delta: i32,
+        orientation: &'static str,
     },
     FetchMenu {
         service: String,
@@ -232,6 +240,7 @@ fn fetch_sni_item(
         .ok()
         .map(|p| p.as_str().to_string())
         .filter(|p| !p.is_empty() && p != "/NO_DBUSMENU");
+    let item_is_menu: bool = proxy.get_property("ItemIsMenu").unwrap_or(false);
 
     // 1. Prefer SNI IconPixmap (largest available), trimmed to visible bounds
     let mut pixmap = proxy
@@ -260,6 +269,11 @@ fn fetch_sni_item(
         }
     }
 
+    let fill_ratio_milli = pixmap
+        .as_ref()
+        .map(|p| (p.opaque_fill_ratio() * 1000.0).round().clamp(0.0, 1000.0) as u16)
+        .unwrap_or(0);
+
     Some(TrayItem {
         key: key.to_string(),
         service: service.to_string(),
@@ -269,8 +283,10 @@ fn fetch_sni_item(
         icon_name,
         icon_theme_path,
         menu_path,
+        item_is_menu,
         needs_attention: status.eq_ignore_ascii_case("NeedsAttention"),
         pixmap,
+        fill_ratio_milli,
     })
 }
 
@@ -495,6 +511,21 @@ impl TrayWorker {
                                 }
                             }
                         }
+                        Ok(TrayCommand::Scroll {
+                            service,
+                            object_path,
+                            delta,
+                            orientation,
+                        }) => {
+                            if let Ok(proxy) = Proxy::new(
+                                &conn,
+                                service.as_str(),
+                                object_path.as_str(),
+                                "org.kde.StatusNotifierItem",
+                            ) {
+                                let _: Result<(), _> = proxy.call("Scroll", &(delta, orientation));
+                            }
+                        }
                         Ok(TrayCommand::FetchMenu {
                             service,
                             object_path,
@@ -576,11 +607,42 @@ impl TrayWorker {
     }
 
     pub fn activate(&self, item: &TrayItem, x: i32, y: i32) {
+        if item.item_is_menu {
+            if let Some(ref menu_path) = item.menu_path {
+                let _ = self.cmd_tx.send(TrayCommand::FetchMenu {
+                    service: item.service.clone(),
+                    object_path: item.object_path.clone(),
+                    menu_path: menu_path.clone(),
+                    anchor_x: x,
+                    x,
+                    y,
+                });
+                return;
+            }
+        }
         let _ = self.cmd_tx.send(TrayCommand::Activate {
             service: item.service.clone(),
             object_path: item.object_path.clone(),
             x,
             y,
+        });
+    }
+
+    pub fn secondary_activate(&self, item: &TrayItem, x: i32, y: i32) {
+        let _ = self.cmd_tx.send(TrayCommand::SecondaryActivate {
+            service: item.service.clone(),
+            object_path: item.object_path.clone(),
+            x,
+            y,
+        });
+    }
+
+    pub fn scroll(&self, item: &TrayItem, delta: i32) {
+        let _ = self.cmd_tx.send(TrayCommand::Scroll {
+            service: item.service.clone(),
+            object_path: item.object_path.clone(),
+            delta,
+            orientation: "vertical",
         });
     }
 

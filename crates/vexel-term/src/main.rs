@@ -7,7 +7,8 @@ mod split;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::Parser;
 use smithay_client_toolkit::{
@@ -41,8 +42,14 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, KeyRepeater, TextEngine};
+use vexel_protocol::{
+    app_config_display_path, CursorStyle, FontConfig, IpcMethod, IpcRequest, IpcResponse,
+    PaneFocusKeys, PaneResizeKeys, TermAppConfig, TerminalConfig, Theme, VexelConfig,
+};
+use vexel_ui::{
+    query_wm_locale, ui_layout_scale, Canvas, InputKey, KeyRepeater, ScrollbarHit, SettingRow,
+    SettingsModalHit, SettingsModalState, TextEngine, TextInput, TextInputEvent,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_data_device_manager::DndAction, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -52,18 +59,26 @@ use wayland_client::{
 use crate::grid::{GridPos, SearchMatch, TerminalGrid};
 use crate::palette::TerminalPalette;
 use crate::pty::Pty;
-use crate::renderer::{SearchOverlay, TabBarHit, TermRenderer};
+use crate::renderer::{SearchOverlay, TabBarHit, TermContextMenu, TermMenuAction, TermRenderer};
 use crate::split::{find_neighbor, FocusDirection, PaneId, RemoveOutcome, SplitAxis, SplitId, SplitNode};
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseTarget {
+    ActivePane,
+    Tab(usize),
+    Window,
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "vexel-term", about = "VEXEL DE Native High-Performance Wayland Terminal")]
 struct Cli {
-    /// Initial font size in points
-    #[arg(long, default_value_t = 12.0)]
-    font_size: f32,
+    /// Initial font size in points (overrides vexel.kdl terminal.font-size)
+    #[arg(long)]
+    font_size: Option<f32>,
 
     /// Working directory for the shell
     #[arg(long)]
@@ -240,8 +255,15 @@ struct TermApp {
     exit: bool,
 
     theme: Theme,
+    fonts_cfg: FontConfig,
+    base_term_cfg: TerminalConfig,
+    app_cfg: TermAppConfig,
+    app_cfg_mtime: Option<SystemTime>,
+    term_cfg: TerminalConfig,
+    config_mtime: Option<SystemTime>,
     palette: TerminalPalette,
     font_pt: f32,
+    font_pt_manual: bool,
     cwd: Option<String>,
     tabs: Vec<TabSession>,
     active_tab: usize,
@@ -249,15 +271,20 @@ struct TermApp {
     next_split_id: SplitId,
 
     search_open: bool,
-    search_query: String,
+    search_input: TextInput,
     search_matches: Vec<SearchMatch>,
     search_idx: usize,
+    context_menu: Option<TermContextMenu>,
+    pending_close: Option<CloseTarget>,
+    settings_modal: SettingsModalState,
+    dragging_scrollbar: Option<(PaneId, f32)>,
 
     text_engine: TextEngine,
     renderer: TermRenderer,
     canvas: Option<Canvas>,
     last_title: String,
     last_theme_poll: Instant,
+    frame_pending_since: Option<Instant>,
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -269,7 +296,7 @@ struct TermApp {
     pointer_pos: (f64, f64),
     selecting: bool,
     dragging_divider: Option<SplitId>,
-    last_click: Option<(Instant, GridPos)>,
+    last_click: Option<(Instant, GridPos, u8)>,
     last_divider_click: Option<(Instant, SplitId)>,
     last_serial: u32,
 }
@@ -302,8 +329,13 @@ impl TermApp {
         let buf_scale = 2.0;
         let w = self.width.max(320);
         let h = self.height.max(200);
-        self.renderer
-            .ensure_font_metrics(&mut self.text_engine, &self.theme, self.font_pt, buf_scale);
+        self.renderer.ensure_font_metrics(
+            &mut self.text_engine,
+            &self.theme,
+            &self.term_cfg,
+            self.font_pt,
+            buf_scale,
+        );
         let (layouts, _) = TermRenderer::compute_layout_for_tree(&tab.tree, w, h, buf_scale);
         let dims: Vec<(PaneId, usize, usize)> = layouts
             .into_iter()
@@ -333,8 +365,13 @@ impl TermApp {
         let buf_scale = 2.0;
         let w = self.width.max(320);
         let h = self.height.max(200);
-        self.renderer
-            .ensure_font_metrics(&mut self.text_engine, &self.theme, self.font_pt, buf_scale);
+        self.renderer.ensure_font_metrics(
+            &mut self.text_engine,
+            &self.theme,
+            &self.term_cfg,
+            self.font_pt,
+            buf_scale,
+        );
         let bounds = TermRenderer::content_bounds_phys(w, h, buf_scale);
         let (cols, rows) = self.renderer.compute_grid_dims_for_rect(bounds, buf_scale);
         let cwd = if command.is_none() {
@@ -346,7 +383,10 @@ impl TermApp {
         };
         let pane_id = self.alloc_pane_id();
         match TabSession::spawn(pane_id, cols, rows, command, cwd.as_deref()) {
-            Ok(tab) => {
+            Ok(mut tab) => {
+                for pane in &mut tab.panes {
+                    pane.grid.set_max_scrollback(self.app_cfg.scrollback_lines);
+                }
                 self.tabs.push(tab);
                 self.active_tab = self.tabs.len() - 1;
                 self.dirty = true;
@@ -359,8 +399,13 @@ impl TermApp {
         let buf_scale = 2.0;
         let w = self.width.max(320);
         let h = self.height.max(200);
-        self.renderer
-            .ensure_font_metrics(&mut self.text_engine, &self.theme, self.font_pt, buf_scale);
+        self.renderer.ensure_font_metrics(
+            &mut self.text_engine,
+            &self.theme,
+            &self.term_cfg,
+            self.font_pt,
+            buf_scale,
+        );
 
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
@@ -396,7 +441,8 @@ impl TermApp {
         let new_pane_id = self.alloc_pane_id();
         let split_id = self.alloc_split_id();
         match PaneSession::spawn(new_pane_id, cols, rows, None, cwd.as_deref()) {
-            Ok(pane) => {
+            Ok(mut pane) => {
+                pane.grid.set_max_scrollback(self.app_cfg.scrollback_lines);
                 if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
                     if tab_mut.tree.split_leaf(target_id, new_pane_id, split_id, axis) {
                         tab_mut.panes.push(pane);
@@ -407,6 +453,13 @@ impl TermApp {
             }
             Err(err) => error!(error = %err, "failed to spawn split pane PTY"),
         }
+    }
+
+    fn active_tab_pane_count(&self) -> usize {
+        self.tabs
+            .get(self.active_tab)
+            .map(|t| t.panes.len())
+            .unwrap_or(0)
     }
 
     fn focus_pane_direction(&mut self, dir: FocusDirection) {
@@ -454,10 +507,64 @@ impl TermApp {
         }
     }
 
+    fn request_close_active_pane_or_tab(&mut self) {
+        let busy = self.app_cfg.confirm_close_busy
+            && self
+                .active_pane_ref()
+                .is_some_and(|p| p.pty.has_foreground_process());
+        if busy {
+            self.pending_close = Some(CloseTarget::ActivePane);
+            self.dirty = true;
+        } else {
+            self.close_active_pane_or_tab();
+        }
+    }
+
+    fn request_close_tab(&mut self, idx: usize) {
+        let busy = self.app_cfg.confirm_close_busy
+            && self
+                .tabs
+                .get(idx)
+                .is_some_and(|t| t.panes.iter().any(|p| p.pty.has_foreground_process()));
+        if busy {
+            self.pending_close = Some(CloseTarget::Tab(idx));
+            self.dirty = true;
+        } else {
+            self.close_tab(idx);
+        }
+    }
+
+    fn request_close_window(&mut self) {
+        let busy = self.app_cfg.confirm_close_busy
+            && self
+                .tabs
+                .iter()
+                .any(|t| t.panes.iter().any(|p| p.pty.has_foreground_process()));
+        if busy {
+            self.pending_close = Some(CloseTarget::Window);
+            self.dirty = true;
+        } else {
+            self.exit = true;
+        }
+    }
+
+    fn execute_pending_close(&mut self) {
+        let Some(target) = self.pending_close.take() else {
+            return;
+        };
+        match target {
+            CloseTarget::ActivePane => self.close_active_pane_or_tab(),
+            CloseTarget::Tab(idx) => self.close_tab(idx),
+            CloseTarget::Window => self.exit = true,
+        }
+        self.dirty = true;
+    }
+
     fn update_search_matches(&mut self, jump_last: bool) {
+        let query = self.search_input.text().to_string();
         let matches = self
             .active_pane_ref()
-            .map(|p| p.grid.search(&self.search_query))
+            .map(|p| p.grid.search(&query))
             .unwrap_or_default();
         self.search_matches = matches;
         if self.search_matches.is_empty() {
@@ -520,14 +627,403 @@ impl TermApp {
         }
     }
 
+    fn apply_scrollback_all_panes(&mut self) {
+        let limit = self.app_cfg.scrollback_lines;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                pane.grid.set_max_scrollback(limit);
+            }
+        }
+    }
+
+    fn apply_effective_term_cfg(&mut self, save_app_cfg: bool) {
+        let merged = self.app_cfg.resolve_terminal_config(&self.base_term_cfg);
+        let desired_pt = resolve_effective_font_pt(&merged, &self.fonts_cfg);
+        let metrics_changed = merged.font_family != self.term_cfg.font_family
+            || (merged.line_height - self.term_cfg.line_height).abs() > 0.005
+            || merged.padding != self.term_cfg.padding
+            || (!self.font_pt_manual && (desired_pt - self.font_pt).abs() > 0.05);
+        if !self.font_pt_manual {
+            self.font_pt = desired_pt;
+        }
+        self.term_cfg = merged;
+        self.palette = TerminalPalette::from_preset_or_theme(
+            self.term_cfg.theme.as_deref(),
+            &self.theme,
+            self.term_cfg.opacity,
+        );
+        self.apply_scrollback_all_panes();
+        if metrics_changed {
+            self.sync_all_tab_sizes();
+        }
+        if save_app_cfg {
+            match self.app_cfg.save() {
+                Ok(mtime) => self.app_cfg_mtime = mtime,
+                Err(err) => warn!(error = %err, "failed to save term.kdl"),
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn build_settings_rows(
+        app_cfg: &TermAppConfig,
+        term_cfg: &TerminalConfig,
+        font_pt: f32,
+    ) -> Vec<SettingRow> {
+        let cur_theme = term_cfg
+            .theme
+            .clone()
+            .unwrap_or_else(|| "system".to_string());
+        let eff_pt = font_pt;
+        let eff_lh = term_cfg.line_height;
+        let eff_pad = term_cfg.padding;
+        let eff_op = (term_cfg.opacity * 100.0).round() as i32;
+
+        vec![
+            SettingRow::Section {
+                title: vexel_i18n::t("ux.app_set_sec_shortcuts"),
+            },
+            SettingRow::Choice {
+                id: 1,
+                label: vexel_i18n::t("ux.term_set_pane_focus"),
+                desc: Some(vexel_i18n::t("ux.term_set_pane_focus_desc")),
+                options: vec![
+                    ("both".into(), vexel_i18n::t("ux.term_set_focus_both")),
+                    ("alt-arrows".into(), vexel_i18n::t("ux.term_set_focus_alt")),
+                    ("ctrl-shift-arrows".into(), vexel_i18n::t("ux.term_set_focus_ctrl_shift")),
+                ],
+                selected: app_cfg.pane_focus_keys.as_kdl_str().to_string(),
+            },
+            SettingRow::Choice {
+                id: 2,
+                label: vexel_i18n::t("ux.term_set_pane_resize"),
+                desc: None,
+                options: vec![
+                    ("ctrl-alt-arrows".into(), vexel_i18n::t("ux.term_set_resize_ctrl_alt")),
+                    ("alt-shift-arrows".into(), vexel_i18n::t("ux.term_set_resize_alt_shift")),
+                ],
+                selected: app_cfg.pane_resize_keys.as_kdl_str().to_string(),
+            },
+            SettingRow::Section {
+                title: vexel_i18n::t("ux.app_set_sec_appearance"),
+            },
+            SettingRow::Choice {
+                id: 3,
+                label: vexel_i18n::t("ux.term_set_theme"),
+                desc: None,
+                options: vec![
+                    ("system".into(), vexel_i18n::t("ux.app_set_follow_system")),
+                    ("slate-carbon".into(), "Slate Carbon".into()),
+                    ("catppuccin-mocha".into(), "Mocha".into()),
+                    ("catppuccin-macchiato".into(), "Macchiato".into()),
+                    ("catppuccin-frappe".into(), "Frappé".into()),
+                    ("catppuccin-latte".into(), "Latte".into()),
+                    ("tokyo-night".into(), "Tokyo Night".into()),
+                    ("gruvbox-dark".into(), "Gruvbox".into()),
+                    ("nord".into(), "Nord".into()),
+                    ("dracula".into(), "Dracula".into()),
+                    ("one-dark".into(), "One Dark".into()),
+                    ("crisp-daylight".into(), "Daylight".into()),
+                ],
+                selected: cur_theme,
+            },
+            SettingRow::Stepper {
+                id: 4,
+                label: vexel_i18n::t("ux.app_set_font_size"),
+                desc: None,
+                display: format!("{eff_pt:.1} pt"),
+                can_dec: eff_pt > 8.1,
+                can_inc: eff_pt < 23.9,
+            },
+            SettingRow::Stepper {
+                id: 5,
+                label: vexel_i18n::t("ux.term_set_line_height"),
+                desc: None,
+                display: format!("{eff_lh:.2}×"),
+                can_dec: eff_lh > 0.86,
+                can_inc: eff_lh < 1.59,
+            },
+            SettingRow::Stepper {
+                id: 6,
+                label: vexel_i18n::t("ux.term_set_padding"),
+                desc: None,
+                display: format!("{eff_pad} px"),
+                can_dec: eff_pad > 0,
+                can_inc: eff_pad < 32,
+            },
+            SettingRow::Choice {
+                id: 7,
+                label: vexel_i18n::t("ux.term_set_cursor"),
+                desc: None,
+                options: vec![
+                    ("block".into(), vexel_i18n::t("ux.term_set_cursor_block")),
+                    ("beam".into(), vexel_i18n::t("ux.term_set_cursor_beam")),
+                    ("underline".into(), vexel_i18n::t("ux.term_set_cursor_underline")),
+                ],
+                selected: term_cfg.cursor_style.as_str().to_string(),
+            },
+            SettingRow::Stepper {
+                id: 8,
+                label: vexel_i18n::t("ux.term_set_opacity"),
+                desc: None,
+                display: format!("{eff_op}%"),
+                can_dec: eff_op > 50,
+                can_inc: eff_op < 100,
+            },
+            SettingRow::Toggle {
+                id: 9,
+                label: vexel_i18n::t("ux.term_set_bold_bright"),
+                desc: None,
+                value: term_cfg.bold_is_bright,
+            },
+            SettingRow::Section {
+                title: vexel_i18n::t("ux.app_set_sec_behavior"),
+            },
+            SettingRow::Choice {
+                id: 10,
+                label: vexel_i18n::t("ux.term_set_scrollback"),
+                desc: None,
+                options: vec![
+                    ("2000".into(), "2 000".into()),
+                    ("5000".into(), "5 000".into()),
+                    ("10000".into(), "10 000".into()),
+                    ("25000".into(), "25 000".into()),
+                    ("50000".into(), "50 000".into()),
+                ],
+                selected: app_cfg.scrollback_lines.to_string(),
+            },
+            SettingRow::Toggle {
+                id: 11,
+                label: vexel_i18n::t("ux.term_set_confirm_close"),
+                desc: Some(vexel_i18n::t("ux.term_set_confirm_close_desc")),
+                value: app_cfg.confirm_close_busy,
+            },
+        ]
+    }
+
+    fn handle_settings_action(&mut self, action: SettingsModalHit) {
+        match action {
+            SettingsModalHit::Close => {
+                self.settings_modal.close();
+                self.dirty = true;
+            }
+            SettingsModalHit::Reset => {
+                self.app_cfg = TermAppConfig::default();
+                self.font_pt_manual = false;
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Choice(1, val) => {
+                self.app_cfg.pane_focus_keys = PaneFocusKeys::from_kdl_str(&val);
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Choice(2, val) => {
+                self.app_cfg.pane_resize_keys = PaneResizeKeys::from_kdl_str(&val);
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Choice(3, val) => {
+                self.app_cfg.theme = if val == "system" { None } else { Some(val) };
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Step(4, dir) => {
+                let next = (self.font_pt + (dir as f32) * 0.5).clamp(8.0, 24.0);
+                self.app_cfg.font_size = Some((next * 2.0).round() / 2.0);
+                self.font_pt_manual = false;
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Step(5, dir) => {
+                let next = (self.term_cfg.line_height + (dir as f32) * 0.05).clamp(0.85, 1.60);
+                self.app_cfg.line_height = Some((next * 20.0).round() / 20.0);
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Step(6, dir) => {
+                let next = (self.term_cfg.padding + dir * 2).clamp(0, 32);
+                self.app_cfg.padding = Some(next);
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Choice(7, val) => {
+                self.app_cfg.cursor_style = Some(CursorStyle::from_kdl_str(&val));
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Step(8, dir) => {
+                let cur_pct = (self.term_cfg.opacity * 100.0).round() as i32;
+                let next_pct = (cur_pct + dir * 5).clamp(50, 100);
+                self.app_cfg.opacity = Some(next_pct as f32 / 100.0);
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Toggle(9) => {
+                self.app_cfg.bold_is_bright = Some(!self.term_cfg.bold_is_bright);
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Choice(10, val) => {
+                if let Ok(lines) = val.parse::<usize>() {
+                    self.app_cfg.scrollback_lines = lines.clamp(500, 50_000);
+                    self.apply_effective_term_cfg(true);
+                }
+            }
+            SettingsModalHit::Toggle(11) => {
+                self.app_cfg.confirm_close_busy = !self.app_cfg.confirm_close_busy;
+                self.apply_effective_term_cfg(true);
+            }
+            _ => {}
+        }
+    }
+
     fn sync_theme_from_wm(&mut self) {
-        if let Some(theme) = fetch_theme_from_wm() {
-            if theme.meta.id != self.theme.meta.id {
-                self.palette = TerminalPalette::from_theme(&theme);
+        let mut metrics_changed = false;
+        let mut palette_changed = false;
+
+        if let Some(mut theme) = fetch_theme_from_wm() {
+            apply_fonts_override(&mut theme, &self.fonts_cfg);
+            let font_changed = theme.typography.mono_font != self.theme.typography.mono_font
+                || theme.typography.ui_font != self.theme.typography.ui_font;
+            if theme.meta.id != self.theme.meta.id || font_changed {
                 self.theme = theme;
+                palette_changed = true;
+                if font_changed {
+                    metrics_changed = true;
+                }
+            }
+        }
+
+        let mut remerge_term = false;
+
+        if let Some((new_base_term, new_fonts, mtime)) =
+            load_user_config_if_modified(self.config_mtime)
+        {
+            self.config_mtime = mtime;
+            if new_fonts != self.fonts_cfg {
+                self.fonts_cfg = new_fonts;
+                let prev_mono = self.theme.typography.mono_font.clone();
+                let prev_ui = self.theme.typography.ui_font.clone();
+                if let Some(mut fresh) = fetch_theme_from_wm() {
+                    apply_fonts_override(&mut fresh, &self.fonts_cfg);
+                    self.theme = fresh;
+                } else {
+                    apply_fonts_override(&mut self.theme, &self.fonts_cfg);
+                }
+                if self.theme.typography.mono_font != prev_mono
+                    || self.theme.typography.ui_font != prev_ui
+                {
+                    metrics_changed = true;
+                }
+                remerge_term = true;
+                self.dirty = true;
+            }
+            if new_base_term != self.base_term_cfg {
+                self.base_term_cfg = new_base_term;
+                remerge_term = true;
+            }
+        }
+
+        if let Some((new_app_cfg, app_mtime)) = TermAppConfig::load_if_modified(self.app_cfg_mtime)
+        {
+            self.app_cfg_mtime = app_mtime;
+            if new_app_cfg != self.app_cfg {
+                self.app_cfg = new_app_cfg;
+                self.apply_scrollback_all_panes();
+                remerge_term = true;
+            }
+        }
+
+        if remerge_term {
+            let new_term = self.app_cfg.resolve_terminal_config(&self.base_term_cfg);
+            let desired_pt = resolve_effective_font_pt(&new_term, &self.fonts_cfg);
+            if new_term.font_family != self.term_cfg.font_family
+                || (new_term.line_height - self.term_cfg.line_height).abs() > 0.005
+                || new_term.padding != self.term_cfg.padding
+                || (!self.font_pt_manual && (desired_pt - self.font_pt).abs() > 0.05)
+            {
+                metrics_changed = true;
+            }
+            if !self.font_pt_manual {
+                self.font_pt = desired_pt;
+            }
+            self.term_cfg = new_term;
+            palette_changed = true;
+            self.dirty = true;
+        }
+
+        if palette_changed {
+            self.palette = TerminalPalette::from_preset_or_theme(
+                self.term_cfg.theme.as_deref(),
+                &self.theme,
+                self.term_cfg.opacity,
+            );
+            self.dirty = true;
+        }
+        if metrics_changed {
+            self.sync_all_tab_sizes();
+        }
+        if let Some(locale_info) = query_wm_locale() {
+            if locale_info.active != vexel_i18n::current_locale() {
+                vexel_i18n::set_locale(&locale_info.active);
                 self.dirty = true;
             }
         }
+    }
+
+    fn handle_search_key(&mut self, sym: Keysym, utf8: Option<&str>, ctrl: bool, shift: bool, alt: bool) -> bool {
+        match sym {
+            Keysym::Escape => {
+                self.search_open = false;
+                self.search_matches.clear();
+                self.dirty = true;
+                return true;
+            }
+            Keysym::Return | Keysym::KP_Enter | Keysym::F3 => {
+                self.step_search(shift);
+                return true;
+            }
+            _ => {}
+        }
+        let key = keysym_to_input_key(sym, utf8);
+        match self.search_input.handle_key(key, utf8, ctrl, shift, alt) {
+            TextInputEvent::Changed => {
+                self.update_search_matches(true);
+                true
+            }
+            TextInputEvent::Moved => {
+                self.dirty = true;
+                true
+            }
+            TextInputEvent::Submitted => {
+                self.step_search(shift);
+                true
+            }
+            TextInputEvent::Cancelled => {
+                self.search_open = false;
+                self.search_matches.clear();
+                self.dirty = true;
+                true
+            }
+            TextInputEvent::Ignored => false,
+        }
+    }
+
+    fn run_context_menu_action(&mut self, action: TermMenuAction, qh: &QueueHandle<Self>) {
+        if let Some(menu) = self.context_menu.take() {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                if tab.pane(menu.pane_id).is_some() {
+                    tab.active_pane = menu.pane_id;
+                }
+            }
+        }
+        match action {
+            TermMenuAction::Copy => self.copy_selection(qh),
+            TermMenuAction::Paste => self.paste_clipboard(),
+            TermMenuAction::SplitH => self.split_active_pane(SplitAxis::SideBySide),
+            TermMenuAction::SplitV => self.split_active_pane(SplitAxis::TopBottom),
+            TermMenuAction::Search => {
+                self.search_open = true;
+                self.search_input.focused = true;
+                self.update_search_matches(true);
+            }
+            TermMenuAction::Settings => {
+                self.settings_modal.open();
+            }
+            TermMenuAction::ClosePane => self.request_close_active_pane_or_tab(),
+        }
+        self.dirty = true;
     }
 
     fn copy_selection(&mut self, qh: &QueueHandle<Self>) {
@@ -584,8 +1080,14 @@ impl TermApp {
         }
     }
 
+    fn can_draw_now(&self) -> bool {
+        self.frame_pending_since
+            .map(|t| t.elapsed() >= Duration::from_millis(33))
+            .unwrap_or(true)
+    }
+
     fn draw(&mut self, qh: &QueueHandle<Self>) {
-        if !self.configured || self.width == 0 || self.height == 0 {
+        if !self.configured || self.width == 0 || self.height == 0 || !self.can_draw_now() {
             return;
         }
         let buf_scale: u32 = 2;
@@ -613,7 +1115,7 @@ impl TermApp {
                     .map(|p| p.grid.title.as_str())
                     .unwrap_or("vexel-term");
                 let base = if title.is_empty() || title == "vexel-term" {
-                    format!("Shell {}", i + 1)
+                    vexel_i18n::tf("ux.term_shell_tab", &[("n", &(i + 1).to_string())])
                 } else {
                     title.to_string()
                 };
@@ -634,13 +1136,19 @@ impl TermApp {
             self.canvas = Canvas::new(phys_w, phys_h);
         }
 
+        let modal_rows = if self.settings_modal.open {
+            Self::build_settings_rows(&self.app_cfg, &self.term_cfg, self.font_pt)
+        } else {
+            Vec::new()
+        };
+
         if let Some(ref mut canvas) = self.canvas {
             if let Some(tab) = self.tabs.get(self.active_tab) {
                 let pane_grids: Vec<(PaneId, &TerminalGrid)> =
                     tab.panes.iter().map(|p| (p.id, &p.grid)).collect();
                 let search_ov = if self.search_open {
                     Some(SearchOverlay {
-                        query: &self.search_query,
+                        input: &mut self.search_input,
                         matches: &self.search_matches,
                         active_idx: self.search_idx,
                     })
@@ -651,6 +1159,7 @@ impl TermApp {
                     canvas,
                     &mut self.text_engine,
                     &self.theme,
+                    &self.term_cfg,
                     &self.palette,
                     &tab_titles,
                     self.active_tab,
@@ -658,10 +1167,32 @@ impl TermApp {
                     &pane_grids,
                     tab.active_pane,
                     self.dragging_divider,
+                    self.dragging_scrollbar.map(|(pid, _)| pid),
                     search_ov,
+                    self.context_menu,
+                    self.pending_close.is_some(),
                     self.font_pt,
                     self.focused,
                     buf_scale as f32,
+                );
+            }
+            if self.settings_modal.open {
+                let title = vexel_i18n::t("ux.term_set_title");
+                let subtitle = app_config_display_path("term");
+                let reset_lbl = vexel_i18n::t("ux.app_set_reset");
+                let done_lbl = vexel_i18n::t("ux.app_set_done");
+                self.settings_modal.render(
+                    canvas,
+                    &mut self.text_engine,
+                    phys_w as f32,
+                    phys_h as f32,
+                    ui_layout_scale(buf_scale as f32),
+                    &self.theme,
+                    &title,
+                    &subtitle,
+                    &reset_lbl,
+                    &done_lbl,
+                    &modal_rows,
                 );
             }
             canvas.write_wl_shm_argb8888(shm_canvas);
@@ -676,6 +1207,7 @@ impl TermApp {
             return;
         }
         surface.commit();
+        self.frame_pending_since = Some(Instant::now());
         self.dirty = false;
     }
 }
@@ -684,6 +1216,7 @@ impl CompositorHandler for TermApp {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending_since = None;
         if self.dirty {
             self.draw(qh);
         }
@@ -702,8 +1235,11 @@ impl OutputHandler for TermApp {
 }
 
 impl WindowHandler for TermApp {
-    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.exit = true;
+    fn request_close(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &Window) {
+        self.request_close_window();
+        if !self.exit && self.dirty {
+            self.draw(qh);
+        }
     }
 
     fn configure(
@@ -726,6 +1262,10 @@ impl WindowHandler for TermApp {
             } else {
                 self.sync_all_tab_sizes();
             }
+        }
+        // Drain any early PTY output (e.g. pre-spawned Fish prompt) before painting Frame #1
+        if let Some(pane) = self.active_pane_mut() {
+            let _ = pane.drain_pty();
         }
         self.dirty = true;
         self.draw(qh);
@@ -816,41 +1356,60 @@ impl KeyboardHandler for TermApp {
         let shift = self.modifiers.shift;
         let alt = self.modifiers.alt;
 
-        // Scrollback Search Mode (Ctrl+Shift+F)
-        if self.search_open {
+        // Foreground-process close confirmation modal takes priority
+        if self.pending_close.is_some() {
             match event.keysym {
                 Keysym::Escape => {
-                    self.search_open = false;
-                    self.search_matches.clear();
+                    self.pending_close = None;
                     self.dirty = true;
                     self.draw(qh);
-                    return;
                 }
-                Keysym::Return | Keysym::KP_Enter | Keysym::F3 => {
-                    self.step_search(shift);
-                    self.draw(qh);
-                    return;
-                }
-                Keysym::BackSpace => {
-                    self.search_query.pop();
-                    self.update_search_matches(true);
-                    self.draw(qh);
-                    return;
-                }
-                _ => {
-                    if !ctrl && !alt {
-                        if let Some(txt) = event.utf8.as_deref() {
-                            let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                            if !clean.is_empty() {
-                                self.search_query.push_str(&clean);
-                                self.update_search_matches(true);
-                                self.draw(qh);
-                                return;
-                            }
-                        }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.execute_pending_close();
+                    if !self.exit {
+                        self.draw(qh);
                     }
                 }
+                _ => {}
             }
+            return;
+        }
+
+        // App Settings modal (`Ctrl+,` toggles, `Esc` closes)
+        if ctrl && !alt && !shift && event.keysym == Keysym::comma {
+            self.context_menu = None;
+            self.settings_modal.toggle();
+            self.dirty = true;
+            self.draw(qh);
+            return;
+        }
+        if self.settings_modal.open {
+            if event.keysym == Keysym::Escape {
+                self.settings_modal.close();
+                self.dirty = true;
+                self.draw(qh);
+            }
+            return;
+        }
+
+        if self.context_menu.is_some() && event.keysym == Keysym::Escape {
+            self.context_menu = None;
+            self.dirty = true;
+            self.draw(qh);
+            return;
+        }
+
+        // Scrollback Search Mode (Ctrl+Shift+F)
+        if self.search_open
+            && !(ctrl && shift && matches!(event.keysym, Keysym::F | Keysym::f))
+            && self.handle_search_key(event.keysym, event.utf8.as_deref(), ctrl, shift, alt)
+        {
+            if !matches!(event.keysym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
+                self.key_repeater
+                    .on_press((event.raw_code, event.keysym, event.utf8));
+            }
+            self.draw(qh);
+            return;
         }
 
         // Terminal shortcuts: Tabs, Split-Panes, Search, Clipboard, Zoom, Scrollback
@@ -871,29 +1430,31 @@ impl KeyboardHandler for TermApp {
                     self.draw(qh);
                     return;
                 }
-                Keysym::Left => {
+                Keysym::Left if self.app_cfg.pane_focus_keys.allows_ctrl_shift_arrows() => {
                     self.focus_pane_direction(FocusDirection::Left);
                     self.draw(qh);
                     return;
                 }
-                Keysym::Right => {
+                Keysym::Right if self.app_cfg.pane_focus_keys.allows_ctrl_shift_arrows() => {
                     self.focus_pane_direction(FocusDirection::Right);
                     self.draw(qh);
                     return;
                 }
-                Keysym::Up => {
+                Keysym::Up if self.app_cfg.pane_focus_keys.allows_ctrl_shift_arrows() => {
                     self.focus_pane_direction(FocusDirection::Up);
                     self.draw(qh);
                     return;
                 }
-                Keysym::Down => {
+                Keysym::Down if self.app_cfg.pane_focus_keys.allows_ctrl_shift_arrows() => {
                     self.focus_pane_direction(FocusDirection::Down);
                     self.draw(qh);
                     return;
                 }
                 Keysym::F | Keysym::f => {
                     self.search_open = !self.search_open;
+                    self.search_input.focused = self.search_open;
                     if self.search_open {
+                        self.search_input.select_all();
                         self.update_search_matches(true);
                     } else {
                         self.search_matches.clear();
@@ -903,8 +1464,10 @@ impl KeyboardHandler for TermApp {
                     return;
                 }
                 Keysym::W | Keysym::w => {
-                    self.close_active_pane_or_tab();
-                    self.draw(qh);
+                    self.request_close_active_pane_or_tab();
+                    if !self.exit {
+                        self.draw(qh);
+                    }
                     return;
                 }
                 Keysym::C | Keysym::c => {
@@ -928,7 +1491,44 @@ impl KeyboardHandler for TermApp {
             }
         }
 
-        if ctrl && alt && !shift {
+        // Alt + Arrow keys: switch active split pane when the tab is split;
+        // pass cleanly through to the shell (Fish/Bash/TUI) when single-pane!
+        if alt
+            && !ctrl
+            && !shift
+            && self.app_cfg.pane_focus_keys.allows_alt_arrows()
+            && self.active_tab_pane_count() > 1
+        {
+            match event.keysym {
+                Keysym::Left => {
+                    self.focus_pane_direction(FocusDirection::Left);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Right => {
+                    self.focus_pane_direction(FocusDirection::Right);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Up => {
+                    self.focus_pane_direction(FocusDirection::Up);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Down => {
+                    self.focus_pane_direction(FocusDirection::Down);
+                    self.draw(qh);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let resize_chord = match self.app_cfg.pane_resize_keys {
+            PaneResizeKeys::CtrlAltArrows => ctrl && alt && !shift,
+            PaneResizeKeys::AltShiftArrows => alt && shift && !ctrl,
+        };
+        if resize_chord {
             match event.keysym {
                 Keysym::Left => {
                     self.resize_active_pane(SplitAxis::SideBySide, -0.05);
@@ -966,18 +1566,21 @@ impl KeyboardHandler for TermApp {
                 }
                 Keysym::plus | Keysym::equal | Keysym::KP_Add => {
                     self.font_pt = (self.font_pt + 1.0).min(24.0);
+                    self.font_pt_manual = true;
                     self.sync_all_tab_sizes();
                     self.draw(qh);
                     return;
                 }
                 Keysym::minus | Keysym::KP_Subtract => {
                     self.font_pt = (self.font_pt - 1.0).max(8.0);
+                    self.font_pt_manual = true;
                     self.sync_all_tab_sizes();
                     self.draw(qh);
                     return;
                 }
                 Keysym::_0 | Keysym::KP_0 => {
-                    self.font_pt = 12.0;
+                    self.font_pt = resolve_effective_font_pt(&self.term_cfg, &self.fonts_cfg);
+                    self.font_pt_manual = false;
                     self.sync_all_tab_sizes();
                     self.draw(qh);
                     return;
@@ -986,7 +1589,7 @@ impl KeyboardHandler for TermApp {
             }
         }
 
-        if shift {
+        if shift && !ctrl && !alt {
             match event.keysym {
                 Keysym::Page_Up => {
                     if let Some(pane) = self.active_pane_mut() {
@@ -1001,6 +1604,22 @@ impl KeyboardHandler for TermApp {
                     if let Some(pane) = self.active_pane_mut() {
                         let step = (pane.grid.rows / 2).max(4) as isize;
                         pane.grid.scroll_view(-step);
+                        self.dirty = true;
+                    }
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Home => {
+                    if let Some(pane) = self.active_pane_mut() {
+                        pane.grid.scroll_offset = pane.grid.scrollback.len();
+                        self.dirty = true;
+                    }
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::End => {
+                    if let Some(pane) = self.active_pane_mut() {
+                        pane.grid.scroll_offset = 0;
                         self.dirty = true;
                     }
                     self.draw(qh);
@@ -1040,6 +1659,66 @@ impl PointerHandler for TermApp {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_pos = event.position;
+                    let px_f = (event.position.0 * self.renderer.render_scale as f64) as f32;
+                    let py_f = (event.position.1 * self.renderer.render_scale as f64) as f32;
+
+                    if self.pending_close.is_some() {
+                        let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
+                            if ok.contains(px_f, py_f) {
+                                Some(true)
+                            } else if cancel.contains(px_f, py_f) {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        });
+                        if next_hov != self.renderer.hovered_confirm {
+                            self.renderer.hovered_confirm = next_hov;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+
+                    if self.settings_modal.open {
+                        let ui_s = ui_layout_scale(self.renderer.render_scale);
+                        if self.settings_modal.on_pointer_motion(px_f, py_f, ui_s) {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+
+                    if self.context_menu.is_some() {
+                        let next_mh = self.renderer.hit_test_menu(event.position.0, event.position.1);
+                        if next_mh != self.renderer.hovered_menu {
+                            self.renderer.hovered_menu = next_mh;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+
+                    if let Some((pane_id, grab_off)) = self.dragging_scrollbar {
+                        if let Some((_, sb)) = self
+                            .renderer
+                            .pane_scrollbars
+                            .iter()
+                            .copied()
+                            .find(|(id, _)| *id == pane_id)
+                        {
+                            let top_off = sb.offset_for_pointer(py_f, grab_off);
+                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                if let Some(pane) = tab.pane_mut(pane_id) {
+                                    let sb_len = pane.grid.scrollback.len();
+                                    let next_scroll = sb_len.saturating_sub(top_off);
+                                    if pane.grid.scroll_offset != next_scroll {
+                                        pane.grid.scroll_offset = next_scroll;
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
                     if let Some(split_id) = self.dragging_divider {
                         let px = (event.position.0 * self.renderer.render_scale as f64).round() as i32;
                         let py = (event.position.1 * self.renderer.render_scale as f64).round() as i32;
@@ -1075,21 +1754,45 @@ impl PointerHandler for TermApp {
                         self.renderer.hovered_divider = next_div_hover;
                         self.dirty = true;
                     }
+                    let next_sb_hover = if next_tab_hover.is_none() && !self.selecting {
+                        self.renderer
+                            .hit_test_scrollbar(event.position.0, event.position.1)
+                            .map(|(pid, _, _)| pid)
+                    } else {
+                        None
+                    };
+                    if next_sb_hover != self.renderer.hovered_scrollbar {
+                        self.renderer.hovered_scrollbar = next_sb_hover;
+                        self.dirty = true;
+                    }
                     if self.selecting {
                         let active = self.active_tab;
                         if let Some(tab) = self.tabs.get_mut(active) {
                             let pane_id = tab.active_pane;
+                            let pane_rect = self.renderer.pane_rect(pane_id);
                             if let Some(pane) = tab.pane_mut(pane_id) {
-                                if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
-                                    pane_id,
-                                    event.position.0,
-                                    event.position.1,
-                                    pane.grid.cols,
-                                    pane.grid.rows,
-                                ) {
-                                    if let Some((start, _)) = pane.grid.selection {
-                                        pane.grid.selection = Some((start, pos));
+                                if let Some(rect) = pane_rect {
+                                    let py_i = py_f.round() as i32;
+                                    if py_i < rect.y {
+                                        pane.grid.scroll_view(1);
                                         self.dirty = true;
+                                    } else if py_i > rect.bottom() {
+                                        pane.grid.scroll_view(-1);
+                                        self.dirty = true;
+                                    }
+                                    let clamped_y = (py_f.clamp(rect.y as f32, (rect.bottom() - 1).max(rect.y) as f32) as f64)
+                                        / self.renderer.render_scale as f64;
+                                    if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
+                                        pane_id,
+                                        event.position.0,
+                                        clamped_y,
+                                        pane.grid.cols,
+                                        pane.grid.rows,
+                                    ) {
+                                        if let Some((start, _)) = pane.grid.selection {
+                                            pane.grid.selection = Some((start, pos));
+                                            self.dirty = true;
+                                        }
                                     }
                                 }
                             }
@@ -1097,15 +1800,78 @@ impl PointerHandler for TermApp {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.renderer.hovered_tab.is_some() || self.renderer.hovered_divider.is_some() {
+                    if self.settings_modal.open && self.settings_modal.clear_hover() {
+                        self.dirty = true;
+                    }
+                    if self.renderer.hovered_tab.is_some()
+                        || self.renderer.hovered_divider.is_some()
+                        || self.renderer.hovered_scrollbar.is_some()
+                        || self.renderer.hovered_menu.is_some()
+                        || self.renderer.hovered_confirm.is_some()
+                    {
                         self.renderer.hovered_tab = None;
                         self.renderer.hovered_divider = None;
+                        self.renderer.hovered_scrollbar = None;
+                        self.renderer.hovered_menu = None;
+                        self.renderer.hovered_confirm = None;
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Press { button: BTN_LEFT, serial, .. } => {
                     self.last_serial = serial;
                     self.pointer_pos = event.position;
+                    let px_f = (event.position.0 * self.renderer.render_scale as f64) as f32;
+                    let py_f = (event.position.1 * self.renderer.render_scale as f64) as f32;
+
+                    if self.pending_close.is_some() {
+                        if let Some((ok, cancel)) = self.renderer.confirm_rects {
+                            if ok.contains(px_f, py_f) {
+                                self.execute_pending_close();
+                            } else if cancel.contains(px_f, py_f) {
+                                self.pending_close = None;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if self.settings_modal.open {
+                        let ui_s = ui_layout_scale(self.renderer.render_scale);
+                        let (redraw, action) = self.settings_modal.on_pointer_press(px_f, py_f, ui_s);
+                        if let Some(act) = action {
+                            self.handle_settings_action(act);
+                        } else if redraw {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+
+                    if self.context_menu.is_some() {
+                        if let Some(act) = self.renderer.hit_test_menu(event.position.0, event.position.1) {
+                            self.run_context_menu_action(act, qh);
+                        } else {
+                            self.context_menu = None;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+
+                    // Search clear button (`×`) click
+                    if self.search_open {
+                        if let Some(draw_res) = self.renderer.search_input_draw {
+                            if draw_res.action_rect.is_some_and(|r| r.contains(px_f, py_f)) {
+                                self.search_input.clear();
+                                self.update_search_matches(true);
+                                continue;
+                            }
+                            if draw_res.box_rect.contains(px_f, py_f) {
+                                self.search_input.focused = true;
+                                self.dirty = true;
+                                continue;
+                            }
+                        }
+                    }
+
                     if let Some(hit) = self.renderer.hit_test_tabbar(event.position.0, event.position.1) {
                         match hit {
                             TabBarHit::SelectTab(i) => {
@@ -1114,8 +1880,42 @@ impl PointerHandler for TermApp {
                                     self.dirty = true;
                                 }
                             }
-                            TabBarHit::CloseTab(i) => self.close_tab(i),
+                            TabBarHit::CloseTab(i) => self.request_close_tab(i),
                             TabBarHit::NewTab => self.spawn_new_tab(None),
+                            TabBarHit::Settings => {
+                                self.context_menu = None;
+                                self.settings_modal.toggle();
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some((pane_id, sb, sb_hit)) =
+                        self.renderer.hit_test_scrollbar(event.position.0, event.position.1)
+                    {
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            if tab.pane(pane_id).is_some() {
+                                tab.active_pane = pane_id;
+                            }
+                            if let Some(pane) = tab.pane_mut(pane_id) {
+                                match sb_hit {
+                                    ScrollbarHit::Thumb => {
+                                        self.dragging_scrollbar = Some((pane_id, py_f - sb.thumb.y));
+                                        self.dirty = true;
+                                    }
+                                    ScrollbarHit::TrackAbove => {
+                                        let step = pane.grid.rows.saturating_sub(1).max(3) as isize;
+                                        pane.grid.scroll_view(step);
+                                        self.dirty = true;
+                                    }
+                                    ScrollbarHit::TrackBelow => {
+                                        let step = pane.grid.rows.saturating_sub(1).max(3) as isize;
+                                        pane.grid.scroll_view(-step);
+                                        self.dirty = true;
+                                    }
+                                    ScrollbarHit::None => {}
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1163,12 +1963,33 @@ impl PointerHandler for TermApp {
                                         continue;
                                     }
                                 }
-                                let is_dbl = self
-                                    .last_click
-                                    .map(|(t, p)| t.elapsed() < Duration::from_millis(350) && p == pos)
-                                    .unwrap_or(false);
-                                self.last_click = Some((Instant::now(), pos));
-                                if is_dbl {
+                                // Shift+Click extends existing selection
+                                if self.modifiers.shift {
+                                    if let Some((start, _)) = pane.grid.selection {
+                                        pane.grid.selection = Some((start, pos));
+                                        self.selecting = true;
+                                        self.dirty = true;
+                                        continue;
+                                    }
+                                }
+                                let click_count = match self.last_click {
+                                    Some((t, p, n))
+                                        if t.elapsed() < Duration::from_millis(380) && p == pos =>
+                                    {
+                                        (n % 3) + 1
+                                    }
+                                    _ => 1,
+                                };
+                                self.last_click = Some((Instant::now(), pos, click_count));
+                                if click_count == 3 {
+                                    // Select entire visible line
+                                    let end_col = pane.grid.cols.saturating_sub(1);
+                                    pane.grid.selection = Some((
+                                        GridPos { row: pos.row, col: 0 },
+                                        GridPos { row: pos.row, col: end_col },
+                                    ));
+                                    self.selecting = false;
+                                } else if click_count == 2 {
                                     // Select whole word around cursor
                                     if let Some(line) = pane.grid.visible_row(pos.row) {
                                         let is_word = |c: char| !c.is_whitespace();
@@ -1196,6 +2017,12 @@ impl PointerHandler for TermApp {
                     }
                 }
                 PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                    if self.settings_modal.on_pointer_release() {
+                        self.dirty = true;
+                    }
+                    if self.dragging_scrollbar.take().is_some() {
+                        self.dirty = true;
+                    }
                     if self.dragging_divider.take().is_some() {
                         self.dirty = true;
                     }
@@ -1212,9 +2039,50 @@ impl PointerHandler for TermApp {
                         }
                     }
                 }
+                PointerEventKind::Press { button: BTN_RIGHT, serial, .. } => {
+                    self.last_serial = serial;
+                    self.pointer_pos = event.position;
+                    if self.pending_close.is_some() || self.settings_modal.open {
+                        continue;
+                    }
+                    if let Some(pane_id) = self.renderer.hit_test_pane(event.position.0, event.position.1) {
+                        let has_selection = self
+                            .tabs
+                            .get_mut(self.active_tab)
+                            .and_then(|tab| {
+                                if tab.pane(pane_id).is_some() {
+                                    tab.active_pane = pane_id;
+                                }
+                                tab.pane(pane_id)
+                            })
+                            .is_some_and(|p| p.grid.extract_selected_text().is_some());
+                        self.context_menu = Some(TermContextMenu {
+                            x: event.position.0,
+                            y: event.position.1,
+                            pane_id,
+                            has_selection,
+                        });
+                        self.renderer.hovered_menu = None;
+                        self.dirty = true;
+                    } else if self.context_menu.take().is_some() {
+                        self.dirty = true;
+                    }
+                }
                 PointerEventKind::Press { button: BTN_MIDDLE, serial, .. } => {
                     self.last_serial = serial;
                     self.pointer_pos = event.position;
+                    if self.pending_close.is_some() || self.settings_modal.open {
+                        continue;
+                    }
+                    if let Some(hit) = self.renderer.hit_test_tabbar(event.position.0, event.position.1) {
+                        match hit {
+                            TabBarHit::SelectTab(i) | TabBarHit::CloseTab(i) => {
+                                self.request_close_tab(i);
+                            }
+                            TabBarHit::NewTab | TabBarHit::Settings => {}
+                        }
+                        continue;
+                    }
                     if let Some(pane_id) = self.renderer.hit_test_pane(event.position.0, event.position.1) {
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                             if tab.pane(pane_id).is_some() {
@@ -1225,6 +2093,17 @@ impl PointerHandler for TermApp {
                     self.paste_clipboard();
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.settings_modal.open {
+                        let px_delta = if vertical.discrete != 0 {
+                            (vertical.discrete as f32) * 36.0 * self.renderer.render_scale
+                        } else {
+                            (vertical.absolute as f32) * 2.5 * self.renderer.render_scale
+                        };
+                        if self.settings_modal.scroll_by(px_delta) {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     let delta = if vertical.discrete != 0 {
                         -vertical.discrete * 3
                     } else if vertical.absolute.abs() > 0.1 {
@@ -1281,6 +2160,33 @@ impl ProvidesRegistryState for TermApp {
     registry_handlers![OutputState, SeatState];
 }
 
+fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
+    match sym {
+        Keysym::Left => InputKey::Left,
+        Keysym::Right => InputKey::Right,
+        Keysym::Home => InputKey::Home,
+        Keysym::End => InputKey::End,
+        Keysym::BackSpace => InputKey::BackSpace,
+        Keysym::Delete => InputKey::Delete,
+        Keysym::Return | Keysym::KP_Enter => InputKey::Return,
+        Keysym::Escape => InputKey::Escape,
+        Keysym::Tab | Keysym::ISO_Left_Tab => InputKey::Tab,
+        _ => {
+            if let Some(ch) = utf8.and_then(|s| s.chars().next()) {
+                if !ch.is_control() {
+                    return InputKey::Char(ch);
+                }
+            }
+            let raw = sym.raw();
+            if (0x20..=0x7e).contains(&raw) {
+                InputKey::Char(raw as u8 as char)
+            } else {
+                InputKey::Other
+            }
+        }
+    }
+}
+
 fn encode_key(
     sym: Keysym,
     utf8: Option<&str>,
@@ -1290,34 +2196,73 @@ fn encode_key(
     app_cursor: bool,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::new();
+    let xterm_mod: u8 = 1 + u8::from(shift) + u8::from(alt) * 2 + u8::from(ctrl) * 4;
+
+    // Cursor / Home / End with xterm modifier parameters (`\x1b[1;{m}X`)
+    let cursor_letter = match sym {
+        Keysym::Up => Some(b'A'),
+        Keysym::Down => Some(b'B'),
+        Keysym::Right => Some(b'C'),
+        Keysym::Left => Some(b'D'),
+        Keysym::Home => Some(b'H'),
+        Keysym::End => Some(b'F'),
+        _ => None,
+    };
+    if let Some(ch) = cursor_letter {
+        if xterm_mod > 1 {
+            return Some(format!("\x1b[1;{xterm_mod}{}", ch as char).into_bytes());
+        }
+        return Some(if app_cursor {
+            vec![0x1b, b'O', ch]
+        } else {
+            vec![0x1b, b'[', ch]
+        });
+    }
+
+    // F1..F4 with xterm modifier parameters
+    let ss3_fn = match sym {
+        Keysym::F1 => Some(b'P'),
+        Keysym::F2 => Some(b'Q'),
+        Keysym::F3 => Some(b'R'),
+        Keysym::F4 => Some(b'S'),
+        _ => None,
+    };
+    if let Some(ch) = ss3_fn {
+        if xterm_mod > 1 {
+            return Some(format!("\x1b[1;{xterm_mod}{}", ch as char).into_bytes());
+        }
+        return Some(vec![0x1b, b'O', ch]);
+    }
+
+    // Tilde-terminated CSI keys (Insert, Delete, PageUp, PageDown, F5..F12)
+    let tilde_code: Option<u8> = match sym {
+        Keysym::Insert => Some(2),
+        Keysym::Delete => Some(3),
+        Keysym::Page_Up => Some(5),
+        Keysym::Page_Down => Some(6),
+        Keysym::F5 => Some(15),
+        Keysym::F6 => Some(17),
+        Keysym::F7 => Some(18),
+        Keysym::F8 => Some(19),
+        Keysym::F9 => Some(20),
+        Keysym::F10 => Some(21),
+        Keysym::F11 => Some(23),
+        Keysym::F12 => Some(24),
+        _ => None,
+    };
+    if let Some(code) = tilde_code {
+        if xterm_mod > 1 {
+            return Some(format!("\x1b[{code};{xterm_mod}~").into_bytes());
+        }
+        return Some(format!("\x1b[{code}~").into_bytes());
+    }
+
     let seq: Option<&[u8]> = match sym {
         Keysym::Return | Keysym::KP_Enter => Some(b"\r"),
         Keysym::BackSpace => Some(if ctrl { b"\x08" } else { b"\x7f" }),
         Keysym::Tab => Some(b"\t"),
         Keysym::ISO_Left_Tab => Some(b"\x1b[Z"),
         Keysym::Escape => Some(b"\x1b"),
-        Keysym::Up => Some(if app_cursor { b"\x1bOA" } else { b"\x1b[A" }),
-        Keysym::Down => Some(if app_cursor { b"\x1bOB" } else { b"\x1b[B" }),
-        Keysym::Right => Some(if app_cursor { b"\x1bOC" } else { b"\x1b[C" }),
-        Keysym::Left => Some(if app_cursor { b"\x1bOD" } else { b"\x1b[D" }),
-        Keysym::Home => Some(if app_cursor { b"\x1bOH" } else { b"\x1b[H" }),
-        Keysym::End => Some(if app_cursor { b"\x1bOF" } else { b"\x1b[F" }),
-        Keysym::Insert => Some(b"\x1b[2~"),
-        Keysym::Delete => Some(b"\x1b[3~"),
-        Keysym::Page_Up => Some(b"\x1b[5~"),
-        Keysym::Page_Down => Some(b"\x1b[6~"),
-        Keysym::F1 => Some(b"\x1bOP"),
-        Keysym::F2 => Some(b"\x1bOQ"),
-        Keysym::F3 => Some(b"\x1bOR"),
-        Keysym::F4 => Some(b"\x1bOS"),
-        Keysym::F5 => Some(b"\x1b[15~"),
-        Keysym::F6 => Some(b"\x1b[17~"),
-        Keysym::F7 => Some(b"\x1b[18~"),
-        Keysym::F8 => Some(b"\x1b[19~"),
-        Keysym::F9 => Some(b"\x1b[20~"),
-        Keysym::F10 => Some(b"\x1b[21~"),
-        Keysym::F11 => Some(b"\x1b[23~"),
-        Keysym::F12 => Some(b"\x1b[24~"),
         _ => None,
     };
 
@@ -1325,7 +2270,6 @@ fn encode_key(
         if alt && !bytes.starts_with(b"\x1b") {
             out.push(0x1b);
         }
-        let _ = shift;
         out.extend_from_slice(bytes);
         return Some(out);
     }
@@ -1379,6 +2323,62 @@ fn fetch_theme_from_wm() -> Option<Theme> {
     serde_json::from_value(resp.result?).ok()
 }
 
+fn user_config_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config/vexel/vexel.kdl"))
+}
+
+fn apply_fonts_override(theme: &mut Theme, fonts: &FontConfig) {
+    if let Some(ref ui) = fonts.ui_font {
+        if !ui.trim().is_empty() {
+            theme.typography.ui_font = ui.trim().to_string();
+        }
+    }
+    if let Some(ref mono) = fonts.mono_font {
+        if !mono.trim().is_empty() {
+            theme.typography.mono_font = mono.trim().to_string();
+        }
+    }
+    if let Some(sz) = fonts.mono_size {
+        theme.typography.mono_size = sz.clamp(8.0, 24.0);
+    }
+}
+
+fn resolve_effective_font_pt(term_cfg: &TerminalConfig, fonts_cfg: &FontConfig) -> f32 {
+    let default_term_sz = TerminalConfig::default().font_size;
+    let pt = if (term_cfg.font_size - default_term_sz).abs() > 0.05 {
+        term_cfg.font_size
+    } else if let Some(mono_sz) = fonts_cfg.mono_size {
+        mono_sz
+    } else {
+        term_cfg.font_size
+    };
+    pt.clamp(8.0, 24.0)
+}
+
+fn load_initial_user_config() -> (TerminalConfig, FontConfig, Option<SystemTime>) {
+    if let Some(path) = user_config_path() {
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if let Ok(cfg) = VexelConfig::from_file(&path) {
+            return (cfg.terminal, cfg.fonts, mtime);
+        }
+        return (TerminalConfig::default(), FontConfig::default(), mtime);
+    }
+    (TerminalConfig::default(), FontConfig::default(), None)
+}
+
+fn load_user_config_if_modified(
+    last_mtime: Option<SystemTime>,
+) -> Option<(TerminalConfig, FontConfig, Option<SystemTime>)> {
+    let path = user_config_path()?;
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if mtime == last_mtime {
+        return None;
+    }
+    let cfg = VexelConfig::from_file(&path).ok()?;
+    Some((cfg.terminal, cfg.fonts, mtime))
+}
+
 fn load_initial_theme() -> Theme {
     if let Some(t) = fetch_theme_from_wm() {
         return t;
@@ -1406,6 +2406,16 @@ fn main() {
 
     let cli = Cli::parse();
 
+    // Fork the shell PTY immediately (before Wayland init & Fontconfig scan) so Fish +
+    // Starship boot in parallel on another core and the first prompt is ready by Frame #1!
+    let init_cmd = if cli.command.is_empty() {
+        None
+    } else {
+        Some(cli.command.as_slice())
+    };
+    let pre_tab = TabSession::spawn(1, 100, 30, init_cmd, cli.cwd.as_deref()).ok();
+    let has_pre_tab = pre_tab.is_some();
+
     let conn = Connection::connect_to_env().unwrap_or_else(|e| {
         error!(error = %e, "failed to connect to WAYLAND_DISPLAY");
         std::process::exit(1);
@@ -1422,8 +2432,21 @@ fn main() {
     let data_device_manager =
         DataDeviceManagerState::bind(&globals, &qh).expect("wl_data_device_manager unavailable");
 
-    let theme = load_initial_theme();
-    let palette = TerminalPalette::from_theme(&theme);
+    let mut theme = load_initial_theme();
+    let (base_term_cfg, fonts_cfg, config_mtime) = load_initial_user_config();
+    let (app_cfg, app_cfg_mtime) = TermAppConfig::load();
+    let term_cfg = app_cfg.resolve_terminal_config(&base_term_cfg);
+    apply_fonts_override(&mut theme, &fonts_cfg);
+    let palette = TerminalPalette::from_preset_or_theme(
+        term_cfg.theme.as_deref(),
+        &theme,
+        term_cfg.opacity,
+    );
+    let font_pt_manual = cli.font_size.is_some();
+    let initial_font_pt = cli
+        .font_size
+        .unwrap_or_else(|| resolve_effective_font_pt(&term_cfg, &fonts_cfg))
+        .clamp(8.0, 24.0);
 
     let init_w: u32 = 960;
     let init_h: u32 = 600;
@@ -1454,22 +2477,34 @@ fn main() {
         dirty: true,
         exit: false,
         theme,
+        fonts_cfg,
+        base_term_cfg,
+        app_cfg,
+        app_cfg_mtime,
+        term_cfg,
+        config_mtime,
         palette,
-        font_pt: cli.font_size.clamp(8.0, 24.0),
+        font_pt: initial_font_pt,
+        font_pt_manual,
         cwd: cli.cwd,
-        tabs: Vec::new(),
+        tabs: pre_tab.into_iter().collect(),
         active_tab: 0,
-        next_pane_id: 1,
+        next_pane_id: if has_pre_tab { 2 } else { 1 },
         next_split_id: 1,
         search_open: false,
-        search_query: String::new(),
+        search_input: TextInput::new(),
         search_matches: Vec::new(),
         search_idx: 0,
+        context_menu: None,
+        pending_close: None,
+        settings_modal: SettingsModalState::new(),
+        dragging_scrollbar: None,
         text_engine: TextEngine::new(),
         renderer: TermRenderer::new(),
         canvas: None,
         last_title: "vexel-term".to_string(),
         last_theme_poll: Instant::now(),
+        frame_pending_since: None,
         pointer: None,
         keyboard: None,
         data_device: None,
@@ -1485,12 +2520,15 @@ fn main() {
         last_serial: 0,
     };
 
-    let init_cmd = if cli.command.is_empty() {
-        None
+    if has_pre_tab {
+        app.apply_scrollback_all_panes();
+        app.sync_all_tab_sizes();
+        if let Some(pane) = app.active_pane_mut() {
+            let _ = pane.drain_pty();
+        }
     } else {
-        Some(cli.command.as_slice())
-    };
-    app.spawn_new_tab(init_cmd);
+        app.spawn_new_tab(init_cmd);
+    }
 
     if let Err(err) = event_queue.roundtrip(&mut app) {
         error!(error = %err, "initial Wayland roundtrip failed");
@@ -1509,21 +2547,31 @@ fn main() {
         }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
-            let app_cursor = app
-                .active_pane_ref()
-                .map(|p| p.grid.app_cursor_keys)
-                .unwrap_or(false);
-            if let Some(bytes) = encode_key(
-                sym,
-                utf8.as_deref(),
-                app.modifiers.ctrl,
-                app.modifiers.alt,
-                app.modifiers.shift,
-                app_cursor,
-            ) {
-                if let Some(pane) = app.active_pane_mut() {
-                    pane.send_bytes(&bytes);
-                    app.dirty = true;
+            if app.search_open {
+                app.handle_search_key(
+                    sym,
+                    utf8.as_deref(),
+                    app.modifiers.ctrl,
+                    app.modifiers.shift,
+                    app.modifiers.alt,
+                );
+            } else if app.pending_close.is_none() && !app.settings_modal.open {
+                let app_cursor = app
+                    .active_pane_ref()
+                    .map(|p| p.grid.app_cursor_keys)
+                    .unwrap_or(false);
+                if let Some(bytes) = encode_key(
+                    sym,
+                    utf8.as_deref(),
+                    app.modifiers.ctrl,
+                    app.modifiers.alt,
+                    app.modifiers.shift,
+                    app_cursor,
+                ) {
+                    if let Some(pane) = app.active_pane_mut() {
+                        pane.send_bytes(&bytes);
+                        app.dirty = true;
+                    }
                 }
             }
         }
@@ -1563,12 +2611,12 @@ fn main() {
 
         app.update_window_title();
 
-        if app.last_theme_poll.elapsed() >= Duration::from_millis(800) {
+        if app.last_theme_poll.elapsed() >= Duration::from_millis(4000) {
             app.last_theme_poll = Instant::now();
             app.sync_theme_from_wm();
         }
 
-        if app.dirty {
+        if app.dirty && app.can_draw_now() {
             app.draw(&qh);
         }
 
@@ -1594,7 +2642,8 @@ fn main() {
                 }
             }
 
-            let poll_ms = app.key_repeater.poll_timeout_ms(50);
+            let base_ms = if app.dirty && app.frame_pending_since.is_some() { 16 } else { 50 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {

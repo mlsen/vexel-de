@@ -80,10 +80,12 @@ pub struct EditorBuffer {
     pub search_query: String,
     pub relative_numbers: bool,
     pub show_numbers: bool,
+    pub trim_trailing_whitespace: bool,
     pub git_marks: HashMap<usize, GitLineMark>,
 
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
+    saved_undo_depth: Option<usize>,
 }
 
 impl EditorBuffer {
@@ -106,9 +108,11 @@ impl EditorBuffer {
             search_query: String::new(),
             relative_numbers: true,
             show_numbers: true,
+            trim_trailing_whitespace: false,
             git_marks: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            saved_undo_depth: Some(0),
         }
     }
 
@@ -117,7 +121,7 @@ impl EditorBuffer {
         buf.lang = Language::from_path(Some(&path));
         if path.exists() {
             let raw = fs::read_to_string(&path)
-                .map_err(|e| format!("Datei konnte nicht gelesen werden: {e}"))?;
+                .map_err(|e| format!("{}: {e}", vexel_i18n::t("ux.edit_read_error")))?;
             let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
             if lines.is_empty() {
                 lines.push(String::new());
@@ -130,12 +134,13 @@ impl EditorBuffer {
     }
 
     pub fn display_name(&self) -> String {
+        let untitled = vexel_i18n::t("ux.edit_untitled");
         let base = self
             .path
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .unwrap_or("[Unbenannt]");
+            .unwrap_or(&untitled);
         if self.modified {
             format!("{base} [+]")
         } else {
@@ -156,6 +161,15 @@ impl EditorBuffer {
                 let _ = fs::create_dir_all(parent);
             }
         }
+        if self.trim_trailing_whitespace {
+            for line in &mut self.lines {
+                let trimmed_len = line.trim_end_matches([' ', '\t']).len();
+                if trimmed_len < line.len() {
+                    line.truncate(trimmed_len);
+                }
+            }
+            self.clamp_cursor();
+        }
         let mut content = self.lines.join("\n");
         content.push('\n');
         let tmp = path.with_extension("vexel-edit.tmp");
@@ -166,6 +180,7 @@ impl EditorBuffer {
             vexel_i18n::tf("edit.err_rename", &[("error", &e.to_string())])
         })?;
         self.modified = false;
+        self.saved_undo_depth = Some(self.undo_stack.len());
         self.refresh_git_diff();
         Ok(vexel_i18n::tf(
             "edit.written_lines",
@@ -220,6 +235,11 @@ impl EditorBuffer {
     }
 
     pub fn push_undo(&mut self) {
+        if let Some(d) = self.saved_undo_depth {
+            if self.undo_stack.len() < d {
+                self.saved_undo_depth = None;
+            }
+        }
         self.undo_stack.push(UndoSnapshot {
             lines: self.lines.clone(),
             row: self.row,
@@ -227,6 +247,7 @@ impl EditorBuffer {
         });
         if self.undo_stack.len() > 200 {
             self.undo_stack.remove(0);
+            self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(1));
         }
         self.redo_stack.clear();
     }
@@ -243,7 +264,7 @@ impl EditorBuffer {
         self.lines = prev.lines;
         self.row = prev.row;
         self.col = prev.col;
-        self.modified = true;
+        self.modified = self.saved_undo_depth != Some(self.undo_stack.len());
         self.clamp_cursor();
         true
     }
@@ -260,9 +281,64 @@ impl EditorBuffer {
         self.lines = next.lines;
         self.row = next.row;
         self.col = next.col;
-        self.modified = true;
+        self.modified = self.saved_undo_depth != Some(self.undo_stack.len());
         self.clamp_cursor();
         true
+    }
+
+    pub fn select_all(&mut self) {
+        self.visual_anchor = Some((0, 0));
+        self.row = self.lines.len().saturating_sub(1);
+        self.col = self.line_char_len(self.row).saturating_sub(1);
+        self.mode = VimMode::Visual;
+    }
+
+    pub fn word_bounds_at(&self, row: usize, col: usize) -> (usize, usize) {
+        let Some(line) = self.lines.get(row) else {
+            return (0, 0);
+        };
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            return (0, 0);
+        }
+        let c = col.min(chars.len() - 1);
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let target = is_word(chars[c]);
+        let mut c0 = c;
+        let mut c1 = c;
+        while c0 > 0 && !chars[c0 - 1].is_whitespace() && is_word(chars[c0 - 1]) == target {
+            c0 -= 1;
+        }
+        while c1 + 1 < chars.len()
+            && !chars[c1 + 1].is_whitespace()
+            && is_word(chars[c1 + 1]) == target
+        {
+            c1 += 1;
+        }
+        (c0, c1)
+    }
+
+    pub fn search_match_stats(&self) -> (usize, usize) {
+        let q = self.search_query.to_ascii_lowercase();
+        if q.is_empty() {
+            return (0, 0);
+        }
+        let mut total = 0usize;
+        let mut current = 0usize;
+        for (r, line) in self.lines.iter().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            let mut offset = 0usize;
+            while let Some(pos) = lower[offset..].find(&q) {
+                total += 1;
+                let abs_b = offset + pos;
+                let char_col = lower[..abs_b].chars().count();
+                if r < self.row || (r == self.row && char_col <= self.col) {
+                    current = total;
+                }
+                offset = abs_b + q.len().max(1);
+            }
+        }
+        (current, total)
     }
 
     // ---- Motions ----

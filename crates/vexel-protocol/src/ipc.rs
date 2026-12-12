@@ -46,6 +46,14 @@ pub struct WindowInfo {
     #[serde(default)]
     pub sticky: bool,
     pub snap: Option<SnapZone>,
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -55,33 +55,31 @@ impl PolkitAgent {
             }
         }
 
-        let mut error_hint = String::new();
-        let result = loop {
-            if cancel_flag.load(Ordering::Relaxed) {
-                break Err(zbus::fdo::Error::Failed("Authentication cancelled".into()));
-            }
-            let prompt_req = AuthPromptRequest {
-                action_id: action_id.clone(),
-                message: message.clone(),
-                username: username.clone(),
-                error_hint: error_hint.clone(),
-            };
-            match show_auth_prompt(prompt_req, cancel_flag.clone()) {
-                PromptOutcome::Cancelled => {
-                    break Err(zbus::fdo::Error::Failed("Authentication dismissed".into()));
+        let user_for_auth = username.clone();
+        let cookie_for_auth = cookie.clone();
+        let action_for_log = action_id.clone();
+        let prompt_req = AuthPromptRequest {
+            action_id: action_id.clone(),
+            message: message.clone(),
+            username: username.clone(),
+            error_hint: String::new(),
+        };
+        let result = match show_auth_prompt(
+            prompt_req,
+            cancel_flag.clone(),
+            Arc::new(move |pw: &str| {
+                let res = authenticate_with_helper(&user_for_auth, &cookie_for_auth, pw);
+                if res.is_ok() {
+                    info!(action = %action_for_log, user = %user_for_auth, "Polkit authentication succeeded");
+                } else if let Err(ref e) = res {
+                    warn!(error = %e, "Polkit authentication attempt failed");
                 }
-                PromptOutcome::Submitted(pw) => {
-                    match authenticate_with_helper(&username, &cookie, &pw) {
-                        Ok(()) => {
-                            info!(action = %action_id, user = %username, "Polkit authentication succeeded");
-                            break Ok(());
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "Polkit authentication attempt failed");
-                            error_hint = err;
-                        }
-                    }
-                }
+                res
+            }),
+        ) {
+            PromptOutcome::Authenticated => Ok(()),
+            PromptOutcome::Cancelled => {
+                Err(zbus::fdo::Error::Failed("Authentication dismissed".into()))
             }
         };
 
@@ -154,6 +152,14 @@ fn main() {
                 error_hint: String::new(),
             },
             Arc::new(AtomicBool::new(false)),
+            Arc::new(|pw: &str| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if pw == "test" {
+                    Ok(())
+                } else {
+                    Err("Test mode: enter 'test'".into())
+                }
+            }),
         );
         info!(?outcome, "test dialog finished");
         return;

@@ -127,7 +127,10 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
 
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(home) = env::var("HOME") {
-        dirs.push(PathBuf::from(&home).join(".local/share/applications"));
+        let home_path = PathBuf::from(&home);
+        dirs.push(home_path.join(".local/share/applications"));
+        dirs.push(home_path.join(".nix-profile/share/applications"));
+        dirs.push(home_path.join(".local/state/nix/profiles/profile/share/applications"));
     }
     if let Ok(xdg) = env::var("XDG_DATA_DIRS") {
         for part in xdg.split(':').filter(|s| !s.is_empty()) {

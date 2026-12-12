@@ -1,7 +1,11 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use vexel_protocol::{Appearance, Theme};
-use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{
+    draw_confirm_modal, draw_spinner, Canvas, Color, ScrollbarHit, ScrollbarMetrics, TextAlign,
+    TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
+};
 
 use crate::fs_ops::{format_size, EntryKind, FileEntry, SidebarPlace, SortColumn};
 use crate::network::{NetworkBookmark, NetworkMount, NetworkProtocol};
@@ -256,6 +260,7 @@ pub struct PaneView<'a> {
     pub dir: &'a PathBuf,
     pub entries: &'a [FileEntry],
     pub selected: usize,
+    pub selected_set: &'a HashSet<usize>,
     /// First visible row index (1 item per row in List mode; `grid_cols` items per row in Icons mode).
     pub scroll: usize,
     pub sort_col: SortColumn,
@@ -266,6 +271,23 @@ pub struct PaneView<'a> {
     pub network_proto: Option<NetworkProtocol>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DragVisual<'a> {
+    pub label: &'a str,
+    pub count: usize,
+    pub x: f64,
+    pub y: f64,
+    pub is_copy: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ConfirmModalView<'a> {
+    pub title: &'a str,
+    pub message: &'a str,
+    pub confirm_label: &'a str,
+    pub cancel_label: &'a str,
+}
+
 pub struct FilesRenderer {
     pub hit_zones: Vec<(Rect, UiHit)>,
     pub ctx_hit_zones: Vec<(Rect, UiHit)>,
@@ -273,10 +295,15 @@ pub struct FilesRenderer {
     pub modal_hit_zones: Vec<(Rect, UiHit)>,
     pub modal_rect: Option<Rect>,
     pub hovered: Option<UiHit>,
+    pub hovered_scrollbar: Option<usize>,
+    pub hovered_confirm: Option<bool>,
     pub render_scale: f32,
     pub pane_rects: [Option<Rect>; 2],
+    pub pane_scrollbars: [Option<ScrollbarMetrics>; 2],
     pub visible_rows_per_pane: [usize; 2],
     pub grid_cols_per_pane: [usize; 2],
+    pub inline_input_draw: Option<TextInputDrawResult>,
+    pub confirm_rects: Option<(UiRect, UiRect)>,
     /// Thumbnails needed for the currently visible viewport (+ 1 prefetch row).
     pub visible_thumb_requests: Vec<(ThumbKey, bool)>,
 }
@@ -290,10 +317,15 @@ impl FilesRenderer {
             modal_hit_zones: Vec::new(),
             modal_rect: None,
             hovered: None,
+            hovered_scrollbar: None,
+            hovered_confirm: None,
             render_scale: 2.0,
             pane_rects: [None, None],
+            pane_scrollbars: [None, None],
             visible_rows_per_pane: [18, 18],
             grid_cols_per_pane: [1, 1],
+            inline_input_draw: None,
+            confirm_rects: None,
             visible_thumb_requests: Vec::new(),
         }
     }
@@ -371,6 +403,21 @@ impl FilesRenderer {
         None
     }
 
+    pub fn hit_test_scrollbar(&self, logical_x: f64, logical_y: f64) -> Option<(usize, ScrollbarMetrics, ScrollbarHit)> {
+        let px = (logical_x * self.render_scale as f64) as f32;
+        let py = (logical_y * self.render_scale as f64) as f32;
+        let slop = 4.0 * self.render_scale;
+        for (idx, sb_opt) in self.pane_scrollbars.iter().enumerate() {
+            if let Some(sb) = sb_opt {
+                let hit = sb.hit_test(px, py, slop);
+                if hit != ScrollbarHit::None {
+                    return Some((idx, *sb, hit));
+                }
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -392,12 +439,16 @@ impl FilesRenderer {
         can_back: bool,
         can_forward: bool,
         input_mode: InputMode,
-        input_buf: &str,
+        input: &mut TextInput,
         status_msg: &str,
         free_space_str: &str,
         clipboard_desc: Option<&str>,
         context_menu: Option<&ContextMenuState>,
         net_dialog: Option<&NetworkDialogState>,
+        drag_visual: Option<DragVisual<'_>>,
+        confirm_modal: Option<ConfirmModalView<'_>>,
+        dragging_scrollbar: Option<usize>,
+        busy_elapsed_secs: Option<f32>,
         buf_scale: f32,
     ) {
         self.hit_zones.clear();
@@ -406,12 +457,15 @@ impl FilesRenderer {
         self.modal_hit_zones.clear();
         self.modal_rect = None;
         self.pane_rects = [None, None];
+        self.pane_scrollbars = [None, None];
+        self.inline_input_draw = None;
+        self.confirm_rects = None;
         self.visible_thumb_requests.clear();
         self.render_scale = buf_scale;
 
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
-        let s = buf_scale.clamp(1.0, 3.0);
+        let s = vexel_ui::ui_layout_scale(buf_scale);
 
         let bg = Color::from_hex_or(&theme.colors.bg, Color::rgba(20, 23, 31, 255));
         let surface = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 255));
@@ -860,23 +914,20 @@ impl FilesRenderer {
         );
 
         if input_mode == InputMode::PathEdit {
-            let txt = format!("{input_buf}▏");
-            text.draw_text(
+            let draw_res = input.render(
                 canvas,
-                &txt,
-                crumb_r.x + (8.0 * s).round() as i32,
-                crumb_r.y,
-                crumb_r.w - (16.0 * s).round() as i32,
-                crumb_r.h,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: mono_sz,
-                    bold: false,
-                    color: text_pri,
-                    align: TextAlign::Left,
-                },
+                text,
+                crumb_r.x as f32,
+                crumb_r.y as f32,
+                crumb_r.w as f32,
+                crumb_r.h as f32,
+                s,
+                theme,
+                "",
+                mono_sz,
+                None,
             );
+            self.inline_input_draw = Some(draw_res);
         } else if let Some(active_p) = panes.get(active_pane) {
             let mut cx = crumb_r.x + (6.0 * s).round() as i32;
             let max_cx = crumb_r.x + crumb_r.w - (8.0 * s).round() as i32;
@@ -975,7 +1026,26 @@ impl FilesRenderer {
                     h: (crumb_r.h - (4.0 * s).round() as i32).max(14),
                 };
                 let hit = UiHit::Breadcrumb(target_path.clone());
-                if self.hovered.as_ref() == Some(&hit) {
+                let is_drop_hov = drag_visual.is_some() && self.hovered.as_ref() == Some(&hit);
+                if is_drop_hov {
+                    canvas.fill_rounded_rect(
+                        sr.x as f32,
+                        sr.y as f32,
+                        sr.w as f32,
+                        sr.h as f32,
+                        r_sm,
+                        accent.with_alpha(55),
+                    );
+                    canvas.stroke_rounded_rect(
+                        sr.x as f32,
+                        sr.y as f32,
+                        sr.w as f32,
+                        sr.h as f32,
+                        r_sm,
+                        line_t as f32,
+                        accent,
+                    );
+                } else if self.hovered.as_ref() == Some(&hit) {
                     canvas.fill_rounded_rect(
                         sr.x as f32,
                         sr.y as f32,
@@ -1032,26 +1102,29 @@ impl FilesRenderer {
                     align: TextAlign::Left,
                 },
             );
-            let val = format!("{input_buf}▏");
-            text.draw_text(
+            let inp_x = (14.0 * s) + pw as f32;
+            let inp_w = (w as f32 - pw as f32 - 176.0 * s).max(80.0 * s);
+            let inp_h = (bar_h as f32 - 6.0 * s).max(18.0 * s);
+            let inp_y = body_y as f32 + (bar_h as f32 - inp_h) * 0.5;
+            let draw_res = input.render(
                 canvas,
-                &val,
-                (14.0 * s).round() as i32 + pw,
-                body_y,
-                w - pw - (170.0 * s).round() as i32,
-                bar_h,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: mono_sz,
-                    bold: false,
-                    color: text_pri,
-                    align: TextAlign::Left,
-                },
+                text,
+                inp_x,
+                inp_y,
+                inp_w,
+                inp_h,
+                s,
+                theme,
+                "",
+                mono_sz,
+                None,
             );
+            self.inline_input_draw = Some(draw_res);
+
+            let inline_hint = vexel_i18n::t("ux.files_inline_hint");
             text.draw_text(
                 canvas,
-                "↵ OK   ESC Abbruch",
+                &inline_hint,
                 w - (155.0 * s).round() as i32,
                 body_y,
                 (145.0 * s).round() as i32,
@@ -1082,17 +1155,26 @@ impl FilesRenderer {
             let dirs = p.entries.iter().filter(|e| e.is_dir).count();
             let files = p.entries.len().saturating_sub(dirs);
             let total_sz: u64 = p.entries.iter().map(|e| e.size).sum();
-            let sel_info = p
-                .entries
-                .get(p.selected)
-                .map(|e| {
-                    if e.is_dir {
-                        format!("  ·  [{}]", e.name)
-                    } else {
-                        format!("  ·  {} ({})", e.name, format_size(e.size))
-                    }
-                })
-                .unwrap_or_default();
+            let sel_info = if p.selected_set.len() > 1 {
+                let sel_bytes: u64 = p
+                    .selected_set
+                    .iter()
+                    .filter_map(|&i| p.entries.get(i))
+                    .map(|e| e.size)
+                    .sum();
+                format!("  ·  {} selected ({})", p.selected_set.len(), format_size(sel_bytes))
+            } else {
+                p.entries
+                    .get(p.selected)
+                    .map(|e| {
+                        if e.is_dir {
+                            format!("  ·  [{}]", e.name)
+                        } else {
+                            format!("  ·  {} ({})", e.name, format_size(e.size))
+                        }
+                    })
+                    .unwrap_or_default()
+            };
             let net_tag = p
                 .network_proto
                 .map(|pr| format!("[{}]  ", pr.badge()))
@@ -1118,12 +1200,26 @@ impl FilesRenderer {
             None => vexel_i18n::tf("files.status_hints", &[("free", free_space_str)]),
         };
         let rs_w = (w as f32 * 0.48).round() as i32;
-        text.draw_text(
+        let mut status_left_x = (10.0 * s).round() as i32;
+        if let Some(elapsed) = busy_elapsed_secs {
+            let sp_r = 5.5 * s;
+            draw_spinner(
+                canvas,
+                status_left_x as f32 + sp_r + 1.0 * s,
+                status_y as f32 + status_h as f32 * 0.5,
+                sp_r,
+                1.8 * s,
+                elapsed,
+                accent,
+            );
+            status_left_x += (18.0 * s).round() as i32;
+        }
+        text.draw_text_ellipsized(
             canvas,
             &left_status,
-            (10.0 * s).round() as i32,
+            status_left_x,
             status_y,
-            (w - rs_w - (24.0 * s).round() as i32).max(120),
+            (w - rs_w - status_left_x - (14.0 * s).round() as i32).max(120),
             status_h,
             TextStyle {
                 font_family: Some(&ui_font),
@@ -1205,7 +1301,26 @@ impl FilesRenderer {
                 };
                 let is_cur = active_dir == Some(&place.path);
                 let hit = UiHit::Sidebar(place.path.clone());
-                if is_cur {
+                let is_drop_hov = drag_visual.is_some() && self.hovered.as_ref() == Some(&hit);
+                if is_drop_hov {
+                    canvas.fill_rounded_rect(
+                        r.x as f32,
+                        r.y as f32,
+                        r.w as f32,
+                        r.h as f32,
+                        r_sm,
+                        accent.with_alpha(55),
+                    );
+                    canvas.stroke_rounded_rect(
+                        r.x as f32,
+                        r.y as f32,
+                        r.w as f32,
+                        r.h as f32,
+                        r_sm,
+                        line_t as f32,
+                        accent,
+                    );
+                } else if is_cur {
                     canvas.fill_rounded_rect(
                         r.x as f32,
                         r.y as f32,
@@ -1825,10 +1940,29 @@ impl FilesRenderer {
                         h: row_h,
                     };
                     let hit = UiHit::PaneRow(p_idx, e_idx);
-                    let is_sel = e_idx == pane.selected;
+                    let is_sel = e_idx == pane.selected || pane.selected_set.contains(&e_idx);
                     let is_hov = self.hovered.as_ref() == Some(&hit);
+                    let is_drop_dir = drag_visual.is_some() && is_hov && entry.is_dir;
 
-                    if is_sel {
+                    if is_drop_dir {
+                        canvas.fill_rounded_rect(
+                            row_r.x as f32,
+                            row_r.y as f32 + 1.0,
+                            row_r.w as f32,
+                            row_r.h as f32 - 2.0,
+                            r_sm,
+                            accent.with_alpha(64),
+                        );
+                        canvas.stroke_rounded_rect(
+                            row_r.x as f32,
+                            row_r.y as f32 + 1.0,
+                            row_r.w as f32,
+                            row_r.h as f32 - 2.0,
+                            r_sm,
+                            line_t as f32,
+                            accent,
+                        );
+                    } else if is_sel {
                         canvas.fill_rounded_rect(
                             row_r.x as f32,
                             row_r.y as f32 + 1.0,
@@ -2031,19 +2165,28 @@ impl FilesRenderer {
                     }
                 }
 
-                // Scrollbar
+                // Interactive Scrollbar
                 if pane.entries.len() > vis_rows {
-                    draw_scrollbar(
-                        canvas,
-                        px + pw,
-                        list_y,
-                        list_h,
-                        pane.scroll,
-                        vis_rows,
+                    let sw = (5.0 * s).round().max(4.0);
+                    let sx = (px + pw) as f32 - sw - 3.0 * s;
+                    if let Some(sb) = ScrollbarMetrics::compute(
+                        sx,
+                        list_y as f32 + 2.0 * s,
+                        sw,
+                        (list_h as f32 - 4.0 * s).max(16.0),
                         pane.entries.len(),
-                        s,
-                        text_sec,
-                    );
+                        vis_rows,
+                        pane.scroll,
+                        24.0 * s,
+                    ) {
+                        sb.render(
+                            canvas,
+                            self.hovered_scrollbar == Some(p_idx),
+                            dragging_scrollbar == Some(p_idx),
+                            theme,
+                        );
+                        self.pane_scrollbars[p_idx] = Some(sb);
+                    }
                 }
             } else {
                 // -------------------------------------------------------------
@@ -2097,10 +2240,29 @@ impl FilesRenderer {
                             h: tile_h,
                         };
                         let hit = UiHit::PaneRow(p_idx, e_idx);
-                        let is_sel = e_idx == pane.selected;
+                        let is_sel = e_idx == pane.selected || pane.selected_set.contains(&e_idx);
                         let is_hov = self.hovered.as_ref() == Some(&hit);
+                        let is_drop_dir = drag_visual.is_some() && is_hov && entry.is_dir;
 
-                        if is_sel {
+                        if is_drop_dir {
+                            canvas.fill_rounded_rect(
+                                tile_r.x as f32,
+                                tile_r.y as f32,
+                                tile_r.w as f32,
+                                tile_r.h as f32,
+                                r_tile,
+                                accent.with_alpha(64),
+                            );
+                            canvas.stroke_rounded_rect(
+                                tile_r.x as f32,
+                                tile_r.y as f32,
+                                tile_r.w as f32,
+                                tile_r.h as f32,
+                                r_tile,
+                                (1.5 * s).max(1.5),
+                                accent,
+                            );
+                        } else if is_sel {
                             canvas.fill_rounded_rect(
                                 tile_r.x as f32,
                                 tile_r.y as f32,
@@ -2291,17 +2453,26 @@ impl FilesRenderer {
                 }
 
                 if total_rows > vis_rows {
-                    draw_scrollbar(
-                        canvas,
-                        px + pw,
-                        list_y,
-                        list_h,
-                        scroll_row,
-                        vis_rows,
+                    let sw = (5.0 * s).round().max(4.0);
+                    let sx = (px + pw) as f32 - sw - 3.0 * s;
+                    if let Some(sb) = ScrollbarMetrics::compute(
+                        sx,
+                        list_y as f32 + 2.0 * s,
+                        sw,
+                        (list_h as f32 - 4.0 * s).max(16.0),
                         total_rows,
-                        s,
-                        text_sec,
-                    );
+                        vis_rows,
+                        scroll_row,
+                        24.0 * s,
+                    ) {
+                        sb.render(
+                            canvas,
+                            self.hovered_scrollbar == Some(p_idx),
+                            dragging_scrollbar == Some(p_idx),
+                            theme,
+                        );
+                        self.pane_scrollbars[p_idx] = Some(sb);
+                    }
                 }
             }
 
@@ -2742,13 +2913,14 @@ impl FilesRenderer {
             };
 
             // Field 1: Host
+            let host_hint = vexel_i18n::t("ux.files_net_host_hint");
             draw_field(
                 canvas,
                 text,
                 &mut self.modal_hit_zones,
                 &vexel_i18n::t("files.net_server"),
                 &dlg.host,
-                "z. B. 192.168.1.10 oder nas.local",
+                &host_hint,
                 false,
                 NetField::Host,
                 mx + pad,
@@ -2884,13 +3056,14 @@ impl FilesRenderer {
             if is_smb {
                 let half_gap = (10.0 * s).round() as i32;
                 let half_w = (inner_w - half_gap) / 2;
+                let guest_ph = vexel_i18n::t("ux.files_net_guest");
                 draw_field(
                     canvas,
                     text,
                     &mut self.modal_hit_zones,
                     &vexel_i18n::t("files.net_user"),
                     &dlg.username,
-                    "gast",
+                    &guest_ph,
                     false,
                     NetField::Username,
                     mx + pad,
@@ -2921,14 +3094,15 @@ impl FilesRenderer {
                 w: (230.0 * s).round() as i32,
                 h: chk_h,
             };
+            let save_bm = vexel_i18n::t("ux.files_net_save_bookmark");
             let chk_lbl = if dlg.save_bookmark {
-                "[✓] Als Lesezeichen speichern"
+                format!("[✓] {save_bm}")
             } else {
-                "[  ] Als Lesezeichen speichern"
+                format!("[  ] {save_bm}")
             };
             text.draw_text(
                 canvas,
-                chk_lbl,
+                &chk_lbl,
                 chk_r.x,
                 chk_r.y,
                 chk_r.w,
@@ -3067,6 +3241,64 @@ impl FilesRenderer {
                 },
             );
             self.modal_hit_zones.push((sub_r, UiHit::NetDialogSubmit));
+        }
+
+        // =====================================================================
+        // 9. VISUAL DRAG-AND-DROP GHOST PILL
+        // =====================================================================
+        if let Some(drag) = drag_visual {
+            let prefix = if drag.is_copy { "+ " } else { "→ " };
+            let ghost_txt = if drag.count > 1 {
+                format!("{prefix}{} (+{})", drag.label, drag.count - 1)
+            } else {
+                format!("{prefix}{}", drag.label)
+            };
+            let ghost_style = TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: small_sz,
+                bold: true,
+                color: accent_txt,
+                align: TextAlign::Left,
+            };
+            let tw = text.measure_width(&ghost_txt, ghost_style).min(240.0 * s);
+            let pill_w = tw + 20.0 * s;
+            let pill_h = 26.0 * s;
+            let gx = ((drag.x as f32) * s + 14.0 * s).clamp(6.0 * s, (w as f32 - pill_w - 6.0 * s).max(6.0 * s));
+            let gy = ((drag.y as f32) * s + 14.0 * s).clamp(6.0 * s, (h as f32 - pill_h - 6.0 * s).max(6.0 * s));
+            canvas.fill_rounded_rect(gx, gy + 2.0 * s, pill_w, pill_h, 6.0 * s, Color::rgba(0, 0, 0, 95));
+            canvas.fill_rounded_rect(gx, gy, pill_w, pill_h, 6.0 * s, accent.with_alpha(232));
+            text.draw_text_ellipsized(
+                canvas,
+                &ghost_txt,
+                (gx + 10.0 * s).round() as i32,
+                gy.round() as i32,
+                (pill_w - 20.0 * s).round() as i32,
+                pill_h.round() as i32,
+                ghost_style,
+            );
+        }
+
+        // =====================================================================
+        // 10. CONFIRMATION MODAL (Permanent Delete)
+        // =====================================================================
+        if let Some(cm) = confirm_modal {
+            let rects = draw_confirm_modal(
+                canvas,
+                text,
+                w as f32,
+                h as f32,
+                s,
+                theme,
+                cm.title,
+                cm.message,
+                cm.confirm_label,
+                cm.cancel_label,
+                true,
+                self.hovered_confirm == Some(true),
+                self.hovered_confirm == Some(false),
+            );
+            self.confirm_rects = Some(rects);
         }
     }
 }
@@ -3289,34 +3521,6 @@ fn draw_file_card_icon(
             color: badge_col,
             align: TextAlign::Center,
         },
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_scrollbar(
-    canvas: &mut Canvas,
-    pane_right: i32,
-    list_y: i32,
-    list_h: i32,
-    scroll: usize,
-    vis_rows: usize,
-    total_rows: usize,
-    s: f32,
-    color: Color,
-) {
-    let max_scroll = total_rows.saturating_sub(vis_rows).max(1);
-    let thumb_h = ((vis_rows as f32 / total_rows as f32) * list_h as f32)
-        .clamp(24.0 * s, list_h as f32);
-    let frac = (scroll as f32 / max_scroll as f32).clamp(0.0, 1.0);
-    let thumb_y = list_y as f32 + frac * (list_h as f32 - thumb_h);
-    let sw = (4.0 * s).round().max(3.0);
-    canvas.fill_rounded_rect(
-        pane_right as f32 - sw - (3.0 * s),
-        thumb_y,
-        sw,
-        thumb_h,
-        sw * 0.5,
-        color.with_alpha(120),
     );
 }
 

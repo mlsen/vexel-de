@@ -3,6 +3,7 @@ mod ui;
 
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -29,10 +30,13 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::{
-    BindAction, Keybind, Modifiers as VexelMods, OutputInfo, SnapZone, SystemStats, Theme,
-    VexelConfig, WindowRule,
+    BindAction, FontConfig, Keybind, Modifiers as VexelMods, OutputInfo, SnapZone, SystemStats,
+    TerminalConfig, Theme, VexelConfig, WindowRule,
 };
-use vexel_ui::{Canvas, KeyRepeater, TextEngine};
+use vexel_ui::{
+    query_wm_locale, Canvas, InputKey, KeyRepeater, ScrollbarHit, TextEngine, TextInput,
+    TextInputEvent,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -59,6 +63,8 @@ fn parse_initial_page() -> SettingsPage {
         };
         if let Some(v) = val {
             return match v.to_ascii_lowercase().as_str() {
+                "fonts" | "font" | "typography" => SettingsPage::Fonts,
+                "terminal" | "term" => SettingsPage::Terminal,
                 "displays" | "display" | "monitors" => SettingsPage::Displays,
                 "input" | "keyboard" | "mouse" => SettingsPage::Input,
                 "desktop" | "windows" | "rules" => SettingsPage::Desktop,
@@ -104,20 +110,39 @@ struct SettingsApp {
     audio_net: AudioNetStatus,
     sys_worker: SysControlWorker,
 
+    // Discovered installed fonts & pagination (loaded lazily on Fonts/Terminal pages)
+    fonts_loaded: bool,
+    ui_fonts: Vec<String>,
+    mono_fonts: Vec<String>,
+    ui_font_page: usize,
+    mono_font_page: usize,
+    term_font_page: usize,
+
     // Keybinds editor state
     kb_scroll: usize,
     capturing_row: Option<Option<usize>>,
     new_mods: VexelMods,
     new_key: String,
     new_action_kind: NewActionKind,
-    new_cmd_input: String,
+    new_cmd_input: TextInput,
     new_cmd_focused: bool,
+
+    // Search, page scrolling, modals & async wallpaper picker
+    search_input: TextInput,
+    page_scroll: f32,
+    confirm_discard: bool,
+    dragging_scrollbar: Option<(bool, f32)>,
+    wallpaper_tx: Sender<Option<String>>,
+    wallpaper_rx: Receiver<Option<String>>,
+    wallpaper_picking: bool,
 
     hovered: Option<SettingsHit>,
     dragging_volume: bool,
     status_msg: String,
     status_until: Option<Instant>,
     last_poll: Instant,
+    frame_pending: bool,
+    last_commit: Instant,
 
     text_engine: TextEngine,
     renderer: SettingsRenderer,
@@ -130,6 +155,15 @@ struct SettingsApp {
 }
 
 impl SettingsApp {
+    fn ensure_fonts_loaded(&mut self) {
+        if !self.fonts_loaded {
+            let (ui, mono) = self.text_engine.list_installed_fonts();
+            self.ui_fonts = ui;
+            self.mono_fonts = mono;
+            self.fonts_loaded = true;
+        }
+    }
+
     fn set_status(&mut self, msg: impl Into<String>) {
         self.status_msg = msg.into();
         self.status_until = Some(Instant::now() + Duration::from_secs(4));
@@ -152,6 +186,8 @@ impl SettingsApp {
     }
 
     fn save_and_apply(&mut self) {
+        self.config.apply_to_theme(&mut self.theme);
+        self.dirty = true;
         match self.config.save_to_file(&self.config_path) {
             Ok(()) => {
                 self.unsaved = false;
@@ -164,6 +200,7 @@ impl SettingsApp {
                         ));
                     }
                     Err(err) => {
+                        self.dirty = true;
                         self.set_status(vexel_i18n::tf(
                             "settings.status.saved_wm_err",
                             &[("error", &err)],
@@ -192,21 +229,39 @@ impl SettingsApp {
         .combo_string()
     }
 
+    fn select_page(&mut self, p: SettingsPage) {
+        self.page = p;
+        self.page_scroll = 0.0;
+        if matches!(p, SettingsPage::Fonts | SettingsPage::Terminal) {
+            self.ensure_fonts_loaded();
+        } else if p == SettingsPage::Displays {
+            self.refresh_wm_state();
+        } else if p == SettingsPage::AudioNet {
+            self.sys_worker.refresh();
+        }
+        self.dirty = true;
+    }
+
+    fn request_exit(&mut self) {
+        if self.unsaved {
+            self.confirm_discard = true;
+            self.renderer.hovered_confirm = None;
+            self.dirty = true;
+        } else {
+            self.exit = true;
+        }
+    }
+
     fn handle_click(&mut self, hit: SettingsHit, px: f32) {
         self.capturing_row = None;
         if !matches!(hit, SettingsHit::FocusNewCmd) {
             self.new_cmd_focused = false;
         }
+        self.search_input.focused = false;
 
         match hit {
             SettingsHit::Nav(p) => {
-                self.page = p;
-                if p == SettingsPage::Displays {
-                    self.refresh_wm_state();
-                } else if p == SettingsPage::AudioNet {
-                    self.sys_worker.refresh();
-                }
-                self.dirty = true;
+                self.select_page(p);
             }
             SettingsHit::SelectTheme(idx) => {
                 if let Some(choice) = self.themes.get(idx).cloned() {
@@ -241,16 +296,28 @@ impl SettingsApp {
                 let next_pct = ((cur * 100.0).round() as i32 + delta).clamp(75, 250);
                 self.apply_global_scale(next_pct as f32 / 100.0);
             }
+            SettingsHit::SetColorScheme(pref) => {
+                self.config.color_scheme = pref;
+                self.save_and_apply();
+            }
             SettingsHit::RunThemeSync => {
                 let is_nested = match std::env::var("VEXEL_SESSION_BACKEND").as_deref() {
                     Ok("drm") => false,
                     Ok("winit") => true,
                     _ => std::env::var_os("DISPLAY").is_some(),
                 };
-                match vexel_protocol::sync_theme_to_system(&self.theme, !is_nested) {
+                match vexel_protocol::sync_theme_with_scheme(
+                    &self.theme,
+                    self.config.color_scheme,
+                    !is_nested,
+                ) {
                     Ok(rep) => {
                         let host_lbl = if rep.host_applied {
-                            vexel_i18n::t("settings.status.theme_sync_active")
+                            if rep.portal_synced {
+                                vexel_i18n::t("settings.status.theme_sync_active_portal")
+                            } else {
+                                vexel_i18n::t("settings.status.theme_sync_active_no_portal")
+                            }
                         } else {
                             vexel_i18n::t("settings.status.theme_sync_nested")
                         };
@@ -267,6 +334,108 @@ impl SettingsApp {
                         &[("error", &e.to_string())],
                     )),
                 }
+            }
+            SettingsHit::SetGlobalUiFont(font) => {
+                self.config.fonts.ui_font = font;
+                self.save_and_apply();
+            }
+            SettingsHit::SetGlobalMonoFont(font) => {
+                self.config.fonts.mono_font = font;
+                self.save_and_apply();
+            }
+            SettingsHit::StepGlobalUiSize(delta_tenths) => {
+                if delta_tenths == 0 {
+                    self.config.fonts.ui_size = None;
+                } else {
+                    let cur = self
+                        .config
+                        .fonts
+                        .ui_size
+                        .unwrap_or(self.theme.typography.base_size);
+                    let next = ((cur * 10.0).round() as i32 + delta_tenths).clamp(90, 220) as f32
+                        / 10.0;
+                    self.config.fonts.ui_size = Some(next);
+                }
+                self.save_and_apply();
+            }
+            SettingsHit::StepGlobalMonoSize(delta_tenths) => {
+                if delta_tenths == 0 {
+                    self.config.fonts.mono_size = None;
+                } else {
+                    let cur = self
+                        .config
+                        .fonts
+                        .mono_size
+                        .unwrap_or(self.theme.typography.mono_size);
+                    let next = ((cur * 10.0).round() as i32 + delta_tenths).clamp(80, 240) as f32
+                        / 10.0;
+                    self.config.fonts.mono_size = Some(next);
+                }
+                self.save_and_apply();
+            }
+            SettingsHit::PageUiFonts(delta) => {
+                let pages = self.ui_fonts.len().div_ceil(7).max(1);
+                let cur = self.ui_font_page as i32;
+                self.ui_font_page = (cur + delta).rem_euclid(pages as i32) as usize;
+                self.dirty = true;
+            }
+            SettingsHit::PageMonoFonts(delta) => {
+                let pages = self.mono_fonts.len().div_ceil(7).max(1);
+                let cur = self.mono_font_page as i32;
+                self.mono_font_page = (cur + delta).rem_euclid(pages as i32) as usize;
+                self.dirty = true;
+            }
+            SettingsHit::ResetFonts => {
+                self.config.fonts = FontConfig::default();
+                self.save_and_apply();
+            }
+            SettingsHit::SetTermTheme(preset) => {
+                self.config.terminal.theme = preset;
+                self.save_and_apply();
+            }
+            SettingsHit::SetTermFont(font) => {
+                self.config.terminal.font_family = font;
+                self.save_and_apply();
+            }
+            SettingsHit::PageTermFonts(delta) => {
+                let pages = self.mono_fonts.len().div_ceil(7).max(1);
+                let cur = self.term_font_page as i32;
+                self.term_font_page = (cur + delta).rem_euclid(pages as i32) as usize;
+                self.dirty = true;
+            }
+            SettingsHit::SetTermFontSize(tenths) => {
+                self.config.terminal.font_size = (tenths as f32 / 10.0).clamp(8.0, 24.0);
+                self.save_and_apply();
+            }
+            SettingsHit::StepTermFontSize(delta_tenths) => {
+                let cur = (self.config.terminal.font_size * 10.0).round() as i32;
+                self.config.terminal.font_size =
+                    ((cur + delta_tenths).clamp(80, 240) as f32) / 10.0;
+                self.save_and_apply();
+            }
+            SettingsHit::SetTermLineHeight(hundredths) => {
+                self.config.terminal.line_height = (hundredths as f32 / 100.0).clamp(0.85, 1.60);
+                self.save_and_apply();
+            }
+            SettingsHit::SetTermCursorStyle(style) => {
+                self.config.terminal.cursor_style = style;
+                self.save_and_apply();
+            }
+            SettingsHit::SetTermPadding(pad) => {
+                self.config.terminal.padding = pad.clamp(0, 32);
+                self.save_and_apply();
+            }
+            SettingsHit::SetTermOpacity(pct) => {
+                self.config.terminal.opacity = (pct as f32 / 100.0).clamp(0.50, 1.00);
+                self.save_and_apply();
+            }
+            SettingsHit::ToggleTermBoldBright => {
+                self.config.terminal.bold_is_bright = !self.config.terminal.bold_is_bright;
+                self.save_and_apply();
+            }
+            SettingsHit::ResetTerminal => {
+                self.config.terminal = TerminalConfig::default();
+                self.save_and_apply();
             }
             SettingsHit::SelectOutput(idx) => {
                 if idx < self.outputs.len() {
@@ -336,6 +505,7 @@ impl SettingsApp {
             }
             SettingsHit::FocusNewCmd => {
                 self.new_cmd_focused = true;
+                self.new_cmd_input.focused = true;
                 self.dirty = true;
             }
             SettingsHit::AddKeybind => {
@@ -345,7 +515,7 @@ impl SettingsApp {
                 }
                 let action = match self.new_action_kind {
                     NewActionKind::Spawn => {
-                        let cmd = self.new_cmd_input.trim();
+                        let cmd = self.new_cmd_input.text().trim();
                         if cmd.is_empty() {
                             self.set_status(vexel_i18n::t("settings.status.enter_cmd_first"));
                             return;
@@ -367,15 +537,21 @@ impl SettingsApp {
                     action,
                 };
                 let lbl = kb.combo_string();
+                let dup = self
+                    .config
+                    .keybinds
+                    .iter()
+                    .any(|b| b.mods == kb.mods && b.key.eq_ignore_ascii_case(&kb.key));
                 self.config.keybinds.push(kb);
                 self.new_key.clear();
                 self.new_mods = VexelMods::default();
                 self.new_cmd_input.clear();
                 self.unsaved = true;
-                self.set_status(vexel_i18n::tf(
-                    "settings.status.keybind_added",
-                    &[("combo", &lbl)],
-                ));
+                let mut msg = vexel_i18n::tf("settings.status.keybind_added", &[("combo", &lbl)]);
+                if dup {
+                    msg.push_str(" (⚠ duplicate)");
+                }
+                self.set_status(msg);
             }
             SettingsHit::RecaptureRow(idx) => {
                 if idx < self.config.keybinds.len() {
@@ -419,15 +595,17 @@ impl SettingsApp {
                 ipc_spawn("vexel-taskmgr");
             }
             SettingsHit::PickWallpaper => {
-                if let Some(path) = pick_wallpaper_dialog() {
-                    self.config.wallpaper = Some(path.clone());
-                    self.save_and_apply();
-                    self.set_status(vexel_i18n::tf(
-                        "settings.status.wallpaper_set",
-                        &[("path", &path)],
-                    ));
-                } else {
-                    self.set_status(vexel_i18n::t("settings.status.wallpaper_none"));
+                if !self.wallpaper_picking {
+                    self.wallpaper_picking = true;
+                    let tx = self.wallpaper_tx.clone();
+                    let title = vexel_i18n::t("ux.settings_pick_wallpaper");
+                    let filter = vexel_i18n::t("ux.settings_images_filter");
+                    let _ = std::thread::Builder::new()
+                        .name("vexel-wallpaper-pick".into())
+                        .spawn(move || {
+                            let res = pick_wallpaper_dialog(&title, &filter);
+                            let _ = tx.send(res);
+                        });
                 }
             }
             SettingsHit::ClearWallpaper => {
@@ -629,7 +807,7 @@ impl SettingsApp {
         }
     }
 
-    fn render(&mut self) {
+    fn render(&mut self, qh: &QueueHandle<Self>) {
         if !self.configured || self.width < 16 || self.height < 16 {
             return;
         }
@@ -661,6 +839,7 @@ impl SettingsApp {
             ""
         };
 
+        let search_query = self.search_input.text().to_string();
         let ui_state = UiState {
             theme: &self.theme,
             themes: &self.themes,
@@ -673,18 +852,32 @@ impl SettingsApp {
             stats: self.stats.as_ref(),
             host: &self.host,
             audio_net: &self.audio_net,
+            ui_fonts: &self.ui_fonts,
+            mono_fonts: &self.mono_fonts,
+            ui_font_page: self.ui_font_page,
+            mono_font_page: self.mono_font_page,
+            term_font_page: self.term_font_page,
             kb_scroll: self.kb_scroll,
             capturing_row: self.capturing_row,
             new_combo_label: &new_combo,
             new_action_kind: self.new_action_kind,
-            new_cmd_input: &self.new_cmd_input,
             new_cmd_focused: self.new_cmd_focused,
+            page_scroll: self.page_scroll,
+            confirm_discard: self.confirm_discard,
+            dragging_scrollbar: self.dragging_scrollbar.is_some(),
+            search_query: &search_query,
             hovered: self.hovered.as_ref(),
             status_msg: status_now,
         };
 
-        self.renderer
-            .render(canvas, &mut self.text_engine, BUF_SCALE as f32, &ui_state);
+        self.renderer.render(
+            canvas,
+            &mut self.text_engine,
+            BUF_SCALE as f32,
+            &ui_state,
+            &mut self.search_input,
+            &mut self.new_cmd_input,
+        );
 
         let stride = (phys_w * 4) as i32;
         let Ok((buffer, shm_slice)) = self.pool.create_buffer(
@@ -703,6 +896,9 @@ impl SettingsApp {
         surf.set_buffer_scale(BUF_SCALE as i32);
         let _ = buffer.attach_to(surf);
         surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surf.frame(qh, surf.clone());
+        self.frame_pending = true;
+        self.last_commit = Instant::now();
         surf.commit();
         self.dirty = false;
     }
@@ -726,6 +922,21 @@ fn keysym_to_config_name(sym: Keysym) -> Option<String> {
         Keysym::space => Some("Space".into()),
         Keysym::Tab => Some("Tab".into()),
         Keysym::Escape => Some("Escape".into()),
+        Keysym::BackSpace => Some("BackSpace".into()),
+        Keysym::Delete => Some("Delete".into()),
+        Keysym::Insert => Some("Insert".into()),
+        Keysym::Home => Some("Home".into()),
+        Keysym::End => Some("End".into()),
+        Keysym::Page_Up => Some("Page_Up".into()),
+        Keysym::Page_Down => Some("Page_Down".into()),
+        Keysym::Print => Some("Print".into()),
+        Keysym::XF86_AudioRaiseVolume => Some("XF86AudioRaiseVolume".into()),
+        Keysym::XF86_AudioLowerVolume => Some("XF86AudioLowerVolume".into()),
+        Keysym::XF86_AudioMute => Some("XF86AudioMute".into()),
+        Keysym::XF86_MonBrightnessUp => Some("XF86MonBrightnessUp".into()),
+        Keysym::XF86_MonBrightnessDown => Some("XF86MonBrightnessDown".into()),
+        Keysym::minus => Some("minus".into()),
+        Keysym::equal => Some("equal".into()),
         Keysym::Left => Some("Left".into()),
         Keysym::Right => Some("Right".into()),
         Keysym::Up => Some("Up".into()),
@@ -782,6 +993,7 @@ impl CompositorHandler for SettingsApp {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        self.frame_pending = false;
     }
     fn surface_enter(
         &mut self,
@@ -812,7 +1024,7 @@ impl OutputHandler for SettingsApp {
 
 impl WindowHandler for SettingsApp {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.exit = true;
+        self.request_exit();
     }
 
     fn configure(
@@ -915,6 +1127,21 @@ impl KeyboardHandler for SettingsApp {
     ) {
         let sym = event.keysym;
 
+        // 0. Unsaved-changes confirmation modal
+        if self.confirm_discard {
+            match sym {
+                Keysym::Escape => {
+                    self.confirm_discard = false;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.exit = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // 1. Live shortcut capture mode
         if let Some(target) = self.capturing_row {
             if sym == Keysym::Escape
@@ -940,12 +1167,24 @@ impl KeyboardHandler for SettingsApp {
                         self.new_key = key_name;
                     }
                     Some(row_idx) => {
+                        let dup = self.config.keybinds.iter().enumerate().any(|(i, b)| {
+                            i != row_idx
+                                && b.mods == mods
+                                && b.key.eq_ignore_ascii_case(&key_name)
+                        });
                         if let Some(kb) = self.config.keybinds.get_mut(row_idx) {
                             kb.mods = mods;
                             kb.key = key_name;
                             let lbl = kb.combo_string();
                             self.unsaved = true;
-                            self.set_status(format!("Kürzel geändert auf '{lbl}'"));
+                            let mut msg = vexel_i18n::tf(
+                                "ux.settings_bind_updated",
+                                &[("key", &lbl)],
+                            );
+                            if dup {
+                                msg.push_str(" (⚠ duplicate)");
+                            }
+                            self.set_status(msg);
                         }
                     }
                 }
@@ -955,72 +1194,98 @@ impl KeyboardHandler for SettingsApp {
             return;
         }
 
-        // Global Save / Quit shortcuts
+        // Global Save / Quit / Search shortcuts
         if self.modifiers.ctrl && (sym == Keysym::s || sym == Keysym::S) {
             self.save_and_apply();
             return;
         }
         if self.modifiers.ctrl && (sym == Keysym::q || sym == Keysym::Q) {
-            self.exit = true;
+            self.request_exit();
+            return;
+        }
+        if self.modifiers.ctrl && (sym == Keysym::f || sym == Keysym::F) {
+            self.search_input.focused = true;
+            self.new_cmd_focused = false;
+            self.dirty = true;
             return;
         }
 
-        // 2. Command input text box
-        if self.new_cmd_focused {
-            match sym {
-                Keysym::Escape => {
-                    self.new_cmd_focused = false;
+        // 2a. Sidebar Search Input
+        if self.search_input.focused {
+            let key = keysym_to_input_key(sym, event.utf8.as_deref());
+            match self.search_input.handle_key(
+                key,
+                event.utf8.as_deref(),
+                self.modifiers.ctrl,
+                self.modifiers.shift,
+                self.modifiers.alt,
+            ) {
+                TextInputEvent::Changed | TextInputEvent::Moved => {
+                    self.dirty = true;
+                    if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
+                        self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                    }
+                }
+                TextInputEvent::Cancelled => {
+                    if !self.search_input.is_empty() {
+                        self.search_input.clear();
+                    } else {
+                        self.search_input.focused = false;
+                    }
                     self.dirty = true;
                 }
-                Keysym::BackSpace => {
-                    if self.new_cmd_input.pop().is_some() {
-                        self.dirty = true;
-                    }
-                    self.key_repeater.on_press((event.raw_code, sym, None));
+                TextInputEvent::Submitted => {
+                    self.search_input.focused = false;
+                    self.dirty = true;
                 }
-                Keysym::Return | Keysym::KP_Enter => {
+                TextInputEvent::Ignored => {}
+            }
+            return;
+        }
+
+        // 2b. Command input text box
+        if self.new_cmd_focused {
+            let key = keysym_to_input_key(sym, event.utf8.as_deref());
+            match self.new_cmd_input.handle_key(
+                key,
+                event.utf8.as_deref(),
+                self.modifiers.ctrl,
+                self.modifiers.shift,
+                self.modifiers.alt,
+            ) {
+                TextInputEvent::Changed | TextInputEvent::Moved => {
+                    self.dirty = true;
+                    if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
+                        self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                    }
+                }
+                TextInputEvent::Cancelled => {
                     self.new_cmd_focused = false;
+                    self.new_cmd_input.focused = false;
+                    self.dirty = true;
+                }
+                TextInputEvent::Submitted => {
+                    self.new_cmd_focused = false;
+                    self.new_cmd_input.focused = false;
                     self.key_repeater.clear();
                     self.handle_click(SettingsHit::AddKeybind, 0.0);
                 }
-                _ => {
-                    if let Some(txt) = event.utf8.as_deref() {
-                        let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                        if !clean.is_empty() {
-                            self.new_cmd_input.push_str(&clean);
-                            self.dirty = true;
-                            self.key_repeater.on_press((event.raw_code, sym, Some(clean)));
-                        }
-                    }
-                }
+                TextInputEvent::Ignored => {}
             }
             return;
         }
 
-        // 3. Page shortcuts 1..5 & Escape
+        // 3. Page shortcuts 1..9 (never exit on bare Escape!)
         match sym {
-            Keysym::Escape => self.exit = true,
-            Keysym::_1 => {
-                self.page = SettingsPage::Appearance;
-                self.dirty = true;
-            }
-            Keysym::_2 => {
-                self.page = SettingsPage::Displays;
-                self.refresh_wm_state();
-            }
-            Keysym::_3 => {
-                self.page = SettingsPage::Keybinds;
-                self.dirty = true;
-            }
-            Keysym::_4 => {
-                self.page = SettingsPage::AudioNet;
-                self.sys_worker.refresh();
-                self.dirty = true;
-            }
-            Keysym::_5 => {
-                self.page = SettingsPage::System;
-                self.dirty = true;
-            }
+            Keysym::_1 => self.select_page(SettingsPage::Appearance),
+            Keysym::_2 => self.select_page(SettingsPage::Fonts),
+            Keysym::_3 => self.select_page(SettingsPage::Terminal),
+            Keysym::_4 => self.select_page(SettingsPage::Displays),
+            Keysym::_5 => self.select_page(SettingsPage::Input),
+            Keysym::_6 => self.select_page(SettingsPage::Desktop),
+            Keysym::_7 => self.select_page(SettingsPage::Keybinds),
+            Keysym::_8 => self.select_page(SettingsPage::AudioNet),
+            Keysym::_9 => self.select_page(SettingsPage::System),
             _ => {}
         }
     }
@@ -1063,6 +1328,41 @@ impl PointerHandler for SettingsApp {
 
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    if self.confirm_discard {
+                        let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
+                            if ok.contains(px, py) {
+                                Some(true)
+                            } else if cancel.contains(px, py) {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        });
+                        if next_hov != self.renderer.hovered_confirm {
+                            self.renderer.hovered_confirm = next_hov;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if let Some((is_kb, grab_off)) = self.dragging_scrollbar {
+                        if is_kb {
+                            if let Some(sb) = self.renderer.kb_scrollbar {
+                                let next = sb.offset_for_pointer(py, grab_off);
+                                if next != self.kb_scroll {
+                                    self.kb_scroll = next;
+                                    self.dirty = true;
+                                }
+                            }
+                        } else if let Some(sb) = self.renderer.content_scrollbar {
+                            let next = (sb.offset_for_pointer(py, grab_off) as f32)
+                                .clamp(0.0, self.renderer.content_max_scroll);
+                            if (next - self.page_scroll).abs() > 0.25 {
+                                self.page_scroll = next;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
                     if self.dragging_volume {
                         if let Some(pct) = self.renderer.volume_from_px(px) {
                             if pct != self.audio_net.volume_pct {
@@ -1073,6 +1373,14 @@ impl PointerHandler for SettingsApp {
                         }
                         continue;
                     }
+                    let sb_hov = self
+                        .renderer
+                        .hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                        .is_some();
+                    if sb_hov != self.renderer.hovered_scrollbar {
+                        self.renderer.hovered_scrollbar = sb_hov;
+                        self.dirty = true;
+                    }
                     let hit = self.renderer.hit_test(px, py);
                     if hit != self.hovered {
                         self.hovered = hit;
@@ -1080,40 +1388,136 @@ impl PointerHandler for SettingsApp {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    self.dragging_volume = false;
-                    if self.hovered.is_some() {
+                    // Keep dragging_volume and dragging_scrollbar alive until Release
+                    if self.hovered.is_some()
+                        || self.renderer.hovered_scrollbar
+                        || self.renderer.hovered_confirm.is_some()
+                    {
                         self.hovered = None;
+                        self.renderer.hovered_scrollbar = false;
+                        self.renderer.hovered_confirm = None;
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    if self.confirm_discard {
+                        if let Some((ok, cancel)) = self.renderer.confirm_rects {
+                            if ok.contains(px, py) {
+                                self.exit = true;
+                            } else if cancel.contains(px, py) {
+                                self.confirm_discard = false;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Search box click & clear button
+                    if let Some(draw_res) = self.renderer.search_input_draw {
+                        if draw_res.action_rect.is_some_and(|r| r.contains(px, py)) {
+                            self.search_input.clear();
+                            self.search_input.focused = true;
+                            self.new_cmd_focused = false;
+                            self.dirty = true;
+                            continue;
+                        }
+                        if draw_res.box_rect.contains(px, py) {
+                            self.search_input.focused = true;
+                            self.new_cmd_focused = false;
+                            self.capturing_row = None;
+                            self.dirty = true;
+                            continue;
+                        }
+                    }
+
+                    // Keybind command clear button
+                    if let Some(draw_res) = self.renderer.cmd_input_draw {
+                        if draw_res.action_rect.is_some_and(|r| r.contains(px, py)) {
+                            self.new_cmd_input.clear();
+                            self.new_cmd_focused = true;
+                            self.dirty = true;
+                            continue;
+                        }
+                    }
+
+                    // Scrollbar click/drag
+                    if let Some((is_kb, sb, sb_hit)) =
+                        self.renderer.hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                    {
+                        match sb_hit {
+                            ScrollbarHit::Thumb => {
+                                self.dragging_scrollbar = Some((is_kb, py - sb.thumb.y));
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::TrackAbove => {
+                                if is_kb {
+                                    self.kb_scroll = self
+                                        .kb_scroll
+                                        .saturating_sub(self.renderer.kb_visible_rows.max(1));
+                                } else {
+                                    self.page_scroll = (self.page_scroll - 160.0).max(0.0);
+                                }
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::TrackBelow => {
+                                if is_kb {
+                                    let vis = self.renderer.kb_visible_rows.max(1);
+                                    let max_s = self.config.keybinds.len().saturating_sub(vis);
+                                    self.kb_scroll = (self.kb_scroll + vis).min(max_s);
+                                } else {
+                                    self.page_scroll = (self.page_scroll + 160.0)
+                                        .min(self.renderer.content_max_scroll);
+                                }
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::None => {}
+                        }
+                        continue;
+                    }
+
                     if let Some(hit) = self.renderer.hit_test(px, py) {
                         self.handle_click(hit, px);
                     } else {
                         self.capturing_row = None;
                         self.new_cmd_focused = false;
+                        self.search_input.focused = false;
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     self.dragging_volume = false;
+                    if self.dragging_scrollbar.take().is_some() {
+                        self.dirty = true;
+                    }
                 }
-                PointerEventKind::Axis { vertical, .. } if self.page == SettingsPage::Keybinds => {
-                    let delta = if vertical.discrete != 0 {
-                        vertical.discrete * 2
+                PointerEventKind::Axis { vertical, .. } => {
+                    if self.confirm_discard {
+                        continue;
+                    }
+                    let step = if vertical.discrete != 0 {
+                        vertical.discrete
                     } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 { 2 } else { -2 }
+                        if vertical.absolute > 0.0 { 1 } else { -1 }
                     } else {
                         0
                     };
-                    if delta != 0 {
-                        let total = self.config.keybinds.len();
-                        let vis = self.renderer.kb_visible_rows.max(1);
-                        let max_scroll = total.saturating_sub(vis);
-                        self.kb_scroll = (self.kb_scroll as isize + delta as isize)
-                            .clamp(0, max_scroll as isize)
-                            as usize;
-                        self.dirty = true;
+                    if step != 0 {
+                        if self.page == SettingsPage::Keybinds {
+                            let total = self.config.keybinds.len();
+                            let vis = self.renderer.kb_visible_rows.max(1);
+                            let max_scroll = total.saturating_sub(vis);
+                            self.kb_scroll = (self.kb_scroll as isize + (step * 2) as isize)
+                                .clamp(0, max_scroll as isize)
+                                as usize;
+                            self.dirty = true;
+                        } else if self.renderer.content_max_scroll > 0.5 {
+                            let next = (self.page_scroll + step as f32 * 44.0)
+                                .clamp(0.0, self.renderer.content_max_scroll);
+                            if (next - self.page_scroll).abs() > 0.1 {
+                                self.page_scroll = next;
+                                self.dirty = true;
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -1183,11 +1587,26 @@ fn main() {
 
     let theme = ipc_get_theme().unwrap_or_else(fallback_theme);
     let (mut config, config_path) = load_active_config();
-    // Sync config theme/scale with active compositor if running
-    if let Some(stats) = ipc_get_stats() {
-        config.theme = stats.active_theme;
+    // Sync config theme/scale with active compositor if running (reuse stats to avoid duplicate IPC)
+    let initial_stats = ipc_get_stats();
+    if let Some(ref stats) = initial_stats {
+        config.theme = stats.active_theme.clone();
         config.ui_scale = Some(stats.ui_scale);
     }
+
+    let text_engine = TextEngine::new();
+    let needs_fonts_now = matches!(initial_page, SettingsPage::Fonts | SettingsPage::Terminal);
+    let (ui_fonts, mono_fonts) = if needs_fonts_now {
+        text_engine.list_installed_fonts()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let (wallpaper_tx, wallpaper_rx) = mpsc::channel::<Option<String>>();
+    let mut search_input = TextInput::new();
+    search_input.focused = false;
+    let mut new_cmd_input = TextInput::new();
+    new_cmd_input.focused = false;
 
     let mut app = SettingsApp {
         registry_state: RegistryState::new(&globals),
@@ -1214,26 +1633,43 @@ fn main() {
 
         outputs: ipc_list_outputs(),
         selected_output: 0,
-        stats: ipc_get_stats(),
+        stats: initial_stats,
         host: read_host_info(),
         audio_net: AudioNetStatus::default(),
         sys_worker: SysControlWorker::spawn(),
+
+        fonts_loaded: needs_fonts_now,
+        ui_fonts,
+        mono_fonts,
+        ui_font_page: 0,
+        mono_font_page: 0,
+        term_font_page: 0,
 
         kb_scroll: 0,
         capturing_row: None,
         new_mods: VexelMods::default(),
         new_key: String::new(),
         new_action_kind: NewActionKind::Spawn,
-        new_cmd_input: String::new(),
+        new_cmd_input,
         new_cmd_focused: false,
+
+        search_input,
+        page_scroll: 0.0,
+        confirm_discard: false,
+        dragging_scrollbar: None,
+        wallpaper_tx,
+        wallpaper_rx,
+        wallpaper_picking: false,
 
         hovered: None,
         dragging_volume: false,
         status_msg: String::new(),
         status_until: None,
         last_poll: Instant::now(),
+        frame_pending: false,
+        last_commit: Instant::now() - Duration::from_secs(1),
 
-        text_engine: TextEngine::new(),
+        text_engine,
         renderer: SettingsRenderer::new(),
         canvas: None,
 
@@ -1255,15 +1691,47 @@ fn main() {
         }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
-            if app.new_cmd_focused {
-                if sym == Keysym::BackSpace {
-                    if app.new_cmd_input.pop().is_some() {
-                        app.dirty = true;
-                    }
-                } else if let Some(txt) = utf8 {
-                    app.new_cmd_input.push_str(&txt);
+            let key = keysym_to_input_key(sym, utf8.as_deref());
+            if app.search_input.focused {
+                if matches!(
+                    app.search_input.handle_key(
+                        key,
+                        utf8.as_deref(),
+                        app.modifiers.ctrl,
+                        app.modifiers.shift,
+                        app.modifiers.alt,
+                    ),
+                    TextInputEvent::Changed | TextInputEvent::Moved
+                ) {
                     app.dirty = true;
                 }
+            } else if app.new_cmd_focused
+                && matches!(
+                    app.new_cmd_input.handle_key(
+                        key,
+                        utf8.as_deref(),
+                        app.modifiers.ctrl,
+                        app.modifiers.shift,
+                        app.modifiers.alt,
+                    ),
+                    TextInputEvent::Changed | TextInputEvent::Moved
+                )
+            {
+                app.dirty = true;
+            }
+        }
+
+        if let Ok(picked) = app.wallpaper_rx.try_recv() {
+            app.wallpaper_picking = false;
+            if let Some(path) = picked {
+                app.config.wallpaper = Some(path.clone());
+                app.save_and_apply();
+                app.set_status(vexel_i18n::tf(
+                    "settings.status.wallpaper_set",
+                    &[("path", &path)],
+                ));
+            } else {
+                app.set_status(vexel_i18n::t("settings.status.wallpaper_none"));
             }
         }
 
@@ -1272,17 +1740,34 @@ fn main() {
             app.dirty = true;
         }
 
-        if app.last_poll.elapsed() >= Duration::from_millis(1500) {
+        if app.last_poll.elapsed() >= Duration::from_millis(5000) {
             app.last_poll = Instant::now();
             if let Some(stats) = ipc_get_stats() {
+                let changed = app.stats.as_ref().is_none_or(|prev| {
+                    prev.window_count != stats.window_count
+                        || (prev.wm_pss_kib / 1024) != (stats.wm_pss_kib / 1024)
+                        || (prev.ui_scale - stats.ui_scale).abs() > 0.01
+                        || prev.active_theme != stats.active_theme
+                });
                 app.stats = Some(stats);
-                app.dirty = true;
+                if changed {
+                    app.dirty = true;
+                }
             }
             if let Some(t) = ipc_get_theme() {
                 if t.meta.id != app.theme.meta.id
+                    || t.typography.ui_font != app.theme.typography.ui_font
+                    || t.typography.mono_font != app.theme.typography.mono_font
                     || (t.typography.ui_scale - app.theme.typography.ui_scale).abs() > 0.01
                 {
                     app.theme = t;
+                    app.dirty = true;
+                }
+            }
+            if let Some(locale_info) = query_wm_locale() {
+                if locale_info.active != vexel_i18n::current_locale() {
+                    vexel_i18n::set_locale(&locale_info.active);
+                    app.window.set_title(vexel_i18n::t("settings.window_title"));
                     app.dirty = true;
                 }
             }
@@ -1296,8 +1781,10 @@ fn main() {
             }
         }
 
-        if app.dirty && app.configured {
-            app.render();
+        let can_present =
+            !app.frame_pending || app.last_commit.elapsed() >= Duration::from_millis(33);
+        if app.dirty && app.configured && can_present {
+            app.render(&qh);
         }
 
         let _ = conn.flush();
@@ -1311,7 +1798,8 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let poll_ms = app.key_repeater.poll_timeout_ms(120);
+            let base_ms = if app.dirty && app.frame_pending { 8 } else { 120 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 let _ = guard.read();
@@ -1322,13 +1810,38 @@ fn main() {
     }
 }
 
-fn pick_wallpaper_dialog() -> Option<String> {
+fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
+    match sym {
+        Keysym::Left => InputKey::Left,
+        Keysym::Right => InputKey::Right,
+        Keysym::Home => InputKey::Home,
+        Keysym::End => InputKey::End,
+        Keysym::BackSpace => InputKey::BackSpace,
+        Keysym::Delete => InputKey::Delete,
+        Keysym::Return | Keysym::KP_Enter => InputKey::Return,
+        Keysym::Escape => InputKey::Escape,
+        Keysym::Tab | Keysym::ISO_Left_Tab => InputKey::Tab,
+        _ => {
+            if let Some(ch) = utf8.and_then(|s| s.chars().next()) {
+                if !ch.is_control() {
+                    return InputKey::Char(ch);
+                }
+            }
+            let raw = sym.raw();
+            if (0x20..=0x7e).contains(&raw) {
+                InputKey::Char(raw as u8 as char)
+            } else {
+                InputKey::Other
+            }
+        }
+    }
+}
+
+fn pick_wallpaper_dialog(title: &str, filter_label: &str) -> Option<String> {
+    let z_title = format!("--title={title}");
+    let z_filter = format!("--file-filter={filter_label} | *.png *.jpg *.jpeg *.webp *.bmp");
     if let Ok(out) = std::process::Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--title=VEXEL Wallpaper wählen",
-            "--file-filter=Bilder | *.png *.jpg *.jpeg *.webp *.bmp",
-        ])
+        .args(["--file-selection", &z_title, &z_filter])
         .output()
     {
         if out.status.success() {
@@ -1339,12 +1852,9 @@ fn pick_wallpaper_dialog() -> Option<String> {
         }
         return None;
     }
+    let k_filter = format!("*.png *.jpg *.jpeg *.webp *.bmp | {filter_label}");
     if let Ok(out) = std::process::Command::new("kdialog")
-        .args([
-            "--getopenfilename",
-            ".",
-            "*.png *.jpg *.jpeg *.webp *.bmp | Bilder",
-        ])
+        .args(["--getopenfilename", ".", &k_filter])
         .output()
     {
         if out.status.success() {

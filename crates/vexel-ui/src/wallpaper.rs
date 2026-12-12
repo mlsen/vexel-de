@@ -338,15 +338,53 @@ pub fn render_theme_wallpaper(
     let step = dot_step.unwrap_or(0).max(0);
     let dot_r = (dot_scale.max(1.0) * 0.85).round().max(1.0) as i32;
 
+    // Precompute reciprocal ellipse radii so inner pixel loop avoids all divisions & sqrt()
+    struct GlowInv {
+        cx: f32,
+        cy: f32,
+        inv_rx: f32,
+        inv_ry: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        alpha: f32,
+    }
+    let glow_inv: Vec<GlowInv> = glows
+        .iter()
+        .map(|g| GlowInv {
+            cx: g.cx,
+            cy: g.cy,
+            inv_rx: 1.0 / g.rx.max(1e-4),
+            inv_ry: 1.0 / g.ry.max(1e-4),
+            r: g.r,
+            g: g.g,
+            b: g.b,
+            alpha: g.alpha,
+        })
+        .collect();
+    let mut row_glows: Vec<(f32, f32, f32, f32, f32, f32, f32)> = Vec::with_capacity(glow_inv.len());
+
     let data = canvas.as_rgba_bytes_mut();
     for y in 0..h {
         let ny = y as f32 * inv_h;
+        let ny_dy_term = ny * dy - min_p;
         let row_off = (y * w * 4) as usize;
         let dot_y = step > 0 && ((y as i32) % step) < dot_r;
 
+        // Hoist vertical ellipse term out of the horizontal pixel loop
+        row_glows.clear();
+        for g in &glow_inv {
+            let gy = (ny - g.cy) * g.inv_ry;
+            let gy2 = gy * gy;
+            if gy2 < 1.0 {
+                row_glows.push((g.cx, g.inv_rx, gy2, g.r, g.g, g.b, g.alpha));
+            }
+        }
+
+        let mut dot_x = 0i32;
         for x in 0..w {
             let nx = x as f32 * inv_w;
-            let t = ((nx * dx + ny * dy - min_p) * inv_span).clamp(0.0, 1.0);
+            let t = ((nx * dx + ny_dy_term) * inv_span).clamp(0.0, 1.0);
 
             let (mut r, mut g, mut b) = if t < 0.5 {
                 let k = t * 2.0;
@@ -364,27 +402,31 @@ pub fn render_theme_wallpaper(
                 )
             };
 
-            // Layer soft radial glows (smoothstep falloff matches CSS radial-gradient)
-            for gl in &glows {
-                let gx = (nx - gl.cx) / gl.rx;
-                let gy = (ny - gl.cy) / gl.ry;
-                let d2 = gx * gx + gy * gy;
+            // Layer soft radial glows using sqrt-free quadratic falloff (1 - d^2)^2
+            for &(cx, inv_rx, gy2, gr, gg, gb, ga) in &row_glows {
+                let gx = (nx - cx) * inv_rx;
+                let d2 = gx * gx + gy2;
                 if d2 < 1.0 {
-                    let dist = d2.sqrt();
-                    let falloff = (1.0 - dist) * (1.0 - dist);
-                    let a = gl.alpha * falloff;
-                    r += (gl.r - r) * a;
-                    g += (gl.g - g) * a;
-                    b += (gl.b - b) * a;
+                    let rem = 1.0 - d2;
+                    let a = ga * rem * rem;
+                    r += (gr - r) * a;
+                    g += (gg - g) * a;
+                    b += (gb - b) * a;
                 }
             }
 
-            // Precision dot-grid pattern (Slate Carbon & Crisp Daylight)
-            if dot_y && ((x as i32) % step) < dot_r {
+            // Precision dot-grid pattern without per-pixel integer modulo
+            if dot_y && dot_x < dot_r {
                 let a = dot_rgba[3];
                 r += (dot_rgba[0] - r) * a;
                 g += (dot_rgba[1] - g) * a;
                 b += (dot_rgba[2] - b) * a;
+            }
+            if step > 0 {
+                dot_x += 1;
+                if dot_x == step {
+                    dot_x = 0;
+                }
             }
 
             // Tiny ordered dither to completely eliminate 8-bit gradient banding

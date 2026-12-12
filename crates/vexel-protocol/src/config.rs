@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ipc::{SnapZone, VrrMode};
+use crate::theme::{Appearance, Theme};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -31,6 +32,8 @@ pub enum BindAction {
     Spawn(String),
     Snap(SnapZone),
     ToggleMaximize,
+    UnmaximizeOrMinimize,
+    MinimizeFocused,
     CloseFocused,
     ToggleLauncher,
     ToggleStartMenu,
@@ -39,6 +42,8 @@ pub enum BindAction {
     SwitchDesktop(u8),
     MoveWindowToDesktop(u8),
     SwitchDesktopDelta(i8),
+    MoveWindowToDesktopDelta(i8),
+    MoveWindowToMonitor(i8),
     ToggleSticky,
     SwitchKeyboardLayout,
     Reload,
@@ -173,6 +178,112 @@ fn default_night_light_temp() -> u32 {
     4200
 }
 
+fn default_term_font_size() -> f32 {
+    12.5
+}
+
+fn default_term_line_height() -> f32 {
+    1.0
+}
+
+fn default_term_padding() -> i32 {
+    10
+}
+
+fn default_term_opacity() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FontConfig {
+    /// Global UI sans-serif font override (None = active theme default).
+    #[serde(default)]
+    pub ui_font: Option<String>,
+    /// Global monospace font override (None = active theme default).
+    #[serde(default)]
+    pub mono_font: Option<String>,
+    /// Global UI base font size override in pt (None = active theme default).
+    #[serde(default)]
+    pub ui_size: Option<f32>,
+    /// Global monospace font size override in pt (None = active theme default).
+    #[serde(default)]
+    pub mono_size: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+}
+
+impl CursorStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Beam => "beam",
+            Self::Underline => "underline",
+        }
+    }
+
+    pub fn from_kdl_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "beam" | "bar" | "line" => Self::Beam,
+            "underline" | "underscore" => Self::Underline,
+            _ => Self::Block,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalConfig {
+    /// Terminal color scheme preset ID (None = follow active VEXEL system theme).
+    #[serde(default)]
+    pub theme: Option<String>,
+    /// Terminal font family override (None = inherit global mono_font).
+    #[serde(default)]
+    pub font_family: Option<String>,
+    /// Default terminal font size in pt (8.0..=24.0).
+    #[serde(default = "default_term_font_size")]
+    pub font_size: f32,
+    /// Cell line height multiplier (0.85..=1.60).
+    #[serde(default = "default_term_line_height")]
+    pub line_height: f32,
+    /// Inner pane padding in logical px (0..=32).
+    #[serde(default = "default_term_padding")]
+    pub padding: i32,
+    /// Cursor shape.
+    #[serde(default)]
+    pub cursor_style: CursorStyle,
+    /// Terminal background opacity (0.50..=1.00).
+    #[serde(default = "default_term_opacity")]
+    pub opacity: f32,
+    /// Render bold standard ANSI colors (0..7) as bright colors (8..15).
+    #[serde(default = "default_true")]
+    pub bold_is_bright: bool,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            theme: None,
+            font_family: None,
+            font_size: default_term_font_size(),
+            line_height: default_term_line_height(),
+            padding: default_term_padding(),
+            cursor_style: CursorStyle::Block,
+            opacity: default_term_opacity(),
+            bold_is_bright: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Keybind {
     pub mods: Modifiers,
@@ -200,9 +311,49 @@ impl Keybind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorSchemePreference {
+    /// Follow the active VEXEL theme's appearance (dark or light).
+    #[default]
+    Auto,
+    /// Force `prefer-dark` for xdg-desktop-portal (Zed, Firefox, Chromium, GTK4) and GTK3/4.
+    Dark,
+    /// Force `prefer-light` for xdg-desktop-portal (Zed, Firefox, Chromium, GTK4) and GTK3/4.
+    Light,
+}
+
+impl ColorSchemePreference {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn from_kdl_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" | "prefer-dark" => Self::Dark,
+            "light" | "prefer-light" => Self::Light,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn resolve(self, theme_appearance: Appearance) -> Appearance {
+        match self {
+            Self::Auto => theme_appearance,
+            Self::Dark => Appearance::Dark,
+            Self::Light => Appearance::Light,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VexelConfig {
     pub theme: String,
+    #[serde(default)]
+    pub color_scheme: ColorSchemePreference,
     #[serde(default)]
     pub locale: Option<String>,
     pub ui_scale: Option<f32>,
@@ -223,6 +374,10 @@ pub struct VexelConfig {
     #[serde(default)]
     pub input: InputConfig,
     #[serde(default)]
+    pub fonts: FontConfig,
+    #[serde(default)]
+    pub terminal: TerminalConfig,
+    #[serde(default)]
     pub night_light_enabled: bool,
     #[serde(default = "default_night_light_temp")]
     pub night_light_temp_k: u32,
@@ -235,6 +390,7 @@ impl Default for VexelConfig {
     fn default() -> Self {
         Self {
             theme: "slate-carbon".to_string(),
+            color_scheme: ColorSchemePreference::Auto,
             locale: None,
             ui_scale: Some(1.15),
             output_scales: HashMap::new(),
@@ -249,6 +405,8 @@ impl Default for VexelConfig {
             focus_follows_mouse: false,
             window_rules: Vec::new(),
             input: InputConfig::default(),
+            fonts: FontConfig::default(),
+            terminal: TerminalConfig::default(),
             night_light_enabled: false,
             night_light_temp_k: default_night_light_temp(),
             vrr: VrrMode::Off,
@@ -259,27 +417,12 @@ impl Default for VexelConfig {
                     action: BindAction::Spawn("vexel-term".into()),
                 },
                 Keybind {
-                    mods: Modifiers { alt: true, ..Default::default() },
-                    key: "Return".into(),
-                    action: BindAction::Spawn("vexel-term".into()),
-                },
-                Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
                     key: "e".into(),
                     action: BindAction::Spawn("vexel-files".into()),
                 },
                 Keybind {
-                    mods: Modifiers { alt: true, ..Default::default() },
-                    key: "e".into(),
-                    action: BindAction::Spawn("vexel-files".into()),
-                },
-                Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
-                    key: "i".into(),
-                    action: BindAction::Spawn("vexel-settings".into()),
-                },
-                Keybind {
-                    mods: Modifiers { alt: true, ..Default::default() },
                     key: "i".into(),
                     action: BindAction::Spawn("vexel-settings".into()),
                 },
@@ -294,17 +437,7 @@ impl Default for VexelConfig {
                     action: BindAction::Spawn("vexel-clip".into()),
                 },
                 Keybind {
-                    mods: Modifiers { alt: true, ..Default::default() },
-                    key: "v".into(),
-                    action: BindAction::Spawn("vexel-clip".into()),
-                },
-                Keybind {
                     mods: Modifiers { super_key: true, shift: true, ..Default::default() },
-                    key: "s".into(),
-                    action: BindAction::Spawn("vexel-shot".into()),
-                },
-                Keybind {
-                    mods: Modifiers { alt: true, shift: true, ..Default::default() },
                     key: "s".into(),
                     action: BindAction::Spawn("vexel-shot".into()),
                 },
@@ -339,19 +472,29 @@ impl Default for VexelConfig {
                     action: BindAction::ToggleMaximize,
                 },
                 Keybind {
-                    mods: Modifiers { alt: true, ..Default::default() },
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "Down".into(),
+                    action: BindAction::UnmaximizeOrMinimize,
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, shift: true, ..Default::default() },
                     key: "Left".into(),
-                    action: BindAction::Snap(SnapZone::Left),
+                    action: BindAction::MoveWindowToMonitor(-1),
                 },
                 Keybind {
-                    mods: Modifiers { alt: true, ..Default::default() },
+                    mods: Modifiers { super_key: true, shift: true, ..Default::default() },
                     key: "Right".into(),
-                    action: BindAction::Snap(SnapZone::Right),
+                    action: BindAction::MoveWindowToMonitor(1),
                 },
                 Keybind {
-                    mods: Modifiers { alt: true, ..Default::default() },
-                    key: "Up".into(),
-                    action: BindAction::ToggleMaximize,
+                    mods: Modifiers { super_key: true, ctrl: true, shift: true, ..Default::default() },
+                    key: "Left".into(),
+                    action: BindAction::MoveWindowToDesktopDelta(-1),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ctrl: true, shift: true, ..Default::default() },
+                    key: "Right".into(),
+                    action: BindAction::MoveWindowToDesktopDelta(1),
                 },
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
@@ -474,6 +617,12 @@ impl VexelConfig {
             }
         }
 
+        if let Some(cs_node) = doc.get("color-scheme") {
+            if let Some(val) = cs_node.entries().first().and_then(|e| e.value().as_string()) {
+                cfg.color_scheme = ColorSchemePreference::from_kdl_str(val);
+            }
+        }
+
         if let Some(locale_node) = doc.get("locale") {
             if let Some(val) = locale_node.entries().first().and_then(|e| e.value().as_string()) {
                 let trimmed = val.trim();
@@ -554,6 +703,11 @@ impl VexelConfig {
                         } else {
                             cfg.locale = Some(trimmed.to_string());
                         }
+                    }
+                }
+                if let Some(cs_node) = children.get("color-scheme") {
+                    if let Some(val) = cs_node.entries().first().and_then(|e| e.value().as_string()) {
+                        cfg.color_scheme = ColorSchemePreference::from_kdl_str(val);
                     }
                 }
             }
@@ -650,6 +804,130 @@ impl VexelConfig {
             }
         }
 
+        if let Some(fonts_node) = doc.get("fonts") {
+            if let Some(children) = fonts_node.children() {
+                if let Some(v) = children
+                    .get("ui")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_string())
+                {
+                    let trimmed = v.trim();
+                    cfg.fonts.ui_font = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                if let Some(v) = children
+                    .get("mono")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_string())
+                {
+                    let trimmed = v.trim();
+                    cfg.fonts.mono_font = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                if let Some(v) = children
+                    .get("ui-size")
+                    .and_then(|n| n.entries().first())
+                    .map(|e| e.value())
+                {
+                    if let Some(sz) = v.as_f64().map(|f| f as f32).or_else(|| v.as_i64().map(|i| i as f32)) {
+                        cfg.fonts.ui_size = Some(sz.clamp(9.0, 22.0));
+                    }
+                }
+                if let Some(v) = children
+                    .get("mono-size")
+                    .and_then(|n| n.entries().first())
+                    .map(|e| e.value())
+                {
+                    if let Some(sz) = v.as_f64().map(|f| f as f32).or_else(|| v.as_i64().map(|i| i as f32)) {
+                        cfg.fonts.mono_size = Some(sz.clamp(8.0, 24.0));
+                    }
+                }
+            }
+        }
+
+        if let Some(term_node) = doc.get("terminal") {
+            if let Some(children) = term_node.children() {
+                if let Some(v) = children
+                    .get("theme")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_string())
+                {
+                    let trimmed = v.trim();
+                    cfg.terminal.theme = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                if let Some(v) = children
+                    .get("font")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_string())
+                {
+                    let trimmed = v.trim();
+                    cfg.terminal.font_family = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                if let Some(v) = children
+                    .get("font-size")
+                    .and_then(|n| n.entries().first())
+                    .map(|e| e.value())
+                {
+                    if let Some(sz) = v.as_f64().map(|f| f as f32).or_else(|| v.as_i64().map(|i| i as f32)) {
+                        cfg.terminal.font_size = sz.clamp(8.0, 24.0);
+                    }
+                }
+                if let Some(v) = children
+                    .get("line-height")
+                    .and_then(|n| n.entries().first())
+                    .map(|e| e.value())
+                {
+                    if let Some(lh) = v.as_f64().map(|f| f as f32).or_else(|| v.as_i64().map(|i| i as f32)) {
+                        cfg.terminal.line_height = lh.clamp(0.85, 1.60);
+                    }
+                }
+                if let Some(v) = children
+                    .get("padding")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_i64())
+                {
+                    cfg.terminal.padding = (v as i32).clamp(0, 32);
+                }
+                if let Some(v) = children
+                    .get("cursor-style")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_string())
+                {
+                    cfg.terminal.cursor_style = CursorStyle::from_kdl_str(v);
+                }
+                if let Some(v) = children
+                    .get("opacity")
+                    .and_then(|n| n.entries().first())
+                    .map(|e| e.value())
+                {
+                    if let Some(op) = v.as_f64().map(|f| f as f32).or_else(|| v.as_i64().map(|i| i as f32)) {
+                        cfg.terminal.opacity = op.clamp(0.50, 1.00);
+                    }
+                }
+                if let Some(b) = children
+                    .get("bold-is-bright")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_bool())
+                {
+                    cfg.terminal.bold_is_bright = b;
+                }
+            }
+        }
+
         if let Some(disp_node) = doc.get("display") {
             if let Some(children) = disp_node.children() {
                 if let Some(b) = children.get("night-light").and_then(|n| n.entries().first()).and_then(|e| e.value().as_bool()) {
@@ -740,6 +1018,9 @@ impl VexelConfig {
         out.push_str("// VEXEL DE — Benutzer-Konfiguration (~/.config/vexel/vexel.kdl)\n");
         out.push_str("// Generiert / bearbeitet via vexel-settings. Live-Reload mit Super+Shift+R.\n\n");
         out.push_str(&format!("theme \"{}\"\n", escape_kdl_str(&self.theme)));
+        if self.color_scheme != ColorSchemePreference::Auto {
+            out.push_str(&format!("color-scheme \"{}\"\n", self.color_scheme.as_str()));
+        }
         if let Some(ref loc) = self.locale {
             let trimmed = loc.trim();
             if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
@@ -845,6 +1126,66 @@ impl VexelConfig {
             out.push_str("}\n\n");
         }
 
+        if self.fonts != FontConfig::default() {
+            out.push_str("fonts {\n");
+            if let Some(ref ui) = self.fonts.ui_font {
+                if !ui.trim().is_empty() {
+                    out.push_str(&format!("    ui \"{}\"\n", escape_kdl_str(ui.trim())));
+                }
+            }
+            if let Some(ref mono) = self.fonts.mono_font {
+                if !mono.trim().is_empty() {
+                    out.push_str(&format!("    mono \"{}\"\n", escape_kdl_str(mono.trim())));
+                }
+            }
+            if let Some(sz) = self.fonts.ui_size {
+                out.push_str(&format!("    ui-size {:.1}\n", sz.clamp(9.0, 22.0)));
+            }
+            if let Some(sz) = self.fonts.mono_size {
+                out.push_str(&format!("    mono-size {:.1}\n", sz.clamp(8.0, 24.0)));
+            }
+            out.push_str("}\n\n");
+        }
+
+        if self.terminal != TerminalConfig::default() {
+            out.push_str("terminal {\n");
+            if let Some(ref th) = self.terminal.theme {
+                if !th.trim().is_empty() {
+                    out.push_str(&format!("    theme \"{}\"\n", escape_kdl_str(th.trim())));
+                }
+            }
+            if let Some(ref f) = self.terminal.font_family {
+                if !f.trim().is_empty() {
+                    out.push_str(&format!("    font \"{}\"\n", escape_kdl_str(f.trim())));
+                }
+            }
+            out.push_str(&format!(
+                "    font-size {:.1}\n",
+                self.terminal.font_size.clamp(8.0, 24.0)
+            ));
+            out.push_str(&format!(
+                "    line-height {:.2}\n",
+                self.terminal.line_height.clamp(0.85, 1.60)
+            ));
+            out.push_str(&format!(
+                "    padding {}\n",
+                self.terminal.padding.clamp(0, 32)
+            ));
+            out.push_str(&format!(
+                "    cursor-style \"{}\"\n",
+                self.terminal.cursor_style.as_str()
+            ));
+            out.push_str(&format!(
+                "    opacity {:.2}\n",
+                self.terminal.opacity.clamp(0.50, 1.00)
+            ));
+            out.push_str(&format!(
+                "    bold-is-bright {}\n",
+                self.terminal.bold_is_bright
+            ));
+            out.push_str("}\n\n");
+        }
+
         if self.night_light_enabled || self.night_light_temp_k != default_night_light_temp() || self.vrr != VrrMode::Off {
             out.push_str("display {\n");
             out.push_str(&format!("    night-light {}\n", self.night_light_enabled));
@@ -880,6 +1221,28 @@ impl VexelConfig {
         }
         out.push_str("}\n");
         out
+    }
+
+    pub fn apply_to_theme(&self, theme: &mut Theme) {
+        if let Some(scale) = self.ui_scale {
+            theme.typography.ui_scale = scale.clamp(0.5, 3.0);
+        }
+        if let Some(ref ui) = self.fonts.ui_font {
+            if !ui.trim().is_empty() {
+                theme.typography.ui_font = ui.trim().to_string();
+            }
+        }
+        if let Some(ref mono) = self.fonts.mono_font {
+            if !mono.trim().is_empty() {
+                theme.typography.mono_font = mono.trim().to_string();
+            }
+        }
+        if let Some(sz) = self.fonts.ui_size {
+            theme.typography.base_size = sz.clamp(9.0, 22.0);
+        }
+        if let Some(sz) = self.fonts.mono_size {
+            theme.typography.mono_size = sz.clamp(8.0, 24.0);
+        }
     }
 
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
@@ -930,6 +1293,8 @@ fn format_action_kdl(action: &BindAction) -> String {
         BindAction::Spawn(cmd) => format!("spawn \"{}\"", escape_kdl_str(cmd)),
         BindAction::Snap(zone) => format!("snap \"{}\"", snap_zone_name(*zone)),
         BindAction::ToggleMaximize => "toggle-maximize".to_string(),
+        BindAction::UnmaximizeOrMinimize => "minimize-or-unmaximize".to_string(),
+        BindAction::MinimizeFocused => "minimize-focused".to_string(),
         BindAction::CloseFocused => "close-focused".to_string(),
         BindAction::ToggleLauncher => "toggle-launcher".to_string(),
         BindAction::ToggleStartMenu => "toggle-start-menu".to_string(),
@@ -942,6 +1307,20 @@ fn format_action_kdl(action: &BindAction) -> String {
                 "desktop-next".to_string()
             } else {
                 "desktop-prev".to_string()
+            }
+        }
+        BindAction::MoveWindowToDesktopDelta(delta) => {
+            if *delta >= 0 {
+                "move-to-desktop-next".to_string()
+            } else {
+                "move-to-desktop-prev".to_string()
+            }
+        }
+        BindAction::MoveWindowToMonitor(delta) => {
+            if *delta >= 0 {
+                "move-to-monitor-next".to_string()
+            } else {
+                "move-to-monitor-prev".to_string()
             }
         }
         BindAction::ToggleSticky => "toggle-sticky".to_string(),
@@ -986,6 +1365,8 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
             Ok(BindAction::Snap(parse_snap_zone(&zone_str)?))
         }
         "toggle-maximize" => Ok(BindAction::ToggleMaximize),
+        "minimize-or-unmaximize" | "unmaximize-or-minimize" => Ok(BindAction::UnmaximizeOrMinimize),
+        "minimize-focused" | "minimize" => Ok(BindAction::MinimizeFocused),
         "toggle-launcher" => Ok(BindAction::ToggleLauncher),
         "toggle-start-menu" => Ok(BindAction::ToggleStartMenu),
         "close-focused" | "close" => Ok(BindAction::CloseFocused),
@@ -1020,6 +1401,10 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
         }
         "desktop-next" => Ok(BindAction::SwitchDesktopDelta(1)),
         "desktop-prev" => Ok(BindAction::SwitchDesktopDelta(-1)),
+        "move-to-desktop-next" => Ok(BindAction::MoveWindowToDesktopDelta(1)),
+        "move-to-desktop-prev" => Ok(BindAction::MoveWindowToDesktopDelta(-1)),
+        "move-to-monitor-next" => Ok(BindAction::MoveWindowToMonitor(1)),
+        "move-to-monitor-prev" => Ok(BindAction::MoveWindowToMonitor(-1)),
         "toggle-sticky" => Ok(BindAction::ToggleSticky),
         "switch-layout" => Ok(BindAction::SwitchKeyboardLayout),
         "reload" => Ok(BindAction::Reload),
@@ -1095,6 +1480,19 @@ mod tests {
         cfg.input.pointer.accel_speed = 0.35;
         cfg.input.pointer.flat_accel = true;
         cfg.locale = Some("de".into());
+        cfg.color_scheme = ColorSchemePreference::Dark;
+        cfg.fonts.ui_font = Some("IBM Plex Sans".into());
+        cfg.fonts.mono_font = Some("Fira Code".into());
+        cfg.fonts.ui_size = Some(14.0);
+        cfg.fonts.mono_size = Some(13.0);
+        cfg.terminal.theme = Some("tokyo-night".into());
+        cfg.terminal.font_family = Some("Hack".into());
+        cfg.terminal.font_size = 13.5;
+        cfg.terminal.line_height = 1.15;
+        cfg.terminal.padding = 14;
+        cfg.terminal.cursor_style = CursorStyle::Beam;
+        cfg.terminal.opacity = 0.92;
+        cfg.terminal.bold_is_bright = false;
         cfg.night_light_enabled = true;
         cfg.night_light_temp_k = 3600;
         cfg.vrr = VrrMode::OnDemand;
@@ -1102,7 +1500,20 @@ mod tests {
         let kdl = cfg.to_kdl_string();
         let parsed = VexelConfig::from_kdl_str(&kdl).expect("serialized KDL must re-parse");
         assert_eq!(parsed.theme, "frosted-fluent");
+        assert_eq!(parsed.color_scheme, ColorSchemePreference::Dark);
         assert_eq!(parsed.locale.as_deref(), Some("de"));
+        assert_eq!(parsed.fonts.ui_font.as_deref(), Some("IBM Plex Sans"));
+        assert_eq!(parsed.fonts.mono_font.as_deref(), Some("Fira Code"));
+        assert!((parsed.fonts.ui_size.unwrap() - 14.0).abs() < 0.01);
+        assert!((parsed.fonts.mono_size.unwrap() - 13.0).abs() < 0.01);
+        assert_eq!(parsed.terminal.theme.as_deref(), Some("tokyo-night"));
+        assert_eq!(parsed.terminal.font_family.as_deref(), Some("Hack"));
+        assert!((parsed.terminal.font_size - 13.5).abs() < 0.01);
+        assert!((parsed.terminal.line_height - 1.15).abs() < 0.01);
+        assert_eq!(parsed.terminal.padding, 14);
+        assert_eq!(parsed.terminal.cursor_style, CursorStyle::Beam);
+        assert!((parsed.terminal.opacity - 0.92).abs() < 0.01);
+        assert!(!parsed.terminal.bold_is_bright);
         assert!((parsed.ui_scale.unwrap() - 1.5).abs() < 0.01);
         assert!((parsed.output_scales["HDMIA-1"] - 1.75).abs() < 0.01);
         assert!((parsed.output_scales["DisplayPort-1"] - 1.0).abs() < 0.01);

@@ -4,6 +4,8 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,14 +24,17 @@ use smithay::{
         input::{AccelProfile, Device as LibinputDevice},
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
-            backend::{ClientData, ClientId, DisconnectReason},
+            backend::{ClientData, ClientId, DisconnectReason, ObjectId},
             protocol::wl_surface::WlSurface,
             Display, DisplayHandle, Resource,
         },
     },
     utils::{IsAlive, Logical, Point, Rectangle, Serial, Size},
     wayland::{
-        compositor::{with_states, CompositorClientState, CompositorState},
+        compositor::{
+            with_states, with_surface_tree_downward, CompositorClientState, CompositorState,
+            TraversalAction,
+        },
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufGlobal, DmabufState},
         fractional_scale::{with_fractional_scale, FractionalScaleManagerState},
@@ -50,8 +55,9 @@ use smithay::{
 };
 use tracing::{info, warn};
 use vexel_protocol::{
-    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, LocaleStateInfo,
-    NightLightInfo, PointerConfig, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowInfo,
+    ColorSchemePreference, DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse,
+    KeyboardLayoutInfo, LocaleStateInfo, NightLightInfo, PointerConfig, SnapZone, SystemStats,
+    Theme, VexelConfig, VrrMode, WindowInfo,
 };
 use vexel_ui::TextEngine;
 
@@ -77,6 +83,9 @@ pub struct WindowMeta {
     pub desktop: u8,
     pub sticky: bool,
     pub rules_applied: bool,
+    pub initial_clamped: bool,
+    pub pending_center: bool,
+    pub fullscreen_saved_ssd: Option<bool>,
     /// Deferred atomic move applied on the exact wl_surface.commit that acks `serial`!
     pub pending_location: Option<(smithay::utils::Serial, Point<i32, Logical>, Instant)>,
     pub last_acked_serial: Option<smithay::utils::Serial>,
@@ -89,6 +98,7 @@ pub struct AltTabEntry {
     pub app_id: String,
     pub minimized: bool,
     pub output: String,
+    pub desktop: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +123,7 @@ pub struct TitleCacheKey {
     pub height: i32,
     pub focused: bool,
     pub snapped: bool,
+    pub maximized: bool,
     pub hover_btn: u8,
     pub pressed_btn: u8,
     pub theme_id: String,
@@ -125,6 +136,9 @@ pub struct TitleCacheKey {
 pub struct ActiveSessionLock {
     pub surfaces: HashMap<String, LockSurface>,
 }
+
+/// Globally unique Wayland surface identifier across all clients (`ObjectId` includes client identity).
+pub type WindowKey = ObjectId;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WindowAnim {
@@ -248,7 +262,7 @@ pub struct VexelState {
     /// Surfaces holding a zwp-idle-inhibit-manager-v1 inhibitor (prevents idle auto-lock!)
     pub idle_inhibitors: Vec<WlSurface>,
     /// Active cubic ease-out micro-animations per window (respects theme.effects.animation_ms)
-    pub window_anims: HashMap<u32, WindowAnim>,
+    pub window_anims: HashMap<WindowKey, WindowAnim>,
     /// Active workspace-switch slide animation `(started, direction_sign)`
     pub desktop_slide_anim: Option<(Instant, i8)>,
 
@@ -262,8 +276,8 @@ pub struct VexelState {
     pub apply_host_theme_sync: bool,
 
     pub text_engine: TextEngine,
-    pub title_cache: HashMap<u32, TitlebarTextCache>,
-    pub chrome_cache: HashMap<u32, WindowChromeBuffers>,
+    pub title_cache: HashMap<WindowKey, TitlebarTextCache>,
+    pub chrome_cache: HashMap<WindowKey, WindowChromeBuffers>,
     pub alt_tab_cache: Option<AltTabCache>,
     pub snap_preview_buffers: SnapPreviewBuffers,
     pub seam_buffers: Vec<SolidColorBuffer>,
@@ -272,9 +286,11 @@ pub struct VexelState {
 
     /// Active Aero-Snap preview target `(output_name, zone)`.
     pub snap_preview: Option<(String, SnapZone)>,
-    pub last_titlebar_click: Option<(u32, Instant)>,
+    pub last_titlebar_click: Option<(WindowKey, Instant, Point<f64, Logical>)>,
     /// Tracks a held left-click on a titlebar button so Close/Max/Min trigger on Release (cancellable!).
-    pub pressed_titlebar_btn: Option<(u32, TitlebarBtn)>,
+    pub pressed_titlebar_btn: Option<(WindowKey, TitlebarBtn)>,
+    /// Single source of truth for the topmost hovered titlebar button (prevents occluded button highlights).
+    pub hovered_titlebar_btn: Option<(WindowKey, TitlebarBtn)>,
     /// Most-Recently-Used window IDs (index 0 = most recently focused) for Windows-style Alt+Tab.
     pub window_mru: Vec<u64>,
     /// Active Alt+Tab / Super+Tab window switcher overlay state.
@@ -286,7 +302,7 @@ pub struct VexelState {
 
     pub next_window_id: u64,
     pub cascade_step: i32,
-    pub window_meta: HashMap<u32, WindowMeta>,
+    pub window_meta: HashMap<WindowKey, WindowMeta>,
     /// Incremented whenever input, Wayland commits, or WM state mutates visual output.
     pub damage_generation: u64,
     /// Timestamp of last user keyboard/pointer activity for optional Idle Auto-Lock.
@@ -301,6 +317,12 @@ pub struct VexelState {
     pub shell_child: Option<Child>,
     /// Optional dev binary directory (from `VEXEL_BIN_DIR` or `vexel-ctl dev-bin`) checked first for `vexel-*` apps.
     pub dev_bin_dir: Option<PathBuf>,
+    /// Background-sampled PSS (KiB) so `GetStats` never stalls the compositor thread on `/proc/self/smaps_rollup`.
+    pub wm_pss_kib: Arc<AtomicU64>,
+    /// Non-blocking channel to deliver control notifications to `vexel-shell` off the main thread.
+    pub shell_notify_tx: SyncSender<String>,
+    /// Serialized background worker channel for GTK/Qt/Portal theme sync (coalesces rapid switches).
+    pub theme_sync_tx: SyncSender<(Theme, ColorSchemePreference, bool)>,
 }
 
 impl VexelState {
@@ -360,6 +382,81 @@ impl VexelState {
                 .expect("failed to initialize fallback xkb keyboard");
         }
         seat.add_pointer();
+
+        let wm_pss_kib = Arc::new(AtomicU64::new(read_self_pss_kib()));
+        {
+            let weak_pss = Arc::downgrade(&wm_pss_kib);
+            let _ = std::thread::Builder::new()
+                .name("vexel-pss-sampler".into())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let Some(arc) = weak_pss.upgrade() else {
+                        break;
+                    };
+                    let kib = read_self_pss_kib();
+                    if kib > 0 {
+                        arc.store(kib, Ordering::Relaxed);
+                    }
+                });
+        }
+
+        let (shell_notify_tx, shell_notify_rx) = mpsc::sync_channel::<String>(32);
+        let _ = std::thread::Builder::new()
+            .name("vexel-shell-notify".into())
+            .spawn(move || {
+                while let Ok(first) = shell_notify_rx.recv() {
+                    let mut batch = vec![first];
+                    while let Ok(next) = shell_notify_rx.try_recv() {
+                        if batch.last().map(|s| s.as_str()) != Some(next.as_str()) {
+                            batch.push(next);
+                        }
+                    }
+                    let sock = vexel_protocol::ipc::default_shell_socket_path();
+                    if let Ok(mut stream) = UnixStream::connect(&sock) {
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+                        for cmd in batch {
+                            if writeln!(stream, "{cmd}").is_err() {
+                                break;
+                            }
+                        }
+                        let _ = stream.flush();
+                    }
+                }
+            });
+
+        let (theme_sync_tx, theme_sync_rx) =
+            mpsc::sync_channel::<(Theme, ColorSchemePreference, bool)>(4);
+        let _ = std::thread::Builder::new()
+            .name("vexel-theme-sync".into())
+            .spawn(move || {
+                while let Ok(mut latest) = theme_sync_rx.recv() {
+                    // Coalesce rapid theme switches (e.g. Super+1..6) so files are never written concurrently
+                    while let Ok(next) = theme_sync_rx.try_recv() {
+                        latest = next;
+                    }
+                    let (theme, scheme, apply_host) = latest;
+                    match vexel_protocol::sync_theme_with_scheme(&theme, scheme, apply_host) {
+                        Ok(report) => {
+                            if apply_host && !report.portal_synced {
+                                warn!(
+                                    theme = %report.theme_id,
+                                    scheme = scheme.as_str(),
+                                    "theme synced files, but gsettings/dconf portal color-scheme update failed"
+                                );
+                            }
+                            info!(
+                                theme = %report.theme_id,
+                                scheme = scheme.as_str(),
+                                host_applied = report.host_applied,
+                                portal_synced = report.portal_synced,
+                                files = report.written_files.len(),
+                                "synced VEXEL theme tokens"
+                            );
+                        }
+                        Err(err) => warn!(error = %err, "theme sync failed"),
+                    }
+                }
+            });
 
         Self {
             start_time: Instant::now(),
@@ -427,6 +524,7 @@ impl VexelState {
             snap_preview: None,
             last_titlebar_click: None,
             pressed_titlebar_btn: None,
+            hovered_titlebar_btn: None,
             window_mru: Vec::new(),
             alt_tab: None,
             alt_tab_thumbs: HashMap::new(),
@@ -443,6 +541,9 @@ impl VexelState {
             dev_bin_dir: std::env::var_os("VEXEL_BIN_DIR")
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir()),
+            wm_pss_kib,
+            shell_notify_tx,
+            theme_sync_tx,
         }
     }
 
@@ -537,6 +638,8 @@ impl VexelState {
         self.theme.typography.ui_scale = clamped;
         self.config.ui_scale = Some(clamped);
         self.title_cache.clear();
+        self.wallpaper_cache.clear();
+        self.blurred_wallpaper_cache.clear();
         self.alt_tab_cache = None;
 
         let scale_f64 = clamped as f64;
@@ -550,22 +653,20 @@ impl VexelState {
             let mut map = layer_map_for_output(&output);
             map.arrange();
             for layer in map.layers() {
-                with_states(layer.wl_surface(), |states| {
-                    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
-                });
+                Self::set_surface_tree_preferred_scale(layer.wl_surface(), scale_f64);
                 layer.layer_surface().send_pending_configure();
             }
         }
         self.relayout_outputs();
+        self.clamp_windows_to_outputs();
+        self.pointer_location =
+            self.clamp_pointer_to_outputs(self.pointer_location, self.pointer_location);
 
         for window in self.space.elements() {
-            if let Some(toplevel) = window.toplevel() {
-                with_states(toplevel.wl_surface(), |states| {
-                    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
-                });
-            }
+            Self::set_window_preferred_scale(window, scale_f64);
         }
         self.notify_shell("theme_changed");
+        self.mark_dirty();
     }
 
     pub fn apply_single_output_scale(&mut self, name: &str, scale: f32) -> bool {
@@ -574,6 +675,9 @@ impl VexelState {
             return false;
         };
         self.config.output_scales.insert(name.to_string(), clamped);
+        if self.outputs.len() == 1 || self.primary_output().as_ref() == Some(&output) {
+            self.theme.typography.ui_scale = clamped;
+        }
         let scale_f64 = clamped as f64;
         output.change_current_state(
             None,
@@ -584,23 +688,24 @@ impl VexelState {
         let mut map = layer_map_for_output(&output);
         map.arrange();
         for layer in map.layers() {
-            with_states(layer.wl_surface(), |states| {
-                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
-            });
+            Self::set_surface_tree_preferred_scale(layer.wl_surface(), scale_f64);
             layer.layer_surface().send_pending_configure();
         }
         self.relayout_outputs();
         self.title_cache.clear();
+        self.wallpaper_cache.clear();
+        self.blurred_wallpaper_cache.clear();
         self.alt_tab_cache = None;
+        self.clamp_windows_to_outputs();
+        self.pointer_location =
+            self.clamp_pointer_to_outputs(self.pointer_location, self.pointer_location);
         for window in self.space.elements() {
             if self.output_for_window(window).as_ref().map(|o| o.name()) == Some(name.to_string()) {
-                if let Some(toplevel) = window.toplevel() {
-                    with_states(toplevel.wl_surface(), |states| {
-                        with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
-                    });
-                }
+                Self::set_window_preferred_scale(window, scale_f64);
             }
         }
+        self.notify_shell("theme_changed");
+        self.mark_dirty();
         true
     }
 
@@ -712,15 +817,19 @@ impl VexelState {
         parse_hex_rgba(&self.theme.colors.bg).unwrap_or([0.08, 0.09, 0.12, 1.0])
     }
 
-    pub fn window_key(window: &Window) -> Option<u32> {
-        window.toplevel().map(|t| t.wl_surface().id().protocol_id())
+    pub fn surface_key(surface: &WlSurface) -> WindowKey {
+        surface.id()
+    }
+
+    pub fn window_key(window: &Window) -> Option<WindowKey> {
+        window.toplevel().map(|t| t.wl_surface().id())
     }
 
     pub fn window_has_ssd(&self, window: &Window) -> bool {
         Self::window_key(window)
             .and_then(|k| self.window_meta.get(&k))
             .map(|m| m.ssd)
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     pub fn window_is_minimized(&self, window: &Window) -> bool {
@@ -749,7 +858,7 @@ impl VexelState {
     }
 
     pub fn set_window_ssd(&mut self, surface: &ToplevelSurface, ssd: bool) {
-        let key = surface.wl_surface().id().protocol_id();
+        let key = Self::surface_key(surface.wl_surface());
         if let Some(meta) = self.window_meta.get_mut(&key) {
             meta.ssd = ssd;
         }
@@ -828,6 +937,133 @@ impl VexelState {
         false
     }
 
+    pub fn layer_has_exclusive_keyboard(&self) -> bool {
+        let Some(focused) = self.seat.get_keyboard().and_then(|kb| kb.current_focus()) else {
+            return false;
+        };
+        for output in &self.outputs {
+            let map = layer_map_for_output(output);
+            let is_excl = map
+                .layers()
+                .find(|l| l.wl_surface() == &focused)
+                .map(|layer| {
+                    matches!(
+                        layer.cached_state().keyboard_interactivity,
+                        smithay::wayland::shell::wlr_layer::KeyboardInteractivity::Exclusive
+                    )
+                })
+                .unwrap_or(false);
+            if is_excl {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_surface_tree_preferred_scale(root: &WlSurface, scale_f64: f64) {
+        with_surface_tree_downward(
+            root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |_, states, _| {
+                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
+            },
+            |_, _, _| true,
+        );
+    }
+
+    pub fn set_window_preferred_scale(window: &Window, scale_f64: f64) {
+        if let Some(toplevel) = window.toplevel() {
+            let root = toplevel.wl_surface();
+            Self::set_surface_tree_preferred_scale(root, scale_f64);
+            for (popup, _) in PopupManager::popups_for_surface(root) {
+                Self::set_surface_tree_preferred_scale(popup.wl_surface(), scale_f64);
+            }
+        }
+    }
+
+    pub fn sync_window_preferred_scale(&self, window: &Window, output: &Output) {
+        let scale_f64 = output.current_scale().fractional_scale();
+        Self::set_window_preferred_scale(window, scale_f64);
+    }
+
+    /// Clamps pointer motion so it never enters an invisible void between mixed-height monitors.
+    pub fn clamp_pointer_to_outputs(
+        &self,
+        old_pos: Point<f64, Logical>,
+        new_pos: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        let rects: Vec<Rectangle<i32, Logical>> = self
+            .outputs
+            .iter()
+            .filter_map(|o| self.space.output_geometry(o))
+            .collect();
+        if rects.is_empty() {
+            return new_pos;
+        }
+        if rects.iter().any(|r| r.to_f64().contains(new_pos)) {
+            return new_pos;
+        }
+        let mut best = new_pos;
+        let mut best_dist = f64::INFINITY;
+        for r in &rects {
+            let cx = new_pos
+                .x
+                .clamp(r.loc.x as f64, (r.loc.x + r.size.w - 1).max(r.loc.x) as f64);
+            let cy = new_pos
+                .y
+                .clamp(r.loc.y as f64, (r.loc.y + r.size.h - 1).max(r.loc.y) as f64);
+            let dist = (new_pos.x - cx).hypot(new_pos.y - cy);
+            if dist < best_dist {
+                best_dist = dist;
+                best = Point::from((cx, cy));
+            }
+        }
+        if best_dist.is_finite() {
+            best
+        } else {
+            old_pos
+        }
+    }
+
+    /// Rescues any windows stranded off-screen after monitor hotplug or resolution change.
+    pub fn clamp_windows_to_outputs(&mut self) {
+        let Some(primary) = self.primary_output() else {
+            return;
+        };
+        let all_windows: Vec<Window> = self.space.elements().cloned().collect();
+        for win in all_windows {
+            let target_out = self.output_for_window(&win).unwrap_or_else(|| primary.clone());
+            if let Some(zone) = self.window_snap(&win) {
+                self.snap_window_on_output(&win, Some(&target_out), zone);
+                continue;
+            }
+            let Some(loc) = self.space.element_location(&win) else {
+                continue;
+            };
+            let area = self.usable_work_area_for(Some(&target_out));
+            let tb_h = if self.window_has_ssd(&win) {
+                self.theme.geometry.titlebar_height.max(26) as i32
+            } else {
+                0
+            };
+            let size = win.geometry().size;
+            let w = size.w.max(160);
+            let max_x = (area.loc.x + area.size.w - w.min(area.size.w)).max(area.loc.x);
+            let min_y = area.loc.y + tb_h;
+            let max_y = (area.loc.y + area.size.h - 48).max(min_y);
+            let new_loc = Point::from((
+                loc.x.clamp(area.loc.x, max_x),
+                loc.y.clamp(min_y, max_y),
+            ));
+            if new_loc != loc {
+                self.space.map_element(win.clone(), new_loc, true);
+            }
+            self.sync_window_preferred_scale(&win, &target_out);
+        }
+        self.notify_shell("windows_changed");
+    }
+
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
         if let Some(ref lock) = self.session_lock {
             if let Some(out) = self.output_at(pos) {
@@ -838,19 +1074,37 @@ impl VexelState {
             }
             return None;
         }
+        if self.alt_tab.is_some() {
+            return None;
+        }
         if let Some(hit) = self.layer_surface_under(pos, &[Layer::Overlay, Layer::Top]) {
             return Some(hit);
         }
 
+        let pt = Point::from((pos.x.round() as i32, pos.y.round() as i32));
         for window in self.space.elements().rev() {
             if !self.window_is_visible(window) {
                 continue;
             }
             if let Some(location) = self.space.element_location(window) {
+                // `window.render_elements` draws at `location - window.geometry().loc` so CSD
+                // shadow margins (`xdg_surface.set_window_geometry`) align with `location`.
+                // Pointer hit-testing must apply the exact same `render_location` offset!
+                let render_location = location - window.geometry().loc;
                 if let Some((s, p)) =
-                    window.surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                    window.surface_under(pos - render_location.to_f64(), WindowSurfaceType::ALL)
                 {
-                    return Some((s, (p + location).to_f64()));
+                    return Some((s, (p + render_location).to_f64()));
+                }
+                if self.window_has_ssd(window) {
+                    let geo = window.geometry();
+                    if geo.size.w > 0 && geo.size.h > 0 {
+                        let layout =
+                            crate::decorations::compute_titlebar_layout(location, geo.size, &self.theme);
+                        if layout.outer.contains(pt) {
+                            return None;
+                        }
+                    }
                 }
             }
         }
@@ -948,6 +1202,7 @@ impl VexelState {
             self.refresh_toplevel_activation();
             self.notify_shell("windows_changed");
         }
+        self.notify_shell(&format!("osd desktop {}/{}", self.active_desktop, self.desktop_count));
         self.mark_dirty();
     }
 
@@ -989,6 +1244,223 @@ impl VexelState {
         self.notify_shell("windows_changed");
     }
 
+    pub fn move_window_to_desktop_delta(&mut self, window: &Window, delta: i8) {
+        let count = self.desktop_count.clamp(1, 9) as i16;
+        let cur = self.window_desktop(window) as i16;
+        let next = ((cur - 1 + delta as i16).rem_euclid(count) + 1) as u8;
+        self.move_window_to_desktop(window, next);
+    }
+
+    pub fn move_window_to_monitor(&mut self, window: &Window, delta: i8) {
+        if self.outputs.len() <= 1 {
+            return;
+        }
+        let cur_out = self.output_for_window(window);
+        let cur_idx = cur_out
+            .as_ref()
+            .and_then(|co| self.outputs.iter().position(|o| o == co))
+            .unwrap_or(0);
+        let n = self.outputs.len() as i32;
+        let next_idx = (cur_idx as i32 + delta as i32).rem_euclid(n) as usize;
+        if next_idx == cur_idx {
+            return;
+        }
+        let target_out = self.outputs[next_idx].clone();
+        self.sync_window_preferred_scale(window, &target_out);
+        if let Some(zone) = self.window_snap(window) {
+            self.snap_window_on_output(window, Some(&target_out), zone);
+        } else {
+            let old_area = self.usable_work_area_for(cur_out.as_ref());
+            let new_area = self.usable_work_area_for(Some(&target_out));
+            let loc = self.space.element_location(window).unwrap_or(old_area.loc);
+            let tb_h = if self.window_has_ssd(window) {
+                self.theme.geometry.titlebar_height.max(26) as i32
+            } else {
+                0
+            };
+            let rel_x = (loc.x - old_area.loc.x).max(0);
+            let rel_y = (loc.y - old_area.loc.y).max(tb_h);
+            let size = window.geometry().size;
+            let nx = (new_area.loc.x + rel_x)
+                .min((new_area.loc.x + new_area.size.w - size.w.max(160)).max(new_area.loc.x));
+            let ny = (new_area.loc.y + rel_y)
+                .clamp(new_area.loc.y + tb_h, (new_area.loc.y + new_area.size.h - 48).max(new_area.loc.y + tb_h));
+            self.space.map_element(window.clone(), Point::from((nx, ny)), true);
+        }
+        self.notify_shell("windows_changed");
+        self.mark_dirty();
+    }
+
+    pub fn unmaximize_or_minimize_window(&mut self, window: &Window) {
+        match self.window_snap(window) {
+            Some(SnapZone::Maximize) => {
+                self.snap_window(window, SnapZone::Maximize);
+            }
+            Some(SnapZone::TopLeft) => {
+                self.snap_window(window, SnapZone::Left);
+            }
+            Some(SnapZone::TopRight) => {
+                self.snap_window(window, SnapZone::Right);
+            }
+            Some(SnapZone::Left) => {
+                self.snap_window(window, SnapZone::BottomLeft);
+            }
+            Some(SnapZone::Right) => {
+                self.snap_window(window, SnapZone::BottomRight);
+            }
+            Some(SnapZone::BottomLeft | SnapZone::BottomRight) => {
+                let out = self.output_for_window(window);
+                let area = self.usable_work_area_for(out.as_ref());
+                let tb_h = if self.window_has_ssd(window) {
+                    self.theme.geometry.titlebar_height.max(26) as i32
+                } else {
+                    0
+                };
+                if let Some(key) = Self::window_key(window) {
+                    let restore = self
+                        .window_meta
+                        .get_mut(&key)
+                        .and_then(|m| {
+                            m.snap = None;
+                            m.saved_geometry.take()
+                        })
+                        .unwrap_or_else(|| {
+                            Rectangle::new(
+                                (area.loc.x + 80, area.loc.y + tb_h + 48).into(),
+                                ((area.size.w * 2) / 3, (area.size.h * 2) / 3).into(),
+                            )
+                        });
+                    if let Some(toplevel) = window.toplevel() {
+                        toplevel.with_pending_state(|s| {
+                            s.states.unset(xdg_toplevel::State::Maximized);
+                            s.size = Some(restore.size);
+                        });
+                        let serial = toplevel.send_configure();
+                        if let Some(meta) = self.window_meta.get_mut(&key) {
+                            meta.pending_location = Some((serial, restore.loc, Instant::now()));
+                        }
+                    }
+                    self.notify_shell("windows_changed");
+                    self.mark_dirty();
+                }
+            }
+            None => {
+                self.minimize_window(window);
+            }
+        }
+    }
+
+    pub fn smart_keyboard_snap(&mut self, window: &Window, requested: SnapZone) {
+        let cur = self.window_snap(window);
+        match (cur, requested) {
+            (Some(SnapZone::Left), SnapZone::Maximize) => {
+                self.snap_window(window, SnapZone::TopLeft);
+            }
+            (Some(SnapZone::Right), SnapZone::Maximize) => {
+                self.snap_window(window, SnapZone::TopRight);
+            }
+            (Some(SnapZone::BottomLeft), SnapZone::Maximize) => {
+                self.snap_window(window, SnapZone::Left);
+            }
+            (Some(SnapZone::BottomRight), SnapZone::Maximize) => {
+                self.snap_window(window, SnapZone::Right);
+            }
+            (Some(SnapZone::Left), SnapZone::Left) if self.outputs.len() > 1 => {
+                self.move_window_to_monitor(window, -1);
+                let out = self.output_for_window(window);
+                self.snap_window_on_output(window, out.as_ref(), SnapZone::Right);
+            }
+            (Some(SnapZone::Right), SnapZone::Right) if self.outputs.len() > 1 => {
+                self.move_window_to_monitor(window, 1);
+                let out = self.output_for_window(window);
+                self.snap_window_on_output(window, out.as_ref(), SnapZone::Left);
+            }
+            _ => {
+                self.snap_window(window, requested);
+            }
+        }
+    }
+
+    pub fn set_window_fullscreen(&mut self, window: &Window, output: Option<&Output>, fullscreen: bool) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        let key = Self::surface_key(toplevel.wl_surface());
+        let out = output
+            .cloned()
+            .or_else(|| self.output_for_window(window))
+            .or_else(|| self.primary_output());
+        let out_geo = self.output_geometry_or_default(out.as_ref());
+
+        if fullscreen {
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                if meta.fullscreen_saved_ssd.is_some() {
+                    return;
+                }
+                if meta.saved_geometry.is_none() {
+                    if let Some(loc) = self.space.element_location(window) {
+                        meta.saved_geometry = Some(Rectangle::new(loc, window.geometry().size));
+                    }
+                }
+                meta.fullscreen_saved_ssd = Some(meta.ssd);
+                meta.ssd = false;
+                meta.snap = Some(SnapZone::Maximize);
+            }
+            toplevel.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Fullscreen);
+                state.size = Some(out_geo.size);
+            });
+            let serial = toplevel.send_configure();
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                meta.pending_location = Some((serial, out_geo.loc, Instant::now()));
+            }
+        } else {
+            let restore = self.window_meta.get_mut(&key).and_then(|meta| {
+                if let Some(prev_ssd) = meta.fullscreen_saved_ssd.take() {
+                    meta.ssd = prev_ssd;
+                }
+                meta.snap = None;
+                meta.saved_geometry.take()
+            });
+            let area = self.usable_work_area_for(out.as_ref());
+            let tb_h = if self.window_has_ssd(window) {
+                self.theme.geometry.titlebar_height.max(26) as i32
+            } else {
+                0
+            };
+            let restore = restore.unwrap_or_else(|| {
+                Rectangle::new(
+                    (area.loc.x + 80, area.loc.y + tb_h + 48).into(),
+                    ((area.size.w * 2) / 3, (area.size.h * 2) / 3).into(),
+                )
+            });
+            toplevel.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+                state.states.unset(xdg_toplevel::State::Maximized);
+                state.size = Some(restore.size);
+            });
+            let serial = toplevel.send_configure();
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                meta.pending_location = Some((serial, restore.loc, Instant::now()));
+            }
+        }
+        self.notify_shell("windows_changed");
+        self.mark_dirty();
+    }
+
+    pub fn lower_window(&mut self, window: &Window) {
+        let others: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| *w != window)
+            .cloned()
+            .collect();
+        for w in others {
+            self.space.raise_element(&w, false);
+        }
+        self.mark_dirty();
+    }
+
     pub fn toggle_window_sticky(&mut self, window: &Window) {
         let Some(key) = Self::window_key(window) else {
             return;
@@ -1011,12 +1483,18 @@ impl VexelState {
     }
 
     /// Returns `(divider_x, area_y, area_h, left_window, right_window)` if `output` currently
-    /// has a visible Left+Right 50/50 snap pair on the active desktop.
+    /// has a visible, unoccluded Left+Right (or quadrant) snap pair on the active desktop.
     pub fn snap_group_on_output(
         &self,
         output: &Output,
     ) -> Option<(i32, i32, i32, Window, Window)> {
         let out_name = output.name();
+        let area = self.usable_work_area_for(Some(output));
+        let ratio = self.snap_split_ratio_for(Some(output));
+        let split_w = ((area.size.w as f32) * ratio).round() as i32;
+        let div_x = area.loc.x + split_w;
+        let seam_rect = Rectangle::new((div_x - 5, area.loc.y).into(), (10, area.size.h).into());
+
         let mut left_win: Option<Window> = None;
         let mut right_win: Option<Window> = None;
         for w in self.space.elements().rev() {
@@ -1027,19 +1505,38 @@ impl VexelState {
                 continue;
             }
             match self.window_snap(w) {
-                Some(SnapZone::Left) if left_win.is_none() => left_win = Some(w.clone()),
-                Some(SnapZone::Right) if right_win.is_none() => right_win = Some(w.clone()),
-                _ => {}
+                Some(SnapZone::Left | SnapZone::TopLeft | SnapZone::BottomLeft)
+                    if left_win.is_none() =>
+                {
+                    left_win = Some(w.clone());
+                }
+                Some(SnapZone::Right | SnapZone::TopRight | SnapZone::BottomRight)
+                    if right_win.is_none() =>
+                {
+                    right_win = Some(w.clone());
+                }
+                _ => {
+                    if left_win.is_none() || right_win.is_none() {
+                        if let Some(loc) = self.space.element_location(w) {
+                            let geo = w.geometry();
+                            let outer = if self.window_has_ssd(w) {
+                                crate::decorations::compute_titlebar_layout(loc, geo.size, &self.theme).outer
+                            } else {
+                                Rectangle::new(loc, geo.size)
+                            };
+                            if outer.overlaps(seam_rect) {
+                                return None;
+                            }
+                        }
+                    }
+                }
             }
             if left_win.is_some() && right_win.is_some() {
                 break;
             }
         }
         let (lw, rw) = (left_win?, right_win?);
-        let area = self.usable_work_area_for(Some(output));
-        let ratio = self.snap_split_ratio_for(Some(output));
-        let split_w = ((area.size.w as f32) * ratio).round() as i32;
-        Some((area.loc.x + split_w, area.loc.y, area.size.h, lw, rw))
+        Some((div_x, area.loc.y, area.size.h, lw, rw))
     }
 
     pub fn set_snap_split_ratio(&mut self, output_name: &str, ratio: f32) {
@@ -1103,6 +1600,23 @@ impl VexelState {
             .cloned()
     }
 
+    pub fn focus_window_no_raise(&mut self, window: &Window, serial: Serial) {
+        if let Some(key) = Self::window_key(window) {
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                let wid = meta.id;
+                self.window_mru.retain(|&id| id != wid);
+                self.window_mru.insert(0, wid);
+            }
+        }
+        if let Some(toplevel) = window.toplevel() {
+            if let Some(kb) = self.seat.get_keyboard() {
+                kb.set_focus(self, Some(toplevel.wl_surface().clone()), serial);
+            }
+        }
+        self.refresh_toplevel_activation();
+        self.notify_shell("windows_changed");
+    }
+
     pub fn focus_window(&mut self, window: &Window, serial: Serial) {
         if let Some(key) = Self::window_key(window) {
             let mut target_desktop = None;
@@ -1116,7 +1630,12 @@ impl VexelState {
                 self.window_mru.insert(0, wid);
             }
             if let Some(d) = target_desktop {
+                let dir = if d > self.active_desktop { 1i8 } else { -1i8 };
                 self.active_desktop = d;
+                self.snap_preview = None;
+                if self.theme.effects.animation_ms > 0 {
+                    self.desktop_slide_anim = Some((Instant::now(), dir));
+                }
             }
         }
         self.space.raise_element(window, true);
@@ -1170,6 +1689,7 @@ impl VexelState {
                 app_id: w.app_id,
                 minimized: w.minimized,
                 output: w.output,
+                desktop: w.desktop,
             })
             .collect();
 
@@ -1260,9 +1780,9 @@ impl VexelState {
             Some(SnapZone::TopLeft)
         } else if (lx >= w - edge && ly <= corner) || (ly <= edge && lx >= w - corner) {
             Some(SnapZone::TopRight)
-        } else if lx <= edge && ly >= h - corner {
+        } else if (lx <= edge && ly >= h - corner) || (ly >= h - edge && lx <= corner) {
             Some(SnapZone::BottomLeft)
-        } else if lx >= w - edge && ly >= h - corner {
+        } else if (lx >= w - edge && ly >= h - corner) || (ly >= h - edge && lx >= w - corner) {
             Some(SnapZone::BottomRight)
         } else if ly <= edge {
             Some(SnapZone::Maximize)
@@ -1321,7 +1841,7 @@ impl VexelState {
         let Some(toplevel) = window.toplevel() else {
             return;
         };
-        let key = toplevel.wl_surface().id().protocol_id();
+        let key = Self::surface_key(toplevel.wl_surface());
         let outer = self.snap_zone_outer_rect_for(output, zone);
         let has_ssd = self.window_has_ssd(window);
         let tb_h = if has_ssd {
@@ -1329,7 +1849,11 @@ impl VexelState {
         } else {
             0
         };
-        let bw = self.theme.geometry.border_width.max(1) as i32;
+        let bw = if has_ssd {
+            self.theme.geometry.border_width.max(1) as i32
+        } else {
+            0
+        };
 
         let target_loc = Point::from((outer.loc.x + bw, outer.loc.y + tb_h + bw));
         let target_size = Size::from((
@@ -1343,13 +1867,16 @@ impl VexelState {
             self.next_window_id += 1;
             WindowMeta {
                 id,
-                ssd: true,
+                ssd: false,
                 snap: None,
                 saved_geometry: None,
                 minimized: false,
                 desktop: self.active_desktop,
                 sticky: false,
                 rules_applied: false,
+                initial_clamped: false,
+                pending_center: false,
+                fullscreen_saved_ssd: None,
                 pending_location: None,
                 last_acked_serial: None,
             }
@@ -1408,18 +1935,21 @@ impl VexelState {
         &mut self,
         window: &Window,
         pointer_loc: Point<f64, Logical>,
+        from_titlebar: bool,
     ) -> Point<i32, Logical> {
         let Some(toplevel) = window.toplevel() else {
             return self.space.element_location(window).unwrap_or_default();
         };
-        let key = toplevel.wl_surface().id().protocol_id();
+        let key = Self::surface_key(toplevel.wl_surface());
         let tb_h = if self.window_has_ssd(window) {
             self.theme.geometry.titlebar_height.max(26) as i32
         } else {
             0
         };
+        let old_loc = self.space.element_location(window).unwrap_or_default();
+        let old_size = window.geometry().size;
         let out = self.output_at(pointer_loc);
-        let out_top = self.output_geometry_or_default(out.as_ref()).loc.y;
+        let area = self.usable_work_area_for(out.as_ref());
 
         let saved = self.window_meta.get_mut(&key).and_then(|meta| {
             meta.pending_location = None;
@@ -1437,8 +1967,31 @@ impl VexelState {
                 .filter(|s| s.w >= 200 && s.h >= 120)
                 .unwrap_or_else(|| Size::from((720, 460)));
 
-            let new_x = pointer_loc.x.round() as i32 - restore_size.w / 2;
-            let new_y = (pointer_loc.y.round() as i32 + tb_h / 2).max(out_top + tb_h + 2);
+            let ratio_x = if old_size.w > 0 {
+                ((pointer_loc.x - old_loc.x as f64) / old_size.w as f64).clamp(0.05, 0.95)
+            } else {
+                0.5
+            };
+            let grab_off_x = (restore_size.w as f64 * ratio_x)
+                .round()
+                .clamp(24.0, (restore_size.w - 24).max(24) as f64) as i32;
+            let new_x = (pointer_loc.x.round() as i32 - grab_off_x)
+                .clamp(area.loc.x - restore_size.w + 80, area.loc.x + area.size.w - 80);
+
+            let new_y = if from_titlebar {
+                (pointer_loc.y.round() as i32 + tb_h / 2).max(area.loc.y + tb_h + 2)
+            } else {
+                let ratio_y = if old_size.h > 0 {
+                    ((pointer_loc.y - old_loc.y as f64) / old_size.h as f64).clamp(0.05, 0.90)
+                } else {
+                    0.2
+                };
+                let grab_off_y = (restore_size.h as f64 * ratio_y).round() as i32;
+                (pointer_loc.y.round() as i32 - grab_off_y).clamp(
+                    area.loc.y + tb_h + 2,
+                    (area.loc.y + area.size.h - 40).max(area.loc.y + tb_h + 2),
+                )
+            };
             let new_loc = Point::from((new_x, new_y));
 
             toplevel.with_pending_state(|state| {
@@ -1542,6 +2095,28 @@ impl VexelState {
         } else {
             cmd.env_remove("DISPLAY");
         }
+        // Ensure Nix user profile bin directories are on PATH even when the very first
+        // package was installed via `vexel-store` after session login.
+        if let Ok(home) = std::env::var("HOME") {
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            let mut extra: Vec<String> = Vec::new();
+            for rel in [".nix-profile/bin", ".local/state/nix/profiles/profile/bin"] {
+                let p = PathBuf::from(&home).join(rel);
+                if p.is_dir() {
+                    let s = p.to_string_lossy().into_owned();
+                    if !cur_path.split(':').any(|part| part == s) {
+                        extra.push(s);
+                    }
+                }
+            }
+            if !extra.is_empty() {
+                if cur_path.is_empty() {
+                    cmd.env("PATH", extra.join(":"));
+                } else {
+                    cmd.env("PATH", format!("{}:{cur_path}", extra.join(":")));
+                }
+            }
+        }
     }
 
     fn spawn_shell_process(&mut self, override_bin: Option<&str>) -> Result<String, String> {
@@ -1576,6 +2151,8 @@ impl VexelState {
         if self.apply_host_theme_sync {
             self.bootstrap_session_daemons();
         }
+        // Sync GTK/Qt/xdg-desktop-portal color-scheme AFTER session env is exported to systemd/D-Bus
+        self.spawn_theme_sync();
         if !self.auto_spawn_shell {
             return;
         }
@@ -1616,12 +2193,15 @@ impl VexelState {
         }
 
         // 2. Export Wayland (+ XWayland) session variables to systemd/D-Bus for xdg-desktop-portal
+        //    synchronously so portal-backed apps (Zed, Firefox, GTK4) see WAYLAND_DISPLAY,
+        //    XDG_CURRENT_DESKTOP, and XDG_DATA_DIRS immediately at session start.
         let mut dbus_args = vec![
             "--systemd",
             "WAYLAND_DISPLAY",
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_TYPE",
             "VEXEL_SESSION_BACKEND",
+            "XDG_DATA_DIRS",
         ];
         if self.xwayland_display.is_some() {
             dbus_args.push("DISPLAY");
@@ -1629,7 +2209,7 @@ impl VexelState {
         let mut dbus_cmd = Command::new("dbus-update-activation-environment");
         dbus_cmd.args(&dbus_args);
         self.apply_session_env(&mut dbus_cmd);
-        let _ = dbus_cmd.spawn();
+        let _ = dbus_cmd.status();
 
         // 3. Auto-start native PolicyKit agent (dev_bin_dir -> sibling -> PATH)
         let polkit_bin = self.resolve_first_party_bin("vexel-polkit");
@@ -1641,14 +2221,7 @@ impl VexelState {
     }
 
     pub fn notify_shell(&self, cmd: &str) {
-        let sock = vexel_protocol::ipc::default_shell_socket_path();
-        if let Ok(mut stream) = UnixStream::connect(&sock) {
-            let _ = stream.set_nonblocking(true);
-            let _ = writeln!(stream, "{cmd}");
-            let _ = stream.flush();
-        } else {
-            warn!(socket = %sock.display(), cmd, "could not notify vexel-shell");
-        }
+        let _ = self.shell_notify_tx.try_send(cmd.to_string());
     }
 
     pub fn spawn_command(&self, cmd: &str) {
@@ -1692,9 +2265,7 @@ impl VexelState {
         let path = self.themes_dir.join(filename);
         let mut theme = Theme::from_file(&path)
             .map_err(|e| format!("failed to load theme from {}: {e}", path.display()))?;
-        if let Some(scale) = self.config.ui_scale {
-            theme.typography.ui_scale = scale;
-        }
+        self.config.apply_to_theme(&mut theme);
         let display_name = theme.meta.name.clone();
         self.theme = theme;
         self.title_cache.clear();
@@ -1704,22 +2275,13 @@ impl VexelState {
         Ok(display_name)
     }
 
-    /// Runs GTK/Qt/Portal theme sync on a detached background thread so theme switches stay instant.
+    /// Queues GTK/Qt/Portal theme sync on the serialized background worker so theme switches stay instant.
     pub fn spawn_theme_sync(&self) {
-        let theme = self.theme.clone();
-        let apply_host = self.apply_host_theme_sync;
-        let _ = std::thread::Builder::new()
-            .name("vexel-theme-sync".into())
-            .spawn(move || match vexel_protocol::sync_theme_to_system(&theme, apply_host) {
-                Ok(report) => info!(
-                    theme = %report.theme_id,
-                    host_applied = report.host_applied,
-                    portal_synced = report.portal_synced,
-                    files = report.written_files.len(),
-                    "synced VEXEL theme tokens"
-                ),
-                Err(err) => warn!(error = %err, "theme sync failed"),
-            });
+        let _ = self.theme_sync_tx.try_send((
+            self.theme.clone(),
+            self.config.color_scheme,
+            self.apply_host_theme_sync,
+        ));
     }
 
     pub fn apply_pointer_config_to_device(cfg: &PointerConfig, device: &mut LibinputDevice) {
@@ -1830,6 +2392,7 @@ impl VexelState {
         let info = self.keyboard_layout_info();
         info!(layout = %info.active_short, index = info.active_index, "switched XKB keyboard layout");
         self.notify_shell("layout_changed");
+        self.notify_shell(&format!("osd layout {}", info.active_short));
         self.mark_dirty();
         info
     }
@@ -1871,6 +2434,12 @@ impl VexelState {
     }
 
     pub fn reload_config_and_theme(&mut self) -> Result<(), String> {
+        let prev_theme = self.config.theme.clone();
+        let prev_wallpaper = self.config.wallpaper.clone();
+        let prev_scale = self.config.ui_scale;
+        let prev_output_scales = self.config.output_scales.clone();
+        let prev_input = self.config.input.clone();
+
         // Prefer ~/.config/vexel/vexel.kdl if the user saved one via vexel-settings!
         if let Ok(home) = std::env::var("HOME") {
             let user_cfg = PathBuf::from(home).join(".config/vexel/vexel.kdl");
@@ -1892,19 +2461,28 @@ impl VexelState {
         }
         let theme_id = self.config.theme.clone();
         self.load_theme(&theme_id)?;
-        let scale = self.config.ui_scale.unwrap_or(self.theme.typography.ui_scale);
-        self.apply_output_scale(scale);
-        let overrides: Vec<(String, f32)> = self
-            .config
-            .output_scales
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        for (name, out_scale) in overrides {
-            let _ = self.apply_single_output_scale(&name, out_scale);
+
+        let scale_changed = self.config.ui_scale != prev_scale
+            || self.config.output_scales != prev_output_scales;
+        if scale_changed {
+            let scale = self.config.ui_scale.unwrap_or(self.theme.typography.ui_scale);
+            self.apply_output_scale(scale);
+            let overrides: Vec<(String, f32)> = self
+                .config
+                .output_scales
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            for (name, out_scale) in overrides {
+                let _ = self.apply_single_output_scale(&name, out_scale);
+            }
         }
-        self.wallpaper_cache.clear();
-        self.blurred_wallpaper_cache.clear();
+
+        if self.config.theme != prev_theme || self.config.wallpaper != prev_wallpaper {
+            self.wallpaper_cache.clear();
+            self.blurred_wallpaper_cache.clear();
+        }
+
         self.desktop_count = self.config.desktops.clamp(1, 9).max(self.active_desktop);
         self.night_light_enabled = self.config.night_light_enabled;
         self.night_light_temp_k = self.config.night_light_temp_k.clamp(2500, 6500);
@@ -1913,7 +2491,9 @@ impl VexelState {
         self.vrr_dirty = true;
         let loc_spec = self.config.locale.as_deref().unwrap_or("auto");
         vexel_i18n::set_locale(loc_spec);
-        self.apply_input_config();
+        if self.config.input != prev_input {
+            self.apply_input_config();
+        }
         self.notify_shell("reload_config");
         self.notify_shell(&format!("locale_changed {}", vexel_i18n::configured_locale()));
         self.mark_dirty();
@@ -1948,7 +2528,7 @@ impl VexelState {
             .filter_map(|win| {
                 let toplevel = win.toplevel()?;
                 let surface = toplevel.wl_surface();
-                let key = surface.id().protocol_id();
+                let key = Self::surface_key(surface);
                 let meta = self.window_meta.get(&key);
                 let (title, app_id) = Self::window_title_and_app_id(win);
                 let minimized = meta.map(|m| m.minimized).unwrap_or(false);
@@ -1957,8 +2537,15 @@ impl VexelState {
                     .map(|o| o.name())
                     .unwrap_or_else(|| "winit-0".to_string());
 
+                let loc = self.space.element_location(win).unwrap_or_default();
+                let geo = win.geometry();
+                let tb_h = if self.window_has_ssd(win) {
+                    self.theme.geometry.titlebar_height.max(26) as i32
+                } else {
+                    0
+                };
                 Some(WindowInfo {
-                    id: meta.map(|m| m.id).unwrap_or(key as u64),
+                    id: meta.map(|m| m.id).unwrap_or_else(|| key.protocol_id() as u64),
                     app_id,
                     title,
                     output: output_name,
@@ -1967,6 +2554,10 @@ impl VexelState {
                     minimized,
                     sticky: meta.map(|m| m.sticky).unwrap_or(false),
                     snap: meta.and_then(|m| m.snap),
+                    x: loc.x,
+                    y: (loc.y - tb_h).max(0),
+                    width: geo.size.w.max(0),
+                    height: (geo.size.h + tb_h).max(0),
                 })
             })
             .collect();
@@ -2002,7 +2593,7 @@ impl VexelState {
             ),
             IpcMethod::GetStats => {
                 let stats = SystemStats {
-                    wm_pss_kib: read_self_pss_kib(),
+                    wm_pss_kib: self.wm_pss_kib.load(Ordering::Relaxed),
                     active_theme: self.theme.meta.id.clone(),
                     ui_scale: self.theme.typography.ui_scale,
                     window_count: self.space.elements().count(),
@@ -2256,21 +2847,28 @@ impl VexelState {
     }
 
     pub fn register_new_window(&mut self, surface: ToplevelSurface) {
-        let key = surface.wl_surface().id().protocol_id();
+        let key = Self::surface_key(surface.wl_surface());
         let id = self.next_window_id;
         self.next_window_id += 1;
 
+        // Per the Wayland xdg-shell / xdg-decoration spec, clients that do NOT bind
+        // `zxdg_toplevel_decoration_v1` (e.g. Firefox, GTK3/GTK4/libadwaita, Chromium CSD)
+        // draw their own Client-Side Decorations. Clients that support SSD bind
+        // `xdg-decoration` and get `ssd = true` via `XdgDecorationHandler::new_decoration`.
         self.window_meta.insert(
             key,
             WindowMeta {
                 id,
-                ssd: true,
+                ssd: false,
                 snap: None,
                 saved_geometry: None,
                 minimized: false,
                 desktop: self.active_desktop,
                 sticky: false,
                 rules_applied: false,
+                initial_clamped: false,
+                pending_center: false,
+                fullscreen_saved_ssd: None,
                 pending_location: None,
                 last_acked_serial: None,
             },
@@ -2279,10 +2877,11 @@ impl VexelState {
         let target_out = self.active_output();
         let area = self.usable_work_area_for(target_out.as_ref());
         let tb_h = self.theme.geometry.titlebar_height.max(26) as i32;
-        let scale_f64 = self.output_scale_f64();
-        with_states(surface.wl_surface(), |states| {
-            with_fractional_scale(states, |fs| fs.set_preferred_scale(scale_f64));
-        });
+        let scale_f64 = target_out
+            .as_ref()
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or_else(|| self.output_scale_f64());
+        Self::set_surface_tree_preferred_scale(surface.wl_surface(), scale_f64);
         let window = Window::new_wayland_window(surface);
         let offset = (self.cascade_step % 8) * 34;
         self.cascade_step += 1;
@@ -2360,16 +2959,22 @@ impl VexelState {
             }
             if rule.center == Some(true) {
                 let geo = window.geometry().size;
-                let w = rule.width.unwrap_or(geo.w.max(640));
-                let h = rule.height.unwrap_or(geo.h.max(420));
-                let tb_h = if self.window_has_ssd(window) {
-                    self.theme.geometry.titlebar_height.max(26) as i32
+                if geo.w <= 0 || geo.h <= 0 {
+                    if let Some(meta) = self.window_meta.get_mut(&key) {
+                        meta.pending_center = true;
+                    }
                 } else {
-                    0
-                };
-                let cx = area.loc.x + ((area.size.w - w) / 2).max(0);
-                let cy = area.loc.y + tb_h + ((area.size.h - h - tb_h) / 2).max(0);
-                self.space.map_element(window.clone(), Point::from((cx, cy)), true);
+                    let w = rule.width.unwrap_or(geo.w);
+                    let h = rule.height.unwrap_or(geo.h);
+                    let tb_h = if self.window_has_ssd(window) {
+                        self.theme.geometry.titlebar_height.max(26) as i32
+                    } else {
+                        0
+                    };
+                    let cx = area.loc.x + ((area.size.w - w) / 2).max(0);
+                    let cy = area.loc.y + tb_h + ((area.size.h - h - tb_h) / 2).max(0);
+                    self.space.map_element(window.clone(), Point::from((cx, cy)), true);
+                }
             }
             if let Some(zone) = rule.snap {
                 if rule.floating != Some(true) {
@@ -2407,8 +3012,64 @@ impl VexelState {
                 let _guard = states.cached_state.get::<SurfaceCachedState>();
             });
 
+            // On first real non-zero geometry commit: center transient dialogs over parent,
+            // fulfill deferred `center=true` rules, and clamp floating windows into work area.
+            let key = Self::surface_key(surface);
+            let geo_size = window.geometry().size;
+            if geo_size.w > 0 && geo_size.h > 0 {
+                let (needs_clamp, wants_center, is_snapped) = self
+                    .window_meta
+                    .get(&key)
+                    .map(|m| (!m.initial_clamped, m.pending_center, m.snap.is_some()))
+                    .unwrap_or((false, false, false));
+                if needs_clamp && !is_snapped {
+                    if let Some(meta) = self.window_meta.get_mut(&key) {
+                        meta.initial_clamped = true;
+                        meta.pending_center = false;
+                    }
+                    let out = self.output_for_window(&window).or_else(|| self.active_output());
+                    let area = self.usable_work_area_for(out.as_ref());
+                    let tb_h = if self.window_has_ssd(&window) {
+                        self.theme.geometry.titlebar_height.max(26) as i32
+                    } else {
+                        0
+                    };
+
+                    let parent_wl = with_states(surface, |states| {
+                        states
+                            .data_map
+                            .get::<XdgToplevelSurfaceData>()
+                            .and_then(|d| d.lock().unwrap().parent.clone())
+                    });
+                    let mut target = self.space.element_location(&window).unwrap_or(area.loc);
+                    if let Some(pwl) = parent_wl {
+                        if let Some(parent_win) = self
+                            .space
+                            .elements()
+                            .find(|w| w.toplevel().map(|t| t.wl_surface() == &pwl).unwrap_or(false))
+                            .cloned()
+                        {
+                            if let Some(ploc) = self.space.element_location(&parent_win) {
+                                let psize = parent_win.geometry().size;
+                                target.x = ploc.x + (psize.w - geo_size.w) / 2;
+                                target.y = ploc.y + (psize.h - geo_size.h) / 2;
+                            }
+                        }
+                    } else if wants_center {
+                        target.x = area.loc.x + (area.size.w - geo_size.w) / 2;
+                        target.y = area.loc.y + tb_h + (area.size.h - geo_size.h - tb_h) / 2;
+                    }
+
+                    let max_x = (area.loc.x + area.size.w - geo_size.w).max(area.loc.x);
+                    let min_y = area.loc.y + tb_h;
+                    let max_y = (area.loc.y + area.size.h - geo_size.h).max(min_y);
+                    target.x = target.x.clamp(area.loc.x, max_x);
+                    target.y = target.y.clamp(min_y, max_y);
+                    self.space.map_element(window.clone(), target, true);
+                }
+            }
+
             // Atomically apply deferred snap/maximize move on the exact commit matching configure!
-            let key = surface.id().protocol_id();
             let apply_loc = self.window_meta.get_mut(&key).and_then(|meta| {
                 let (want_serial, loc, queued_at) = meta.pending_location?;
                 let acked = meta

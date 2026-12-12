@@ -1,5 +1,7 @@
+use std::time::{Duration, Instant};
+
 use vexel_protocol::{Appearance, Theme, WindowInfo};
-use vexel_ui::{Canvas, Color, IconLoader, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{Canvas, Color, IconLoader, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle};
 
 use crate::apps::{find_app_for_id, fuzzy_score, DesktopApp};
 use crate::calc::evaluate_math;
@@ -38,11 +40,13 @@ pub struct OverlayItem {
 
 pub struct OverlayState {
     pub kind: OverlayKind,
-    pub query: String,
+    pub input: TextInput,
     pub selected: usize,
+    pub scroll_offset: usize,
     pub items: Vec<OverlayItem>,
     pub right_items: Vec<(String, String, OverlayAction)>,
     pub power_items: Vec<(String, &'static str, bool)>,
+    pub confirm_power: Option<(&'static str, Instant)>,
     pub hit_items: Vec<(HitRect, usize)>,
     pub hit_right: Vec<(HitRect, usize)>,
     pub hit_power: Vec<(HitRect, usize)>,
@@ -65,7 +69,7 @@ impl OverlayState {
             (vexel_i18n::t("shell.overlay.settings"), "Super+I".into(), OverlayAction::Spawn("vexel-settings".into())),
             (vexel_i18n::t("shell.overlay.lock_screen"), "Super+L".into(), OverlayAction::Spawn("vexel-lock".into())),
             (vexel_i18n::t("shell.overlay.reload_config"), "KDL".into(), OverlayAction::Reload),
-            (vexel_i18n::t("shell.overlay.quick_launcher"), "Alt+Sp".into(), OverlayAction::OpenLauncher),
+            (vexel_i18n::t("shell.overlay.quick_launcher"), "Sup+Sp".into(), OverlayAction::OpenLauncher),
         ];
 
         let power_items = vec![
@@ -78,11 +82,13 @@ impl OverlayState {
 
         let mut st = Self {
             kind,
-            query: String::new(),
+            input: TextInput::new(),
             selected: 0,
+            scroll_offset: 0,
             items: Vec::new(),
             right_items,
             power_items,
+            confirm_power: None,
             hit_items: Vec::new(),
             hit_right: Vec::new(),
             hit_power: Vec::new(),
@@ -94,15 +100,66 @@ impl OverlayState {
         st
     }
 
-    pub fn logical_size(&self) -> (u32, u32) {
+    pub fn visible_rows(&self) -> usize {
         match self.kind {
-            OverlayKind::Launcher => (580, 390),
-            OverlayKind::StartMenu => (468, 412),
+            OverlayKind::Launcher => 7,
+            OverlayKind::StartMenu => 8,
         }
     }
 
+    pub fn ensure_selected_visible(&mut self) {
+        let vis = self.visible_rows();
+        if self.items.len() <= vis {
+            self.scroll_offset = 0;
+            return;
+        }
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
+        } else if self.selected >= self.scroll_offset + vis {
+            self.scroll_offset = self.selected + 1 - vis;
+        }
+        let max_off = self.items.len().saturating_sub(vis);
+        self.scroll_offset = self.scroll_offset.min(max_off);
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        let vis = self.visible_rows();
+        let max_off = self.items.len().saturating_sub(vis);
+        if max_off == 0 {
+            self.scroll_offset = 0;
+            return;
+        }
+        self.scroll_offset = (self.scroll_offset as isize + delta).clamp(0, max_off as isize) as usize;
+    }
+
+    /// Two-click safety check for destructive power actions (`poweroff`, `reboot`, `logout`).
+    /// Returns `true` if confirmed (or non-destructive), `false` if armed for confirmation.
+    pub fn check_or_arm_power_confirm(&mut self, cmd: &'static str) -> bool {
+        let destructive = matches!(cmd, "poweroff" | "reboot" | "logout");
+        if !destructive {
+            self.confirm_power = None;
+            return true;
+        }
+        if let Some((armed, at)) = self.confirm_power {
+            if armed == cmd && at.elapsed() <= Duration::from_secs(5) {
+                self.confirm_power = None;
+                return true;
+            }
+        }
+        self.confirm_power = Some((cmd, Instant::now()));
+        false
+    }
+
+    pub fn logical_size(&self) -> (u32, u32) {
+        let (w, h) = match self.kind {
+            OverlayKind::Launcher => (580, 390),
+            OverlayKind::StartMenu => (468, 412),
+        };
+        (vexel_ui::scale_logical_u32(w), vexel_ui::scale_logical_u32(h))
+    }
+
     pub fn mode_label(&self) -> &'static str {
-        let q = self.query.trim();
+        let q = self.input.text().trim();
         if q.starts_with('>') {
             "CMD"
         } else if q.starts_with('@') {
@@ -115,7 +172,7 @@ impl OverlayState {
     }
 
     pub fn rebuild_items(&mut self, apps: &[DesktopApp], windows: &[WindowInfo]) {
-        let q = self.query.trim();
+        let q = self.input.text().trim();
         let mut results: Vec<(i32, OverlayItem)> = Vec::new();
 
         let cmd_item = |badge: &str, title: &str, subtitle: &str, tag: &'static str, action: OverlayAction| {
@@ -174,8 +231,10 @@ impl OverlayState {
             if !q.is_empty() {
                 results.sort_by_key(|a| std::cmp::Reverse(a.0));
             }
-            self.items = results.into_iter().take(8).map(|(_, i)| i).collect();
+            self.items = results.into_iter().map(|(_, i)| i).collect();
             self.selected = self.selected.min(self.items.len().saturating_sub(1));
+            self.scroll_offset = 0;
+            self.ensure_selected_visible();
             return;
         }
 
@@ -288,17 +347,21 @@ impl OverlayState {
         if !q.is_empty() {
             results.sort_by_key(|a| std::cmp::Reverse(a.0));
         }
-        self.items = results.into_iter().take(7).map(|(_, i)| i).collect();
+        self.items = results.into_iter().map(|(_, i)| i).collect();
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        self.scroll_offset = 0;
+        self.ensure_selected_visible();
     }
 
     pub fn move_selection(&mut self, delta: isize) {
         if self.items.is_empty() {
             self.selected = 0;
+            self.scroll_offset = 0;
             return;
         }
         let len = self.items.len() as isize;
         self.selected = ((self.selected as isize + delta).rem_euclid(len)) as usize;
+        self.ensure_selected_visible();
     }
 
     pub fn hit_test_item(&self, px: f64, py: f64) -> Option<usize> {
@@ -344,9 +407,10 @@ impl OverlayState {
         self.hit_power.clear();
         self.render_scale = buf_scale;
 
+        let layout_s = vexel_ui::ui_layout_scale(buf_scale);
         match self.kind {
-            OverlayKind::Launcher => self.render_launcher(canvas, text, icons, theme, buf_scale),
-            OverlayKind::StartMenu => self.render_start_menu(canvas, text, icons, theme, buf_scale),
+            OverlayKind::Launcher => self.render_launcher(canvas, text, icons, theme, layout_s),
+            OverlayKind::StartMenu => self.render_start_menu(canvas, text, icons, theme, layout_s),
         }
     }
 
@@ -383,14 +447,55 @@ impl OverlayState {
             accent
         };
 
-        canvas.clear(Color::TRANSPARENT);
-        canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg_draw);
-        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.5 * s).max(2.0), pop_border);
-
-        // Top search bar
         let head_h = (52.0 * s).round() as i32;
-        canvas.fill_rect(2.0, 2.0, (w - 4) as f32, (head_h - 2) as f32, surf_draw);
-        canvas.fill_rect(2.0, head_h as f32, (w - 4) as f32, s.max(1.0), border);
+        let foot_h = (30.0 * s).round() as i32;
+        let foot_y = h - foot_h;
+        let border_w = (1.5 * s).max(2.0);
+        let (fill_inset, fill_r) = if pop_border.a == 255 {
+            let ins = border_w * 0.5;
+            (ins, (radius - ins).max(0.0))
+        } else {
+            (0.0, radius)
+        };
+        let fill_w = (w as f32 - fill_inset * 2.0).max(0.0);
+        let div_x = border_w * 0.5;
+        let div_w = (w as f32 - border_w).max(0.0);
+
+        canvas.clear(Color::TRANSPARENT);
+        canvas.fill_rounded_rect_corners(
+            fill_inset,
+            fill_inset,
+            fill_w,
+            (head_h as f32 - fill_inset).max(0.0),
+            fill_r,
+            fill_r,
+            0.0,
+            0.0,
+            surf_draw,
+        );
+        canvas.fill_rect(
+            fill_inset,
+            head_h as f32,
+            fill_w,
+            (foot_y - head_h).max(0) as f32,
+            bg_draw,
+        );
+        canvas.fill_rounded_rect_corners(
+            fill_inset,
+            foot_y as f32,
+            fill_w,
+            (h as f32 - fill_inset - foot_y as f32).max(0.0),
+            0.0,
+            0.0,
+            fill_r,
+            fill_r,
+            surf_draw,
+        );
+        canvas.fill_rect(div_x, head_h as f32, div_w, s.max(1.0), border);
+        canvas.fill_rect(div_x, foot_y as f32, div_w, s.max(1.0), border);
+        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, border_w, pop_border);
+
+        // Top search bar content
 
         let pad = (14.0 * s).round() as i32;
         text.draw_text(
@@ -435,38 +540,24 @@ impl OverlayState {
 
         let input_x = pad + (24.0 * s).round() as i32;
         let input_w = (pill_x - input_x - pad).max(40);
-        let input_style = TextStyle {
-            font_family: Some(&ui_font),
-            monospace: false,
-            size: 15.0 * s,
-            bold: false,
-            color: if self.query.is_empty() { text_mut } else { text_pri },
-            align: TextAlign::Left,
-        };
         let placeholder = vexel_i18n::t("shell.overlay.launcher_placeholder");
-        let shown_text = if self.query.is_empty() {
-            placeholder.as_str()
-        } else {
-            self.query.as_str()
-        };
-        text.draw_text(canvas, shown_text, input_x, 0, input_w, head_h, input_style);
+        let inp_h = (head_h - (10.0 * s).round() as i32).max((26.0 * s).round() as i32);
+        let inp_y = (head_h - inp_h) / 2;
+        self.input.render(
+            canvas,
+            text,
+            input_x as f32,
+            inp_y as f32,
+            input_w as f32,
+            inp_h as f32,
+            s,
+            theme,
+            &placeholder,
+            14.5 * s,
+            None,
+        );
 
-        // Crisp accent cursor after typed text
-        let cursor_offset = if self.query.is_empty() {
-            0
-        } else {
-            text.measure_width(&self.query, input_style).round() as i32 + (2.0 * s) as i32
-        };
-        let cx = (input_x + cursor_offset).min(pill_x - (10.0 * s) as i32);
-        let cy = (head_h as f32 * 0.25).round();
-        let ch = (head_h as f32 * 0.50).round();
-        canvas.fill_rect(cx as f32, cy, (2.0 * s).max(2.0), ch, accent);
-
-        // Footer bar
-        let foot_h = (30.0 * s).round() as i32;
-        let foot_y = h - foot_h;
-        canvas.fill_rect(2.0, foot_y as f32, (w - 4) as f32, (foot_h - 2) as f32, surface);
-        canvas.fill_rect(2.0, foot_y as f32, (w - 4) as f32, s.max(1.0), border);
+        // Footer bar content
         let footer_txt = vexel_i18n::t("shell.overlay.launcher_footer");
         text.draw_text(
             canvas,
@@ -514,15 +605,25 @@ impl OverlayState {
         }
 
         let badge_s = (26.0 * s).round() as i32;
-        for (idx, item) in self.items.iter().enumerate() {
-            let ry = list_y + (idx as i32) * (row_h + row_gap);
+        let vis = self.visible_rows();
+        let has_sb = self.items.len() > vis;
+        let sb_pad = if has_sb { (10.0 * s).round() as i32 } else { 0 };
+        for (vis_idx, (idx, item)) in self
+            .items
+            .iter()
+            .enumerate()
+            .skip(self.scroll_offset)
+            .take(vis)
+            .enumerate()
+        {
+            let ry = list_y + (vis_idx as i32) * (row_h + row_gap);
             if ry + row_h > foot_y - 2 {
                 break;
             }
             let rect = HitRect {
                 x: row_pad,
                 y: ry,
-                w: w - row_pad * 2,
+                w: w - row_pad * 2 - sb_pad,
                 h: row_h,
             };
             let is_sel = idx == self.selected;
@@ -552,7 +653,7 @@ impl OverlayState {
             let by = rect.y + (rect.h - badge_s) / 2;
             let is_dark = theme.meta.appearance == Appearance::Dark;
             let resolved_icon = if !item.icon_name.is_empty() {
-                icons.load(&item.icon_name, None, is_dark, false, 48, text_pri)
+                icons.load_ref(&item.icon_name, None, is_dark, false, 48, text_pri)
             } else {
                 None
             };
@@ -663,6 +764,19 @@ impl OverlayState {
 
             self.hit_items.push((rect, idx));
         }
+
+        if let Some(sb) = ScrollbarMetrics::compute(
+            (w - (8.0 * s).round() as i32) as f32,
+            list_y as f32,
+            (4.0 * s).max(3.0),
+            list_h as f32,
+            self.items.len(),
+            vis,
+            self.scroll_offset,
+            24.0 * s,
+        ) {
+            sb.render(canvas, false, false, theme);
+        }
     }
 
     fn render_start_menu(
@@ -702,15 +816,56 @@ impl OverlayState {
             border
         };
 
-        canvas.clear(Color::TRANSPARENT);
-        canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg_draw);
-        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, s.max(1.0), pop_border);
-
-        // Search header
         let head_h = (40.0 * s).round() as i32;
+        let foot_h = (36.0 * s).round() as i32;
+        let foot_y = h - foot_h;
         let pad = (10.0 * s).round() as i32;
-        canvas.fill_rect(1.0, 1.0, (w - 2) as f32, (head_h - 1) as f32, surf_draw);
-        canvas.fill_rect(1.0, head_h as f32, (w - 2) as f32, s.max(1.0), border);
+        let border_w = s.max(1.0);
+        let (fill_inset, fill_r) = if pop_border.a == 255 {
+            let ins = border_w * 0.5;
+            (ins, (radius - ins).max(0.0))
+        } else {
+            (0.0, radius)
+        };
+        let fill_w = (w as f32 - fill_inset * 2.0).max(0.0);
+        let div_x = border_w * 0.5;
+        let div_w = (w as f32 - border_w).max(0.0);
+
+        canvas.clear(Color::TRANSPARENT);
+        canvas.fill_rounded_rect_corners(
+            fill_inset,
+            fill_inset,
+            fill_w,
+            (head_h as f32 - fill_inset).max(0.0),
+            fill_r,
+            fill_r,
+            0.0,
+            0.0,
+            surf_draw,
+        );
+        canvas.fill_rect(
+            fill_inset,
+            head_h as f32,
+            fill_w,
+            (foot_y - head_h).max(0) as f32,
+            bg_draw,
+        );
+        canvas.fill_rounded_rect_corners(
+            fill_inset,
+            foot_y as f32,
+            fill_w,
+            (h as f32 - fill_inset - foot_y as f32).max(0.0),
+            0.0,
+            0.0,
+            fill_r,
+            fill_r,
+            surf_draw,
+        );
+        canvas.fill_rect(div_x, head_h as f32, div_w, s.max(1.0), border);
+        canvas.fill_rect(div_x, foot_y as f32, div_w, s.max(1.0), border);
+        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, border_w, pop_border);
+
+        // Search header content
 
         text.draw_text(
             canvas,
@@ -729,33 +884,25 @@ impl OverlayState {
             },
         );
         let start_ph = vexel_i18n::t("shell.overlay.start_placeholder");
-        let shown = if self.query.is_empty() {
-            start_ph.as_str()
-        } else {
-            self.query.as_str()
-        };
-        text.draw_text(
+        let inp_x = pad + (18.0 * s).round() as i32;
+        let inp_w = (w - pad * 2 - (22.0 * s).round() as i32).max(60);
+        let inp_h = (head_h - (10.0 * s).round() as i32).max((24.0 * s).round() as i32);
+        let inp_y = (head_h - inp_h) / 2;
+        self.input.render(
             canvas,
-            shown,
-            pad + (18.0 * s).round() as i32,
-            0,
-            w - pad * 2 - (24.0 * s).round() as i32,
-            head_h,
-            TextStyle {
-                font_family: Some(&ui_font),
-                monospace: false,
-                size: 12.5 * s,
-                bold: false,
-                color: if self.query.is_empty() { text_mut } else { text_pri },
-                align: TextAlign::Left,
-            },
+            text,
+            inp_x as f32,
+            inp_y as f32,
+            inp_w as f32,
+            inp_h as f32,
+            s,
+            theme,
+            &start_ph,
+            12.0 * s,
+            None,
         );
 
         // Footer with clickable Power Bar (Lock / Logout / Suspend / Reboot / Poweroff)
-        let foot_h = (36.0 * s).round() as i32;
-        let foot_y = h - foot_h;
-        canvas.fill_rect(1.0, foot_y as f32, (w - 2) as f32, (foot_h - 1) as f32, surface);
-        canvas.fill_rect(1.0, foot_y as f32, (w - 2) as f32, s.max(1.0), border);
         let err_col = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
         let p_gap = (5.0 * s).round() as i32;
         let p_count = self.power_items.len() as i32;
@@ -763,8 +910,12 @@ impl OverlayState {
         let p_w = (p_avail / p_count.max(1)).max(40);
         let p_h = (foot_h - (10.0 * s).round() as i32).max(18);
         let p_y = foot_y + (foot_h - p_h) / 2;
-        for (p_idx, (label, _cmd, danger)) in self.power_items.iter().enumerate() {
+        for (p_idx, (label, cmd, danger)) in self.power_items.iter().enumerate() {
             let danger = *danger;
+            let armed = self
+                .confirm_power
+                .map(|(c, at)| c == *cmd && at.elapsed() <= Duration::from_secs(5))
+                .unwrap_or(false);
             let rect = HitRect {
                 x: pad + (p_idx as i32) * (p_w + p_gap),
                 y: p_y,
@@ -772,7 +923,9 @@ impl OverlayState {
                 h: p_h,
             };
             let is_hov = self.hovered_power == Some(p_idx);
-            let fill = if is_hov {
+            let fill = if armed {
+                err_col.with_alpha(210)
+            } else if is_hov {
                 if danger {
                     err_col.with_alpha(52)
                 } else {
@@ -789,11 +942,13 @@ impl OverlayState {
                 rect.h as f32,
                 4.0 * s,
                 1.0,
-                if is_hov && danger { err_col } else { border },
+                if armed || (is_hov && danger) { err_col } else { border },
             );
+            let confirm_lbl = format!("{}?", label);
+            let shown_lbl = if armed { confirm_lbl.as_str() } else { label.as_str() };
             text.draw_text(
                 canvas,
-                label,
+                shown_lbl,
                 rect.x,
                 rect.y,
                 rect.w,
@@ -802,8 +957,8 @@ impl OverlayState {
                     font_family: Some(&ui_font),
                     monospace: false,
                     size: 10.2 * s,
-                    bold: is_hov,
-                    color: if danger { err_col } else if is_hov { text_pri } else { text_sec },
+                    bold: is_hov || armed,
+                    color: if armed { Color::WHITE } else if danger { err_col } else if is_hov { text_pri } else { text_sec },
                     align: TextAlign::Center,
                 },
             );
@@ -852,19 +1007,48 @@ impl OverlayState {
             },
         );
 
-        // Left column: Apps
+        // Left column: Apps (scrollable + empty state!)
         let row_h = (36.0 * s).round() as i32;
         let badge_s = (22.0 * s).round() as i32;
         let start_y = body_y + sec_h + (4.0 * s) as i32;
-        for (idx, item) in self.items.iter().enumerate() {
-            let ry = start_y + (idx as i32) * (row_h + (2.0 * s) as i32);
+        if self.items.is_empty() {
+            let empty_txt = vexel_i18n::t("shell.overlay.no_matches");
+            text.draw_text(
+                canvas,
+                &empty_txt,
+                pad,
+                start_y,
+                split_x - pad * 2,
+                (foot_y - start_y).max(40),
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: 11.5 * s,
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Center,
+                },
+            );
+        }
+        let vis = self.visible_rows();
+        let has_sb = self.items.len() > vis;
+        let sb_pad = if has_sb { (8.0 * s).round() as i32 } else { 0 };
+        for (vis_idx, (idx, item)) in self
+            .items
+            .iter()
+            .enumerate()
+            .skip(self.scroll_offset)
+            .take(vis)
+            .enumerate()
+        {
+            let ry = start_y + (vis_idx as i32) * (row_h + (2.0 * s) as i32);
             if ry + row_h > foot_y - 2 {
                 break;
             }
             let rect = HitRect {
                 x: (6.0 * s) as i32,
                 y: ry,
-                w: split_x - (12.0 * s) as i32,
+                w: split_x - (12.0 * s) as i32 - sb_pad,
                 h: row_h,
             };
             if idx == self.selected {
@@ -881,7 +1065,7 @@ impl OverlayState {
             let by = rect.y + (rect.h - badge_s) / 2;
             let is_dark = theme.meta.appearance == Appearance::Dark;
             let resolved_icon = if !item.icon_name.is_empty() {
-                icons.load(&item.icon_name, None, is_dark, false, 48, text_pri)
+                icons.load_ref(&item.icon_name, None, is_dark, false, 48, text_pri)
             } else {
                 None
             };
@@ -938,6 +1122,19 @@ impl OverlayState {
                 },
             );
             self.hit_items.push((rect, idx));
+        }
+
+        if let Some(sb) = ScrollbarMetrics::compute(
+            (split_x - (7.0 * s).round() as i32) as f32,
+            start_y as f32,
+            (4.0 * s).max(3.0),
+            (foot_y - start_y - (6.0 * s).round() as i32).max(24) as f32,
+            self.items.len(),
+            vis,
+            self.scroll_offset,
+            22.0 * s,
+        ) {
+            sb.render(canvas, false, false, theme);
         }
 
         // Right column: Quick Theme / System links
@@ -1030,12 +1227,53 @@ pub fn execute_action(action: OverlayAction, current_query: &mut String) -> Opti
         }
         OverlayAction::OpenLauncher => Some(OverlayKind::Launcher),
         OverlayAction::CalcResult(res) => {
-            *current_query = format!("= {res}");
-            Some(OverlayKind::Launcher)
+            let _ = vexel_ui::write_clipboard_text(&res);
+            *current_query = res;
+            None
         }
         OverlayAction::PowerAction(cmd) => {
             crate::run_power_action(cmd);
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_and_start_menu_keep_outer_corners_cleanly_rounded() {
+        let themes = [
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml"))
+                .expect("parse catppuccin-mocha theme"),
+            Theme::from_toml_str(include_str!("../../../themes/frosted-fluent.toml"))
+                .expect("parse frosted-fluent theme"),
+        ];
+        let mut text = TextEngine::new();
+        let mut icons = IconLoader::new();
+
+        for theme in &themes {
+            for kind in [OverlayKind::Launcher, OverlayKind::StartMenu] {
+                let mut state = OverlayState::new(kind, &[], &[]);
+                let (lw, lh) = state.logical_size();
+                let (pw, ph) = (lw * 2, lh * 2);
+                let mut canvas = Canvas::new(pw, ph).unwrap();
+                state.render(&mut canvas, &mut text, &mut icons, theme, 2.0);
+
+                let data = canvas.as_rgba_bytes();
+                let alpha_at = |x: u32, y: u32| data[((y * pw + x) * 4 + 3) as usize];
+
+                // Outer 3x3 corner pixels must stay completely transparent (no sharp header/footer bleed!)
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        assert_eq!(alpha_at(dx, dy), 0, "{} {kind:?} top-left ({dx},{dy}) leaked", theme.meta.id);
+                        assert_eq!(alpha_at(pw - 1 - dx, dy), 0, "{} {kind:?} top-right ({dx},{dy}) leaked", theme.meta.id);
+                        assert_eq!(alpha_at(dx, ph - 1 - dy), 0, "{} {kind:?} bottom-left ({dx},{dy}) leaked", theme.meta.id);
+                        assert_eq!(alpha_at(pw - 1 - dx, ph - 1 - dy), 0, "{} {kind:?} bottom-right ({dx},{dy}) leaked", theme.meta.id);
+                    }
+                }
+            }
         }
     }
 }

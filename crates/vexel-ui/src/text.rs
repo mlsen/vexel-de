@@ -1,20 +1,112 @@
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as FontStyle, SwashCache, Weight, Wrap};
 
 use crate::canvas::Canvas;
 use crate::color::Color;
 
-const MAX_LABEL_CACHE_ENTRIES: usize = 1536;
+const MAX_LABEL_CACHE_ENTRIES: usize = 2048;
 const MAX_CACHED_TEXT_BYTES: usize = 180;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+trait LabelKey {
+    fn text(&self) -> &str;
+    fn family(&self) -> &str;
+    fn monospace(&self) -> bool;
+    fn size_tenths(&self) -> u32;
+    fn bold(&self) -> bool;
+}
+
+impl PartialEq for dyn LabelKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.size_tenths() == other.size_tenths()
+            && self.bold() == other.bold()
+            && self.monospace() == other.monospace()
+            && self.text() == other.text()
+            && self.family() == other.family()
+    }
+}
+
+impl Eq for dyn LabelKey + '_ {}
+
+impl Hash for dyn LabelKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text().hash(state);
+        self.family().hash(state);
+        self.monospace().hash(state);
+        self.size_tenths().hash(state);
+        self.bold().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TextCacheKey {
     text: String,
     family: String,
     monospace: bool,
     size_tenths: u32,
     bold: bool,
+}
+
+impl LabelKey for TextCacheKey {
+    fn text(&self) -> &str {
+        &self.text
+    }
+    fn family(&self) -> &str {
+        &self.family
+    }
+    fn monospace(&self) -> bool {
+        self.monospace
+    }
+    fn size_tenths(&self) -> u32 {
+        self.size_tenths
+    }
+    fn bold(&self) -> bool {
+        self.bold
+    }
+}
+
+impl Hash for TextCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text.as_str().hash(state);
+        self.family.as_str().hash(state);
+        self.monospace.hash(state);
+        self.size_tenths.hash(state);
+        self.bold.hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn LabelKey + 'a> for TextCacheKey {
+    fn borrow(&self) -> &(dyn LabelKey + 'a) {
+        self
+    }
+}
+
+struct BorrowedLabelKey<'a> {
+    text: &'a str,
+    family: &'a str,
+    monospace: bool,
+    size_tenths: u32,
+    bold: bool,
+}
+
+impl LabelKey for BorrowedLabelKey<'_> {
+    fn text(&self) -> &str {
+        self.text
+    }
+    fn family(&self) -> &str {
+        self.family
+    }
+    fn monospace(&self) -> bool {
+        self.monospace
+    }
+    fn size_tenths(&self) -> u32 {
+        self.size_tenths
+    }
+    fn bold(&self) -> bool {
+        self.bold
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +118,7 @@ struct CachedLabel {
     width: u32,
     height: u32,
     mask: Vec<u8>,
+    last_used: u64,
 }
 
 /// Pre-rasterized single-cell alpha mask for ultra-fast monospace terminal grid rendering.
@@ -72,6 +165,10 @@ pub struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
     label_cache: HashMap<TextCacheKey, CachedLabel>,
+    /// Small cache mapping `(family, desired_weight, italic)` -> resolved `Weight`
+    /// so we never linearly scan the entire font database on every uncached label/glyph.
+    weight_cache: Vec<(String, u16, bool, Weight)>,
+    cache_tick: u64,
 }
 
 impl Default for TextEngine {
@@ -86,6 +183,119 @@ impl TextEngine {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
             label_cache: HashMap::with_capacity(256),
+            weight_cache: Vec::with_capacity(16),
+            cache_tick: 0,
+        }
+    }
+
+    /// Returns `(ui_families, mono_families)` discovered from the system Fontconfig/font DB,
+    /// filtered to clean base families with preferred desktop/coding fonts surfaced first.
+    pub fn list_installed_fonts(&self) -> (Vec<String>, Vec<String>) {
+        let mut ui_set = std::collections::BTreeSet::<String>::new();
+        let mut mono_set = std::collections::BTreeSet::<String>::new();
+
+        let is_clutter_family = |name: &str| -> bool {
+            if name.is_empty() || name.starts_with('.') {
+                return true;
+            }
+            let low = name.to_ascii_lowercase();
+            // Skip emoji/symbol/math/non-Latin regional sub-families
+            for bad in [
+                "emoji", "symbol", "dingbat", "math", "arabic", "hebrew", "thai",
+                "devanagari", "chinese", "japanese", "korean", "cjk", "cyrillic",
+                "braille", "coptic", "gothic", "khmer", "lao", "myanmar", "tibetan",
+                "georgian", "armenian", "ethiopic", "cherokee", "gujarati", "gurmukhi",
+                "kannada", "malayalam", "oriya", "sinhala", "tamil", "telugu", "bengali",
+            ] {
+                if low.contains(bad) {
+                    return true;
+                }
+            }
+            // Skip weight/width/Powerline/NF/Variable sub-family duplicates
+            for suffix in [
+                " extralight", " semilight", " semibold", " light", " thin", " medium",
+                " medm", " extlt", " smbld", " text", " black", " heavy", " hairline",
+                " ultralight", " condensed", " cond", " var", " variable", " nf", " pl", " nl",
+                " narrow", " display", " caption", " subhead", " italic", " bold",
+            ] {
+                if low.ends_with(suffix) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        for face in self.font_system.db().faces() {
+            // Use the primary family name of the face (avoids sub-weight aliases in face.families[1..])
+            let Some((raw_name, _)) = face.families.first() else {
+                continue;
+            };
+            let name = raw_name.trim();
+            if is_clutter_family(name) {
+                continue;
+            }
+            let low = name.to_ascii_lowercase();
+            if face.monospaced
+                || low.contains("mono")
+                || low.contains("code")
+                || low == "hack"
+                || low == "iosevka"
+            {
+                mono_set.insert(name.to_string());
+            } else {
+                ui_set.insert(name.to_string());
+            }
+        }
+        let ui_preferred = [
+            "Inter",
+            "Roboto",
+            "Cantarell",
+            "IBM Plex Sans",
+            "Liberation Sans",
+            "Noto Sans",
+            "Ubuntu",
+            "DejaVu Sans",
+        ];
+        let mono_preferred = [
+            "JetBrains Mono",
+            "Fira Code",
+            "Hack",
+            "Source Code Pro",
+            "Liberation Mono",
+            "IBM Plex Mono",
+            "Cascadia Code",
+            "Cascadia Mono",
+            "Iosevka",
+            "Ubuntu Mono",
+            "DejaVu Sans Mono",
+        ];
+        let sort_preferred = |set: std::collections::BTreeSet<String>, prefs: &[&str]| -> Vec<String> {
+            let mut out = Vec::with_capacity(set.len());
+            for &p in prefs {
+                if set.contains(p) {
+                    out.push(p.to_string());
+                }
+            }
+            for f in set {
+                if !out.iter().any(|x| x == &f) {
+                    out.push(f);
+                }
+            }
+            out
+        };
+        (
+            sort_preferred(ui_set, &ui_preferred),
+            sort_preferred(mono_set, &mono_preferred),
+        )
+    }
+
+    fn borrowed_key<'a>(text: &'a str, family: &'a str, style: &TextStyle<'_>) -> BorrowedLabelKey<'a> {
+        BorrowedLabelKey {
+            text,
+            family,
+            monospace: style.monospace,
+            size_tenths: (style.size.max(8.0) * 10.0).round() as u32,
+            bold: style.bold,
         }
     }
 
@@ -99,16 +309,29 @@ impl TextEngine {
         }
     }
 
+    /// Evicts the least-recently-used half of `label_cache` instead of dropping all entries at once.
+    fn evict_stale_labels(&mut self) {
+        if self.label_cache.len() < MAX_LABEL_CACHE_ENTRIES {
+            return;
+        }
+        let mut ticks: Vec<u64> = self.label_cache.values().map(|v| v.last_used).collect();
+        let mid = ticks.len() / 2;
+        let (_, median, _) = ticks.select_nth_unstable(mid);
+        let cutoff = *median;
+        self.label_cache.retain(|_, v| v.last_used > cutoff);
+    }
+
     fn rasterize_label(&mut self, text: &str, style: &TextStyle<'_>) -> CachedLabel {
         let size = style.size.max(8.0);
         let line_h = (size * 1.32).ceil();
+        let attrs = self.build_attrs(style);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
         buffer.set_size(&mut self.font_system, Some(4096.0), Some(line_h * 2.0));
         buffer.set_text(
             &mut self.font_system,
             text,
-            Self::build_attrs(style),
+            attrs,
             Shaping::Advanced,
         );
         buffer.shape_until_scroll(&mut self.font_system, false);
@@ -123,7 +346,7 @@ impl TextEngine {
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
-        let mut samples: Vec<(i32, i32, u8)> = Vec::new();
+        let mut samples: Vec<(i32, i32, u8)> = Vec::with_capacity(256);
 
         buffer.draw(
             &mut self.font_system,
@@ -148,6 +371,9 @@ impl TextEngine {
             },
         );
 
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        let tick = self.cache_tick;
+
         if samples.is_empty() {
             return CachedLabel {
                 text_w,
@@ -157,6 +383,7 @@ impl TextEngine {
                 width: 0,
                 height: 0,
                 mask: Vec::new(),
+                last_used: tick,
             };
         }
 
@@ -178,20 +405,73 @@ impl TextEngine {
             width,
             height,
             mask,
+            last_used: tick,
         }
     }
 
-    fn build_attrs<'a>(style: &TextStyle<'a>) -> Attrs<'a> {
+    /// Resolves the closest available weight in `font_system` for an explicit family name
+    /// so variable fonts whose default static weight is e.g. 300 (like `FiraCode-VF.ttf`)
+    /// match cleanly instead of silently falling back to the generic monospace/sans font.
+    /// Results are cached per `(family, desired_weight, italic)` for O(1) lookup.
+    fn resolve_weight_for_family(
+        &mut self,
+        family: Option<&str>,
+        desired: Weight,
+        italic: bool,
+    ) -> Weight {
+        let Some(name) = family.filter(|s| !s.is_empty()) else {
+            return desired;
+        };
+        if let Some(&(_, _, _, w)) = self.weight_cache.iter().find(|(f, d, it, _)| {
+            *d == desired.0 && *it == italic && f.eq_ignore_ascii_case(name)
+        }) {
+            return w;
+        }
+        let want_style = if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        };
+        let mut best: Option<(u16, Weight)> = None;
+        for face in self.font_system.db().faces() {
+            if !face
+                .families
+                .iter()
+                .any(|(f, _)| f.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let style_pen: u16 = if face.style == want_style { 0 } else { 500 };
+            let diff = face.weight.0.abs_diff(desired.0).saturating_add(style_pen);
+            if diff == 0 {
+                best = Some((0, desired));
+                break;
+            }
+            if best.map(|(bd, _)| diff < bd).unwrap_or(true) {
+                best = Some((diff, face.weight));
+            }
+        }
+        let resolved = best.map(|(_, w)| w).unwrap_or(desired);
+        if self.weight_cache.len() >= 64 {
+            self.weight_cache.clear();
+        }
+        self.weight_cache
+            .push((name.to_string(), desired.0, italic, resolved));
+        resolved
+    }
+
+    fn build_attrs<'a>(&mut self, style: &TextStyle<'a>) -> Attrs<'a> {
         let family = match style.font_family {
             Some(name) if !name.is_empty() => Family::Name(name),
             _ if style.monospace => Family::Monospace,
             _ => Family::SansSerif,
         };
-        let weight = if style.bold {
+        let desired_weight = if style.bold {
             Weight::SEMIBOLD
         } else {
             Weight::NORMAL
         };
+        let weight = self.resolve_weight_for_family(style.font_family, desired_weight, false);
         Attrs::new().family(family).weight(weight)
     }
 
@@ -200,27 +480,28 @@ impl TextEngine {
             return 0.0;
         }
         if text.len() <= MAX_CACHED_TEXT_BYTES {
-            let key = Self::cache_key(text, &style);
-            if let Some(cached) = self.label_cache.get(&key) {
+            let borrowed = Self::borrowed_key(text, style.font_family.unwrap_or(""), &style);
+            if let Some(cached) = self.label_cache.get_mut(&borrowed as &dyn LabelKey) {
+                self.cache_tick = self.cache_tick.wrapping_add(1);
+                cached.last_used = self.cache_tick;
                 return cached.text_w;
             }
-            if self.label_cache.len() >= MAX_LABEL_CACHE_ENTRIES {
-                self.label_cache.clear();
-            }
+            self.evict_stale_labels();
             let cached = self.rasterize_label(text, &style);
             let w = cached.text_w;
-            self.label_cache.insert(key, cached);
+            self.label_cache.insert(Self::cache_key(text, &style), cached);
             return w;
         }
         let size = style.size.max(8.0);
         let line_h = (size * 1.35).ceil();
+        let attrs = self.build_attrs(&style);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
         buffer.set_size(&mut self.font_system, Some(4096.0), Some(line_h * 2.0));
         buffer.set_text(
             &mut self.font_system,
             text,
-            Self::build_attrs(&style),
+            attrs,
             Shaping::Advanced,
         );
         buffer.shape_until_scroll(&mut self.font_system, false);
@@ -248,15 +529,15 @@ impl TextEngine {
         }
 
         if text.len() <= MAX_CACHED_TEXT_BYTES {
-            let key = Self::cache_key(text, &style);
-            if !self.label_cache.contains_key(&key) {
-                if self.label_cache.len() >= MAX_LABEL_CACHE_ENTRIES {
-                    self.label_cache.clear();
-                }
+            let borrowed = Self::borrowed_key(text, style.font_family.unwrap_or(""), &style);
+            if !self.label_cache.contains_key(&borrowed as &dyn LabelKey) {
+                self.evict_stale_labels();
                 let cached = self.rasterize_label(text, &style);
-                self.label_cache.insert(key.clone(), cached);
+                self.label_cache.insert(Self::cache_key(text, &style), cached);
             }
-            if let Some(cached) = self.label_cache.get(&key) {
+            if let Some(cached) = self.label_cache.get_mut(&borrowed as &dyn LabelKey) {
+                self.cache_tick = self.cache_tick.wrapping_add(1);
+                cached.last_used = self.cache_tick;
                 let offset_x = match style.align {
                     TextAlign::Left => x,
                     TextAlign::Center => x + ((max_w as f32 - cached.text_w) * 0.5).round() as i32,
@@ -281,13 +562,14 @@ impl TextEngine {
 
         let size = style.size.max(8.0);
         let line_h = (size * 1.32).ceil();
+        let attrs = self.build_attrs(&style);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
         buffer.set_size(&mut self.font_system, Some(max_w as f32 + 64.0), Some(line_h * 2.0));
         buffer.set_text(
             &mut self.font_system,
             text,
-            Self::build_attrs(&style),
+            attrs,
             Shaping::Advanced,
         );
         buffer.shape_until_scroll(&mut self.font_system, false);
@@ -337,6 +619,147 @@ impl TextEngine {
         );
     }
 
+    /// Draws single-line text vertically centered inside `(x, y, max_w, max_h)`, truncating
+    /// cleanly with an ellipsis (`…`) if the measured text width exceeds `max_w`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_ellipsized(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        style: TextStyle<'_>,
+    ) {
+        if text.is_empty() || max_w <= 2 || max_h <= 2 || style.color.a == 0 {
+            return;
+        }
+        let full_w = self.measure_width(text, style);
+        if full_w <= max_w as f32 {
+            self.draw_text(canvas, text, x, y, max_w, max_h, style);
+            return;
+        }
+        let ellipsis = "…";
+        let ell_w = self.measure_width(ellipsis, style);
+        let budget = (max_w as f32 - ell_w).max(0.0);
+        if budget <= 1.0 {
+            self.draw_text(canvas, ellipsis, x, y, max_w, max_h, style);
+            return;
+        }
+        // Binary search longest valid UTF-8 prefix that fits within `budget`.
+        let char_indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let mut lo = 0usize;
+        let mut hi = char_indices.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let byte_end = if mid == char_indices.len() {
+                text.len()
+            } else {
+                char_indices[mid]
+            };
+            if self.measure_width(&text[..byte_end], style) <= budget {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let byte_end = if lo == char_indices.len() {
+            text.len()
+        } else {
+            char_indices[lo]
+        };
+        let mut out = String::with_capacity(byte_end + ellipsis.len());
+        out.push_str(text[..byte_end].trim_end());
+        out.push_str(ellipsis);
+        self.draw_text(canvas, &out, x, y, max_w, max_h, style);
+    }
+
+    /// Measures the pixel height of word-wrapped text constrained to `max_w`.
+    pub fn measure_wrapped_height(
+        &mut self,
+        text: &str,
+        max_w: i32,
+        line_spacing: f32,
+        style: TextStyle<'_>,
+    ) -> i32 {
+        if text.is_empty() || max_w <= 4 {
+            return 0;
+        }
+        let size = style.size.max(8.0);
+        let line_h = (size * line_spacing.max(1.1)).ceil();
+        let attrs = self.build_attrs(&style);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
+        buffer.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
+        buffer.set_size(&mut self.font_system, Some(max_w as f32), None);
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        let lines = buffer.layout_runs().count().max(1);
+        (lines as f32 * line_h).ceil() as i32
+    }
+
+    /// Draws word-wrapped multi-line text top-aligned inside `(x, y, max_w, max_h)`, returning
+    /// the rendered height in pixels (clamped to `max_h`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_wrapped(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        line_spacing: f32,
+        style: TextStyle<'_>,
+    ) -> i32 {
+        if text.is_empty() || max_w <= 4 || max_h <= 4 || style.color.a == 0 {
+            return 0;
+        }
+        let size = style.size.max(8.0);
+        let line_h = (size * line_spacing.max(1.1)).ceil();
+        let attrs = self.build_attrs(&style);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
+        buffer.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
+        buffer.set_size(&mut self.font_system, Some(max_w as f32), Some(max_h as f32));
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let lines = buffer.layout_runs().count();
+        let total_h = ((lines as f32 * line_h).ceil() as i32).min(max_h);
+
+        let clip_x0 = x;
+        let clip_y0 = y;
+        let clip_x1 = x + max_w;
+        let clip_y1 = y + max_h;
+
+        buffer.draw(
+            &mut self.font_system,
+            &mut self.swash_cache,
+            style.color.to_cosmic(),
+            |gx, gy, w, h, color| {
+                let a = color.a();
+                if a == 0 {
+                    return;
+                }
+                let px_color = Color::rgba(color.r(), color.g(), color.b(), a);
+                for dy in 0..h as i32 {
+                    let py = y + gy + dy;
+                    if py < clip_y0 || py >= clip_y1 {
+                        continue;
+                    }
+                    for dx in 0..w as i32 {
+                        let px = x + gx + dx;
+                        if px < clip_x0 || px >= clip_x1 {
+                            continue;
+                        }
+                        canvas.blend_pixel(px, py, px_color);
+                    }
+                }
+            },
+        );
+        total_h
+    }
+
     /// Computes exact integer cell `(width, height)` for a monospace font at `size_px`.
     pub fn measure_mono_cell(&mut self, font_family: Option<&str>, size_px: f32) -> (i32, i32) {
         let size = size_px.max(8.0);
@@ -373,9 +796,11 @@ impl TextEngine {
             Some(name) if !name.is_empty() => Family::Name(name),
             _ => Family::Monospace,
         };
+        let desired_weight = if bold { Weight::BOLD } else { Weight::NORMAL };
+        let weight = self.resolve_weight_for_family(font_family, desired_weight, italic);
         let attrs = Attrs::new()
             .family(family)
-            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
+            .weight(weight)
             .style(if italic { FontStyle::Italic } else { FontStyle::Normal });
 
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
@@ -388,7 +813,7 @@ impl TextEngine {
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
-        let mut samples: Vec<(i32, i32, u8)> = Vec::new();
+        let mut samples: Vec<(i32, i32, u8)> = Vec::with_capacity(128);
 
         buffer.draw(
             &mut self.font_system,
@@ -461,5 +886,28 @@ mod tests {
         let mut shm = vec![0u8; canvas.as_rgba_bytes().len()];
         canvas.write_wl_shm_argb8888(&mut shm);
         assert!(shm.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn installed_mono_fonts_are_clean_and_render_distinct_glyphs() {
+        let mut text = TextEngine::new();
+        let (ui_fonts, mono_fonts) = text.list_installed_fonts();
+        assert!(!ui_fonts.is_empty());
+        assert!(!mono_fonts.is_empty());
+        assert!(
+            !mono_fonts.iter().any(|f| f.ends_with(" Light") || f.ends_with(" NF")),
+            "mono font list should exclude weight/NF sub-variants: {mono_fonts:?}"
+        );
+        if mono_fonts.len() >= 2 {
+            let g0 = text.rasterize_mono_glyph('g', Some(&mono_fonts[0]), 28.0, false, false);
+            let g1 = text.rasterize_mono_glyph('g', Some(&mono_fonts[1]), 28.0, false, false);
+            assert!(g0.width > 0 && g1.width > 0);
+            assert!(
+                g0.mask != g1.mask || g0.width != g1.width || g0.height != g1.height,
+                "different mono fonts ({}, {}) should render distinct glyphs",
+                mono_fonts[0],
+                mono_fonts[1]
+            );
+        }
     }
 }

@@ -3,6 +3,77 @@
 
 let
   cfg = config.programs.vexel;
+
+  # Pre-generate Starship's full Fish init script at Nix build time so opening a new
+  # terminal tab never spawns `starship init fish` twice + `psub` temp FIFOs at runtime!
+  starshipInitFish = pkgs.runCommand "vexel-starship-init.fish" { } ''
+    ${pkgs.starship}/bin/starship init fish --print-full-init > $out
+  '';
+
+  # Fallback Starship Agnoster Powerline theme (Slate Carbon palette) used before
+  # vexel-wm writes ~/.config/vexel/generated/starship.toml for the active theme.
+  agnosterStarshipToml = ''
+    # VEXEL DE — Agnoster Powerline Prompt (Slate Carbon fallback)
+    # Override anytime by creating ~/.config/starship.toml or setting STARSHIP_CONFIG.
+    add_newline = false
+    scan_timeout = 10
+    command_timeout = 500
+
+    format = """\
+    $status\
+    $username\
+    $hostname\
+    $directory\
+    $git_branch\
+    $git_status\
+    $nix_shell\
+    $cmd_duration\
+    [](fg:prev_bg) \
+    """
+
+    [status]
+    disabled = false
+    symbol = "✘"
+    format = "[ $symbol](bold fg:#e55b69 bg:#282d3b)"
+
+    [username]
+    show_always = true
+    style_user = "fg:#e8ecf4 bg:#282d3b"
+    style_root = "bold fg:#e5a043 bg:#282d3b"
+    format = "[ $user]($style)"
+
+    [hostname]
+    ssh_only = false
+    style = "fg:#9aa3b5 bg:#282d3b"
+    format = "[@$hostname ]($style)"
+
+    [directory]
+    style = "bold fg:#ffffff bg:#4c8bf5"
+    read_only = "  "
+    read_only_style = "fg:#e5a043 bg:#4c8bf5"
+    truncation_length = 3
+    truncation_symbol = "…/"
+    format = "[](fg:prev_bg bg:#4c8bf5)[ $path ]($style)[$read_only]($read_only_style)"
+
+    [git_branch]
+    symbol = " "
+    style = "fg:#14171f bg:#3fcf8e"
+    format = "[](fg:prev_bg bg:#3fcf8e)[ $symbol$branch ]($style)"
+
+    [git_status]
+    style = "bold fg:#14171f bg:#3fcf8e"
+    format = "([$all_status$ahead_behind ]($style))"
+
+    [nix_shell]
+    symbol = "❄ "
+    style = "fg:#14171f bg:#5ca8f6"
+    format = "[](fg:prev_bg bg:#5ca8f6)[ $symbol$state ]($style)"
+
+    [cmd_duration]
+    min_time = 2000
+    style = "fg:#14171f bg:#e5a043"
+    format = "[](fg:prev_bg bg:#e5a043)[ ⏱ $duration ]($style)"
+  '';
 in
 {
   options.programs.vexel = {
@@ -49,6 +120,12 @@ in
       default = true;
       description = "Enable dconf, gsettings (glib), xdg-utils, zenity, and Freedesktop icon themes for full desktop integration.";
     };
+
+    enableFishShell = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Enable Fish as the default user shell with a fast Starship Agnoster Powerline prompt.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -65,11 +142,69 @@ in
       pkgs.brightnessctl
     ] ++ lib.optionals cfg.enableThemeSyncTools [
       pkgs.glib
+      pkgs.dconf
+      pkgs.gsettings-desktop-schemas
       pkgs.xdg-utils
       pkgs.zenity
       pkgs.adwaita-icon-theme
       pkgs.hicolor-icon-theme
+    ] ++ lib.optionals cfg.enableFishShell [
+      pkgs.starship
     ];
+
+    programs.fish = lib.mkIf cfg.enableFishShell {
+      enable = true;
+      interactiveShellInit = ''
+        set -g fish_greeting
+
+        # Resolve XDG_CONFIG_HOME without any command-substitution subshell overhead
+        set -l __vexel_cfg_home "$HOME/.config"
+        if set -q XDG_CONFIG_HOME; and test -n "$XDG_CONFIG_HOME"
+          set __vexel_cfg_home "$XDG_CONFIG_HOME"
+        end
+        if not set -q STARSHIP_CONFIG; and not test -f "$__vexel_cfg_home/starship.toml"
+          set -g __vexel_managed_starship 1
+        end
+
+        function __vexel_sync_shell_theme --on-event fish_prompt
+          set -l cfg_home "$HOME/.config"
+          if set -q XDG_CONFIG_HOME; and test -n "$XDG_CONFIG_HOME"
+            set cfg_home "$XDG_CONFIG_HOME"
+          end
+          set -l gen_starship "$cfg_home/vexel/generated/starship.toml"
+          set -l gen_fish "$cfg_home/vexel/generated/theme.fish"
+
+          if set -q __vexel_managed_starship; and not test -f "$cfg_home/starship.toml"
+            if not set -q STARSHIP_CONFIG; or test "$STARSHIP_CONFIG" = /etc/vexel/starship.toml; or test "$STARSHIP_CONFIG" = "$gen_starship"
+              if test -f "$gen_starship"
+                set -gx STARSHIP_CONFIG "$gen_starship"
+              else
+                set -gx STARSHIP_CONFIG /etc/vexel/starship.toml
+              end
+            end
+          end
+
+          if test -f "$gen_fish"
+            set -l mtime (path mtime "$gen_fish" 2>/dev/null)
+            if test "$mtime" != "$__vexel_fish_theme_mtime"
+              set -g __vexel_fish_theme_mtime "$mtime"
+              source "$gen_fish"
+            end
+          end
+        end
+
+        # Source pre-generated Starship Fish init directly from the Nix store (0 forks, 0 psub!)
+        source ${starshipInitFish}
+      '';
+    };
+
+    environment.etc."vexel/starship.toml" = lib.mkIf cfg.enableFishShell {
+      text = agnosterStarshipToml;
+    };
+
+    # Priority 900 overrides nixpkgs bash.nix's mkDefault (1000) while still letting
+    # user configs override users.defaultUserShell normally (priority 100) without mkForce.
+    users.defaultUserShell = lib.mkIf cfg.enableFishShell (lib.mkOverride 900 pkgs.fish);
 
     services.gvfs.enable = lib.mkIf cfg.enableNetworkShares true;
 
@@ -89,10 +224,23 @@ in
     security.polkit.enable = lib.mkIf cfg.enablePolkit true;
     security.pam.services.vexel-lock = lib.mkIf cfg.enablePolkit { };
 
-    fonts.packages = with pkgs; [
-      inter
-      jetbrains-mono
-    ];
+    fonts = {
+      packages = with pkgs; [
+        inter
+        roboto
+        cantarell-fonts
+        liberation_ttf
+        jetbrains-mono
+        nerd-fonts.jetbrains-mono
+        fira-code
+        hack-font
+        source-code-pro
+      ];
+      fontconfig.defaultFonts = {
+        sansSerif = [ "Inter" ];
+        monospace = [ "JetBrainsMono Nerd Font" "JetBrains Mono" ];
+      };
+    };
 
     xdg.portal = lib.mkIf cfg.enablePortals {
       enable = true;
@@ -116,6 +264,10 @@ in
       NIXOS_OZONE_WL = "1";
       MOZ_ENABLE_WAYLAND = "1";
       QT_QPA_PLATFORM = "wayland;xcb";
+    } // lib.optionalAttrs cfg.enableThemeSyncTools {
+      XDG_DATA_DIRS = [
+        "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}"
+      ];
     };
   };
 }

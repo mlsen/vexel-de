@@ -123,8 +123,8 @@ fn send_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
             &[("path", &sock.display().to_string()), ("error", &e.to_string())],
         )
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
 
     let req = IpcRequest::new(1, method);
     let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;

@@ -44,32 +44,27 @@ pinned {
 keybinds {
     // Quick Launcher (Ulauncher-Stil) & Startmenü
     bind "Super+Space" { toggle-launcher; }
-    bind "Alt+Space" { toggle-launcher; }
     bind "Super+d" { toggle-start-menu; }
 
     // Natives VEXEL Terminal, Dateimanager, Task-Manager & Einstellungen starten
+    // (Alt+<Taste> bleibt frei für Terminal-, Editor-, Browser- und IDE-Shortcuts)
     bind "Super+Return" { spawn "vexel-term"; }
-    bind "Alt+Return" { spawn "vexel-term"; }
     bind "Super+e" { spawn "vexel-files"; }
-    bind "Alt+e" { spawn "vexel-files"; }
     bind "Super+i" { spawn "vexel-settings"; }
-    bind "Alt+i" { spawn "vexel-settings"; }
     bind "Super+l" { spawn "vexel-lock"; }
     bind "Super+v" { spawn "vexel-clip"; }
-    bind "Alt+v" { spawn "vexel-clip"; }
     bind "Super+Shift+s" { spawn "vexel-shot"; }
-    bind "Alt+Shift+s" { spawn "vexel-shot"; }
     bind "Print" { spawn "vexel-shot"; }
     bind "Ctrl+Shift+Escape" { spawn "vexel-taskmgr"; }
     bind "Super+Escape" { spawn "vexel-taskmgr"; }
 
-    // Aero-Snap (Windows-Stil + Alt-Fallback für Nested-Betrieb auf Mint)
+    // Aero-Snap & Multi-Monitor (Windows-Stil)
     bind "Super+Left" { snap "left"; }
     bind "Super+Right" { snap "right"; }
     bind "Super+Up" { toggle-maximize; }
-    bind "Alt+Left" { snap "left"; }
-    bind "Alt+Right" { snap "right"; }
-    bind "Alt+Up" { toggle-maximize; }
+    bind "Super+Down" { minimize-or-unmaximize; }
+    bind "Super+Shift+Left" { move-to-monitor-prev; }
+    bind "Super+Shift+Right" { move-to-monitor-next; }
 
     // Fenster schließen
     bind "Super+q" { close-focused; }
@@ -92,6 +87,8 @@ keybinds {
     // Virtuelle Desktops (Windows-Stil: Super+Ctrl+←/→ & Super+Ctrl+1..4)
     bind "Super+Ctrl+Left" { desktop-prev; }
     bind "Super+Ctrl+Right" { desktop-next; }
+    bind "Super+Ctrl+Shift+Left" { move-to-desktop-prev; }
+    bind "Super+Ctrl+Shift+Right" { move-to-desktop-next; }
     bind "Super+Ctrl+1" { desktop 1; }
     bind "Super+Ctrl+2" { desktop 2; }
     bind "Super+Ctrl+3" { desktop 3; }

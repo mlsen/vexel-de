@@ -190,6 +190,7 @@ pub fn start_notification_daemon() -> NotificationDaemonHandle {
 pub struct NotificationStore {
     pub items: Vec<NotificationItem>,
     pub dnd: bool,
+    pub hovered_toast_id: Option<u32>,
     pub hit_zones: Vec<(HitRect, u32)>,
     pub render_scale: f32,
 }
@@ -199,6 +200,7 @@ impl NotificationStore {
         Self {
             items: Vec::new(),
             dnd: false,
+            hovered_toast_id: None,
             hit_zones: Vec::new(),
             render_scale: 2.0,
         }
@@ -216,13 +218,17 @@ impl NotificationStore {
         timeout_ms: i32,
     ) {
         let now = Instant::now();
-        let dur = if timeout_ms > 0 {
+        let dur = if timeout_ms == 0 {
+            // Freedesktop spec: timeout == 0 means persistent until dismissed
+            Duration::from_secs(3600)
+        } else if timeout_ms > 0 {
             Duration::from_millis((timeout_ms as u64).clamp(1500, 15000))
         } else if urgency == Urgency::Critical {
             Duration::from_secs(10)
         } else {
             Duration::from_secs(5)
         };
+        let clean_body = strip_basic_markup(&body);
         let (ts, _) = local_clock_strings();
 
         let item = NotificationItem {
@@ -237,7 +243,7 @@ impl NotificationStore {
             } else {
                 summary
             },
-            body,
+            body: clean_body,
             urgency,
             timestamp: ts,
             created_at: now,
@@ -284,9 +290,21 @@ impl NotificationStore {
     }
 
     pub fn expire_toasts(&mut self) -> bool {
+        // Hover-to-pause: extend expiration while user is hovering a toast so it never
+        // disappears underneath their pointer while reading!
         let now = Instant::now();
+        if let Some(hid) = self.hovered_toast_id {
+            if let Some(item) = self.items.iter_mut().find(|n| n.id == hid && !n.toast_dismissed) {
+                if item.expires_at < now + Duration::from_secs(2) {
+                    item.expires_at = now + Duration::from_secs(2);
+                }
+            }
+        }
         let mut changed = false;
         for n in &mut self.items {
+            if self.hovered_toast_id == Some(n.id) {
+                continue;
+            }
             if !n.toast_dismissed && n.expires_at <= now {
                 n.toast_dismissed = true;
                 changed = true;
@@ -310,10 +328,10 @@ impl NotificationStore {
         if count == 0 {
             return None;
         }
-        let card_h: u32 = 82;
-        let gap: u32 = 8;
+        let card_h: u32 = vexel_ui::scale_logical_u32(82);
+        let gap: u32 = vexel_ui::scale_logical_u32(8);
         let total_h = (count as u32) * card_h + ((count as u32).saturating_sub(1)) * gap;
-        Some((360, total_h))
+        Some((vexel_ui::scale_logical_u32(360), total_h))
     }
 
     pub fn render_toasts(
@@ -325,7 +343,7 @@ impl NotificationStore {
     ) {
         self.hit_zones.clear();
         self.render_scale = buf_scale;
-        let s = buf_scale.clamp(1.0, 3.0);
+        let s = vexel_ui::ui_layout_scale(buf_scale);
 
         canvas.clear(Color::TRANSPARENT);
 
@@ -460,7 +478,7 @@ impl NotificationStore {
             // Summary
             let sum_y = meta_y + meta_h + (2.0 * s).round() as i32;
             let sum_h = (22.0 * s).round() as i32;
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &item.summary,
                 content_x,
@@ -481,7 +499,7 @@ impl NotificationStore {
             if !item.body.is_empty() {
                 let body_y = sum_y + sum_h;
                 let body_h = (20.0 * s).round() as i32;
-                text.draw_text(
+                text.draw_text_ellipsized(
                     canvas,
                     &item.body,
                     content_x,
@@ -518,4 +536,24 @@ impl NotificationStore {
             self.hit_zones.push((rect, item.id));
         }
     }
+}
+
+fn strip_basic_markup(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            '\n' | '\r' if !in_tag => out.push(' '),
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .trim()
+        .to_string()
 }

@@ -24,6 +24,18 @@ impl<T: Clone> KeyRepeater<T> {
         Self::new(280, 34)
     }
 
+    /// Updates repeat timing from Wayland `wl_keyboard::repeat_info(rate_cps, delay_ms)`.
+    /// A rate `<= 0` disables repeating (clamped conservatively); positive values update immediately.
+    pub fn set_repeat_info(&mut self, rate_cps: i32, delay_ms: i32) {
+        if delay_ms > 0 {
+            self.delay = Duration::from_millis((delay_ms as u64).clamp(50, 2000));
+        }
+        if rate_cps > 0 {
+            let interval_ms = (1000 / rate_cps.clamp(1, 100) as u64).max(10);
+            self.interval = Duration::from_millis(interval_ms);
+        }
+    }
+
     pub fn on_press(&mut self, key: T) {
         let now = Instant::now();
         self.held = Some((key, now, now));

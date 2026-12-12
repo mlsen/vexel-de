@@ -80,6 +80,87 @@ impl IconPixmap {
     }
 }
 
+/// Decodes any PNG (including large screenshots) into a downscaled RGBA thumbnail capped at
+/// `max_dim` on its longest edge, returning `(thumbnail, orig_width, orig_height)`.
+pub fn decode_png_thumbnail(bytes: &[u8], max_dim: u32) -> Option<(IconPixmap, u32, u32)> {
+    let max_dim = max_dim.max(8);
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let w = info.width;
+    let h = info.height;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for px in raw.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for px in raw.as_chunks::<2>().0 {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for &g in raw {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+
+    if w <= max_dim && h <= max_dim {
+        return Some((IconPixmap { width: w, height: h, rgba }, w, h));
+    }
+
+    let scale = (max_dim as f32 / w as f32).min(max_dim as f32 / h as f32);
+    let dst_w = ((w as f32 * scale).round() as u32).max(1);
+    let dst_h = ((h as f32 * scale).round() as u32).max(1);
+    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+    for dy in 0..dst_h {
+        let sy0 = (dy as u64 * h as u64 / dst_h as u64) as u32;
+        let sy1 = (((dy + 1) as u64 * h as u64).div_ceil(dst_h as u64) as u32).min(h).max(sy0 + 1);
+        for dx in 0..dst_w {
+            let sx0 = (dx as u64 * w as u64 / dst_w as u64) as u32;
+            let sx1 = (((dx + 1) as u64 * w as u64).div_ceil(dst_w as u64) as u32).min(w).max(sx0 + 1);
+            let mut r = 0u64;
+            let mut g = 0u64;
+            let mut b = 0u64;
+            let mut a = 0u64;
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let off = ((sy * w + sx) * 4) as usize;
+                    r += rgba[off] as u64;
+                    g += rgba[off + 1] as u64;
+                    b += rgba[off + 2] as u64;
+                    a += rgba[off + 3] as u64;
+                    count += 1;
+                }
+            }
+            let dst_off = ((dy * dst_w + dx) * 4) as usize;
+            let denom = count.max(1);
+            out[dst_off] = (r / denom) as u8;
+            out[dst_off + 1] = (g / denom) as u8;
+            out[dst_off + 2] = (b / denom) as u8;
+            out[dst_off + 3] = (a / denom) as u8;
+        }
+    }
+    Some((IconPixmap { width: dst_w, height: dst_h, rgba: out }, w, h))
+}
+
 /// Decodes a PNG file from bytes into straight-alpha RGBA8888 `IconPixmap`.
 pub fn decode_png_bytes(bytes: &[u8]) -> Option<IconPixmap> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
@@ -240,8 +321,11 @@ fn read_user_gtk_icon_theme() -> Option<String> {
 fn xdg_icon_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(home) = env::var("HOME") {
-        roots.push(PathBuf::from(&home).join(".local/share/icons"));
-        roots.push(PathBuf::from(&home).join(".icons"));
+        let home_path = PathBuf::from(&home);
+        roots.push(home_path.join(".local/share/icons"));
+        roots.push(home_path.join(".icons"));
+        roots.push(home_path.join(".nix-profile/share/icons"));
+        roots.push(home_path.join(".local/state/nix/profiles/profile/share/icons"));
     }
     if let Ok(xdg) = env::var("XDG_DATA_DIRS") {
         for part in xdg.split(':').filter(|s| !s.is_empty()) {
@@ -351,12 +435,16 @@ pub fn resolve_icon_path(
         }
     }
 
-    // 4. Flat /usr/share/pixmaps fallback
-    for pix_dir in [
-        "/usr/share/pixmaps",
-        "/run/current-system/sw/share/pixmaps",
-    ] {
-        let base = Path::new(pix_dir);
+    // 4. Flat pixmaps fallback (including Nix user profiles)
+    let mut pix_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = env::var("HOME") {
+        let home_path = PathBuf::from(&home);
+        pix_dirs.push(home_path.join(".nix-profile/share/pixmaps"));
+        pix_dirs.push(home_path.join(".local/state/nix/profiles/profile/share/pixmaps"));
+    }
+    pix_dirs.push(PathBuf::from("/usr/share/pixmaps"));
+    pix_dirs.push(PathBuf::from("/run/current-system/sw/share/pixmaps"));
+    for base in pix_dirs {
         for ext in ["png", "svg"] {
             let cand = base.join(format!("{stem}.{ext}"));
             if cand.is_file() {
@@ -430,10 +518,116 @@ fn search_theme_dir(theme_dir: &Path, stem: &str, prefer_panel: bool) -> Option<
     None
 }
 
+fn collect_existing_theme_search_dirs(
+    gtk_theme: Option<&str>,
+    roots: &[PathBuf],
+    prefer_dark: bool,
+    prefer_panel: bool,
+) -> Vec<PathBuf> {
+    let mut themes: Vec<String> = Vec::new();
+    if let Some(user_theme) = gtk_theme {
+        themes.push(user_theme.to_string());
+    }
+    let fallbacks: &[&str] = if prefer_dark {
+        &[
+            "Papirus-Dark",
+            "ePapirus-Dark",
+            "Papirus",
+            "breeze-dark",
+            "breeze",
+            "Mint-Y",
+            "Adwaita",
+            "gnome",
+            "hicolor",
+        ]
+    } else {
+        &[
+            "Papirus-Light",
+            "Papirus",
+            "ePapirus",
+            "breeze",
+            "Mint-Y",
+            "Adwaita",
+            "gnome",
+            "hicolor",
+        ]
+    };
+    for &t in fallbacks {
+        if !themes.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            themes.push(t.to_string());
+        }
+    }
+
+    let categories: &[&str] = if prefer_panel {
+        &["panel", "status", "apps", "actions", "devices", "categories"]
+    } else {
+        &["apps", "categories", "places", "actions", "devices", "status", "panel"]
+    };
+    let sizes: &[&str] = &[
+        "48x48",
+        "32x32",
+        "24x24",
+        "22x22",
+        "64x64",
+        "scalable",
+        "128x128",
+        "16x16",
+        "symbolic",
+    ];
+    let alt_sizes: &[&str] = &["48", "32", "24", "22", "64", "scalable", "16", "symbolic"];
+
+    let mut dirs = Vec::new();
+    for theme in &themes {
+        for root in roots {
+            let tdir = root.join(theme);
+            if !tdir.is_dir() {
+                continue;
+            }
+            for &cat in categories {
+                for &sz in sizes {
+                    let dir = tdir.join(sz).join(cat);
+                    if dir.is_dir() {
+                        dirs.push(dir);
+                    }
+                }
+            }
+            for &cat in categories {
+                let cat_dir = tdir.join(cat);
+                if !cat_dir.is_dir() {
+                    continue;
+                }
+                for &sz in alt_sizes {
+                    let dir = cat_dir.join(sz);
+                    if dir.is_dir() {
+                        dirs.push(dir);
+                    }
+                }
+            }
+        }
+    }
+    for pix_dir in [
+        "/usr/share/pixmaps",
+        "/run/current-system/sw/share/pixmaps",
+    ] {
+        let p = PathBuf::from(pix_dir);
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+type IconCacheKey = (String, String, bool, bool, u32, Option<[u8; 4]>);
+
 /// Caching Freedesktop icon resolver + rasterizer shared across taskbar, tray, start menu & launcher.
 #[derive(Default)]
 pub struct IconLoader {
-    cache: HashMap<(String, String, bool, bool, u32), Option<IconPixmap>>,
+    cache: HashMap<IconCacheKey, Option<IconPixmap>>,
+    /// Cached pre-filtered existing icon directories per `(prefer_dark, prefer_panel)` so
+    /// lookups never re-read GTK settings or `stat()` thousands of non-existent theme paths.
+    dir_index: HashMap<(bool, bool), Vec<PathBuf>>,
+    gtk_theme_cached: Option<Option<String>>,
+    icon_roots_cached: Option<Vec<PathBuf>>,
 }
 
 impl IconLoader {
@@ -443,6 +637,113 @@ impl IconLoader {
 
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.dir_index.clear();
+        self.gtk_theme_cached = None;
+        self.icon_roots_cached = None;
+    }
+
+    fn resolve_cached_path(
+        &mut self,
+        icon_name: &str,
+        extra_theme_path: Option<&str>,
+        prefer_dark: bool,
+        prefer_panel: bool,
+    ) -> Option<PathBuf> {
+        let name = icon_name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let direct = Path::new(name);
+        if direct.is_absolute() && direct.is_file() {
+            return Some(direct.to_path_buf());
+        }
+        let stem = name
+            .strip_suffix(".png")
+            .or_else(|| name.strip_suffix(".svg"))
+            .unwrap_or(name);
+
+        if let Some(extra) = extra_theme_path.filter(|s| !s.trim().is_empty()) {
+            let base = Path::new(extra.trim());
+            for cand in [
+                base.join(name),
+                base.join(format!("{stem}.png")),
+                base.join(format!("{stem}.svg")),
+            ] {
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            if let Some(found) = search_theme_dir(base, stem, prefer_panel) {
+                return Some(found);
+            }
+            if let Some(found) = search_theme_dir(&base.join("hicolor"), stem, prefer_panel) {
+                return Some(found);
+            }
+        }
+
+        let gtk_theme = self
+            .gtk_theme_cached
+            .get_or_insert_with(read_user_gtk_icon_theme)
+            .as_deref();
+        let roots = self.icon_roots_cached.get_or_insert_with(xdg_icon_roots);
+        let dirs = self
+            .dir_index
+            .entry((prefer_dark, prefer_panel))
+            .or_insert_with(|| {
+                collect_existing_theme_search_dirs(gtk_theme, roots, prefer_dark, prefer_panel)
+            });
+
+        let png_name = format!("{stem}.png");
+        let svg_name = format!("{stem}.svg");
+        for dir in &*dirs {
+            let p_png = dir.join(&png_name);
+            if p_png.is_file() {
+                return Some(p_png);
+            }
+            let p_svg = dir.join(&svg_name);
+            if p_svg.is_file() {
+                return Some(p_svg);
+            }
+        }
+        None
+    }
+
+    /// Loads (or retrieves from cache) an icon and returns a borrowed reference without cloning pixel data.
+    pub fn load_ref(
+        &mut self,
+        icon_name: &str,
+        extra_theme_path: Option<&str>,
+        prefer_dark: bool,
+        prefer_panel: bool,
+        target_px: u32,
+        symbolic_tint: Color,
+    ) -> Option<&IconPixmap> {
+        let is_symbolic = icon_name.contains("-symbolic");
+        let tint_key = if is_symbolic {
+            Some([symbolic_tint.r, symbolic_tint.g, symbolic_tint.b, symbolic_tint.a])
+        } else {
+            None
+        };
+        let key = (
+            icon_name.to_string(),
+            extra_theme_path.unwrap_or_default().to_string(),
+            prefer_dark,
+            prefer_panel,
+            target_px,
+            tint_key,
+        );
+        if !self.cache.contains_key(&key) {
+            let tint = if is_symbolic {
+                Some(symbolic_tint)
+            } else {
+                None
+            };
+            let loaded = self
+                .resolve_cached_path(icon_name, extra_theme_path, prefer_dark, prefer_panel)
+                .and_then(|p| load_icon_file(&p, target_px, tint));
+            self.cache.insert(key.clone(), loaded);
+        }
+        self.cache.get(&key).and_then(|opt| opt.as_ref())
     }
 
     pub fn load(
@@ -454,26 +755,15 @@ impl IconLoader {
         target_px: u32,
         symbolic_tint: Color,
     ) -> Option<IconPixmap> {
-        let key = (
-            icon_name.to_string(),
-            extra_theme_path.unwrap_or_default().to_string(),
+        self.load_ref(
+            icon_name,
+            extra_theme_path,
             prefer_dark,
             prefer_panel,
             target_px,
-        );
-        if let Some(cached) = self.cache.get(&key) {
-            return cached.clone();
-        }
-        let is_symbolic = icon_name.contains("-symbolic");
-        let tint = if is_symbolic {
-            Some(symbolic_tint)
-        } else {
-            None
-        };
-        let loaded = resolve_icon_path(icon_name, extra_theme_path, prefer_dark, prefer_panel)
-            .and_then(|p| load_icon_file(&p, target_px, tint));
-        self.cache.insert(key, loaded.clone());
-        loaded
+            symbolic_tint,
+        )
+        .cloned()
     }
 }
 

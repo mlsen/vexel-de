@@ -1,7 +1,10 @@
 use vexel_protocol::{Appearance, Theme};
-use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{
+    draw_confirm_modal, draw_spinner, Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine,
+    TextInput, TextStyle, UiRect,
+};
 
-use crate::backend::{Category, NixSystemInfo, PackageEntry};
+use crate::backend::{Category, NixOsConfigMode, NixSystemInfo, PackageEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreTab {
@@ -50,6 +53,7 @@ pub enum StoreHit {
     SelectTab(StoreTab),
     SelectCategory(Category),
     SearchInput,
+    SearchClear,
     RunSearch,
     Refresh,
     SelectRow(usize),
@@ -57,32 +61,56 @@ pub enum StoreHit {
     RemovePkg,
     RunOncePkg,
     CopySnippet,
+    CopyLogs,
+    SystemUpdateSwitch,
+    SystemUpdateBoot,
+    SystemRollback,
     UpgradeAll,
     GarbageCollect,
+    DismissStatus,
+    ModalConfirm,
+    ModalCancel,
+}
+
+pub struct ModalInfo<'a> {
+    pub title: &'a str,
+    pub message: &'a str,
+    pub confirm_label: &'a str,
+    pub cancel_label: &'a str,
+    pub destructive: bool,
 }
 
 pub struct RenderView<'a> {
     pub theme: &'a Theme,
     pub tab: StoreTab,
     pub category: Category,
-    pub query: &'a str,
-    pub search_focused: bool,
     pub packages: &'a [PackageEntry],
     pub selected: Option<usize>,
     pub scroll_row: usize,
     pub hovered: Option<&'a StoreHit>,
     pub sys_info: &'a NixSystemInfo,
     pub busy_label: Option<&'a str>,
+    pub busy_elapsed_secs: f32,
     pub logs: &'a [String],
+    pub log_scroll: Option<usize>,
     pub status_msg: &'a str,
     pub status_is_err: bool,
     pub last_search_fallback: bool,
+    pub list_sb_hovered: bool,
+    pub list_sb_dragging: bool,
+    pub log_sb_hovered: bool,
+    pub log_sb_dragging: bool,
+    pub modal: Option<ModalInfo<'a>>,
 }
 
 pub struct StoreRenderer {
     pub hit_zones: Vec<(HitRect, StoreHit)>,
     pub visible_rows: usize,
+    pub visible_log_lines: usize,
     pub render_scale: f32,
+    pub list_scrollbar: Option<ScrollbarMetrics>,
+    pub log_scrollbar: Option<ScrollbarMetrics>,
+    pub log_box_rect: Option<HitRect>,
 }
 
 impl StoreRenderer {
@@ -90,7 +118,11 @@ impl StoreRenderer {
         Self {
             hit_zones: Vec::new(),
             visible_rows: 10,
+            visible_log_lines: 6,
             render_scale: 2.0,
+            list_scrollbar: None,
+            log_scrollbar: None,
+            log_box_rect: None,
         }
     }
 
@@ -104,19 +136,29 @@ impl StoreRenderer {
         None
     }
 
+    pub fn is_over_log_box(&self, px: f64, py: f64) -> bool {
+        let s = self.render_scale as f64;
+        self.log_box_rect
+            .is_some_and(|r| r.contains(px * s, py * s))
+    }
+
     pub fn render(
         &mut self,
         canvas: &mut Canvas,
         text: &mut TextEngine,
+        search_input: &mut TextInput,
         view: &RenderView<'_>,
         buf_scale: f32,
     ) {
         self.hit_zones.clear();
+        self.list_scrollbar = None;
+        self.log_scrollbar = None;
+        self.log_box_rect = None;
         self.render_scale = buf_scale;
 
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
-        let s = buf_scale.clamp(1.0, 3.0);
+        let s = vexel_ui::ui_layout_scale(buf_scale);
 
         let is_light = view.theme.meta.appearance == Appearance::Light;
         let bg = Color::from_hex_or(&view.theme.colors.bg, Color::rgba(15, 17, 23, 255));
@@ -397,41 +439,25 @@ impl StoreRenderer {
             h: btn_h,
         };
 
-        // Search input
-        canvas.fill_rounded_rect(search_in_rect.x as f32, search_in_rect.y as f32, search_in_rect.w as f32, search_in_rect.h as f32, rad, bg);
-        canvas.stroke_rounded_rect(
+        // Search input (shared TextInput widget with caret, selection, and clear button)
+        let placeholder = vexel_i18n::t("store.search_placeholder");
+        let input_res = search_input.render(
+            canvas,
+            text,
             search_in_rect.x as f32,
             search_in_rect.y as f32,
             search_in_rect.w as f32,
             search_in_rect.h as f32,
-            rad,
-            if view.search_focused { (1.5 * s).max(1.5) } else { 1.0 },
-            if view.search_focused { accent } else { border },
-        );
-        let (disp_q, q_col) = if view.query.is_empty() {
-            (vexel_i18n::t("store.search_placeholder"), text_mut)
-        } else if view.search_focused {
-            (format!("{}|", view.query), text_pri)
-        } else {
-            (view.query.to_string(), text_pri)
-        };
-        text.draw_text(
-            canvas,
-            &disp_q,
-            search_in_rect.x + (10.0 * s).round() as i32,
-            search_in_rect.y,
-            search_in_rect.w - (18.0 * s).round() as i32,
-            search_in_rect.h,
-            TextStyle {
-                font_family: Some(&ui_font),
-                monospace: false,
-                size: sub_sz,
-                bold: false,
-                color: q_col,
-                align: TextAlign::Left,
-            },
+            s,
+            view.theme,
+            &placeholder,
+            sub_sz,
+            None,
         );
         self.hit_zones.push((search_in_rect, StoreHit::SearchInput));
+        if let Some(clear_r) = input_res.action_rect {
+            self.hit_zones.push((ui_to_hit(clear_r), StoreHit::SearchClear));
+        }
 
         // Search submit button
         let s_hov = view.hovered == Some(&StoreHit::RunSearch);
@@ -516,13 +542,13 @@ impl StoreRenderer {
                 accent,
                 accent_txt,
                 ok_col,
+                err_col,
                 hover_bg,
                 text_pri,
                 text_sec,
                 text_mut,
                 &ui_font,
                 &mono_font,
-                base_sz,
                 title_sz,
                 sub_sz,
                 tiny_sz,
@@ -538,6 +564,23 @@ impl StoreRenderer {
             let list_inner_h = (body_h - list_pad * 2).max(row_h);
             let vis = ((list_inner_h + row_gap) / (row_h + row_gap)).max(1) as usize;
             self.visible_rows = vis;
+
+            let sb_w = (6.0 * s).max(4.0);
+            let list_sb = ScrollbarMetrics::compute(
+                (main_x + list_w) as f32 - sb_w - (4.0 * s),
+                (body_y + list_pad) as f32,
+                sb_w,
+                list_inner_h as f32,
+                view.packages.len(),
+                vis,
+                view.scroll_row,
+                (28.0 * s).max(20.0),
+            );
+            let card_right_pad = if list_sb.is_some() {
+                list_pad + (10.0 * s).round() as i32
+            } else {
+                list_pad
+            };
 
             if view.packages.is_empty() {
                 let empty_msg = match view.tab {
@@ -570,7 +613,7 @@ impl StoreRenderer {
                     let rect = HitRect {
                         x: main_x + list_pad,
                         y: ry,
-                        w: list_w - list_pad * 2,
+                        w: (list_w - list_pad - card_right_pad).max(120),
                         h: row_h,
                     };
                     let hit = StoreHit::SelectRow(idx);
@@ -669,6 +712,10 @@ impl StoreRenderer {
 
                     self.hit_zones.push((rect, hit));
                 }
+            }
+            if let Some(sb) = list_sb {
+                sb.render(canvas, view.list_sb_hovered, view.list_sb_dragging, view.theme);
+                self.list_scrollbar = Some(sb);
             }
 
             // Vertical divider before Detail Pane
@@ -913,61 +960,18 @@ impl StoreRenderer {
                     self.hit_zones.push((run_rect, StoreHit::RunOncePkg));
                 }
                 dy += run_rect.h + (14.0 * s).round() as i32;
-
-                // Live Nix log output box (if logs exist)
-                let rem_h = (body_y + body_h - pad - dy).max(0);
-                if !view.logs.is_empty() && rem_h >= (64.0 * s) as i32 {
-                    let log_hdr = vexel_i18n::t("store.detail.log_title");
-                    text.draw_text(
-                        canvas,
-                        &log_hdr,
-                        dx,
-                        dy,
-                        dw,
-                        (18.0 * s).round() as i32,
-                        TextStyle {
-                            font_family: Some(&ui_font),
-                            monospace: false,
-                            size: tiny_sz,
-                            bold: true,
-                            color: text_mut,
-                            align: TextAlign::Left,
-                        },
-                    );
-                    dy += (20.0 * s).round() as i32;
-                    let box_h = (body_y + body_h - pad - dy).max(40);
-                    canvas.fill_rounded_rect(dx as f32, dy as f32, dw as f32, box_h as f32, rad, bg);
-                    canvas.stroke_rounded_rect(dx as f32, dy as f32, dw as f32, box_h as f32, rad, 1.0, border);
-
-                    let line_h = (16.0 * s).round() as i32;
-                    let max_lines = ((box_h - (10.0 * s) as i32) / line_h).max(1) as usize;
-                    let start_l = view.logs.len().saturating_sub(max_lines);
-                    for (i, line) in view.logs[start_l..].iter().enumerate() {
-                        text.draw_text(
-                            canvas,
-                            line,
-                            dx + (8.0 * s).round() as i32,
-                            dy + (5.0 * s).round() as i32 + (i as i32) * line_h,
-                            dw - (16.0 * s).round() as i32,
-                            line_h,
-                            TextStyle {
-                                font_family: Some(&mono_font),
-                                monospace: true,
-                                size: (tiny_sz * 0.90).max(8.5),
-                                bold: false,
-                                color: text_sec,
-                                align: TextAlign::Left,
-                            },
-                        );
-                    }
-                }
             } else {
                 let hint = vexel_i18n::t("store.detail.select_hint");
+                let hint_y = if view.logs.is_empty() {
+                    body_y + body_h / 3
+                } else {
+                    dy
+                };
                 text.draw_text(
                     canvas,
                     &hint,
                     dx,
-                    body_y + body_h / 3,
+                    hint_y,
                     dw,
                     (40.0 * s).round() as i32,
                     TextStyle {
@@ -979,19 +983,201 @@ impl StoreRenderer {
                         align: TextAlign::Center,
                     },
                 );
+                dy = hint_y + (48.0 * s).round() as i32;
+            }
+
+            // Live Nix log output box (scrollable + copyable if logs exist, even with no package selected)
+            let rem_h = (body_y + body_h - pad - dy).max(0);
+            if !view.logs.is_empty() && rem_h >= (64.0 * s) as i32 {
+                let hdr_h = (20.0 * s).round() as i32;
+                let copy_w = (58.0 * s).round() as i32;
+                let log_hdr = vexel_i18n::t("store.detail.log_title");
+                text.draw_text(
+                    canvas,
+                    &log_hdr,
+                    dx,
+                    dy,
+                    (dw - copy_w - (6.0 * s).round() as i32).max(40),
+                    hdr_h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: tiny_sz,
+                        bold: true,
+                        color: text_mut,
+                        align: TextAlign::Left,
+                    },
+                );
+                let copy_rect = HitRect {
+                    x: dx + dw - copy_w,
+                    y: dy,
+                    w: copy_w,
+                    h: hdr_h,
+                };
+                let copy_hov = view.hovered == Some(&StoreHit::CopyLogs);
+                canvas.fill_rounded_rect(
+                    copy_rect.x as f32,
+                    copy_rect.y as f32,
+                    copy_rect.w as f32,
+                    copy_rect.h as f32,
+                    (4.0 * s).clamp(3.0, 6.0),
+                    if copy_hov { hover_bg } else { surface },
+                );
+                canvas.stroke_rounded_rect(
+                    copy_rect.x as f32,
+                    copy_rect.y as f32,
+                    copy_rect.w as f32,
+                    copy_rect.h as f32,
+                    (4.0 * s).clamp(3.0, 6.0),
+                    1.0,
+                    if copy_hov { accent } else { border },
+                );
+                let copy_lbl = vexel_i18n::t("store.btn.copy");
+                text.draw_text(
+                    canvas,
+                    &copy_lbl,
+                    copy_rect.x,
+                    copy_rect.y,
+                    copy_rect.w,
+                    copy_rect.h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: (tiny_sz * 0.92).max(8.5),
+                        bold: true,
+                        color: accent,
+                        align: TextAlign::Center,
+                    },
+                );
+                self.hit_zones.push((copy_rect, StoreHit::CopyLogs));
+
+                dy += hdr_h + (4.0 * s).round() as i32;
+                let box_h = (body_y + body_h - pad - dy).max(40);
+                let box_rect = HitRect { x: dx, y: dy, w: dw, h: box_h };
+                self.log_box_rect = Some(box_rect);
+                canvas.fill_rounded_rect(dx as f32, dy as f32, dw as f32, box_h as f32, rad, bg);
+                canvas.stroke_rounded_rect(dx as f32, dy as f32, dw as f32, box_h as f32, rad, 1.0, border);
+
+                let line_h = (16.0 * s).round() as i32;
+                let max_lines = ((box_h - (10.0 * s) as i32) / line_h).max(1) as usize;
+                self.visible_log_lines = max_lines;
+                let max_off = view.logs.len().saturating_sub(max_lines);
+                let start_l = view.log_scroll.map(|o| o.min(max_off)).unwrap_or(max_off);
+                let end_l = (start_l + max_lines).min(view.logs.len());
+
+                let sb_w = (5.0 * s).max(3.5);
+                let log_sb = ScrollbarMetrics::compute(
+                    (dx + dw) as f32 - sb_w - (4.0 * s),
+                    (dy + (4.0 * s).round() as i32) as f32,
+                    sb_w,
+                    (box_h - (8.0 * s).round() as i32).max(16) as f32,
+                    view.logs.len(),
+                    max_lines,
+                    start_l,
+                    (20.0 * s).max(14.0),
+                );
+                let text_right_pad = if log_sb.is_some() {
+                    (18.0 * s).round() as i32
+                } else {
+                    (16.0 * s).round() as i32
+                };
+                for (i, line) in view.logs[start_l..end_l].iter().enumerate() {
+                    text.draw_text(
+                        canvas,
+                        line,
+                        dx + (8.0 * s).round() as i32,
+                        dy + (5.0 * s).round() as i32 + (i as i32) * line_h,
+                        (dw - text_right_pad).max(30),
+                        line_h,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (tiny_sz * 0.90).max(8.5),
+                            bold: false,
+                            color: text_sec,
+                            align: TextAlign::Left,
+                        },
+                    );
+                }
+                if let Some(sb) = log_sb {
+                    sb.render(canvas, view.log_sb_hovered, view.log_sb_dragging, view.theme);
+                    self.log_scrollbar = Some(sb);
+                }
             }
         }
 
         // -----------------------------------------------------------------
-        // 4. Footer Status Bar
+        // 4. Footer Status Bar (with spinner when busy & persistent dismissible error banner)
         // -----------------------------------------------------------------
         let foot_y = h - footer_h;
-        canvas.fill_rect(main_x as f32, foot_y as f32, main_w as f32, footer_h as f32, sidebar_bg);
-        canvas.fill_rect(main_x as f32, foot_y as f32, main_w as f32, 1.0, border);
+        let show_err_banner = view.busy_label.is_none() && !view.status_msg.is_empty() && view.status_is_err;
+        canvas.fill_rect(
+            main_x as f32,
+            foot_y as f32,
+            main_w as f32,
+            footer_h as f32,
+            if show_err_banner { err_col.with_alpha(36) } else { sidebar_bg },
+        );
+        canvas.fill_rect(
+            main_x as f32,
+            foot_y as f32,
+            main_w as f32,
+            1.0,
+            if show_err_banner { err_col.with_alpha(150) } else { border },
+        );
+
+        let mut text_x = main_x + pad;
+        let mut right_res = pad;
+
+        if view.busy_label.is_some() {
+            let sp_r = (6.0 * s).max(4.5);
+            let cx = text_x as f32 + sp_r;
+            let cy = foot_y as f32 + footer_h as f32 * 0.5;
+            draw_spinner(canvas, cx, cy, sp_r, (2.0 * s).max(1.5), view.busy_elapsed_secs, accent);
+            text_x += (sp_r * 2.0 + 8.0 * s).round() as i32;
+        }
+
+        if show_err_banner {
+            let dis_w = (24.0 * s).round() as i32;
+            let dis_h = (22.0 * s).round() as i32;
+            let dis_rect = HitRect {
+                x: w - pad - dis_w,
+                y: foot_y + (footer_h - dis_h) / 2,
+                w: dis_w,
+                h: dis_h,
+            };
+            let dis_hov = view.hovered == Some(&StoreHit::DismissStatus);
+            canvas.fill_rounded_rect(
+                dis_rect.x as f32,
+                dis_rect.y as f32,
+                dis_rect.w as f32,
+                dis_rect.h as f32,
+                (4.0 * s).clamp(3.0, 6.0),
+                if dis_hov { err_col.with_alpha(120) } else { err_col.with_alpha(55) },
+            );
+            text.draw_text(
+                canvas,
+                "×",
+                dis_rect.x,
+                dis_rect.y,
+                dis_rect.w,
+                dis_rect.h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: sub_sz,
+                    bold: true,
+                    color: err_col,
+                    align: TextAlign::Center,
+                },
+            );
+            self.hit_zones.push((dis_rect, StoreHit::DismissStatus));
+            right_res += dis_w + (8.0 * s).round() as i32;
+        }
 
         let (foot_txt, foot_col) = if let Some(busy) = view.busy_label {
             let last_log = view.logs.last().map(|l| format!("  ·  {l}")).unwrap_or_default();
-            (format!("● {busy}{last_log}"), accent)
+            (format!("{busy}{last_log}"), accent)
         } else if !view.status_msg.is_empty() {
             (view.status_msg.to_string(), if view.status_is_err { err_col } else { ok_col })
         } else if view.last_search_fallback && view.tab == StoreTab::Search {
@@ -1008,19 +1194,45 @@ impl StoreRenderer {
         text.draw_text(
             canvas,
             &foot_txt,
-            main_x + pad,
+            text_x,
             foot_y,
-            main_w - pad * 2,
+            (w - right_res - text_x).max(60),
             footer_h,
             TextStyle {
                 font_family: Some(&mono_font),
                 monospace: true,
                 size: tiny_sz,
-                bold: view.busy_label.is_some(),
+                bold: view.busy_label.is_some() || show_err_banner,
                 color: foot_col,
                 align: TextAlign::Left,
             },
         );
+
+        // -----------------------------------------------------------------
+        // 5. Confirmation Modal Overlay (if open)
+        // -----------------------------------------------------------------
+        if let Some(modal) = &view.modal {
+            self.hit_zones.clear();
+            self.list_scrollbar = None;
+            self.log_scrollbar = None;
+            let (confirm_r, cancel_r) = draw_confirm_modal(
+                canvas,
+                text,
+                w as f32,
+                h as f32,
+                s,
+                view.theme,
+                modal.title,
+                modal.message,
+                modal.confirm_label,
+                modal.cancel_label,
+                modal.destructive,
+                view.hovered == Some(&StoreHit::ModalConfirm),
+                view.hovered == Some(&StoreHit::ModalCancel),
+            );
+            self.hit_zones.push((ui_to_hit(cancel_r), StoreHit::ModalCancel));
+            self.hit_zones.push((ui_to_hit(confirm_r), StoreHit::ModalConfirm));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1042,29 +1254,32 @@ impl StoreRenderer {
         accent: Color,
         accent_txt: Color,
         ok_col: Color,
+        err_col: Color,
         hover_bg: Color,
         text_pri: Color,
         text_sec: Color,
         text_mut: Color,
         ui_font: &str,
         mono_font: &str,
-        base_sz: f32,
         title_sz: f32,
         sub_sz: f32,
         tiny_sz: f32,
     ) {
         let mut y = y0 + pad;
-        let inner_w = (w - pad * 2).max(200);
-        let gap = (10.0 * s).round() as i32;
+        let inner_w = (w - pad * 2).max(240);
+        let gap = (8.0 * s).round() as i32;
 
+        // Title + Nix version badge on the right
         let hdr = vexel_i18n::t("store.sys.title");
+        let title_h = (26.0 * s).round() as i32;
+        let nix_meta_w = (inner_w / 2).max(160);
         text.draw_text(
             canvas,
             &hdr,
             x0 + pad,
             y,
-            inner_w,
-            (28.0 * s).round() as i32,
+            (inner_w - nix_meta_w - gap).max(120),
+            title_h,
             TextStyle {
                 font_family: Some(ui_font),
                 monospace: false,
@@ -1074,35 +1289,58 @@ impl StoreRenderer {
                 align: TextAlign::Left,
             },
         );
-        y += (34.0 * s).round() as i32;
+        if !view.sys_info.nix_version.is_empty() {
+            text.draw_text(
+                canvas,
+                &view.sys_info.nix_version,
+                x0 + pad + inner_w - nix_meta_w,
+                y,
+                nix_meta_w,
+                title_h,
+                TextStyle {
+                    font_family: Some(mono_font),
+                    monospace: true,
+                    size: tiny_sz,
+                    bold: false,
+                    color: if view.sys_info.nix_available { ok_col } else { text_mut },
+                    align: TextAlign::Right,
+                },
+            );
+        }
+        y += title_h + (8.0 * s).round() as i32;
 
-        // 4 Stat Cards (2x2)
-        let card_w = (inner_w - gap) / 2;
-        let card_h = (64.0 * s).round() as i32;
+        // 4 Compact Stat Cards (single 4-column row)
+        let card4_w = (inner_w - gap * 3) / 4;
+        let card_h = (54.0 * s).round() as i32;
         let gen_val = if view.sys_info.generation_count > 0 {
             format!("{} ({})", view.sys_info.current_generation, view.sys_info.generation_count)
         } else {
             "—".to_string()
         };
+        let os_val = if !view.sys_info.nixpkgs_ref.is_empty() {
+            view.sys_info.nixpkgs_ref.clone()
+        } else if !view.sys_info.os_pretty_name.is_empty() {
+            view.sys_info.os_pretty_name.clone()
+        } else if view.sys_info.is_nixos {
+            "NixOS".to_string()
+        } else {
+            "—".to_string()
+        };
         let cards: [(String, String, Color); 4] = [
             (
-                vexel_i18n::t("store.sys.card_nix"),
-                if view.sys_info.nix_version.is_empty() {
-                    "—".to_string()
-                } else {
-                    view.sys_info.nix_version.clone()
-                },
-                if view.sys_info.nix_available { ok_col } else { text_sec },
-            ),
-            (
-                vexel_i18n::t("store.sys.card_profile"),
-                view.sys_info.profile_pkg_count.to_string(),
-                accent,
+                vexel_i18n::t("store.sys.card_system"),
+                os_val,
+                if view.sys_info.is_nixos { ok_col } else { text_sec },
             ),
             (
                 vexel_i18n::t("store.sys.card_generations"),
                 gen_val,
                 text_pri,
+            ),
+            (
+                vexel_i18n::t("store.sys.card_profile"),
+                view.sys_info.profile_pkg_count.to_string(),
+                accent,
             ),
             (
                 vexel_i18n::t("store.sys.card_store_paths"),
@@ -1112,19 +1350,21 @@ impl StoreRenderer {
         ];
 
         for (i, (k, v, val_col)) in cards.into_iter().enumerate() {
-            let col = (i % 2) as i32;
-            let row = (i / 2) as i32;
-            let cx = x0 + pad + col * (card_w + gap);
-            let cy = y + row * (card_h + gap);
-            canvas.fill_rounded_rect(cx as f32, cy as f32, card_w as f32, card_h as f32, rad, surface);
-            canvas.stroke_rounded_rect(cx as f32, cy as f32, card_w as f32, card_h as f32, rad, 1.0, border);
+            let cx = x0 + pad + (i as i32) * (card4_w + gap);
+            let cw = if i == 3 {
+                inner_w - 3 * (card4_w + gap)
+            } else {
+                card4_w
+            };
+            canvas.fill_rounded_rect(cx as f32, y as f32, cw as f32, card_h as f32, rad, surface);
+            canvas.stroke_rounded_rect(cx as f32, y as f32, cw as f32, card_h as f32, rad, 1.0, border);
             text.draw_text(
                 canvas,
                 &k,
-                cx + (12.0 * s).round() as i32,
-                cy + (8.0 * s).round() as i32,
-                card_w - (24.0 * s).round() as i32,
-                (18.0 * s).round() as i32,
+                cx + (10.0 * s).round() as i32,
+                y + (7.0 * s).round() as i32,
+                cw - (20.0 * s).round() as i32,
+                (16.0 * s).round() as i32,
                 TextStyle {
                     font_family: Some(ui_font),
                     monospace: false,
@@ -1137,27 +1377,262 @@ impl StoreRenderer {
             text.draw_text(
                 canvas,
                 &v,
-                cx + (12.0 * s).round() as i32,
-                cy + (28.0 * s).round() as i32,
-                card_w - (24.0 * s).round() as i32,
-                (26.0 * s).round() as i32,
+                cx + (10.0 * s).round() as i32,
+                y + (24.0 * s).round() as i32,
+                cw - (20.0 * s).round() as i32,
+                (24.0 * s).round() as i32,
                 TextStyle {
                     font_family: Some(mono_font),
                     monospace: true,
-                    size: base_sz * 1.05,
+                    size: sub_sz,
                     bold: true,
                     color: val_col,
                     align: TextAlign::Left,
                 },
             );
         }
-        y += card_h * 2 + gap * 2 + (6.0 * s).round() as i32;
+        y += card_h + (10.0 * s).round() as i32;
 
-        // Maintenance Actions
+        // NixOS System Updates Panel (Flake / Channels / Live-ISO guard)
         let busy = view.busy_label.is_some();
-        let btn_h = (38.0 * s).round() as i32;
+        let can_sys_update = !busy && view.sys_info.config_mode.can_update_system();
+        let can_rollback = !busy && view.sys_info.can_rollback;
+
+        let upd_panel_pad = (12.0 * s).round() as i32;
+        let btn_h = (34.0 * s).round() as i32;
+        let upd_panel_h = upd_panel_pad * 2 + (22.0 * s).round() as i32 + (8.0 * s).round() as i32 + btn_h;
+        canvas.fill_rounded_rect(
+            (x0 + pad) as f32,
+            y as f32,
+            inner_w as f32,
+            upd_panel_h as f32,
+            rad,
+            surface,
+        );
+        canvas.stroke_rounded_rect(
+            (x0 + pad) as f32,
+            y as f32,
+            inner_w as f32,
+            upd_panel_h as f32,
+            rad,
+            1.0,
+            border,
+        );
+
+        let panel_x = x0 + pad + upd_panel_pad;
+        let panel_inner_w = (inner_w - upd_panel_pad * 2).max(160);
+        let row1_y = y + upd_panel_pad;
+        let row1_h = (22.0 * s).round() as i32;
+
+        let sys_upd_title = vexel_i18n::t("store.sys.nixos_section");
+        let title_w = (panel_inner_w * 38 / 100).max(150);
+        text.draw_text(
+            canvas,
+            &sys_upd_title,
+            panel_x,
+            row1_y,
+            title_w,
+            row1_h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: sub_sz,
+                bold: true,
+                color: text_pri,
+                align: TextAlign::Left,
+            },
+        );
+
+        let (mode_badge, mode_col) = match view.sys_info.config_mode {
+            NixOsConfigMode::Flake => {
+                let mut detail = vexel_i18n::tf(
+                    "store.sys.mode_flake",
+                    &[("path", &view.sys_info.flake_dir)],
+                );
+                if !view.sys_info.flake_lock_date.is_empty() {
+                    detail.push_str(&format!(" · {}", view.sys_info.flake_lock_date));
+                }
+                (detail, ok_col)
+            }
+            NixOsConfigMode::Channels => (vexel_i18n::t("store.sys.mode_channels"), ok_col),
+            NixOsConfigMode::LiveIso => (vexel_i18n::t("store.sys.mode_live_iso"), text_sec),
+            NixOsConfigMode::Unconfigured => {
+                (vexel_i18n::t("store.sys.mode_unconfigured"), text_mut)
+            }
+            NixOsConfigMode::NotNixOs => (vexel_i18n::t("store.sys.mode_not_nixos"), text_mut),
+        };
+        text.draw_text(
+            canvas,
+            &mode_badge,
+            panel_x + title_w + gap,
+            row1_y,
+            (panel_inner_w - title_w - gap).max(80),
+            row1_h,
+            TextStyle {
+                font_family: Some(mono_font),
+                monospace: true,
+                size: tiny_sz,
+                bold: false,
+                color: mode_col,
+                align: TextAlign::Right,
+            },
+        );
+
+        let sys_btn_y = row1_y + row1_h + (8.0 * s).round() as i32;
+        let btn3_w = (panel_inner_w - gap * 2) / 3;
+        let sw_rect = HitRect { x: panel_x, y: sys_btn_y, w: btn3_w, h: btn_h };
+        let boot_rect = HitRect { x: panel_x + btn3_w + gap, y: sys_btn_y, w: btn3_w, h: btn_h };
+        let rb_x = panel_x + (btn3_w + gap) * 2;
+        let rb_rect = HitRect {
+            x: rb_x,
+            y: sys_btn_y,
+            w: (panel_x + panel_inner_w - rb_x).max(60),
+            h: btn_h,
+        };
+
+        // 1. Update System Now (nixos-rebuild switch)
+        let sw_hov = can_sys_update && view.hovered == Some(&StoreHit::SystemUpdateSwitch);
+        canvas.fill_rounded_rect(
+            sw_rect.x as f32,
+            sw_rect.y as f32,
+            sw_rect.w as f32,
+            sw_rect.h as f32,
+            rad,
+            if !can_sys_update {
+                bg_inner
+            } else if sw_hov {
+                accent.with_alpha(230)
+            } else {
+                accent
+            },
+        );
+        if !can_sys_update {
+            canvas.stroke_rounded_rect(
+                sw_rect.x as f32,
+                sw_rect.y as f32,
+                sw_rect.w as f32,
+                sw_rect.h as f32,
+                rad,
+                1.0,
+                border,
+            );
+        }
+        let sw_lbl = vexel_i18n::t("store.sys.btn_sys_switch");
+        text.draw_text(
+            canvas,
+            &sw_lbl,
+            sw_rect.x + (6.0 * s).round() as i32,
+            sw_rect.y,
+            sw_rect.w - (12.0 * s).round() as i32,
+            sw_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: sub_sz,
+                bold: true,
+                color: if can_sys_update { accent_txt } else { text_mut },
+                align: TextAlign::Center,
+            },
+        );
+        if can_sys_update {
+            self.hit_zones.push((sw_rect, StoreHit::SystemUpdateSwitch));
+        }
+
+        // 2. Update on Next Reboot (nixos-rebuild boot)
+        let boot_hov = can_sys_update && view.hovered == Some(&StoreHit::SystemUpdateBoot);
+        canvas.fill_rounded_rect(
+            boot_rect.x as f32,
+            boot_rect.y as f32,
+            boot_rect.w as f32,
+            boot_rect.h as f32,
+            rad,
+            if boot_hov { hover_bg } else { bg_inner },
+        );
+        canvas.stroke_rounded_rect(
+            boot_rect.x as f32,
+            boot_rect.y as f32,
+            boot_rect.w as f32,
+            boot_rect.h as f32,
+            rad,
+            1.0,
+            if boot_hov { accent } else { border },
+        );
+        let boot_lbl = vexel_i18n::t("store.sys.btn_sys_boot");
+        text.draw_text(
+            canvas,
+            &boot_lbl,
+            boot_rect.x + (6.0 * s).round() as i32,
+            boot_rect.y,
+            boot_rect.w - (12.0 * s).round() as i32,
+            boot_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: sub_sz,
+                bold: true,
+                color: if can_sys_update { text_pri } else { text_mut },
+                align: TextAlign::Center,
+            },
+        );
+        if can_sys_update {
+            self.hit_zones.push((boot_rect, StoreHit::SystemUpdateBoot));
+        }
+
+        // 3. Rollback Previous Generation
+        let rb_hov = can_rollback && view.hovered == Some(&StoreHit::SystemRollback);
+        canvas.fill_rounded_rect(
+            rb_rect.x as f32,
+            rb_rect.y as f32,
+            rb_rect.w as f32,
+            rb_rect.h as f32,
+            rad,
+            if rb_hov { err_col.with_alpha(38) } else { bg_inner },
+        );
+        canvas.stroke_rounded_rect(
+            rb_rect.x as f32,
+            rb_rect.y as f32,
+            rb_rect.w as f32,
+            rb_rect.h as f32,
+            rad,
+            1.0,
+            if rb_hov { err_col } else { border },
+        );
+        let rb_lbl = vexel_i18n::t("store.sys.btn_sys_rollback");
+        text.draw_text(
+            canvas,
+            &rb_lbl,
+            rb_rect.x + (6.0 * s).round() as i32,
+            rb_rect.y,
+            rb_rect.w - (12.0 * s).round() as i32,
+            rb_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: sub_sz,
+                bold: true,
+                color: if can_rollback {
+                    if rb_hov { err_col } else { text_pri }
+                } else {
+                    text_mut
+                },
+                align: TextAlign::Center,
+            },
+        );
+        if can_rollback {
+            self.hit_zones.push((rb_rect, StoreHit::SystemRollback));
+        }
+
+        y += upd_panel_h + (10.0 * s).round() as i32;
+
+        // Profile & Store Maintenance Actions
+        let card_w = (inner_w - gap) / 2;
         let upg_rect = HitRect { x: x0 + pad, y, w: card_w, h: btn_h };
-        let gc_rect = HitRect { x: x0 + pad + card_w + gap, y, w: card_w, h: btn_h };
+        let gc_rect = HitRect {
+            x: x0 + pad + card_w + gap,
+            y,
+            w: inner_w - card_w - gap,
+            h: btn_h,
+        };
 
         let upg_hov = !busy && view.hovered == Some(&StoreHit::UpgradeAll);
         canvas.fill_rounded_rect(
@@ -1166,7 +1641,16 @@ impl StoreRenderer {
             upg_rect.w as f32,
             upg_rect.h as f32,
             rad,
-            if busy { surface } else if upg_hov { accent.with_alpha(230) } else { accent },
+            if upg_hov { hover_bg } else { surface },
+        );
+        canvas.stroke_rounded_rect(
+            upg_rect.x as f32,
+            upg_rect.y as f32,
+            upg_rect.w as f32,
+            upg_rect.h as f32,
+            rad,
+            1.0,
+            if upg_hov { accent } else { border },
         );
         let upg_lbl = vexel_i18n::t("store.sys.btn_upgrade_all");
         text.draw_text(
@@ -1181,7 +1665,7 @@ impl StoreRenderer {
                 monospace: false,
                 size: sub_sz,
                 bold: true,
-                color: if busy { text_mut } else { accent_txt },
+                color: if busy { text_mut } else { text_pri },
                 align: TextAlign::Center,
             },
         );
@@ -1198,7 +1682,15 @@ impl StoreRenderer {
             rad,
             if gc_hov { hover_bg } else { surface },
         );
-        canvas.stroke_rounded_rect(gc_rect.x as f32, gc_rect.y as f32, gc_rect.w as f32, gc_rect.h as f32, rad, 1.0, border);
+        canvas.stroke_rounded_rect(
+            gc_rect.x as f32,
+            gc_rect.y as f32,
+            gc_rect.w as f32,
+            gc_rect.h as f32,
+            rad,
+            1.0,
+            if gc_hov { accent } else { border },
+        );
         let gc_lbl = vexel_i18n::t("store.sys.btn_gc");
         text.draw_text(
             canvas,
@@ -1219,17 +1711,19 @@ impl StoreRenderer {
         if !busy {
             self.hit_zones.push((gc_rect, StoreHit::GarbageCollect));
         }
-        y += btn_h + (16.0 * s).round() as i32;
+        y += btn_h + (12.0 * s).round() as i32;
 
-        // Nix Output Log Panel
+        // Nix Output Log Panel (scrollable + copyable)
+        let hdr_h = (22.0 * s).round() as i32;
+        let copy_w = (64.0 * s).round() as i32;
         let log_hdr = vexel_i18n::t("store.detail.log_title");
         text.draw_text(
             canvas,
             &log_hdr,
             x0 + pad,
             y,
-            inner_w,
-            (18.0 * s).round() as i32,
+            (inner_w - copy_w - (8.0 * s).round() as i32).max(60),
+            hdr_h,
             TextStyle {
                 font_family: Some(ui_font),
                 monospace: false,
@@ -1239,9 +1733,55 @@ impl StoreRenderer {
                 align: TextAlign::Left,
             },
         );
-        y += (22.0 * s).round() as i32;
+        if !view.logs.is_empty() {
+            let copy_rect = HitRect {
+                x: x0 + pad + inner_w - copy_w,
+                y,
+                w: copy_w,
+                h: hdr_h,
+            };
+            let copy_hov = view.hovered == Some(&StoreHit::CopyLogs);
+            canvas.fill_rounded_rect(
+                copy_rect.x as f32,
+                copy_rect.y as f32,
+                copy_rect.w as f32,
+                copy_rect.h as f32,
+                (4.0 * s).clamp(3.0, 6.0),
+                if copy_hov { hover_bg } else { surface },
+            );
+            canvas.stroke_rounded_rect(
+                copy_rect.x as f32,
+                copy_rect.y as f32,
+                copy_rect.w as f32,
+                copy_rect.h as f32,
+                (4.0 * s).clamp(3.0, 6.0),
+                1.0,
+                if copy_hov { accent } else { border },
+            );
+            let copy_lbl = vexel_i18n::t("store.btn.copy");
+            text.draw_text(
+                canvas,
+                &copy_lbl,
+                copy_rect.x,
+                copy_rect.y,
+                copy_rect.w,
+                copy_rect.h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: tiny_sz,
+                    bold: true,
+                    color: accent,
+                    align: TextAlign::Center,
+                },
+            );
+            self.hit_zones.push((copy_rect, StoreHit::CopyLogs));
+        }
+        y += hdr_h + (4.0 * s).round() as i32;
 
         let log_h = (y0 + h - pad - y).max(60);
+        let log_box = HitRect { x: x0 + pad, y, w: inner_w, h: log_h };
+        self.log_box_rect = Some(log_box);
         canvas.fill_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, log_h as f32, rad, bg_inner);
         canvas.stroke_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, log_h as f32, rad, 1.0, border);
 
@@ -1266,14 +1806,34 @@ impl StoreRenderer {
         } else {
             let line_h = (17.0 * s).round() as i32;
             let max_lines = ((log_h - (12.0 * s) as i32) / line_h).max(1) as usize;
-            let start_l = view.logs.len().saturating_sub(max_lines);
-            for (i, line) in view.logs[start_l..].iter().enumerate() {
+            self.visible_log_lines = max_lines;
+            let max_off = view.logs.len().saturating_sub(max_lines);
+            let start_l = view.log_scroll.map(|o| o.min(max_off)).unwrap_or(max_off);
+            let end_l = (start_l + max_lines).min(view.logs.len());
+
+            let sb_w = (6.0 * s).max(4.0);
+            let log_sb = ScrollbarMetrics::compute(
+                (x0 + pad + inner_w) as f32 - sb_w - (5.0 * s),
+                (y + (5.0 * s).round() as i32) as f32,
+                sb_w,
+                (log_h - (10.0 * s).round() as i32).max(16) as f32,
+                view.logs.len(),
+                max_lines,
+                start_l,
+                (22.0 * s).max(16.0),
+            );
+            let right_pad = if log_sb.is_some() {
+                (24.0 * s).round() as i32
+            } else {
+                (20.0 * s).round() as i32
+            };
+            for (i, line) in view.logs[start_l..end_l].iter().enumerate() {
                 text.draw_text(
                     canvas,
                     line,
                     x0 + pad + (10.0 * s).round() as i32,
                     y + (6.0 * s).round() as i32 + (i as i32) * line_h,
-                    inner_w - (20.0 * s).round() as i32,
+                    (inner_w - right_pad).max(40),
                     line_h,
                     TextStyle {
                         font_family: Some(mono_font),
@@ -1285,6 +1845,19 @@ impl StoreRenderer {
                     },
                 );
             }
+            if let Some(sb) = log_sb {
+                sb.render(canvas, view.log_sb_hovered, view.log_sb_dragging, view.theme);
+                self.log_scrollbar = Some(sb);
+            }
         }
+    }
+}
+
+fn ui_to_hit(r: UiRect) -> HitRect {
+    HitRect {
+        x: r.x.round() as i32,
+        y: r.y.round() as i32,
+        w: r.w.round() as i32,
+        h: r.h.round() as i32,
     }
 }

@@ -9,13 +9,27 @@ use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 pub enum OsdKind {
     Volume { pct: u8, muted: bool },
     Brightness { pct: u8 },
+    Desktop { current: u8, total: u8 },
+    Layout { code: [u8; 4], len: u8 },
+    Copied,
 }
 
-pub const OSD_WIDTH: u32 = 256;
-pub const OSD_HEIGHT: u32 = 58;
+impl OsdKind {
+    pub fn layout(short: &str) -> Self {
+        let mut code = [0u8; 4];
+        let bytes = short.as_bytes();
+        let len = bytes.len().min(4);
+        code[..len].copy_from_slice(&bytes[..len]);
+        Self::Layout { code, len: len as u8 }
+    }
+}
+
+pub const OSD_WIDTH: u32 = 294;
+pub const OSD_HEIGHT: u32 = 67;
 
 /// Adjusts screen brightness by `delta_pct` (-100..=100) using `brightnessctl` or sysfs backlight.
 /// Returns the resulting brightness percentage (0..=100) if a backlight device exists.
+#[allow(dead_code)]
 pub fn adjust_backlight(delta_pct: i32) -> Option<u8> {
     let arg = if delta_pct >= 0 {
         format!("+{}%", delta_pct.min(100))
@@ -83,7 +97,7 @@ pub fn render_osd(
 ) {
     let w = canvas.width() as f32;
     let h = canvas.height() as f32;
-    let s = buf_scale.clamp(1.0, 3.0);
+    let s = vexel_ui::ui_layout_scale(buf_scale);
 
     let is_fluent = theme.effects.blur_radius > 0;
     let is_light = theme.meta.appearance == Appearance::Light;
@@ -114,15 +128,65 @@ pub fn render_osd(
     canvas.fill_rounded_rect(0.0, 0.0, w, h, radius, bg);
     canvas.stroke_rounded_rect(0.0, 0.0, w, h, radius, (1.25 * s).max(1.5), border);
 
-    let (badge, label, pct, bar_col) = match kind {
+    let (badge, label, right_lbl, pct_opt, bar_col) = match kind {
         OsdKind::Volume { pct, muted } => {
-            if muted || pct == 0 {
-                ("MUTE", vexel_i18n::t("shell.osd.muted"), 0u8, err)
+            if muted {
+                // Keep retained volume level visible (dimmed) instead of displaying 0%
+                (
+                    "MUTE",
+                    vexel_i18n::t("shell.osd.muted"),
+                    format!("{}%", pct.min(100)),
+                    Some(pct.min(100)),
+                    err,
+                )
             } else {
-                ("VOL", vexel_i18n::t("shell.osd.volume"), pct.min(100), accent)
+                (
+                    "VOL",
+                    vexel_i18n::t("shell.osd.volume"),
+                    format!("{}%", pct.min(100)),
+                    Some(pct.min(100)),
+                    accent,
+                )
             }
         }
-        OsdKind::Brightness { pct } => ("BRI", vexel_i18n::t("shell.osd.brightness"), pct.min(100), warn),
+        OsdKind::Brightness { pct } => (
+            "BRI",
+            vexel_i18n::t("shell.osd.brightness"),
+            format!("{}%", pct.min(100)),
+            Some(pct.min(100)),
+            warn,
+        ),
+        OsdKind::Desktop { current, total } => {
+            let pct = if total > 0 {
+                ((current as u32 * 100) / total as u32).min(100) as u8
+            } else {
+                100
+            };
+            (
+                "WS",
+                format!("Desktop {current}"),
+                format!("{current} / {total}"),
+                Some(pct),
+                accent,
+            )
+        }
+        OsdKind::Layout { code, len } => {
+            let s_code = std::str::from_utf8(&code[..len as usize]).unwrap_or("US");
+            (
+                "KB",
+                format!("Layout: {s_code}"),
+                s_code.to_string(),
+                None,
+                accent,
+            )
+        }
+        OsdKind::Copied => (
+            "OK",
+            vexel_i18n::t("ux.copied_toast"),
+            String::new(),
+            None,
+            Color::from_hex_or(&theme.colors.ok, accent),
+        ),
     };
 
     let pad = 12.0 * s;
@@ -152,15 +216,15 @@ pub fn render_osd(
 
     let content_x = pad + badge_w + 10.0 * s;
     let content_w = (w - content_x - pad).max(40.0);
-    let top_y = 9.0 * s;
+    let top_y = if pct_opt.is_some() { 9.0 * s } else { (h - 18.0 * s) * 0.5 };
 
-    text.draw_text(
+    text.draw_text_ellipsized(
         canvas,
         &label,
         content_x as i32,
         top_y as i32,
-        (content_w * 0.68) as i32,
-        (16.0 * s) as i32,
+        (if right_lbl.is_empty() { content_w } else { content_w * 0.68 }) as i32,
+        (18.0 * s) as i32,
         TextStyle {
             font_family: Some(&ui_font),
             monospace: false,
@@ -171,31 +235,38 @@ pub fn render_osd(
         },
     );
 
-    let pct_lbl = format!("{pct}%");
-    text.draw_text(
-        canvas,
-        &pct_lbl,
-        (content_x + content_w * 0.65) as i32,
-        top_y as i32,
-        (content_w * 0.35) as i32,
-        (16.0 * s) as i32,
-        TextStyle {
-            font_family: Some(&mono_font),
-            monospace: true,
-            size: 11.0 * s,
-            bold: true,
-            color: fg_sec,
-            align: TextAlign::Right,
-        },
-    );
+    if !right_lbl.is_empty() {
+        text.draw_text(
+            canvas,
+            &right_lbl,
+            (content_x + content_w * 0.65) as i32,
+            top_y as i32,
+            (content_w * 0.35) as i32,
+            (18.0 * s) as i32,
+            TextStyle {
+                font_family: Some(&mono_font),
+                monospace: true,
+                size: 11.0 * s,
+                bold: true,
+                color: fg_sec,
+                align: TextAlign::Right,
+            },
+        );
+    }
 
-    // Progress bar track + fill
-    let track_h = 7.0 * s;
-    let track_y = h - pad - track_h - 3.0 * s;
-    canvas.fill_rounded_rect(content_x, track_y, content_w, track_h, track_h * 0.5, track_bg);
-    let fill_w = (content_w * (pct as f32 / 100.0)).clamp(0.0, content_w);
-    if fill_w > 1.5 {
-        canvas.fill_rounded_rect(content_x, track_y, fill_w, track_h, track_h * 0.5, bar_col);
+    if let Some(pct) = pct_opt {
+        let track_h = 7.0 * s;
+        let track_y = h - pad - track_h - 3.0 * s;
+        canvas.fill_rounded_rect(content_x, track_y, content_w, track_h, track_h * 0.5, track_bg);
+        let fill_w = (content_w * (pct as f32 / 100.0)).clamp(0.0, content_w);
+        if fill_w > 1.5 {
+            let fill_col = if matches!(kind, OsdKind::Volume { muted: true, .. }) {
+                bar_col.with_alpha(120)
+            } else {
+                bar_col
+            };
+            canvas.fill_rounded_rect(content_x, track_y, fill_w, track_h, track_h * 0.5, fill_col);
+        }
     }
 }
 

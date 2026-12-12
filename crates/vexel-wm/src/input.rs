@@ -215,7 +215,8 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
                     return FilterResult::Intercept(());
                 }
 
-                // While Alt+Tab overlay is open, arrows / Esc / Enter control it cleanly
+                // While Alt+Tab overlay is open, swallow all non-modifier keys so nothing leaks
+                // to the focused app or global shortcuts underneath!
                 if let Some(ref at) = state.alt_tab {
                     let hold_logo = at.hold_logo;
                     match sym {
@@ -235,7 +236,29 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
                             alt_tab_step = Some((false, hold_logo));
                             return FilterResult::Intercept(());
                         }
-                        _ => {}
+                        keysyms::KEY_Delete | keysyms::KEY_q => {
+                            if let Some(entry) = at.entries.get(at.selected) {
+                                let id = entry.id;
+                                if let Some(win) = state.find_window_by_id(id) {
+                                    if let Some(toplevel) = win.toplevel() {
+                                        toplevel.send_close();
+                                    }
+                                }
+                            }
+                            alt_tab_cancel = true;
+                            return FilterResult::Intercept(());
+                        }
+                        keysyms::KEY_Alt_L
+                        | keysyms::KEY_Alt_R
+                        | keysyms::KEY_Super_L
+                        | keysyms::KEY_Super_R
+                        | keysyms::KEY_Shift_L
+                        | keysyms::KEY_Shift_R
+                        | keysyms::KEY_Control_L
+                        | keysyms::KEY_Control_R => {}
+                        _ => {
+                            return FilterResult::Intercept(());
+                        }
                     }
                 }
 
@@ -269,6 +292,8 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
 /// loses focus, preventing stuck modifiers that hijack Enter or block terminal typing.
 pub fn release_all_pressed_keys(state: &mut VexelState) {
     state.cancel_alt_tab();
+    state.pressed_titlebar_btn = None;
+    state.hovered_titlebar_btn = None;
     let keys = std::mem::take(&mut state.pressed_keys);
     if keys.is_empty() {
         state.modifiers_logo = false;
@@ -296,12 +321,22 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
         BindAction::Spawn(cmd) => state.spawn_command(&cmd),
         BindAction::Snap(zone) => {
             if let Some(win) = state.focused_window() {
-                state.snap_window(&win, zone);
+                state.smart_keyboard_snap(&win, zone);
             }
         }
         BindAction::ToggleMaximize => {
             if let Some(win) = state.focused_window() {
-                state.snap_window(&win, SnapZone::Maximize);
+                state.smart_keyboard_snap(&win, SnapZone::Maximize);
+            }
+        }
+        BindAction::UnmaximizeOrMinimize => {
+            if let Some(win) = state.focused_window() {
+                state.unmaximize_or_minimize_window(&win);
+            }
+        }
+        BindAction::MinimizeFocused => {
+            if let Some(win) = state.focused_window() {
+                state.minimize_window(&win);
             }
         }
         BindAction::ToggleLauncher => state.notify_shell("toggle_launcher"),
@@ -327,6 +362,16 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
             }
         }
         BindAction::SwitchDesktopDelta(delta) => state.switch_desktop_delta(delta),
+        BindAction::MoveWindowToDesktopDelta(delta) => {
+            if let Some(win) = state.focused_window() {
+                state.move_window_to_desktop_delta(&win, delta);
+            }
+        }
+        BindAction::MoveWindowToMonitor(delta) => {
+            if let Some(win) = state.focused_window() {
+                state.move_window_to_monitor(&win, delta);
+            }
+        }
         BindAction::ToggleSticky => {
             if let Some(win) = state.focused_window() {
                 state.toggle_window_sticky(&win);
@@ -353,6 +398,23 @@ fn update_pointer_hover(state: &mut VexelState, pos: Point<f64, Logical>, serial
         return;
     }
 
+    if state.alt_tab.is_some() {
+        state.hovered_titlebar_btn = None;
+        state.snap_divider_hovered = None;
+        if let Some(Some(idx)) = crate::decorations::alt_tab_hit_test(state, pos) {
+            state.wm_cursor_override = Some(CursorIcon::Pointer);
+            if let Some(ref mut at) = state.alt_tab {
+                if at.selected != idx && idx < at.entries.len() {
+                    at.selected = idx;
+                    state.mark_dirty();
+                }
+            }
+        } else {
+            state.wm_cursor_override = Some(CursorIcon::Default);
+        }
+        return;
+    }
+
     if state
         .layer_surface_under(
             pos,
@@ -365,58 +427,71 @@ fn update_pointer_hover(state: &mut VexelState, pos: Point<f64, Logical>, serial
     {
         state.wm_cursor_override = None;
         state.snap_divider_hovered = None;
+        state.hovered_titlebar_btn = None;
         return;
     }
+
+    let allow_ffm = state.config.focus_follows_mouse
+        && !state.layer_has_exclusive_keyboard()
+        && state.alt_tab.is_none();
 
     match hit_test(state, pos) {
         Some(HitResult::SnapDivider { output_name }) => {
             state.wm_cursor_override = Some(CursorIcon::EwResize);
             state.snap_divider_hovered = Some(output_name);
+            state.hovered_titlebar_btn = None;
         }
         Some(HitResult::Resize { edges, .. }) => {
             state.wm_cursor_override = Some(cursor_icon_for_resize_edges(edges));
             state.snap_divider_hovered = None;
+            state.hovered_titlebar_btn = None;
         }
-        Some(HitResult::CloseButton(_) | HitResult::MaximizeButton(_) | HitResult::MinimizeButton(_)) => {
+        Some(HitResult::CloseButton(win)) => {
             state.wm_cursor_override = Some(CursorIcon::Pointer);
             state.snap_divider_hovered = None;
+            state.hovered_titlebar_btn = VexelState::window_key(&win).map(|k| (k, TitlebarBtn::Close));
         }
-        Some(HitResult::Titlebar(_)) => {
+        Some(HitResult::MaximizeButton(win)) => {
+            state.wm_cursor_override = Some(CursorIcon::Pointer);
+            state.snap_divider_hovered = None;
+            state.hovered_titlebar_btn = VexelState::window_key(&win).map(|k| (k, TitlebarBtn::Maximize));
+        }
+        Some(HitResult::MinimizeButton(win)) => {
+            state.wm_cursor_override = Some(CursorIcon::Pointer);
+            state.snap_divider_hovered = None;
+            state.hovered_titlebar_btn = VexelState::window_key(&win).map(|k| (k, TitlebarBtn::Minimize));
+        }
+        Some(HitResult::Titlebar(window)) => {
             state.wm_cursor_override = Some(CursorIcon::Default);
             state.snap_divider_hovered = None;
+            state.hovered_titlebar_btn = None;
+            if allow_ffm && state.focused_window().as_ref() != Some(&window) {
+                state.focus_window_no_raise(&window, serial);
+            }
         }
         Some(HitResult::Client(window)) => {
             state.wm_cursor_override = None;
             state.snap_divider_hovered = None;
-            if state.config.focus_follows_mouse
-                && state.focused_window().as_ref() != Some(&window)
-            {
-                state.focus_window(&window, serial);
+            state.hovered_titlebar_btn = None;
+            if allow_ffm && state.focused_window().as_ref() != Some(&window) {
+                state.focus_window_no_raise(&window, serial);
             }
         }
         None => {
             state.wm_cursor_override = None;
             state.snap_divider_hovered = None;
+            state.hovered_titlebar_btn = None;
         }
     }
 }
 
 fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::PointerMotionEvent) {
-    let mut total_w = 0.0_f64;
-    let mut total_h = 0.0_f64;
-    for o in &state.outputs {
-        if let Some(g) = state.space.output_geometry(o) {
-            total_w = total_w.max((g.loc.x + g.size.w) as f64);
-            total_h = total_h.max((g.loc.y + g.size.h) as f64);
-        }
-    }
-    if total_w <= 0.0 || total_h <= 0.0 {
+    if state.outputs.is_empty() {
         return;
     }
 
-    let mut pos = state.pointer_location + event.delta();
-    pos.x = pos.x.clamp(0.0, (total_w - 1.0).max(0.0));
-    pos.y = pos.y.clamp(0.0, (total_h - 1.0).max(0.0));
+    let raw_pos = state.pointer_location + event.delta();
+    let pos = state.clamp_pointer_to_outputs(state.pointer_location, raw_pos);
     state.pointer_location = pos;
 
     let serial = SERIAL_COUNTER.next_serial();
@@ -491,7 +566,7 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
             let pos = pointer.current_location();
             match (pressed_btn, hit_test(state, pos)) {
                 (TitlebarBtn::Close, Some(HitResult::CloseButton(window)))
-                    if VexelState::window_key(&window) == Some(pressed_key) =>
+                    if VexelState::window_key(&window).as_ref() == Some(&pressed_key) =>
                 {
                     if let Some(toplevel) = window.toplevel() {
                         toplevel.send_close();
@@ -499,13 +574,13 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                     }
                 }
                 (TitlebarBtn::Maximize, Some(HitResult::MaximizeButton(window)))
-                    if VexelState::window_key(&window) == Some(pressed_key) =>
+                    if VexelState::window_key(&window).as_ref() == Some(&pressed_key) =>
                 {
                     state.focus_window(&window, serial);
                     state.snap_window(&window, SnapZone::Maximize);
                 }
                 (TitlebarBtn::Minimize, Some(HitResult::MinimizeButton(window)))
-                    if VexelState::window_key(&window) == Some(pressed_key) =>
+                    if VexelState::window_key(&window).as_ref() == Some(&pressed_key) =>
                 {
                     state.minimize_window(&window);
                 }
@@ -513,6 +588,25 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
             }
             return;
         }
+    }
+
+    if button_state == ButtonState::Pressed && state.alt_tab.is_some() {
+        let pos = pointer.current_location();
+        match crate::decorations::alt_tab_hit_test(state, pos) {
+            Some(Some(idx)) if button == BTN_LEFT => {
+                if let Some(ref mut at) = state.alt_tab {
+                    if idx < at.entries.len() {
+                        at.selected = idx;
+                    }
+                }
+                state.commit_alt_tab(serial);
+            }
+            Some(None) => {}
+            _ => {
+                state.cancel_alt_tab();
+            }
+        }
+        return;
     }
 
     if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
@@ -588,13 +682,16 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
             Some(HitResult::Titlebar(window)) if button == BTN_LEFT => {
                 state.focus_window(&window, serial);
 
-                // Check double-click on titlebar -> toggle maximize
-                let win_key = VexelState::window_key(&window).unwrap_or(0);
+                // Check double-click on titlebar (time AND <= 6px pointer distance) -> toggle maximize
+                let win_key = VexelState::window_key(&window);
                 let now = Instant::now();
-                let is_double_click = state
-                    .last_titlebar_click
-                    .map(|(prev_key, prev_time)| {
-                        prev_key == win_key && now.duration_since(prev_time) <= DOUBLE_CLICK_WINDOW
+                let is_double_click = win_key
+                    .as_ref()
+                    .zip(state.last_titlebar_click.as_ref())
+                    .map(|(wk, (prev_key, prev_time, prev_pos))| {
+                        prev_key == wk
+                            && now.duration_since(*prev_time) <= DOUBLE_CLICK_WINDOW
+                            && (pos.x - prev_pos.x).hypot(pos.y - prev_pos.y) <= 6.0
                     })
                     .unwrap_or(false);
 
@@ -603,9 +700,9 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                     state.snap_window(&window, SnapZone::Maximize);
                     return;
                 }
-                state.last_titlebar_click = Some((win_key, now));
+                state.last_titlebar_click = win_key.map(|k| (k, now, pos));
 
-                // Defer unsnap until actual drag (> 6px) so single/double clicks never disturb maximized windows
+                // Defer unsnap & Grabbing cursor until actual drag (> 6px)
                 let initial_window_location = state.space.element_location(&window).unwrap_or_default();
                 let pending_unsnap = state.window_is_snapped(&window);
                 let start_data = PointerGrabStartData {
@@ -619,9 +716,29 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                     initial_window_location,
                     drag_started: false,
                     pending_unsnap,
+                    from_titlebar: true,
                 };
-                state.wm_cursor_override = Some(CursorIcon::Grabbing);
                 pointer.set_grab(state, grab, serial, Focus::Clear);
+                return;
+            }
+            Some(HitResult::Titlebar(window)) if button == BTN_RIGHT => {
+                state.focus_window(&window, serial);
+                if let Some(wid) = VexelState::window_key(&window)
+                    .and_then(|k| state.window_meta.get(&k))
+                    .map(|m| m.id)
+                {
+                    state.notify_shell(&format!(
+                        "window_menu {} {} {}",
+                        wid,
+                        pos.x.round() as i32,
+                        pos.y.round() as i32
+                    ));
+                }
+                return;
+            }
+            Some(HitResult::Titlebar(window)) if button == 0x112 => {
+                // Middle-click on titlebar lowers the window behind other windows
+                state.lower_window(&window);
                 return;
             }
             Some(HitResult::Resize { window, edges }) if button == BTN_LEFT => {
@@ -642,6 +759,7 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                         last_sent_size: size,
                         pending_size: size,
                         last_configure: Instant::now() - Duration::from_millis(16),
+                        button,
                     };
                     state.wm_cursor_override = Some(cursor_icon_for_resize_edges(edges));
                     pointer.set_grab(state, grab, serial, Focus::Clear);
@@ -666,13 +784,50 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                         initial_window_location,
                         drag_started: false,
                         pending_unsnap,
+                        from_titlebar: false,
                     };
-                    state.wm_cursor_override = Some(CursorIcon::Grabbing);
                     pointer.set_grab(state, grab, serial, Focus::Clear);
                     return;
                 }
+
+                // Power-user bonus: Super/Alt+Right-Drag resizes from nearest corner/edges
+                if button == BTN_RIGHT && (state.modifiers_logo || state.modifiers_alt) {
+                    state.clear_window_snap(&window);
+                    if let Some(loc) = state.space.element_location(&window) {
+                        let size = window.geometry().size;
+                        let cx = loc.x as f64 + size.w as f64 * 0.5;
+                        let cy = loc.y as f64 + size.h as f64 * 0.5;
+                        let edges = crate::decorations::ResizeEdges {
+                            left: pos.x < cx,
+                            right: pos.x >= cx,
+                            top: pos.y < cy,
+                            bottom: pos.y >= cy,
+                        };
+                        let start_data = PointerGrabStartData {
+                            focus: None,
+                            button,
+                            location: pos,
+                        };
+                        let grab = ResizeSurfaceGrab {
+                            start_data,
+                            window,
+                            edges,
+                            initial_rect: Rectangle::new(loc, size),
+                            last_sent_size: size,
+                            pending_size: size,
+                            last_configure: Instant::now() - Duration::from_millis(16),
+                            button,
+                        };
+                        state.wm_cursor_override = Some(cursor_icon_for_resize_edges(edges));
+                        pointer.set_grab(state, grab, serial, Focus::Clear);
+                        return;
+                    }
+                }
             }
-            Some(_) => {}
+            // Never forward clicks on WM chrome (titlebar buttons, borders, divider) to background windows!
+            Some(_) => {
+                return;
+            }
             None => {
                 if let Some(kb) = state.seat.get_keyboard() {
                     kb.set_focus(state, None, serial);
@@ -711,19 +866,39 @@ fn handle_pointer_axis<I: InputBackend>(state: &mut VexelState, event: I::Pointe
     };
 
     let source = event.source();
+    let horiz_v120 = event.amount_v120(Axis::Horizontal);
+    let vert_v120 = event.amount_v120(Axis::Vertical);
     let horiz = event
         .amount(Axis::Horizontal)
-        .unwrap_or_else(|| event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0);
+        .filter(|&v| v != 0.0)
+        .or_else(|| horiz_v120.map(|v| v * 15.0 / 120.0))
+        .unwrap_or(0.0);
     let vert = event
         .amount(Axis::Vertical)
-        .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0);
+        .filter(|&v| v != 0.0)
+        .or_else(|| vert_v120.map(|v| v * 15.0 / 120.0))
+        .unwrap_or(0.0);
 
     let mut frame = AxisFrame::new(event.time_msec()).source(source);
-    if horiz != 0.0 {
-        frame = frame.value(Axis::Horizontal, horiz);
+    if horiz != 0.0 || horiz_v120.is_some_and(|v| v != 0.0) {
+        frame = frame
+            .relative_direction(Axis::Horizontal, event.relative_direction(Axis::Horizontal))
+            .value(Axis::Horizontal, horiz);
+        if let Some(v120) = horiz_v120 {
+            frame = frame.v120(Axis::Horizontal, v120.round() as i32);
+        } else if source == AxisSource::Wheel {
+            frame = frame.v120(Axis::Horizontal, (horiz / 15.0 * 120.0).round() as i32);
+        }
     }
-    if vert != 0.0 {
-        frame = frame.value(Axis::Vertical, vert);
+    if vert != 0.0 || vert_v120.is_some_and(|v| v != 0.0) {
+        frame = frame
+            .relative_direction(Axis::Vertical, event.relative_direction(Axis::Vertical))
+            .value(Axis::Vertical, vert);
+        if let Some(v120) = vert_v120 {
+            frame = frame.v120(Axis::Vertical, v120.round() as i32);
+        } else if source == AxisSource::Wheel {
+            frame = frame.v120(Axis::Vertical, (vert / 15.0 * 120.0).round() as i32);
+        }
     }
     if source == AxisSource::Finger {
         if event.amount(Axis::Horizontal) == Some(0.0) {

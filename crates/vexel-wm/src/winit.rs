@@ -357,7 +357,10 @@ pub fn run_winit_backend(
     );
 
     let mut running = true;
+    let mut last_rendered_gen: u64 = 0;
+    let mut last_frame_sent = std::time::Instant::now() - Duration::from_millis(16);
     while running {
+        let mut force_redraw = false;
         let status = winit_evt_loop.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
                 let new_modes = slice_output_modes(size, state.outputs.len());
@@ -366,6 +369,8 @@ pub fn run_winit_backend(
                     output.set_preferred(mode);
                 }
                 state.relayout_outputs();
+                state.mark_dirty();
+                force_redraw = true;
             }
             WinitEvent::Input(input_event) => process_input_event(state, input_event),
             WinitEvent::CloseRequested => {
@@ -376,14 +381,18 @@ pub fn run_winit_backend(
             WinitEvent::Focus(false) => {
                 release_all_pressed_keys(state);
             }
-            WinitEvent::Focus(true) | WinitEvent::Redraw => {}
+            WinitEvent::Redraw => {
+                force_redraw = true;
+            }
+            WinitEvent::Focus(true) => {}
         });
 
         if matches!(status, PumpStatus::Exit(_)) || !running {
             break;
         }
 
-        for _ in 0..16 {
+        for pass in 0..4 {
+            let gen_before = state.damage_generation;
             let _ = state.display_handle.flush_clients();
             if let Err(err) = event_loop.dispatch(Some(Duration::ZERO), state) {
                 error!(error = %err, "calloop dispatch error");
@@ -391,13 +400,19 @@ pub fn run_winit_backend(
                 break;
             }
             let _ = state.display_handle.flush_clients();
+            if pass > 0 && state.damage_generation == gen_before {
+                break;
+            }
         }
         if !running {
             break;
         }
 
         let size = backend.window_size();
-        let cur_scale = state.output_scale_f64();
+        let cur_scale = state
+            .primary_output()
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or_else(|| state.output_scale_f64());
         if size != tracked_size || (cur_scale - tracked_scale).abs() > 1e-4 {
             tracked_size = size;
             tracked_scale = cur_scale;
@@ -406,80 +421,122 @@ pub fn run_winit_backend(
                 Scale::from(tracked_scale),
                 Transform::Flipped180,
             );
+            force_redraw = true;
         }
 
-        let damage = Rectangle::from_size(size);
-        let clear_color = state.bg_clear_color();
+        let animating = state.prune_finished_animations();
+        let needs_render = force_redraw
+            || state.damage_generation != last_rendered_gen
+            || animating
+            || state.pending_screenshot.is_some()
+            || state.pending_screencopies.iter().any(|r| !r.send_damage);
 
-        if state.alt_tab.is_some() {
-            capture_missing_alt_tab_thumbs(backend.renderer(), state);
-        }
+        if needs_render {
+            let render_gen = state.damage_generation;
+            let clear_color = state.bg_clear_color();
 
-        {
-            match backend.bind() {
-                Ok((renderer, mut framebuffer)) => {
-                    let elements =
-                        collect_nested_canvas_elements(renderer, state, Scale::from(cur_scale));
-                    if let Err(err) = damage_tracker.render_output(
-                        renderer,
-                        &mut framebuffer,
-                        0,
-                        &elements,
-                        clear_color,
-                    ) {
-                        error!(error = ?err, "render_output failed");
-                    } else {
-                        if let Some(shot_path) = state.pending_screenshot.take() {
-                            save_raw_framebuffer(renderer, &framebuffer, size, true, &shot_path);
-                        }
-                        if !state.pending_screencopies.is_empty() {
-                            let mut sc_reqs = std::mem::take(&mut state.pending_screencopies);
-                            for req in &mut sc_reqs {
-                                if let Some(out) = state.output_by_name(&req.output_name) {
-                                    let out_loc: Point<i32, _> = state
-                                        .output_geometry_or_default(Some(&out))
-                                        .loc
-                                        .to_physical_precise_round(Scale::from(cur_scale));
-                                    req.region_phys.loc.x += out_loc.x;
-                                    req.region_phys.loc.y += out_loc.y;
+            if state.alt_tab.is_some() {
+                capture_missing_alt_tab_thumbs(backend.renderer(), state);
+            }
+
+            let mut submitted_damage: Option<Vec<Rectangle<i32, smithay::utils::Physical>>> = None;
+            {
+                match backend.bind() {
+                    Ok((renderer, mut framebuffer)) => {
+                        let elements =
+                            collect_nested_canvas_elements(renderer, state, Scale::from(cur_scale));
+                        match damage_tracker.render_output(
+                            renderer,
+                            &mut framebuffer,
+                            0,
+                            &elements,
+                            clear_color,
+                        ) {
+                            Ok(render_res) => {
+                                submitted_damage =
+                                    render_res.damage.map(|d| d.to_vec());
+                                if let Some(shot_path) = state.pending_screenshot.take() {
+                                    save_raw_framebuffer(renderer, &framebuffer, size, true, &shot_path);
+                                }
+                                if !state.pending_screencopies.is_empty() {
+                                    let mut sc_reqs = std::mem::take(&mut state.pending_screencopies);
+                                    for req in &mut sc_reqs {
+                                        if let Some(out) = state.output_by_name(&req.output_name) {
+                                            let out_loc: Point<i32, _> = state
+                                                .output_geometry_or_default(Some(&out))
+                                                .loc
+                                                .to_physical_precise_round(Scale::from(cur_scale));
+                                            req.region_phys.loc.x += out_loc.x;
+                                            req.region_phys.loc.y += out_loc.y;
+                                        }
+                                    }
+                                    fulfill_screencopies_from_framebuffer(
+                                        renderer,
+                                        &framebuffer,
+                                        size,
+                                        true,
+                                        sc_reqs,
+                                    );
                                 }
                             }
-                            fulfill_screencopies_from_framebuffer(
-                                renderer,
-                                &framebuffer,
-                                size,
-                                true,
-                                sc_reqs,
-                            );
+                            Err(err) => {
+                                error!(error = ?err, "render_output failed");
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    error!(error = ?err, "backend.bind failed");
+                    Err(err) => {
+                        error!(error = ?err, "backend.bind failed");
+                    }
                 }
             }
-        }
 
-        if let Err(err) = backend.submit(Some(&[damage])) {
-            error!(error = ?err, "backend.submit failed");
-        }
+            last_rendered_gen = render_gen;
 
-        let elapsed = state.start_time.elapsed();
-        for output in &state.outputs {
-            state.space.elements().for_each(|window| {
-                window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
-            });
-            let map = layer_map_for_output(output);
-            for layer in map.layers() {
-                layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+            if force_redraw {
+                let full_damage = Rectangle::from_size(size);
+                if let Err(err) = backend.submit(Some(&[full_damage])) {
+                    error!(error = ?err, "backend.submit failed");
+                }
+            } else if let Some(dmg) = submitted_damage.as_deref() {
+                if !dmg.is_empty() {
+                    if let Err(err) = backend.submit(Some(dmg)) {
+                        error!(error = ?err, "backend.submit failed");
+                    }
+                }
             }
+
+            let elapsed = state.start_time.elapsed();
+            for output in &state.outputs {
+                state.space.elements().for_each(|window| {
+                    window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                });
+                let map = layer_map_for_output(output);
+                for layer in map.layers() {
+                    layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                }
+            }
+            last_frame_sent = std::time::Instant::now();
+        } else if last_frame_sent.elapsed() >= Duration::from_millis(50) {
+            let elapsed = state.start_time.elapsed();
+            for output in &state.outputs {
+                state.space.elements().for_each(|window| {
+                    window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                });
+                let map = layer_map_for_output(output);
+                for layer in map.layers() {
+                    layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                }
+            }
+            last_frame_sent = std::time::Instant::now();
         }
+
         state.check_idle_lock();
         state.space.refresh();
         state.popups.cleanup();
 
         let _ = state.display_handle.flush_clients();
-        if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(4)), state) {
+        let sleep_ms = if animating { 8 } else { 16 };
+        if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(sleep_ms)), state) {
             error!(error = %err, "calloop dispatch error");
             break;
         }

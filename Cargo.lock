@@ -3152,6 +3152,7 @@ dependencies = [
  "cosmic-text",
  "png 0.17.16",
  "resvg",
+ "serde_json",
  "tiny-skia",
  "vexel-protocol",
 ]

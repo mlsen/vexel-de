@@ -204,7 +204,9 @@ fn queue_screencopy(
         overlay_cursor: data.overlay_cursor,
         send_damage,
     });
-    state.mark_dirty();
+    if !send_damage {
+        state.mark_dirty();
+    }
 }
 
 /// Copies a tight RGBA8 source buffer (`w * h * 4`) into a strided BGRA8 (`wl_shm::Format::Argb8888`) destination buffer,
@@ -231,10 +233,10 @@ pub(crate) fn copy_rgba_to_bgra(
             .iter()
             .zip(dst_bgra[d_off..d_off + src_stride].as_chunks_mut::<4>().0.iter_mut())
         {
-            d[0] = s[2]; // B
-            d[1] = s[1]; // G
-            d[2] = s[0]; // R
-            d[3] = s[3]; // A
+            let px = u32::from_le_bytes(*s);
+            let bgra =
+                (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+            *d = bgra.to_le_bytes();
         }
     }
     true

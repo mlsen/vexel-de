@@ -59,7 +59,7 @@ use crate::notifications::{
     start_notification_daemon, NotificationDaemonHandle, NotificationEvent, NotificationStore,
     Urgency,
 };
-use crate::osd::{adjust_backlight, render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
+use crate::osd::{render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
 use crate::popup_menu::{render_tooltip, PopupMenuAction, PopupMenuEntry, PopupMenuState};
 use crate::quick_settings::{quick_settings_height, QuickSettingsHit, QuickSettingsState, QS_WIDTH};
@@ -81,6 +81,7 @@ struct OutputTaskbar {
     height: u32,
     configured: bool,
     dirty: bool,
+    frame_pending_since: Option<Instant>,
     canvas: Option<Canvas>,
     taskbar: TaskbarState,
 }
@@ -92,6 +93,8 @@ struct ActiveOverlay {
     height: u32,
     configured: bool,
     dirty: bool,
+    frame_pending_since: Option<Instant>,
+    canvas: Option<Canvas>,
     state: OverlayState,
 }
 
@@ -102,6 +105,8 @@ struct ActiveQuickSettings {
     height: u32,
     configured: bool,
     dirty: bool,
+    frame_pending_since: Option<Instant>,
+    canvas: Option<Canvas>,
     state: QuickSettingsState,
 }
 
@@ -112,6 +117,7 @@ struct ActiveCalendar {
     height: u32,
     configured: bool,
     dirty: bool,
+    canvas: Option<Canvas>,
     state: CalendarState,
 }
 
@@ -122,6 +128,7 @@ struct ActiveToastStack {
     height: u32,
     configured: bool,
     dirty: bool,
+    canvas: Option<Canvas>,
 }
 
 struct ActivePopupMenu {
@@ -131,6 +138,7 @@ struct ActivePopupMenu {
     height: u32,
     configured: bool,
     dirty: bool,
+    canvas: Option<Canvas>,
     state: PopupMenuState,
 }
 
@@ -141,6 +149,7 @@ struct ActiveTooltip {
     height: u32,
     configured: bool,
     dirty: bool,
+    canvas: Option<Canvas>,
     label: String,
 }
 
@@ -151,8 +160,16 @@ struct ActiveOsd {
     height: u32,
     configured: bool,
     dirty: bool,
+    canvas: Option<Canvas>,
     kind: OsdKind,
     expires_at: Instant,
+}
+
+fn frame_ready(pending_since: Option<Instant>) -> bool {
+    match pending_since {
+        None => true,
+        Some(since) => since.elapsed() >= Duration::from_millis(33),
+    }
 }
 
 struct ShellApp {
@@ -204,6 +221,7 @@ struct ShellApp {
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    modifiers: Modifiers,
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
     exit: bool,
 
@@ -275,6 +293,7 @@ impl ShellApp {
             height: bar_h,
             configured: false,
             dirty: true,
+            frame_pending_since: None,
             canvas: None,
             taskbar: tb,
         });
@@ -321,14 +340,24 @@ impl ShellApp {
                 } else {
                     None
                 };
+                let fill_ratio_milli = icon
+                    .as_ref()
+                    .map(|p| (p.opaque_fill_ratio() * 1000.0).round().clamp(0.0, 1000.0) as u16)
+                    .unwrap_or(0);
                 entries.push(PinnedAppEntry {
+                    config_key: exec.clone(),
                     name: app.name.clone(),
                     exec: app.exec.clone(),
                     badge: app.badge.clone(),
                     icon,
+                    fill_ratio_milli,
                 });
             } else {
                 let icon = self.icon_loader.load(exec, None, is_dark, false, 48, text_col);
+                let fill_ratio_milli = icon
+                    .as_ref()
+                    .map(|p| (p.opaque_fill_ratio() * 1000.0).round().clamp(0.0, 1000.0) as u16)
+                    .unwrap_or(0);
                 let badge: String = exec
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric())
@@ -336,10 +365,12 @@ impl ShellApp {
                     .collect::<String>()
                     .to_ascii_uppercase();
                 entries.push(PinnedAppEntry {
+                    config_key: exec.clone(),
                     name: exec.clone(),
                     exec: exec.clone(),
                     badge: if badge.is_empty() { "AP".into() } else { badge },
                     icon,
+                    fill_ratio_milli,
                 });
             }
         }
@@ -353,7 +384,7 @@ impl ShellApp {
     fn refresh_window_icons(&mut self) {
         let is_dark = self.theme.meta.appearance == Appearance::Dark;
         let text_col = Color::from_hex_or(&self.theme.colors.text_primary, Color::WHITE);
-        let mut map: HashMap<String, vexel_ui::IconPixmap> = HashMap::new();
+        let mut map: HashMap<String, (vexel_ui::IconPixmap, u16)> = HashMap::new();
         for win in &self.all_windows {
             let key = win.app_id.to_ascii_lowercase();
             if key.is_empty() || map.contains_key(&key) {
@@ -364,7 +395,8 @@ impl ShellApp {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&win.app_id);
             if let Some(pix) = self.icon_loader.load(icon_name, None, is_dark, false, 48, text_col) {
-                map.insert(key, pix);
+                let ratio = (pix.opaque_fill_ratio() * 1000.0).round().clamp(0.0, 1000.0) as u16;
+                map.insert(key, (pix, ratio));
             }
         }
         for bar in &mut self.bars {
@@ -423,22 +455,6 @@ impl ShellApp {
             },
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item {
-                label: "Theme: Catppuccin Mocha".into(),
-                shortcut: Some("Sup+4".into()),
-                enabled: true,
-                checked: self.theme.meta.id == "catppuccin-mocha",
-                danger: false,
-                action: PopupMenuAction::SetTheme("catppuccin-mocha".into()),
-            },
-            PopupMenuEntry::Item {
-                label: "Theme: Slate Carbon".into(),
-                shortcut: Some("Sup+1".into()),
-                enabled: true,
-                checked: self.theme.meta.id == "slate-carbon",
-                danger: false,
-                action: PopupMenuAction::SetTheme("slate-carbon".into()),
-            },
-            PopupMenuEntry::Item {
                 label: vexel_i18n::t("shell.menu.settings_themes"),
                 shortcut: Some("Sup+I".into()),
                 enabled: true,
@@ -477,6 +493,41 @@ impl ShellApp {
         self.open_popup_menu(entries, x, Some(y), primary_out.as_ref(), qh);
     }
 
+    fn close_all_popups(&mut self) {
+        self.close_overlay();
+        self.close_quick_settings();
+        self.close_calendar();
+        self.close_popup_menu();
+        self.hide_tooltip();
+    }
+
+    fn output_logical_size(&self, target_output: Option<&wl_output::WlOutput>) -> (i32, i32) {
+        if let Some(out) = target_output {
+            if let Some(info) = self.output_state.info(out) {
+                if let Some((w, h)) = info.logical_size {
+                    if w > 0 && h > 0 {
+                        return (w, h);
+                    }
+                }
+            }
+            if let Some(bar) = self.bars.iter().find(|b| &b.wl_output == out) {
+                if bar.width > 0 {
+                    return (bar.width as i32, 900);
+                }
+            }
+        }
+        let bar_w = self.bars.first().map(|b| b.width as i32).unwrap_or(1280);
+        let first_h = self
+            .bars
+            .first()
+            .and_then(|b| self.output_state.info(&b.wl_output))
+            .and_then(|i| i.logical_size)
+            .map(|(_, h)| h)
+            .filter(|&h| h > 0)
+            .unwrap_or(900);
+        (bar_w, first_h)
+    }
+
     fn open_or_toggle_overlay(
         &mut self,
         kind: OverlayKind,
@@ -492,6 +543,8 @@ impl ShellApp {
         self.close_overlay();
         self.close_quick_settings();
         self.close_calendar();
+        self.close_popup_menu();
+        self.hide_tooltip();
         self.sync_from_wm();
 
         let state = OverlayState::new(kind, &self.apps, &self.all_windows);
@@ -536,6 +589,8 @@ impl ShellApp {
             height: h,
             configured: false,
             dirty: true,
+            frame_pending_since: None,
+            canvas: None,
             state,
         });
         for bar in &mut self.bars {
@@ -599,6 +654,8 @@ impl ShellApp {
             height: qs_h,
             configured: false,
             dirty: true,
+            frame_pending_since: None,
+            canvas: None,
             state: QuickSettingsState::new(),
         });
         for bar in &mut self.bars {
@@ -656,6 +713,7 @@ impl ShellApp {
             height: CAL_HEIGHT,
             configured: false,
             dirty: true,
+            canvas: None,
             state: CalendarState::new_today(),
         });
         for bar in &mut self.bars {
@@ -692,9 +750,9 @@ impl ShellApp {
             return;
         }
         let (mw, mh) = state.logical_size();
-        let bar_w = self.bars.first().map(|b| b.width as i32).unwrap_or(1280);
+        let (out_w, out_h) = self.output_logical_size(target_output);
         let bar_h = self.theme.geometry.taskbar_height.max(32) as i32;
-        let max_left = (bar_w - mw as i32 - 8).max(8);
+        let max_left = (out_w - mw as i32 - 8).max(8);
         let left = (anchor_x - (mw as i32 / 2)).clamp(8, max_left);
 
         let surface = self.compositor_state.create_surface(qh);
@@ -706,8 +764,9 @@ impl ShellApp {
             target_output,
         );
         if let Some(top_y) = anchor_top_y {
+            let max_top = (out_h - bar_h - mh as i32 - 8).max(6);
             layer.set_anchor(Anchor::TOP | Anchor::LEFT);
-            layer.set_margin(top_y.max(6), 0, 0, anchor_x.clamp(8, max_left));
+            layer.set_margin(top_y.clamp(6, max_top), 0, 0, anchor_x.clamp(8, max_left));
         } else {
             layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
             layer.set_margin(0, 0, bar_h + 6, left);
@@ -727,6 +786,7 @@ impl ShellApp {
             height: mh,
             configured: false,
             dirty: true,
+            canvas: None,
             state,
         });
     }
@@ -756,11 +816,11 @@ impl ShellApp {
         }
         self.hide_tooltip();
 
-        let tw = ((label.chars().count() as u32) * 7 + 22).clamp(64, 280);
-        let th: u32 = 26;
-        let bar_w = self.bars.first().map(|b| b.width as i32).unwrap_or(1280);
+        let tw = vexel_ui::scale_logical_u32(((label.chars().count() as u32) * 7 + 22).clamp(64, 320));
+        let th: u32 = vexel_ui::scale_logical_u32(26);
+        let (out_w, _) = self.output_logical_size(target_output);
         let bar_h = self.theme.geometry.taskbar_height.max(32) as i32;
-        let max_left = (bar_w - tw as i32 - 8).max(8);
+        let max_left = (out_w - tw as i32 - 8).max(8);
         let left = (anchor_x - (tw as i32 / 2)).clamp(8, max_left);
 
         let surface = self.compositor_state.create_surface(qh);
@@ -788,6 +848,7 @@ impl ShellApp {
             height: th,
             configured: false,
             dirty: true,
+            canvas: None,
             label,
         });
     }
@@ -828,24 +889,32 @@ impl ShellApp {
                 self.sync_from_wm();
             }
             PopupMenuAction::PinApp { exec, .. } => {
-                if !exec.is_empty() && !self.pinned_execs.iter().any(|e| e.eq_ignore_ascii_case(&exec)) {
+                if !exec.is_empty() && !self.is_exec_pinned(&exec) {
                     self.pinned_execs.push(exec);
                     self.save_pinned_execs();
                 }
             }
             PopupMenuAction::UnpinApp(exec) => {
                 let before = self.pinned_execs.len();
-                self.pinned_execs.retain(|e| !e.eq_ignore_ascii_case(&exec));
+                let target_bin = exec.split_whitespace().next().unwrap_or(&exec);
+                let resolved_exec = find_app_for_id(&self.apps, &exec)
+                    .map(|a| a.exec.clone())
+                    .unwrap_or_default();
+                self.pinned_execs.retain(|e| {
+                    let e_bin = e.split_whitespace().next().unwrap_or(e);
+                    let e_resolved = find_app_for_id(&self.apps, e)
+                        .map(|a| a.exec.clone())
+                        .unwrap_or_default();
+                    !e.eq_ignore_ascii_case(&exec)
+                        && !e_bin.eq_ignore_ascii_case(target_bin)
+                        && (resolved_exec.is_empty() || !e_resolved.eq_ignore_ascii_case(&resolved_exec))
+                });
                 if self.pinned_execs.len() != before {
                     self.save_pinned_execs();
                 }
             }
             PopupMenuAction::Spawn(cmd) => {
                 ipc_client::spawn(&cmd);
-            }
-            PopupMenuAction::SetTheme(name) => {
-                ipc_client::set_theme(&name);
-                self.sync_from_wm();
             }
             PopupMenuAction::ShowDesktop => {
                 ipc_client::show_desktop();
@@ -985,6 +1054,7 @@ impl ShellApp {
                         height: h,
                         configured: false,
                         dirty: true,
+                        canvas: None,
                     });
                 } else if let Some(ts) = &mut self.toast_stack {
                     ts.dirty = true;
@@ -1050,7 +1120,7 @@ impl ShellApp {
             self.sync_toast_surface(qh);
             self.last_toast_tick = Instant::now();
         } else if self.toast_stack.is_some()
-            && self.last_toast_tick.elapsed() >= Duration::from_millis(250)
+            && self.last_toast_tick.elapsed() >= Duration::from_millis(500)
         {
             self.last_toast_tick = Instant::now();
             if let Some(ts) = &mut self.toast_stack {
@@ -1125,6 +1195,15 @@ impl ShellApp {
                 if let Some(pm) = &mut self.popup_menu {
                     pm.dirty = true;
                 }
+                if let Some(cal) = &mut self.calendar {
+                    cal.dirty = true;
+                }
+                if let Some(tt) = &mut self.tooltip {
+                    tt.dirty = true;
+                }
+                if let Some(osd) = &mut self.osd {
+                    osd.dirty = true;
+                }
                 let is_dark = theme.meta.appearance == Appearance::Dark;
                 let text_col = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
                 self.tray_worker.set_appearance(is_dark, text_col);
@@ -1138,7 +1217,7 @@ impl ShellApp {
     fn sync_from_wm(&mut self) {
         self.sync_windows_from_wm();
 
-        if self.last_theme_poll.elapsed() >= Duration::from_secs(5) {
+        if self.last_theme_poll.elapsed() >= Duration::from_secs(15) {
             self.last_theme_poll = Instant::now();
             self.sync_theme_from_wm();
         }
@@ -1153,11 +1232,12 @@ impl ShellApp {
                 bar.dirty = true;
             }
             if let Some(cal) = &mut self.calendar {
+                cal.state.refresh_today();
                 cal.dirty = true;
             }
         }
 
-        if self.last_stats_poll.elapsed() >= Duration::from_secs(1) {
+        if self.last_stats_poll.elapsed() >= Duration::from_secs(3) {
             self.last_stats_poll = Instant::now();
             let sh_pss = ipc_client::read_self_pss_kib();
             let wm_pss = ipc_client::get_stats()
@@ -1224,6 +1304,7 @@ impl ShellApp {
         }
         surface.commit();
         bar.dirty = false;
+        bar.frame_pending_since = Some(Instant::now());
     }
 
     fn draw_overlay(&mut self, qh: &QueueHandle<Self>) {
@@ -1249,9 +1330,17 @@ impl ShellApp {
             return;
         };
 
-        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+        let need_new = ov
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
+            ov.canvas = Canvas::new(phys_w, phys_h);
+        }
+        if let Some(ref mut canvas) = ov.canvas {
             ov.state
-                .render(&mut canvas, &mut self.text_engine, &mut self.icon_loader, &self.theme, buf_scale as f32);
+                .render(canvas, &mut self.text_engine, &mut self.icon_loader, &self.theme, buf_scale as f32);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
@@ -1265,6 +1354,7 @@ impl ShellApp {
         }
         surface.commit();
         ov.dirty = false;
+        ov.frame_pending_since = Some(Instant::now());
     }
 
     fn draw_quick_settings(&mut self, qh: &QueueHandle<Self>) {
@@ -1290,9 +1380,17 @@ impl ShellApp {
             return;
         };
 
-        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+        let need_new = qs
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
+            qs.canvas = Canvas::new(phys_w, phys_h);
+        }
+        if let Some(ref mut canvas) = qs.canvas {
             qs.state.render(
-                &mut canvas,
+                canvas,
                 &mut self.text_engine,
                 &self.theme,
                 &self.system_status,
@@ -1315,6 +1413,7 @@ impl ShellApp {
         }
         surface.commit();
         qs.dirty = false;
+        qs.frame_pending_since = Some(Instant::now());
     }
 
     fn draw_calendar(&mut self, qh: &QueueHandle<Self>) {
@@ -1340,9 +1439,17 @@ impl ShellApp {
             return;
         };
 
-        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+        let need_new = cal
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
+            cal.canvas = Canvas::new(phys_w, phys_h);
+        }
+        if let Some(ref mut canvas) = cal.canvas {
             cal.state.render(
-                &mut canvas,
+                canvas,
                 &mut self.text_engine,
                 &self.theme,
                 &self.clock_time,
@@ -1387,9 +1494,17 @@ impl ShellApp {
             return;
         };
 
-        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+        let need_new = ts
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
+            ts.canvas = Canvas::new(phys_w, phys_h);
+        }
+        if let Some(ref mut canvas) = ts.canvas {
             self.notifications.render_toasts(
-                &mut canvas,
+                canvas,
                 &mut self.text_engine,
                 &self.theme,
                 buf_scale as f32,
@@ -1428,9 +1543,17 @@ impl ShellApp {
         ) else {
             return;
         };
-        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+        let need_new = pm
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
+            pm.canvas = Canvas::new(phys_w, phys_h);
+        }
+        if let Some(ref mut canvas) = pm.canvas {
             pm.state
-                .render(&mut canvas, &mut self.text_engine, &self.theme, buf_scale as f32);
+                .render(canvas, &mut self.text_engine, &self.theme, buf_scale as f32);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
         let surface = pm.layer.wl_surface();
@@ -1462,9 +1585,17 @@ impl ShellApp {
         ) else {
             return;
         };
-        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+        let need_new = tt
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
+            tt.canvas = Canvas::new(phys_w, phys_h);
+        }
+        if let Some(ref mut canvas) = tt.canvas {
             render_tooltip(
-                &mut canvas,
+                canvas,
                 &mut self.text_engine,
                 &self.theme,
                 &tt.label,
@@ -1516,6 +1647,7 @@ impl ShellApp {
                 height: h,
                 configured: false,
                 dirty: true,
+                canvas: None,
                 kind,
                 expires_at,
             });
@@ -1553,14 +1685,32 @@ impl ShellApp {
                 );
             }
             "bright_up" => {
-                let pct = adjust_backlight(5).unwrap_or(100);
-                self.show_osd(OsdKind::Brightness { pct }, qh);
+                if let Some(cur) = self.system_status.brightness_pct {
+                    let next = cur.saturating_add(5).clamp(5, 100);
+                    self.system_status.brightness_pct = Some(next);
+                    self.sys_worker.set_brightness(next);
+                    self.show_osd(OsdKind::Brightness { pct: next }, qh);
+                }
             }
             "bright_down" => {
-                let pct = adjust_backlight(-5).unwrap_or(50);
-                self.show_osd(OsdKind::Brightness { pct }, qh);
+                if let Some(cur) = self.system_status.brightness_pct {
+                    let next = cur.saturating_sub(5).clamp(5, 100);
+                    self.system_status.brightness_pct = Some(next);
+                    self.sys_worker.set_brightness(next);
+                    self.show_osd(OsdKind::Brightness { pct: next }, qh);
+                }
             }
-            _ => {}
+            other => {
+                if let Some(rest) = other.strip_prefix("desktop ") {
+                    if let Some((c, t)) = rest.split_once('/') {
+                        if let (Ok(current), Ok(total)) = (c.parse::<u8>(), t.parse::<u8>()) {
+                            self.show_osd(OsdKind::Desktop { current, total }, qh);
+                        }
+                    }
+                } else if let Some(code) = other.strip_prefix("layout ") {
+                    self.show_osd(OsdKind::layout(code.trim()), qh);
+                }
+            }
         }
     }
 
@@ -1583,9 +1733,17 @@ impl ShellApp {
         ) else {
             return;
         };
-        if let Some(mut canvas) = Canvas::new(phys_w, phys_h) {
+        let need_new = osd
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
+            osd.canvas = Canvas::new(phys_w, phys_h);
+        }
+        if let Some(ref mut canvas) = osd.canvas {
             render_osd(
-                &mut canvas,
+                canvas,
                 &mut self.text_engine,
                 &self.theme,
                 osd.kind,
@@ -1610,13 +1768,14 @@ impl ShellApp {
         match sym {
             Keysym::Down | Keysym::Tab => {
                 if let Some(ov) = &mut self.overlay {
-                    ov.state.move_selection(1);
+                    let delta = if self.modifiers.shift { -1 } else { 1 };
+                    ov.state.move_selection(delta);
                     ov.dirty = true;
                 }
                 self.draw_dirty(qh);
                 return true;
             }
-            Keysym::Up => {
+            Keysym::ISO_Left_Tab | Keysym::Up => {
                 if let Some(ov) = &mut self.overlay {
                     ov.state.move_selection(-1);
                     ov.dirty = true;
@@ -1624,10 +1783,19 @@ impl ShellApp {
                 self.draw_dirty(qh);
                 return true;
             }
-            Keysym::BackSpace => {
+            Keysym::Page_Down => {
                 if let Some(ov) = &mut self.overlay {
-                    ov.state.query.pop();
-                    ov.state.rebuild_items(&self.apps, &self.all_windows);
+                    let step = ov.state.visible_rows() as isize;
+                    ov.state.move_selection(step);
+                    ov.dirty = true;
+                }
+                self.draw_dirty(qh);
+                return true;
+            }
+            Keysym::Page_Up => {
+                if let Some(ov) = &mut self.overlay {
+                    let step = ov.state.visible_rows() as isize;
+                    ov.state.move_selection(-step);
                     ov.dirty = true;
                 }
                 self.draw_dirty(qh);
@@ -1635,31 +1803,73 @@ impl ShellApp {
             }
             _ => {}
         }
-        if let Some(txt) = utf8 {
-            let printable: String = txt.chars().filter(|c| !c.is_control()).collect();
-            if !printable.is_empty() {
-                if let Some(ov) = &mut self.overlay {
-                    ov.state.query.push_str(&printable);
+
+        let input_key = match sym {
+            Keysym::Left => vexel_ui::InputKey::Left,
+            Keysym::Right => vexel_ui::InputKey::Right,
+            Keysym::Home => vexel_ui::InputKey::Home,
+            Keysym::End => vexel_ui::InputKey::End,
+            Keysym::BackSpace => vexel_ui::InputKey::BackSpace,
+            Keysym::Delete => vexel_ui::InputKey::Delete,
+            _ => {
+                if let Some(ch) = sym.key_char() {
+                    vexel_ui::InputKey::Char(ch)
+                } else {
+                    vexel_ui::InputKey::Other
+                }
+            }
+        };
+
+        let ev = if let Some(ov) = &mut self.overlay {
+            let e = ov.state.input.handle_key(
+                input_key,
+                utf8,
+                self.modifiers.ctrl,
+                self.modifiers.shift,
+                self.modifiers.alt,
+            );
+            match e {
+                vexel_ui::TextInputEvent::Changed => {
                     ov.state.rebuild_items(&self.apps, &self.all_windows);
                     ov.dirty = true;
                 }
-                self.draw_dirty(qh);
-                return true;
+                vexel_ui::TextInputEvent::Moved => {
+                    ov.dirty = true;
+                }
+                _ => {}
             }
+            e
+        } else {
+            vexel_ui::TextInputEvent::Ignored
+        };
+
+        if matches!(ev, vexel_ui::TextInputEvent::Changed | vexel_ui::TextInputEvent::Moved) {
+            self.draw_dirty(qh);
+            return true;
         }
         false
     }
 
     fn draw_dirty(&mut self, qh: &QueueHandle<Self>) {
         for idx in 0..self.bars.len() {
-            if self.bars[idx].dirty {
+            if self.bars[idx].dirty && frame_ready(self.bars[idx].frame_pending_since) {
                 self.draw_bar_idx(idx, qh);
             }
         }
-        if self.overlay.as_ref().map(|o| o.dirty).unwrap_or(false) {
+        if self
+            .overlay
+            .as_ref()
+            .map(|o| o.dirty && frame_ready(o.frame_pending_since))
+            .unwrap_or(false)
+        {
             self.draw_overlay(qh);
         }
-        if self.quick_settings.as_ref().map(|q| q.dirty).unwrap_or(false) {
+        if self
+            .quick_settings
+            .as_ref()
+            .map(|q| q.dirty && frame_ready(q.frame_pending_since))
+            .unwrap_or(false)
+        {
             self.draw_quick_settings(qh);
         }
         if self.calendar.as_ref().map(|c| c.dirty).unwrap_or(false) {
@@ -1679,11 +1889,152 @@ impl ShellApp {
         }
     }
 
+    fn is_exec_pinned(&self, exec: &str) -> bool {
+        if exec.is_empty() {
+            return false;
+        }
+        let target_bin = exec.split_whitespace().next().unwrap_or(exec);
+        let resolved_exec = find_app_for_id(&self.apps, exec)
+            .map(|a| a.exec.clone())
+            .unwrap_or_default();
+        self.pinned_execs.iter().any(|e| {
+            let e_bin = e.split_whitespace().next().unwrap_or(e);
+            let e_resolved = find_app_for_id(&self.apps, e)
+                .map(|a| a.exec.clone())
+                .unwrap_or_default();
+            e.eq_ignore_ascii_case(exec)
+                || e_bin.eq_ignore_ascii_case(target_bin)
+                || (!resolved_exec.is_empty() && e_resolved.eq_ignore_ascii_case(&resolved_exec))
+        })
+    }
+
+    fn open_window_context_menu(
+        &mut self,
+        id: u64,
+        anchor_x: i32,
+        anchor_top_y: Option<i32>,
+        target_output: Option<&wl_output::WlOutput>,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let Some(win) = self.all_windows.iter().find(|w| w.id == id).cloned() {
+            let toggle_lbl = if win.minimized {
+                vexel_i18n::t("shell.menu.restore")
+            } else {
+                vexel_i18n::t("shell.menu.minimize")
+            };
+            let max_lbl = if win.snap == Some(vexel_protocol::SnapZone::Maximize) {
+                vexel_i18n::t("shell.menu.unmaximize")
+            } else {
+                vexel_i18n::t("shell.menu.maximize")
+            };
+            let app_exec = find_app_for_id(&self.apps, &win.app_id)
+                .map(|a| a.exec.clone())
+                .unwrap_or_else(|| win.app_id.clone());
+            let is_pinned = self.is_exec_pinned(&app_exec);
+            let mut entries = vec![
+                PopupMenuEntry::Item {
+                    label: toggle_lbl,
+                    shortcut: None,
+                    enabled: true,
+                    checked: false,
+                    danger: false,
+                    action: PopupMenuAction::ToggleWindow(id),
+                },
+                PopupMenuEntry::Item {
+                    label: max_lbl,
+                    shortcut: Some("Sup+↑".into()),
+                    enabled: true,
+                    checked: false,
+                    danger: false,
+                    action: PopupMenuAction::MaximizeWindow(id),
+                },
+                PopupMenuEntry::Item {
+                    label: vexel_i18n::t("shell.menu.all_desktops"),
+                    shortcut: Some("Sup+Ctl+S".into()),
+                    enabled: true,
+                    checked: win.sticky,
+                    danger: false,
+                    action: PopupMenuAction::ToggleSticky(id),
+                },
+            ];
+            if self.desktop_state.count > 1 {
+                entries.push(PopupMenuEntry::Separator);
+                for d in 1..=self.desktop_state.count.min(9) {
+                    if d != win.desktop || win.sticky {
+                        entries.push(PopupMenuEntry::Item {
+                            label: vexel_i18n::tf(
+                                "shell.menu.move_to_desktop",
+                                &[("desktop", &d.to_string())],
+                            ),
+                            shortcut: None,
+                            enabled: true,
+                            checked: false,
+                            danger: false,
+                            action: PopupMenuAction::MoveToDesktop { id, desktop: d },
+                        });
+                    }
+                }
+            }
+            if !app_exec.is_empty() {
+                entries.push(PopupMenuEntry::Separator);
+                if is_pinned {
+                    entries.push(PopupMenuEntry::Item {
+                        label: vexel_i18n::t("shell.menu.unpin_taskbar"),
+                        shortcut: None,
+                        enabled: true,
+                        checked: false,
+                        danger: false,
+                        action: PopupMenuAction::UnpinApp(app_exec),
+                    });
+                } else {
+                    entries.push(PopupMenuEntry::Item {
+                        label: vexel_i18n::t("shell.menu.pin_taskbar"),
+                        shortcut: None,
+                        enabled: true,
+                        checked: false,
+                        danger: false,
+                        action: PopupMenuAction::PinApp {
+                            name: win.title.clone(),
+                            exec: app_exec,
+                            icon: win.app_id.clone(),
+                        },
+                    });
+                }
+            }
+            entries.push(PopupMenuEntry::Separator);
+            entries.push(PopupMenuEntry::Item {
+                label: vexel_i18n::t("shell.menu.close"),
+                shortcut: Some("Alt+F4".into()),
+                enabled: true,
+                checked: false,
+                danger: true,
+                action: PopupMenuAction::CloseWindow(id),
+            });
+            self.open_popup_menu(entries, anchor_x, anchor_top_y, target_output, qh);
+        }
+    }
+
     fn trigger_overlay_action(&mut self, action: crate::overlay::OverlayAction, qh: &QueueHandle<Self>) {
+        if let crate::overlay::OverlayAction::PowerAction(cmd) = action {
+            let confirmed = self
+                .overlay
+                .as_mut()
+                .map(|ov| ov.state.check_or_arm_power_confirm(cmd))
+                .unwrap_or(true);
+            if !confirmed {
+                if let Some(ov) = &mut self.overlay {
+                    ov.dirty = true;
+                }
+                self.draw_dirty(qh);
+                return;
+            }
+        }
+
+        let is_calc = matches!(action, crate::overlay::OverlayAction::CalcResult(_));
         let mut query_buf = self
             .overlay
             .as_ref()
-            .map(|o| o.state.query.clone())
+            .map(|o| o.state.input.text().to_string())
             .unwrap_or_default();
 
         let next_kind = execute_action(action, &mut query_buf);
@@ -1691,7 +2042,7 @@ impl ShellApp {
             Some(kind) => {
                 if self.overlay.as_ref().map(|o| o.state.kind) == Some(kind) {
                     if let Some(ov) = &mut self.overlay {
-                        ov.state.query = query_buf;
+                        ov.state.input.set_text(query_buf);
                         ov.state.rebuild_items(&self.apps, &self.all_windows);
                         ov.dirty = true;
                     }
@@ -1701,6 +2052,9 @@ impl ShellApp {
             }
             None => {
                 self.close_overlay();
+                if is_calc {
+                    self.show_osd(OsdKind::Copied, qh);
+                }
                 self.sync_from_wm();
             }
         }
@@ -1731,9 +2085,24 @@ impl CompositorHandler for ShellApp {
         &mut self,
         _conn: &Connection,
         qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        for bar in &mut self.bars {
+            if bar.layer.wl_surface() == surface {
+                bar.frame_pending_since = None;
+            }
+        }
+        if let Some(ov) = &mut self.overlay {
+            if ov.layer.wl_surface() == surface {
+                ov.frame_pending_since = None;
+            }
+        }
+        if let Some(qs) = &mut self.quick_settings {
+            if qs.layer.wl_surface() == surface {
+                qs.frame_pending_since = None;
+            }
+        }
         self.draw_dirty(qh);
     }
 
@@ -2054,6 +2423,24 @@ impl KeyboardHandler for ShellApp {
             self.close_quick_settings();
             self.draw_dirty(qh);
         }
+        let is_cal = self
+            .calendar
+            .as_ref()
+            .map(|c| c.layer.wl_surface() == surface)
+            .unwrap_or(false);
+        if is_cal {
+            self.close_calendar();
+            self.draw_dirty(qh);
+        }
+        let is_pm = self
+            .popup_menu
+            .as_ref()
+            .map(|p| p.layer.wl_surface() == surface)
+            .unwrap_or(false);
+        if is_pm {
+            self.close_popup_menu();
+            self.draw_dirty(qh);
+        }
     }
 
     fn press_key(
@@ -2072,14 +2459,28 @@ impl KeyboardHandler for ShellApp {
                 }
                 Keysym::Down | Keysym::Tab => {
                     if let Some(pm) = &mut self.popup_menu {
-                        pm.state.move_selection(1);
+                        pm.state.move_selection(if self.modifiers.shift { -1 } else { 1 });
                         pm.dirty = true;
                     }
                     self.draw_dirty(qh);
                 }
-                Keysym::Up => {
+                Keysym::ISO_Left_Tab | Keysym::Up => {
                     if let Some(pm) = &mut self.popup_menu {
                         pm.state.move_selection(-1);
+                        pm.dirty = true;
+                    }
+                    self.draw_dirty(qh);
+                }
+                Keysym::Home => {
+                    if let Some(pm) = &mut self.popup_menu {
+                        pm.state.select_edge(true);
+                        pm.dirty = true;
+                    }
+                    self.draw_dirty(qh);
+                }
+                Keysym::End => {
+                    if let Some(pm) = &mut self.popup_menu {
+                        pm.state.select_edge(false);
                         pm.dirty = true;
                     }
                     self.draw_dirty(qh);
@@ -2106,13 +2507,33 @@ impl KeyboardHandler for ShellApp {
                 Keysym::Escape => self.close_calendar(),
                 Keysym::Left | Keysym::Page_Up => {
                     if let Some(cal) = &mut self.calendar {
-                        cal.state.prev_month();
+                        if self.modifiers.shift {
+                            cal.state.prev_year();
+                        } else {
+                            cal.state.prev_month();
+                        }
                         cal.dirty = true;
                     }
                 }
                 Keysym::Right | Keysym::Page_Down => {
                     if let Some(cal) = &mut self.calendar {
-                        cal.state.next_month();
+                        if self.modifiers.shift {
+                            cal.state.next_year();
+                        } else {
+                            cal.state.next_month();
+                        }
+                        cal.dirty = true;
+                    }
+                }
+                Keysym::Up => {
+                    if let Some(cal) = &mut self.calendar {
+                        cal.state.prev_year();
+                        cal.dirty = true;
+                    }
+                }
+                Keysym::Down => {
+                    if let Some(cal) = &mut self.calendar {
+                        cal.state.next_year();
                         cal.dirty = true;
                     }
                 }
@@ -2173,9 +2594,10 @@ impl KeyboardHandler for ShellApp {
         _qh: &QueueHandle<Self>,
         _keyboard: &wl_keyboard::WlKeyboard,
         _serial: u32,
-        _modifiers: Modifiers,
+        modifiers: Modifiers,
         _layout: u32,
     ) {
+        self.modifiers = modifiers;
     }
 }
 
@@ -2241,6 +2663,19 @@ impl PointerHandler for ShellApp {
                             None => {}
                         }
                     }
+                    PointerEventKind::Axis { vertical, .. } => {
+                        let dy = vertical.absolute + vertical.discrete as f64 * 15.0;
+                        if dy.abs() > 0.1 {
+                            if let Some(cal) = &mut self.calendar {
+                                if dy > 0.0 {
+                                    cal.state.next_month();
+                                } else {
+                                    cal.state.prev_month();
+                                }
+                                cal.dirty = true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 continue;
@@ -2300,8 +2735,6 @@ impl PointerHandler for ShellApp {
                     }
                     PointerEventKind::Leave { .. } => {
                         if let Some(qs) = &mut self.quick_settings {
-                            qs.state.dragging_volume = false;
-                            qs.state.dragging_brightness = false;
                             if qs.state.hovered.is_some() {
                                 qs.state.hovered = None;
                                 qs.dirty = true;
@@ -2334,10 +2767,15 @@ impl PointerHandler for ShellApp {
                                 }
                             }
                             Some(QuickSettingsHit::ToggleWifi) => {
-                                self.sys_worker.toggle_wifi(self.system_status.wifi_enabled);
-                                self.system_status.wifi_enabled = !self.system_status.wifi_enabled;
-                                if let Some(qs) = &mut self.quick_settings {
-                                    qs.dirty = true;
+                                if self.system_status.net_kind == NetKind::Ethernet {
+                                    self.close_quick_settings();
+                                    ipc_client::spawn("vexel-settings");
+                                } else {
+                                    self.sys_worker.toggle_wifi(self.system_status.wifi_enabled);
+                                    self.system_status.wifi_enabled = !self.system_status.wifi_enabled;
+                                    if let Some(qs) = &mut self.quick_settings {
+                                        qs.dirty = true;
+                                    }
                                 }
                             }
                             Some(QuickSettingsHit::ToggleDnd) => {
@@ -2431,6 +2869,47 @@ impl PointerHandler for ShellApp {
                             None => {}
                         }
                     }
+                    PointerEventKind::Axis { vertical, .. } => {
+                        let dy = vertical.absolute + vertical.discrete as f64 * 15.0;
+                        if dy.abs() > 0.1 {
+                            let step: i32 = if dy > 0.0 { -5 } else { 5 };
+                            let hit = self
+                                .quick_settings
+                                .as_ref()
+                                .and_then(|q| q.state.hit_test(event.position.0, event.position.1));
+                            let over_notifs = self
+                                .quick_settings
+                                .as_ref()
+                                .map(|q| q.state.is_over_notifications(event.position.0, event.position.1))
+                                .unwrap_or(false);
+                            if matches!(hit, Some(QuickSettingsHit::VolumeSlider)) {
+                                let next = (self.system_status.volume_pct as i32 + step).clamp(0, 100) as u8;
+                                self.system_status.volume_pct = next;
+                                self.system_status.muted = false;
+                                self.sys_worker.set_volume(next);
+                                self.sync_taskbar_status_fields();
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
+                                }
+                            } else if matches!(hit, Some(QuickSettingsHit::BrightnessSlider)) {
+                                if let Some(cur) = self.system_status.brightness_pct {
+                                    let next = (cur as i32 + step).clamp(5, 100) as u8;
+                                    self.system_status.brightness_pct = Some(next);
+                                    self.sys_worker.set_brightness(next);
+                                    if let Some(qs) = &mut self.quick_settings {
+                                        qs.dirty = true;
+                                    }
+                                }
+                            } else if over_notifs {
+                                let delta = if dy > 0.0 { 1 } else { -1 };
+                                let total = self.notifications.items.len();
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.scroll_notifications(delta, total);
+                                    qs.dirty = true;
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 continue;
@@ -2443,14 +2922,37 @@ impl PointerHandler for ShellApp {
                 .unwrap_or(false);
 
             if is_toast {
-                if let PointerEventKind::Press { button: BTN_LEFT, .. } = event.kind {
-                    if let Some(id) = self
-                        .notifications
-                        .hit_test_toast(event.position.0, event.position.1)
-                    {
-                        self.notifications.dismiss_toast(id);
-                        self.sync_toast_surface(qh);
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        self.notifications.hovered_toast_id = self
+                            .notifications
+                            .hit_test_toast(event.position.0, event.position.1);
                     }
+                    PointerEventKind::Leave { .. } => {
+                        self.notifications.hovered_toast_id = None;
+                    }
+                    PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                        if let Some(id) = self
+                            .notifications
+                            .hit_test_toast(event.position.0, event.position.1)
+                        {
+                            self.notifications.dismiss_toast(id);
+                            self.notifications.hovered_toast_id = None;
+                            self.sync_toast_surface(qh);
+                        }
+                    }
+                    PointerEventKind::Press { button: BTN_MIDDLE, .. } => {
+                        if let Some(id) = self
+                            .notifications
+                            .hit_test_toast(event.position.0, event.position.1)
+                        {
+                            self.notifications.close(id);
+                            self.notifications.hovered_toast_id = None;
+                            self.sync_taskbar_status_fields();
+                            self.sync_toast_surface(qh);
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -2501,6 +3003,15 @@ impl PointerHandler for ShellApp {
                     PointerEventKind::Press { button: BTN_RIGHT, .. } => {
                         self.close_popup_menu();
                     }
+                    PointerEventKind::Axis { vertical, .. } => {
+                        let dy = vertical.absolute + vertical.discrete as f64 * 15.0;
+                        if dy.abs() > 0.1 {
+                            if let Some(pm) = &mut self.popup_menu {
+                                pm.state.scroll_by(if dy > 0.0 { 2 } else { -2 });
+                                pm.dirty = true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 continue;
@@ -2540,6 +3051,64 @@ impl PointerHandler for ShellApp {
                                     ov.dirty = true;
                                 }
                             }
+                        }
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if let Some(ov) = &mut self.overlay {
+                            if ov.state.hovered_right.is_some() || ov.state.hovered_power.is_some() {
+                                ov.state.hovered_right = None;
+                                ov.state.hovered_power = None;
+                                ov.dirty = true;
+                            }
+                        }
+                    }
+                    PointerEventKind::Axis { vertical, .. } => {
+                        let dy = vertical.absolute + vertical.discrete as f64 * 15.0;
+                        if dy.abs() > 0.1 {
+                            if let Some(ov) = &mut self.overlay {
+                                ov.state.scroll_by(if dy > 0.0 { 2 } else { -2 });
+                                ov.dirty = true;
+                            }
+                        }
+                    }
+                    PointerEventKind::Press { button: BTN_RIGHT, .. } => {
+                        let item_info = self.overlay.as_ref().and_then(|ov| {
+                            let idx = ov.state.hit_test_item(event.position.0, event.position.1)?;
+                            let item = ov.state.items.get(idx)?;
+                            if let crate::overlay::OverlayAction::Spawn(ref exec) = item.action {
+                                Some((item.title.clone(), exec.clone(), item.icon_name.clone()))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((name, exec, icon)) = item_info {
+                            let pinned = self.is_exec_pinned(&exec);
+                            let entry = if pinned {
+                                PopupMenuEntry::Item {
+                                    label: vexel_i18n::t("shell.menu.unpin_taskbar"),
+                                    shortcut: None,
+                                    enabled: true,
+                                    checked: false,
+                                    danger: false,
+                                    action: PopupMenuAction::UnpinApp(exec),
+                                }
+                            } else {
+                                PopupMenuEntry::Item {
+                                    label: vexel_i18n::t("shell.menu.pin_taskbar"),
+                                    shortcut: None,
+                                    enabled: true,
+                                    checked: false,
+                                    danger: false,
+                                    action: PopupMenuAction::PinApp { name, exec, icon },
+                                }
+                            };
+                            self.open_popup_menu(
+                                vec![entry],
+                                event.position.0.round() as i32,
+                                None,
+                                None,
+                                qh,
+                            );
                         }
                     }
                     PointerEventKind::Press { button: BTN_LEFT, .. } => {
@@ -2608,6 +3177,17 @@ impl PointerHandler for ShellApp {
                                         self.show_tooltip(lbl, ax, Some(&bar_out), qh);
                                     }
                                 }
+                                Some(TaskbarHit::TaskBtn(id)) => {
+                                    if let Some(win) = self.all_windows.iter().find(|w| w.id == id) {
+                                        let lbl = if !win.title.is_empty() {
+                                            win.title.clone()
+                                        } else {
+                                            win.app_id.clone()
+                                        };
+                                        let ax = event.position.0.round() as i32;
+                                        self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                                    }
+                                }
                                 _ => {
                                     self.hide_tooltip();
                                 }
@@ -2630,8 +3210,7 @@ impl PointerHandler for ShellApp {
                         let click_x = event.position.0.round() as i32;
                         match (hit, button) {
                             (Some(TaskbarHit::TaskBtn(id)), BTN_LEFT) => {
-                                self.close_overlay();
-                                self.close_popup_menu();
+                                self.close_all_popups();
                                 ipc_client::toggle_window(id);
                                 self.sync_from_wm();
                             }
@@ -2640,20 +3219,50 @@ impl PointerHandler for ShellApp {
                                 ipc_client::close_window(id);
                                 self.sync_from_wm();
                             }
+                            (Some(TaskbarHit::OverflowBtn), BTN_LEFT) => {
+                                let overflow = self.bars[bar_idx].taskbar.overflow_windows.clone();
+                                if !overflow.is_empty() {
+                                    let entries: Vec<PopupMenuEntry> = overflow
+                                        .into_iter()
+                                        .map(|w| {
+                                            let lbl = if !w.title.is_empty() {
+                                                w.title
+                                            } else {
+                                                w.app_id
+                                            };
+                                            PopupMenuEntry::Item {
+                                                label: lbl,
+                                                shortcut: None,
+                                                enabled: true,
+                                                checked: w.focused && !w.minimized,
+                                                danger: false,
+                                                action: PopupMenuAction::ToggleWindow(w.id),
+                                            }
+                                        })
+                                        .collect();
+                                    self.open_popup_menu(entries, click_x, None, Some(&bar_out), qh);
+                                }
+                            }
                             (Some(TaskbarHit::PinnedBtn(idx)), BTN_LEFT) => {
-                                self.close_overlay();
-                                self.close_popup_menu();
+                                self.close_all_popups();
                                 if let Some(pin) = self.pinned_apps.get(idx).cloned() {
                                     let bin = pin.exec.split_whitespace().next().unwrap_or(&pin.exec);
                                     if let Some(win) = self.all_windows.iter().find(|w| {
                                         w.app_id.eq_ignore_ascii_case(bin)
                                             || w.app_id.eq_ignore_ascii_case(&pin.exec)
+                                            || w.app_id.eq_ignore_ascii_case(&pin.config_key)
                                     }) {
                                         ipc_client::toggle_window(win.id);
                                     } else {
                                         ipc_client::spawn(&pin.exec);
                                     }
                                     self.sync_from_wm();
+                                }
+                            }
+                            (Some(TaskbarHit::PinnedBtn(idx)), BTN_MIDDLE) => {
+                                self.close_all_popups();
+                                if let Some(pin) = self.pinned_apps.get(idx).cloned() {
+                                    ipc_client::spawn(&pin.exec);
                                 }
                             }
                             (Some(TaskbarHit::PinnedBtn(idx)), BTN_RIGHT) => {
@@ -2674,110 +3283,14 @@ impl PointerHandler for ShellApp {
                                             enabled: true,
                                             checked: false,
                                             danger: true,
-                                            action: PopupMenuAction::UnpinApp(pin.exec),
+                                            action: PopupMenuAction::UnpinApp(pin.config_key),
                                         },
                                     ];
                                     self.open_popup_menu(entries, click_x, None, Some(&bar_out), qh);
                                 }
                             }
                             (Some(TaskbarHit::TaskBtn(id)), BTN_RIGHT) => {
-                                if let Some(win) = self.all_windows.iter().find(|w| w.id == id).cloned() {
-                                    let toggle_lbl = if win.minimized {
-                                        vexel_i18n::t("shell.menu.restore")
-                                    } else {
-                                        vexel_i18n::t("shell.menu.minimize")
-                                    };
-                                    let max_lbl = if win.snap == Some(vexel_protocol::SnapZone::Maximize) {
-                                        vexel_i18n::t("shell.menu.unmaximize")
-                                    } else {
-                                        vexel_i18n::t("shell.menu.maximize")
-                                    };
-                                    let app_exec = find_app_for_id(&self.apps, &win.app_id)
-                                        .map(|a| a.exec.clone())
-                                        .unwrap_or_else(|| win.app_id.clone());
-                                    let is_pinned = !app_exec.is_empty()
-                                        && self
-                                            .pinned_execs
-                                            .iter()
-                                            .any(|e| e.eq_ignore_ascii_case(&app_exec));
-                                    let mut entries = vec![
-                                        PopupMenuEntry::Item {
-                                            label: toggle_lbl,
-                                            shortcut: None,
-                                            enabled: true,
-                                            checked: false,
-                                            danger: false,
-                                            action: PopupMenuAction::ToggleWindow(id),
-                                        },
-                                        PopupMenuEntry::Item {
-                                            label: max_lbl,
-                                            shortcut: Some("Sup+↑".into()),
-                                            enabled: true,
-                                            checked: false,
-                                            danger: false,
-                                            action: PopupMenuAction::MaximizeWindow(id),
-                                        },
-                                        PopupMenuEntry::Item {
-                                            label: vexel_i18n::t("shell.menu.all_desktops"),
-                                            shortcut: Some("Sup+Ctl+S".into()),
-                                            enabled: true,
-                                            checked: win.sticky,
-                                            danger: false,
-                                            action: PopupMenuAction::ToggleSticky(id),
-                                        },
-                                    ];
-                                    if self.desktop_state.count > 1 {
-                                        entries.push(PopupMenuEntry::Separator);
-                                        for d in 1..=self.desktop_state.count.min(4) {
-                                            if d != win.desktop || win.sticky {
-                                                entries.push(PopupMenuEntry::Item {
-                                                    label: vexel_i18n::tf("shell.menu.move_to_desktop", &[("desktop", &d.to_string())]),
-                                                    shortcut: None,
-                                                    enabled: true,
-                                                    checked: false,
-                                                    danger: false,
-                                                    action: PopupMenuAction::MoveToDesktop { id, desktop: d },
-                                                });
-                                            }
-                                        }
-                                    }
-                                    if !app_exec.is_empty() {
-                                        entries.push(PopupMenuEntry::Separator);
-                                        if is_pinned {
-                                            entries.push(PopupMenuEntry::Item {
-                                                label: vexel_i18n::t("shell.menu.unpin_taskbar"),
-                                                shortcut: None,
-                                                enabled: true,
-                                                checked: false,
-                                                danger: false,
-                                                action: PopupMenuAction::UnpinApp(app_exec),
-                                            });
-                                        } else {
-                                            entries.push(PopupMenuEntry::Item {
-                                                label: vexel_i18n::t("shell.menu.pin_taskbar"),
-                                                shortcut: None,
-                                                enabled: true,
-                                                checked: false,
-                                                danger: false,
-                                                action: PopupMenuAction::PinApp {
-                                                    name: win.title.clone(),
-                                                    exec: app_exec,
-                                                    icon: win.app_id.clone(),
-                                                },
-                                            });
-                                        }
-                                    }
-                                    entries.push(PopupMenuEntry::Separator);
-                                    entries.push(PopupMenuEntry::Item {
-                                        label: vexel_i18n::t("shell.menu.close"),
-                                        shortcut: Some("Alt+F4".into()),
-                                        enabled: true,
-                                        checked: false,
-                                        danger: true,
-                                        action: PopupMenuAction::CloseWindow(id),
-                                    });
-                                    self.open_popup_menu(entries, click_x, None, Some(&bar_out), qh);
-                                }
+                                self.open_window_context_menu(id, click_x, None, Some(&bar_out), qh);
                             }
                             (Some(TaskbarHit::StartBtn), BTN_LEFT) => {
                                 self.close_popup_menu();
@@ -2796,16 +3309,12 @@ impl PointerHandler for ShellApp {
                                 );
                             }
                             (Some(TaskbarHit::DesktopBtn(d)), BTN_LEFT) => {
-                                self.close_overlay();
-                                self.close_quick_settings();
-                                self.close_popup_menu();
+                                self.close_all_popups();
                                 ipc_client::switch_desktop(d);
                                 self.sync_windows_from_wm();
                             }
                             (Some(TaskbarHit::TrayBtn(idx)), BTN_LEFT) => {
-                                self.close_overlay();
-                                self.close_quick_settings();
-                                self.close_popup_menu();
+                                self.close_all_popups();
                                 if let Some(item) = self.tray_items.get(idx) {
                                     self.tray_worker.activate(
                                         item,
@@ -2814,10 +3323,18 @@ impl PointerHandler for ShellApp {
                                     );
                                 }
                             }
+                            (Some(TaskbarHit::TrayBtn(idx)), BTN_MIDDLE) => {
+                                self.close_all_popups();
+                                if let Some(item) = self.tray_items.get(idx) {
+                                    self.tray_worker.secondary_activate(
+                                        item,
+                                        click_x,
+                                        event.position.1.round() as i32,
+                                    );
+                                }
+                            }
                             (Some(TaskbarHit::TrayBtn(idx)), BTN_RIGHT) => {
-                                self.close_overlay();
-                                self.close_quick_settings();
-                                self.close_popup_menu();
+                                self.close_all_popups();
                                 if let Some(item) = self.tray_items.get(idx) {
                                     self.tray_worker.open_context_menu(
                                         item,
@@ -2828,12 +3345,11 @@ impl PointerHandler for ShellApp {
                                 }
                             }
                             (Some(TaskbarHit::TelemetryBtn), BTN_LEFT) => {
-                                self.close_overlay();
-                                self.close_quick_settings();
-                                self.close_popup_menu();
+                                self.close_all_popups();
                                 ipc_client::spawn("vexel-taskmgr --tab vexel");
                             }
                             (Some(TaskbarHit::LayoutBtn), BTN_LEFT) => {
+                                self.close_all_popups();
                                 if let Some(info) = ipc_client::switch_keyboard_layout() {
                                     self.kb_layout_short = info.active_short.clone();
                                     for bar in &mut self.bars {
@@ -2859,10 +3375,50 @@ impl PointerHandler for ShellApp {
                                 self.sync_from_wm();
                             }
                             _ => {
-                                self.close_overlay();
-                                self.close_quick_settings();
-                                self.close_calendar();
-                                self.close_popup_menu();
+                                self.close_all_popups();
+                            }
+                        }
+                    }
+                    PointerEventKind::Axis { vertical, .. } => {
+                        let dy = vertical.absolute + vertical.discrete as f64 * 15.0;
+                        if dy.abs() > 0.1 {
+                            let hit = self.bars[bar_idx]
+                                .taskbar
+                                .hit_test(event.position.0, event.position.1);
+                            match hit {
+                                Some(TaskbarHit::QuickSettingsBtn) => {
+                                    let cmd = if dy < 0.0 { "vol_up" } else { "vol_down" };
+                                    self.handle_osd_command(cmd, qh);
+                                }
+                                Some(TaskbarHit::DesktopBtn(_)) => {
+                                    let count = self.desktop_state.count.clamp(1, 9) as i16;
+                                    let cur = self.desktop_state.active as i16;
+                                    let delta = if dy > 0.0 { 1 } else { -1 };
+                                    let next = ((cur - 1 + delta).rem_euclid(count) + 1) as u8;
+                                    ipc_client::switch_desktop(next);
+                                    self.sync_windows_from_wm();
+                                }
+                                Some(TaskbarHit::TrayBtn(idx)) => {
+                                    if let Some(item) = self.tray_items.get(idx) {
+                                        self.tray_worker.scroll(item, if dy < 0.0 { 15 } else { -15 });
+                                    }
+                                }
+                                Some(TaskbarHit::TaskBtn(id)) => {
+                                    let wins = &self.bars[bar_idx].taskbar.windows;
+                                    if wins.len() > 1 {
+                                        if let Some(pos) = wins.iter().position(|w| w.id == id) {
+                                            let next_idx = if dy > 0.0 {
+                                                (pos + 1) % wins.len()
+                                            } else {
+                                                (pos + wins.len() - 1) % wins.len()
+                                            };
+                                            let next_id = wins[next_idx].id;
+                                            ipc_client::focus_window(next_id);
+                                            self.sync_from_wm();
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -2938,10 +3494,24 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                         app.close_calendar();
                         app.close_popup_menu();
                         app.hide_tooltip();
+                    } else if trimmed == "apps_changed" {
+                        app.apps = scan_desktop_apps();
+                        app.icon_loader.clear_cache();
+                        app.rebuild_pinned_entries();
+                        app.refresh_window_icons();
+                        for bar in &mut app.bars {
+                            bar.dirty = true;
+                        }
+                        if let Some(ov) = &mut app.overlay {
+                            ov.state.rebuild_items(&app.apps, &app.all_windows);
+                            ov.dirty = true;
+                        }
                     } else if trimmed == "reload_config" {
                         vexel_i18n::reload();
                         app.apps = scan_desktop_apps();
+                        app.icon_loader.clear_cache();
                         app.reload_pinned_apps();
+                        app.refresh_window_icons();
                         let (ct, cd) = local_clock_strings();
                         app.clock_time = ct;
                         app.clock_date = cd;
@@ -3005,6 +3575,18 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                                 app.open_desktop_context_menu(x, y, qh);
                             }
                         }
+                    } else if let Some(rest) = trimmed.strip_prefix("window_menu ") {
+                        let mut parts = rest.split_whitespace();
+                        if let (Some(ids), Some(xs), Some(ys)) =
+                            (parts.next(), parts.next(), parts.next())
+                        {
+                            if let (Ok(id), Ok(x), Ok(y)) =
+                                (ids.parse::<u64>(), xs.parse::<i32>(), ys.parse::<i32>())
+                            {
+                                app.sync_windows_from_wm();
+                                app.open_window_context_menu(id, x, Some(y), None, qh);
+                            }
+                        }
                     } else if let Some(rest) = trimmed.strip_prefix("osd ") {
                         app.handle_osd_command(rest.trim(), qh);
                     } else if let Some(rest) = trimmed.strip_prefix("notify ") {
@@ -3061,6 +3643,7 @@ fn main() {
     );
     let system_status = SystemStatus::default();
 
+    let night_light_init = ipc_client::get_night_light();
     let mut app = ShellApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -3083,12 +3666,8 @@ fn main() {
         kb_layout_short: ipc_client::get_keyboard_layout()
             .map(|l| l.active_short)
             .unwrap_or_else(|| "US".to_string()),
-        night_light_enabled: ipc_client::get_night_light()
-            .map(|n| n.enabled)
-            .unwrap_or(false),
-        night_light_temp_k: ipc_client::get_night_light()
-            .map(|n| n.temp_k)
-            .unwrap_or(4200),
+        night_light_enabled: night_light_init.as_ref().map(|n| n.enabled).unwrap_or(false),
+        night_light_temp_k: night_light_init.as_ref().map(|n| n.temp_k).unwrap_or(4200),
         overlay: None,
         quick_settings: None,
         calendar: None,
@@ -3108,6 +3687,7 @@ fn main() {
         icon_loader: IconLoader::new(),
         pointer: None,
         keyboard: None,
+        modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
         exit: false,
         text_engine: TextEngine::new(),
@@ -3153,7 +3733,9 @@ fn main() {
             app.osd = None;
         }
 
-        if app.last_ipc_poll.elapsed() >= Duration::from_millis(750) {
+        // WM pushes windows_changed/theme_changed/layout_changed over vexel-shell.sock;
+        // 3s fallback poll keeps clock/PSS fresh with minimal IPC churn.
+        if app.last_ipc_poll.elapsed() >= Duration::from_secs(3) {
             app.last_ipc_poll = Instant::now();
             app.sync_from_wm();
         }
@@ -3183,7 +3765,16 @@ fn main() {
                     revents: 0,
                 });
             }
-            let idle_ms = if app.toast_stack.is_some() || app.popup_menu.is_some() || app.osd.is_some() { 100 } else { 400 };
+            let waiting_for_frame = app.bars.iter().any(|b| b.dirty && b.frame_pending_since.is_some())
+                || app.overlay.as_ref().map(|o| o.dirty && o.frame_pending_since.is_some()).unwrap_or(false)
+                || app.quick_settings.as_ref().map(|q| q.dirty && q.frame_pending_since.is_some()).unwrap_or(false);
+            let idle_ms = if waiting_for_frame {
+                16
+            } else if app.toast_stack.is_some() || app.popup_menu.is_some() || app.osd.is_some() {
+                100
+            } else {
+                400
+            };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {

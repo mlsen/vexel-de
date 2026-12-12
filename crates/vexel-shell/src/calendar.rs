@@ -3,8 +3,8 @@ use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::taskbar::HitRect;
 
-pub const CAL_WIDTH: u32 = 316;
-pub const CAL_HEIGHT: u32 = 332;
+pub const CAL_WIDTH: u32 = 364;
+pub const CAL_HEIGHT: u32 = 382;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalendarHit {
@@ -136,6 +136,18 @@ impl CalendarState {
         }
     }
 
+    pub fn prev_year(&mut self) {
+        self.view_year -= 1;
+    }
+
+    pub fn next_year(&mut self) {
+        self.view_year += 1;
+    }
+
+    pub fn refresh_today(&mut self) {
+        self.today_ymd = local_today_ymd();
+    }
+
     pub fn jump_today(&mut self) {
         self.today_ymd = local_today_ymd();
         self.view_year = self.today_ymd.0;
@@ -166,7 +178,7 @@ impl CalendarState {
 
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
-        let s = buf_scale.clamp(1.0, 3.0);
+        let s = vexel_ui::ui_layout_scale(buf_scale);
 
         let is_fluent = theme.effects.blur_radius > 0;
         let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 252));

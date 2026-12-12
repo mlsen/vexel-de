@@ -176,7 +176,7 @@ impl MetricsSampler {
             mem_history.push_back(0.0);
         }
 
-        let mut s = Self {
+        Self {
             prev_total: total,
             prev_cores: cores,
             prev_proc_ticks: HashMap::new(),
@@ -185,10 +185,7 @@ impl MetricsSampler {
             kernel_str,
             cpu_history,
             mem_history,
-        };
-        // Seed initial per-process CPU ticks so the first visible sample has clean deltas
-        let _ = s.sample(ProcSortCol::Cpu, false, "");
-        s
+        }
     }
 
     pub fn sample(

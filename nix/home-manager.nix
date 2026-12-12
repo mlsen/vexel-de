@@ -16,6 +16,13 @@ let
         }
       '';
 
+  colorSchemeLine =
+    if cfg.colorScheme == "auto" then
+      ""
+    else
+      ''color-scheme "${cfg.colorScheme}"
+'';
+
   localeLine =
     if cfg.locale == "auto" then
       ""
@@ -26,8 +33,7 @@ let
   generatedKdl = ''
     // Managed by VEXEL DE Home-Manager module
     theme "${cfg.theme}"
-    ${localeLine}
-    ui {
+    ${colorSchemeLine}${localeLine}ui {
         scale ${toString cfg.scale}
     }
 
@@ -57,6 +63,12 @@ in
       ];
       default = "slate-carbon";
       description = "Active VEXEL DE theme.";
+    };
+
+    colorScheme = lib.mkOption {
+      type = lib.types.enum [ "auto" "dark" "light" ];
+      default = "auto";
+      description = "System/app Light or Dark mode preference for xdg-desktop-portal and GTK3/4 (\"auto\" follows the active theme).";
     };
 
     locale = lib.mkOption {

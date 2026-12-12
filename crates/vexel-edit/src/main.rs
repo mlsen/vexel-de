@@ -2,6 +2,7 @@ mod editor;
 mod syntax;
 mod ui;
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -32,8 +33,13 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, KeyRepeater, TextEngine};
+use vexel_protocol::{
+    app_config_display_path, EditAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
+};
+use vexel_ui::{
+    query_wm_locale, ui_layout_scale, Canvas, InputKey, KeyRepeater, ScrollbarHit, SettingRow,
+    SettingsModalHit, SettingsModalState, TextEngine, TextInput, TextInputEvent,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -49,6 +55,12 @@ use crate::ui::{EditHit, EditRenderer, ProjectSearchOverlay};
 const BTN_LEFT: u32 = 0x110;
 const BUF_SCALE: u32 = 2;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingClose {
+    Tab(usize),
+    Window,
+}
 
 struct EditApp {
     registry_state: RegistryState,
@@ -69,6 +81,8 @@ struct EditApp {
     exit: bool,
 
     theme: Theme,
+    app_cfg: EditAppConfig,
+    settings_modal: SettingsModalState,
     font_pt: f32,
     tabs: Vec<EditorBuffer>,
     active_tab: usize,
@@ -77,16 +91,26 @@ struct EditApp {
     project_root: PathBuf,
     sidebar_open: bool,
     project_entries: Vec<ProjectEntry>,
+    collapsed_dirs: HashSet<PathBuf>,
     sidebar_scroll: usize,
     proj_search_open: bool,
-    proj_search_query: String,
+    proj_search_input: TextInput,
     proj_search_hits: Vec<ProjectHit>,
     proj_search_sel: usize,
+    cmd_input: TextInput,
+
+    cua_mode: bool,
+    pending_close: Option<PendingClose>,
+    selecting: bool,
+    dragging_scrollbar: Option<f32>,
+    last_pointer_px: (f32, f32),
+    last_doc_click: Option<(Instant, (usize, usize), u8)>,
 
     status_msg: String,
     status_until: Option<Instant>,
     last_title: String,
     last_theme_poll: Instant,
+    frame_pending_since: Option<Instant>,
 
     text_engine: TextEngine,
     renderer: EditRenderer,
@@ -123,6 +147,145 @@ impl EditApp {
         self.project_entries = scan_project_files(&self.project_root, 200);
     }
 
+    fn apply_cfg_to_buffer(buf: &mut EditorBuffer, cfg: &EditAppConfig) {
+        buf.show_numbers = cfg.show_numbers;
+        buf.relative_numbers = cfg.relative_numbers;
+        buf.trim_trailing_whitespace = cfg.trim_trailing_whitespace;
+        if cfg.cua_mode && buf.mode == VimMode::Normal {
+            buf.mode = VimMode::Insert;
+        } else if !cfg.cua_mode && buf.mode == VimMode::Insert {
+            buf.mode = VimMode::Normal;
+        }
+    }
+
+    fn apply_app_cfg(&mut self, save: bool) {
+        self.font_pt = self.app_cfg.font_size.clamp(8.0, 26.0);
+        self.cua_mode = self.app_cfg.cua_mode;
+        let cfg = self.app_cfg.clone();
+        for tab in &mut self.tabs {
+            Self::apply_cfg_to_buffer(tab, &cfg);
+        }
+        if save {
+            if let Err(err) = self.app_cfg.save() {
+                warn!(error = %err, "failed to save edit.kdl");
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn build_settings_rows(app_cfg: &EditAppConfig) -> Vec<SettingRow> {
+        vec![
+            SettingRow::Section {
+                title: vexel_i18n::t("ux.app_set_sec_editor"),
+            },
+            SettingRow::Stepper {
+                id: 1,
+                label: vexel_i18n::t("ux.app_set_font_size"),
+                desc: None,
+                display: format!("{:.1} pt", app_cfg.font_size),
+                can_dec: app_cfg.font_size > 8.1,
+                can_inc: app_cfg.font_size < 25.9,
+            },
+            SettingRow::Choice {
+                id: 2,
+                label: vexel_i18n::t("ux.edit_set_tab_width"),
+                desc: None,
+                options: vec![
+                    ("2".into(), "2".into()),
+                    ("4".into(), "4".into()),
+                    ("8".into(), "8".into()),
+                ],
+                selected: app_cfg.tab_width.to_string(),
+            },
+            SettingRow::Choice {
+                id: 3,
+                label: vexel_i18n::t("ux.edit_set_mode"),
+                desc: Some(vexel_i18n::t("ux.edit_set_mode_desc")),
+                options: vec![
+                    ("vim".into(), "Vim (Modal)".into()),
+                    ("cua".into(), vexel_i18n::t("ux.edit_set_mode_cua")),
+                ],
+                selected: if app_cfg.cua_mode { "cua" } else { "vim" }.to_string(),
+            },
+            SettingRow::Section {
+                title: vexel_i18n::t("ux.app_set_sec_view"),
+            },
+            SettingRow::Toggle {
+                id: 4,
+                label: vexel_i18n::t("ux.edit_set_line_numbers"),
+                desc: None,
+                value: app_cfg.show_numbers,
+            },
+            SettingRow::Toggle {
+                id: 5,
+                label: vexel_i18n::t("ux.edit_set_rel_numbers"),
+                desc: None,
+                value: app_cfg.relative_numbers,
+            },
+            SettingRow::Toggle {
+                id: 6,
+                label: vexel_i18n::t("ux.edit_set_sidebar_startup"),
+                desc: None,
+                value: app_cfg.sidebar_open,
+            },
+            SettingRow::Toggle {
+                id: 7,
+                label: vexel_i18n::t("ux.edit_set_trim_ws"),
+                desc: None,
+                value: app_cfg.trim_trailing_whitespace,
+            },
+        ]
+    }
+
+    fn handle_settings_action(&mut self, action: SettingsModalHit) {
+        match action {
+            SettingsModalHit::Close => {
+                self.settings_modal.close();
+                self.dirty = true;
+            }
+            SettingsModalHit::Reset => {
+                self.app_cfg = EditAppConfig::default();
+                self.apply_app_cfg(true);
+            }
+            SettingsModalHit::Step(1, dir) => {
+                let next = (self.app_cfg.font_size + (dir as f32) * 0.5).clamp(8.0, 26.0);
+                self.app_cfg.font_size = (next * 2.0).round() / 2.0;
+                self.apply_app_cfg(true);
+            }
+            SettingsModalHit::Choice(2, val) => {
+                if let Ok(tw) = val.parse::<usize>() {
+                    self.app_cfg.tab_width = tw.clamp(1, 8);
+                    self.apply_app_cfg(true);
+                }
+            }
+            SettingsModalHit::Choice(3, val) => {
+                self.app_cfg.cua_mode = val == "cua";
+                self.apply_app_cfg(true);
+            }
+            SettingsModalHit::Toggle(4) => {
+                self.app_cfg.show_numbers = !self.app_cfg.show_numbers;
+                self.apply_app_cfg(true);
+            }
+            SettingsModalHit::Toggle(5) => {
+                self.app_cfg.relative_numbers = !self.app_cfg.relative_numbers;
+                self.apply_app_cfg(true);
+            }
+            SettingsModalHit::Toggle(6) => {
+                self.app_cfg.sidebar_open = !self.app_cfg.sidebar_open;
+                self.sidebar_open = self.app_cfg.sidebar_open;
+                if self.sidebar_open {
+                    self.refresh_project_entries();
+                }
+                self.apply_app_cfg(true);
+            }
+            SettingsModalHit::Toggle(7) => {
+                self.app_cfg.trim_trailing_whitespace = !self.app_cfg.trim_trailing_whitespace;
+                self.apply_app_cfg(true);
+            }
+            _ => {}
+        }
+    }
+
     fn open_or_focus_file(&mut self, path: PathBuf, jump_line: Option<usize>) {
         if let Some(idx) = self
             .tabs
@@ -132,7 +295,8 @@ impl EditApp {
             self.active_tab = idx;
         } else {
             match EditorBuffer::from_file(path.clone()) {
-                Ok(buf) => {
+                Ok(mut buf) => {
+                    Self::apply_cfg_to_buffer(&mut buf, &self.app_cfg);
                     // Replace a single pristine untitled tab instead of cluttering tabbar
                     if self.tabs.len() == 1
                         && self.tabs[0].path.is_none()
@@ -175,7 +339,9 @@ impl EditApp {
             return;
         }
         if !force && self.tabs[idx].modified {
-            self.set_status(vexel_i18n::t("edit.unsaved_warning"));
+            self.pending_close = Some(PendingClose::Tab(idx));
+            self.renderer.hovered_confirm = None;
+            self.dirty = true;
             return;
         }
         self.tabs.remove(idx);
@@ -189,9 +355,57 @@ impl EditApp {
         self.dirty = true;
     }
 
+    fn request_close_window(&mut self) {
+        if self.tabs.iter().any(|t| t.modified) {
+            self.pending_close = Some(PendingClose::Window);
+            self.renderer.hovered_confirm = None;
+            self.dirty = true;
+        } else {
+            self.exit = true;
+        }
+    }
+
+    fn execute_pending_close(&mut self) {
+        let Some(target) = self.pending_close.take() else {
+            return;
+        };
+        match target {
+            PendingClose::Tab(i) => self.close_tab(i, true),
+            PendingClose::Window => self.exit = true,
+        }
+    }
+
+    fn toggle_key_mode(&mut self) {
+        self.cua_mode = !self.cua_mode;
+        if self.cua_mode {
+            for t in &mut self.tabs {
+                if t.mode == VimMode::Normal {
+                    t.mode = VimMode::Insert;
+                }
+            }
+        } else {
+            for t in &mut self.tabs {
+                if t.mode == VimMode::Insert {
+                    t.mode = VimMode::Normal;
+                    t.clamp_cursor();
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn enter_command_bar(&mut self, mode: VimMode, initial: &str) {
+        self.buf_mut().mode = mode;
+        self.cmd_input.set_text(initial);
+        self.cmd_input.focused = true;
+        self.dirty = true;
+    }
+
     fn execute_command(&mut self) {
-        let raw = std::mem::take(&mut self.buf_mut().command_buf);
-        self.buf_mut().mode = VimMode::Normal;
+        let raw = self.cmd_input.text().to_string();
+        self.cmd_input.clear();
+        self.buf_mut().command_buf.clear();
+        self.buf_mut().mode = if self.cua_mode { VimMode::Insert } else { VimMode::Normal };
         let cmd = raw.trim();
         if cmd.is_empty() {
             self.dirty = true;
@@ -282,6 +496,37 @@ impl EditApp {
     fn process_key(&mut self, sym: Keysym, utf8: Option<&str>) -> bool {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
+        let alt = self.modifiers.alt;
+
+        // 0. Unsaved Changes Confirmation Modal
+        if self.pending_close.is_some() {
+            match sym {
+                Keysym::Escape => {
+                    self.pending_close = None;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.execute_pending_close();
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // 0b. App Settings Modal (`Ctrl+,` toggles, `Esc` closes)
+        if ctrl && !alt && !shift && sym == Keysym::comma {
+            self.settings_modal.toggle();
+            self.dirty = true;
+            return false;
+        }
+        if self.settings_modal.open {
+            if sym == Keysym::Escape {
+                self.settings_modal.close();
+                self.dirty = true;
+            }
+            return false;
+        }
+
         let mode = self.buf().mode;
 
         // Project-Wide Search Overlay (Ctrl+Shift+F)
@@ -308,27 +553,22 @@ impl EditApp {
                     }
                     return true;
                 }
-                Keysym::BackSpace => {
-                    self.proj_search_query.pop();
-                    self.proj_search_hits = search_project(&self.project_root, &self.proj_search_query, 60);
-                    self.proj_search_sel = 0;
-                    self.dirty = true;
-                    return true;
-                }
                 _ => {
-                    if !ctrl {
-                        if let Some(t) = utf8 {
-                            let clean: String = t.chars().filter(|c| !c.is_control()).collect();
-                            if !clean.is_empty() {
-                                self.proj_search_query.push_str(&clean);
-                                self.proj_search_hits = search_project(&self.project_root, &self.proj_search_query, 60);
-                                self.proj_search_sel = 0;
-                                self.dirty = true;
-                                return false;
-                            }
+                    let key = keysym_to_input_key(sym, utf8);
+                    match self.proj_search_input.handle_key(key, utf8, ctrl, shift, alt) {
+                        TextInputEvent::Changed => {
+                            let q = self.proj_search_input.text().to_string();
+                            self.proj_search_hits = search_project(&self.project_root, &q, 60);
+                            self.proj_search_sel = 0;
+                            self.dirty = true;
+                            return true;
                         }
+                        TextInputEvent::Moved => {
+                            self.dirty = true;
+                            return true;
+                        }
+                        _ => return false,
                     }
-                    return false;
                 }
             }
         }
@@ -344,28 +584,54 @@ impl EditApp {
                     self.dirty = true;
                     return false;
                 }
+                Keysym::Tab | Keysym::ISO_Left_Tab => {
+                    if self.tabs.len() > 1 {
+                        if shift || sym == Keysym::ISO_Left_Tab {
+                            self.active_tab = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+                        } else {
+                            self.active_tab = (self.active_tab + 1) % self.tabs.len();
+                        }
+                        self.dirty = true;
+                    }
+                    return false;
+                }
                 Keysym::f | Keysym::F if shift => {
                     self.proj_search_open = true;
-                    self.proj_search_hits = search_project(&self.project_root, &self.proj_search_query, 60);
+                    self.proj_search_input.focused = true;
+                    self.proj_search_input.select_all();
+                    let q = self.proj_search_input.text().to_string();
+                    self.proj_search_hits = search_project(&self.project_root, &q, 60);
                     self.proj_search_sel = 0;
                     self.dirty = true;
                     return false;
                 }
                 Keysym::s | Keysym::S => {
-                    match self.buf_mut().save(None) {
-                        Ok(m) => self.set_status(m),
-                        Err(e) => self.set_status(e),
+                    if self.buf().path.is_none() {
+                        self.enter_command_bar(VimMode::Command, "w ");
+                    } else {
+                        match self.buf_mut().save(None) {
+                            Ok(m) => self.set_status(m),
+                            Err(e) => self.set_status(e),
+                        }
                     }
                     return false;
                 }
                 Keysym::t | Keysym::T => {
-                    self.tabs.push(EditorBuffer::new_empty());
+                    let mut b = EditorBuffer::new_empty();
+                    if self.cua_mode {
+                        b.mode = VimMode::Insert;
+                    }
+                    self.tabs.push(b);
                     self.active_tab = self.tabs.len() - 1;
                     self.dirty = true;
                     return false;
                 }
                 Keysym::w | Keysym::W => {
                     self.close_tab(self.active_tab, false);
+                    return false;
+                }
+                Keysym::q | Keysym::Q => {
+                    self.request_close_window();
                     return false;
                 }
                 Keysym::plus | Keysym::equal | Keysym::KP_Add => {
@@ -377,6 +643,80 @@ impl EditApp {
                     self.font_pt = (self.font_pt - 1.0).max(8.0);
                     self.dirty = true;
                     return false;
+                }
+                Keysym::z | Keysym::Z if !matches!(mode, VimMode::Command | VimMode::Search) => {
+                    if shift {
+                        if self.buf_mut().redo() {
+                            self.set_status("Redo");
+                        }
+                    } else if self.buf_mut().undo() {
+                        self.set_status("Undo");
+                    }
+                    if self.cua_mode {
+                        self.buf_mut().mode = VimMode::Insert;
+                    }
+                    self.sync_visible();
+                    self.dirty = true;
+                    return true;
+                }
+                Keysym::y | Keysym::Y if !matches!(mode, VimMode::Command | VimMode::Search) => {
+                    if self.buf_mut().redo() {
+                        self.set_status("Redo");
+                    }
+                    if self.cua_mode {
+                        self.buf_mut().mode = VimMode::Insert;
+                    }
+                    self.sync_visible();
+                    self.dirty = true;
+                    return true;
+                }
+                Keysym::a | Keysym::A if !matches!(mode, VimMode::Command | VimMode::Search) => {
+                    self.buf_mut().select_all();
+                    self.dirty = true;
+                    return false;
+                }
+                Keysym::c | Keysym::C if self.buf().visual_anchor.is_some() => {
+                    self.buf_mut().yank_or_delete_visual(false);
+                    if self.cua_mode {
+                        self.buf_mut().mode = VimMode::Insert;
+                    }
+                    self.set_status(vexel_i18n::t("edit.yank_selection"));
+                    return false;
+                }
+                Keysym::x | Keysym::X if self.buf().visual_anchor.is_some() => {
+                    self.buf_mut().yank_or_delete_visual(true);
+                    if self.cua_mode {
+                        self.buf_mut().mode = VimMode::Insert;
+                    }
+                    self.sync_visible();
+                    self.dirty = true;
+                    return false;
+                }
+                Keysym::Left if !matches!(mode, VimMode::Command | VimMode::Search) => {
+                    if shift && self.buf().visual_anchor.is_none() {
+                        let pos = (self.buf().row, self.buf().col);
+                        self.buf_mut().visual_anchor = Some(pos);
+                        self.buf_mut().mode = VimMode::Visual;
+                    } else if !shift {
+                        self.buf_mut().visual_anchor = None;
+                    }
+                    self.buf_mut().move_word_prev();
+                    self.sync_visible();
+                    self.dirty = true;
+                    return true;
+                }
+                Keysym::Right if !matches!(mode, VimMode::Command | VimMode::Search) => {
+                    if shift && self.buf().visual_anchor.is_none() {
+                        let pos = (self.buf().row, self.buf().col);
+                        self.buf_mut().visual_anchor = Some(pos);
+                        self.buf_mut().mode = VimMode::Visual;
+                    } else if !shift {
+                        self.buf_mut().visual_anchor = None;
+                    }
+                    self.buf_mut().move_word_next();
+                    self.sync_visible();
+                    self.dirty = true;
+                    return true;
                 }
                 Keysym::r | Keysym::R if mode == VimMode::Normal => {
                     if self.buf_mut().redo() {
@@ -400,9 +740,14 @@ impl EditApp {
                     self.dirty = true;
                     return true;
                 }
-                Keysym::v | Keysym::V if mode == VimMode::Insert => {
+                Keysym::v | Keysym::V if mode == VimMode::Insert || self.cua_mode => {
                     if let Some(clip) = read_wayland_clipboard() {
-                        self.buf_mut().push_undo();
+                        if self.buf().visual_anchor.is_some() {
+                            self.buf_mut().yank_or_delete_visual(true);
+                            self.buf_mut().mode = VimMode::Insert;
+                        } else {
+                            self.buf_mut().push_undo();
+                        }
                         for (i, part) in clip.split('\n').enumerate() {
                             if i > 0 {
                                 self.buf_mut().insert_newline_autoindent();
@@ -415,31 +760,33 @@ impl EditApp {
                     return false;
                 }
                 Keysym::f | Keysym::F => {
-                    self.buf_mut().mode = VimMode::Search;
-                    self.buf_mut().command_buf.clear();
-                    self.dirty = true;
+                    let prev = self.buf().search_query.clone();
+                    self.enter_command_bar(VimMode::Search, &prev);
+                    self.cmd_input.select_all();
                     return false;
                 }
                 _ => {}
             }
         }
 
-        // Command & Search bar input
+        // Command & Search bar input (powered by TextInput)
         if matches!(mode, VimMode::Command | VimMode::Search) {
-            match sym {
-                Keysym::Escape => {
-                    self.buf_mut().command_buf.clear();
-                    self.buf_mut().mode = VimMode::Normal;
+            let key = keysym_to_input_key(sym, utf8);
+            match self.cmd_input.handle_key(key, utf8, ctrl, shift, alt) {
+                TextInputEvent::Cancelled => {
+                    self.cmd_input.clear();
+                    self.buf_mut().mode = if self.cua_mode { VimMode::Insert } else { VimMode::Normal };
                     self.dirty = true;
                     return false;
                 }
-                Keysym::Return | Keysym::KP_Enter => {
+                TextInputEvent::Submitted => {
                     if mode == VimMode::Command {
                         self.execute_command();
                     } else {
-                        let q = std::mem::take(&mut self.buf_mut().command_buf);
+                        let q = self.cmd_input.text().to_string();
+                        self.cmd_input.clear();
                         self.buf_mut().search_query = q;
-                        self.buf_mut().mode = VimMode::Normal;
+                        self.buf_mut().mode = if self.cua_mode { VimMode::Insert } else { VimMode::Normal };
                         if !self.buf_mut().search_next(true) {
                             self.set_status(vexel_i18n::t("edit.no_match"));
                         }
@@ -448,56 +795,84 @@ impl EditApp {
                     }
                     return false;
                 }
-                Keysym::BackSpace => {
-                    if self.buf_mut().command_buf.pop().is_none() {
-                        self.buf_mut().mode = VimMode::Normal;
-                    }
+                TextInputEvent::Changed | TextInputEvent::Moved => {
                     self.dirty = true;
                     return true;
                 }
-                _ => {
-                    if let Some(txt) = utf8 {
-                        let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                        if !clean.is_empty() {
-                            self.buf_mut().command_buf.push_str(&clean);
-                            self.dirty = true;
-                            return true;
-                        }
-                    }
-                    return false;
-                }
+                TextInputEvent::Ignored => return false,
             }
         }
 
-        // INSERT mode
-        if mode == VimMode::Insert {
+        // INSERT mode (and CUA Standard mode editing + Shift-selection)
+        if mode == VimMode::Insert || (self.cua_mode && matches!(mode, VimMode::Visual | VimMode::VisualLine)) {
+            if matches!(
+                sym,
+                Keysym::Left | Keysym::Right | Keysym::Up | Keysym::Down | Keysym::Home | Keysym::End
+            ) {
+                if shift {
+                    if self.buf().visual_anchor.is_none() {
+                        let pos = (self.buf().row, self.buf().col);
+                        self.buf_mut().visual_anchor = Some(pos);
+                        self.buf_mut().mode = VimMode::Visual;
+                    }
+                } else if self.buf().visual_anchor.is_some() {
+                    self.buf_mut().visual_anchor = None;
+                    if self.cua_mode {
+                        self.buf_mut().mode = VimMode::Insert;
+                    }
+                }
+            }
             match sym {
                 Keysym::Escape => {
-                    self.buf_mut().mode = VimMode::Normal;
-                    self.buf_mut().move_left();
-                    self.buf_mut().clamp_cursor();
+                    self.buf_mut().visual_anchor = None;
+                    if !self.cua_mode {
+                        self.buf_mut().mode = VimMode::Normal;
+                        self.buf_mut().move_left();
+                        self.buf_mut().clamp_cursor();
+                    } else {
+                        self.buf_mut().mode = VimMode::Insert;
+                    }
                     self.dirty = true;
                     return false;
                 }
                 Keysym::Return | Keysym::KP_Enter => {
+                    if self.buf().visual_anchor.is_some() {
+                        self.buf_mut().yank_or_delete_visual(true);
+                        self.buf_mut().mode = VimMode::Insert;
+                    }
                     self.buf_mut().insert_newline_autoindent();
                     self.sync_visible();
                     self.dirty = true;
                     return true;
                 }
                 Keysym::BackSpace => {
-                    self.buf_mut().backspace();
+                    if self.buf().visual_anchor.is_some() {
+                        self.buf_mut().yank_or_delete_visual(true);
+                        self.buf_mut().mode = VimMode::Insert;
+                    } else {
+                        self.buf_mut().backspace();
+                    }
                     self.sync_visible();
                     self.dirty = true;
                     return true;
                 }
                 Keysym::Delete => {
-                    self.buf_mut().delete_char_under_cursor();
+                    if self.buf().visual_anchor.is_some() {
+                        self.buf_mut().yank_or_delete_visual(true);
+                        self.buf_mut().mode = VimMode::Insert;
+                    } else {
+                        self.buf_mut().delete_char_under_cursor();
+                    }
                     self.dirty = true;
                     return true;
                 }
                 Keysym::Tab => {
-                    self.buf_mut().insert_str("    ");
+                    if self.buf().visual_anchor.is_some() {
+                        self.buf_mut().yank_or_delete_visual(true);
+                        self.buf_mut().mode = VimMode::Insert;
+                    }
+                    let spaces = " ".repeat(self.app_cfg.tab_width.clamp(1, 8));
+                    self.buf_mut().insert_str(&spaces);
                     self.sync_visible();
                     self.dirty = true;
                     return true;
@@ -538,14 +913,30 @@ impl EditApp {
                     self.dirty = true;
                     return false;
                 }
+                Keysym::F3 => {
+                    if !self.buf_mut().search_next(!shift) {
+                        self.set_status(vexel_i18n::t("edit.no_next_match"));
+                    }
+                    self.sync_visible();
+                    self.dirty = true;
+                    return false;
+                }
                 _ => {
-                    if let Some(txt) = utf8 {
-                        let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                        if !clean.is_empty() {
-                            self.buf_mut().insert_str(&clean);
-                            self.sync_visible();
-                            self.dirty = true;
-                            return true;
+                    if !ctrl && !alt {
+                        if let Some(txt) = utf8 {
+                            let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                            if !clean.is_empty() {
+                                if self.buf().visual_anchor.is_some() {
+                                    self.buf_mut().yank_or_delete_visual(true);
+                                    self.buf_mut().mode = VimMode::Insert;
+                                } else if self.cua_mode {
+                                    self.buf_mut().push_undo();
+                                }
+                                self.buf_mut().insert_str(&clean);
+                                self.sync_visible();
+                                self.dirty = true;
+                                return true;
+                            }
                         }
                     }
                     return false;
@@ -844,15 +1235,11 @@ impl EditApp {
                 false
             }
             ':' => {
-                self.buf_mut().mode = VimMode::Command;
-                self.buf_mut().command_buf.clear();
-                self.dirty = true;
+                self.enter_command_bar(VimMode::Command, "");
                 false
             }
             '/' => {
-                self.buf_mut().mode = VimMode::Search;
-                self.buf_mut().command_buf.clear();
-                self.dirty = true;
+                self.enter_command_bar(VimMode::Search, "");
                 false
             }
             'n' => {
@@ -883,7 +1270,13 @@ impl EditApp {
         }
     }
 
-    fn render(&mut self) {
+    fn can_draw_now(&self) -> bool {
+        self.frame_pending_since
+            .map(|t| t.elapsed() >= Duration::from_millis(33))
+            .unwrap_or(true)
+    }
+
+    fn render(&mut self, qh: &QueueHandle<Self>) {
         if !self.configured || self.width < 16 || self.height < 16 {
             return;
         }
@@ -913,12 +1306,18 @@ impl EditApp {
 
         let proj_search = if self.proj_search_open {
             Some(ProjectSearchOverlay {
-                query: &self.proj_search_query,
+                input: &mut self.proj_search_input,
                 hits: &self.proj_search_hits,
                 selected: self.proj_search_sel,
             })
         } else {
             None
+        };
+
+        let modal_rows = if self.settings_modal.open {
+            Self::build_settings_rows(&self.app_cfg)
+        } else {
+            Vec::new()
         };
 
         self.renderer.render(
@@ -931,11 +1330,36 @@ impl EditApp {
             self.active_tab,
             self.sidebar_open,
             &self.project_entries,
+            &self.collapsed_dirs,
             self.sidebar_scroll,
             proj_search,
+            &mut self.cmd_input,
+            self.cua_mode,
+            self.dragging_scrollbar.is_some(),
+            self.pending_close.is_some(),
             self.hovered,
             status_now,
         );
+
+        if self.settings_modal.open {
+            let title = vexel_i18n::t("ux.edit_set_title");
+            let subtitle = app_config_display_path("edit");
+            let reset_lbl = vexel_i18n::t("ux.app_set_reset");
+            let done_lbl = vexel_i18n::t("ux.app_set_done");
+            self.settings_modal.render(
+                canvas,
+                &mut self.text_engine,
+                phys_w as f32,
+                phys_h as f32,
+                ui_layout_scale(BUF_SCALE as f32),
+                &self.theme,
+                &title,
+                &subtitle,
+                &reset_lbl,
+                &done_lbl,
+                &modal_rows,
+            );
+        }
 
         let stride = (phys_w * 4) as i32;
         let Ok((buffer, shm_slice)) = self.pool.create_buffer(
@@ -953,8 +1377,37 @@ impl EditApp {
         surf.set_buffer_scale(BUF_SCALE as i32);
         let _ = buffer.attach_to(surf);
         surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        surf.frame(qh, surf.clone());
         surf.commit();
+        self.frame_pending_since = Some(Instant::now());
         self.dirty = false;
+    }
+}
+
+fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
+    match sym {
+        Keysym::Left => InputKey::Left,
+        Keysym::Right => InputKey::Right,
+        Keysym::Home => InputKey::Home,
+        Keysym::End => InputKey::End,
+        Keysym::BackSpace => InputKey::BackSpace,
+        Keysym::Delete => InputKey::Delete,
+        Keysym::Return | Keysym::KP_Enter => InputKey::Return,
+        Keysym::Escape => InputKey::Escape,
+        Keysym::Tab | Keysym::ISO_Left_Tab => InputKey::Tab,
+        _ => {
+            if let Some(ch) = utf8.and_then(|s| s.chars().next()) {
+                if !ch.is_control() {
+                    return InputKey::Char(ch);
+                }
+            }
+            let raw = sym.raw();
+            if (0x20..=0x7e).contains(&raw) {
+                InputKey::Char(raw as u8 as char)
+            } else {
+                InputKey::Other
+            }
+        }
     }
 }
 
@@ -978,7 +1431,9 @@ impl CompositorHandler for EditApp {
         self.dirty = true;
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending_since = None;
+    }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
@@ -992,7 +1447,7 @@ impl OutputHandler for EditApp {
 
 impl WindowHandler for EditApp {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.exit = true;
+        self.request_close_window();
     }
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, configure: WindowConfigure, _: u32) {
         let (nw, nh) = configure.new_size;
@@ -1052,6 +1507,66 @@ impl PointerHandler for EditApp {
             let py = (ev.position.1 * BUF_SCALE as f64) as f32;
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.last_pointer_px = (px, py);
+                    if self.pending_close.is_some() {
+                        let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
+                            if ok.contains(px, py) {
+                                Some(true)
+                            } else if cancel.contains(px, py) {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        });
+                        if next_hov != self.renderer.hovered_confirm {
+                            self.renderer.hovered_confirm = next_hov;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if self.settings_modal.open {
+                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        if self.settings_modal.on_pointer_motion(px, py, ui_s) {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if let Some(grab_off) = self.dragging_scrollbar {
+                        if let Some(sb) = self.renderer.editor_scrollbar {
+                            let next_sr = sb.offset_for_pointer(py, grab_off);
+                            if next_sr != self.buf().scroll_row {
+                                self.buf_mut().scroll_row = next_sr;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if self.selecting {
+                        let sr = self.buf().scroll_row;
+                        let sc = self.buf().scroll_col;
+                        if let Some((r, c)) = self.renderer.pixel_to_doc(px, py, sr, sc) {
+                            let b = self.buf_mut();
+                            if b.visual_anchor.is_none() {
+                                b.visual_anchor = Some((b.row, b.col));
+                            }
+                            b.row = r;
+                            b.col = c;
+                            b.clamp_cursor();
+                            if b.visual_anchor != Some((b.row, b.col)) {
+                                b.mode = VimMode::Visual;
+                            }
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    let sb_hov = self
+                        .renderer
+                        .hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                        .is_some();
+                    if sb_hov != self.renderer.hovered_scrollbar {
+                        self.renderer.hovered_scrollbar = sb_hov;
+                        self.dirty = true;
+                    }
                     let h = self.renderer.hit_test(px, py);
                     if h != self.hovered {
                         self.hovered = h;
@@ -1059,12 +1574,77 @@ impl PointerHandler for EditApp {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.hovered.is_some() {
+                    if self.settings_modal.open && self.settings_modal.clear_hover() {
+                        self.dirty = true;
+                    }
+                    if self.hovered.is_some()
+                        || self.renderer.hovered_scrollbar
+                        || self.renderer.hovered_confirm.is_some()
+                    {
                         self.hovered = None;
+                        self.renderer.hovered_scrollbar = false;
+                        self.renderer.hovered_confirm = None;
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    self.last_pointer_px = (px, py);
+                    if self.pending_close.is_some() {
+                        if let Some((ok, cancel)) = self.renderer.confirm_rects {
+                            if ok.contains(px, py) {
+                                self.execute_pending_close();
+                            } else if cancel.contains(px, py) {
+                                self.pending_close = None;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if self.settings_modal.open {
+                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let (redraw, action) = self.settings_modal.on_pointer_press(px, py, ui_s);
+                        if let Some(act) = action {
+                            self.handle_settings_action(act);
+                        } else if redraw {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if self.proj_search_open {
+                        if let Some(draw_res) = self.renderer.proj_search_input_draw {
+                            if draw_res.action_rect.is_some_and(|r| r.contains(px, py)) {
+                                self.proj_search_input.clear();
+                                self.proj_search_hits.clear();
+                                self.proj_search_sel = 0;
+                                self.dirty = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some((sb, sb_hit)) =
+                        self.renderer.hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                    {
+                        match sb_hit {
+                            ScrollbarHit::Thumb => {
+                                self.dragging_scrollbar = Some(py - sb.thumb.y);
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::TrackAbove => {
+                                let step = self.renderer.visible_rows.max(1);
+                                self.buf_mut().scroll_row =
+                                    self.buf().scroll_row.saturating_sub(step);
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::TrackBelow => {
+                                let step = self.renderer.visible_rows.max(1);
+                                let max_sr = self.buf().lines.len().saturating_sub(step);
+                                self.buf_mut().scroll_row = (self.buf().scroll_row + step).min(max_sr);
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::None => {}
+                        }
+                        continue;
+                    }
                     if let Some(hit) = self.renderer.hit_test(px, py) {
                         match hit {
                             EditHit::ToggleSidebar => {
@@ -1074,13 +1654,20 @@ impl PointerHandler for EditApp {
                                 }
                                 self.dirty = true;
                             }
+                            EditHit::ToggleKeyMode => {
+                                self.toggle_key_mode();
+                            }
                             EditHit::SelectTab(i) if i < self.tabs.len() => {
                                 self.active_tab = i;
                                 self.dirty = true;
                             }
                             EditHit::CloseTab(i) => self.close_tab(i, false),
                             EditHit::NewTab => {
-                                self.tabs.push(EditorBuffer::new_empty());
+                                let mut b = EditorBuffer::new_empty();
+                                if self.cua_mode {
+                                    b.mode = VimMode::Insert;
+                                }
+                                self.tabs.push(b);
                                 self.active_tab = self.tabs.len() - 1;
                                 self.dirty = true;
                             }
@@ -1088,6 +1675,16 @@ impl PointerHandler for EditApp {
                                 if let Some(entry) = self.project_entries.get(i).cloned() {
                                     if !entry.is_dir {
                                         self.open_or_focus_file(entry.path, None);
+                                    }
+                                }
+                            }
+                            EditHit::ToggleProjectDir(i) => {
+                                if let Some(entry) = self.project_entries.get(i).cloned() {
+                                    if entry.is_dir {
+                                        if !self.collapsed_dirs.remove(&entry.path) {
+                                            self.collapsed_dirs.insert(entry.path);
+                                        }
+                                        self.dirty = true;
                                     }
                                 }
                             }
@@ -1102,13 +1699,80 @@ impl PointerHandler for EditApp {
                     let sr = self.buf().scroll_row;
                     let sc = self.buf().scroll_col;
                     if let Some((r, c)) = self.renderer.pixel_to_doc(px, py, sr, sc) {
-                        self.buf_mut().row = r;
-                        self.buf_mut().col = c;
-                        self.buf_mut().clamp_cursor();
+                        let click_count = match self.last_doc_click {
+                            Some((t, pos, n))
+                                if t.elapsed() < Duration::from_millis(380) && pos == (r, c) =>
+                            {
+                                (n % 3) + 1
+                            }
+                            _ => 1,
+                        };
+                        self.last_doc_click = Some((Instant::now(), (r, c), click_count));
+                        if click_count == 3 {
+                            let b = self.buf_mut();
+                            b.row = r.min(b.lines.len().saturating_sub(1));
+                            b.col = 0;
+                            b.visual_anchor = Some((b.row, 0));
+                            b.mode = VimMode::VisualLine;
+                            self.selecting = false;
+                        } else if click_count == 2 {
+                            let b = self.buf_mut();
+                            b.row = r.min(b.lines.len().saturating_sub(1));
+                            let (c0, c1) = b.word_bounds_at(b.row, c);
+                            b.visual_anchor = Some((b.row, c0));
+                            b.col = c1;
+                            b.mode = VimMode::Visual;
+                            self.selecting = false;
+                        } else {
+                            let cua = self.cua_mode;
+                            let b = self.buf_mut();
+                            b.row = r;
+                            b.col = c;
+                            b.clamp_cursor();
+                            b.visual_anchor = None;
+                            if matches!(b.mode, VimMode::Visual | VimMode::VisualLine) {
+                                b.mode = if cua { VimMode::Insert } else { VimMode::Normal };
+                            }
+                            self.selecting = true;
+                        }
                         self.dirty = true;
                     }
                 }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if self.settings_modal.on_pointer_release() {
+                        self.dirty = true;
+                    }
+                    if self.dragging_scrollbar.take().is_some() {
+                        self.dirty = true;
+                    }
+                    if self.selecting {
+                        self.selecting = false;
+                        let cua = self.cua_mode;
+                        let b = self.buf_mut();
+                        if b.visual_anchor == Some((b.row, b.col)) {
+                            b.visual_anchor = None;
+                            if matches!(b.mode, VimMode::Visual | VimMode::VisualLine) {
+                                b.mode = if cua { VimMode::Insert } else { VimMode::Normal };
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.pending_close.is_some() {
+                        continue;
+                    }
+                    if self.settings_modal.open {
+                        let px_delta = if vertical.discrete != 0 {
+                            (vertical.discrete as f32) * 36.0 * BUF_SCALE as f32
+                        } else {
+                            (vertical.absolute as f32) * 2.5 * BUF_SCALE as f32
+                        };
+                        if self.settings_modal.scroll_by(px_delta) {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     let delta = if vertical.discrete != 0 {
                         vertical.discrete * 3
                     } else if vertical.absolute.abs() > 0.1 {
@@ -1117,10 +1781,30 @@ impl PointerHandler for EditApp {
                         0
                     };
                     if delta != 0 {
-                        let max_sr = self.buf().lines.len().saturating_sub(self.renderer.visible_rows.max(1));
-                        let cur = self.buf().scroll_row as isize;
-                        self.buf_mut().scroll_row = (cur + delta as isize).clamp(0, max_sr as isize) as usize;
-                        self.dirty = true;
+                        if self.sidebar_open && (self.last_pointer_px.0 as i32) < self.renderer.sidebar_w {
+                            let vis_count = self
+                                .project_entries
+                                .iter()
+                                .filter(|e| {
+                                    !self
+                                        .collapsed_dirs
+                                        .iter()
+                                        .any(|d| e.path != *d && e.path.starts_with(d))
+                                })
+                                .count();
+                            let max_sb = vis_count.saturating_sub(self.renderer.sidebar_visible_rows.max(1));
+                            let next = (self.sidebar_scroll as isize + delta as isize)
+                                .clamp(0, max_sb as isize) as usize;
+                            if next != self.sidebar_scroll {
+                                self.sidebar_scroll = next;
+                                self.dirty = true;
+                            }
+                        } else {
+                            let max_sr = self.buf().lines.len().saturating_sub(self.renderer.visible_rows.max(1));
+                            let cur = self.buf().scroll_row as isize;
+                            self.buf_mut().scroll_row = (cur + delta as isize).clamp(0, max_sr as isize) as usize;
+                            self.dirty = true;
+                        }
                     }
                 }
                 _ => {}
@@ -1209,6 +1893,11 @@ fn main() {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let app_cfg = EditAppConfig::load();
+    for tab in &mut tabs {
+        EditApp::apply_cfg_to_buffer(tab, &app_cfg);
+    }
+
     let mut app = EditApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -1224,22 +1913,33 @@ fn main() {
         dirty: true,
         exit: false,
         theme,
-        font_pt: 12.5,
+        font_pt: app_cfg.font_size.clamp(8.0, 26.0),
         tabs,
         active_tab: 0,
         hovered: None,
         project_root,
-        sidebar_open: false,
+        sidebar_open: app_cfg.sidebar_open,
         project_entries: Vec::new(),
+        collapsed_dirs: HashSet::new(),
         sidebar_scroll: 0,
         proj_search_open: false,
-        proj_search_query: String::new(),
+        proj_search_input: TextInput::new(),
         proj_search_hits: Vec::new(),
         proj_search_sel: 0,
+        cmd_input: TextInput::new(),
+        cua_mode: app_cfg.cua_mode,
+        app_cfg,
+        settings_modal: SettingsModalState::new(),
+        pending_close: None,
+        selecting: false,
+        dragging_scrollbar: None,
+        last_pointer_px: (0.0, 0.0),
+        last_doc_click: None,
         status_msg: String::new(),
         status_until: None,
         last_title: String::new(),
         last_theme_poll: Instant::now(),
+        frame_pending_since: None,
         text_engine: TextEngine::new(),
         renderer: EditRenderer::new(),
         canvas: None,
@@ -1248,6 +1948,10 @@ fn main() {
         modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
     };
+
+    if app.sidebar_open {
+        app.refresh_project_entries();
+    }
 
     info!("vexel-edit started ({} tab(s), Vim modal engine active)", app.tabs.len());
 
@@ -1272,7 +1976,7 @@ fn main() {
             }
         }
 
-        if app.last_theme_poll.elapsed() >= Duration::from_millis(1200) {
+        if app.last_theme_poll.elapsed() >= Duration::from_millis(4000) {
             app.last_theme_poll = Instant::now();
             if let Some(t) = query_wm_theme() {
                 if t.meta.id != app.theme.meta.id
@@ -1282,12 +1986,18 @@ fn main() {
                     app.dirty = true;
                 }
             }
+            if let Some(locale_info) = query_wm_locale() {
+                if locale_info.active != vexel_i18n::current_locale() {
+                    vexel_i18n::set_locale(&locale_info.active);
+                    app.dirty = true;
+                }
+            }
         }
 
         app.update_title();
 
-        if app.dirty && app.configured {
-            app.render();
+        if app.dirty && app.configured && app.can_draw_now() {
+            app.render(&qh);
         }
 
         let _ = conn.flush();
@@ -1301,7 +2011,8 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let poll_ms = app.key_repeater.poll_timeout_ms(120);
+            let base_ms = if app.dirty && app.frame_pending_since.is_some() { 16 } else { 120 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 let _ = guard.read();

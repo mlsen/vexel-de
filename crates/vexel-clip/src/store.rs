@@ -3,13 +3,15 @@ use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use vexel_protocol::ClipAppConfig;
 
-const MAX_HISTORY: usize = 80;
+const MAX_TEXT_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -35,13 +37,16 @@ impl ClipEntry {
                     .lines()
                     .map(str::trim)
                     .filter(|l| !l.is_empty());
-                let l1 = lines.next().unwrap_or("(Leer)").to_string();
+                let empty_lbl = vexel_i18n::t("ux.clip_empty_entry");
+                let l1 = lines.next().unwrap_or(&empty_lbl).to_string();
                 let l2 = lines.next().unwrap_or("").to_string();
                 let line_count = text.lines().count();
+                let chars_lbl = vexel_i18n::t("ux.clip_chars");
+                let lines_lbl = vexel_i18n::t("ux.clip_lines");
                 let meta = if l2.is_empty() {
-                    format!("{} Zeichen", text.chars().count())
+                    format!("{} {chars_lbl}", text.chars().count())
                 } else if line_count > 2 {
-                    format!("{l2}  (+{} Zeilen)", line_count - 2)
+                    format!("{l2}  (+{} {lines_lbl})", line_count - 2)
                 } else {
                     l2
                 };
@@ -51,12 +56,11 @@ impl ClipEntry {
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("Bild.png");
+                    .unwrap_or("image.png");
                 let kb = (*bytes_len + 512) / 1024;
-                (
-                    format!("Bild (PNG): {name}"),
-                    format!("{kb} KiB · Enter kopiert Bild in Zwischenablage"),
-                )
+                let img_lbl = vexel_i18n::t("ux.clip_image_png");
+                let hint_lbl = vexel_i18n::t("ux.clip_image_hint");
+                (format!("{img_lbl}: {name}"), format!("{kb} KiB · {hint_lbl}"))
             }
         }
     }
@@ -79,13 +83,13 @@ impl ClipEntry {
         let now = unix_now();
         let diff = now.saturating_sub(self.created_unix);
         if diff < 60 {
-            format!("vor {diff}s")
+            vexel_i18n::tf("ux.clip_age_s", &[("n", &diff.to_string())])
         } else if diff < 3600 {
-            format!("vor {}m", diff / 60)
+            vexel_i18n::tf("ux.clip_age_m", &[("n", &(diff / 60).to_string())])
         } else if diff < 86400 {
-            format!("vor {}h", diff / 3600)
+            vexel_i18n::tf("ux.clip_age_h", &[("n", &(diff / 3600).to_string())])
         } else {
-            format!("vor {}d", diff / 86400)
+            vexel_i18n::tf("ux.clip_age_d", &[("n", &(diff / 86400).to_string())])
         }
     }
 }
@@ -143,16 +147,39 @@ impl ClipStore {
     }
 
     pub fn save(&self) {
+        let cfg = ClipAppConfig::load();
+        if !cfg.persist_history {
+            let _ = fs::remove_file(store_path());
+            return;
+        }
         let path = store_path();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let tmp = path.with_extension("json.tmp");
             if fs::write(&tmp, json).is_ok() {
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
                 let _ = fs::rename(&tmp, &path);
             }
         }
+    }
+
+    pub fn apply_history_limit(&mut self, max_history: usize) {
+        let limit = max_history.clamp(10, 500);
+        self.sort_entries();
+        while self.entries.len() > limit {
+            if let Some(idx) = self.entries.iter().rposition(|e| !e.pinned) {
+                let removed = self.entries.remove(idx);
+                if let ClipContent::Image { path, .. } = removed.content {
+                    let _ = fs::remove_file(path);
+                }
+            } else {
+                break;
+            }
+        }
+        self.save();
     }
 
     pub fn sort_entries(&mut self) {
@@ -161,7 +188,7 @@ impl ClipStore {
     }
 
     pub fn push_text(&mut self, text: String) -> bool {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
             return false;
         }
         let h = hash_bytes(text.as_bytes());
@@ -253,8 +280,9 @@ impl ClipStore {
     }
 
     fn trim_and_sort(&mut self) {
+        let limit = ClipAppConfig::load().max_history.clamp(10, 500);
         self.sort_entries();
-        while self.entries.len() > MAX_HISTORY {
+        while self.entries.len() > limit {
             if let Some(idx) = self.entries.iter().rposition(|e| !e.pinned) {
                 let removed = self.entries.remove(idx);
                 if let ClipContent::Image { path, .. } = removed.content {

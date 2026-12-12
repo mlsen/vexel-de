@@ -29,6 +29,7 @@ pub struct MoveSurfaceGrab {
     pub initial_window_location: Point<i32, Logical>,
     pub drag_started: bool,
     pub pending_unsnap: bool,
+    pub from_titlebar: bool,
 }
 
 impl PointerGrab<VexelState> for MoveSurfaceGrab {
@@ -48,12 +49,17 @@ impl PointerGrab<VexelState> for MoveSurfaceGrab {
                 return;
             }
             self.drag_started = true;
-            if self.pending_unsnap {
-                self.pending_unsnap = false;
-                self.initial_window_location = data.unsnap_for_drag(&self.window, event.location);
-                self.start_data.location = event.location;
-                return;
-            }
+            data.wm_cursor_override = Some(smithay::input::pointer::CursorIcon::Grabbing);
+        }
+
+        // Check `pending_unsnap` independently of `drag_started` so CSD headerbar `move_request`
+        // (which enters with `drag_started: true`) also unsnaps cleanly on the first motion!
+        if self.pending_unsnap {
+            self.pending_unsnap = false;
+            self.initial_window_location =
+                data.unsnap_for_drag(&self.window, event.location, self.from_titlebar);
+            self.start_data.location = event.location;
+            return;
         }
 
         let delta = event.location - self.start_data.location;
@@ -62,14 +68,19 @@ impl PointerGrab<VexelState> for MoveSurfaceGrab {
         } else {
             0
         };
-        let mut new_loc = (self.initial_window_location.to_f64() + delta).to_i32_round();
+        let mut new_loc: Point<i32, Logical> =
+            (self.initial_window_location.to_f64() + delta).to_i32_round();
         let out = data.output_at(event.location);
-        let out_top = data.output_geometry_or_default(out.as_ref()).loc.y;
-        // Keep titlebar reachable below the output's top edge
-        if new_loc.y < out_top + tb_h {
-            new_loc.y = out_top + tb_h;
-        }
+        let area = data.usable_work_area_for(out.as_ref());
+        // Keep titlebar reachable below top edge AND above bottom taskbar!
+        let min_y = area.loc.y + tb_h;
+        let max_y = (area.loc.y + area.size.h - 24).max(min_y);
+        new_loc.y = new_loc.y.clamp(min_y, max_y);
         data.space.map_element(self.window.clone(), new_loc, true);
+        // Update fractional scale when dragged onto an output with a different DPI scale
+        if let Some(ref o) = out {
+            data.sync_window_preferred_scale(&self.window, o);
+        }
         data.snap_preview = data.detect_edge_snap(event.location);
     }
 
@@ -208,6 +219,7 @@ pub struct ResizeSurfaceGrab {
     pub last_sent_size: Size<i32, Logical>,
     pub pending_size: Size<i32, Logical>,
     pub last_configure: Instant,
+    pub button: u32,
 }
 
 impl PointerGrab<VexelState> for ResizeSurfaceGrab {
@@ -221,6 +233,25 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
         handle.motion(data, None, event);
         data.pointer_location = event.location;
 
+        // Respect client xdg_toplevel min_size / max_size hints so left/top-edge shrinking
+        // never slides the window once it hits its minimum dimensions.
+        let (min_w, min_h, max_w, max_h) = self
+            .window
+            .toplevel()
+            .map(|t| {
+                smithay::wayland::compositor::with_states(t.wl_surface(), |states| {
+                    let mut cached =
+                        states.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+                    let cur = cached.current();
+                    let min_w = if cur.min_size.w > 0 { cur.min_size.w } else { MIN_WIN_W };
+                    let min_h = if cur.min_size.h > 0 { cur.min_size.h } else { MIN_WIN_H };
+                    let max_w = if cur.max_size.w > 0 { cur.max_size.w } else { i32::MAX };
+                    let max_h = if cur.max_size.h > 0 { cur.max_size.h } else { i32::MAX };
+                    (min_w.max(120), min_h.max(80), max_w, max_h)
+                })
+            })
+            .unwrap_or((MIN_WIN_W, MIN_WIN_H, i32::MAX, i32::MAX));
+
         let dx = (event.location.x - self.start_data.location.x).round() as i32;
         let dy = (event.location.y - self.start_data.location.y).round() as i32;
 
@@ -230,18 +261,18 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
         let mut new_h = self.initial_rect.size.h;
 
         if self.edges.right {
-            new_w = (self.initial_rect.size.w + dx).max(MIN_WIN_W);
+            new_w = (self.initial_rect.size.w + dx).clamp(min_w, max_w);
         }
         if self.edges.bottom {
-            new_h = (self.initial_rect.size.h + dy).max(MIN_WIN_H);
+            new_h = (self.initial_rect.size.h + dy).clamp(min_h, max_h);
         }
         if self.edges.left {
-            let clamped_w = (self.initial_rect.size.w - dx).max(MIN_WIN_W);
+            let clamped_w = (self.initial_rect.size.w - dx).clamp(min_w, max_w);
             new_x = self.initial_rect.loc.x + (self.initial_rect.size.w - clamped_w);
             new_w = clamped_w;
         }
         if self.edges.top {
-            let clamped_h = (self.initial_rect.size.h - dy).max(MIN_WIN_H);
+            let clamped_h = (self.initial_rect.size.h - dy).clamp(min_h, max_h);
             new_y = self.initial_rect.loc.y + (self.initial_rect.size.h - clamped_h);
             new_h = clamped_h;
         }
@@ -263,8 +294,20 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
             self.last_sent_size = next_size;
             self.last_configure = Instant::now();
         }
+        // Anchor left/top edges to the committed geometry so opposite right/bottom edge never swims
+        let committed_size = self.window.geometry().size;
+        let draw_x = if self.edges.left && committed_size.w > 0 {
+            self.initial_rect.loc.x + (self.initial_rect.size.w - committed_size.w)
+        } else {
+            new_x
+        };
+        let draw_y = if self.edges.top && committed_size.h > 0 {
+            self.initial_rect.loc.y + (self.initial_rect.size.h - committed_size.h)
+        } else {
+            new_y
+        };
         data.space
-            .map_element(self.window.clone(), Point::from((new_x, new_y)), true);
+            .map_element(self.window.clone(), Point::from((draw_x, draw_y)), true);
     }
 
     fn relative_motion(
@@ -284,7 +327,7 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
         event: &ButtonEvent,
     ) {
         handle.button(data, event);
-        if !handle.current_pressed().contains(&BTN_LEFT) {
+        if !handle.current_pressed().contains(&self.button) {
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }

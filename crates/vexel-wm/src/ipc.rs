@@ -48,9 +48,10 @@ pub fn register_ipc_server(loop_handle: &LoopHandle<'static, VexelState>) -> Res
 
 fn handle_ipc_client(stream: UnixStream, state: &mut VexelState) {
     let _ = stream.set_nonblocking(false);
-    // Short bounded timeouts ensure a stalled/slow IPC client can never freeze the compositor loop
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(20)));
+    // Short bounded timeout for the initial request; after replying we switch to non-blocking
+    // so single-request clients (shell, ctl, apps) never stall the compositor waiting for EOF!
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(10)));
     let mut writer = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
@@ -58,18 +59,30 @@ fn handle_ipc_client(stream: UnixStream, state: &mut VexelState) {
             return;
         }
     };
-    let reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let mut handled_any = false;
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) if !l.trim().is_empty() => l,
-            Ok(_) => continue,
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.trim().is_empty() {
+                    if handled_any {
+                        break;
+                    }
+                    continue;
+                }
+            }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
             Err(e) => {
-                warn!(error = %e, "IPC read error");
+                if !handled_any {
+                    warn!(error = %e, "IPC read error");
+                }
                 break;
             }
-        };
+        }
 
         let response = match serde_json::from_str::<IpcRequest>(&line) {
             Ok(req) => state.handle_ipc_request(req),
@@ -82,5 +95,8 @@ fn handle_ipc_client(stream: UnixStream, state: &mut VexelState) {
             }
             let _ = writer.flush();
         }
+        handled_any = true;
+        // Never block waiting for a second request or socket close after replying
+        let _ = reader.get_ref().set_nonblocking(true);
     }
 }

@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 
 use vexel_protocol::{Appearance, DesktopStateInfo, Theme, WindowInfo};
-use vexel_ui::{Canvas, Color, IconPixmap, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{ui_layout_scale, Canvas, Color, IconPixmap, TextAlign, TextEngine, TextStyle};
 
 use crate::system::BatteryStatus;
 use crate::tray::TrayItem;
 
 #[derive(Debug, Clone)]
 pub struct PinnedAppEntry {
+    pub config_key: String,
     pub name: String,
     pub exec: String,
     pub badge: String,
     pub icon: Option<IconPixmap>,
+    pub fill_ratio_milli: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,7 @@ pub enum TaskbarHit {
     DesktopBtn(u8),
     PinnedBtn(usize),
     TaskBtn(u64),
+    OverflowBtn,
     TelemetryBtn,
     TrayBtn(usize),
     LayoutBtn,
@@ -50,7 +53,7 @@ pub struct TaskbarState {
     pub windows: Vec<WindowInfo>,
     pub desktop_state: DesktopStateInfo,
     pub pinned_apps: Vec<PinnedAppEntry>,
-    pub window_icons: HashMap<String, IconPixmap>,
+    pub window_icons: HashMap<String, (IconPixmap, u16)>,
     pub tray_items: Vec<TrayItem>,
     pub wm_pss_kib: u64,
     pub shell_pss_kib: u64,
@@ -70,6 +73,7 @@ pub struct TaskbarState {
     pub kb_layout_short: String,
     pub show_telemetry: bool,
     pub hit_zones: Vec<(HitRect, TaskbarHit)>,
+    pub overflow_windows: Vec<WindowInfo>,
     pub render_scale: f32,
 }
 
@@ -104,6 +108,7 @@ impl TaskbarState {
             kb_layout_short: "US".to_string(),
             show_telemetry,
             hit_zones: Vec::new(),
+            overflow_windows: Vec::new(),
             render_scale: 2.0,
         }
     }
@@ -124,7 +129,7 @@ impl TaskbarState {
 
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
-        let s = buf_scale.clamp(1.0, 3.0);
+        let s = ui_layout_scale(buf_scale);
 
         let is_fluent = self.theme.effects.blur_radius > 0;
         let bg_raw = Color::from_hex_or(&self.theme.colors.taskbar, Color::rgba(17, 19, 25, 255));
@@ -460,7 +465,7 @@ impl TaskbarState {
                         rect,
                         pix.width,
                         pix.height,
-                        pix.opaque_fill_ratio(),
+                        item.fill_ratio_milli as f32 * 0.001,
                         tray_icon_target,
                     );
                     canvas.draw_rgba_scaled_smooth(
@@ -518,21 +523,23 @@ impl TaskbarState {
             next_right_x -= (2.0 * s).round() as i32;
         }
 
-        // Live PSS Telemetry pill ("DE 36M  WM 26M  SH 10M")
-        let wm_mib = (self.wm_pss_kib + 512) / 1024;
-        let sh_mib = (self.shell_pss_kib + 512) / 1024;
-        let total_mib = wm_mib + sh_mib;
-        let telemetry_txt = format!("DE {}M  WM {}M  SH {}M", total_mib, wm_mib, sh_mib);
-        let tele_style = TextStyle {
-            font_family: Some(&mono_font),
-            monospace: true,
-            size: (small_size * 0.96).max(9.5),
-            bold: false,
-            color: text_sec,
-            align: TextAlign::Right,
-        };
-        let tele_w = (text.measure_width(&telemetry_txt, tele_style).ceil() as i32 + (14.0 * s) as i32).max(90);
+        // Live PSS Telemetry pill ("DE 36M  WM 26M  SH 10M") — only format/measure when visible!
         let right_boundary = if self.show_telemetry && w > (760.0 * s) as i32 {
+            let wm_mib = (self.wm_pss_kib + 512) / 1024;
+            let sh_mib = (self.shell_pss_kib + 512) / 1024;
+            let total_mib = wm_mib + sh_mib;
+            let telemetry_txt = format!("DE {}M  WM {}M  SH {}M", total_mib, wm_mib, sh_mib);
+            let tele_style = TextStyle {
+                font_family: Some(&mono_font),
+                monospace: true,
+                size: (small_size * 0.96).max(9.5),
+                bold: false,
+                color: text_sec,
+                align: TextAlign::Right,
+            };
+            let tele_w = (text.measure_width(&telemetry_txt, tele_style).ceil() as i32
+                + (14.0 * s) as i32)
+                .max(90);
             let tele_x = next_right_x - gap - tele_w;
             let tele_rect = HitRect {
                 x: tele_x,
@@ -866,7 +873,7 @@ impl TaskbarState {
                         rect,
                         pix.width,
                         pix.height,
-                        pix.opaque_fill_ratio(),
+                        pin.fill_ratio_milli as f32 * 0.001,
                         pin_icon_target,
                     );
                     canvas.draw_rgba_scaled_smooth(
@@ -907,6 +914,24 @@ impl TaskbarState {
                         },
                     );
                 }
+                let bin = pin.exec.split_whitespace().next().unwrap_or(&pin.exec);
+                let is_running = self.windows.iter().any(|w| {
+                    w.app_id.eq_ignore_ascii_case(bin)
+                        || w.app_id.eq_ignore_ascii_case(&pin.exec)
+                        || w.app_id.eq_ignore_ascii_case(&pin.config_key)
+                });
+                if is_running {
+                    let dot_w = (8.0 * s).round().max(4.0);
+                    let dot_h = (2.5 * s).round().max(2.0);
+                    canvas.fill_rounded_rect(
+                        rect.x as f32 + (rect.w as f32 - dot_w) * 0.5,
+                        (rect.y + rect.h) as f32 - dot_h - 1.0,
+                        dot_w,
+                        dot_h,
+                        dot_h * 0.5,
+                        accent,
+                    );
+                }
                 self.hit_zones.push((rect, TaskbarHit::PinnedBtn(p_idx)));
                 cursor_x += pin_btn_s + pin_gap;
             }
@@ -917,23 +942,37 @@ impl TaskbarState {
         canvas.fill_rect(cursor_x as f32, (item_y + 4) as f32, 1.0, (item_h - 8).max(6) as f32, border);
         cursor_x += gap + 2;
 
-        // 3. Labeled Task Buttons (Windows Power-User Style!)
+        // 3. Labeled Task Buttons (Windows Power-User Style + `+N` Overflow Pill!)
+        self.overflow_windows.clear();
         let avail_w = (right_boundary - cursor_x).max(0);
         let count = self.windows.len();
         if count > 0 && avail_w >= 80 {
             let max_btn_w = (195.0 * s).round() as i32;
             let min_btn_w = (96.0 * s).round() as i32;
-            let total_gaps = gap * (count.saturating_sub(1) as i32);
-            let btn_w = ((avail_w - total_gaps) / count as i32).clamp(min_btn_w, max_btn_w);
+            let overflow_pill_w = (38.0 * s).round() as i32;
+            let total_min_needed =
+                (count as i32) * min_btn_w + gap * (count.saturating_sub(1) as i32);
+            let task_limit_x = if total_min_needed > avail_w {
+                (right_boundary - overflow_pill_w - gap).max(cursor_x + min_btn_w)
+            } else {
+                right_boundary
+            };
+            let task_avail_w = (task_limit_x - cursor_x).max(0);
+            let max_fit = ((task_avail_w + gap) / (min_btn_w + gap)).max(1) as usize;
+            let shown_count = count.min(max_fit);
+            let total_gaps = gap * (shown_count.saturating_sub(1) as i32);
+            let btn_w = ((task_avail_w - total_gaps) / shown_count.max(1) as i32)
+                .clamp(min_btn_w, max_btn_w);
 
             let badge_s = (18.0 * s).round() as i32;
             let badge_r = (3.0 * s).clamp(2.0, 5.0);
 
-            for win in &self.windows {
-                if cursor_x + min_btn_w > right_boundary {
-                    break;
+            for (idx, win) in self.windows.iter().enumerate() {
+                if idx >= shown_count || cursor_x + min_btn_w > task_limit_x {
+                    self.overflow_windows.push(win.clone());
+                    continue;
                 }
-                let actual_w = btn_w.min(right_boundary - cursor_x);
+                let actual_w = btn_w.min(task_limit_x - cursor_x);
                 let rect = HitRect {
                     x: cursor_x,
                     y: item_y,
@@ -988,7 +1027,7 @@ impl TaskbarState {
                 let bx = rect.x + (7.0 * s).round() as i32;
                 let by = rect.y + (rect.h - badge_s) / 2;
                 let app_key = win.app_id.to_ascii_lowercase();
-                if let Some(pix) = self.window_icons.get(&app_key) {
+                if let Some((pix, ratio_milli)) = self.window_icons.get(&app_key) {
                     let slot = HitRect {
                         x: bx,
                         y: by,
@@ -999,7 +1038,7 @@ impl TaskbarState {
                         slot,
                         pix.width,
                         pix.height,
-                        pix.opaque_fill_ratio(),
+                        *ratio_milli as f32 * 0.001,
                         ((16.0 * s).round() as i32).clamp(12, badge_s),
                     );
                     canvas.draw_rgba_scaled_smooth(
@@ -1058,7 +1097,7 @@ impl TaskbarState {
                     text_sec
                 };
 
-                text.draw_text(
+                text.draw_text_ellipsized(
                     canvas,
                     label,
                     lbl_x,
@@ -1077,6 +1116,52 @@ impl TaskbarState {
 
                 self.hit_zones.push((rect, TaskbarHit::TaskBtn(win.id)));
                 cursor_x += actual_w + gap;
+            }
+
+            if !self.overflow_windows.is_empty() && cursor_x + (32.0 * s) as i32 <= right_boundary {
+                let ov_w = (36.0 * s).round() as i32;
+                let ov_rect = HitRect {
+                    x: cursor_x,
+                    y: item_y,
+                    w: ov_w.min(right_boundary - cursor_x),
+                    h: item_h,
+                };
+                let is_hov = self.hovered == Some(TaskbarHit::OverflowBtn);
+                canvas.fill_rounded_rect(
+                    ov_rect.x as f32,
+                    ov_rect.y as f32,
+                    ov_rect.w as f32,
+                    ov_rect.h as f32,
+                    radius,
+                    if is_hov { accent_soft } else { surface },
+                );
+                canvas.stroke_rounded_rect(
+                    ov_rect.x as f32,
+                    ov_rect.y as f32,
+                    ov_rect.w as f32,
+                    ov_rect.h as f32,
+                    radius,
+                    1.0,
+                    if is_hov { accent } else { border },
+                );
+                let ov_lbl = format!("+{}", self.overflow_windows.len());
+                text.draw_text(
+                    canvas,
+                    &ov_lbl,
+                    ov_rect.x,
+                    ov_rect.y,
+                    ov_rect.w,
+                    ov_rect.h,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: (small_size * 0.92).max(9.5),
+                        bold: true,
+                        color: accent,
+                        align: TextAlign::Center,
+                    },
+                );
+                self.hit_zones.push((ov_rect, TaskbarHit::OverflowBtn));
             }
         }
     }

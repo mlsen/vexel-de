@@ -12,7 +12,7 @@ ui_scale = 1.15
 density = "comfortable"
 
 [geometry]
-taskbar_height = 38
+taskbar_height = 44
 titlebar_height = 31
 window_radius = 4
 popover_radius = 6

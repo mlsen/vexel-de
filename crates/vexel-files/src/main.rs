@@ -3,6 +3,7 @@ mod network;
 mod thumbs;
 mod ui;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -36,8 +37,13 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, KeyRepeater, TextEngine};
+use vexel_protocol::{
+    app_config_display_path, FilesAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
+};
+use vexel_ui::{
+    query_wm_locale, ui_layout_scale, Canvas, InputKey, KeyRepeater, ScrollbarHit, SettingRow,
+    SettingsModalHit, SettingsModalState, TextEngine, TextInput, TextInputEvent,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -47,8 +53,8 @@ use wayland_client::{
 use crate::fs_ops::{
     compress_to_tar_gz, copy_recursive, discover_sidebar_places, extract_archive, format_size,
     free_space_bytes, home_dir, is_archive_path, move_entry, move_to_trash, open_in_editor,
-    open_terminal_in, open_with_default_app, permanent_delete, read_directory, search_recursive,
-    unique_dest_path, FileEntry, SidebarPlace, SortColumn,
+    open_terminal_in, open_with_default_app, permanent_delete, read_directory, restore_from_trash,
+    search_recursive, unique_dest_path, FileEntry, SidebarPlace, SortColumn,
 };
 use crate::network::{
     discover_network_mounts, find_network_mount_for_path, load_bookmarks, parse_network_uri,
@@ -57,12 +63,15 @@ use crate::network::{
 };
 use crate::thumbs::ThumbnailCache;
 use crate::ui::{
-    ContextAction, ContextMenuEntry, ContextMenuState, FilesRenderer, InputMode, NetField,
-    NetworkDialogState, PaneView, UiHit, ViewMode,
+    ConfirmModalView, ContextAction, ContextMenuEntry, ContextMenuState, DragVisual,
+    FilesRenderer, InputMode, NetField, NetworkDialogState, PaneView, UiHit, ViewMode,
 };
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+const BTN_SIDE: u32 = 0x113;
+const BTN_EXTRA: u32 = 0x114;
 
 #[derive(Debug, Parser)]
 #[command(name = "vexel-files", about = "VEXEL DE Native High-Performance Wayland File Manager")]
@@ -74,8 +83,34 @@ struct Cli {
 
 #[derive(Debug, Clone)]
 enum FileClipOp {
-    Copy(PathBuf),
-    Cut(PathBuf),
+    Copy(Vec<PathBuf>),
+    Cut(Vec<PathBuf>),
+}
+
+#[derive(Debug, Clone)]
+enum UndoOp {
+    Rename { from: PathBuf, to: PathBuf },
+    /// `(current_path, original_path)`
+    Move(Vec<(PathBuf, PathBuf)>),
+    /// `(trash_path, original_path)`
+    Trash(Vec<(PathBuf, PathBuf)>),
+}
+
+enum FileOpEvent {
+    BatchDone {
+        dirs: Vec<PathBuf>,
+        verb: String,
+        count: usize,
+        first_name: Option<String>,
+        undo: Option<UndoOp>,
+        errors: Vec<String>,
+    },
+    SearchDone {
+        gen: u64,
+        root: PathBuf,
+        query: String,
+        hits: Vec<FileEntry>,
+    },
 }
 
 struct PaneState {
@@ -84,6 +119,8 @@ struct PaneState {
     history_fwd: Vec<PathBuf>,
     entries: Vec<FileEntry>,
     selected: usize,
+    selected_set: HashSet<usize>,
+    selection_anchor: Option<usize>,
     /// First visible row index (1 item per row in List mode; `grid_cols` items per row in Icons mode).
     scroll: usize,
     sort_col: SortColumn,
@@ -101,6 +138,8 @@ impl PaneState {
             history_fwd: Vec::new(),
             entries: Vec::new(),
             selected: 0,
+            selected_set: HashSet::new(),
+            selection_anchor: None,
             scroll: 0,
             sort_col: SortColumn::Name,
             sort_asc: true,
@@ -110,6 +149,72 @@ impl PaneState {
         };
         p.reload(show_hidden);
         p
+    }
+
+    fn select_single(&mut self, idx: usize) {
+        self.selected_set.clear();
+        if !self.entries.is_empty() {
+            let clamped = idx.min(self.entries.len() - 1);
+            self.selected = clamped;
+            self.selected_set.insert(clamped);
+            self.selection_anchor = Some(clamped);
+        } else {
+            self.selected = 0;
+            self.selection_anchor = None;
+        }
+    }
+
+    fn toggle_select(&mut self, idx: usize) {
+        if idx >= self.entries.len() {
+            return;
+        }
+        if self.selected_set.is_empty() && self.selected < self.entries.len() {
+            self.selected_set.insert(self.selected);
+        }
+        if !self.selected_set.remove(&idx) {
+            self.selected_set.insert(idx);
+        }
+        self.selected = idx;
+        self.selection_anchor = Some(idx);
+    }
+
+    fn select_range_to(&mut self, idx: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let target = idx.min(self.entries.len() - 1);
+        let anchor = self.selection_anchor.unwrap_or(self.selected).min(self.entries.len() - 1);
+        let (lo, hi) = if anchor <= target { (anchor, target) } else { (target, anchor) };
+        self.selected_set.clear();
+        for i in lo..=hi {
+            self.selected_set.insert(i);
+        }
+        self.selected = target;
+        self.selection_anchor = Some(anchor);
+    }
+
+    fn select_all(&mut self) {
+        self.selected_set.clear();
+        for i in 0..self.entries.len() {
+            self.selected_set.insert(i);
+        }
+    }
+
+    fn selected_entries(&self) -> Vec<FileEntry> {
+        if self.selected_set.len() > 1 {
+            let mut idxs: Vec<usize> = self
+                .selected_set
+                .iter()
+                .copied()
+                .filter(|&i| i < self.entries.len())
+                .collect();
+            idxs.sort_unstable();
+            idxs.into_iter().map(|i| self.entries[i].clone()).collect()
+        } else if let Some(e) = self.entries.get(self.selected) {
+            vec![e.clone()]
+        } else {
+            Vec::new()
+        }
     }
 
     fn reload(&mut self, show_hidden: bool) {
@@ -124,6 +229,7 @@ impl PaneState {
             Ok(list) => {
                 self.entries = list;
                 self.error = None;
+                self.selected_set.clear();
                 if let Some(name) = prev_name {
                     if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
                         self.selected = idx;
@@ -133,10 +239,18 @@ impl PaneState {
                 } else {
                     self.selected = self.selected.min(self.entries.len().saturating_sub(1));
                 }
+                if !self.entries.is_empty() {
+                    self.selected_set.insert(self.selected);
+                    self.selection_anchor = Some(self.selected);
+                } else {
+                    self.selection_anchor = None;
+                }
             }
             Err(e) => {
                 self.entries.clear();
                 self.selected = 0;
+                self.selected_set.clear();
+                self.selection_anchor = None;
                 self.scroll = 0;
                 self.error = Some(e);
             }
@@ -279,6 +393,8 @@ struct FilesApp {
     exit: bool,
 
     theme: Theme,
+    app_cfg: FilesAppConfig,
+    settings_modal: SettingsModalState,
     places: Vec<SidebarPlace>,
     net_mounts: Vec<NetworkMount>,
     net_bookmarks: Vec<NetworkBookmark>,
@@ -295,10 +411,18 @@ struct FilesApp {
     archive_tx: Sender<ArchiveEvent>,
     archive_rx: Receiver<ArchiveEvent>,
     archive_in_flight: usize,
+    fileop_tx: Sender<FileOpEvent>,
+    fileop_rx: Receiver<FileOpEvent>,
+    fileops_in_flight: usize,
+    search_gen: u64,
+    search_in_flight: bool,
+    busy_since: Instant,
 
     input_mode: InputMode,
-    input_buf: String,
+    input: TextInput,
     clipboard: Option<FileClipOp>,
+    undo_stack: Vec<UndoOp>,
+    pending_delete: Option<Vec<PathBuf>>,
     context_menu: Option<ContextMenuState>,
     context_target: Option<PathBuf>,
     net_dialog: Option<NetworkDialogState>,
@@ -319,8 +443,10 @@ struct FilesApp {
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
     last_pointer_pos: (f64, f64),
     last_click: Option<(Instant, usize, usize)>,
-    /// Active mouse drag-and-drop source: `(source_pane_idx, source_path, press_logical_pos)`
-    drag_source: Option<(usize, PathBuf, (f64, f64))>,
+    /// Active mouse drag-and-drop source: `(source_pane_idx, source_paths, press_logical_pos)`
+    drag_source: Option<(usize, Vec<PathBuf>, (f64, f64))>,
+    dragging_scrollbar: Option<(usize, f32)>,
+    type_ahead: (String, Instant),
 }
 
 impl FilesApp {
@@ -365,11 +491,17 @@ impl FilesApp {
         if self.input_mode == InputMode::None {
             return false;
         }
-        match sym {
-            Keysym::BackSpace => {
-                self.input_buf.pop();
+        let key = keysym_to_input_key(sym, utf8);
+        match self.input.handle_key(
+            key,
+            utf8,
+            self.modifiers.ctrl,
+            self.modifiers.shift,
+            self.modifiers.alt,
+        ) {
+            TextInputEvent::Changed => {
                 if self.input_mode == InputMode::Filter {
-                    let q = self.input_buf.clone();
+                    let q = self.input.text().to_string();
                     let show = self.show_hidden;
                     let p = self.tab_mut().active_mut();
                     p.filter = q;
@@ -382,27 +514,203 @@ impl FilesApp {
                 self.dirty = true;
                 true
             }
-            _ => {
-                if let Some(txt) = utf8 {
-                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                    if !clean.is_empty() {
-                        self.input_buf.push_str(&clean);
-                        if self.input_mode == InputMode::Filter {
-                            let q = self.input_buf.clone();
-                            let show = self.show_hidden;
-                            let p = self.tab_mut().active_mut();
-                            p.filter = q;
-                            p.selected = 0;
-                            p.scroll = 0;
-                            p.reload(show);
-                        } else if self.input_mode == InputMode::RecursiveSearch {
-                            self.run_recursive_search();
-                        }
-                        self.dirty = true;
-                        return true;
+            TextInputEvent::Moved => {
+                self.dirty = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn start_input_mode(&mut self, mode: InputMode, initial: impl Into<String>) {
+        self.input_mode = mode;
+        self.input.set_text(initial);
+        self.input.focused = true;
+        if matches!(mode, InputMode::PathEdit | InputMode::Rename) {
+            self.input.select_all();
+        }
+        self.dirty = true;
+    }
+
+    fn is_busy(&self) -> bool {
+        self.net_busy || self.archive_in_flight > 0 || self.fileops_in_flight > 0 || self.search_in_flight
+    }
+
+    fn push_undo(&mut self, op: UndoOp) {
+        self.undo_stack.push(op);
+        if self.undo_stack.len() > 32 {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    fn perform_undo(&mut self) {
+        let Some(op) = self.undo_stack.pop() else {
+            return;
+        };
+        let mut errs = Vec::new();
+        match op {
+            UndoOp::Rename { from, to } => {
+                if let Err(e) = fs::rename(&to, &from) {
+                    errs.push(e.to_string());
+                }
+            }
+            UndoOp::Move(pairs) => {
+                for (cur, orig) in pairs.into_iter().rev() {
+                    if let Err(e) = move_entry(&cur, &orig) {
+                        errs.push(e.to_string());
                     }
                 }
-                false
+            }
+            UndoOp::Trash(pairs) => {
+                for (trash_p, orig_p) in pairs.into_iter().rev() {
+                    if let Err(e) = restore_from_trash(&trash_p, &orig_p) {
+                        errs.push(e);
+                    }
+                }
+            }
+        }
+        self.reload_active_tab();
+        if errs.is_empty() {
+            self.set_status(vexel_i18n::t("ux.btn_undo"));
+        } else {
+            self.set_status(vexel_i18n::tf("files.status.error", &[("error", &errs[0])]));
+        }
+    }
+
+    fn open_dir_in_new_tab(&mut self, dir: PathBuf) {
+        if !dir.is_dir() {
+            return;
+        }
+        let mode = self.tab().active().view_mode;
+        self.tabs.push(TabData::new(dir, self.show_hidden, mode));
+        self.active_tab = self.tabs.len() - 1;
+        self.refresh_free_space();
+        self.dirty = true;
+    }
+
+    fn spawn_file_batch(&mut self, sources: Vec<PathBuf>, dst_dir: PathBuf, is_move: bool, verb: String) {
+        if sources.is_empty() {
+            return;
+        }
+        let first_name = sources
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        self.fileops_in_flight += 1;
+        self.status_msg = format!("{verb} ({})…", sources.len());
+        self.status_msg_until = None;
+        self.dirty = true;
+
+        let tx = self.fileop_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("vexel-fileop".into())
+            .spawn(move || {
+                let mut moved_pairs = Vec::new();
+                let mut dirs = vec![dst_dir.clone()];
+                let mut errors = Vec::new();
+                let mut ok_count = 0usize;
+                for src in sources {
+                    if src == dst_dir || dst_dir.starts_with(&src) {
+                        errors.push(vexel_i18n::t("files.status.cannot_move_into_self"));
+                        continue;
+                    }
+                    if is_move && src.parent() == Some(dst_dir.as_path()) {
+                        continue;
+                    }
+                    let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                        continue;
+                    };
+                    if let Some(p) = src.parent() {
+                        let pb = p.to_path_buf();
+                        if !dirs.contains(&pb) {
+                            dirs.push(pb);
+                        }
+                    }
+                    let dst = unique_dest_path(&dst_dir, &name);
+                    let res = if is_move {
+                        move_entry(&src, &dst)
+                    } else {
+                        copy_recursive(&src, &dst)
+                    };
+                    match res {
+                        Ok(()) => {
+                            ok_count += 1;
+                            if is_move {
+                                moved_pairs.push((dst, src));
+                            }
+                        }
+                        Err(e) => errors.push(e.to_string()),
+                    }
+                }
+                let undo = if is_move && !moved_pairs.is_empty() {
+                    Some(UndoOp::Move(moved_pairs))
+                } else {
+                    None
+                };
+                let _ = tx.send(FileOpEvent::BatchDone {
+                    dirs,
+                    verb,
+                    count: ok_count,
+                    first_name,
+                    undo,
+                    errors,
+                });
+            });
+    }
+
+    fn drain_fileop_events(&mut self) {
+        while let Ok(ev) = self.fileop_rx.try_recv() {
+            match ev {
+                FileOpEvent::BatchDone {
+                    dirs,
+                    verb,
+                    count,
+                    first_name,
+                    undo,
+                    errors,
+                } => {
+                    self.fileops_in_flight = self.fileops_in_flight.saturating_sub(1);
+                    if let Some(u) = undo {
+                        self.push_undo(u);
+                    }
+                    for dir in dirs {
+                        self.reload_panes_in_dir(&dir);
+                    }
+                    if let Some(err) = errors.first() {
+                        self.set_status(vexel_i18n::tf("files.status.error", &[("error", err)]));
+                    } else if count == 1 {
+                        if let Some(name) = first_name {
+                            self.select_entry_by_name(&name);
+                            self.set_status(format!("{verb}: {name}"));
+                        } else {
+                            self.set_status(verb);
+                        }
+                    } else if count > 1 {
+                        self.set_status(format!("{verb}: {count}"));
+                    }
+                }
+                FileOpEvent::SearchDone {
+                    gen,
+                    root,
+                    query,
+                    hits,
+                } => {
+                    if gen != self.search_gen {
+                        continue;
+                    }
+                    self.search_in_flight = false;
+                    if self.input_mode == InputMode::RecursiveSearch && self.tab().active().dir == root {
+                        let count = hits.len();
+                        let p = self.tab_mut().active_mut();
+                        p.entries = hits;
+                        p.select_single(0);
+                        p.scroll = 0;
+                        self.set_status(vexel_i18n::tf(
+                            "files.status.search_results",
+                            &[("query", &query), ("count", &count.to_string())],
+                        ));
+                    }
+                }
             }
         }
     }
@@ -457,11 +765,150 @@ impl FilesApp {
         self.dirty = true;
     }
 
+    fn save_app_cfg(&mut self) {
+        self.app_cfg.show_hidden = self.show_hidden;
+        if let Err(err) = self.app_cfg.save() {
+            warn!(error = %err, "failed to save files.kdl");
+        }
+    }
+
+    fn sort_col_from_str(s: &str) -> SortColumn {
+        match s {
+            "size" => SortColumn::Size,
+            "modified" => SortColumn::Modified,
+            "kind" => SortColumn::Kind,
+            _ => SortColumn::Name,
+        }
+    }
+
+    fn view_mode_from_str(s: &str) -> ViewMode {
+        if s == "icons" {
+            ViewMode::Icons
+        } else {
+            ViewMode::List
+        }
+    }
+
+    fn apply_app_cfg_live(&mut self, save: bool) {
+        self.show_hidden = self.app_cfg.show_hidden;
+        let vm = Self::view_mode_from_str(&self.app_cfg.view_mode);
+        let sc = Self::sort_col_from_str(&self.app_cfg.sort_col);
+        let sa = self.app_cfg.sort_asc;
+        let show = self.show_hidden;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                pane.view_mode = vm;
+                pane.sort_col = sc;
+                pane.sort_asc = sa;
+                pane.reload(show);
+            }
+        }
+        if save {
+            self.save_app_cfg();
+        }
+        self.dirty = true;
+    }
+
+    fn build_settings_rows(app_cfg: &FilesAppConfig) -> Vec<SettingRow> {
+        vec![
+            SettingRow::Section {
+                title: vexel_i18n::t("ux.app_set_sec_view"),
+            },
+            SettingRow::Toggle {
+                id: 1,
+                label: vexel_i18n::t("ux.files_set_show_hidden"),
+                desc: None,
+                value: app_cfg.show_hidden,
+            },
+            SettingRow::Choice {
+                id: 2,
+                label: vexel_i18n::t("ux.files_set_view_mode"),
+                desc: None,
+                options: vec![
+                    ("list".into(), vexel_i18n::t("ux.files_set_view_list")),
+                    ("icons".into(), vexel_i18n::t("ux.files_set_view_icons")),
+                ],
+                selected: app_cfg.view_mode.clone(),
+            },
+            SettingRow::Choice {
+                id: 3,
+                label: vexel_i18n::t("ux.files_set_sort_col"),
+                desc: None,
+                options: vec![
+                    ("name".into(), vexel_i18n::t("ux.files_set_sort_name")),
+                    ("size".into(), vexel_i18n::t("ux.files_set_sort_size")),
+                    ("modified".into(), vexel_i18n::t("ux.files_set_sort_modified")),
+                    ("kind".into(), vexel_i18n::t("ux.files_set_sort_kind")),
+                ],
+                selected: app_cfg.sort_col.clone(),
+            },
+            SettingRow::Choice {
+                id: 4,
+                label: vexel_i18n::t("ux.files_set_sort_dir"),
+                desc: None,
+                options: vec![
+                    ("asc".into(), vexel_i18n::t("ux.files_set_sort_asc")),
+                    ("desc".into(), vexel_i18n::t("ux.files_set_sort_desc")),
+                ],
+                selected: if app_cfg.sort_asc { "asc" } else { "desc" }.to_string(),
+            },
+            SettingRow::Section {
+                title: vexel_i18n::t("ux.app_set_sec_behavior"),
+            },
+            SettingRow::Toggle {
+                id: 5,
+                label: vexel_i18n::t("ux.files_set_confirm_delete"),
+                desc: Some(vexel_i18n::t("ux.files_set_confirm_delete_desc")),
+                value: app_cfg.confirm_delete,
+            },
+        ]
+    }
+
+    fn handle_settings_action(&mut self, action: SettingsModalHit) {
+        match action {
+            SettingsModalHit::Close => {
+                self.settings_modal.close();
+                self.dirty = true;
+            }
+            SettingsModalHit::Reset => {
+                self.app_cfg = FilesAppConfig::default();
+                self.apply_app_cfg_live(true);
+            }
+            SettingsModalHit::Toggle(1) => {
+                self.app_cfg.show_hidden = !self.app_cfg.show_hidden;
+                self.apply_app_cfg_live(true);
+            }
+            SettingsModalHit::Choice(2, val) => {
+                self.app_cfg.view_mode = val;
+                self.apply_app_cfg_live(true);
+            }
+            SettingsModalHit::Choice(3, val) => {
+                self.app_cfg.sort_col = val;
+                self.apply_app_cfg_live(true);
+            }
+            SettingsModalHit::Choice(4, val) => {
+                self.app_cfg.sort_asc = val != "desc";
+                self.apply_app_cfg_live(true);
+            }
+            SettingsModalHit::Toggle(5) => {
+                self.app_cfg.confirm_delete = !self.app_cfg.confirm_delete;
+                self.save_app_cfg();
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
     fn set_active_view_mode(&mut self, mode: ViewMode) {
         if self.tab().active().view_mode == mode {
             return;
         }
         self.tab_mut().active_mut().view_mode = mode;
+        self.app_cfg.view_mode = match mode {
+            ViewMode::Icons => "icons".to_string(),
+            ViewMode::List => "list".to_string(),
+        };
+        self.save_app_cfg();
         self.tab_mut().active_mut().scroll = 0;
         let (vis, cols) = self.active_pane_dims();
         self.tab_mut()
@@ -587,32 +1034,21 @@ impl FilesApp {
         }
         let src_pane = self.tab().active_pane;
         let dst_pane = 1 - src_pane;
-        let Some(entry) = self.tab().panes[src_pane]
-            .entries
-            .get(self.tab().panes[src_pane].selected)
-            .cloned()
-        else {
+        let sources: Vec<PathBuf> = self.tab().panes[src_pane]
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        if sources.is_empty() {
             return;
-        };
-        let dst_dir = self.tab().panes[dst_pane].dir.clone();
-        let dst = unique_dest_path(&dst_dir, &entry.name);
-        let res = if is_move {
-            move_entry(&entry.path, &dst)
-        } else {
-            copy_recursive(&entry.path, &dst)
-        };
-        match res {
-            Ok(()) => {
-                self.reload_active_tab();
-                let verb = if is_move {
-                    vexel_i18n::t("files.status.moved")
-                } else {
-                    vexel_i18n::t("files.status.copied_verb")
-                };
-                self.set_status(format!("{verb}: {} → {}", entry.name, dst_dir.display()));
-            }
-            Err(e) => self.set_status(vexel_i18n::tf("files.status.error", &[("error", &e.to_string())])),
         }
+        let dst_dir = self.tab().panes[dst_pane].dir.clone();
+        let verb = if is_move {
+            vexel_i18n::t("files.status.moved")
+        } else {
+            vexel_i18n::t("files.status.copied_verb")
+        };
+        self.spawn_file_batch(sources, dst_dir, is_move, verb);
     }
 
     fn paste_clipboard(&mut self) {
@@ -620,41 +1056,26 @@ impl FilesApp {
             return;
         };
         let dst_dir = self.tab().active().dir.clone();
-        let (src, is_cut) = match op {
-            FileClipOp::Copy(p) => (p, false),
-            FileClipOp::Cut(p) => (p, true),
+        let (sources, is_cut) = match op {
+            FileClipOp::Copy(paths) => (paths, false),
+            FileClipOp::Cut(paths) => (paths, true),
         };
-        let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-            return;
-        };
-        let dst = unique_dest_path(&dst_dir, &name);
-        let res = if is_cut {
-            move_entry(&src, &dst)
-        } else {
-            copy_recursive(&src, &dst)
-        };
-        match res {
-            Ok(()) => {
-                if is_cut {
-                    self.clipboard = None;
-                }
-                self.reload_active_tab();
-                let verb = if is_cut {
-                    vexel_i18n::t("files.status.moved")
-                } else {
-                    vexel_i18n::t("files.status.pasted_verb")
-                };
-                self.set_status(format!("{verb}: {name}"));
-            }
-            Err(e) => self.set_status(vexel_i18n::tf("files.status.paste_failed", &[("error", &e.to_string())])),
+        if is_cut {
+            self.clipboard = None;
         }
+        let verb = if is_cut {
+            vexel_i18n::t("files.status.moved")
+        } else {
+            vexel_i18n::t("files.status.pasted_verb")
+        };
+        self.spawn_file_batch(sources, dst_dir, is_cut, verb);
     }
 
     fn select_entry_by_name(&mut self, name: &str) {
         let (vis, cols) = self.active_pane_dims();
         let pane = self.tab_mut().active_mut();
         if let Some(idx) = pane.entries.iter().position(|e| e.name == name) {
-            pane.selected = idx;
+            pane.select_single(idx);
             pane.ensure_selected_visible(vis, cols);
         }
     }
@@ -670,7 +1091,7 @@ impl FilesApp {
     fn open_network_dialog(&mut self, dlg: NetworkDialogState) {
         self.close_context_menu();
         self.input_mode = InputMode::None;
-        self.input_buf.clear();
+        self.input.clear();
         self.key_repeater.clear();
         self.net_dialog = Some(dlg);
         self.dirty = true;
@@ -690,12 +1111,12 @@ impl FilesApp {
         };
         let host = dlg.host.trim().to_string();
         if host.is_empty() {
-            dlg.error_msg = Some("Bitte zuerst Server / IP eingeben.".into());
+            dlg.error_msg = Some(vexel_i18n::t("ux.files_net_enter_host"));
             self.dirty = true;
             return;
         }
         dlg.error_msg = None;
-        dlg.busy_msg = Some(format!("Suche Freigaben auf {host} …"));
+        dlg.busy_msg = Some(vexel_i18n::t("ux.files_net_scanning"));
         let proto = dlg.protocol;
         let user = dlg.username.clone();
         let dom = dlg.domain.clone();
@@ -712,7 +1133,7 @@ impl FilesApp {
         let host = dlg.host.trim().to_string();
         let share = dlg.share.trim().to_string();
         if host.is_empty() {
-            dlg.error_msg = Some("Bitte einen Server / IP angeben.".into());
+            dlg.error_msg = Some(vexel_i18n::t("ux.files_net_enter_host"));
             self.dirty = true;
             return;
         }
@@ -732,9 +1153,9 @@ impl FilesApp {
             save_bookmark: dlg.save_bookmark,
         };
         dlg.error_msg = None;
-        dlg.busy_msg = Some(format!(
-            "Verbinde mit {}://{host}/{share} …",
-            dlg.protocol.badge().to_ascii_lowercase()
+        dlg.busy_msg = Some(vexel_i18n::tf(
+            "ux.files_net_connecting",
+            &[("host", &format!("{host}/{share}"))],
         ));
         self.net_busy = true;
         spawn_mount_task(req, self.net_tx.clone());
@@ -883,7 +1304,7 @@ impl FilesApp {
         self.close_context_menu();
         if self.input_mode != InputMode::None {
             self.input_mode = InputMode::None;
-            self.input_buf.clear();
+            self.input.clear();
         }
 
         let target_entry = {
@@ -894,7 +1315,11 @@ impl FilesApp {
             if let Some(r) = row_idx {
                 let pane = tab.active_mut();
                 if r < pane.entries.len() {
-                    pane.selected = r;
+                    if !pane.selected_set.contains(&r) {
+                        pane.select_single(r);
+                    } else {
+                        pane.selected = r;
+                    }
                     pane.entries.get(r).cloned()
                 } else {
                     None
@@ -1076,28 +1501,37 @@ impl FilesApp {
     }
 
     fn duplicate_selected(&mut self) {
-        let Some(entry) = self
+        let sources: Vec<PathBuf> = self
             .tab()
             .active()
-            .entries
-            .get(self.tab().active().selected)
-            .cloned()
-        else {
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        if sources.is_empty() {
             return;
-        };
+        }
         let dst_dir = self.tab().active().dir.clone();
-        let dst = unique_dest_path(&dst_dir, &entry.name);
-        let new_name = dst
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| entry.name.clone());
-        match copy_recursive(&entry.path, &dst) {
-            Ok(()) => {
-                self.reload_active_tab();
-                self.select_entry_by_name(&new_name);
-                self.set_status(vexel_i18n::tf("files.status.duplicated", &[("name", &new_name)]));
-            }
-            Err(e) => self.set_status(vexel_i18n::tf("files.status.duplicate_failed", &[("error", &e.to_string())])),
+        self.spawn_file_batch(sources, dst_dir, false, vexel_i18n::t("files.status.copied_verb"));
+    }
+
+    fn copy_selected_to_clipboard(&mut self, is_cut: bool) {
+        let entries = self.tab().active().selected_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+        let label = if entries.len() == 1 {
+            entries[0].name.clone()
+        } else {
+            format!("{} items", entries.len())
+        };
+        if is_cut {
+            self.clipboard = Some(FileClipOp::Cut(paths));
+            self.set_status(vexel_i18n::tf("files.status.cut", &[("name", &label)]));
+        } else {
+            self.clipboard = Some(FileClipOp::Copy(paths));
+            self.set_status(vexel_i18n::tf("files.status.copied", &[("name", &label)]));
         }
     }
 
@@ -1132,30 +1566,8 @@ impl FilesApp {
                     }
                 }
             }
-            ContextAction::Copy => {
-                if let Some(e) = self
-                    .tab()
-                    .active()
-                    .entries
-                    .get(self.tab().active().selected)
-                    .cloned()
-                {
-                    self.clipboard = Some(FileClipOp::Copy(e.path));
-                    self.set_status(vexel_i18n::tf("files.status.copied", &[("name", &e.name)]));
-                }
-            }
-            ContextAction::Cut => {
-                if let Some(e) = self
-                    .tab()
-                    .active()
-                    .entries
-                    .get(self.tab().active().selected)
-                    .cloned()
-                {
-                    self.clipboard = Some(FileClipOp::Cut(e.path));
-                    self.set_status(vexel_i18n::tf("files.status.cut", &[("name", &e.name)]));
-                }
-            }
+            ContextAction::Copy => self.copy_selected_to_clipboard(false),
+            ContextAction::Cut => self.copy_selected_to_clipboard(true),
             ContextAction::Paste => self.paste_clipboard(),
             ContextAction::Duplicate => self.duplicate_selected(),
             ContextAction::Rename => {
@@ -1166,9 +1578,7 @@ impl FilesApp {
                     .get(self.tab().active().selected)
                     .map(|e| e.name.clone())
                 {
-                    self.input_mode = InputMode::Rename;
-                    self.input_buf = name;
-                    self.dirty = true;
+                    self.start_input_mode(InputMode::Rename, name);
                 }
             }
             ContextAction::CopyPath => {
@@ -1183,21 +1593,15 @@ impl FilesApp {
             ContextAction::ExtractArchive => self.extract_selected_archive(),
             ContextAction::CompressTarGz => self.compress_selected_tar_gz(),
             ContextAction::RecursiveSearch => {
-                self.input_mode = InputMode::RecursiveSearch;
-                self.input_buf.clear();
-                self.dirty = true;
+                self.start_input_mode(InputMode::RecursiveSearch, "");
             }
             ContextAction::Trash => self.trash_selected(),
-            ContextAction::PermanentDelete => self.permanent_delete_selected(),
+            ContextAction::PermanentDelete => self.request_permanent_delete_selected(),
             ContextAction::NewFolder => {
-                self.input_mode = InputMode::NewFolder;
-                self.input_buf.clear();
-                self.dirty = true;
+                self.start_input_mode(InputMode::NewFolder, "");
             }
             ContextAction::NewFile => {
-                self.input_mode = InputMode::NewFile;
-                self.input_buf.clear();
-                self.dirty = true;
+                self.start_input_mode(InputMode::NewFile, "");
             }
             ContextAction::OpenTerminal => {
                 let dir = target
@@ -1229,6 +1633,7 @@ impl FilesApp {
             }
             ContextAction::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
+                self.save_app_cfg();
                 self.reload_active_tab();
             }
             ContextAction::Refresh => {
@@ -1240,52 +1645,111 @@ impl FilesApp {
     }
 
     fn trash_selected(&mut self) {
-        let Some(entry) = self
-            .tab()
-            .active()
-            .entries
-            .get(self.tab().active().selected)
-            .cloned()
-        else {
-            return;
-        };
-        if find_network_mount_for_path(&entry.path, &self.net_mounts).is_some() {
-            self.set_status(vexel_i18n::t("files.status.remote_delete_hint"));
+        let entries = self.tab().active().selected_entries();
+        if entries.is_empty() {
             return;
         }
-        match move_to_trash(&entry.path) {
-            Ok(_) => {
-                self.reload_active_tab();
-                self.set_status(vexel_i18n::tf("files.status.trashed", &[("name", &entry.name)]));
+        let mut trashed_pairs = Vec::new();
+        let mut first_err = None;
+        for entry in &entries {
+            if find_network_mount_for_path(&entry.path, &self.net_mounts).is_some() {
+                self.set_status(vexel_i18n::t("files.status.remote_delete_hint"));
+                return;
             }
-            Err(e) => self.set_status(e),
+            match move_to_trash(&entry.path) {
+                Ok(trash_p) => trashed_pairs.push((trash_p, entry.path.clone())),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if !trashed_pairs.is_empty() {
+            let count = trashed_pairs.len();
+            self.push_undo(UndoOp::Trash(trashed_pairs));
+            self.reload_active_tab();
+            if let Some(err) = first_err {
+                self.set_status(err);
+            } else if count == 1 {
+                self.set_status(vexel_i18n::tf(
+                    "files.status.trashed",
+                    &[("name", &entries[0].name)],
+                ));
+            } else {
+                self.set_status(vexel_i18n::tf(
+                    "files.status.trashed",
+                    &[("name", &format!("{count} items"))],
+                ));
+            }
+        } else if let Some(err) = first_err {
+            self.set_status(err);
         }
     }
 
-    fn permanent_delete_selected(&mut self) {
-        let Some(entry) = self
+    fn request_permanent_delete_selected(&mut self) {
+        let paths: Vec<PathBuf> = self
             .tab()
             .active()
-            .entries
-            .get(self.tab().active().selected)
-            .cloned()
-        else {
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        if !paths.is_empty() {
+            self.pending_delete = Some(paths);
+            self.renderer.hovered_confirm = None;
+            if !self.app_cfg.confirm_delete {
+                self.execute_permanent_delete();
+            } else {
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn execute_permanent_delete(&mut self) {
+        let Some(paths) = self.pending_delete.take() else {
             return;
         };
-        match permanent_delete(&entry.path) {
-            Ok(()) => {
-                self.reload_active_tab();
-                self.set_status(vexel_i18n::tf("files.status.deleted_permanent", &[("name", &entry.name)]));
+        let mut deleted = 0usize;
+        let mut first_name = String::new();
+        let mut first_err = None;
+        for p in paths {
+            if first_name.is_empty() {
+                first_name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
             }
-            Err(e) => self.set_status(e),
+            match permanent_delete(&p) {
+                Ok(()) => deleted += 1,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        self.reload_active_tab();
+        if let Some(err) = first_err {
+            self.set_status(err);
+        } else if deleted == 1 {
+            self.set_status(vexel_i18n::tf(
+                "files.status.deleted_permanent",
+                &[("name", &first_name)],
+            ));
+        } else if deleted > 1 {
+            self.set_status(vexel_i18n::tf(
+                "files.status.deleted_permanent",
+                &[("name", &format!("{deleted} items"))],
+            ));
         }
     }
 
     fn submit_input_mode(&mut self) {
-        let text = self.input_buf.trim().to_string();
+        let text = self.input.text().trim().to_string();
         let mode = self.input_mode;
         self.input_mode = InputMode::None;
-        self.input_buf.clear();
+        self.input.clear();
 
         match mode {
             InputMode::PathEdit => {
@@ -1383,6 +1847,10 @@ impl FilesApp {
                         let dst = self.tab().active().dir.join(&text);
                         match fs::rename(&entry.path, &dst) {
                             Ok(()) => {
+                                self.push_undo(UndoOp::Rename {
+                                    from: entry.path.clone(),
+                                    to: dst,
+                                });
                                 self.reload_active_tab();
                                 self.select_entry_by_name(&text);
                                 self.set_status(vexel_i18n::tf("files.status.renamed", &[("old", &entry.name), ("new", &text)]));
@@ -1392,29 +1860,38 @@ impl FilesApp {
                     }
                 }
             }
-            InputMode::Filter | InputMode::RecursiveSearch | InputMode::None => {}
+            InputMode::Filter | InputMode::RecursiveSearch => {
+                self.open_selected_entry();
+            }
+            InputMode::None => {}
         }
         self.dirty = true;
     }
 
     fn run_recursive_search(&mut self) {
-        let q = self.input_buf.trim().to_string();
+        let q = self.input.text().trim().to_string();
         let show = self.show_hidden;
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let gen = self.search_gen;
         if q.is_empty() {
+            self.search_in_flight = false;
             let p = self.tab_mut().active_mut();
             p.reload(show);
         } else {
             let root = self.tab().active().dir.clone();
-            let hits = search_recursive(&root, &q, show, 300);
-            let count = hits.len();
-            let p = self.tab_mut().active_mut();
-            p.entries = hits;
-            p.selected = 0;
-            p.scroll = 0;
-            self.set_status(vexel_i18n::tf(
-                "files.status.search_results",
-                &[("query", &q), ("count", &count.to_string())],
-            ));
+            self.search_in_flight = true;
+            let tx = self.fileop_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("vexel-search".into())
+                .spawn(move || {
+                    let hits = search_recursive(&root, &q, show, 300);
+                    let _ = tx.send(FileOpEvent::SearchDone {
+                        gen,
+                        root,
+                        query: q,
+                        hits,
+                    });
+                });
         }
     }
 
@@ -1527,44 +2004,16 @@ impl FilesApp {
         }
     }
 
-    fn complete_drag_drop(&mut self, src_pane: usize, src_path: PathBuf, dst_dir: PathBuf, is_copy: bool) {
-        if src_path == dst_dir || src_path.parent() == Some(dst_dir.as_path()) {
-            return;
-        }
-        if dst_dir.starts_with(&src_path) {
-            self.set_status(vexel_i18n::t("files.status.cannot_move_into_self"));
-            return;
-        }
-        let Some(name) = src_path.file_name().and_then(|n| n.to_str()) else {
-            return;
-        };
-        let dest = unique_dest_path(&dst_dir, name);
-        let res = if is_copy {
-            copy_recursive(&src_path, &dest)
+    fn complete_drag_drop(&mut self, _src_pane: usize, src_paths: Vec<PathBuf>, dst_dir: PathBuf, is_copy: bool) {
+        let verb = if is_copy {
+            vexel_i18n::t("files.status.copied_verb")
         } else {
-            move_entry(&src_path, &dest)
+            vexel_i18n::t("files.status.moved")
         };
-        let _ = src_pane;
-        match res {
-            Ok(()) => {
-                self.reload_active_tab();
-                let verb = if is_copy {
-                    vexel_i18n::t("files.status.copied_verb")
-                } else {
-                    vexel_i18n::t("files.status.moved")
-                };
-                self.set_status(format!(
-                    "{}: {} -> {}",
-                    verb,
-                    name,
-                    dst_dir.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                ));
-            }
-            Err(e) => self.set_status(vexel_i18n::tf("files.status.dnd_error", &[("error", &e.to_string())])),
-        }
+        self.spawn_file_batch(src_paths, dst_dir, !is_copy, verb);
     }
 
-    fn apply_navigation_key(&mut self, sym: Keysym) -> bool {
+    fn apply_navigation_key(&mut self, sym: Keysym, extend_selection: bool) -> bool {
         let (vis, cols) = self.active_pane_dims();
         let is_icons = self.tab().active().view_mode == ViewMode::Icons;
         let p = self.tab_mut().active_mut();
@@ -1573,42 +2022,76 @@ impl FilesApp {
             return false;
         }
         let prev = p.selected;
+        let mut next = prev;
         match sym {
             Keysym::Left if is_icons => {
-                p.selected = p.selected.saturating_sub(1);
+                next = prev.saturating_sub(1);
             }
             Keysym::Right if is_icons => {
-                if p.selected + 1 < len {
-                    p.selected += 1;
+                if prev + 1 < len {
+                    next = prev + 1;
                 }
             }
             Keysym::Up => {
-                p.selected = p.selected.saturating_sub(cols);
+                next = prev.saturating_sub(cols);
             }
             Keysym::Down => {
-                p.selected = (p.selected + cols).min(len - 1);
+                next = (prev + cols).min(len - 1);
             }
             Keysym::Page_Up => {
-                p.selected = p.selected.saturating_sub((vis * cols).max(4));
+                next = prev.saturating_sub((vis * cols).max(4));
             }
             Keysym::Page_Down => {
-                p.selected = (p.selected + (vis * cols).max(4)).min(len - 1);
+                next = (prev + (vis * cols).max(4)).min(len - 1);
             }
             Keysym::Home => {
-                p.selected = 0;
+                next = 0;
             }
             Keysym::End => {
-                p.selected = len - 1;
+                next = len - 1;
             }
             _ => return false,
         }
-        if p.selected != prev {
+        if next != prev || (extend_selection && p.selected_set.is_empty()) {
+            if extend_selection {
+                p.select_range_to(next);
+            } else {
+                p.select_single(next);
+            }
             p.ensure_selected_visible(vis, cols);
             self.dirty = true;
             true
         } else {
             false
         }
+    }
+
+    fn try_type_ahead(&mut self, utf8: &str) -> bool {
+        let clean: String = utf8.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.type_ahead.1) > Duration::from_millis(1100) {
+            self.type_ahead.0.clear();
+        }
+        self.type_ahead.0.push_str(&clean.to_ascii_lowercase());
+        self.type_ahead.1 = now;
+        let query = self.type_ahead.0.clone();
+
+        let (vis, cols) = self.active_pane_dims();
+        let p = self.tab_mut().active_mut();
+        if let Some(idx) = p
+            .entries
+            .iter()
+            .position(|e| e.name.to_ascii_lowercase().starts_with(&query))
+        {
+            p.select_single(idx);
+            p.ensure_selected_visible(vis, cols);
+            self.dirty = true;
+            return true;
+        }
+        false
     }
 
     fn update_title(&mut self) {
@@ -1622,8 +2105,18 @@ impl FilesApp {
 
     fn sync_theme_from_wm(&mut self) {
         if let Some(theme) = fetch_theme_from_wm() {
-            if theme.meta.id != self.theme.meta.id {
+            if theme.meta.id != self.theme.meta.id
+                || theme.typography.ui_font != self.theme.typography.ui_font
+                || theme.typography.mono_font != self.theme.typography.mono_font
+            {
                 self.theme = theme;
+                self.dirty = true;
+            }
+        }
+        if let Some(locale_info) = query_wm_locale() {
+            if locale_info.active != vexel_i18n::current_locale() {
+                vexel_i18n::set_locale(&locale_info.active);
+                self.places = discover_sidebar_places();
                 self.dirty = true;
             }
         }
@@ -1644,6 +2137,13 @@ impl FilesApp {
         let phys_w = self.width * buf_scale;
         let phys_h = self.height * buf_scale;
         let stride = phys_w as i32 * 4;
+
+        let is_busy = self.is_busy();
+        let busy_elapsed = if is_busy {
+            Some(self.busy_since.elapsed().as_secs_f32())
+        } else {
+            None
+        };
 
         let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
             phys_w as i32,
@@ -1675,6 +2175,7 @@ impl FilesApp {
                 dir: &tab.panes[0].dir,
                 entries: &tab.panes[0].entries,
                 selected: tab.panes[0].selected,
+                selected_set: &tab.panes[0].selected_set,
                 scroll: tab.panes[0].scroll,
                 sort_col: tab.panes[0].sort_col,
                 sort_asc: tab.panes[0].sort_asc,
@@ -1687,6 +2188,7 @@ impl FilesApp {
                 dir: &tab.panes[1].dir,
                 entries: &tab.panes[1].entries,
                 selected: tab.panes[1].selected,
+                selected_set: &tab.panes[1].selected_set,
                 scroll: tab.panes[1].scroll,
                 sort_col: tab.panes[1].sort_col,
                 sort_asc: tab.panes[1].sort_asc,
@@ -1698,28 +2200,86 @@ impl FilesApp {
         ];
 
         let clip_desc = self.clipboard.as_ref().map(|op| match op {
-            FileClipOp::Copy(p) => vexel_i18n::tf(
-                "files.status.copied",
-                &[(
-                    "name",
-                    &p.file_name()
+            FileClipOp::Copy(paths) => {
+                let lbl = if paths.len() == 1 {
+                    paths[0]
+                        .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                )],
-            ),
-            FileClipOp::Cut(p) => vexel_i18n::tf(
-                "files.status.clip_cut_short",
-                &[(
-                    "name",
-                    &p.file_name()
+                        .unwrap_or_default()
+                } else {
+                    format!("{} items", paths.len())
+                };
+                vexel_i18n::tf("files.status.copied", &[("name", &lbl)])
+            }
+            FileClipOp::Cut(paths) => {
+                let lbl = if paths.len() == 1 {
+                    paths[0]
+                        .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                )],
-            ),
+                        .unwrap_or_default()
+                } else {
+                    format!("{} items", paths.len())
+                };
+                vexel_i18n::tf("files.status.clip_cut_short", &[("name", &lbl)])
+            }
         });
 
         let can_back = !tab.active().history_back.is_empty();
         let can_fwd = !tab.active().history_fwd.is_empty();
+
+        let drag_label_owned: Option<(String, usize)> = self.drag_source.as_ref().and_then(|(_, paths, press_pos)| {
+            let dist = (self.last_pointer_pos.0 - press_pos.0).hypot(self.last_pointer_pos.1 - press_pos.1);
+            if dist >= 10.0 && !paths.is_empty() {
+                let first = paths[0]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Some((first, paths.len()))
+            } else {
+                None
+            }
+        });
+        let drag_visual = drag_label_owned.as_ref().map(|(lbl, count)| DragVisual {
+            label: lbl.as_str(),
+            count: *count,
+            x: self.last_pointer_pos.0,
+            y: self.last_pointer_pos.1,
+            is_copy: self.modifiers.ctrl,
+        });
+
+        let confirm_strings: Option<(String, String, String, String)> = self.pending_delete.as_ref().map(|paths| {
+            let title = vexel_i18n::t("ux.confirm_delete_title");
+            let msg = if paths.len() == 1 {
+                let name = paths[0]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                vexel_i18n::tf("ux.confirm_delete_msg", &[("name", &name)])
+            } else {
+                vexel_i18n::tf(
+                    "ux.confirm_delete_multi_msg",
+                    &[("count", &paths.len().to_string())],
+                )
+            };
+            (
+                title,
+                msg,
+                vexel_i18n::t("ux.btn_delete"),
+                vexel_i18n::t("ux.btn_cancel"),
+            )
+        });
+        let confirm_view = confirm_strings.as_ref().map(|(t, m, ok, ca)| ConfirmModalView {
+            title: t.as_str(),
+            message: m.as_str(),
+            confirm_label: ok.as_str(),
+            cancel_label: ca.as_str(),
+        });
+
+        let modal_rows = if self.settings_modal.open {
+            Self::build_settings_rows(&self.app_cfg)
+        } else {
+            Vec::new()
+        };
 
         if let Some(ref mut canvas) = self.canvas {
             self.renderer.render(
@@ -1741,14 +2301,37 @@ impl FilesApp {
                 can_back,
                 can_fwd,
                 self.input_mode,
-                &self.input_buf,
+                &mut self.input,
                 &self.status_msg,
                 &self.free_space_str,
                 clip_desc.as_deref(),
                 self.context_menu.as_ref(),
                 self.net_dialog.as_ref(),
+                drag_visual,
+                confirm_view,
+                self.dragging_scrollbar.map(|(p, _)| p),
+                busy_elapsed,
                 buf_scale as f32,
             );
+            if self.settings_modal.open {
+                let title = vexel_i18n::t("ux.files_set_title");
+                let subtitle = app_config_display_path("files");
+                let reset_lbl = vexel_i18n::t("ux.app_set_reset");
+                let done_lbl = vexel_i18n::t("ux.app_set_done");
+                self.settings_modal.render(
+                    canvas,
+                    &mut self.text_engine,
+                    phys_w as f32,
+                    phys_h as f32,
+                    ui_layout_scale(buf_scale as f32),
+                    &self.theme,
+                    &title,
+                    &subtitle,
+                    &reset_lbl,
+                    &done_lbl,
+                    &modal_rows,
+                );
+            }
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
@@ -1934,6 +2517,41 @@ impl KeyboardHandler for FilesApp {
         let shift = self.modifiers.shift;
         let alt = self.modifiers.alt;
 
+        // 0. Permanent Delete Confirmation Modal
+        if self.pending_delete.is_some() {
+            match event.keysym {
+                Keysym::Escape => {
+                    self.pending_delete = None;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.execute_permanent_delete();
+                }
+                _ => {}
+            }
+            if self.dirty {
+                self.draw(qh);
+            }
+            return;
+        }
+
+        // 0b. App Settings Modal (`Ctrl+,` toggles, `Esc` closes)
+        if ctrl && !alt && !shift && event.keysym == Keysym::comma && self.net_dialog.is_none() {
+            self.close_context_menu();
+            self.settings_modal.toggle();
+            self.dirty = true;
+            self.draw(qh);
+            return;
+        }
+        if self.settings_modal.open {
+            if event.keysym == Keysym::Escape {
+                self.settings_modal.close();
+                self.dirty = true;
+                self.draw(qh);
+            }
+            return;
+        }
+
         // 1. Network Connect Modal Keyboard Handling
         if self.net_dialog.is_some() {
             match event.keysym {
@@ -2031,15 +2649,30 @@ impl KeyboardHandler for FilesApp {
 
         // 3. Inline Input Modes (Path / Filter / Rename / NewFolder / NewFile)
         if self.input_mode != InputMode::None {
+            if matches!(self.input_mode, InputMode::Filter | InputMode::RecursiveSearch)
+                && matches!(
+                    event.keysym,
+                    Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down
+                )
+            {
+                if self.apply_navigation_key(event.keysym, false) {
+                    self.key_repeater
+                        .on_press((event.raw_code, event.keysym, None));
+                    self.draw(qh);
+                }
+                return;
+            }
             match event.keysym {
                 Keysym::Escape => {
                     if matches!(self.input_mode, InputMode::Filter | InputMode::RecursiveSearch) {
                         let show = self.show_hidden;
+                        self.search_gen = self.search_gen.wrapping_add(1);
+                        self.search_in_flight = false;
                         self.tab_mut().active_mut().filter.clear();
                         self.tab_mut().active_mut().reload(show);
                     }
                     self.input_mode = InputMode::None;
-                    self.input_buf.clear();
+                    self.input.clear();
                     self.key_repeater.clear();
                     self.dirty = true;
                 }
@@ -2062,9 +2695,7 @@ impl KeyboardHandler for FilesApp {
 
         // 4. Ctrl / Shift / Alt Shortcuts
         if ctrl && shift && matches!(event.keysym, Keysym::N | Keysym::n) {
-            self.input_mode = InputMode::NewFolder;
-            self.input_buf.clear();
-            self.dirty = true;
+            self.start_input_mode(InputMode::NewFolder, "");
             self.draw(qh);
             return;
         }
@@ -2084,6 +2715,13 @@ impl KeyboardHandler for FilesApp {
                     let p_idx = self.tab().active_pane;
                     self.adjust_zoom(p_idx, 0);
                 }
+                Keysym::a | Keysym::A => {
+                    self.tab_mut().active_mut().select_all();
+                    self.dirty = true;
+                }
+                Keysym::z | Keysym::Z => {
+                    self.perform_undo();
+                }
                 Keysym::k | Keysym::K => {
                     self.open_network_dialog(NetworkDialogState::new(NetworkProtocol::Smb));
                 }
@@ -2098,50 +2736,26 @@ impl KeyboardHandler for FilesApp {
                 }
                 Keysym::h | Keysym::H => {
                     self.show_hidden = !self.show_hidden;
+                    self.save_app_cfg();
                     self.reload_active_tab();
                 }
                 Keysym::l | Keysym::L => {
-                    self.input_mode = InputMode::PathEdit;
-                    self.input_buf = self.tab().active().dir.to_string_lossy().into_owned();
-                    self.dirty = true;
+                    let cur = self.tab().active().dir.to_string_lossy().into_owned();
+                    self.start_input_mode(InputMode::PathEdit, cur);
                 }
                 Keysym::f | Keysym::F => {
                     if shift {
-                        self.input_mode = InputMode::RecursiveSearch;
-                        self.input_buf.clear();
+                        self.start_input_mode(InputMode::RecursiveSearch, "");
                     } else {
-                        self.input_mode = InputMode::Filter;
-                        self.input_buf = self.tab().active().filter.clone();
+                        let cur_f = self.tab().active().filter.clone();
+                        self.start_input_mode(InputMode::Filter, cur_f);
                     }
-                    self.dirty = true;
                 }
                 Keysym::e | Keysym::E => {
                     self.extract_selected_archive();
                 }
-                Keysym::c | Keysym::C => {
-                    if let Some(e) = self
-                        .tab()
-                        .active()
-                        .entries
-                        .get(self.tab().active().selected)
-                        .cloned()
-                    {
-                        self.clipboard = Some(FileClipOp::Copy(e.path));
-                        self.set_status(vexel_i18n::tf("files.status.copied", &[("name", &e.name)]));
-                    }
-                }
-                Keysym::x | Keysym::X => {
-                    if let Some(e) = self
-                        .tab()
-                        .active()
-                        .entries
-                        .get(self.tab().active().selected)
-                        .cloned()
-                    {
-                        self.clipboard = Some(FileClipOp::Cut(e.path));
-                        self.set_status(vexel_i18n::tf("files.status.cut", &[("name", &e.name)]));
-                    }
-                }
+                Keysym::c | Keysym::C => self.copy_selected_to_clipboard(false),
+                Keysym::x | Keysym::X => self.copy_selected_to_clipboard(true),
                 Keysym::v | Keysym::V => self.paste_clipboard(),
                 Keysym::r | Keysym::R => {
                     self.thumbs.clear();
@@ -2185,7 +2799,7 @@ impl KeyboardHandler for FilesApp {
         }
 
         let show = self.show_hidden;
-        if self.apply_navigation_key(event.keysym) {
+        if self.apply_navigation_key(event.keysym, shift) {
             if matches!(
                 event.keysym,
                 Keysym::Left
@@ -2231,9 +2845,7 @@ impl KeyboardHandler for FilesApp {
                     .get(self.tab().active().selected)
                     .map(|e| e.name.clone());
                 if let Some(name) = name {
-                    self.input_mode = InputMode::Rename;
-                    self.input_buf = name;
-                    self.dirty = true;
+                    self.start_input_mode(InputMode::Rename, name);
                 }
             }
             Keysym::F3 => {
@@ -2258,17 +2870,20 @@ impl KeyboardHandler for FilesApp {
             Keysym::F6 => self.copy_or_move_to_other_pane(true),
             Keysym::Delete => {
                 if shift {
-                    self.permanent_delete_selected();
+                    self.request_permanent_delete_selected();
                 } else {
                     self.trash_selected();
                 }
             }
             Keysym::slash => {
-                self.input_mode = InputMode::Filter;
-                self.input_buf = self.tab().active().filter.clone();
-                self.dirty = true;
+                let cur_f = self.tab().active().filter.clone();
+                self.start_input_mode(InputMode::Filter, cur_f);
             }
-            _ => {}
+            _ => {
+                if let Some(txt) = event.utf8.as_deref() {
+                    self.try_type_ahead(txt);
+                }
+            }
         }
 
         if self.dirty {
@@ -2313,6 +2928,54 @@ impl PointerHandler for FilesApp {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.last_pointer_pos = event.position;
+                    let px_f = (event.position.0 * self.renderer.render_scale as f64) as f32;
+                    let py_f = (event.position.1 * self.renderer.render_scale as f64) as f32;
+
+                    if self.pending_delete.is_some() {
+                        let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
+                            if ok.contains(px_f, py_f) {
+                                Some(true)
+                            } else if cancel.contains(px_f, py_f) {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        });
+                        if next_hov != self.renderer.hovered_confirm {
+                            self.renderer.hovered_confirm = next_hov;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+
+                    if self.settings_modal.open {
+                        let ui_s = ui_layout_scale(self.renderer.render_scale);
+                        if self.settings_modal.on_pointer_motion(px_f, py_f, ui_s) {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+
+                    if let Some((p_idx, grab_off)) = self.dragging_scrollbar {
+                        if let Some(sb) = self.renderer.pane_scrollbars[p_idx] {
+                            let next_scroll = sb.offset_for_pointer(py_f, grab_off);
+                            if self.tab().panes[p_idx].scroll != next_scroll {
+                                self.tab_mut().panes[p_idx].scroll = next_scroll;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+
+                    let next_sb = self
+                        .renderer
+                        .hit_test_scrollbar(event.position.0, event.position.1)
+                        .map(|(p, _, _)| p);
+                    if next_sb != self.renderer.hovered_scrollbar {
+                        self.renderer.hovered_scrollbar = next_sb;
+                        self.dirty = true;
+                    }
+
                     let next = self.renderer.hit_test(event.position.0, event.position.1);
                     if matches!(next, Some(UiHit::ContextItem(_))) {
                         if let Some(ref mut menu) = self.context_menu {
@@ -2322,21 +2985,72 @@ impl PointerHandler for FilesApp {
                             }
                         }
                     }
-                    if next != self.renderer.hovered {
+                    if next != self.renderer.hovered || self.drag_source.is_some() {
                         self.renderer.hovered = next;
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.renderer.hovered.is_some() {
+                    if self.renderer.hovered.is_some()
+                        || self.renderer.hovered_scrollbar.is_some()
+                        || self.renderer.hovered_confirm.is_some()
+                    {
                         self.renderer.hovered = None;
+                        self.renderer.hovered_scrollbar = None;
+                        self.renderer.hovered_confirm = None;
                         self.dirty = true;
+                    }
+                }
+                PointerEventKind::Press {
+                    button: BTN_SIDE, ..
+                } => {
+                    if self.pending_delete.is_none() && self.net_dialog.is_none() {
+                        let show = self.show_hidden;
+                        self.thumbs.bump_generation();
+                        self.tab_mut().active_mut().go_back(show);
+                        self.refresh_free_space();
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Press {
+                    button: BTN_EXTRA, ..
+                } => {
+                    if self.pending_delete.is_none() && self.net_dialog.is_none() {
+                        let show = self.show_hidden;
+                        self.thumbs.bump_generation();
+                        self.tab_mut().active_mut().go_forward(show);
+                        self.refresh_free_space();
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Press {
+                    button: BTN_MIDDLE, ..
+                } => {
+                    if self.pending_delete.is_some() || self.net_dialog.is_some() {
+                        continue;
+                    }
+                    self.close_context_menu();
+                    match self.renderer.hit_test(event.position.0, event.position.1) {
+                        Some(UiHit::SelectTab(i)) | Some(UiHit::CloseTab(i)) => {
+                            self.close_tab(i);
+                        }
+                        Some(UiHit::Sidebar(p)) | Some(UiHit::Breadcrumb(p)) => {
+                            self.open_dir_in_new_tab(p);
+                        }
+                        Some(UiHit::PaneRow(p_idx, row_idx)) => {
+                            if let Some(entry) = self.tab().panes[p_idx].entries.get(row_idx).cloned() {
+                                if entry.is_dir {
+                                    self.open_dir_in_new_tab(entry.path);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 PointerEventKind::Press {
                     button: BTN_RIGHT, ..
                 } => {
-                    if self.net_dialog.is_some() {
+                    if self.pending_delete.is_some() || self.net_dialog.is_some() {
                         continue;
                     }
                     self.close_context_menu();
@@ -2370,6 +3084,53 @@ impl PointerHandler for FilesApp {
                 PointerEventKind::Press {
                     button: BTN_LEFT, ..
                 } => {
+                    let px_f = (event.position.0 * self.renderer.render_scale as f64) as f32;
+                    let py_f = (event.position.1 * self.renderer.render_scale as f64) as f32;
+
+                    if self.pending_delete.is_some() {
+                        if let Some((ok, cancel)) = self.renderer.confirm_rects {
+                            if ok.contains(px_f, py_f) {
+                                self.execute_permanent_delete();
+                            } else if cancel.contains(px_f, py_f) {
+                                self.pending_delete = None;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if self.settings_modal.open {
+                        let ui_s = ui_layout_scale(self.renderer.render_scale);
+                        let (redraw, action) = self.settings_modal.on_pointer_press(px_f, py_f, ui_s);
+                        if let Some(act) = action {
+                            self.handle_settings_action(act);
+                        } else if redraw {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+
+                    // Inline TextInput clear `×` button click
+                    if self.input_mode != InputMode::None {
+                        if let Some(draw_res) = self.renderer.inline_input_draw {
+                            if draw_res.action_rect.is_some_and(|r| r.contains(px_f, py_f)) {
+                                self.input.clear();
+                                if self.input_mode == InputMode::Filter {
+                                    let show = self.show_hidden;
+                                    let p = self.tab_mut().active_mut();
+                                    p.filter.clear();
+                                    p.selected = 0;
+                                    p.scroll = 0;
+                                    p.reload(show);
+                                } else if self.input_mode == InputMode::RecursiveSearch {
+                                    self.run_recursive_search();
+                                }
+                                self.dirty = true;
+                                continue;
+                            }
+                        }
+                    }
+
                     // Modal dialog intercepts all left clicks
                     if self.net_dialog.is_some() {
                         let hit = self.renderer.hit_test(event.position.0, event.position.1);
@@ -2443,6 +3204,36 @@ impl PointerHandler for FilesApp {
                         continue;
                     }
 
+                    if let Some((p_idx, sb, sb_hit)) =
+                        self.renderer.hit_test_scrollbar(event.position.0, event.position.1)
+                    {
+                        let vis = self.renderer.visible_rows_per_pane[p_idx].max(1);
+                        let cols = if self.tab().panes[p_idx].view_mode == ViewMode::Icons {
+                            self.renderer.grid_cols_per_pane[p_idx].max(1)
+                        } else {
+                            1
+                        };
+                        let pane = &mut self.tab_mut().panes[p_idx];
+                        let total_rows = pane.entries.len().div_ceil(cols);
+                        let max_scroll = total_rows.saturating_sub(vis);
+                        match sb_hit {
+                            ScrollbarHit::Thumb => {
+                                self.dragging_scrollbar = Some((p_idx, py_f - sb.thumb.y));
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::TrackAbove => {
+                                pane.scroll = pane.scroll.saturating_sub(vis);
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::TrackBelow => {
+                                pane.scroll = (pane.scroll + vis).min(max_scroll);
+                                self.dirty = true;
+                            }
+                            ScrollbarHit::None => {}
+                        }
+                        continue;
+                    }
+
                     let hit = self.renderer.hit_test(event.position.0, event.position.1);
                     let show = self.show_hidden;
                     match hit {
@@ -2476,6 +3267,7 @@ impl PointerHandler for FilesApp {
                         Some(UiHit::SetViewMode(mode)) => self.set_active_view_mode(mode),
                         Some(UiHit::ToggleHidden) => {
                             self.show_hidden = !self.show_hidden;
+                            self.save_app_cfg();
                             self.reload_active_tab();
                         }
                         Some(UiHit::ToggleDualPane) => {
@@ -2492,9 +3284,7 @@ impl PointerHandler for FilesApp {
                             self.dirty = true;
                         }
                         Some(UiHit::NewFolder) => {
-                            self.input_mode = InputMode::NewFolder;
-                            self.input_buf.clear();
-                            self.dirty = true;
+                            self.start_input_mode(InputMode::NewFolder, "");
                         }
                         Some(UiHit::OpenTerminal) => {
                             let dir = self.tab().active().dir.clone();
@@ -2502,9 +3292,8 @@ impl PointerHandler for FilesApp {
                             self.set_status(vexel_i18n::tf("files.status.terminal_started", &[("dir", &dir.display().to_string())]));
                         }
                         Some(UiHit::FocusPathEdit) => {
-                            self.input_mode = InputMode::PathEdit;
-                            self.input_buf = self.tab().active().dir.to_string_lossy().into_owned();
-                            self.dirty = true;
+                            let cur = self.tab().active().dir.to_string_lossy().into_owned();
+                            self.start_input_mode(InputMode::PathEdit, cur);
                         }
                         Some(UiHit::Breadcrumb(p)) | Some(UiHit::Sidebar(p)) => {
                             self.navigate_active(p);
@@ -2539,23 +3328,42 @@ impl PointerHandler for FilesApp {
                             self.dirty = true;
                         }
                         Some(UiHit::PaneRow(p_idx, row_idx)) => {
-                            let is_dbl = self
-                                .last_click
-                                .map(|(t, lp, lr)| {
-                                    t.elapsed() < Duration::from_millis(380)
-                                        && lp == p_idx
-                                        && lr == row_idx
-                                })
-                                .unwrap_or(false);
+                            let is_dbl = !self.modifiers.ctrl
+                                && !self.modifiers.shift
+                                && self
+                                    .last_click
+                                    .map(|(t, lp, lr)| {
+                                        t.elapsed() < Duration::from_millis(380)
+                                            && lp == p_idx
+                                            && lr == row_idx
+                                    })
+                                    .unwrap_or(false);
                             self.last_click = Some((Instant::now(), p_idx, row_idx));
                             self.tab_mut().active_pane = p_idx;
-                            self.tab_mut().panes[p_idx].selected = row_idx;
-                            if !is_dbl {
-                                if let Some(entry) = self.tab().panes[p_idx].entries.get(row_idx) {
-                                    self.drag_source = Some((p_idx, entry.path.clone(), event.position));
-                                }
-                            } else {
+                            if self.modifiers.ctrl {
+                                self.tab_mut().panes[p_idx].toggle_select(row_idx);
                                 self.drag_source = None;
+                            } else if self.modifiers.shift {
+                                self.tab_mut().panes[p_idx].select_range_to(row_idx);
+                                self.drag_source = None;
+                            } else {
+                                if !self.tab().panes[p_idx].selected_set.contains(&row_idx) || is_dbl {
+                                    self.tab_mut().panes[p_idx].select_single(row_idx);
+                                } else {
+                                    self.tab_mut().panes[p_idx].selected = row_idx;
+                                }
+                                if !is_dbl {
+                                    let drag_paths: Vec<PathBuf> = self.tab().panes[p_idx]
+                                        .selected_entries()
+                                        .into_iter()
+                                        .map(|e| e.path)
+                                        .collect();
+                                    if !drag_paths.is_empty() {
+                                        self.drag_source = Some((p_idx, drag_paths, event.position));
+                                    }
+                                } else {
+                                    self.drag_source = None;
+                                }
                             }
                             self.dirty = true;
                             if is_dbl {
@@ -2571,10 +3379,18 @@ impl PointerHandler for FilesApp {
                     }
                 }
                 PointerEventKind::Release { button: BTN_LEFT, .. } => {
-                    if let Some((src_pane, src_path, press_pos)) = self.drag_source.take() {
+                    if self.settings_modal.on_pointer_release() {
+                        self.dirty = true;
+                    }
+                    if self.dragging_scrollbar.take().is_some() {
+                        self.dirty = true;
+                    }
+                    if let Some((src_pane, src_paths, press_pos)) = self.drag_source.take() {
+                        self.dirty = true;
                         let dist = (event.position.0 - press_pos.0).hypot(event.position.1 - press_pos.1);
-                        if dist >= 14.0 {
+                        if dist >= 10.0 {
                             let target_dir = match self.renderer.hit_test(event.position.0, event.position.1) {
+                                Some(UiHit::Sidebar(p)) | Some(UiHit::Breadcrumb(p)) => Some(p),
                                 Some(UiHit::PaneRow(dp, dr)) => self
                                     .tab()
                                     .panes
@@ -2596,13 +3412,24 @@ impl PointerHandler for FilesApp {
                             };
                             if let Some(dst_dir) = target_dir {
                                 let is_copy = self.modifiers.ctrl;
-                                self.complete_drag_drop(src_pane, src_path, dst_dir, is_copy);
+                                self.complete_drag_drop(src_pane, src_paths, dst_dir, is_copy);
                             }
                         }
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
                     if self.net_dialog.is_some() {
+                        continue;
+                    }
+                    if self.settings_modal.open {
+                        let px_delta = if vertical.discrete != 0 {
+                            (vertical.discrete as f32) * 36.0 * self.renderer.render_scale
+                        } else {
+                            (vertical.absolute as f32) * 2.5 * self.renderer.render_scale
+                        };
+                        if self.settings_modal.scroll_by(px_delta) {
+                            self.dirty = true;
+                        }
                         continue;
                     }
                     if self.context_menu.is_some() {
@@ -2686,6 +3513,33 @@ impl ProvidesRegistryState for FilesApp {
         &mut self.registry_state
     }
     registry_handlers![OutputState, SeatState];
+}
+
+fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
+    match sym {
+        Keysym::Left => InputKey::Left,
+        Keysym::Right => InputKey::Right,
+        Keysym::Home => InputKey::Home,
+        Keysym::End => InputKey::End,
+        Keysym::BackSpace => InputKey::BackSpace,
+        Keysym::Delete => InputKey::Delete,
+        Keysym::Return | Keysym::KP_Enter => InputKey::Return,
+        Keysym::Escape => InputKey::Escape,
+        Keysym::Tab | Keysym::ISO_Left_Tab => InputKey::Tab,
+        _ => {
+            if let Some(ch) = utf8.and_then(|s| s.chars().next()) {
+                if !ch.is_control() {
+                    return InputKey::Char(ch);
+                }
+            }
+            let raw = sym.raw();
+            if (0x20..=0x7e).contains(&raw) {
+                InputKey::Char(raw as u8 as char)
+            } else {
+                InputKey::Other
+            }
+        }
+    }
 }
 
 fn set_wm_clipboard_text(text: &str) -> bool {
@@ -2779,6 +3633,7 @@ fn main() {
     let net_bookmarks = load_bookmarks();
     let (net_tx, net_rx) = mpsc::channel::<NetworkEvent>();
     let (archive_tx, archive_rx) = mpsc::channel::<ArchiveEvent>();
+    let (fileop_tx, fileop_rx) = mpsc::channel::<FileOpEvent>();
 
     let init_w: u32 = 1080;
     let init_h: u32 = 660;
@@ -2791,6 +3646,18 @@ fn main() {
 
     let pool = SlotPool::new((init_w * init_h * 4 * 4) as usize, &shm)
         .expect("failed to allocate initial wl_shm pool");
+
+    let app_cfg = FilesAppConfig::load();
+    let initial_view = FilesApp::view_mode_from_str(&app_cfg.view_mode);
+    let initial_sort_col = FilesApp::sort_col_from_str(&app_cfg.sort_col);
+    let initial_sort_asc = app_cfg.sort_asc;
+    let initial_hidden = app_cfg.show_hidden;
+    let mut initial_tab = TabData::new(start_dir, initial_hidden, initial_view);
+    for pane in &mut initial_tab.panes {
+        pane.sort_col = initial_sort_col;
+        pane.sort_asc = initial_sort_asc;
+        pane.reload(initial_hidden);
+    }
 
     let mut app = FilesApp {
         registry_state: RegistryState::new(&globals),
@@ -2808,12 +3675,14 @@ fn main() {
         frame_pending_since: None,
         exit: false,
         theme,
+        app_cfg,
+        settings_modal: SettingsModalState::new(),
         places,
         net_mounts,
         net_bookmarks,
-        tabs: vec![TabData::new(start_dir, false, ViewMode::List)],
+        tabs: vec![initial_tab],
         active_tab: 0,
-        show_hidden: false,
+        show_hidden: initial_hidden,
         thumbnails_enabled: true,
         icon_scale: 1.0,
         thumbs: ThumbnailCache::spawn(320, 2),
@@ -2823,9 +3692,17 @@ fn main() {
         archive_tx,
         archive_rx,
         archive_in_flight: 0,
+        fileop_tx,
+        fileop_rx,
+        fileops_in_flight: 0,
+        search_gen: 0,
+        search_in_flight: false,
+        busy_since: Instant::now(),
         input_mode: InputMode::None,
-        input_buf: String::new(),
+        input: TextInput::new(),
         clipboard: None,
+        undo_stack: Vec::new(),
+        pending_delete: None,
         context_menu: None,
         context_target: None,
         net_dialog: None,
@@ -2845,6 +3722,8 @@ fn main() {
         last_pointer_pos: (0.0, 0.0),
         last_click: None,
         drag_source: None,
+        dragging_scrollbar: None,
+        type_ahead: (String::new(), Instant::now()),
     };
     app.refresh_free_space();
 
@@ -2869,14 +3748,25 @@ fn main() {
         }
         app.drain_network_events();
         app.drain_archive_events();
+        app.drain_fileop_events();
+
+        if app.is_busy() {
+            app.dirty = true;
+        }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             if app.net_dialog.is_some() {
                 app.apply_net_dialog_key(sym, utf8.as_deref());
             } else if app.input_mode != InputMode::None {
-                app.apply_input_mode_key(sym, utf8.as_deref());
+                if matches!(app.input_mode, InputMode::Filter | InputMode::RecursiveSearch)
+                    && matches!(sym, Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down)
+                {
+                    app.apply_navigation_key(sym, false);
+                } else {
+                    app.apply_input_mode_key(sym, utf8.as_deref());
+                }
             } else {
-                app.apply_navigation_key(sym);
+                app.apply_navigation_key(sym, app.modifiers.shift);
             }
         }
 
@@ -2890,12 +3780,12 @@ fn main() {
 
         app.update_title();
 
-        if app.last_theme_poll.elapsed() >= Duration::from_millis(800) {
+        if app.last_theme_poll.elapsed() >= Duration::from_millis(4000) {
             app.last_theme_poll = Instant::now();
             app.sync_theme_from_wm();
         }
 
-        if app.last_mounts_poll.elapsed() >= Duration::from_secs(3) {
+        if app.last_mounts_poll.elapsed() >= Duration::from_secs(5) {
             app.last_mounts_poll = Instant::now();
             app.refresh_mounts();
         }
@@ -2916,7 +3806,7 @@ fn main() {
             };
             let base_timeout = if app.dirty {
                 16
-            } else if app.thumbs.has_in_flight() || app.net_busy || app.archive_in_flight > 0 {
+            } else if app.thumbs.has_in_flight() || app.is_busy() {
                 25
             } else {
                 150

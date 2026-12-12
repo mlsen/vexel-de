@@ -176,6 +176,12 @@ impl Pty {
         res > 0
     }
 
+    /// Returns `true` if a foreground process other than the initial shell is currently active on this PTY.
+    pub fn has_foreground_process(&self) -> bool {
+        let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        fg_pgrp > 0 && fg_pgrp != self.child_pid
+    }
+
     /// Resolve the current working directory of the foreground process (or shell child) via `/proc`.
     pub fn cwd(&self) -> Option<String> {
         let fg_pid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };

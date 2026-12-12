@@ -1,20 +1,20 @@
 use vexel_protocol::{Appearance, Theme};
-use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{scale_logical_u32, ui_layout_scale, Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::notifications::{NotificationItem, Urgency};
 use crate::system::{NetKind, SystemStatus};
 use crate::taskbar::HitRect;
 
-pub const QS_WIDTH: u32 = 368;
-pub const QS_HEIGHT: u32 = 528;
+pub const QS_WIDTH: u32 = 424;
+pub const QS_HEIGHT: u32 = 608;
 
 pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
     let mut h = QS_HEIGHT;
     if sys.bluetooth.available || sys.battery.is_some() {
-        h += 60;
+        h += scale_logical_u32(60);
     }
     if sys.brightness_pct.is_some() {
-        h += 54;
+        h += scale_logical_u32(54);
     }
     h
 }
@@ -40,8 +40,10 @@ pub struct QuickSettingsState {
     pub hovered: Option<QuickSettingsHit>,
     pub dragging_volume: bool,
     pub dragging_brightness: bool,
+    pub notif_scroll: usize,
     pub slider_rect: Option<HitRect>,
     pub brightness_slider_rect: Option<HitRect>,
+    pub notif_area_rect: Option<HitRect>,
     pub hit_zones: Vec<(HitRect, QuickSettingsHit)>,
     pub render_scale: f32,
 }
@@ -52,11 +54,28 @@ impl QuickSettingsState {
             hovered: None,
             dragging_volume: false,
             dragging_brightness: false,
+            notif_scroll: 0,
             slider_rect: None,
             brightness_slider_rect: None,
+            notif_area_rect: None,
             hit_zones: Vec::new(),
             render_scale: 2.0,
         }
+    }
+
+    pub fn scroll_notifications(&mut self, delta: isize, total: usize) {
+        let max_off = total.saturating_sub(3);
+        if max_off == 0 {
+            self.notif_scroll = 0;
+            return;
+        }
+        self.notif_scroll = (self.notif_scroll as isize + delta).clamp(0, max_off as isize) as usize;
+    }
+
+    pub fn is_over_notifications(&self, px: f64, py: f64) -> bool {
+        self.notif_area_rect
+            .map(|r| r.contains(px * self.render_scale as f64, py * self.render_scale as f64))
+            .unwrap_or(false)
     }
 
     pub fn hit_test(&self, px: f64, py: f64) -> Option<QuickSettingsHit> {
@@ -103,7 +122,7 @@ impl QuickSettingsState {
 
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
-        let s = buf_scale.clamp(1.0, 3.0);
+        let s = ui_layout_scale(buf_scale);
 
         let is_fluent = theme.effects.blur_radius > 0;
         let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 252));
@@ -873,7 +892,14 @@ impl QuickSettingsState {
         y += vol_lbl_h + (8.0 * s).round() as i32;
 
         let rem_h = (h - y - pad).max(0);
+        self.notif_area_rect = Some(HitRect {
+            x: pad,
+            y,
+            w: inner_w,
+            h: rem_h,
+        });
         if notifications.is_empty() {
+            self.notif_scroll = 0;
             let no_notif = vexel_i18n::t("shell.quick_settings.no_notifications");
             text.draw_text(
                 canvas,
@@ -895,12 +921,29 @@ impl QuickSettingsState {
             let row_h = (48.0 * s).round() as i32;
             let row_gap = (6.0 * s).round() as i32;
             let max_rows = ((rem_h + row_gap) / (row_h + row_gap)).clamp(1, 3) as usize;
-            for item in notifications.iter().take(max_rows) {
+            let max_scroll = notifications.len().saturating_sub(max_rows);
+            if self.notif_scroll > max_scroll {
+                self.notif_scroll = max_scroll;
+            }
+            let has_sb = notifications.len() > max_rows;
+            let sb_w = if has_sb { (8.0 * s).round() as i32 } else { 0 };
+            let card_w = (inner_w - sb_w).max(60);
+            let list_top_y = y;
+
+            for item in notifications.iter().skip(self.notif_scroll).take(max_rows) {
                 let rect = HitRect {
                     x: pad,
                     y,
-                    w: inner_w,
+                    w: card_w,
                     h: row_h,
+                };
+                let dismiss_w = (22.0 * s).round() as i32;
+                let dismiss_h = (22.0 * s).round() as i32;
+                let dismiss_rect = HitRect {
+                    x: rect.x + rect.w - dismiss_w - (4.0 * s).round() as i32,
+                    y: rect.y + (4.0 * s).round() as i32,
+                    w: dismiss_w,
+                    h: dismiss_h,
                 };
                 let hit = QuickSettingsHit::DismissNotification(item.id);
                 let hovered = self.hovered.as_ref() == Some(&hit);
@@ -936,13 +979,13 @@ impl QuickSettingsState {
                 );
 
                 let tx = rect.x + (12.0 * s).round() as i32;
-                let tw = rect.w - (58.0 * s).round() as i32;
-                text.draw_text(
+                let tw = rect.w - (82.0 * s).round() as i32;
+                text.draw_text_ellipsized(
                     canvas,
                     &item.summary,
                     tx,
                     rect.y + (5.0 * s).round() as i32,
-                    tw,
+                    tw.max(24),
                     (19.0 * s).round() as i32,
                     TextStyle {
                         font_family: Some(&ui_font),
@@ -956,7 +999,7 @@ impl QuickSettingsState {
                 text.draw_text(
                     canvas,
                     &item.timestamp,
-                    rect.x + rect.w - (46.0 * s).round() as i32,
+                    dismiss_rect.x - (42.0 * s).round() as i32,
                     rect.y + (6.0 * s).round() as i32,
                     (38.0 * s).round() as i32,
                     (17.0 * s).round() as i32,
@@ -969,17 +1012,44 @@ impl QuickSettingsState {
                         align: TextAlign::Right,
                     },
                 );
+                // Small explicit dismiss `×` target
+                if hovered {
+                    canvas.fill_rounded_rect(
+                        dismiss_rect.x as f32,
+                        dismiss_rect.y as f32,
+                        dismiss_rect.w as f32,
+                        dismiss_rect.h as f32,
+                        4.0 * s,
+                        err.with_alpha(45),
+                    );
+                }
+                text.draw_text(
+                    canvas,
+                    "×",
+                    dismiss_rect.x,
+                    dismiss_rect.y,
+                    dismiss_rect.w,
+                    dismiss_rect.h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: body_sz,
+                        bold: true,
+                        color: if hovered { err } else { text_mut },
+                        align: TextAlign::Center,
+                    },
+                );
                 let sub_txt = if !item.body.is_empty() {
                     item.body.as_str()
                 } else {
                     item.app_name.as_str()
                 };
-                text.draw_text(
+                text.draw_text_ellipsized(
                     canvas,
                     sub_txt,
                     tx,
                     rect.y + (24.0 * s).round() as i32,
-                    rect.w - (22.0 * s).round() as i32,
+                    (rect.w - (22.0 * s).round() as i32).max(24),
                     (18.0 * s).round() as i32,
                     TextStyle {
                         font_family: Some(&ui_font),
@@ -991,8 +1061,23 @@ impl QuickSettingsState {
                     },
                 );
 
+                self.hit_zones.push((dismiss_rect, hit.clone()));
                 self.hit_zones.push((rect, hit));
                 y += row_h + row_gap;
+            }
+
+            // Render scrollbar when there are more notifications than visible rows
+            if let Some(sb) = vexel_ui::ScrollbarMetrics::compute(
+                (pad + card_w + (3.0 * s).round() as i32) as f32,
+                list_top_y as f32,
+                (4.0 * s).max(3.0),
+                (y - list_top_y - row_gap).max(24) as f32,
+                notifications.len(),
+                max_rows,
+                self.notif_scroll,
+                20.0 * s,
+            ) {
+                sb.render(canvas, false, false, theme);
             }
         }
     }

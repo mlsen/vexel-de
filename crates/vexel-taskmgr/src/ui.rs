@@ -1,7 +1,10 @@
 use std::collections::VecDeque;
 
 use vexel_protocol::Theme;
-use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{
+    draw_confirm_modal, Canvas, Color, ScrollbarHit, ScrollbarMetrics, TextAlign, TextEngine,
+    TextInput, TextInputDrawResult, TextStyle, UiRect,
+};
 
 use crate::metrics::{format_kib, ProcEntry, ProcSortCol, SystemSnapshot, UserServiceInfo};
 
@@ -22,6 +25,7 @@ pub enum TaskMgrTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskMgrHit {
     Tab(TaskMgrTab),
+    ToggleFreeze,
     FilterBox,
     FilterClear,
     BtnTerminate,
@@ -51,8 +55,10 @@ pub struct RenderState<'a> {
     pub snapshot: &'a SystemSnapshot,
     pub sort_col: ProcSortCol,
     pub sort_asc: bool,
-    pub filter: &'a str,
     pub filter_focused: bool,
+    pub paused_refresh: bool,
+    pub dragging_scrollbar: bool,
+    pub confirm_kill: Option<(i32, &'a str)>,
     pub selected_pid: Option<i32>,
     pub services: &'a [UserServiceInfo],
     pub selected_service: Option<usize>,
@@ -64,6 +70,11 @@ pub struct RenderState<'a> {
 pub struct TaskMgrRenderer {
     hits: Vec<HitRect>,
     pub visible_rows: usize,
+    pub filter_input_draw: Option<TextInputDrawResult>,
+    pub scrollbar: Option<ScrollbarMetrics>,
+    pub hovered_scrollbar: bool,
+    pub hovered_confirm: Option<bool>,
+    pub confirm_rects: Option<(UiRect, UiRect)>,
 }
 
 impl TaskMgrRenderer {
@@ -71,6 +82,21 @@ impl TaskMgrRenderer {
         Self {
             hits: Vec::with_capacity(128),
             visible_rows: 16,
+            filter_input_draw: None,
+            scrollbar: None,
+            hovered_scrollbar: false,
+            hovered_confirm: None,
+            confirm_rects: None,
+        }
+    }
+
+    pub fn hit_test_scrollbar(&self, px: f32, py: f32, scale: f32) -> Option<(ScrollbarMetrics, ScrollbarHit)> {
+        let sb = self.scrollbar?;
+        let hit = sb.hit_test(px, py, 5.0 * scale);
+        if hit != ScrollbarHit::None {
+            Some((sb, hit))
+        } else {
+            None
         }
     }
 
@@ -94,12 +120,16 @@ impl TaskMgrRenderer {
         text: &mut TextEngine,
         scale: f32,
         st: &RenderState<'_>,
+        filter_input: &mut TextInput,
     ) {
         self.hits.clear();
+        self.filter_input_draw = None;
+        self.scrollbar = None;
+        self.confirm_rects = None;
 
         let w = canvas.width() as f32;
         let h = canvas.height() as f32;
-        let s = scale.max(1.0);
+        let s = vexel_ui::ui_layout_scale(scale);
 
         let c_bg = Color::from_hex(&st.theme.colors.bg).unwrap_or(Color::rgba(19, 22, 29, 255));
         let c_surface =
@@ -199,6 +229,54 @@ impl TaskMgrRenderer {
             tx += tab_w + 6.0 * s;
         }
 
+        // Freeze / Resume live sampling pill (`Space`)
+        let frz_lbl = if st.paused_refresh { "▶" } else { "⏸" };
+        let frz_w = 28.0 * s;
+        let frz_hov = st.hovered == Some(TaskMgrHit::ToggleFreeze);
+        canvas.fill_rounded_rect(
+            tx,
+            tab_y,
+            frz_w,
+            tab_h,
+            6.0 * s,
+            if st.paused_refresh {
+                c_warn.with_alpha(52)
+            } else if frz_hov {
+                c_surface
+            } else {
+                Color::rgba(0, 0, 0, 0)
+            },
+        );
+        if st.paused_refresh || frz_hov {
+            canvas.stroke_rounded_rect(
+                tx,
+                tab_y,
+                frz_w,
+                tab_h,
+                6.0 * s,
+                1.0,
+                if st.paused_refresh { c_warn } else { c_border },
+            );
+        }
+        text.draw_text(
+            canvas,
+            frz_lbl,
+            tx as i32,
+            tab_y as i32,
+            frz_w as i32,
+            tab_h as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 12.0 * s,
+                bold: true,
+                color: if st.paused_refresh { c_warn } else { c_text_sec },
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+        self.push_hit(tx, tab_y, frz_w, tab_h, TaskMgrHit::ToggleFreeze);
+        tx += frz_w + 6.0 * s;
+
         // Right-side live summary pills (CPU / RAM / VEXEL DE PSS)
         let de_mib = st.snapshot.vexel_pss_kib as f64 / 1024.0;
         let de_color = if de_mib <= 50.0 {
@@ -281,8 +359,9 @@ impl TaskMgrRenderer {
         match st.tab {
             TaskMgrTab::Processes => {
                 self.render_processes_tab(
-                    canvas, text, s, w, body_y, body_h, st, c_bg, c_surface, c_border, c_accent,
-                    c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn, c_err,
+                    canvas, text, s, w, body_y, body_h, st, filter_input, c_bg, c_surface,
+                    c_border, c_accent, c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn,
+                    c_err,
                 );
             }
             TaskMgrTab::Performance => {
@@ -375,6 +454,33 @@ impl TaskMgrRenderer {
                 },
             );
         }
+
+        // 4. SIGKILL Confirmation Modal
+        if let Some((pid, name)) = st.confirm_kill {
+            let title = vexel_i18n::t("ux.confirm_kill_title");
+            let msg = vexel_i18n::tf(
+                "ux.confirm_kill_msg",
+                &[("name", name), ("pid", &pid.to_string())],
+            );
+            let ok_lbl = vexel_i18n::t("ux.btn_kill");
+            let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
+            let rects = draw_confirm_modal(
+                canvas,
+                text,
+                w,
+                h,
+                s,
+                st.theme,
+                &title,
+                &msg,
+                &ok_lbl,
+                &cancel_lbl,
+                true,
+                self.hovered_confirm == Some(true),
+                self.hovered_confirm == Some(false),
+            );
+            self.confirm_rects = Some(rects);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -387,6 +493,7 @@ impl TaskMgrRenderer {
         body_y: f32,
         body_h: f32,
         st: &RenderState<'_>,
+        filter_input: &mut TextInput,
         c_bg: Color,
         c_surface: Color,
         c_border: Color,
@@ -485,83 +592,27 @@ impl TaskMgrRenderer {
             bx -= 6.0 * s;
         }
 
-        // Filter search box on left
+        // Filter search box on left (powered by TextInput)
         let filter_w = (bx - pad - 8.0 * s).clamp(140.0 * s, 380.0 * s);
-        let filter_border = if st.filter_focused { c_accent } else { c_border };
-        canvas.fill_rounded_rect(pad, btn_y, filter_w, btn_h, 5.0 * s, c_surface);
-        canvas.stroke_rounded_rect(
+        let filter_ph = vexel_i18n::t("taskmgr.filter_placeholder");
+        filter_input.focused = st.filter_focused;
+        let draw_res = filter_input.render(
+            canvas,
+            text,
             pad,
             btn_y,
             filter_w,
             btn_h,
-            5.0 * s,
-            if st.filter_focused { 1.5 } else { 1.0 },
-            filter_border,
+            s,
+            st.theme,
+            &filter_ph,
+            12.0 * s,
+            None,
         );
+        self.filter_input_draw = Some(draw_res);
         self.push_hit(pad, btn_y, filter_w, btn_h, TaskMgrHit::FilterBox);
-
-        let filter_ph = vexel_i18n::t("taskmgr.filter_placeholder");
-        let filter_text = if st.filter.is_empty() && !st.filter_focused {
-            filter_ph.as_str()
-        } else if st.filter_focused {
-            ""
-        } else {
-            st.filter
-        };
-        if st.filter_focused {
-            let shown = format!("{}|", st.filter);
-            text.draw_text(
-                canvas,
-                &shown,
-                (pad + 9.0 * s) as i32,
-                btn_y as i32,
-                (filter_w - 32.0 * s) as i32,
-                btn_h as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 12.0 * s,
-                    color: c_text,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-        } else {
-            text.draw_text(
-                canvas,
-                filter_text,
-                (pad + 9.0 * s) as i32,
-                btn_y as i32,
-                (filter_w - 32.0 * s) as i32,
-                btn_h as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 12.0 * s,
-                    color: if st.filter.is_empty() { c_muted } else { c_text },
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-        }
-
-        if !st.filter.is_empty() {
-            let cx = pad + filter_w - 22.0 * s;
-            text.draw_text(
-                canvas,
-                "×",
-                cx as i32,
-                btn_y as i32,
-                (20.0 * s) as i32,
-                btn_h as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 14.0 * s,
-                    bold: true,
-                    color: c_text_sec,
-                    align: TextAlign::Center,
-                    ..Default::default()
-                },
-            );
-            self.push_hit(cx, btn_y, 20.0 * s, btn_h, TaskMgrHit::FilterClear);
+        if let Some(act_r) = draw_res.action_rect {
+            self.push_hit(act_r.x, act_r.y, act_r.w, act_r.h, TaskMgrHit::FilterClear);
         }
 
         // Column header
@@ -836,22 +887,23 @@ impl TaskMgrRenderer {
             self.push_hit(0.0, ry, table_w, row_h, TaskMgrHit::ProcRow(proc_e.pid));
         }
 
-        // Scrollbar
+        // Interactive Scrollbar
         if total > vis {
-            let sb_x = w - sb_w + 2.0 * s;
-            let track_h = list_h - 4.0 * s;
-            let thumb_h = ((vis as f32 / total as f32) * track_h).max(24.0 * s);
-            let max_scroll = (total - vis).max(1) as f32;
-            let frac = (start as f32 / max_scroll).clamp(0.0, 1.0);
-            let thumb_y = list_y + 2.0 * s + frac * (track_h - thumb_h);
-            canvas.fill_rounded_rect(
-                sb_x,
-                thumb_y,
-                sb_w - 4.0 * s,
-                thumb_h,
-                3.0 * s,
-                c_border.with_alpha(200),
-            );
+            let sw = 6.0 * s;
+            let sx = w - sw - 2.0 * s;
+            if let Some(sb) = ScrollbarMetrics::compute(
+                sx,
+                list_y + 2.0 * s,
+                sw,
+                (list_h - 4.0 * s).max(20.0),
+                total,
+                vis,
+                start,
+                24.0 * s,
+            ) {
+                sb.render(canvas, self.hovered_scrollbar, st.dragging_scrollbar, st.theme);
+                self.scrollbar = Some(sb);
+            }
         }
     }
 
@@ -1473,10 +1525,13 @@ impl TaskMgrRenderer {
 
         let row_h = (ROW_H * s).round();
         let list_y = tbl_y + hdr_h;
-        let max_rows = (((body_y + body_h - list_y) / row_h).floor() as usize).max(1);
+        let list_h = (body_y + body_h - list_y).max(20.0);
+        let max_rows = ((list_h / row_h).floor() as usize).max(1);
         self.visible_rows = max_rows;
 
-        for (i, proc_e) in vexel_procs.iter().take(max_rows).enumerate() {
+        let v_total = vexel_procs.len();
+        let v_start = st.scroll_row.min(v_total.saturating_sub(max_rows));
+        for (i, proc_e) in vexel_procs.iter().skip(v_start).take(max_rows).enumerate() {
             let ry = list_y + i as f32 * row_h;
             let selected = st.selected_pid == Some(proc_e.pid);
             let hovered = st.hovered == Some(TaskMgrHit::ProcRow(proc_e.pid));
@@ -1614,6 +1669,24 @@ impl TaskMgrRenderer {
             );
 
             self.push_hit(pad, ry, card_w, row_h, TaskMgrHit::ProcRow(proc_e.pid));
+        }
+
+        if v_total > max_rows {
+            let sw = 6.0 * s;
+            let sx = w - sw - 2.0 * s;
+            if let Some(sb) = ScrollbarMetrics::compute(
+                sx,
+                list_y + 2.0 * s,
+                sw,
+                (list_h - 4.0 * s).max(20.0),
+                v_total,
+                max_rows,
+                v_start,
+                24.0 * s,
+            ) {
+                sb.render(canvas, self.hovered_scrollbar, st.dragging_scrollbar, st.theme);
+                self.scrollbar = Some(sb);
+            }
         }
     }
 
@@ -1895,6 +1968,24 @@ impl TaskMgrRenderer {
                 },
             );
             self.push_hit(0.0, ry, w, row_h, TaskMgrHit::SvcRow(i));
+        }
+
+        if st.services.len() > vis {
+            let sw = 6.0 * s;
+            let sx = w - sw - 2.0 * s;
+            if let Some(sb) = ScrollbarMetrics::compute(
+                sx,
+                rows_y + 2.0 * s,
+                sw,
+                (rows_h - 4.0 * s).max(20.0),
+                st.services.len(),
+                vis,
+                start,
+                24.0 * s,
+            ) {
+                sb.render(canvas, self.hovered_scrollbar, st.dragging_scrollbar, st.theme);
+                self.scrollbar = Some(sb);
+            }
         }
     }
 }

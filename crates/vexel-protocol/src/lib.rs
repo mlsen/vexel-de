@@ -1,15 +1,21 @@
+pub mod apps;
 pub mod config;
 pub mod ipc;
 pub mod theme;
 pub mod theme_sync;
 
+pub use apps::{
+    app_config_dir, app_config_display_path, app_config_path, file_mtime, ClipAppConfig,
+    EditAppConfig, FilesAppConfig, PaneFocusKeys, PaneResizeKeys, ShotAppConfig, TermAppConfig,
+    ViewAppConfig,
+};
 pub use config::{
-    BindAction, ConfigError, InputConfig, Keybind, KeyboardConfig, Modifiers, PointerConfig,
-    VexelConfig, WindowRule,
+    BindAction, ColorSchemePreference, ConfigError, CursorStyle, FontConfig, InputConfig, Keybind,
+    KeyboardConfig, Modifiers, PointerConfig, TerminalConfig, VexelConfig, WindowRule,
 };
 pub use ipc::{
     DesktopStateInfo, IpcError, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo,
     LocaleStateInfo, NightLightInfo, OutputInfo, SnapZone, SystemStats, VrrMode, WindowInfo,
 };
 pub use theme::{Appearance, Density, Theme, ThemeError};
-pub use theme_sync::{sync_theme_to_system, ThemeSyncReport};
+pub use theme_sync::{sync_theme_to_system, sync_theme_with_scheme, ThemeSyncReport};

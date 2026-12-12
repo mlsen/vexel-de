@@ -1,7 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use vexel_protocol::{Appearance, Theme};
-use vexel_ui::{Canvas, Color, RasterizedGlyph, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{
+    draw_confirm_modal, Canvas, Color, RasterizedGlyph, ScrollbarHit, ScrollbarMetrics, TextAlign,
+    TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
+};
 
 use crate::editor::{EditorBuffer, GitLineMark, ProjectEntry, ProjectHit, VimMode};
 use crate::syntax::{tokenize_line, TokenKind};
@@ -14,15 +18,17 @@ pub const SIDEBAR_W: f32 = 210.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditHit {
     ToggleSidebar,
+    ToggleKeyMode,
     SelectTab(usize),
     CloseTab(usize),
     NewTab,
     OpenProjectFile(usize),
+    ToggleProjectDir(usize),
     SelectSearchHit(usize),
 }
 
 pub struct ProjectSearchOverlay<'a> {
-    pub query: &'a str,
+    pub input: &'a mut TextInput,
     pub hits: &'a [ProjectHit],
     pub selected: usize,
 }
@@ -42,10 +48,16 @@ pub struct EditRenderer {
     pub cell_w: i32,
     pub cell_h: i32,
     pub sidebar_w: i32,
+    pub sidebar_visible_rows: usize,
     pub gutter_w: i32,
     pub editor_y0: i32,
     pub visible_rows: usize,
     pub visible_cols: usize,
+    pub editor_scrollbar: Option<ScrollbarMetrics>,
+    pub hovered_scrollbar: bool,
+    pub hovered_confirm: Option<bool>,
+    pub confirm_rects: Option<(UiRect, UiRect)>,
+    pub proj_search_input_draw: Option<TextInputDrawResult>,
     hits: Vec<HitRect>,
 }
 
@@ -58,11 +70,27 @@ impl EditRenderer {
             cell_w: 16,
             cell_h: 32,
             sidebar_w: 0,
+            sidebar_visible_rows: 20,
             gutter_w: 96,
             editor_y0: 68,
             visible_rows: 24,
             visible_cols: 80,
+            editor_scrollbar: None,
+            hovered_scrollbar: false,
+            hovered_confirm: None,
+            confirm_rects: None,
+            proj_search_input_draw: None,
             hits: Vec::with_capacity(32),
+        }
+    }
+
+    pub fn hit_test_scrollbar(&self, px: f32, py: f32, scale: f32) -> Option<(ScrollbarMetrics, ScrollbarHit)> {
+        let sb = self.editor_scrollbar?;
+        let hit = sb.hit_test(px, py, 5.0 * scale);
+        if hit != ScrollbarHit::None {
+            Some((sb, hit))
+        } else {
+            None
         }
     }
 
@@ -119,15 +147,23 @@ impl EditRenderer {
         active_tab: usize,
         sidebar_open: bool,
         project_entries: &[ProjectEntry],
+        collapsed_dirs: &HashSet<PathBuf>,
         sidebar_scroll: usize,
-        project_search: Option<ProjectSearchOverlay<'_>>,
+        mut project_search: Option<ProjectSearchOverlay<'_>>,
+        cmd_input: &mut TextInput,
+        cua_mode: bool,
+        dragging_scrollbar: bool,
+        confirm_discard: bool,
         hovered: Option<EditHit>,
         status_msg: &str,
     ) {
         self.hits.clear();
+        self.editor_scrollbar = None;
+        self.confirm_rects = None;
+        self.proj_search_input_draw = None;
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
-        let s = scale.max(1.0);
+        let s = vexel_ui::ui_layout_scale(scale);
 
         let is_light = theme.meta.appearance == Appearance::Light;
         let c_bg = Color::from_hex_or(&theme.colors.bg, Color::rgba(19, 22, 29, 255));
@@ -357,13 +393,28 @@ impl EditRenderer {
             );
             let row_h = (22.0 * s).round() as i32;
             let mut sy = tb_h + hdr_h;
+            self.sidebar_visible_rows = (((editor_y1 - sy) / row_h.max(1)) as usize).max(1);
             let active_path = buf.path.as_ref();
-            for (idx, entry) in project_entries.iter().enumerate().skip(sidebar_scroll) {
+            let visible_entries: Vec<(usize, &ProjectEntry)> = project_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    !collapsed_dirs
+                        .iter()
+                        .any(|d| e.path != *d && e.path.starts_with(d))
+                })
+                .collect();
+            for (idx, entry) in visible_entries.into_iter().skip(sidebar_scroll) {
                 if sy + row_h > editor_y1 {
                     break;
                 }
                 let is_cur = active_path.map(|p| p == &entry.path).unwrap_or(false);
-                let is_hov = hovered == Some(EditHit::OpenProjectFile(idx));
+                let hit_kind = if entry.is_dir {
+                    EditHit::ToggleProjectDir(idx)
+                } else {
+                    EditHit::OpenProjectFile(idx)
+                };
+                let is_hov = hovered == Some(hit_kind);
                 if is_cur {
                     canvas.fill_rect_fast(0, sy, sidebar_w - 1, row_h, c_accent.with_alpha(44));
                 } else if is_hov {
@@ -376,11 +427,12 @@ impl EditRenderer {
                     .and_then(|n| n.to_str())
                     .unwrap_or(&entry.rel_name);
                 let label = if entry.is_dir {
-                    format!("▸ {base_name}/")
+                    let chevron = if collapsed_dirs.contains(&entry.path) { "▸" } else { "▾" };
+                    format!("{chevron} {base_name}/")
                 } else {
                     base_name.to_string()
                 };
-                text.draw_text(
+                text.draw_text_ellipsized(
                     canvas,
                     &label,
                     indent,
@@ -402,15 +454,13 @@ impl EditRenderer {
                         ..Default::default()
                     },
                 );
-                if !entry.is_dir {
-                    self.hits.push(HitRect {
-                        x: 0.0,
-                        y: sy as f32,
-                        w: (sidebar_w - 1) as f32,
-                        h: row_h as f32,
-                        hit: EditHit::OpenProjectFile(idx),
-                    });
-                }
+                self.hits.push(HitRect {
+                    x: 0.0,
+                    y: sy as f32,
+                    w: (sidebar_w - 1) as f32,
+                    h: row_h as f32,
+                    hit: hit_kind,
+                });
                 sy += row_h;
             }
         }
@@ -599,10 +649,67 @@ impl EditRenderer {
             }
         }
 
-        // 3. Lualine-Style Vim Statusline
+        // Interactive vertical scrollbar for editor canvas
+        if buf.lines.len() > self.visible_rows {
+            let sw = 6.0 * s;
+            let sx = w as f32 - sw - 3.0 * s;
+            if let Some(sb) = ScrollbarMetrics::compute(
+                sx,
+                editor_y0 as f32,
+                sw,
+                (editor_h as f32 - 4.0 * s).max(20.0),
+                buf.lines.len(),
+                self.visible_rows,
+                buf.scroll_row,
+                24.0 * s,
+            ) {
+                sb.render(canvas, self.hovered_scrollbar, dragging_scrollbar, theme);
+                self.editor_scrollbar = Some(sb);
+            }
+        }
+
+        // 3. Lualine-Style Statusline (with clickable STD/VIM mode toggle + search match count)
         let st_y = h - st_h - cmd_h;
         canvas.fill_rect_fast(0, st_y, w, st_h, c_surf);
         canvas.fill_rect_fast(0, st_y, w, 1, c_border);
+
+        let keymode_w = (46.0 * s).round() as i32;
+        let keymode_lbl = if cua_mode {
+            vexel_i18n::t("ux.edit_mode_cua")
+        } else {
+            vexel_i18n::t("ux.edit_mode_vim")
+        };
+        let km_hov = hovered == Some(EditHit::ToggleKeyMode);
+        canvas.fill_rect_fast(
+            0,
+            st_y,
+            keymode_w,
+            st_h,
+            if km_hov { c_accent } else if cua_mode { c_info } else { c_border },
+        );
+        text.draw_text(
+            canvas,
+            &keymode_lbl,
+            0,
+            st_y,
+            keymode_w,
+            st_h,
+            TextStyle {
+                font_family: Some(mono_font),
+                monospace: true,
+                size: 10.5 * s,
+                bold: true,
+                color: if cua_mode || km_hov { Color::rgba(14, 18, 26, 255) } else { c_text },
+                align: TextAlign::Center,
+            },
+        );
+        self.hits.push(HitRect {
+            x: 0.0,
+            y: st_y as f32,
+            w: keymode_w as f32,
+            h: st_h as f32,
+            hit: EditHit::ToggleKeyMode,
+        });
 
         let mode_bg = match buf.mode {
             VimMode::Normal => c_accent,
@@ -611,11 +718,11 @@ impl EditRenderer {
             VimMode::Command | VimMode::Search => c_info,
         };
         let mode_w = (76.0 * s).round() as i32;
-        canvas.fill_rect_fast(0, st_y, mode_w, st_h, mode_bg);
+        canvas.fill_rect_fast(keymode_w, st_y, mode_w, st_h, mode_bg);
         text.draw_text(
             canvas,
             buf.mode.label(),
-            0,
+            keymode_w,
             st_y,
             mode_w,
             st_h,
@@ -633,13 +740,25 @@ impl EditRenderer {
             .pending_op
             .map(|c| format!("  [{c}..]"))
             .unwrap_or_default();
-        let left_info = format!("  {}  ·  {}{}", buf.display_name(), buf.lang.label(), pending_txt);
-        text.draw_text(
+        let search_stat = if !buf.search_query.is_empty() {
+            let (cur_m, tot_m) = buf.search_match_stats();
+            format!("  ·  /{} ({cur_m}/{tot_m})", buf.search_query)
+        } else {
+            String::new()
+        };
+        let left_info = format!(
+            "  {}  ·  {}{}{}",
+            buf.display_name(),
+            buf.lang.label(),
+            pending_txt,
+            search_stat
+        );
+        text.draw_text_ellipsized(
             canvas,
             &left_info,
-            mode_w + 4,
+            keymode_w + mode_w + 4,
             st_y,
-            (w - mode_w - (220.0 * s) as i32).max(80),
+            (w - keymode_w - mode_w - (220.0 * s) as i32).max(80),
             st_h,
             TextStyle {
                 font_family: Some(mono_font),
@@ -679,40 +798,73 @@ impl EditRenderer {
         // 4. Bottom Command / Search / Status Echo Line
         let cmd_y = h - cmd_h;
         canvas.fill_rect_fast(0, cmd_y, w, cmd_h, c_title);
-        let echo_txt = match buf.mode {
-            VimMode::Command => format!(":{}|", buf.command_buf),
-            VimMode::Search => format!("/{}|", buf.command_buf),
-            _ if !status_msg.is_empty() => status_msg.to_string(),
-            _ => vexel_i18n::t("edit.status_hint"),
-        };
-        let echo_col = match buf.mode {
-            VimMode::Command | VimMode::Search => c_text,
-            _ if !status_msg.is_empty() => c_accent,
-            _ => c_muted,
-        };
-        text.draw_text(
-            canvas,
-            &echo_txt,
-            (10.0 * s) as i32,
-            cmd_y,
-            w - (20.0 * s) as i32,
-            cmd_h,
-            TextStyle {
-                font_family: Some(mono_font),
-                monospace: true,
-                size: 11.0 * s,
-                color: echo_col,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
+        if matches!(buf.mode, VimMode::Command | VimMode::Search) {
+            let prefix = if buf.mode == VimMode::Command { ":" } else { "/" };
+            text.draw_text(
+                canvas,
+                prefix,
+                (8.0 * s) as i32,
+                cmd_y,
+                (14.0 * s) as i32,
+                cmd_h,
+                TextStyle {
+                    font_family: Some(mono_font),
+                    monospace: true,
+                    size: 11.5 * s,
+                    bold: true,
+                    color: c_accent,
+                    align: TextAlign::Center,
+                },
+            );
+            cmd_input.focused = true;
+            cmd_input.render(
+                canvas,
+                text,
+                22.0 * s,
+                cmd_y as f32 + 2.0 * s,
+                (w as f32 - 30.0 * s).max(80.0),
+                (cmd_h as f32 - 4.0 * s).max(16.0),
+                s,
+                theme,
+                "",
+                11.0 * s,
+                None,
+            );
+        } else {
+            let echo_txt = if !status_msg.is_empty() {
+                status_msg.to_string()
+            } else {
+                vexel_i18n::t("edit.status_hint")
+            };
+            let echo_col = if !status_msg.is_empty() {
+                c_accent
+            } else {
+                c_muted
+            };
+            text.draw_text_ellipsized(
+                canvas,
+                &echo_txt,
+                (10.0 * s) as i32,
+                cmd_y,
+                w - (20.0 * s) as i32,
+                cmd_h,
+                TextStyle {
+                    font_family: Some(mono_font),
+                    monospace: true,
+                    size: 11.0 * s,
+                    color: echo_col,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+        }
 
         // 5. Floating Project-Wide Search Overlay (Ctrl+Shift+F)
-        if let Some(ps) = project_search {
-            let pw = (520.0 * s).min((w as f32) - 48.0 * s).max(260.0);
+        if let Some(ref mut ps) = project_search {
+            let pw = (540.0 * s).min((w as f32) - 48.0 * s).max(260.0);
             let max_vis = ps.hits.len().min(9);
             let row_h = 30.0 * s;
-            let hdr_h = 40.0 * s;
+            let hdr_h = 44.0 * s;
             let ph = hdr_h + (max_vis.max(1) as f32) * row_h + 14.0 * s;
             let px0 = ((w as f32) - pw) * 0.5;
             let py0 = tb_h as f32 + 20.0 * s;
@@ -720,24 +872,24 @@ impl EditRenderer {
             canvas.fill_rounded_rect(px0, py0, pw, ph, 8.0 * s, c_title.with_alpha(248));
             canvas.stroke_rounded_rect(px0, py0, pw, ph, 8.0 * s, (1.5 * s).max(1.5), c_accent);
 
-            let q_disp = vexel_i18n::tf("edit.project_search", &[("query", ps.query)]);
-            text.draw_text(
+            let ps_ph = vexel_i18n::t("edit.project_search_hint");
+            ps.input.focused = true;
+            let draw_res = ps.input.render(
                 canvas,
-                &q_disp,
-                (px0 + 12.0 * s) as i32,
-                (py0 + 4.0 * s) as i32,
-                (pw - 90.0 * s) as i32,
-                (hdr_h - 6.0 * s) as i32,
-                TextStyle {
-                    font_family: Some(mono_font),
-                    monospace: true,
-                    size: 12.0 * s,
-                    bold: true,
-                    color: c_text,
-                    align: TextAlign::Left,
-                },
+                text,
+                px0 + 10.0 * s,
+                py0 + 6.0 * s,
+                (pw - 112.0 * s).max(100.0),
+                hdr_h - 12.0 * s,
+                s,
+                theme,
+                &ps_ph,
+                11.5 * s,
+                None,
             );
-            let cnt = format!("{} Treffer", ps.hits.len());
+            self.proj_search_input_draw = Some(draw_res);
+
+            let cnt = vexel_i18n::tf("ux.edit_matches", &[("count", &ps.hits.len().to_string())]);
             text.draw_text(
                 canvas,
                 &cnt,
@@ -757,7 +909,7 @@ impl EditRenderer {
             canvas.fill_rect_fast(px0 as i32 + 8, (py0 + hdr_h) as i32, pw as i32 - 16, 1, c_border);
 
             if ps.hits.is_empty() {
-                let ps_empty = if ps.query.is_empty() {
+                let ps_empty = if ps.input.is_empty() {
                     vexel_i18n::t("edit.project_search_hint")
                 } else {
                     vexel_i18n::t("edit.project_search_empty")
@@ -786,7 +938,7 @@ impl EditRenderer {
                         canvas.fill_rounded_rect(px0 + 6.0 * s, ry, pw - 12.0 * s, row_h - 2.0 * s, 5.0 * s, c_accent.with_alpha(48));
                     }
                     let loc_lbl = format!("{}:{}", hit.rel_path, hit.line_idx + 1);
-                    text.draw_text(
+                    text.draw_text_ellipsized(
                         canvas,
                         &loc_lbl,
                         (px0 + 12.0 * s) as i32,
@@ -802,7 +954,7 @@ impl EditRenderer {
                             align: TextAlign::Left,
                         },
                     );
-                    text.draw_text(
+                    text.draw_text_ellipsized(
                         canvas,
                         &hit.preview,
                         (px0 + pw * 0.44) as i32,
@@ -827,6 +979,30 @@ impl EditRenderer {
                     });
                 }
             }
+        }
+
+        // 6. Unsaved Changes Confirmation Modal
+        if confirm_discard {
+            let title = vexel_i18n::t("ux.confirm_unsaved_title");
+            let msg = vexel_i18n::t("ux.confirm_unsaved_msg");
+            let ok_lbl = vexel_i18n::t("ux.btn_discard");
+            let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
+            let rects = draw_confirm_modal(
+                canvas,
+                text,
+                w as f32,
+                h as f32,
+                s,
+                theme,
+                &title,
+                &msg,
+                &ok_lbl,
+                &cancel_lbl,
+                true,
+                self.hovered_confirm == Some(true),
+                self.hovered_confirm == Some(false),
+            );
+            self.confirm_rects = Some(rects);
         }
     }
 }

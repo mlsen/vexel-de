@@ -169,6 +169,14 @@ pub fn focused_window_selection(frame_w: u32, frame_h: u32, windows: &[WindowInf
     let bar_h = (fh * 0.045).clamp(32.0, 56.0);
     let work_h = (fh - bar_h).max(64.0);
     if let Some(win) = windows.iter().find(|w| w.focused && !w.minimized) {
+        // Use exact WM window geometry whenever available!
+        if win.width >= 32 && win.height >= 32 {
+            let x0 = (win.x as f32).clamp(0.0, fw - 16.0);
+            let y0 = (win.y as f32).clamp(0.0, fh - 16.0);
+            let x1 = ((win.x + win.width) as f32).clamp(x0 + 16.0, fw);
+            let y1 = ((win.y + win.height) as f32).clamp(y0 + 16.0, fh);
+            return (x0, y0, x1, y1);
+        }
         if let Some(snap) = win.snap {
             return match snap {
                 SnapZone::Left => (0.0, 0.0, fw * 0.5, work_h),
@@ -181,7 +189,6 @@ pub fn focused_window_selection(frame_w: u32, frame_h: u32, windows: &[WindowInf
             };
         }
     }
-    // Centered window default frame (80% width, 80% work height)
     let mx = fw * 0.10;
     let my = work_h * 0.08;
     (mx, my, fw - mx, work_h - my)
@@ -202,9 +209,21 @@ pub fn spawn_via_wm(cmd: &str) {
     }
 }
 
-pub fn default_screenshot_path() -> PathBuf {
-    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let dir = PathBuf::from(home).join("Pictures/Screenshots");
+pub fn default_screenshot_path_in(custom_dir: Option<&str>) -> PathBuf {
+    let dir = match custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if let Some(rest) = raw.strip_prefix("~/") {
+                let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                PathBuf::from(home).join(rest)
+            } else {
+                PathBuf::from(raw)
+            }
+        }
+        None => {
+            let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(home).join("Pictures/Screenshots")
+        }
+    };
     let _ = fs::create_dir_all(&dir);
 
     let mut now: libc::time_t = 0;

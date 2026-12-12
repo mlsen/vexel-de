@@ -11,7 +11,10 @@ use smithay::{
     },
     output::Output,
     reexports::{
-        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1,
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1,
+            shell::server::xdg_toplevel,
+        },
         wayland_server::{
             protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
             Client, Resource,
@@ -277,7 +280,17 @@ impl OutputHandler for VexelState {}
 
 impl FractionalScaleHandler for VexelState {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let scale = self.output_scale_f64();
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let scale = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t.wl_surface() == &root).unwrap_or(false))
+            .and_then(|w| self.output_for_window(w))
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or_else(|| self.output_scale_f64());
         with_states(&surface, |states| {
             with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
         });
@@ -356,11 +369,23 @@ impl WlrLayerShellHandler for VexelState {
             .unwrap_or(false);
         if had_focus {
             let top = self
-                .space
-                .elements()
-                .rev()
-                .find(|w| !self.window_is_minimized(w))
-                .cloned();
+                .window_mru
+                .iter()
+                .find_map(|&id| {
+                    let w = self.find_window_by_id(id)?;
+                    if self.window_is_visible(&w) {
+                        Some(w)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    self.space
+                        .elements()
+                        .rev()
+                        .find(|w| self.window_is_visible(w))
+                        .cloned()
+                });
             if let Some(win) = top {
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
                 self.focus_window(&win, serial);
@@ -427,8 +452,122 @@ impl XdgShellHandler for VexelState {
             initial_window_location,
             drag_started: true,
             pending_unsnap,
+            from_titlebar: true,
         };
         pointer.set_grab(self, grab, serial, Focus::Clear);
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
+        let Some(pointer) = seat.get_pointer() else {
+            return;
+        };
+        let Some(start_data) = pointer.grab_start_data() else {
+            return;
+        };
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
+            .cloned()
+        else {
+            return;
+        };
+        let resize_edges = crate::decorations::ResizeEdges {
+            top: matches!(
+                edges,
+                xdg_toplevel::ResizeEdge::Top
+                    | xdg_toplevel::ResizeEdge::TopLeft
+                    | xdg_toplevel::ResizeEdge::TopRight
+            ),
+            bottom: matches!(
+                edges,
+                xdg_toplevel::ResizeEdge::Bottom
+                    | xdg_toplevel::ResizeEdge::BottomLeft
+                    | xdg_toplevel::ResizeEdge::BottomRight
+            ),
+            left: matches!(
+                edges,
+                xdg_toplevel::ResizeEdge::Left
+                    | xdg_toplevel::ResizeEdge::TopLeft
+                    | xdg_toplevel::ResizeEdge::BottomLeft
+            ),
+            right: matches!(
+                edges,
+                xdg_toplevel::ResizeEdge::Right
+                    | xdg_toplevel::ResizeEdge::TopRight
+                    | xdg_toplevel::ResizeEdge::BottomRight
+            ),
+        };
+        if !resize_edges.any() {
+            return;
+        }
+        self.clear_window_snap(&window);
+        if let Some(loc) = self.space.element_location(&window) {
+            let size = window.geometry().size;
+            let grab = crate::grabs::ResizeSurfaceGrab {
+                start_data,
+                window,
+                edges: resize_edges,
+                initial_rect: smithay::utils::Rectangle::new(loc, size),
+                last_sent_size: size,
+                pending_size: size,
+                last_configure: std::time::Instant::now() - std::time::Duration::from_millis(16),
+                button: 0x110,
+            };
+            self.wm_cursor_override =
+                Some(crate::cursors::cursor_icon_for_resize_edges(resize_edges));
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
+            .cloned();
+        if let Some(window) = window {
+            self.minimize_window(&window);
+        }
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
+            .cloned();
+        if let Some(window) = window {
+            let target_out = output
+                .as_ref()
+                .and_then(smithay::output::Output::from_resource)
+                .or_else(|| self.output_for_window(&window));
+            self.set_window_fullscreen(&window, target_out.as_ref(), true);
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
+            .cloned();
+        if let Some(window) = window {
+            self.set_window_fullscreen(&window, None, false);
+        }
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
@@ -449,7 +588,7 @@ impl XdgShellHandler for VexelState {
             .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
             .cloned();
         if let Some(window) = window {
-            let key = surface.wl_surface().id().protocol_id();
+            let key = Self::surface_key(surface.wl_surface());
             if self.window_meta.get(&key).and_then(|m| m.snap) == Some(SnapZone::Maximize) {
                 self.snap_window(&window, SnapZone::Maximize);
             }
@@ -457,7 +596,7 @@ impl XdgShellHandler for VexelState {
     }
 
     fn ack_configure(&mut self, surface: WlSurface, configure: Configure) {
-        let key = surface.id().protocol_id();
+        let key = Self::surface_key(&surface);
         if let Some(meta) = self.window_meta.get_mut(&key) {
             let serial = match configure {
                 Configure::Toplevel(c) => c.serial,
@@ -469,13 +608,19 @@ impl XdgShellHandler for VexelState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.mark_dirty();
-        let key = surface.wl_surface().id().protocol_id();
+        let key = Self::surface_key(surface.wl_surface());
         if let Some(meta) = self.window_meta.remove(&key) {
             self.window_mru.retain(|&id| id != meta.id);
         }
         self.title_cache.remove(&key);
         self.chrome_cache.remove(&key);
         self.window_anims.remove(&key);
+        if self.pressed_titlebar_btn.as_ref().map(|(k, _)| k) == Some(&key) {
+            self.pressed_titlebar_btn = None;
+        }
+        if self.hovered_titlebar_btn.as_ref().map(|(k, _)| k) == Some(&key) {
+            self.hovered_titlebar_btn = None;
+        }
         let window = self
             .space
             .elements()
@@ -509,7 +654,16 @@ impl XdgDecorationHandler for VexelState {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
         });
-        toplevel.send_configure();
+        let initial_sent = with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                .map(|d| d.lock().unwrap().initial_configure_sent)
+                .unwrap_or(false)
+        });
+        if initial_sent {
+            toplevel.send_configure();
+        }
     }
 
     fn request_mode(
@@ -526,7 +680,16 @@ impl XdgDecorationHandler for VexelState {
                 zxdg_toplevel_decoration_v1::Mode::ClientSide
             });
         });
-        toplevel.send_configure();
+        let initial_sent = with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                .map(|d| d.lock().unwrap().initial_configure_sent)
+                .unwrap_or(false)
+        });
+        if initial_sent {
+            toplevel.send_configure();
+        }
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
@@ -534,7 +697,16 @@ impl XdgDecorationHandler for VexelState {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
         });
-        toplevel.send_configure();
+        let initial_sent = with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                .map(|d| d.lock().unwrap().initial_configure_sent)
+                .unwrap_or(false)
+        });
+        if initial_sent {
+            toplevel.send_configure();
+        }
     }
 }
 
@@ -661,5 +833,6 @@ pub fn make_move_grab(
         initial_window_location,
         drag_started: false,
         pending_unsnap: false,
+        from_titlebar: true,
     }
 }

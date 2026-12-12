@@ -103,6 +103,9 @@ enum ThemeAction {
         /// Also write GTK/Qt/gsettings configs in $XDG_CONFIG_HOME (default writes ~/.config/vexel/generated)
         #[arg(long, default_value_t = false)]
         host: bool,
+        /// Optional Light/Dark override ("auto", "dark", or "light"; defaults to ~/.config/vexel/vexel.kdl)
+        #[arg(long)]
+        scheme: Option<String>,
     },
 }
 
@@ -282,7 +285,7 @@ fn main() {
             return;
         }
         Command::Theme {
-            action: ThemeAction::Sync { host },
+            action: ThemeAction::Sync { host, scheme },
         } => {
             let theme = match send_request(IpcMethod::GetTheme) {
                 Ok(resp) => match resp.result.and_then(|v| serde_json::from_value::<vexel_protocol::Theme>(v).ok()) {
@@ -297,12 +300,24 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            match vexel_protocol::sync_theme_to_system(&theme, host) {
+            let pref = if let Some(raw) = scheme {
+                vexel_protocol::ColorSchemePreference::from_kdl_str(&raw)
+            } else {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| std::path::PathBuf::from(h).join(".config/vexel/vexel.kdl"))
+                    .and_then(|p| vexel_protocol::VexelConfig::from_file(p).ok())
+                    .map(|c| c.color_scheme)
+                    .unwrap_or_default()
+            };
+            match vexel_protocol::sync_theme_with_scheme(&theme, pref, host) {
                 Ok(report) => {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "theme": report.theme_id,
+                            "color_scheme": report.scheme_preference.as_str(),
+                            "appearance": report.appearance,
                             "host_applied": report.host_applied,
                             "portal_synced": report.portal_synced,
                             "written_files": report.written_files,

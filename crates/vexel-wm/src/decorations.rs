@@ -13,7 +13,7 @@ use smithay::{
             Bind, ExportMem, Offscreen,
         },
     },
-    desktop::Window,
+    desktop::{Window, WindowSurfaceType},
     output::Output,
     render_elements,
     utils::{Logical, Point, Rectangle, Scale, Size, Transform},
@@ -132,14 +132,23 @@ pub fn hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<HitResul
             continue;
         }
         let ssd = state.window_has_ssd(window);
+        let render_loc = loc - geo.loc;
 
         if ssd {
+            if window
+                .surface_under(pos - render_loc.to_f64(), WindowSurfaceType::POPUP)
+                .is_some()
+            {
+                return Some(HitResult::Client(window.clone()));
+            }
             let layout = compute_titlebar_layout(loc, geo.size, &state.theme);
+            let is_maximized = state.window_snap(window) == Some(SnapZone::Maximize);
+            let margin = if is_maximized { 0 } else { resize_margin };
             let expanded = Rectangle::new(
-                (layout.outer.loc.x - resize_margin, layout.outer.loc.y - resize_margin).into(),
+                (layout.outer.loc.x - margin, layout.outer.loc.y - margin).into(),
                 (
-                    layout.outer.size.w + resize_margin * 2,
-                    layout.outer.size.h + resize_margin * 2,
+                    layout.outer.size.w + margin * 2,
+                    layout.outer.size.h + margin * 2,
                 )
                     .into(),
             );
@@ -148,7 +157,22 @@ pub fn hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<HitResul
                 continue;
             }
 
-            if layout.close_btn.contains(pt) {
+            // Fitts's Law: on maximized windows extend close button hit box to the top-right corner
+            let close_hit = if is_maximized {
+                Rectangle::new(
+                    (layout.close_btn.loc.x, layout.titlebar.loc.y).into(),
+                    (
+                        (layout.titlebar.loc.x + layout.titlebar.size.w - layout.close_btn.loc.x)
+                            .max(layout.close_btn.size.w),
+                        layout.titlebar.size.h,
+                    )
+                        .into(),
+                )
+            } else {
+                layout.close_btn
+            };
+
+            if close_hit.contains(pt) {
                 return Some(HitResult::CloseButton(window.clone()));
             }
             if layout.max_btn.contains(pt) {
@@ -158,16 +182,18 @@ pub fn hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<HitResul
                 return Some(HitResult::MinimizeButton(window.clone()));
             }
 
-            let left = px <= layout.outer.loc.x + resize_margin;
-            let right = px >= layout.outer.loc.x + layout.outer.size.w - resize_margin;
-            let top = py <= layout.outer.loc.y + resize_margin;
-            let bottom = py >= layout.outer.loc.y + layout.outer.size.h - resize_margin;
-            let edges = ResizeEdges { top, bottom, left, right };
-            if edges.any() {
-                return Some(HitResult::Resize {
-                    window: window.clone(),
-                    edges,
-                });
+            if !is_maximized {
+                let left = px <= layout.outer.loc.x + resize_margin;
+                let right = px >= layout.outer.loc.x + layout.outer.size.w - resize_margin;
+                let top = py <= layout.outer.loc.y + resize_margin;
+                let bottom = py >= layout.outer.loc.y + layout.outer.size.h - resize_margin;
+                let edges = ResizeEdges { top, bottom, left, right };
+                if edges.any() {
+                    return Some(HitResult::Resize {
+                        window: window.clone(),
+                        edges,
+                    });
+                }
             }
 
             if layout.titlebar.contains(pt) {
@@ -179,6 +205,15 @@ pub fn hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<HitResul
                 return Some(HitResult::Client(window.clone()));
             }
         } else {
+            // CSD windows (GTK3/GTK4/Firefox/Chromium) may have outer resize margins inside their
+            // wl_surface input region and popups outside `geo` — test the surface tree at
+            // `render_loc = loc - geo.loc` first so resize borders & popups route to the client.
+            if window
+                .surface_under(pos - render_loc.to_f64(), WindowSurfaceType::ALL)
+                .is_some()
+            {
+                return Some(HitResult::Client(window.clone()));
+            }
             let client_rect = Rectangle::new(loc, geo.size);
             if client_rect.contains(pt) {
                 return Some(HitResult::Client(window.clone()));
@@ -253,76 +288,95 @@ pub fn push_wallpaper(
 ) {
     let w = logical_size.w.max(1);
     let h = logical_size.h.max(1);
-    let wp_path = state.config.wallpaper.clone().unwrap_or_default();
-    let key = WallpaperCacheKey {
-        width: w,
-        height: h,
-        theme_id: state.theme.meta.id.clone(),
-        wallpaper_path: wp_path.clone(),
-    };
+    let wp_path_str = state.config.wallpaper.as_deref().unwrap_or("");
+    let theme_id_str = state.theme.meta.id.as_str();
+    let need_blur = state.theme.effects.blur_radius > 0;
 
-    if !state.wallpaper_cache.contains_key(&key) {
-        // Keep cache bounded (e.g. after theme switches or window resizes)
-        if state.wallpaper_cache.len() > 6 {
-            state.wallpaper_cache.clear();
-        }
-        let fb_bg = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(14, 17, 23, 255));
-        let fb_acc = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
-        let custom_canvas = if !wp_path.is_empty() {
-            load_custom_wallpaper_canvas(&wp_path, w as u32, h as u32)
-        } else {
-            None
-        };
-        let canvas = custom_canvas.or_else(|| {
-            render_theme_wallpaper(
-                w as u32,
-                h as u32,
-                &state.theme.meta.id,
-                fb_bg,
-                fb_acc,
-                1.0,
-            )
+    // Allocation-free fast path on cache hit (wallpaper_cache holds <= 6 entries)
+    let has_wp = state.wallpaper_cache.keys().any(|k| {
+        k.width == w && k.height == h && k.theme_id == theme_id_str && k.wallpaper_path == wp_path_str
+    });
+    let has_blur = !need_blur
+        || state.blurred_wallpaper_cache.keys().any(|k| {
+            k.width == w
+                && k.height == h
+                && k.theme_id == theme_id_str
+                && k.wallpaper_path == wp_path_str
         });
-        if let Some(canvas) = canvas {
-            if state.theme.effects.blur_radius > 0 {
-                if state.blurred_wallpaper_cache.len() > 6 {
-                    state.blurred_wallpaper_cache.clear();
-                }
-                if let Some(blurred) = canvas.blur_downsampled(state.theme.effects.blur_radius) {
-                    state.blurred_wallpaper_cache.insert(key.clone(), blurred);
-                }
-            }
-            let mem = MemoryRenderBuffer::from_slice(
-                canvas.as_rgba_bytes(),
-                Fourcc::Xbgr8888,
-                (w, h),
-                1,
-                Transform::Normal,
-                Some(vec![Rectangle::from_size((w, h).into())]),
-            );
-            state.wallpaper_cache.insert(key.clone(), mem);
-        }
-    } else if state.theme.effects.blur_radius > 0
-        && !state.blurred_wallpaper_cache.contains_key(&key)
-    {
-        // Theme switched to Frosted Fluent while wallpaper_cache already had an entry
-        let fb_bg = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(14, 17, 23, 255));
-        let fb_acc = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
-        let custom_canvas = if !wp_path.is_empty() {
-            load_custom_wallpaper_canvas(&wp_path, w as u32, h as u32)
-        } else {
-            None
+
+    if !has_wp || !has_blur {
+        let wp_path = wp_path_str.to_string();
+        let key = WallpaperCacheKey {
+            width: w,
+            height: h,
+            theme_id: theme_id_str.to_string(),
+            wallpaper_path: wp_path.clone(),
         };
-        if let Some(canvas) = custom_canvas.or_else(|| {
-            render_theme_wallpaper(w as u32, h as u32, &state.theme.meta.id, fb_bg, fb_acc, 1.0)
-        }) {
-            if let Some(blurred) = canvas.blur_downsampled(state.theme.effects.blur_radius) {
-                state.blurred_wallpaper_cache.insert(key.clone(), blurred);
+        if !has_wp {
+            // Keep cache bounded (e.g. after theme switches or window resizes)
+            if state.wallpaper_cache.len() > 6 {
+                state.wallpaper_cache.clear();
+            }
+            let fb_bg = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(14, 17, 23, 255));
+            let fb_acc =
+                Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+            let custom_canvas = if !wp_path.is_empty() {
+                load_custom_wallpaper_canvas(&wp_path, w as u32, h as u32)
+            } else {
+                None
+            };
+            let canvas = custom_canvas.or_else(|| {
+                render_theme_wallpaper(
+                    w as u32,
+                    h as u32,
+                    &state.theme.meta.id,
+                    fb_bg,
+                    fb_acc,
+                    1.0,
+                )
+            });
+            if let Some(canvas) = canvas {
+                if need_blur {
+                    if state.blurred_wallpaper_cache.len() > 6 {
+                        state.blurred_wallpaper_cache.clear();
+                    }
+                    if let Some(blurred) = canvas.blur_downsampled(state.theme.effects.blur_radius) {
+                        state.blurred_wallpaper_cache.insert(key.clone(), blurred);
+                    }
+                }
+                let mem = MemoryRenderBuffer::from_slice(
+                    canvas.as_rgba_bytes(),
+                    Fourcc::Xbgr8888,
+                    (w, h),
+                    1,
+                    Transform::Normal,
+                    Some(vec![Rectangle::from_size((w, h).into())]),
+                );
+                state.wallpaper_cache.insert(key, mem);
+            }
+        } else if !has_blur {
+            // Theme switched to Frosted Fluent while wallpaper_cache already had an entry
+            let fb_bg = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(14, 17, 23, 255));
+            let fb_acc =
+                Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+            let custom_canvas = if !wp_path.is_empty() {
+                load_custom_wallpaper_canvas(&wp_path, w as u32, h as u32)
+            } else {
+                None
+            };
+            if let Some(canvas) = custom_canvas.or_else(|| {
+                render_theme_wallpaper(w as u32, h as u32, &state.theme.meta.id, fb_bg, fb_acc, 1.0)
+            }) {
+                if let Some(blurred) = canvas.blur_downsampled(state.theme.effects.blur_radius) {
+                    state.blurred_wallpaper_cache.insert(key, blurred);
+                }
             }
         }
     }
 
-    if let Some(buf) = state.wallpaper_cache.get(&key) {
+    if let Some((_, buf)) = state.wallpaper_cache.iter().find(|(k, _)| {
+        k.width == w && k.height == h && k.theme_id == theme_id_str && k.wallpaper_path == wp_path_str
+    }) {
         if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             loc.to_f64().to_physical(scale),
@@ -416,43 +470,31 @@ pub fn push_window_chrome(
     let win_key = VexelState::window_key(window);
 
     if !state.window_has_ssd(window) {
-        let r = Rectangle::new(local_client_loc, geo.size);
-        if let Some(key) = win_key {
-            let chrome = state.chrome_cache.entry(key).or_default();
-            push_border_frame(out, &mut chrome.borders, r, bw, border_col, scale);
-            if !snapped {
-                push_window_shadow(
-                    out,
-                    &mut chrome.shadows,
-                    r,
-                    is_focused,
-                    is_light,
-                    shadow_strength,
-                    scale,
-                );
+        // CSD windows (GTK4/libadwaita, Chromium, Firefox) render their own rounded corners
+        // and drop shadows — only draw a crisp subtle active focus border, skip double WM shadows.
+        if is_focused && !snapped {
+            let r = Rectangle::new(local_client_loc, geo.size);
+            if let Some(key) = win_key {
+                let chrome = state.chrome_cache.entry(key).or_default();
+                push_border_frame(out, &mut chrome.borders, r, bw, border_col, scale);
             }
         }
         return;
     }
 
     let layout = compute_titlebar_layout(local_client_loc, geo.size, &state.theme);
-    let ptr = Point::from((
-        local_pointer.x.round() as i32,
-        local_pointer.y.round() as i32,
-    ));
+    let _ = local_pointer;
+    let is_maximized = state.window_snap(window) == Some(SnapZone::Maximize);
 
-    let hover_btn: u8 = if layout.close_btn.contains(ptr) {
-        3
-    } else if layout.max_btn.contains(ptr) {
-        2
-    } else if layout.min_btn.contains(ptr) {
-        1
-    } else {
-        0
+    let hover_btn: u8 = match (&win_key, &state.hovered_titlebar_btn) {
+        (Some(wk), Some((hk, TitlebarBtn::Close))) if wk == hk => 3,
+        (Some(wk), Some((hk, TitlebarBtn::Maximize))) if wk == hk => 2,
+        (Some(wk), Some((hk, TitlebarBtn::Minimize))) if wk == hk => 1,
+        _ => 0,
     };
 
     // 1. Full cached 2x HiDPI Mockup titlebar (rounded top corners, Fluent glass, app badge, title, buttons!)
-    if let Some(win_key) = win_key {
+    if let Some(ref win_key) = win_key {
         let (raw_title, app_id) = VexelState::window_title_and_app_id(window);
         let display_title = if !raw_title.is_empty() {
             raw_title.clone()
@@ -468,7 +510,7 @@ pub fn push_window_chrome(
         let buf_w = (tb_w * BUF_SCALE) as u32;
         let buf_h = (tb_h * BUF_SCALE) as u32;
 
-        let pressed_btn: u8 = match state.pressed_titlebar_btn {
+        let pressed_btn: u8 = match state.pressed_titlebar_btn.as_ref() {
             Some((pk, TitlebarBtn::Minimize)) if pk == win_key && hover_btn == 1 => 1,
             Some((pk, TitlebarBtn::Maximize)) if pk == win_key && hover_btn == 2 => 2,
             Some((pk, TitlebarBtn::Close)) if pk == win_key && hover_btn == 3 => 3,
@@ -476,7 +518,7 @@ pub fn push_window_chrome(
         };
 
         let blur_pos_q = if is_fluent {
-            (layout.titlebar.loc.x / 16, layout.titlebar.loc.y / 16)
+            (layout.titlebar.loc.x / 32, layout.titlebar.loc.y / 32)
         } else {
             (0, 0)
         };
@@ -488,6 +530,7 @@ pub fn push_window_chrome(
             height: tb_h,
             focused: is_focused,
             snapped,
+            maximized: is_maximized,
             hover_btn,
             pressed_btn,
             theme_id: state.theme.meta.id.clone(),
@@ -497,7 +540,7 @@ pub fn push_window_chrome(
 
         let needs_rebuild = state
             .title_cache
-            .get(&win_key)
+            .get(win_key)
             .map(|c| c.key != cache_key)
             .unwrap_or(true);
 
@@ -668,14 +711,32 @@ pub fn push_window_chrome(
                             canvas.fill_rect_fast(cx - lw / 2, cy + (2.0 * s) as i32, lw, t, fg);
                         }
                         2 => {
-                            // Maximize crisp hollow square
-                            let sz = (9.5 * s).round() as i32;
-                            let x0 = cx - sz / 2;
-                            let y0 = cy - sz / 2;
-                            canvas.fill_rect_fast(x0, y0, sz, t, fg);
-                            canvas.fill_rect_fast(x0, y0 + sz - t, sz, t, fg);
-                            canvas.fill_rect_fast(x0, y0, t, sz, fg);
-                            canvas.fill_rect_fast(x0 + sz - t, y0, t, sz, fg);
+                            if is_maximized {
+                                // Restore crisp double-square icon
+                                let sz = (8.0 * s).round() as i32;
+                                let off = (2.5 * s).round().max(2.0) as i32;
+                                // Back (upper-right) square partial L-frame
+                                let bx0 = cx - sz / 2 + off / 2;
+                                let by0 = cy - sz / 2 - off / 2;
+                                canvas.fill_rect_fast(bx0, by0, sz, t, fg);
+                                canvas.fill_rect_fast(bx0 + sz - t, by0, t, sz, fg);
+                                // Front (lower-left) hollow square
+                                let fx0 = cx - sz / 2 - off / 2;
+                                let fy0 = cy - sz / 2 + off / 2;
+                                canvas.fill_rect_fast(fx0, fy0, sz, t, fg);
+                                canvas.fill_rect_fast(fx0, fy0 + sz - t, sz, t, fg);
+                                canvas.fill_rect_fast(fx0, fy0, t, sz, fg);
+                                canvas.fill_rect_fast(fx0 + sz - t, fy0, t, sz, fg);
+                            } else {
+                                // Maximize crisp hollow square
+                                let sz = (9.5 * s).round() as i32;
+                                let x0 = cx - sz / 2;
+                                let y0 = cy - sz / 2;
+                                canvas.fill_rect_fast(x0, y0, sz, t, fg);
+                                canvas.fill_rect_fast(x0, y0 + sz - t, sz, t, fg);
+                                canvas.fill_rect_fast(x0, y0, t, sz, fg);
+                                canvas.fill_rect_fast(x0 + sz - t, y0, t, sz, fg);
+                            }
                         }
                         3 => {
                             // Close crisp X
@@ -701,7 +762,7 @@ pub fn push_window_chrome(
                     None,
                 );
                 state.title_cache.insert(
-                    win_key,
+                    win_key.clone(),
                     TitlebarTextCache {
                         key: cache_key,
                         buffer: mem_buf,
@@ -710,7 +771,7 @@ pub fn push_window_chrome(
             }
         }
 
-        if let Some(cached) = state.title_cache.get(&win_key) {
+        if let Some(cached) = state.title_cache.get(win_key) {
             if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 layout.titlebar.loc.to_f64().to_physical(scale),
@@ -947,7 +1008,17 @@ pub fn push_alt_tab_overlay(
             state
                 .blurred_wallpaper_cache
                 .iter()
-                .find(|(k, _)| k.theme_id == state.theme.meta.id)
+                .find(|(k, _)| {
+                    k.theme_id == state.theme.meta.id
+                        && k.width == out_geo.size.w
+                        && k.height == out_geo.size.h
+                })
+                .or_else(|| {
+                    state
+                        .blurred_wallpaper_cache
+                        .iter()
+                        .find(|(k, _)| k.theme_id == state.theme.meta.id)
+                })
                 .map(|(k, c)| ((k.width.max(1) as f32, k.height.max(1) as f32), c))
         } else {
             None
@@ -970,13 +1041,18 @@ pub fn push_alt_tab_overlay(
         }
         canvas.stroke_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, (1.5 * s).max(2.0), c_border);
 
-        // Header: full selected window title
+        // Header: full selected window title (+ pagination counter if > 6 windows)
         let sel_entry = &at.entries[at.selected.min(at.entries.len() - 1)];
+        let header_title = if at.entries.len() > max_cards {
+            format!("{}  ({}/{})", sel_entry.title, at.selected + 1, at.entries.len())
+        } else {
+            sel_entry.title.clone()
+        };
         let pad = pad_log as f32 * s;
         let hdr_h = header_log as f32 * s;
-        state.text_engine.draw_text(
+        state.text_engine.draw_text_ellipsized(
             &mut canvas,
-            &sel_entry.title,
+            &header_title,
             pad as i32,
             (pad * 0.5) as i32,
             (buf_w as f32 - pad * 2.0) as i32,
@@ -1137,14 +1213,28 @@ pub fn push_alt_tab_overlay(
                 },
             );
 
+            let min_lbl = vexel_i18n::t("ux.alttab_minimized");
+            let desk_tag = if entry.desktop != state.active_desktop {
+                format!("D{}", entry.desktop)
+            } else {
+                String::new()
+            };
             let sub = if entry.minimized {
-                "Minimiert".to_string()
+                if desk_tag.is_empty() {
+                    min_lbl
+                } else {
+                    format!("{min_lbl} · {desk_tag}")
+                }
+            } else if !desk_tag.is_empty() && state.outputs.len() > 1 && !entry.output.is_empty() {
+                format!("{} · {} · {}", entry.app_id, entry.output, desk_tag)
+            } else if !desk_tag.is_empty() {
+                format!("{} · {}", entry.app_id, desk_tag)
             } else if state.outputs.len() > 1 && !entry.output.is_empty() {
                 format!("{} · {}", entry.app_id, entry.output)
             } else {
                 entry.app_id.clone()
             };
-            state.text_engine.draw_text(
+            state.text_engine.draw_text_ellipsized(
                 &mut canvas,
                 &sub,
                 (cx + 6.0 * s) as i32,
@@ -1162,15 +1252,11 @@ pub fn push_alt_tab_overlay(
             );
         }
 
-        // Footer shortcut hints
-        let hint = if at.hold_logo {
-            "Tab Weiter · Shift+Tab Zurück · Super loslassen = Fokus · Esc Abbruch"
-        } else {
-            "Tab Weiter · Shift+Tab Zurück · Alt loslassen = Fokus · Esc Abbruch"
-        };
-        state.text_engine.draw_text(
+        // Footer shortcut hints (localized)
+        let hint = vexel_i18n::t("ux.alttab_hint");
+        state.text_engine.draw_text_ellipsized(
             &mut canvas,
-            hint,
+            &hint,
             pad as i32,
             (buf_h as f32 - footer_log as f32 * s - 4.0 * s) as i32,
             (buf_w as f32 - pad * 2.0) as i32,
@@ -1235,6 +1321,65 @@ pub fn push_alt_tab_overlay(
     }
 }
 
+/// Hit-tests the centered Alt+Tab overlay for mouse hover & click selection.
+/// Returns `None` if pointer is outside the panel, `Some(Some(entry_idx))` if over a card,
+/// or `Some(None)` if inside the panel chrome between cards.
+pub fn alt_tab_hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<Option<usize>> {
+    let at = state.alt_tab.as_ref()?;
+    if at.entries.is_empty() {
+        return None;
+    }
+    let out = state.active_output()?;
+    let out_geo = state.output_geometry_or_default(Some(&out));
+
+    let max_cards = at.entries.len().min(6);
+    let card_w_log: i32 = 168;
+    let card_h_log: i32 = 128;
+    let gap_log: i32 = 10;
+    let pad_log: i32 = 16;
+    let header_log: i32 = 34;
+    let footer_log: i32 = 24;
+
+    let raw_w = pad_log * 2 + (max_cards as i32) * card_w_log + ((max_cards as i32) - 1) * gap_log;
+    let panel_w_log = raw_w.clamp(340, (out_geo.size.w - 48).max(340));
+    let panel_h_log = header_log + card_h_log + footer_log + pad_log * 2;
+
+    let panel_x = out_geo.loc.x + (out_geo.size.w - panel_w_log) / 2;
+    let panel_y = out_geo.loc.y + (out_geo.size.h - panel_h_log) / 2;
+    let lx = pos.x - panel_x as f64;
+    let ly = pos.y - panel_y as f64;
+    if lx < 0.0 || ly < 0.0 || lx > panel_w_log as f64 || ly > panel_h_log as f64 {
+        return None;
+    }
+
+    let start = if at.entries.len() <= max_cards {
+        0
+    } else {
+        at.selected
+            .saturating_sub(max_cards / 2)
+            .min(at.entries.len() - max_cards)
+    };
+    let slice_len = max_cards;
+    let inner_w = (panel_w_log - pad_log * 2) as f64;
+    let gap = gap_log as f64;
+    let cw = ((inner_w - gap * (slice_len.saturating_sub(1)) as f64) / slice_len.max(1) as f64)
+        .min(card_w_log as f64);
+    let total_row_w = cw * slice_len as f64 + gap * slice_len.saturating_sub(1) as f64;
+    let row_x0 = (panel_w_log as f64 - total_row_w) * 0.5;
+    let row_y = pad_log as f64 * 0.5 + header_log as f64 + 4.0;
+    let ch = card_h_log as f64;
+
+    if ly >= row_y && ly <= row_y + ch {
+        for i in 0..slice_len {
+            let cx = row_x0 + i as f64 * (cw + gap);
+            if lx >= cx && lx <= cx + cw {
+                return Some(Some(start + i));
+            }
+        }
+    }
+    Some(None)
+}
+
 pub fn push_snap_preview_at(
     out: &mut Vec<VexelRenderElement>,
     state: &mut VexelState,
@@ -1287,24 +1432,37 @@ pub fn push_snap_divider(
     origin_offset: Point<i32, Logical>,
     scale: Scale<f64>,
 ) {
-    if state.snap_divider_hovered.as_deref() != Some(output.name().as_str()) {
-        return;
-    }
     let Some((div_x, area_y, area_h, _, _)) = state.snap_group_on_output(output) else {
         return;
     };
+    let hovered = state.snap_divider_hovered.as_deref() == Some(output.name().as_str());
     let accent = color_or(&state.theme.colors.accent, [0.3, 0.55, 0.96, 1.0]);
-    let rect = Rectangle::new(
-        (div_x - origin_offset.x - 2, area_y - origin_offset.y).into(),
-        (4, area_h.max(1)).into(),
-    );
-    push_solid_cached(
-        out,
-        &mut state.snap_divider_buf,
-        rect,
-        with_alpha(accent, 0.82),
-        scale,
-    );
+    if hovered {
+        let rect = Rectangle::new(
+            (div_x - origin_offset.x - 2, area_y - origin_offset.y).into(),
+            (4, area_h.max(1)).into(),
+        );
+        push_solid_cached(
+            out,
+            &mut state.snap_divider_buf,
+            rect,
+            with_alpha(accent, 0.85),
+            scale,
+        );
+    } else {
+        // Subtle resting grab-handle pill at vertical center so snap-group resizing is discoverable
+        let pill_h = 56.min(area_h.max(1));
+        let pill_y = area_y - origin_offset.y + (area_h - pill_h) / 2;
+        let rect = Rectangle::new((div_x - origin_offset.x - 2, pill_y).into(), (4, pill_h).into());
+        let muted = color_or(&state.theme.colors.border_active, accent);
+        push_solid_cached(
+            out,
+            &mut state.snap_divider_buf,
+            rect,
+            with_alpha(muted, 0.36),
+            scale,
+        );
+    }
 }
 
 pub fn push_monitor_seam(

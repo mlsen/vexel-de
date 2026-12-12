@@ -2,14 +2,28 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
+use std::time::Duration;
+
 use serde_json::Value;
-use vexel_protocol::ipc::default_socket_path;
+use vexel_protocol::ipc::{default_shell_socket_path, default_socket_path};
 use vexel_protocol::{IpcMethod, IpcRequest};
+
+/// Best-effort ping to `vexel-shell` so newly installed/removed `.desktop` entries and icons
+/// appear immediately in Start Menu, Quick Launcher, and Taskbar without needing a reload.
+fn notify_shell_apps_changed() {
+    let sock = default_shell_socket_path();
+    if let Ok(mut stream) = UnixStream::connect(sock) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+        let _ = writeln!(stream, "apps_changed");
+        let _ = stream.flush();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -84,13 +98,35 @@ pub struct InstalledProfilePkg {
     pub active: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NixOsConfigMode {
+    #[default]
+    NotNixOs,
+    LiveIso,
+    Flake,
+    Channels,
+    Unconfigured,
+}
+
+impl NixOsConfigMode {
+    pub fn can_update_system(self) -> bool {
+        matches!(self, Self::Flake | Self::Channels)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NixSystemInfo {
     pub nix_available: bool,
     pub nix_version: String,
     pub is_nixos: bool,
+    pub os_pretty_name: String,
+    pub config_mode: NixOsConfigMode,
+    pub flake_dir: String,
+    pub nixpkgs_ref: String,
+    pub flake_lock_date: String,
     pub generation_count: usize,
     pub current_generation: String,
+    pub can_rollback: bool,
     pub store_path_count: usize,
     pub profile_pkg_count: usize,
 }
@@ -105,6 +141,8 @@ pub enum WorkerCmd {
     RunOnce(String),
     UpgradeAll,
     GarbageCollect,
+    SystemUpdate { boot_only: bool },
+    SystemRollback,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +239,7 @@ impl StoreWorker {
                             ));
                             match res {
                                 Ok(()) => {
+                                    notify_shell_apps_changed();
                                     let _ = evt_tx.send(WorkerEvent::TaskFinished {
                                         ok: true,
                                         message: vexel_i18n::tf(
@@ -235,6 +274,7 @@ impl StoreWorker {
                             ));
                             match res {
                                 Ok(()) => {
+                                    notify_shell_apps_changed();
                                     let _ = evt_tx.send(WorkerEvent::TaskFinished {
                                         ok: true,
                                         message: vexel_i18n::tf(
@@ -283,7 +323,7 @@ impl StoreWorker {
                             let _ = evt_tx.send(WorkerEvent::TaskStarted(vexel_i18n::t(
                                 "store.status.upgrading",
                             )));
-                            let res = run_nix_streaming(&["profile", "upgrade", "--all"], &evt_tx);
+                            let res = run_nix_profile_upgrade_all(&evt_tx);
                             let list = query_profile_list();
                             let count = list.len();
                             let _ = evt_tx.send(WorkerEvent::InstalledLoaded(list));
@@ -292,6 +332,7 @@ impl StoreWorker {
                             ));
                             match res {
                                 Ok(()) => {
+                                    notify_shell_apps_changed();
                                     let _ = evt_tx.send(WorkerEvent::TaskFinished {
                                         ok: true,
                                         message: vexel_i18n::t("store.status.upgrade_ok"),
@@ -312,7 +353,8 @@ impl StoreWorker {
                             let _ = evt_tx.send(WorkerEvent::TaskStarted(vexel_i18n::t(
                                 "store.status.gc_running",
                             )));
-                            let res = run_nix_streaming(&["store", "gc"], &evt_tx);
+                            let sys_before = query_nix_system_info(0);
+                            let res = run_garbage_collect(&sys_before, &evt_tx);
                             let list = query_profile_list();
                             let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
                                 query_nix_system_info(list.len()),
@@ -322,6 +364,72 @@ impl StoreWorker {
                                     let _ = evt_tx.send(WorkerEvent::TaskFinished {
                                         ok: true,
                                         message: vexel_i18n::t("store.status.gc_ok"),
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
+                                        ok: false,
+                                        message: vexel_i18n::tf(
+                                            "store.status.action_err",
+                                            &[("error", &err)],
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        WorkerCmd::SystemUpdate { boot_only } => {
+                            let label = if boot_only {
+                                vexel_i18n::t("store.status.sys_updating_boot")
+                            } else {
+                                vexel_i18n::t("store.status.sys_updating_switch")
+                            };
+                            let _ = evt_tx.send(WorkerEvent::TaskStarted(label));
+                            let sys_before = query_nix_system_info(0);
+                            let res = run_nixos_system_update(&sys_before, boot_only, &evt_tx);
+                            let list = query_profile_list();
+                            let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
+                                query_nix_system_info(list.len()),
+                            ));
+                            match res {
+                                Ok(()) => {
+                                    notify_shell_apps_changed();
+                                    let msg = if boot_only {
+                                        vexel_i18n::t("store.status.sys_update_boot_ok")
+                                    } else {
+                                        vexel_i18n::t("store.status.sys_update_switch_ok")
+                                    };
+                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
+                                        ok: true,
+                                        message: msg,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
+                                        ok: false,
+                                        message: vexel_i18n::tf(
+                                            "store.status.action_err",
+                                            &[("error", &err)],
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        WorkerCmd::SystemRollback => {
+                            let _ = evt_tx.send(WorkerEvent::TaskStarted(vexel_i18n::t(
+                                "store.status.sys_rolling_back",
+                            )));
+                            let sys_before = query_nix_system_info(0);
+                            let res = run_nixos_system_rollback(&sys_before, &evt_tx);
+                            let list = query_profile_list();
+                            let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
+                                query_nix_system_info(list.len()),
+                            ));
+                            match res {
+                                Ok(()) => {
+                                    notify_shell_apps_changed();
+                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
+                                        ok: true,
+                                        message: vexel_i18n::t("store.status.sys_rollback_ok"),
                                     });
                                 }
                                 Err(err) => {
@@ -375,6 +483,62 @@ pub fn find_nix_binary() -> Option<String> {
     None
 }
 
+fn registry_json_defines_nixpkgs(raw: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let Some(flakes) = val.get("flakes").and_then(Value::as_array) else {
+        return false;
+    };
+    flakes.iter().any(|entry| {
+        let is_nixpkgs = entry
+            .get("from")
+            .and_then(|f| f.get("id"))
+            .and_then(Value::as_str)
+            == Some("nixpkgs");
+        if !is_nixpkgs {
+            return false;
+        }
+        let Some(to) = entry.get("to") else {
+            return false;
+        };
+        if to.get("type").and_then(Value::as_str) == Some("path") {
+            return to
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|p| Path::new(p).exists());
+        }
+        true
+    })
+}
+
+fn registry_file_defines_nixpkgs(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .is_some_and(|raw| registry_json_defines_nixpkgs(&raw))
+}
+
+fn has_local_nixpkgs_registry() -> bool {
+    if registry_file_defines_nixpkgs(Path::new("/etc/nix/registry.json")) {
+        return true;
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty()
+            && registry_file_defines_nixpkgs(&Path::new(&xdg).join("nix/registry.json"))
+        {
+            return true;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty()
+            && registry_file_defines_nixpkgs(&Path::new(&home).join(".config/nix/registry.json"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn nix_base_cmd() -> Result<Command, String> {
     let bin = find_nix_binary().ok_or_else(|| vexel_i18n::t("store.err.no_nix"))?;
     let mut cmd = Command::new(bin);
@@ -382,49 +546,376 @@ fn nix_base_cmd() -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn run_nix_streaming(args: &[&str], evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
+/// Builds a `nix` command for `nixpkgs` flake refs.
+/// When a local system/user registry already maps `nixpkgs` (standard on NixOS),
+/// disables the remote global `flake-registry.json` fetch so offline sessions and
+/// stale fetcher caches cannot fail with a missing store `flake-registry.json`.
+fn nix_nixpkgs_cmd() -> Result<Command, String> {
     let mut cmd = nix_base_cmd()?;
-    cmd.args(args)
+    if has_local_nixpkgs_registry() {
+        cmd.args(["--option", "flake-registry", ""]);
+    }
+    Ok(cmd)
+}
+
+fn is_missing_store_path_err(err: &str) -> bool {
+    err.contains("store path") && err.contains("does not exist")
+}
+
+fn is_unknown_subcommand_err(err: &str) -> bool {
+    err.contains("not a recognised flag")
+        || err.contains("is not a valid")
+        || err.contains("unknown")
+}
+
+fn is_repair_privilege_err(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("not a trusted user")
+        || low.contains("not privileged to repair")
+        || low.contains("cannot repair")
+        || low.contains("operation not permitted")
+}
+
+fn run_cmd_streaming_both(
+    mut cmd: Command,
+    evt_tx: &Sender<WorkerEvent>,
+) -> Result<(), String> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let mut last_err_line = String::new();
+    let mut last_line = String::new();
+    let mut last_error_line = String::new();
+
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        let tx = evt_tx.clone();
+        thread::spawn(move || {
+            let mut last = String::new();
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    last = trimmed.to_string();
+                    let _ = tx.send(WorkerEvent::TaskLog(trimmed.to_string()));
+                }
+            }
+            last
+        })
+    });
 
     if let Some(stderr) = child.stderr.take() {
         let reader = BufReader::new(stderr);
         for line in reader.lines().map_while(Result::ok) {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
-                last_err_line = trimmed.to_string();
+                if trimmed.starts_with("error:") || trimmed.starts_with("Error:") {
+                    last_error_line = trimmed.to_string();
+                }
+                last_line = trimmed.to_string();
                 let _ = evt_tx.send(WorkerEvent::TaskLog(trimmed.to_string()));
             }
         }
     }
 
+    let stdout_last = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if last_line.is_empty() {
+        last_line = stdout_last;
+    }
+
     let status = child.wait().map_err(|e| e.to_string())?;
+    let best_err = if !last_error_line.is_empty() {
+        last_error_line
+    } else {
+        last_line
+    };
     if status.success() {
         Ok(())
-    } else if !last_err_line.is_empty() {
-        Err(last_err_line)
+    } else if status.code() == Some(126) || status.code() == Some(127) {
+        Err(if best_err.is_empty() {
+            vexel_i18n::t("store.err.auth_cancelled")
+        } else {
+            best_err
+        })
+    } else if !best_err.is_empty() {
+        Err(best_err)
     } else {
         Err(format!("exit code {:?}", status.code()))
     }
 }
 
+fn run_nix_cmd_streaming(
+    mut cmd: Command,
+    args: &[&str],
+    evt_tx: &Sender<WorkerEvent>,
+) -> Result<(), String> {
+    cmd.args(args);
+    run_cmd_streaming_both(cmd, evt_tx)
+}
+
+fn find_pkexec_binary() -> Option<String> {
+    // Prefer NixOS SUID wrapper first so PolicyKit elevation works reliably on NixOS.
+    for candidate in ["/run/wrappers/bin/pkexec", "/usr/bin/pkexec"] {
+        if Path::new(candidate).is_file() {
+            return Some(candidate.to_string());
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            let cand = Path::new(dir).join("pkexec");
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_running_as_root() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .map(|euid| euid == "0")
+        })
+        .unwrap_or(false)
+}
+
+fn privileged_sh_cmd(script: &str, args: &[&str]) -> Result<Command, String> {
+    let mut cmd = if is_running_as_root() {
+        Command::new("sh")
+    } else {
+        let pkexec = find_pkexec_binary().ok_or_else(|| vexel_i18n::t("store.err.no_pkexec"))?;
+        let mut c = Command::new(pkexec);
+        c.arg("sh");
+        c
+    };
+    cmd.arg("-c").arg(script).arg("vexel-nixos-ops");
+    for a in args {
+        cmd.arg(a);
+    }
+    Ok(cmd)
+}
+
+fn is_dir_writable_by_user(dir: &Path) -> bool {
+    let probe = dir.join(".vexel-write-probe");
+    if fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok()
+    {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn run_nixos_system_update(
+    info: &NixSystemInfo,
+    boot_only: bool,
+    evt_tx: &Sender<WorkerEvent>,
+) -> Result<(), String> {
+    if !info.is_nixos {
+        return Err(vexel_i18n::t("store.err.not_nixos"));
+    }
+    match info.config_mode {
+        NixOsConfigMode::LiveIso => Err(vexel_i18n::t("store.err.live_iso")),
+        NixOsConfigMode::NotNixOs | NixOsConfigMode::Unconfigured => {
+            Err(vexel_i18n::t("store.err.no_nixos_config"))
+        }
+        NixOsConfigMode::Flake => {
+            let flake_dir = info.flake_dir.as_str();
+            let mode = if boot_only { "boot" } else { "switch" };
+            let user_writable = is_dir_writable_by_user(Path::new(flake_dir));
+
+            if user_writable {
+                let _ = evt_tx.send(WorkerEvent::TaskLog(format!(
+                    "==> nix flake update ({flake_dir})"
+                )));
+                let mut upd = nix_base_cmd()?;
+                upd.current_dir(flake_dir).args(["flake", "update"]);
+                run_cmd_streaming_both(upd, evt_tx)?;
+            }
+
+            let script = if user_writable {
+                r#"set -eu
+export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
+FLAKE_DIR="$1"
+MODE="$2"
+OLD_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
+echo "==> nixos-rebuild $MODE --flake $FLAKE_DIR"
+nixos-rebuild "$MODE" --flake "$FLAKE_DIR"
+NEW_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
+if [ -n "$OLD_SYS" ] && [ -n "$NEW_SYS" ] && [ "$OLD_SYS" != "$NEW_SYS" ]; then
+  echo "==> Package diff (nix store diff-closures):"
+  nix --extra-experimental-features 'nix-command flakes' store diff-closures "$OLD_SYS" "$NEW_SYS" || true
+elif [ -n "$OLD_SYS" ] && [ "$OLD_SYS" = "$NEW_SYS" ]; then
+  echo "==> System is already up to date (no package changes)."
+fi"#
+            } else {
+                r#"set -eu
+export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
+FLAKE_DIR="$1"
+MODE="$2"
+OLD_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
+echo "==> nix flake update ($FLAKE_DIR)"
+(cd "$FLAKE_DIR" && nix --extra-experimental-features 'nix-command flakes' flake update)
+echo "==> nixos-rebuild $MODE --flake $FLAKE_DIR"
+nixos-rebuild "$MODE" --flake "$FLAKE_DIR"
+NEW_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
+if [ -n "$OLD_SYS" ] && [ -n "$NEW_SYS" ] && [ "$OLD_SYS" != "$NEW_SYS" ]; then
+  echo "==> Package diff (nix store diff-closures):"
+  nix --extra-experimental-features 'nix-command flakes' store diff-closures "$OLD_SYS" "$NEW_SYS" || true
+elif [ -n "$OLD_SYS" ] && [ "$OLD_SYS" = "$NEW_SYS" ]; then
+  echo "==> System is already up to date (no package changes)."
+fi"#
+            };
+
+            let cmd = privileged_sh_cmd(script, &[flake_dir, mode])?;
+            run_cmd_streaming_both(cmd, evt_tx)
+        }
+        NixOsConfigMode::Channels => {
+            let mode = if boot_only { "boot" } else { "switch" };
+            let script = r#"set -eu
+export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
+MODE="$1"
+OLD_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
+echo "==> nix-channel --update"
+nix-channel --update
+echo "==> nixos-rebuild $MODE"
+nixos-rebuild "$MODE"
+NEW_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
+if [ -n "$OLD_SYS" ] && [ -n "$NEW_SYS" ] && [ "$OLD_SYS" != "$NEW_SYS" ]; then
+  echo "==> Package diff (nix store diff-closures):"
+  nix --extra-experimental-features 'nix-command flakes' store diff-closures "$OLD_SYS" "$NEW_SYS" || true
+elif [ -n "$OLD_SYS" ] && [ "$OLD_SYS" = "$NEW_SYS" ]; then
+  echo "==> System is already up to date (no package changes)."
+fi"#;
+            let cmd = privileged_sh_cmd(script, &[mode])?;
+            run_cmd_streaming_both(cmd, evt_tx)
+        }
+    }
+}
+
+fn run_nixos_system_rollback(
+    info: &NixSystemInfo,
+    evt_tx: &Sender<WorkerEvent>,
+) -> Result<(), String> {
+    if !info.is_nixos {
+        return Err(vexel_i18n::t("store.err.not_nixos"));
+    }
+    if info.config_mode == NixOsConfigMode::LiveIso {
+        return Err(vexel_i18n::t("store.err.live_iso"));
+    }
+    if !info.can_rollback {
+        return Err(vexel_i18n::t("store.err.no_rollback_gen"));
+    }
+    let script = r#"set -eu
+export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
+OLD_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
+echo "==> nixos-rebuild switch --rollback"
+nixos-rebuild switch --rollback
+NEW_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
+if [ -n "$OLD_SYS" ] && [ -n "$NEW_SYS" ] && [ "$OLD_SYS" != "$NEW_SYS" ]; then
+  echo "==> Package diff (nix store diff-closures):"
+  nix --extra-experimental-features 'nix-command flakes' store diff-closures "$OLD_SYS" "$NEW_SYS" || true
+fi"#;
+    let cmd = privileged_sh_cmd(script, &[])?;
+    run_cmd_streaming_both(cmd, evt_tx)
+}
+
+fn run_garbage_collect(
+    info: &NixSystemInfo,
+    evt_tx: &Sender<WorkerEvent>,
+) -> Result<(), String> {
+    if info.config_mode.can_update_system() {
+        let script = r#"set -eu
+export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
+echo "==> nix-collect-garbage --delete-older-than 14d"
+nix-collect-garbage --delete-older-than 14d
+echo "==> nix store gc"
+nix --extra-experimental-features 'nix-command flakes' store gc"#;
+        let cmd = privileged_sh_cmd(script, &[])?;
+        run_cmd_streaming_both(cmd, evt_tx)
+    } else {
+        run_nix_streaming(&["store", "gc"], evt_tx)
+    }
+}
+
+fn run_nix_streaming(args: &[&str], evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
+    run_nix_cmd_streaming(nix_base_cmd()?, args, evt_tx)
+}
+
+/// Runs a `nixpkgs` flake command and automatically recovers from stale Nix DB / eval-cache
+/// entries (e.g. `error: store path '/nix/store/...-source.drv' does not exist`) by retrying
+/// with `--option eval-cache false` and `--repair` so Nix rewrites missing `.drv`/store files.
+fn run_nix_nixpkgs_with_repair(
+    args: &[&str],
+    evt_tx: &Sender<WorkerEvent>,
+) -> Result<(), String> {
+    match run_nix_cmd_streaming(nix_nixpkgs_cmd()?, args, evt_tx) {
+        Ok(()) => Ok(()),
+        Err(err) if is_missing_store_path_err(&err) => {
+            let _ = evt_tx.send(WorkerEvent::TaskLog(
+                "Missing store path detected in Nix DB/cache — retrying with --repair (bypassing eval cache)..."
+                    .to_string(),
+            ));
+            let mut repair_cmd = nix_nixpkgs_cmd()?;
+            repair_cmd.args(["--option", "eval-cache", "false"]);
+            let mut repair_args: Vec<&str> = args.to_vec();
+            repair_args.push("--repair");
+            match run_nix_cmd_streaming(repair_cmd, &repair_args, evt_tx) {
+                Ok(()) => Ok(()),
+                Err(repair_err) if is_repair_privilege_err(&repair_err) => {
+                    let _ = evt_tx.send(WorkerEvent::TaskLog(
+                        "Nix --repair requires trusted-user privileges — retrying with --refresh..."
+                            .to_string(),
+                    ));
+                    let mut fallback_cmd = nix_nixpkgs_cmd()?;
+                    fallback_cmd.args(["--option", "eval-cache", "false"]);
+                    let mut fallback_args: Vec<&str> = args.to_vec();
+                    fallback_args.push("--refresh");
+                    run_nix_cmd_streaming(fallback_cmd, &fallback_args, evt_tx)
+                }
+                Err(repair_err) => Err(repair_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn run_nix_profile_add(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
     let flake_ref = format!("nixpkgs#{attr}");
-    match run_nix_streaming(&["profile", "add", &flake_ref], evt_tx) {
+    match run_nix_nixpkgs_with_repair(&["profile", "add", &flake_ref], evt_tx) {
         Ok(()) => Ok(()),
-        Err(err) if err.contains("not a recognised flag") || err.contains("is not a valid") || err.contains("unknown") => {
-            run_nix_streaming(&["profile", "install", &flake_ref], evt_tx)
+        Err(err) if is_unknown_subcommand_err(&err) => {
+            run_nix_nixpkgs_with_repair(&["profile", "install", &flake_ref], evt_tx)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn run_nix_profile_upgrade_all(evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
+    match run_nix_streaming(&["profile", "upgrade", "--all"], evt_tx) {
+        Ok(()) => Ok(()),
+        Err(err) if err.contains("flake-registry.json") && has_local_nixpkgs_registry() => {
+            run_nix_nixpkgs_with_repair(&["profile", "upgrade", "--all"], evt_tx)
+        }
+        Err(err) if is_missing_store_path_err(&err) => {
+            run_nix_nixpkgs_with_repair(&["profile", "upgrade", "--all"], evt_tx)
         }
         Err(err) => Err(err),
     }
 }
 
 fn spawn_nix_run(flake_ref: &str) -> Result<(), String> {
-    let mut cmd = nix_base_cmd()?;
+    let mut cmd = nix_nixpkgs_cmd()?;
     cmd.args(["run", flake_ref])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -551,6 +1042,9 @@ pub fn parse_nix_search_json(raw: &str, query: &str) -> Result<Vec<PackageEntry>
     let mut scored: Vec<(i32, PackageEntry)> = Vec::new();
 
     for (key, meta) in obj {
+        if !meta.is_object() {
+            continue;
+        }
         let attr = normalize_nixpkgs_attr(key);
         let pname = meta
             .get("pname")
@@ -600,25 +1094,248 @@ pub fn parse_nix_search_json(raw: &str, query: &str) -> Result<Vec<PackageEntry>
     Ok(scored.into_iter().take(60).map(|(_, p)| p).collect())
 }
 
-fn search_nixpkgs(query: &str) -> Result<Vec<PackageEntry>, String> {
-    if query.trim().is_empty() {
-        return Ok(curated_catalog());
+fn current_nix_system() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "aarch64-linux",
+        "riscv64" => "riscv64-linux",
+        "x86" => "i686-linux",
+        _ => "x86_64-linux",
     }
-    let mut cmd = nix_base_cmd()?;
-    let out = cmd
-        .args(["search", "nixpkgs", query, "--json"])
-        .output()
-        .map_err(|e| e.to_string())?;
+}
+
+fn nix_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '$' if chars.peek() == Some(&'{') => {
+                out.push_str("\\${");
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn parse_meminfo_available_mib(raw: &str) -> u64 {
+    let mut mem_avail_kib = 0u64;
+    let mut swap_free_kib = 0u64;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(val) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                mem_avail_kib = val;
+            }
+        } else if let Some(rest) = line.strip_prefix("SwapFree:") {
+            if let Some(val) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                swap_free_kib = val;
+            }
+        }
+    }
+    (mem_avail_kib.saturating_add(swap_free_kib)) / 1024
+}
+
+fn has_enough_mem_for_full_nix_search() -> bool {
+    // Full `nix search nixpkgs` evaluates all ~114k derivations (~4.5 GiB peak RSS on cold cache).
+    // Only invoke it when the system has >= 6 GiB of available RAM + swap so 4 GiB VMs never OOM.
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .map(|raw| parse_meminfo_available_mib(&raw) >= 6144)
+        .unwrap_or(false)
+}
+
+/// Builds a lightweight Nix `--apply` expression that searches top-level `legacyPackages`
+/// attribute names plus common desktop package sets (`kdePackages`, `xfce`, `mate`, `lxqt`, and
+/// any explicit `<set>.*` prefix in the query) without forcing all 114k derivations into RAM.
+/// Peak RSS stays around ~120 MiB and latency around ~0.2s (vs ~4.5 GiB / ~18s for `nix search`).
+fn build_fast_eval_search_expr(query: &str) -> String {
+    let q_low = query.trim().to_ascii_lowercase();
+    let q_lit = nix_string_literal(&q_low);
+
+    let mut sub_sets: Vec<String> = vec![
+        "kdePackages".to_string(),
+        "xfce".to_string(),
+        "mate".to_string(),
+        "lxqt".to_string(),
+    ];
+    for tok in query.split_whitespace() {
+        if let Some((prefix, _)) = tok.split_once('.') {
+            if !prefix.is_empty() && !sub_sets.iter().any(|s| s == prefix) {
+                sub_sets.push(prefix.to_string());
+            }
+        }
+    }
+    let sub_sets_nix = sub_sets
+        .iter()
+        .map(|s| nix_string_literal(s))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    format!(
+        r#"pkgs: let
+  lib = pkgs.lib;
+  rawQ = {q_lit};
+  tokens = builtins.filter (t: t != "") (lib.splitString " " rawQ);
+  matchesAll = s: let l = lib.toLower s; in builtins.all (t: lib.hasInfix t l) tokens;
+  q = lib.concatStringsSep " " tokens;
+  topMatches = builtins.filter matchesAll (builtins.attrNames pkgs);
+  subSets = [ {sub_sets_nix} ];
+  subMatches = builtins.concatMap (setName:
+    let ev = builtins.tryEval (pkgs.${{setName}} or null);
+    in if ev.success && builtins.isAttrs ev.value then
+      map (n: "${{setName}}.${{n}}") (builtins.filter (n: matchesAll n || matchesAll "${{setName}}.${{n}}") (builtins.attrNames ev.value))
+    else []
+  ) subSets;
+  allMatches = lib.unique (topMatches ++ subMatches);
+  isExact = n: let l = lib.toLower n; in l == q || lib.hasSuffix ".${{q}}" l;
+  isPref = n: let l = lib.toLower n; in !isExact n && lib.hasPrefix q l;
+  exact = builtins.filter isExact allMatches;
+  pref = builtins.filter isPref allMatches;
+  rest = builtins.filter (n: !isExact n && !isPref n) allMatches;
+  picked = lib.take 64 (exact ++ pref ++ rest);
+  safeStr = expr: fallback:
+    let ev = builtins.tryEval expr;
+    in if ev.success && builtins.isString ev.value then builtins.unsafeDiscardStringContext ev.value else fallback;
+  evalPkg = path:
+    let
+      parts = lib.splitString "." path;
+      pEv = builtins.tryEval (lib.attrByPath parts null pkgs);
+      isDrv = pEv.success && builtins.isAttrs pEv.value && (
+        let tEv = builtins.tryEval (pEv.value.type or "");
+        in tEv.success && tEv.value == "derivation"
+      );
+      val = if isDrv then
+        let p = pEv.value; in {{
+          pname = safeStr (p.pname or p.name or path) path;
+          version = safeStr (p.version or "") "";
+          description = safeStr (p.meta.description or "") "";
+        }}
+      else null;
+    in {{ name = path; value = val; }};
+in builtins.listToAttrs (map evalPkg picked)"#
+    )
+}
+
+fn format_nix_failure(status: ExitStatus, stderr: &str, fallback_msg: &str) -> String {
+    let err_line = stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with("error:") || l.starts_with("Error:"))
+        .unwrap_or("");
+    if let Some(sig) = status.signal() {
+        let hint = if sig == 9 {
+            "SIGKILL — likely out of memory"
+        } else {
+            "terminated by signal"
+        };
+        if !err_line.is_empty() {
+            return format!("nix killed by signal {sig} ({hint}): {err_line}");
+        }
+        return format!("nix killed by signal {sig} ({hint})");
+    }
+    if !err_line.is_empty() {
+        return err_line.to_string();
+    }
+    if !stderr.is_empty() {
+        return stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(fallback_msg)
+            .trim()
+            .to_string();
+    }
+    fallback_msg.to_string()
+}
+
+fn run_nix_nixpkgs_output_with_repair(args: &[&str]) -> Result<Output, String> {
+    let mut cmd = nix_nixpkgs_cmd()?;
+    let mut out = cmd.args(args).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "nix search failed".to_string()
-        } else {
-            stderr
-        });
+        if is_missing_store_path_err(&stderr) {
+            let mut repair = nix_nixpkgs_cmd()?;
+            repair.args(["--option", "eval-cache", "false"]);
+            repair.args(args);
+            repair.arg("--repair");
+            out = repair.output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                let repair_stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if is_repair_privilege_err(&repair_stderr) {
+                    let mut refresh = nix_nixpkgs_cmd()?;
+                    refresh.args(["--option", "eval-cache", "false"]);
+                    refresh.args(args);
+                    refresh.arg("--refresh");
+                    out = refresh.output().map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn search_nixpkgs_fast_eval(query: &str) -> Result<Vec<PackageEntry>, String> {
+    let expr = build_fast_eval_search_expr(query);
+    let target = format!("nixpkgs#legacyPackages.{}", current_nix_system());
+    let out = run_nix_nixpkgs_output_with_repair(&["eval", "--json", "--apply", &expr, &target])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format_nix_failure(
+            out.status,
+            &stderr,
+            "nix eval search failed",
+        ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_nix_search_json(&stdout, query)
+}
+
+fn search_nixpkgs_full(query: &str) -> Result<Vec<PackageEntry>, String> {
+    let out = run_nix_nixpkgs_output_with_repair(&["search", "nixpkgs", query, "--json"])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format_nix_failure(out.status, &stderr, "nix search failed"));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_nix_search_json(&stdout, query)
+}
+
+fn search_nixpkgs(query: &str) -> Result<Vec<PackageEntry>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(curated_catalog());
+    }
+    // 1. Fast, low-memory live search over nixpkgs attribute names (~0.2s, ~120 MiB RAM).
+    match search_nixpkgs_fast_eval(trimmed) {
+        Ok(results) if !results.is_empty() => Ok(results),
+        Ok(_) => {
+            // Live nixpkgs is reachable, but no attr name matched (e.g. description query like "remote desktop").
+            // Only fall through to full `nix search` when enough memory is available to avoid OOM.
+            if has_enough_mem_for_full_nix_search() {
+                if let Ok(full) = search_nixpkgs_full(trimmed) {
+                    if !full.is_empty() {
+                        return Ok(full);
+                    }
+                }
+            }
+            Ok(search_curated(trimmed))
+        }
+        Err(fast_err) => {
+            if has_enough_mem_for_full_nix_search() {
+                if let Ok(full) = search_nixpkgs_full(trimmed) {
+                    return Ok(full);
+                }
+            }
+            Err(fast_err)
+        }
+    }
 }
 
 /// Parses `nix profile list --json` in both modern Nix (object map `elements`) and legacy Nix (array `elements`).
@@ -680,10 +1397,102 @@ fn query_profile_list() -> Vec<InstalledProfilePkg> {
     parse_nix_profile_list_json(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Converts a Unix timestamp (seconds since 1970-01-01 UTC) into `YYYY-MM-DD`.
+fn format_unix_date_ymd(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn parse_os_release_pretty_name(raw: &str) -> String {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+            return rest.trim().trim_matches('"').trim_matches('\'').to_string();
+        }
+    }
+    String::new()
+}
+
+/// Parses `flake.lock` JSON to extract the `nixpkgs` branch/ref and last-modified date (`YYYY-MM-DD`).
+fn parse_flake_lock_nixpkgs_meta(raw: &str) -> (String, String) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return (String::new(), String::new());
+    };
+    let Some(nodes) = val.get("nodes").and_then(Value::as_object) else {
+        return (String::new(), String::new());
+    };
+
+    // Resolve root's nixpkgs input name if present, else fall back to "nixpkgs".
+    let nixpkgs_key = nodes
+        .get("root")
+        .and_then(|r| r.get("inputs"))
+        .and_then(|i| i.get("nixpkgs"))
+        .and_then(Value::as_str)
+        .unwrap_or("nixpkgs");
+
+    let Some(node) = nodes.get(nixpkgs_key) else {
+        return (String::new(), String::new());
+    };
+
+    let ref_name = node
+        .get("original")
+        .and_then(|o| o.get("ref"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let date = node
+        .get("locked")
+        .and_then(|l| l.get("lastModified"))
+        .and_then(Value::as_i64)
+        .map(format_unix_date_ymd)
+        .unwrap_or_default();
+
+    (ref_name, date)
+}
+
+fn detect_live_iso_from_mounts(mounts_raw: &str, ro_store_exists: bool) -> bool {
+    if ro_store_exists {
+        return true;
+    }
+    for line in mounts_raw.lines() {
+        let mut parts = line.split_whitespace();
+        let _dev = parts.next();
+        let target = parts.next();
+        let fstype = parts.next();
+        if target == Some("/") && matches!(fstype, Some("tmpfs" | "overlay" | "squashfs")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_generation_number(name: &str) -> Option<u32> {
+    name.strip_prefix("system-")?
+        .strip_suffix("-link")?
+        .parse::<u32>()
+        .ok()
+}
+
 fn query_nix_system_info(profile_pkg_count: usize) -> NixSystemInfo {
+    let is_nixos = Path::new("/etc/NIXOS").exists();
+    let os_pretty_name = fs::read_to_string("/etc/os-release")
+        .ok()
+        .map(|raw| parse_os_release_pretty_name(&raw))
+        .unwrap_or_default();
+
     let mut info = NixSystemInfo {
         profile_pkg_count,
-        is_nixos: Path::new("/etc/NIXOS").exists(),
+        is_nixos,
+        os_pretty_name,
         ..NixSystemInfo::default()
     };
 
@@ -696,24 +1505,63 @@ fn query_nix_system_info(profile_pkg_count: usize) -> NixSystemInfo {
         }
     }
 
+    // Detect NixOS config layout (Live-ISO vs Flake vs Channels)
+    if is_nixos {
+        let mounts_raw = fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let is_live = detect_live_iso_from_mounts(
+            &mounts_raw,
+            Path::new("/nix/.ro-store").exists() || Path::new("/iso").exists(),
+        );
+        let env_flake = std::env::var("VEXEL_NIXOS_FLAKE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        if is_live && env_flake.is_none() {
+            info.config_mode = NixOsConfigMode::LiveIso;
+        } else {
+            let candidate_flake = env_flake.unwrap_or_else(|| "/etc/nixos".to_string());
+            let flake_file = Path::new(&candidate_flake).join("flake.nix");
+            if flake_file.is_file() {
+                info.config_mode = NixOsConfigMode::Flake;
+                info.flake_dir = candidate_flake.clone();
+                let lock_file = Path::new(&candidate_flake).join("flake.lock");
+                if let Ok(raw) = fs::read_to_string(&lock_file) {
+                    let (ref_name, date) = parse_flake_lock_nixpkgs_meta(&raw);
+                    info.nixpkgs_ref = ref_name;
+                    info.flake_lock_date = date;
+                }
+            } else if Path::new("/etc/nixos/configuration.nix").is_file() {
+                info.config_mode = NixOsConfigMode::Channels;
+            } else {
+                info.config_mode = NixOsConfigMode::Unconfigured;
+            }
+        }
+    } else {
+        info.config_mode = NixOsConfigMode::NotNixOs;
+    }
+
     // Count NixOS system generations cleanly from /nix/var/nix/profiles
     if let Ok(entries) = fs::read_dir("/nix/var/nix/profiles") {
         let mut gens: Vec<u32> = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(rest) = name.strip_prefix("system-") {
-                if let Some(num_str) = rest.strip_suffix("-link") {
-                    if let Ok(n) = num_str.parse::<u32>() {
-                        gens.push(n);
-                    }
-                }
+            if let Some(n) = parse_generation_number(&name) {
+                gens.push(n);
             }
         }
         gens.sort_unstable();
         info.generation_count = gens.len();
-        if let Some(last) = gens.last() {
-            info.current_generation = format!("#{last}");
+
+        let active_gen = fs::read_link("/nix/var/nix/profiles/system")
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .and_then(|name| parse_generation_number(&name))
+            .or_else(|| gens.last().copied());
+
+        if let Some(gen_num) = active_gen {
+            info.current_generation = format!("#{gen_num}");
         }
+        info.can_rollback = info.generation_count >= 2 && info.config_mode.can_update_system();
     }
 
     if let Ok(entries) = fs::read_dir("/nix/store") {
@@ -835,6 +1683,7 @@ mod tests {
                 "version": "0.1.0",
                 "description": "Haskell wrapper"
             },
+            "nonDerivationHelper": null,
             "legacyPackages.x86_64-linux.ripgrep": {
                 "pname": "ripgrep",
                 "version": "14.1.1",
@@ -846,6 +1695,23 @@ mod tests {
         assert_eq!(parsed[0].attr, "ripgrep");
         assert_eq!(parsed[0].version, "14.1.1");
         assert_eq!(parsed[0].nix_snippet(), "pkgs.ripgrep");
+    }
+
+    #[test]
+    fn builds_safe_fast_eval_expr_and_parses_meminfo() {
+        assert_eq!(
+            nix_string_literal(r#"a"b\c${x}"#),
+            r#""a\"b\\c\${x}""#
+        );
+        let expr = build_fast_eval_search_expr("python3Packages.requests");
+        assert!(expr.contains("\"python3Packages\""));
+        assert!(expr.contains("rawQ = \"python3packages.requests\""));
+
+        let mem_4g = "MemTotal:        4020000 kB\nMemAvailable:    3100000 kB\nSwapFree:              0 kB\n";
+        assert_eq!(parse_meminfo_available_mib(mem_4g), 3027);
+
+        let mem_8g = "MemTotal:        8040000 kB\nMemAvailable:    5120000 kB\nSwapFree:        2048000 kB\n";
+        assert_eq!(parse_meminfo_available_mib(mem_8g), 7000);
     }
 
     #[test]
@@ -894,5 +1760,91 @@ mod tests {
         apply_install_state(&mut list, &installed, &HashSet::new());
         assert!(list[0].is_installed());
         assert_eq!(list[0].profile_element.as_deref(), Some("firefox"));
+    }
+
+    #[test]
+    fn detects_local_nixpkgs_registry_entries() {
+        let with_existing_path = r#"{
+            "flakes": [
+                {
+                    "exact": true,
+                    "from": { "id": "nixpkgs", "type": "indirect" },
+                    "to": { "path": "/", "type": "path" }
+                }
+            ],
+            "version": 2
+        }"#;
+        assert!(registry_json_defines_nixpkgs(with_existing_path));
+
+        let with_missing_path = r#"{
+            "flakes": [
+                {
+                    "from": { "id": "nixpkgs", "type": "indirect" },
+                    "to": { "path": "/nonexistent/vexel/nixpkgs", "type": "path" }
+                }
+            ]
+        }"#;
+        assert!(!registry_json_defines_nixpkgs(with_missing_path));
+
+        let with_github = r#"{
+            "flakes": [
+                {
+                    "from": { "id": "nixpkgs", "type": "indirect" },
+                    "to": { "owner": "NixOS", "repo": "nixpkgs", "type": "github" }
+                }
+            ]
+        }"#;
+        assert!(registry_json_defines_nixpkgs(with_github));
+
+        assert!(!registry_json_defines_nixpkgs(r#"{"flakes":[]}"#));
+    }
+
+    #[test]
+    fn detects_missing_store_path_and_repair_privilege_errors() {
+        assert!(is_missing_store_path_err(
+            "error: store path '/nix/store/1d8qjg3cc8al2abwi2kzixbmcx9kdbfv-source.drv' does not exist"
+        ));
+        assert!(!is_missing_store_path_err("error: attribute 'foo' missing"));
+        assert!(is_repair_privilege_err(
+            "error: you are not privileged to repair paths"
+        ));
+        assert!(is_repair_privilege_err(
+            "error: user 'ml' is not a trusted user"
+        ));
+    }
+
+    #[test]
+    fn formats_unix_dates_and_parses_flake_lock_meta() {
+        assert_eq!(format_unix_date_ymd(0), "1970-01-01");
+        assert_eq!(format_unix_date_ymd(1_796_541_329), "2026-12-06");
+
+        let lock = r#"{
+            "nodes": {
+                "nixpkgs": {
+                    "locked": { "lastModified": 1796541329 },
+                    "original": { "owner": "NixOS", "ref": "nixos-26.11", "repo": "nixpkgs", "type": "github" }
+                },
+                "root": { "inputs": { "nixpkgs": "nixpkgs" } }
+            }
+        }"#;
+        let (branch, date) = parse_flake_lock_nixpkgs_meta(lock);
+        assert_eq!(branch, "nixos-26.11");
+        assert_eq!(date, "2026-12-06");
+    }
+
+    #[test]
+    fn detects_os_release_and_live_iso_mounts() {
+        let os_rel = "NAME=NixOS\nPRETTY_NAME=\"NixOS 26.11 (Vicuna)\"\n";
+        assert_eq!(parse_os_release_pretty_name(os_rel), "NixOS 26.11 (Vicuna)");
+
+        let live_mounts = "none / tmpfs rw,relatime 0 0\n";
+        assert!(detect_live_iso_from_mounts(live_mounts, false));
+
+        let installed_mounts = "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n";
+        assert!(!detect_live_iso_from_mounts(installed_mounts, false));
+        assert!(detect_live_iso_from_mounts(installed_mounts, true));
+
+        assert_eq!(parse_generation_number("system-42-link"), Some(42));
+        assert_eq!(parse_generation_number("system"), None);
     }
 }

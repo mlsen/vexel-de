@@ -1,9 +1,10 @@
 mod store;
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -29,8 +30,14 @@ use smithay_client_toolkit::{
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, Color, KeyRepeater, TextAlign, TextEngine, TextStyle};
+use vexel_protocol::{
+    app_config_display_path, ClipAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
+};
+use vexel_ui::{
+    decode_png_thumbnail, send_desktop_notification, ui_layout_scale, Canvas, Color, IconPixmap,
+    InputKey, KeyRepeater, ScrollbarMetrics, SettingRow, SettingsModalHit, SettingsModalState,
+    TextAlign, TextEngine, TextInput, TextInputEvent, TextStyle, UiRect,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -41,8 +48,8 @@ use crate::store::{restore_to_clipboard, ClipContent, ClipEntry, ClipStore};
 
 const BTN_LEFT: u32 = 0x110;
 const BUF_SCALE: u32 = 2;
-const POPUP_W: u32 = 468;
-const POPUP_H: u32 = 528;
+const POPUP_W: u32 = 538;
+const POPUP_H: u32 = 608;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +85,15 @@ struct ClipApp {
     exit: bool,
 
     theme: Theme,
+    app_cfg: ClipAppConfig,
+    settings_modal: SettingsModalState,
     store: ClipStore,
-    query: String,
+    search_input: TextInput,
+    search_clear_rect: Option<UiRect>,
+    thumb_cache: HashMap<u64, Option<(IconPixmap, u32, u32)>>,
+    confirm_clear_at: Option<Instant>,
+    last_deleted: Option<ClipEntry>,
+    error_banner: Option<String>,
     selected: usize,
     scroll: usize,
     visible_rows: usize,
@@ -95,13 +109,127 @@ struct ClipApp {
 }
 
 impl ClipApp {
+    fn build_settings_rows(app_cfg: &ClipAppConfig) -> Vec<SettingRow> {
+        vec![
+            SettingRow::Section {
+                title: vexel_i18n::t("ux.app_set_sec_behavior"),
+            },
+            SettingRow::Choice {
+                id: 1,
+                label: vexel_i18n::t("ux.clip_set_max_history"),
+                desc: None,
+                options: vec![
+                    ("40".into(), "40".into()),
+                    ("80".into(), "80".into()),
+                    ("150".into(), "150".into()),
+                    ("300".into(), "300".into()),
+                ],
+                selected: app_cfg.max_history.to_string(),
+            },
+            SettingRow::Toggle {
+                id: 2,
+                label: vexel_i18n::t("ux.clip_set_persist"),
+                desc: Some(vexel_i18n::t("ux.clip_set_persist_desc")),
+                value: app_cfg.persist_history,
+            },
+        ]
+    }
+
+    fn handle_settings_action(&mut self, action: SettingsModalHit) {
+        match action {
+            SettingsModalHit::Close => {
+                self.settings_modal.close();
+                self.dirty = true;
+            }
+            SettingsModalHit::Reset => {
+                self.app_cfg = ClipAppConfig::default();
+                let _ = self.app_cfg.save();
+                self.store.apply_history_limit(self.app_cfg.max_history);
+                self.dirty = true;
+            }
+            SettingsModalHit::Choice(1, val) => {
+                if let Ok(n) = val.parse::<usize>() {
+                    self.app_cfg.max_history = n.clamp(10, 500);
+                    let _ = self.app_cfg.save();
+                    self.store.apply_history_limit(self.app_cfg.max_history);
+                    self.dirty = true;
+                }
+            }
+            SettingsModalHit::Toggle(2) => {
+                self.app_cfg.persist_history = !self.app_cfg.persist_history;
+                let _ = self.app_cfg.save();
+                self.store.save();
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
     fn filtered_entries(&self) -> Vec<ClipEntry> {
+        let q = self.search_input.text();
         self.store
             .entries
             .iter()
-            .filter(|e| e.matches_query(&self.query))
+            .filter(|e| e.matches_query(q))
             .cloned()
             .collect()
+    }
+
+    fn toggle_pin_preserving_selection(&mut self, id: u64) {
+        self.store.toggle_pin(id);
+        let list = self.filtered_entries();
+        if let Some(pos) = list.iter().position(|e| e.id == id) {
+            self.selected = pos;
+            let vis = self.visible_rows.max(1);
+            if self.selected < self.scroll {
+                self.scroll = self.selected;
+            } else if self.selected >= self.scroll + vis {
+                self.scroll = self.selected + 1 - vis;
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn delete_entry_with_undo(&mut self, id: u64) {
+        if let Some(entry) = self.store.entries.iter().find(|e| e.id == id).cloned() {
+            if matches!(entry.content, ClipContent::Text { .. }) {
+                self.last_deleted = Some(entry);
+            }
+        }
+        self.store.delete(id);
+        let new_len = self.filtered_entries().len();
+        self.selected = self.selected.min(new_len.saturating_sub(1));
+        self.dirty = true;
+    }
+
+    fn undo_last_delete(&mut self) {
+        if let Some(entry) = self.last_deleted.take() {
+            if let ClipContent::Text { text } = entry.content {
+                self.store.push_text(text);
+                self.store.save();
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn clear_unpinned_confirmed(&mut self) {
+        let unpinned = self.store.entries.iter().filter(|e| !e.pinned).count();
+        if unpinned == 0 {
+            self.confirm_clear_at = None;
+            return;
+        }
+        if let Some(at) = self.confirm_clear_at {
+            if at.elapsed() <= Duration::from_secs(4) {
+                self.confirm_clear_at = None;
+                self.store.clear_unpinned();
+                self.selected = 0;
+                self.scroll = 0;
+                self.dirty = true;
+                return;
+            }
+        }
+        self.confirm_clear_at = Some(Instant::now());
+        self.dirty = true;
     }
 
     fn move_sel(&mut self, delta: isize) {
@@ -121,46 +249,77 @@ impl ClipApp {
         self.dirty = true;
     }
 
+    fn activate_entry(&mut self, entry: &ClipEntry) {
+        if restore_to_clipboard(entry) {
+            info!(id = entry.id, "restored clipboard history entry");
+            send_desktop_notification(
+                "VEXEL Clipboard",
+                &vexel_i18n::t("ux.copied_toast"),
+                &entry.preview_lines().0,
+            );
+            self.exit = true;
+        } else {
+            self.error_banner = Some(vexel_i18n::t("ux.copy_failed"));
+            self.dirty = true;
+        }
+    }
+
     fn activate_selected(&mut self) {
         let list = self.filtered_entries();
-        if let Some(entry) = list.get(self.selected) {
-            restore_to_clipboard(entry);
-            info!(id = entry.id, "restored clipboard history entry");
+        if let Some(entry) = list.get(self.selected).cloned() {
+            self.activate_entry(&entry);
+        } else {
+            self.exit = true;
         }
-        self.exit = true;
     }
 
     fn apply_repeatable_key(&mut self, sym: Keysym, utf8: Option<&str>) -> bool {
         match sym {
             Keysym::Up => {
                 self.move_sel(-1);
-                true
+                return true;
             }
             Keysym::Down => {
                 self.move_sel(1);
+                return true;
+            }
+            Keysym::Page_Up => {
+                self.move_sel(-(self.visible_rows.max(1) as isize));
+                return true;
+            }
+            Keysym::Page_Down => {
+                self.move_sel(self.visible_rows.max(1) as isize);
+                return true;
+            }
+            _ => {}
+        }
+        let key = match sym {
+            Keysym::Left => InputKey::Left,
+            Keysym::Right => InputKey::Right,
+            Keysym::Home => InputKey::Home,
+            Keysym::End => InputKey::End,
+            Keysym::BackSpace => InputKey::BackSpace,
+            Keysym::Delete => InputKey::Delete,
+            _ => sym.key_char().map(InputKey::Char).unwrap_or(InputKey::Other),
+        };
+        match self.search_input.handle_key(
+            key,
+            utf8,
+            self.modifiers.ctrl,
+            self.modifiers.shift,
+            self.modifiers.alt,
+        ) {
+            TextInputEvent::Changed => {
+                self.selected = 0;
+                self.scroll = 0;
+                self.dirty = true;
                 true
             }
-            Keysym::BackSpace => {
-                if self.query.pop().is_some() {
-                    self.selected = 0;
-                    self.scroll = 0;
-                    self.dirty = true;
-                }
-                true
-            }
-            _ => {
-                if let Some(txt) = utf8 {
-                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                    if !clean.is_empty() {
-                        self.query.push_str(&clean);
-                        self.selected = 0;
-                        self.scroll = 0;
-                        self.dirty = true;
-                        return true;
-                    }
-                }
+            TextInputEvent::Moved => {
+                self.dirty = true;
                 false
             }
+            _ => false,
         }
     }
 
@@ -181,7 +340,7 @@ impl ClipApp {
 
         let phys_w = POPUP_W * BUF_SCALE;
         let phys_h = POPUP_H * BUF_SCALE;
-        let s = BUF_SCALE as f32;
+        let s = vexel_ui::ui_layout_scale(BUF_SCALE as f32);
         let w = phys_w as f32;
         let h = phys_h as f32;
 
@@ -239,7 +398,17 @@ impl ClipApp {
             },
         );
 
-        let clr_w = 78.0 * s;
+        let unpinned_count = self.store.entries.iter().filter(|e| !e.pinned).count();
+        let clear_armed = self
+            .confirm_clear_at
+            .map(|at| at.elapsed() <= Duration::from_secs(4))
+            .unwrap_or(false);
+        let clear_lbl = if clear_armed {
+            vexel_i18n::tf("ux.confirm_clear_clip", &[("count", &unpinned_count.to_string())])
+        } else {
+            vexel_i18n::t("clip.clear")
+        };
+        let clr_w = if clear_armed { 148.0 * s } else { 78.0 * s };
         let clr_h = 24.0 * s;
         let clr_x = w - pad - clr_w;
         let clr_y = 9.0 * s;
@@ -250,10 +419,23 @@ impl ClipApp {
             clr_w,
             clr_h,
             6.0 * s,
-            if clr_hov { c_err.with_alpha(180) } else { c_surf },
+            if clear_armed {
+                c_err
+            } else if clr_hov {
+                c_err.with_alpha(180)
+            } else {
+                c_surf
+            },
         );
-        canvas.stroke_rounded_rect(clr_x, clr_y, clr_w, clr_h, 6.0 * s, 1.0, if clr_hov { c_err } else { c_border });
-        let clear_lbl = vexel_i18n::t("clip.clear");
+        canvas.stroke_rounded_rect(
+            clr_x,
+            clr_y,
+            clr_w,
+            clr_h,
+            6.0 * s,
+            1.0,
+            if clear_armed || clr_hov { c_err } else { c_border },
+        );
         self.text_engine.draw_text(
             canvas,
             &clear_lbl,
@@ -263,9 +445,9 @@ impl ClipApp {
             clr_h as i32,
             TextStyle {
                 font_family: ui_font,
-                size: 11.0 * s,
-                bold: clr_hov,
-                color: if clr_hov { Color::WHITE } else { c_sec },
+                size: 10.5 * s,
+                bold: clr_hov || clear_armed,
+                color: if clr_hov || clear_armed { Color::WHITE } else { c_sec },
                 align: TextAlign::Center,
                 ..Default::default()
             },
@@ -278,41 +460,58 @@ impl ClipApp {
             hit: ClipHit::ClearUnpinned,
         });
 
-        // Live Search Input
+        // Live Search Input (shared TextInput with caret, selection, Ctrl+V, clear ×)
         let srch_y = hdr_h + 4.0 * s;
         let srch_h = 32.0 * s;
-        canvas.fill_rounded_rect(pad, srch_y, w - pad * 2.0, srch_h, 7.0 * s, c_surf);
-        canvas.stroke_rounded_rect(pad, srch_y, w - pad * 2.0, srch_h, 7.0 * s, 1.0, c_accent);
         let search_ph = vexel_i18n::t("clip.search_placeholder");
-        let q_txt = if self.query.is_empty() {
-            search_ph.as_str()
-        } else {
-            self.query.as_str()
-        };
-        self.text_engine.draw_text(
+        let draw_res = self.search_input.render(
             canvas,
-            q_txt,
-            (pad + 10.0 * s) as i32,
-            srch_y as i32,
-            (w - pad * 2.0 - 20.0 * s) as i32,
-            srch_h as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 12.0 * s,
-                color: if self.query.is_empty() { c_muted } else { c_text },
-                align: TextAlign::Left,
-                ..Default::default()
-            },
+            &mut self.text_engine,
+            pad,
+            srch_y,
+            w - pad * 2.0,
+            srch_h,
+            s,
+            &self.theme,
+            &search_ph,
+            12.0 * s,
+            None,
         );
+        self.search_clear_rect = draw_res.action_rect;
+
+        // Optional error banner if clipboard restore failed
+        let mut list_y = srch_y + srch_h + 10.0 * s;
+        if let Some(ref err_txt) = self.error_banner {
+            let err_h = 22.0 * s;
+            canvas.fill_rounded_rect(pad, list_y - 4.0 * s, w - pad * 2.0, err_h, 5.0 * s, c_err.with_alpha(40));
+            self.text_engine.draw_text_ellipsized(
+                canvas,
+                err_txt,
+                (pad + 8.0 * s) as i32,
+                (list_y - 4.0 * s) as i32,
+                (w - pad * 2.0 - 16.0 * s) as i32,
+                err_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 10.5 * s,
+                    bold: true,
+                    color: c_err,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            list_y += err_h + 4.0 * s;
+        }
 
         // Filtered History Cards
-        let list_y = srch_y + srch_h + 10.0 * s;
         let foot_h = 28.0 * s;
         let list_h = (h - list_y - foot_h - 6.0 * s).max(60.0);
         let row_h = 62.0 * s;
         let row_gap = 6.0 * s;
         let vis = ((list_h / (row_h + row_gap)).floor() as usize).max(1);
         self.visible_rows = vis;
+        let has_sb = list.len() > vis;
+        let sb_pad = if has_sb { 10.0 * s } else { 0.0 };
 
         if list.is_empty() {
             let empty_lbl = vexel_i18n::t("clip.empty");
@@ -337,7 +536,7 @@ impl ClipApp {
             for (slot, abs_idx) in (start..end).enumerate() {
                 let entry = &list[abs_idx];
                 let ry = list_y + slot as f32 * (row_h + row_gap);
-                let rw = w - pad * 2.0;
+                let rw = w - pad * 2.0 - sb_pad;
                 let is_sel = abs_idx == self.selected;
                 let is_hov = self.hovered == Some(ClipHit::SelectRow(entry.id));
 
@@ -359,62 +558,96 @@ impl ClipApp {
                     if is_sel { c_accent } else { c_border },
                 );
 
-                // Badge (TXT / IMG / PIN)
-                let is_img = matches!(entry.content, ClipContent::Image { .. });
-                let badge_w = 34.0 * s;
-                let badge_h = 22.0 * s;
+                // Thumbnail preview for Image entries, or badge (TXT / PIN) for Text entries!
                 let bx = pad + 10.0 * s;
-                let by = ry + 10.0 * s;
-                let badge_col = if entry.pinned {
-                    c_accent
-                } else if is_img {
-                    c_ok.with_alpha(55)
-                } else {
-                    c_accent.with_alpha(38)
-                };
-                canvas.fill_rounded_rect(bx, by, badge_w, badge_h, 5.0 * s, badge_col);
-                self.text_engine.draw_text(
-                    canvas,
-                    if entry.pinned {
-                        "PIN"
+                let mut left_used_w = 34.0 * s;
+                let mut img_dims: Option<(u32, u32)> = None;
+                if let ClipContent::Image { ref path, .. } = entry.content {
+                    let cached = self.thumb_cache.entry(entry.id).or_insert_with(|| {
+                        std::fs::read(path)
+                            .ok()
+                            .and_then(|bytes| decode_png_thumbnail(&bytes, (52.0 * s) as u32))
+                    });
+                    if let Some((pix, ow, oh)) = cached {
+                        img_dims = Some((*ow, *oh));
+                        let thumb_h = (row_h - 14.0 * s).max(24.0);
+                        let thumb_w = (thumb_h * 1.15).min(56.0 * s);
+                        let ty = ry + (row_h - thumb_h) * 0.5;
+                        canvas.draw_rgba_rounded(
+                            &pix.rgba,
+                            pix.width,
+                            pix.height,
+                            bx.round() as i32,
+                            ty.round() as i32,
+                            thumb_w.round() as i32,
+                            thumb_h.round() as i32,
+                            5.0 * s,
+                        );
+                        canvas.stroke_rounded_rect(bx, ty, thumb_w, thumb_h, 5.0 * s, 1.0, c_border);
+                        left_used_w = thumb_w;
+                    }
+                }
+                if img_dims.is_none() {
+                    let is_img = matches!(entry.content, ClipContent::Image { .. });
+                    let badge_w = 34.0 * s;
+                    let badge_h = 22.0 * s;
+                    let by = ry + 10.0 * s;
+                    let badge_col = if entry.pinned {
+                        c_accent
                     } else if is_img {
-                        "IMG"
+                        c_ok.with_alpha(55)
                     } else {
-                        "TXT"
-                    },
-                    bx as i32,
-                    by as i32,
-                    badge_w as i32,
-                    badge_h as i32,
-                    TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 9.5 * s,
-                        bold: true,
-                        color: if entry.pinned {
-                            c_accent_txt
+                        c_accent.with_alpha(38)
+                    };
+                    canvas.fill_rounded_rect(bx, by, badge_w, badge_h, 5.0 * s, badge_col);
+                    self.text_engine.draw_text(
+                        canvas,
+                        if entry.pinned {
+                            "PIN"
                         } else if is_img {
-                            c_ok
+                            "IMG"
                         } else {
-                            c_accent
+                            "TXT"
                         },
-                        align: TextAlign::Center,
-                    },
-                );
+                        bx as i32,
+                        by as i32,
+                        badge_w as i32,
+                        badge_h as i32,
+                        TextStyle {
+                            font_family: mono_font,
+                            monospace: true,
+                            size: 9.5 * s,
+                            bold: true,
+                            color: if entry.pinned {
+                                c_accent_txt
+                            } else if is_img {
+                                c_ok
+                            } else {
+                                c_accent
+                            },
+                            align: TextAlign::Center,
+                        },
+                    );
+                }
 
-                // Action buttons on right (Pin + Delete)
+                // Action buttons on right (Pin/Unpin + Delete)
                 let del_w = 24.0 * s;
-                let pin_w = 36.0 * s;
+                let pin_w = 46.0 * s;
                 let btn_h = 22.0 * s;
                 let btn_y = ry + 8.0 * s;
                 let del_x = pad + rw - del_w - 8.0 * s;
                 let pin_x = del_x - pin_w - 4.0 * s;
 
-                let (l1, l2) = entry.preview_lines();
-                let txt_x = bx + badge_w + 10.0 * s;
+                let (l1, l2_raw) = entry.preview_lines();
+                let l2 = if let Some((ow, oh)) = img_dims {
+                    format!("{ow}×{oh} px · {l2_raw}")
+                } else {
+                    l2_raw
+                };
+                let txt_x = bx + left_used_w + 10.0 * s;
                 let txt_w = (pin_x - txt_x - 8.0 * s).max(40.0);
 
-                self.text_engine.draw_text(
+                self.text_engine.draw_text_ellipsized(
                     canvas,
                     &l1,
                     txt_x as i32,
@@ -430,7 +663,7 @@ impl ClipApp {
                         ..Default::default()
                     },
                 );
-                self.text_engine.draw_text(
+                self.text_engine.draw_text_ellipsized(
                     canvas,
                     &format!("{}  ·  {}", entry.age_label(), l2),
                     txt_x as i32,
@@ -465,7 +698,11 @@ impl ClipApp {
                     5.0 * s,
                     if pin_hov || entry.pinned { c_accent.with_alpha(64) } else { Color::rgba(0, 0, 0, 38) },
                 );
-                let pin_lbl = vexel_i18n::t("clip.pin");
+                let pin_lbl = if entry.pinned {
+                    vexel_i18n::t("ux.btn_unpin")
+                } else {
+                    vexel_i18n::t("clip.pin")
+                };
                 self.text_engine.draw_text(
                     canvas,
                     &pin_lbl,
@@ -522,10 +759,32 @@ impl ClipApp {
                     hit: ClipHit::DeleteRow(entry.id),
                 });
             }
+
+            if let Some(sb) = ScrollbarMetrics::compute(
+                w - pad - 5.0 * s,
+                list_y,
+                (4.0 * s).max(3.0),
+                list_h,
+                list.len(),
+                vis,
+                start,
+                24.0 * s,
+            ) {
+                sb.render(canvas, false, false, &self.theme);
+            }
         }
 
-        // Footer hint
-        let footer_hint = vexel_i18n::t("clip.footer_hint");
+        // Footer hint + item count (`3 / 42`)
+        let footer_hint = if list.is_empty() {
+            vexel_i18n::t("clip.footer_hint")
+        } else {
+            format!(
+                "{}/{}  ·  {}",
+                (self.selected + 1).min(list.len()),
+                list.len(),
+                vexel_i18n::t("clip.footer_hint")
+            )
+        };
         self.text_engine.draw_text(
             canvas,
             &footer_hint,
@@ -541,6 +800,27 @@ impl ClipApp {
                 ..Default::default()
             },
         );
+
+        if self.settings_modal.open {
+            let modal_rows = Self::build_settings_rows(&self.app_cfg);
+            let title = vexel_i18n::t("ux.clip_set_title");
+            let subtitle = app_config_display_path("clip");
+            let reset_lbl = vexel_i18n::t("ux.app_set_reset");
+            let done_lbl = vexel_i18n::t("ux.app_set_done");
+            self.settings_modal.render(
+                canvas,
+                &mut self.text_engine,
+                phys_w as f32,
+                phys_h as f32,
+                ui_layout_scale(BUF_SCALE as f32),
+                &self.theme,
+                &title,
+                &subtitle,
+                &reset_lbl,
+                &done_lbl,
+                &modal_rows,
+            );
+        }
 
         let stride = (phys_w * 4) as i32;
         if let Ok((buffer, shm_slice)) = self.pool.create_buffer(
@@ -644,41 +924,73 @@ impl KeyboardHandler for ClipApp {
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
+        if ctrl && !self.modifiers.alt && !shift && event.keysym == Keysym::comma {
+            self.settings_modal.toggle();
+            self.dirty = true;
+            return;
+        }
+        if self.settings_modal.open {
+            if event.keysym == Keysym::Escape {
+                self.settings_modal.close();
+                self.dirty = true;
+            }
+            return;
+        }
         match event.keysym {
             Keysym::Escape => {
-                self.exit = true;
+                if !self.search_input.is_empty() {
+                    self.search_input.clear();
+                    self.selected = 0;
+                    self.scroll = 0;
+                    self.dirty = true;
+                } else {
+                    self.exit = true;
+                }
                 return;
             }
             Keysym::Return | Keysym::KP_Enter => {
                 self.activate_selected();
                 return;
             }
+            Keysym::z | Keysym::Z if ctrl => {
+                self.undo_last_delete();
+                return;
+            }
             Keysym::p | Keysym::P if ctrl => {
                 let list = self.filtered_entries();
                 if let Some(e) = list.get(self.selected) {
-                    self.store.toggle_pin(e.id);
-                    self.dirty = true;
+                    self.toggle_pin_preserving_selection(e.id);
                 }
                 return;
             }
-            Keysym::Delete => {
-                if ctrl && shift {
-                    self.store.clear_unpinned();
-                    self.selected = 0;
-                    self.scroll = 0;
-                    self.dirty = true;
-                } else {
-                    let list = self.filtered_entries();
-                    if let Some(e) = list.get(self.selected) {
-                        self.store.delete(e.id);
-                        let new_len = self.filtered_entries().len();
-                        self.selected = self.selected.min(new_len.saturating_sub(1));
-                        self.dirty = true;
+            Keysym::Delete if ctrl && shift => {
+                self.clear_unpinned_confirmed();
+                return;
+            }
+            Keysym::Delete if self.search_input.is_empty() => {
+                let list = self.filtered_entries();
+                if let Some(e) = list.get(self.selected) {
+                    self.delete_entry_with_undo(e.id);
+                }
+                return;
+            }
+            _ => {
+                // Quick-pick Ctrl+1..9
+                if ctrl {
+                    if let Some(ch) = event.keysym.key_char() {
+                        if let Some(d) = ch.to_digit(10) {
+                            if d >= 1 {
+                                let idx = (d - 1) as usize;
+                                let list = self.filtered_entries();
+                                if let Some(entry) = list.get(idx).cloned() {
+                                    self.activate_entry(&entry);
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
-                return;
             }
-            _ => {}
         }
         if self.apply_repeatable_key(event.keysym, event.utf8.as_deref()) {
             self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
@@ -699,6 +1011,13 @@ impl PointerHandler for ClipApp {
             let py = (ev.position.1 * BUF_SCALE as f64) as f32;
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    if self.settings_modal.open {
+                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        if self.settings_modal.on_pointer_motion(px, py, ui_s) {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     let h = self.hit_test(px, py);
                     if h != self.hovered {
                         self.hovered = h;
@@ -706,39 +1025,71 @@ impl PointerHandler for ClipApp {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
+                    if self.settings_modal.open && self.settings_modal.clear_hover() {
+                        self.dirty = true;
+                    }
                     if self.hovered.is_some() {
                         self.hovered = None;
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                    match self.hit_test(px, py) {
-                        Some(ClipHit::ClearUnpinned) => {
-                            self.store.clear_unpinned();
+                    if self.settings_modal.open {
+                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let (redraw, action) = self.settings_modal.on_pointer_press(px, py, ui_s);
+                        if let Some(act) = action {
+                            self.handle_settings_action(act);
+                        } else if redraw {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if let Some(clr) = self.search_clear_rect {
+                        if clr.contains(px, py) {
+                            self.search_input.clear();
                             self.selected = 0;
                             self.scroll = 0;
                             self.dirty = true;
+                            continue;
+                        }
+                    }
+                    match self.hit_test(px, py) {
+                        Some(ClipHit::ClearUnpinned) => {
+                            self.clear_unpinned_confirmed();
                         }
                         Some(ClipHit::PinRow(id)) => {
-                            self.store.toggle_pin(id);
-                            self.dirty = true;
+                            self.toggle_pin_preserving_selection(id);
                         }
                         Some(ClipHit::DeleteRow(id)) => {
-                            self.store.delete(id);
-                            let new_len = self.filtered_entries().len();
-                            self.selected = self.selected.min(new_len.saturating_sub(1));
-                            self.dirty = true;
+                            self.delete_entry_with_undo(id);
                         }
                         Some(ClipHit::SelectRow(id)) => {
-                            if let Some(e) = self.store.entries.iter().find(|e| e.id == id) {
-                                restore_to_clipboard(e);
+                            if let Some(e) = self.store.entries.iter().find(|e| e.id == id).cloned() {
+                                self.activate_entry(&e);
+                            } else {
+                                self.exit = true;
                             }
-                            self.exit = true;
                         }
                         None => {}
                     }
                 }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if self.settings_modal.on_pointer_release() {
+                        self.dirty = true;
+                    }
+                }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.settings_modal.open {
+                        let px_delta = if vertical.discrete != 0 {
+                            (vertical.discrete as f32) * 36.0 * BUF_SCALE as f32
+                        } else {
+                            (vertical.absolute as f32) * 2.5 * BUF_SCALE as f32
+                        };
+                        if self.settings_modal.scroll_by(px_delta) {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     let delta = if vertical.discrete != 0 {
                         vertical.discrete
                     } else if vertical.absolute.abs() > 0.1 {
@@ -844,8 +1195,15 @@ fn main() {
         dirty: true,
         exit: false,
         theme,
+        app_cfg: ClipAppConfig::load(),
+        settings_modal: SettingsModalState::new(),
         store,
-        query: String::new(),
+        search_input: TextInput::new(),
+        search_clear_rect: None,
+        thumb_cache: HashMap::new(),
+        confirm_clear_at: None,
+        last_deleted: None,
+        error_banner: None,
         selected: 0,
         scroll: 0,
         visible_rows: 6,

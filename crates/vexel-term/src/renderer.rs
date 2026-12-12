@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
-use vexel_protocol::Theme;
-use vexel_ui::{Canvas, Color, RasterizedGlyph, TextAlign, TextEngine, TextStyle};
+use vexel_protocol::{CursorStyle, TerminalConfig, Theme};
+use vexel_ui::{
+    draw_confirm_modal, Canvas, Color, RasterizedGlyph, ScrollbarHit, ScrollbarMetrics, TextAlign,
+    TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
+};
 
 use crate::grid::{GridPos, SearchMatch, TermColor, TerminalGrid};
 use crate::palette::TerminalPalette;
@@ -9,7 +12,6 @@ use crate::split::{DividerLayout, PaneId, PaneLayout, PaneRect, SplitId, SplitNo
 
 pub const TABBAR_HEIGHT_LOGICAL: i32 = 30;
 pub const GRID_PAD_X_LOGICAL: i32 = 10;
-pub const GRID_PAD_Y_LOGICAL: i32 = 8;
 pub const SPLIT_DIVIDER_LOGICAL: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,13 +36,16 @@ pub enum TabBarHit {
     SelectTab(usize),
     CloseTab(usize),
     NewTab,
+    Settings,
 }
 
 pub struct GlyphAtlas {
     font_family: String,
     size_tenths: u32,
+    line_height_hundredths: u32,
     pub cell_w: i32,
     pub cell_h: i32,
+    pub glyph_y_offset: i32,
     cache: HashMap<(char, bool, bool), RasterizedGlyph>,
 }
 
@@ -49,31 +54,41 @@ impl GlyphAtlas {
         Self {
             font_family: String::new(),
             size_tenths: 0,
+            line_height_hundredths: 100,
             cell_w: 14,
             cell_h: 28,
+            glyph_y_offset: 0,
             cache: HashMap::with_capacity(256),
         }
     }
 
-    pub fn ensure_metrics(&mut self, text: &mut TextEngine, font_family: &str, size_px: f32) {
+    pub fn ensure_metrics(
+        &mut self,
+        text: &mut TextEngine,
+        font_family: &str,
+        size_px: f32,
+        line_height: f32,
+    ) {
         let tenths = (size_px * 10.0).round() as u32;
-        if self.size_tenths == tenths && self.font_family == font_family {
+        let lh = (line_height.clamp(0.85, 1.60) * 100.0).round() as u32;
+        if self.size_tenths == tenths
+            && self.line_height_hundredths == lh
+            && self.font_family == font_family
+        {
             return;
         }
         self.font_family = font_family.to_string();
         self.size_tenths = tenths;
+        self.line_height_hundredths = lh;
         self.cache.clear();
 
         let (cw, ch) = text.measure_mono_cell(Some(font_family), size_px);
         self.cell_w = cw.max(8);
-        self.cell_h = ch.max(14);
-
-        // Pre-warm common printable ASCII so first frame is instantaneous
-        for code in 33u8..=126u8 {
-            let ch = code as char;
-            let g = text.rasterize_mono_glyph(ch, Some(font_family), size_px, false, false);
-            self.cache.insert((ch, false, false), g);
-        }
+        let scaled_h = ((ch as f32) * (lh as f32 / 100.0)).round() as i32;
+        self.cell_h = scaled_h.max(12);
+        self.glyph_y_offset = (self.cell_h - ch) / 2;
+        // Glyphs are rasterized lazily on first render in `get_or_rasterize`
+        // to avoid a 94-glyph startup / font-zoom stall.
     }
 
     pub fn get_or_rasterize(
@@ -94,9 +109,28 @@ impl GlyphAtlas {
 }
 
 pub struct SearchOverlay<'a> {
-    pub query: &'a str,
+    pub input: &'a mut TextInput,
     pub matches: &'a [SearchMatch],
     pub active_idx: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermMenuAction {
+    Copy,
+    Paste,
+    SplitH,
+    SplitV,
+    Search,
+    Settings,
+    ClosePane,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TermContextMenu {
+    pub x: f64,
+    pub y: f64,
+    pub pane_id: PaneId,
+    pub has_selection: bool,
 }
 
 pub struct TermRenderer {
@@ -104,9 +138,18 @@ pub struct TermRenderer {
     pub tab_hits: Vec<(Rect, TabBarHit)>,
     pub hovered_tab: Option<TabBarHit>,
     pub hovered_divider: Option<SplitId>,
+    pub hovered_scrollbar: Option<PaneId>,
+    pub hovered_menu: Option<TermMenuAction>,
+    pub hovered_confirm: Option<bool>,
     pub render_scale: f32,
+    pub padding_logical: i32,
     pub pane_layouts: Vec<PaneLayout>,
     pub divider_layouts: Vec<DividerLayout>,
+    pub pane_scrollbars: Vec<(PaneId, ScrollbarMetrics)>,
+    pub search_input_draw: Option<TextInputDrawResult>,
+    pub menu_rect: Option<UiRect>,
+    pub menu_hits: Vec<(UiRect, TermMenuAction)>,
+    pub confirm_rects: Option<(UiRect, UiRect)>,
 }
 
 impl TermRenderer {
@@ -116,20 +159,31 @@ impl TermRenderer {
             tab_hits: Vec::new(),
             hovered_tab: None,
             hovered_divider: None,
+            hovered_scrollbar: None,
+            hovered_menu: None,
+            hovered_confirm: None,
             render_scale: 2.0,
+            padding_logical: GRID_PAD_X_LOGICAL,
             pane_layouts: Vec::new(),
             divider_layouts: Vec::new(),
+            pane_scrollbars: Vec::new(),
+            search_input_draw: None,
+            menu_rect: None,
+            menu_hits: Vec::new(),
+            confirm_rects: None,
         }
     }
 
     pub fn divider_px(buf_scale: f32) -> i32 {
-        (SPLIT_DIVIDER_LOGICAL as f32 * buf_scale).round().max(2.0) as i32
+        (SPLIT_DIVIDER_LOGICAL as f32 * vexel_ui::ui_layout_scale(buf_scale))
+            .round()
+            .max(2.0) as i32
     }
 
     pub fn content_bounds_phys(logical_w: u32, logical_h: u32, buf_scale: f32) -> PaneRect {
         let phys_w = (logical_w as f32 * buf_scale).round() as i32;
         let phys_h = (logical_h as f32 * buf_scale).round() as i32;
-        let tab_h = (TABBAR_HEIGHT_LOGICAL as f32 * buf_scale).round() as i32;
+        let tab_h = (TABBAR_HEIGHT_LOGICAL as f32 * vexel_ui::ui_layout_scale(buf_scale)).round() as i32;
         PaneRect {
             x: 0,
             y: tab_h,
@@ -142,12 +196,20 @@ impl TermRenderer {
         &mut self,
         text: &mut TextEngine,
         theme: &Theme,
+        term_cfg: &TerminalConfig,
         font_pt: f32,
         buf_scale: f32,
     ) {
-        let size_px = (font_pt * buf_scale).clamp(14.0, 64.0);
+        self.padding_logical = term_cfg.padding.clamp(0, 32);
+        let s = vexel_ui::ui_layout_scale(buf_scale);
+        let size_px = (font_pt * s).clamp(14.0, 64.0);
+        let font_family = term_cfg
+            .font_family
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&theme.typography.mono_font);
         self.atlas
-            .ensure_metrics(text, &theme.typography.mono_font, size_px);
+            .ensure_metrics(text, font_family, size_px, term_cfg.line_height);
     }
 
     pub fn compute_layout_for_tree(
@@ -165,18 +227,20 @@ impl TermRenderer {
     }
 
     pub fn min_pane_size_phys(&self, buf_scale: f32) -> (i32, i32) {
-        let pad_x = (GRID_PAD_X_LOGICAL as f32 * buf_scale).round() as i32;
-        let pad_y = (GRID_PAD_Y_LOGICAL as f32 * buf_scale).round() as i32;
-        let sb_reserve = (8.0 * buf_scale).round() as i32;
+        let s = vexel_ui::ui_layout_scale(buf_scale);
+        let pad_x = (self.padding_logical as f32 * s).round() as i32;
+        let pad_y = ((self.padding_logical * 4 / 5) as f32 * s).round() as i32;
+        let sb_reserve = (8.0 * s).round() as i32;
         let min_w = pad_x * 2 + sb_reserve + self.atlas.cell_w * 10;
         let min_h = pad_y * 2 + self.atlas.cell_h * 2;
         (min_w, min_h)
     }
 
     pub fn compute_grid_dims_for_rect(&self, rect: PaneRect, buf_scale: f32) -> (usize, usize) {
-        let pad_x = (GRID_PAD_X_LOGICAL as f32 * buf_scale).round() as i32;
-        let pad_y = (GRID_PAD_Y_LOGICAL as f32 * buf_scale).round() as i32;
-        let sb_reserve = (8.0 * buf_scale).round() as i32;
+        let s = vexel_ui::ui_layout_scale(buf_scale);
+        let pad_x = (self.padding_logical as f32 * s).round() as i32;
+        let pad_y = ((self.padding_logical * 4 / 5) as f32 * s).round() as i32;
+        let sb_reserve = (8.0 * s).round() as i32;
 
         let usable_w = (rect.w - pad_x * 2 - sb_reserve).max(self.atlas.cell_w * 10);
         let usable_h = (rect.h - pad_y * 2).max(self.atlas.cell_h * 2);
@@ -215,8 +279,9 @@ impl TermRenderer {
     ) -> Option<GridPos> {
         let px = (logical_x * self.render_scale as f64).round() as i32;
         let py = (logical_y * self.render_scale as f64).round() as i32;
-        let pad_x = (GRID_PAD_X_LOGICAL as f32 * self.render_scale).round() as i32;
-        let pad_y = (GRID_PAD_Y_LOGICAL as f32 * self.render_scale).round() as i32;
+        let s = vexel_ui::ui_layout_scale(self.render_scale);
+        let pad_x = (self.padding_logical as f32 * s).round() as i32;
+        let pad_y = ((self.padding_logical * 4 / 5) as f32 * s).round() as i32;
         let rect = self
             .pane_layouts
             .iter()
@@ -245,12 +310,42 @@ impl TermRenderer {
         None
     }
 
+    pub fn hit_test_scrollbar(&self, logical_x: f64, logical_y: f64) -> Option<(PaneId, ScrollbarMetrics, ScrollbarHit)> {
+        let px = (logical_x * self.render_scale as f64) as f32;
+        let py = (logical_y * self.render_scale as f64) as f32;
+        let slop = 4.0 * self.render_scale;
+        for &(pane_id, sb) in &self.pane_scrollbars {
+            let hit = sb.hit_test(px, py, slop);
+            if hit != ScrollbarHit::None {
+                return Some((pane_id, sb, hit));
+            }
+        }
+        None
+    }
+
+    pub fn hit_test_menu(&self, logical_x: f64, logical_y: f64) -> Option<TermMenuAction> {
+        let px = (logical_x * self.render_scale as f64) as f32;
+        let py = (logical_y * self.render_scale as f64) as f32;
+        self.menu_hits
+            .iter()
+            .find(|(r, _)| r.contains(px, py))
+            .map(|(_, act)| *act)
+    }
+
+    pub fn pane_rect(&self, pane_id: PaneId) -> Option<PaneRect> {
+        self.pane_layouts
+            .iter()
+            .find(|p| p.pane_id == pane_id)
+            .map(|p| p.rect)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         canvas: &mut Canvas,
         text: &mut TextEngine,
         theme: &Theme,
+        term_cfg: &TerminalConfig,
         palette: &TerminalPalette,
         tab_titles: &[String],
         active_tab: usize,
@@ -258,7 +353,10 @@ impl TermRenderer {
         panes: &[(PaneId, &TerminalGrid)],
         active_pane: PaneId,
         dragging_divider: Option<SplitId>,
-        search: Option<SearchOverlay<'_>>,
+        dragging_scrollbar: Option<PaneId>,
+        mut search: Option<SearchOverlay<'_>>,
+        context_menu: Option<TermContextMenu>,
+        show_close_confirm: bool,
         font_pt: f32,
         window_focused: bool,
         buf_scale: f32,
@@ -266,6 +364,11 @@ impl TermRenderer {
         self.tab_hits.clear();
         self.pane_layouts.clear();
         self.divider_layouts.clear();
+        self.pane_scrollbars.clear();
+        self.search_input_draw = None;
+        self.menu_rect = None;
+        self.menu_hits.clear();
+        self.confirm_rects = None;
         self.render_scale = buf_scale;
 
         let Some(&(_, grid)) = panes
@@ -278,11 +381,18 @@ impl TermRenderer {
 
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
-        let s = buf_scale.clamp(1.0, 3.0);
+        let s = vexel_ui::ui_layout_scale(buf_scale);
         let size_px = (font_pt * s).clamp(14.0, 64.0);
 
+        self.padding_logical = term_cfg.padding.clamp(0, 32);
+        let mono_font = term_cfg
+            .font_family
+            .as_deref()
+            .filter(|f| !f.trim().is_empty())
+            .unwrap_or(&theme.typography.mono_font)
+            .to_string();
         self.atlas
-            .ensure_metrics(text, &theme.typography.mono_font, size_px);
+            .ensure_metrics(text, &mono_font, size_px, term_cfg.line_height);
 
         // Clear full terminal background
         canvas.clear(palette.bg);
@@ -293,11 +403,51 @@ impl TermRenderer {
         canvas.fill_rect_fast(0, tab_h - (1.0 * s).round().max(1.0) as i32, w, (1.0 * s).round().max(1.0) as i32, palette.border);
 
         let ui_font = theme.typography.ui_font.clone();
-        let mono_font = theme.typography.mono_font.clone();
         let tab_sz = (12.0 * s).clamp(11.0, 32.0);
         let meta_sz = (10.5 * s).clamp(10.0, 26.0);
 
-        // Right-aligned live terminal telemetry pill ("110×32 · 12pt" or scrollback "↑ 42")
+        // Right-aligned gear button (Ctrl+, App Settings) + live terminal telemetry pill
+        let gear_w = (26.0 * s).round() as i32;
+        let gear_y = (3.0 * s).round() as i32;
+        let gear_h = (tab_h - (6.0 * s).round() as i32).max(16);
+        let gear_rect = Rect {
+            x: w - gear_w - (6.0 * s).round() as i32,
+            y: gear_y,
+            w: gear_w,
+            h: gear_h,
+        };
+        if self.hovered_tab == Some(TabBarHit::Settings) {
+            canvas.fill_rounded_rect(
+                gear_rect.x as f32,
+                gear_rect.y as f32,
+                gear_rect.w as f32,
+                gear_rect.h as f32,
+                (4.0 * s).clamp(3.0, 8.0),
+                palette.tab_hover_bg,
+            );
+        }
+        text.draw_text(
+            canvas,
+            "⚙",
+            gear_rect.x,
+            gear_rect.y,
+            gear_rect.w,
+            gear_rect.h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: (13.0 * s).clamp(11.0, 32.0),
+                bold: false,
+                color: if self.hovered_tab == Some(TabBarHit::Settings) {
+                    palette.fg
+                } else {
+                    palette.text_sec
+                },
+                align: TextAlign::Center,
+            },
+        );
+        self.tab_hits.push((gear_rect, TabBarHit::Settings));
+
         let meta_txt = if grid.scroll_offset > 0 {
             format!("↑ {}  ·  {}×{}  ·  {:.0}pt", grid.scroll_offset, grid.cols, grid.rows, font_pt)
         } else {
@@ -315,9 +465,9 @@ impl TermRenderer {
             },
             align: TextAlign::Right,
         };
-        let meta_w = (text.measure_width(&meta_txt, meta_style).ceil() as i32 + (16.0 * s) as i32).max(90);
-        let meta_x = w - meta_w - (8.0 * s).round() as i32;
-        if w > meta_w + (140.0 * s) as i32 {
+        let meta_w = (text.measure_width(&meta_txt, meta_style).ceil() as i32 + (12.0 * s) as i32).max(90);
+        let meta_x = gear_rect.x - meta_w - (6.0 * s).round() as i32;
+        if w > meta_w + gear_w + (150.0 * s) as i32 {
             text.draw_text(canvas, &meta_txt, meta_x, 0, meta_w, tab_h, meta_style);
         }
 
@@ -407,7 +557,7 @@ impl TermRenderer {
 
             let lbl_x = rect.x + (9.0 * s).round() as i32;
             let lbl_w = (close_rect.x - lbl_x - (4.0 * s).round() as i32).max(12);
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 title,
                 lbl_x,
@@ -483,15 +633,15 @@ impl TermRenderer {
         self.tab_hits.push((plus_rect, TabBarHit::NewTab));
 
         // 2. Terminal Cell Grid(s) — arbitrary 2D binary split-pane layout!
-        let pad_x = (GRID_PAD_X_LOGICAL as f32 * s).round() as i32;
-        let pad_y = (GRID_PAD_Y_LOGICAL as f32 * s).round() as i32;
+        let pad_x = (self.padding_logical as f32 * s).round() as i32;
+        let pad_y = ((self.padding_logical * 4 / 5) as f32 * s).round() as i32;
         let content_bounds = PaneRect {
             x: 0,
             y: tab_h,
             w: w.max(1),
             h: (h - tab_h).max(1),
         };
-        let div_px = Self::divider_px(s);
+        let div_px = Self::divider_px(buf_scale);
         tree.layout(
             content_bounds,
             div_px,
@@ -554,7 +704,12 @@ impl TermRenderer {
                         }
                     }
 
-                    let mut fg_col = resolve_color(cell.fg, palette, true, cell.flags.bold);
+                    let mut fg_col = resolve_color(
+                        cell.fg,
+                        palette,
+                        true,
+                        cell.flags.bold && term_cfg.bold_is_bright,
+                    );
                     let mut bg_col = resolve_color(cell.bg, palette, false, false);
                     if cell.flags.inverse {
                         std::mem::swap(&mut fg_col, &mut bg_col);
@@ -564,16 +719,19 @@ impl TermRenderer {
                     }
 
                     // Cell background fill (skip default bg unless inverted/selected/match/cursor!)
-                    if is_cursor && pane_focused {
+                    let is_block_cursor = is_cursor
+                        && pane_focused
+                        && term_cfg.cursor_style == CursorStyle::Block;
+                    if is_block_cursor {
                         canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.cursor);
-                        fg_col = palette.bg;
+                        fg_col = palette.bg.with_alpha(255);
                     } else {
                         if bg_col != palette.bg || cell.flags.inverse {
                             canvas.fill_rect_fast(cell_x, cell_y, cw, ch, bg_col);
                         }
                         if match_kind == 2 {
                             canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.accent);
-                            fg_col = palette.bg;
+                            fg_col = palette.bg.with_alpha(255);
                         } else if match_kind == 1 {
                             canvas.fill_rect_fast(cell_x, cell_y, cw, ch, Color::rgba(229, 160, 67, 130));
                         }
@@ -583,22 +741,27 @@ impl TermRenderer {
                     }
 
                     if cell.ch != ' ' && cell.ch != '\0' {
-                        let glyph = self.atlas.get_or_rasterize(
-                            text,
-                            cell.ch,
-                            size_px,
-                            cell.flags.bold,
-                            cell.flags.italic,
-                        );
-                        if glyph.width > 0 && glyph.height > 0 {
-                            canvas.blit_alpha_mask(
-                                &glyph.mask,
-                                glyph.width,
-                                glyph.height,
-                                cell_x + glyph.offset_x,
-                                cell_y + glyph.offset_y,
-                                fg_col,
+                        if matches!(cell.ch, '\u{E0B0}' | '\u{E0B2}') {
+                            draw_powerline_triangle(canvas, cell_x, cell_y, cw, ch, fg_col, cell.ch == '\u{E0B0}');
+                        } else {
+                            let glyph_y_offset = self.atlas.glyph_y_offset;
+                            let glyph = self.atlas.get_or_rasterize(
+                                text,
+                                cell.ch,
+                                size_px,
+                                cell.flags.bold,
+                                cell.flags.italic,
                             );
+                            if glyph.width > 0 && glyph.height > 0 {
+                                canvas.blit_alpha_mask(
+                                    &glyph.mask,
+                                    glyph.width,
+                                    glyph.height,
+                                    cell_x + glyph.offset_x,
+                                    cell_y + glyph.offset_y + glyph_y_offset,
+                                    fg_col,
+                                );
+                            }
                         }
                     }
 
@@ -611,8 +774,19 @@ impl TermRenderer {
                         canvas.fill_rect_fast(cell_x, cell_y + ch / 2, cw, line_t, fg_col);
                     }
 
-                    // Unfocused cursor: crisp hollow accent frame
-                    if is_cursor && !pane_focused {
+                    // Non-block focused cursor (Beam / Underline) and unfocused cursor indicator
+                    if is_cursor && pane_focused {
+                        let t = (2.0 * s).round().max(2.0) as i32;
+                        match term_cfg.cursor_style {
+                            CursorStyle::Block => {}
+                            CursorStyle::Beam => {
+                                canvas.fill_rect_fast(cell_x, cell_y, t, ch, palette.cursor);
+                            }
+                            CursorStyle::Underline => {
+                                canvas.fill_rect_fast(cell_x, cell_y + ch - t, cw, t, palette.cursor);
+                            }
+                        }
+                    } else if is_cursor && !pane_focused {
                         let t = (1.0 * s).round().max(1.0) as i32;
                         canvas.fill_rect_fast(cell_x, cell_y, cw, t, palette.cursor);
                         canvas.fill_rect_fast(cell_x, cell_y + ch - t, cw, t, palette.cursor);
@@ -622,24 +796,40 @@ impl TermRenderer {
                 }
             }
 
-            // 3. Subtle right-edge scrollback indicator per pane
+            // 3. Interactive right-edge scrollbar per pane
             let sb_len = p_grid.scrollback.len();
             if sb_len > 0 && !p_grid.is_alt_screen() {
-                let track_y = rect.y + pad_y;
-                let track_h = (rect.h - pad_y * 2).max(20);
-                let total_lines = (sb_len + p_grid.rows) as f32;
-                let thumb_h = ((p_grid.rows as f32 / total_lines) * track_h as f32)
-                    .clamp(24.0 * s, track_h as f32);
-                let pos_frac = 1.0 - (p_grid.scroll_offset as f32 / sb_len as f32).clamp(0.0, 1.0);
-                let thumb_y = track_y as f32 + pos_frac * (track_h as f32 - thumb_h);
-                let bar_w = (4.0 * s).round().max(3.0);
+                let track_y = (rect.y + pad_y) as f32;
+                let track_h = (rect.h - pad_y * 2).max(20) as f32;
+                let bar_w = (5.0 * s).round().max(4.0);
                 let bar_x = (slot_right as f32) - bar_w - (3.0 * s);
-                let col = if p_grid.scroll_offset > 0 {
-                    palette.accent.with_alpha(190)
-                } else {
-                    palette.text_sec.with_alpha(70)
-                };
-                canvas.fill_rounded_rect(bar_x, thumb_y, bar_w, thumb_h, bar_w * 0.5, col);
+                let top_offset = sb_len.saturating_sub(p_grid.scroll_offset);
+                if let Some(sb) = ScrollbarMetrics::compute(
+                    bar_x,
+                    track_y,
+                    bar_w,
+                    track_h,
+                    sb_len + p_grid.rows,
+                    p_grid.rows,
+                    top_offset,
+                    24.0 * s,
+                ) {
+                    let is_drag = dragging_scrollbar == Some(pane_layout.pane_id);
+                    let is_hov = self.hovered_scrollbar == Some(pane_layout.pane_id);
+                    sb.render(canvas, is_hov || p_grid.scroll_offset > 0, is_drag, theme);
+                    self.pane_scrollbars.push((pane_layout.pane_id, sb));
+                }
+            }
+
+            // Subtle inactive-pane veil when multiple split panes are visible
+            if multi_pane && !is_active_pane {
+                canvas.fill_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    Color::rgba(0, 0, 0, 34),
+                );
             }
         }
 
@@ -656,56 +846,146 @@ impl TermRenderer {
         }
 
         // 4. Floating Scrollback Search Bar (Ctrl+Shift+F)
-        if let Some(so) = search {
-            let bar_w = (310.0 * s).min((w as f32) - 24.0 * s).max(160.0);
-            let bar_h = 32.0 * s;
+        if let Some(ref mut so) = search {
+            let bar_w = (340.0 * s).min((w as f32) - 24.0 * s).max(180.0);
+            let bar_h = 38.0 * s;
             let bar_x = (w as f32) - bar_w - 12.0 * s;
             let bar_y = tab_h as f32 + 8.0 * s;
-            canvas.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 6.0 * s, palette.tabbar_bg.with_alpha(244));
-            canvas.stroke_rounded_rect(bar_x, bar_y, bar_w, bar_h, 6.0 * s, (1.25 * s).max(1.5), palette.accent);
+            canvas.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 6.0 * s, palette.tabbar_bg.with_alpha(248));
+            canvas.stroke_rounded_rect(bar_x, bar_y, bar_w, bar_h, 6.0 * s, (1.25 * s).max(1.5), palette.border);
+
+            let count_w = 56.0 * s;
+            let inp_x = bar_x + 6.0 * s;
+            let inp_y = bar_y + 4.0 * s;
+            let inp_w = (bar_w - count_w - 14.0 * s).max(80.0 * s);
+            let inp_h = bar_h - 8.0 * s;
+            let placeholder = vexel_i18n::t("term.search_placeholder");
+            let draw_res = so.input.render(
+                canvas,
+                text,
+                inp_x,
+                inp_y,
+                inp_w,
+                inp_h,
+                s,
+                theme,
+                &placeholder,
+                11.5 * s,
+                None,
+            );
+            self.search_input_draw = Some(draw_res);
 
             let count_lbl = if so.matches.is_empty() {
-                if so.query.is_empty() {
-                    vexel_i18n::t("term.search_placeholder")
+                if so.input.is_empty() {
+                    String::new()
                 } else {
                     "0/0".to_string()
                 }
             } else {
                 format!("{}/{}", so.active_idx + 1, so.matches.len())
             };
-            let query_disp = format!("🔍 {}_", so.query);
-            text.draw_text(
+            if !count_lbl.is_empty() {
+                text.draw_text(
+                    canvas,
+                    &count_lbl,
+                    (bar_x + bar_w - count_w - 6.0 * s).round() as i32,
+                    bar_y.round() as i32,
+                    count_w.round() as i32,
+                    bar_h.round() as i32,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: 10.5 * s,
+                        bold: true,
+                        color: if so.matches.is_empty() { palette.text_sec } else { palette.accent },
+                        align: TextAlign::Right,
+                    },
+                );
+            }
+        }
+
+        // 5. Right-click Context Menu
+        if let Some(menu) = context_menu {
+            let items: Vec<(TermMenuAction, String, bool)> = vec![
+                (TermMenuAction::Copy, vexel_i18n::t("ux.term_menu_copy"), menu.has_selection),
+                (TermMenuAction::Paste, vexel_i18n::t("ux.term_menu_paste"), true),
+                (TermMenuAction::SplitH, vexel_i18n::t("ux.term_menu_split_h"), true),
+                (TermMenuAction::SplitV, vexel_i18n::t("ux.term_menu_split_v"), true),
+                (TermMenuAction::Search, vexel_i18n::t("ux.term_menu_search"), true),
+                (TermMenuAction::Settings, vexel_i18n::t("ux.app_settings_menu"), true),
+                (TermMenuAction::ClosePane, vexel_i18n::t("ux.term_menu_close"), true),
+            ];
+            let item_h = 28.0 * s;
+            let pad = 5.0 * s;
+            let menu_w = 186.0 * s;
+            let menu_h = pad * 2.0 + item_h * items.len() as f32;
+            let mx = ((menu.x as f32) * s).clamp(6.0 * s, (w as f32 - menu_w - 6.0 * s).max(6.0 * s));
+            let my = ((menu.y as f32) * s).clamp(tab_h as f32 + 4.0 * s, (h as f32 - menu_h - 6.0 * s).max(tab_h as f32 + 4.0 * s));
+            let mr = UiRect::new(mx, my, menu_w, menu_h);
+            self.menu_rect = Some(mr);
+
+            let rad = 7.0 * s;
+            canvas.fill_rounded_rect(mx, my + 3.0 * s, menu_w, menu_h, rad, Color::rgba(0, 0, 0, 95));
+            canvas.fill_rounded_rect(mx, my, menu_w, menu_h, rad, palette.tabbar_bg.with_alpha(250));
+            canvas.stroke_rounded_rect(mx, my, menu_w, menu_h, rad, (1.0 * s).max(1.0), palette.border);
+
+            for (idx, (act, label, enabled)) in items.into_iter().enumerate() {
+                let ry = my + pad + idx as f32 * item_h;
+                let r = UiRect::new(mx + pad, ry, menu_w - pad * 2.0, item_h);
+                let is_hov = enabled && self.hovered_menu == Some(act);
+                if is_hov {
+                    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 4.0 * s, palette.accent.with_alpha(55));
+                }
+                text.draw_text_ellipsized(
+                    canvas,
+                    &label,
+                    (r.x + 10.0 * s).round() as i32,
+                    r.y.round() as i32,
+                    (r.w - 16.0 * s).round() as i32,
+                    r.h.round() as i32,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: 12.0 * s,
+                        bold: false,
+                        color: if !enabled {
+                            palette.text_sec.with_alpha(110)
+                        } else if act == TermMenuAction::ClosePane && is_hov {
+                            Color::from_hex(&theme.colors.err).unwrap_or(palette.fg)
+                        } else {
+                            palette.fg
+                        },
+                        align: TextAlign::Left,
+                    },
+                );
+                if enabled {
+                    self.menu_hits.push((r, act));
+                }
+            }
+        }
+
+        // 6. Foreground Process Close Confirmation Modal
+        if show_close_confirm {
+            let title = vexel_i18n::t("ux.confirm_close_term_title");
+            let msg = vexel_i18n::t("ux.confirm_close_term_msg");
+            let confirm_lbl = vexel_i18n::t("ux.btn_close");
+            let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
+            let rects = draw_confirm_modal(
                 canvas,
-                &query_disp,
-                (bar_x + 10.0 * s) as i32,
-                bar_y as i32,
-                (bar_w * 0.68) as i32,
-                bar_h as i32,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: 11.5 * s,
-                    bold: false,
-                    color: palette.fg,
-                    align: TextAlign::Left,
-                },
+                text,
+                w as f32,
+                h as f32,
+                s,
+                theme,
+                &title,
+                &msg,
+                &confirm_lbl,
+                &cancel_lbl,
+                true,
+                self.hovered_confirm == Some(true),
+                self.hovered_confirm == Some(false),
             );
-            text.draw_text(
-                canvas,
-                &count_lbl,
-                (bar_x + bar_w * 0.68) as i32,
-                bar_y as i32,
-                (bar_w * 0.30 - 6.0 * s) as i32,
-                bar_h as i32,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: 10.5 * s,
-                    bold: true,
-                    color: if so.matches.is_empty() { palette.text_sec } else { palette.accent },
-                    align: TextAlign::Right,
-                },
-            );
+            self.confirm_rects = Some(rects);
         }
     }
 }
@@ -722,5 +1002,46 @@ fn resolve_color(c: TermColor, palette: &TerminalPalette, is_fg: bool, bold_brig
             }
         }
         TermColor::Rgb(r, g, b) => Color::rgba(r, g, b, 255),
+    }
+}
+
+/// Renders crisp, full-cell-height anti-aliased Powerline triangles (`U+E0B0` / `U+E0B2`)
+/// so Agnoster/Powerline prompts have zero vertical seams at any font or line-height.
+fn draw_powerline_triangle(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: Color,
+    points_right: bool,
+) {
+    if w <= 0 || h <= 0 || color.a == 0 {
+        return;
+    }
+    let mid = (h as f32) * 0.5;
+    for dy in 0..h {
+        let frac = (1.0 - ((dy as f32 + 0.5) - mid).abs() / mid).clamp(0.0, 1.0);
+        let edge = frac * (w as f32);
+        let full = (edge.floor() as i32).clamp(0, w);
+        let rem = edge - full as f32;
+        let py = y + dy;
+        if points_right {
+            if full > 0 {
+                canvas.fill_rect_fast(x, py, full, 1, color);
+            }
+            if full < w && rem > 0.02 {
+                let aa = ((color.a as f32) * rem).round().clamp(0.0, 255.0) as u8;
+                canvas.blend_pixel(x + full, py, color.with_alpha(aa));
+            }
+        } else {
+            if full > 0 {
+                canvas.fill_rect_fast(x + w - full, py, full, 1, color);
+            }
+            if full < w && rem > 0.02 {
+                let aa = ((color.a as f32) * rem).round().clamp(0.0, 255.0) as u8;
+                canvas.blend_pixel(x + w - full - 1, py, color.with_alpha(aa));
+            }
+        }
     }
 }

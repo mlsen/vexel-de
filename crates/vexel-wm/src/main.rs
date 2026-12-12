@@ -175,9 +175,7 @@ fn main() {
         eprintln!("Failed to load theme {}: {e}", theme_path.display());
         std::process::exit(1);
     });
-    if let Some(scale) = config.ui_scale {
-        theme.typography.ui_scale = scale;
-    }
+    config.apply_to_theme(&mut theme);
 
     let mut event_loop: EventLoop<'static, VexelState> =
         EventLoop::try_new().expect("failed to create calloop event loop");
@@ -213,7 +211,6 @@ fn main() {
         !cli.no_shell,
         apply_host_theme_sync,
     );
-    state.spawn_theme_sync();
 
     loop_handle
         .insert_source(listening_socket, |client_stream, _, state| {

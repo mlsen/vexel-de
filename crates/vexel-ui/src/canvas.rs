@@ -64,6 +64,42 @@ impl Canvas {
         );
     }
 
+    /// Fills a rectangle with independent corner radii `(top_left, top_right, bottom_right, bottom_left)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect_corners(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r_tl: f32,
+        r_tr: f32,
+        r_br: f32,
+        r_bl: f32,
+        color: Color,
+    ) {
+        if w <= 0.0 || h <= 0.0 || color.a == 0 {
+            return;
+        }
+        if r_tl <= 0.5 && r_tr <= 0.5 && r_br <= 0.5 && r_bl <= 0.5 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        let Some(path) = rounded_rect_corners_path(x, y, w, h, r_tl, r_tr, r_br, r_bl) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(color.to_tiny_skia());
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn stroke_rounded_rect(
         &mut self,
@@ -93,6 +129,82 @@ impl Canvas {
         paint.anti_alias = true;
         let stroke = Stroke {
             width: stroke_width,
+            ..Stroke::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    /// Draws an anti-aliased straight line segment with rounded caps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line_aa(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stroke_width: f32,
+        color: Color,
+    ) {
+        if stroke_width <= 0.0 || color.a == 0 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y1);
+        let Some(path) = pb.finish() else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(color.to_tiny_skia());
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: stroke_width,
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Stroke::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    /// Draws an anti-aliased circular arc (angles in radians, 0 = right, increasing clockwise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+        stroke_width: f32,
+        color: Color,
+    ) {
+        if radius <= 0.5 || sweep_angle.abs() < 1e-4 || stroke_width <= 0.0 || color.a == 0 {
+            return;
+        }
+        let steps = ((sweep_angle.abs() * radius * 0.5).ceil() as usize).clamp(12, 96);
+        let mut pb = PathBuilder::new();
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let a = start_angle + sweep_angle * t;
+            let px = cx + radius * a.cos();
+            let py = cy + radius * a.sin();
+            if i == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        let Some(path) = pb.finish() else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(color.to_tiny_skia());
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: stroke_width,
+            line_cap: tiny_skia::LineCap::Round,
             ..Stroke::default()
         };
         self.pixmap
@@ -1045,6 +1157,37 @@ impl Canvas {
         }
     }
 
+    /// Copies all pixels from `src` into `self` via a single `memcpy` when dimensions match.
+    pub fn copy_from(&mut self, src: &Canvas) {
+        if self.width() == src.width() && self.height() == src.height() {
+            self.pixmap.data_mut().copy_from_slice(src.pixmap.data());
+        }
+    }
+
+    /// Copies a clipped sub-rectangle `(x, y, w, h)` from `src` into `self` using row `memcpy`.
+    pub fn copy_rect_from(&mut self, src: &Canvas, x: i32, y: i32, w: i32, h: i32) {
+        if w <= 0 || h <= 0 || self.width() != src.width() || self.height() != src.height() {
+            return;
+        }
+        let cw = self.width() as i32;
+        let ch = self.height() as i32;
+        let x0 = x.clamp(0, cw);
+        let y0 = y.clamp(0, ch);
+        let x1 = (x + w).clamp(0, cw);
+        let y1 = (y + h).clamp(0, ch);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let stride = cw as usize * 4;
+        let row_bytes = (x1 - x0) as usize * 4;
+        let src_data = src.pixmap.data();
+        let dst_data = self.pixmap.data_mut();
+        for row in y0..y1 {
+            let off = row as usize * stride + x0 as usize * 4;
+            dst_data[off..off + row_bytes].copy_from_slice(&src_data[off..off + row_bytes]);
+        }
+    }
+
     /// Swizzle premultiplied RGBA -> premultiplied BGRA for Wayland `wl_shm::Format::Argb8888`.
     pub fn write_wl_shm_argb8888(&self, dst: &mut [u8]) {
         let src = self.pixmap.data();
@@ -1057,24 +1200,110 @@ impl Canvas {
             *d = bgra.to_ne_bytes();
         }
     }
+
+    /// Swizzle only a clipped sub-rectangle `(x, y, w, h)` into a full-frame BGRA buffer.
+    pub fn write_wl_shm_argb8888_rect(&self, dst: &mut [u8], x: i32, y: i32, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let cw = self.width() as i32;
+        let ch = self.height() as i32;
+        let x0 = x.clamp(0, cw);
+        let y0 = y.clamp(0, ch);
+        let x1 = (x + w).clamp(0, cw);
+        let y1 = (y + h).clamp(0, ch);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let stride = cw as usize * 4;
+        let row_bytes = (x1 - x0) as usize * 4;
+        let src_data = self.pixmap.data();
+        if dst.len() < src_data.len() {
+            return;
+        }
+        for row in y0..y1 {
+            let off = row as usize * stride + x0 as usize * 4;
+            let s_row = &src_data[off..off + row_bytes];
+            let d_row = &mut dst[off..off + row_bytes];
+            for (s, d) in s_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let px = u32::from_ne_bytes(*s);
+                let bgra =
+                    (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+                *d = bgra.to_ne_bytes();
+            }
+        }
+    }
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
-    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
-    let k = 0.552_284_8 * r;
+    rounded_rect_corners_path(x, y, w, h, r, r, r, r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rounded_rect_corners_path(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r_tl: f32,
+    r_tr: f32,
+    r_br: f32,
+    r_bl: f32,
+) -> Option<Path> {
+    let mut tl = r_tl.max(0.0);
+    let mut tr = r_tr.max(0.0);
+    let mut br = r_br.max(0.0);
+    let mut bl = r_bl.max(0.0);
+
+    let mut scale = 1.0f32;
+    if tl + tr > w && tl + tr > 0.0 {
+        scale = scale.min(w / (tl + tr));
+    }
+    if bl + br > w && bl + br > 0.0 {
+        scale = scale.min(w / (bl + br));
+    }
+    if tl + bl > h && tl + bl > 0.0 {
+        scale = scale.min(h / (tl + bl));
+    }
+    if tr + br > h && tr + br > 0.0 {
+        scale = scale.min(h / (tr + br));
+    }
+    tl *= scale;
+    tr *= scale;
+    br *= scale;
+    bl *= scale;
+
+    const KAPPA: f32 = 0.552_284_8;
     let x1 = x + w;
     let y1 = y + h;
 
     let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x1 - r, y);
-    pb.cubic_to(x1 - r + k, y, x1, y + r - k, x1, y + r);
-    pb.line_to(x1, y1 - r);
-    pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
-    pb.line_to(x + r, y1);
-    pb.cubic_to(x + r - k, y1, x, y1 - r + k, x, y1 - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.move_to(x + tl, y);
+    pb.line_to(x1 - tr, y);
+    if tr > 0.0 {
+        let k = KAPPA * tr;
+        pb.cubic_to(x1 - tr + k, y, x1, y + tr - k, x1, y + tr);
+    }
+    pb.line_to(x1, y1 - br);
+    if br > 0.0 {
+        let k = KAPPA * br;
+        pb.cubic_to(x1, y1 - br + k, x1 - br + k, y1, x1 - br, y1);
+    }
+    pb.line_to(x + bl, y1);
+    if bl > 0.0 {
+        let k = KAPPA * bl;
+        pb.cubic_to(x + bl - k, y1, x, y1 - bl + k, x, y1 - bl);
+    }
+    pb.line_to(x, y + tl);
+    if tl > 0.0 {
+        let k = KAPPA * tl;
+        pb.cubic_to(x, y + tl - k, x + tl - k, y, x + tl, y);
+    }
     pb.close();
     pb.finish()
 }
@@ -1155,5 +1384,30 @@ mod tests {
         assert_eq!(bar.as_rgba_bytes()[3], 0); // top-left corner clipped
         let mid_bar = (8 * 32 + 16) * 4;
         assert_eq!(bar.as_rgba_bytes()[mid_bar + 3], 255); // interior opaque frosted glass
+    }
+
+    #[test]
+    fn fill_rounded_rect_corners_clips_only_requested_corners() {
+        let mut top = Canvas::new(24, 16).unwrap();
+        top.clear(Color::TRANSPARENT);
+        top.fill_rounded_rect_corners(0.0, 0.0, 24.0, 16.0, 6.0, 6.0, 0.0, 0.0, Color::WHITE);
+        let b = top.as_rgba_bytes();
+        // Top corners clipped (transparent)
+        assert_eq!(b[3], 0);
+        assert_eq!(b[23 * 4 + 3], 0);
+        // Bottom corners sharp (opaque)
+        assert_eq!(b[(15 * 24) * 4 + 3], 255);
+        assert_eq!(b[(15 * 24 + 23) * 4 + 3], 255);
+
+        let mut bot = Canvas::new(24, 16).unwrap();
+        bot.clear(Color::TRANSPARENT);
+        bot.fill_rounded_rect_corners(0.0, 0.0, 24.0, 16.0, 0.0, 0.0, 6.0, 6.0, Color::WHITE);
+        let b2 = bot.as_rgba_bytes();
+        // Top corners sharp (opaque)
+        assert_eq!(b2[3], 255);
+        assert_eq!(b2[23 * 4 + 3], 255);
+        // Bottom corners clipped (transparent)
+        assert_eq!(b2[(15 * 24) * 4 + 3], 0);
+        assert_eq!(b2[(15 * 24 + 23) * 4 + 3], 0);
     }
 }

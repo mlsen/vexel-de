@@ -32,8 +32,13 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, TextEngine};
+use vexel_protocol::{
+    app_config_display_path, IpcMethod, IpcRequest, IpcResponse, Theme, ViewAppConfig,
+};
+use vexel_ui::{
+    query_wm_locale, ui_layout_scale, Canvas, SettingRow, SettingsModalHit, SettingsModalState,
+    TextEngine,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -44,10 +49,26 @@ use crate::loader::{
     decode_image_file, edited_copy_path, parse_basic_exif, scan_folder_images, DecodedImage,
     ImagePrefetcher,
 };
-use crate::ui::{ViewHit, ViewRenderer};
+use crate::ui::{RenderDamage, ViewHit, ViewRenderer};
 
 const BTN_LEFT: u32 = 0x110;
 const BUF_SCALE: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    Step(isize),
+    Jump(usize),
+    Close,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CropDrag {
+    New,
+    /// `(last_img_x, last_img_y)`
+    Move(f64, f64),
+    /// Handle index 0..8 (0=TL, 1=T, 2=TR, 3=R, 4=BR, 5=B, 6=BL, 7=L)
+    Resize(u8),
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "vexel-view", about = "VEXEL DE High-Performance Wayland Image Viewer & Quick Editor")]
@@ -76,6 +97,8 @@ struct ViewApp {
     exit: bool,
 
     theme: Theme,
+    app_cfg: ViewAppConfig,
+    settings_modal: SettingsModalState,
     images: Vec<PathBuf>,
     index: usize,
     prefetcher: ImagePrefetcher,
@@ -83,6 +106,9 @@ struct ViewApp {
     loading: bool,
     error_msg: Option<String>,
     modified: bool,
+    undo_stack: Vec<DecodedImage>,
+    pending_action: Option<PendingAction>,
+    fullscreen: bool,
 
     // Viewport transform in physical buffer pixels relative to viewport origin!
     zoom: f64,
@@ -91,7 +117,7 @@ struct ViewApp {
     auto_fit: bool,
     crop_mode: bool,
     crop_rect: Option<(f64, f64, f64, f64)>,
-    crop_dragging: bool,
+    crop_drag: Option<CropDrag>,
     show_info: bool,
     exif_tags: Vec<(String, String)>,
     slideshow: bool,
@@ -101,10 +127,15 @@ struct ViewApp {
     status_until: Option<Instant>,
     last_title: String,
     last_theme_poll: Instant,
+    frame_pending_since: Option<Instant>,
 
     text_engine: TextEngine,
     renderer: ViewRenderer,
     canvas: Option<Canvas>,
+    shm_argb: Vec<u8>,
+    shm_full_dirty: bool,
+    img_generation: u64,
+    theme_generation: u64,
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -118,6 +149,10 @@ struct ViewApp {
 }
 
 impl ViewApp {
+    fn bump_img_gen(&mut self) {
+        self.img_generation = self.img_generation.wrapping_add(1);
+    }
+
     fn set_status(&mut self, msg: impl Into<String>) {
         self.status_msg = msg.into();
         self.status_until = Some(Instant::now() + Duration::from_secs(4));
@@ -186,8 +221,191 @@ impl ViewApp {
         self.zoom = new_zoom;
         self.pan_x = cx - img_x * new_zoom;
         self.pan_y = cy - img_y * new_zoom;
+        self.clamp_pan();
         self.auto_fit = false;
         self.dirty = true;
+    }
+
+    fn clamp_pan(&mut self) {
+        let Some(ref img) = self.current_img else {
+            return;
+        };
+        let (vw, vh) = self.viewport_size_phys();
+        let img_w = img.width as f64 * self.zoom;
+        let img_h = img.height as f64 * self.zoom;
+        let margin = 48.0 * BUF_SCALE as f64;
+        if img_w <= vw {
+            self.pan_x = (vw - img_w) * 0.5;
+        } else {
+            self.pan_x = self.pan_x.clamp(vw - img_w - margin, margin);
+        }
+        if img_h <= vh {
+            self.pan_y = (vh - img_h) * 0.5;
+        } else {
+            self.pan_y = self.pan_y.clamp(vh - img_h - margin, margin);
+        }
+    }
+
+    fn push_undo(&mut self) {
+        if let Some(ref img) = self.current_img {
+            self.undo_stack.push(img.clone());
+            if self.undo_stack.len() > 16 {
+                self.undo_stack.remove(0);
+            }
+        }
+    }
+
+    fn undo_edit(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.current_img = Some(prev);
+            self.bump_img_gen();
+            self.modified = !self.undo_stack.is_empty();
+            if self.auto_fit {
+                self.fit_to_window();
+            } else {
+                self.clamp_pan();
+                self.dirty = true;
+            }
+            self.set_status(vexel_i18n::t("ux.btn_undo"));
+        }
+    }
+
+    fn request_step_image(&mut self, delta: isize) {
+        if self.images.len() <= 1 {
+            return;
+        }
+        if self.modified {
+            self.pending_action = Some(PendingAction::Step(delta));
+            self.renderer.hovered_confirm = None;
+            self.dirty = true;
+        } else {
+            self.step_image(delta);
+        }
+    }
+
+    fn request_jump_image(&mut self, target: usize) {
+        if target >= self.images.len() || target == self.index {
+            return;
+        }
+        if self.modified {
+            self.pending_action = Some(PendingAction::Jump(target));
+            self.renderer.hovered_confirm = None;
+            self.dirty = true;
+        } else {
+            self.index = target;
+            self.load_current(false);
+        }
+    }
+
+    fn request_close_window(&mut self) {
+        if self.modified {
+            self.pending_action = Some(PendingAction::Close);
+            self.renderer.hovered_confirm = None;
+            self.dirty = true;
+        } else {
+            self.exit = true;
+        }
+    }
+
+    fn execute_pending_action(&mut self) {
+        let Some(act) = self.pending_action.take() else {
+            return;
+        };
+        match act {
+            PendingAction::Step(d) => self.step_image(d),
+            PendingAction::Jump(idx) => {
+                self.index = idx;
+                self.load_current(false);
+            }
+            PendingAction::Close => self.exit = true,
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        if self.fullscreen {
+            self.window.set_fullscreen(None);
+        } else {
+            self.window.unset_fullscreen();
+        }
+        self.dirty = true;
+    }
+
+    fn copy_image_to_clipboard(&mut self) {
+        let Some(ref img) = self.current_img else {
+            return;
+        };
+        let tmp = std::env::temp_dir().join("vexel-view-clipboard.png");
+        if img.save_to(&tmp).is_err() {
+            self.set_status(vexel_i18n::t("ux.copy_failed"));
+            return;
+        }
+        let socket = default_socket_path();
+        let ok = UnixStream::connect(socket)
+            .ok()
+            .and_then(|mut stream| {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                let req = IpcRequest::new(
+                    1,
+                    IpcMethod::SetClipboard {
+                        text: None,
+                        png_path: Some(tmp.to_string_lossy().into_owned()),
+                    },
+                );
+                let payload = serde_json::to_string(&req).ok()?;
+                writeln!(stream, "{payload}").ok()?;
+                stream.flush().ok()?;
+                Some(())
+            })
+            .is_some();
+        if ok {
+            self.set_status(vexel_i18n::t("ux.copied_toast"));
+        } else {
+            self.set_status(vexel_i18n::t("ux.copy_failed"));
+        }
+    }
+
+    fn hit_test_crop_handle(&self, logical_x: f64, logical_y: f64) -> Option<CropDrag> {
+        let (ix0, iy0, ix1, iy1) = self.crop_rect?;
+        let vp = ViewRenderer::viewport_rect_for(
+            (self.width * BUF_SCALE) as i32,
+            (self.height * BUF_SCALE) as i32,
+            BUF_SCALE as f32,
+        );
+        let px = logical_x * BUF_SCALE as f64;
+        let py = logical_y * BUF_SCALE as f64;
+        let sx0 = vp.x as f64 + self.pan_x + ix0.min(ix1) * self.zoom;
+        let sy0 = vp.y as f64 + self.pan_y + iy0.min(iy1) * self.zoom;
+        let sx1 = vp.x as f64 + self.pan_x + ix0.max(ix1) * self.zoom;
+        let sy1 = vp.y as f64 + self.pan_y + iy0.max(iy1) * self.zoom;
+        if (sx1 - sx0) < 8.0 || (sy1 - sy0) < 8.0 {
+            return None;
+        }
+        let tol = 11.0 * BUF_SCALE as f64;
+        let near_l = (px - sx0).abs() <= tol && py >= sy0 - tol && py <= sy1 + tol;
+        let near_r = (px - sx1).abs() <= tol && py >= sy0 - tol && py <= sy1 + tol;
+        let near_t = (py - sy0).abs() <= tol && px >= sx0 - tol && px <= sx1 + tol;
+        let near_b = (py - sy1).abs() <= tol && px >= sx0 - tol && px <= sx1 + tol;
+        let handle = match (near_l, near_r, near_t, near_b) {
+            (true, _, true, _) => Some(0),
+            (_, true, true, _) => Some(2),
+            (_, true, _, true) => Some(4),
+            (true, _, _, true) => Some(6),
+            (_, _, true, _) => Some(1),
+            (_, true, _, _) => Some(3),
+            (_, _, _, true) => Some(5),
+            (true, _, _, _) => Some(7),
+            _ => None,
+        };
+        if let Some(h) = handle {
+            return Some(CropDrag::Resize(h));
+        }
+        if px >= sx0 && px <= sx1 && py >= sy0 && py <= sy1 {
+            let (ix, iy) = self.screen_to_img_coords(logical_x, logical_y)?;
+            return Some(CropDrag::Move(ix, iy));
+        }
+        None
     }
 
     fn prefetch_neighbors(&mut self) {
@@ -206,12 +424,14 @@ impl ViewApp {
 
     fn load_current(&mut self, sync_fallback: bool) {
         self.modified = false;
+        self.undo_stack.clear();
         self.error_msg = None;
         self.crop_mode = false;
         self.crop_rect = None;
-        self.crop_dragging = false;
+        self.crop_drag = None;
         let Some(path) = self.images.get(self.index).cloned() else {
             self.current_img = None;
+            self.bump_img_gen();
             self.exif_tags.clear();
             self.loading = false;
             self.dirty = true;
@@ -221,6 +441,7 @@ impl ViewApp {
 
         if let Some(cached) = self.prefetcher.get_cached(&path) {
             self.current_img = Some((*cached).clone());
+            self.bump_img_gen();
             self.loading = false;
             self.fit_to_window();
             self.prefetch_neighbors();
@@ -232,11 +453,13 @@ impl ViewApp {
                 Ok(img) => {
                     self.prefetcher.update_cached(img.clone());
                     self.current_img = Some(img);
+                    self.bump_img_gen();
                     self.loading = false;
                     self.fit_to_window();
                 }
                 Err(err) => {
                     self.current_img = None;
+                    self.bump_img_gen();
                     self.loading = false;
                     self.error_msg = Some(err);
                     self.dirty = true;
@@ -262,7 +485,7 @@ impl ViewApp {
         self.load_current(false);
     }
 
-    fn process_key_repeat(&mut self, qh: &QueueHandle<Self>) {
+    fn process_key_repeat(&mut self) {
         let Some((sym, next_at, _)) = self.held_nav else {
             return;
         };
@@ -283,9 +506,6 @@ impl ViewApp {
                 self.zoom_at_cursor(1.0 / 1.15, cx, cy);
             }
             _ => {}
-        }
-        if self.dirty {
-            self.draw(qh);
         }
     }
 
@@ -317,12 +537,14 @@ impl ViewApp {
             self.set_status(vexel_i18n::t("view.status_crop_too_small"));
             return;
         }
+        self.push_undo();
         let cropped = self
             .current_img
             .as_mut()
             .map(|img| img.crop(cx, cy, cw, ch))
             .unwrap_or(false);
         if cropped {
+            self.bump_img_gen();
             self.modified = true;
             self.crop_mode = false;
             self.fit_to_window();
@@ -330,6 +552,98 @@ impl ViewApp {
                 "view.status_cropped",
                 &[("w", &cw.to_string()), ("h", &ch.to_string())],
             ));
+        } else {
+            self.undo_stack.pop();
+        }
+    }
+
+    fn save_app_cfg(&mut self) {
+        if let Err(err) = self.app_cfg.save() {
+            warn!(error = %err, "failed to save view.kdl");
+        }
+    }
+
+    fn build_settings_rows(app_cfg: &ViewAppConfig) -> Vec<SettingRow> {
+        vec![
+            SettingRow::Section {
+                title: vexel_i18n::t("ux.app_set_sec_view"),
+            },
+            SettingRow::Toggle {
+                id: 1,
+                label: vexel_i18n::t("ux.view_set_auto_fit"),
+                desc: None,
+                value: app_cfg.auto_fit,
+            },
+            SettingRow::Toggle {
+                id: 2,
+                label: vexel_i18n::t("ux.view_set_show_info"),
+                desc: None,
+                value: app_cfg.show_info,
+            },
+            SettingRow::Choice {
+                id: 3,
+                label: vexel_i18n::t("ux.view_set_slideshow"),
+                desc: None,
+                options: vec![
+                    ("2".into(), "2s".into()),
+                    ("3".into(), "3s".into()),
+                    ("4".into(), "4s".into()),
+                    ("6".into(), "6s".into()),
+                    ("10".into(), "10s".into()),
+                ],
+                selected: app_cfg.slideshow_secs.to_string(),
+            },
+        ]
+    }
+
+    fn handle_settings_action(&mut self, action: SettingsModalHit) {
+        match action {
+            SettingsModalHit::Close => {
+                self.settings_modal.close();
+                self.shm_full_dirty = true;
+                self.dirty = true;
+            }
+            SettingsModalHit::Reset => {
+                self.app_cfg = ViewAppConfig::default();
+                self.show_info = self.app_cfg.show_info;
+                self.auto_fit = self.app_cfg.auto_fit;
+                if self.auto_fit {
+                    self.fit_to_window();
+                } else {
+                    self.zoom_to_100();
+                }
+                self.save_app_cfg();
+                self.shm_full_dirty = true;
+                self.dirty = true;
+            }
+            SettingsModalHit::Toggle(1) => {
+                self.app_cfg.auto_fit = !self.app_cfg.auto_fit;
+                self.auto_fit = self.app_cfg.auto_fit;
+                if self.auto_fit {
+                    self.fit_to_window();
+                } else {
+                    self.zoom_to_100();
+                }
+                self.save_app_cfg();
+                self.shm_full_dirty = true;
+                self.dirty = true;
+            }
+            SettingsModalHit::Toggle(2) => {
+                self.app_cfg.show_info = !self.app_cfg.show_info;
+                self.show_info = self.app_cfg.show_info;
+                self.save_app_cfg();
+                self.shm_full_dirty = true;
+                self.dirty = true;
+            }
+            SettingsModalHit::Choice(3, val) => {
+                if let Ok(secs) = val.parse::<u64>() {
+                    self.app_cfg.slideshow_secs = secs.clamp(1, 60);
+                    self.save_app_cfg();
+                    self.shm_full_dirty = true;
+                    self.dirty = true;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -348,12 +662,18 @@ impl ViewApp {
     }
 
     fn rotate_cw(&mut self) {
+        if self.current_img.is_none() {
+            return;
+        }
+        self.push_undo();
         if let Some(ref mut img) = self.current_img {
             img.rotate_90_cw();
+            self.bump_img_gen();
             self.modified = true;
             if self.auto_fit {
                 self.fit_to_window();
             } else {
+                self.clamp_pan();
                 self.dirty = true;
             }
             self.set_status(vexel_i18n::t("view.status_rot_cw"));
@@ -361,12 +681,18 @@ impl ViewApp {
     }
 
     fn rotate_ccw(&mut self) {
+        if self.current_img.is_none() {
+            return;
+        }
+        self.push_undo();
         if let Some(ref mut img) = self.current_img {
             img.rotate_90_ccw();
+            self.bump_img_gen();
             self.modified = true;
             if self.auto_fit {
                 self.fit_to_window();
             } else {
+                self.clamp_pan();
                 self.dirty = true;
             }
             self.set_status(vexel_i18n::t("view.status_rot_ccw"));
@@ -374,8 +700,13 @@ impl ViewApp {
     }
 
     fn flip_h(&mut self) {
+        if self.current_img.is_none() {
+            return;
+        }
+        self.push_undo();
         if let Some(ref mut img) = self.current_img {
             img.flip_horizontal();
+            self.bump_img_gen();
             self.modified = true;
             self.dirty = true;
             self.set_status(vexel_i18n::t("view.status_flip_h"));
@@ -383,8 +714,13 @@ impl ViewApp {
     }
 
     fn flip_v(&mut self) {
+        if self.current_img.is_none() {
+            return;
+        }
+        self.push_undo();
         if let Some(ref mut img) = self.current_img {
             img.flip_vertical();
+            self.bump_img_gen();
             self.modified = true;
             self.dirty = true;
             self.set_status(vexel_i18n::t("view.status_flip_v"));
@@ -409,6 +745,7 @@ impl ViewApp {
                 img.file_size = new_size;
                 let updated = img.clone();
                 self.prefetcher.update_cached(updated);
+                self.bump_img_gen();
                 self.modified = false;
                 let fname = path
                     .file_name()
@@ -448,12 +785,14 @@ impl ViewApp {
                 match res {
                     Ok(img) => {
                         self.current_img = Some((*img).clone());
+                        self.bump_img_gen();
                         self.error_msg = None;
                         self.fit_to_window();
                         self.prefetch_neighbors();
                     }
                     Err(err) => {
                         self.current_img = None;
+                        self.bump_img_gen();
                         self.error_msg = Some(err);
                         self.dirty = true;
                     }
@@ -482,15 +821,32 @@ impl ViewApp {
 
     fn sync_theme_from_wm(&mut self) {
         if let Some(theme) = fetch_theme_from_wm() {
-            if theme.meta.id != self.theme.meta.id {
+            if theme.meta.id != self.theme.meta.id
+                || theme.typography.ui_font != self.theme.typography.ui_font
+                || theme.typography.mono_font != self.theme.typography.mono_font
+            {
                 self.theme = theme;
+                self.theme_generation = self.theme_generation.wrapping_add(1);
+                self.dirty = true;
+            }
+        }
+        if let Some(locale_info) = query_wm_locale() {
+            if locale_info.active != vexel_i18n::current_locale() {
+                vexel_i18n::set_locale(&locale_info.active);
+                self.theme_generation = self.theme_generation.wrapping_add(1);
                 self.dirty = true;
             }
         }
     }
 
+    fn can_draw_now(&self) -> bool {
+        self.frame_pending_since
+            .map(|t| t.elapsed() >= Duration::from_millis(33))
+            .unwrap_or(true)
+    }
+
     fn draw(&mut self, qh: &QueueHandle<Self>) {
-        if !self.configured || self.width == 0 || self.height == 0 {
+        if !self.configured || self.width == 0 || self.height == 0 || !self.can_draw_now() {
             return;
         }
         let phys_w = self.width * BUF_SCALE;
@@ -514,14 +870,30 @@ impl ViewApp {
             .unwrap_or(true);
         if needs_new {
             self.canvas = Canvas::new(phys_w, phys_h);
+            self.renderer.invalidate_canvas_cache();
+            self.shm_full_dirty = true;
+        }
+        let expected_len = (phys_w as usize) * (phys_h as usize) * 4;
+        if self.shm_argb.len() != expected_len {
+            self.shm_argb.resize(expected_len, 0);
+            self.shm_full_dirty = true;
         }
 
+        let modal_rows = if self.settings_modal.open {
+            Self::build_settings_rows(&self.app_cfg)
+        } else {
+            Vec::new()
+        };
+
+        let mut damage = RenderDamage::Full;
         if let Some(ref mut canvas) = self.canvas {
-            self.renderer.render(
+            damage = self.renderer.render(
                 canvas,
                 &mut self.text_engine,
                 &self.theme,
                 self.current_img.as_ref(),
+                self.img_generation,
+                self.theme_generation,
                 self.error_msg.as_deref(),
                 self.loading,
                 self.index,
@@ -535,21 +907,69 @@ impl ViewApp {
                 self.show_info,
                 &self.exif_tags,
                 self.slideshow,
+                self.pending_action.is_some(),
                 &self.status_msg,
                 BUF_SCALE as f32,
             );
-            canvas.write_wl_shm_argb8888(shm_canvas);
+            if self.settings_modal.open {
+                let title = vexel_i18n::t("ux.view_set_title");
+                let subtitle = app_config_display_path("view");
+                let reset_lbl = vexel_i18n::t("ux.app_set_reset");
+                let done_lbl = vexel_i18n::t("ux.app_set_done");
+                self.settings_modal.render(
+                    canvas,
+                    &mut self.text_engine,
+                    phys_w as f32,
+                    phys_h as f32,
+                    ui_layout_scale(BUF_SCALE as f32),
+                    &self.theme,
+                    &title,
+                    &subtitle,
+                    &reset_lbl,
+                    &done_lbl,
+                    &modal_rows,
+                );
+                damage = RenderDamage::Full;
+            }
+            let full_swizzle = self.shm_full_dirty || matches!(damage, RenderDamage::Full);
+            if full_swizzle {
+                canvas.write_wl_shm_argb8888(&mut self.shm_argb);
+                self.shm_full_dirty = false;
+                damage = RenderDamage::Full;
+            } else if let RenderDamage::Partial(ref dirty_rects) = damage {
+                for &(dx, dy, dw, dh) in dirty_rects {
+                    canvas.write_wl_shm_argb8888_rect(&mut self.shm_argb, dx, dy, dw, dh);
+                }
+            }
+            let copy_len = shm_canvas.len().min(self.shm_argb.len());
+            shm_canvas[..copy_len].copy_from_slice(&self.shm_argb[..copy_len]);
         }
 
         let surface = self.window.wl_surface();
         surface.set_buffer_scale(BUF_SCALE as i32);
-        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        match damage {
+            RenderDamage::Partial(ref dirty_rects) if !dirty_rects.is_empty() => {
+                for &(dx, dy, dw, dh) in dirty_rects {
+                    let x0 = dx.clamp(0, phys_w as i32);
+                    let y0 = dy.clamp(0, phys_h as i32);
+                    let x1 = (dx + dw).clamp(0, phys_w as i32);
+                    let y1 = (dy + dh).clamp(0, phys_h as i32);
+                    if x1 > x0 && y1 > y0 {
+                        surface.damage_buffer(x0, y0, x1 - x0, y1 - y0);
+                    }
+                }
+            }
+            _ => {
+                surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+            }
+        }
         surface.frame(qh, surface.clone());
         if let Err(err) = buffer.attach_to(surface) {
             warn!(error = ?err, "failed to attach vexel-view buffer");
             return;
         }
         surface.commit();
+        self.frame_pending_since = Some(Instant::now());
         self.dirty = false;
     }
 }
@@ -557,10 +977,8 @@ impl ViewApp {
 impl CompositorHandler for ViewApp {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
-        if self.dirty {
-            self.draw(qh);
-        }
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending_since = None;
     }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
@@ -577,7 +995,7 @@ impl OutputHandler for ViewApp {
 
 impl WindowHandler for ViewApp {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.exit = true;
+        self.request_close_window();
     }
 
     fn configure(
@@ -588,9 +1006,10 @@ impl WindowHandler for ViewApp {
         configure: WindowConfigure,
         _: u32,
     ) {
+        let was_configured = self.configured;
         let new_w = configure.new_size.0.map(|v| v.get()).unwrap_or(self.width).max(480);
         let new_h = configure.new_size.1.map(|v| v.get()).unwrap_or(self.height).max(320);
-        let changed = new_w != self.width || new_h != self.height || !self.configured;
+        let changed = new_w != self.width || new_h != self.height || !was_configured;
         self.width = new_w;
         self.height = new_h;
         self.configured = true;
@@ -598,7 +1017,9 @@ impl WindowHandler for ViewApp {
             self.fit_to_window();
         }
         self.dirty = true;
-        self.draw(qh);
+        if !was_configured {
+            self.draw(qh);
+        }
     }
 }
 
@@ -637,9 +1058,38 @@ impl KeyboardHandler for ViewApp {
         self.held_nav = None;
     }
 
-    fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
+
+        if self.pending_action.is_some() {
+            match event.keysym {
+                Keysym::Escape => {
+                    self.pending_action = None;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.execute_pending_action();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if ctrl && !self.modifiers.alt && !shift && event.keysym == Keysym::comma {
+            self.settings_modal.toggle();
+            self.shm_full_dirty = true;
+            self.dirty = true;
+            return;
+        }
+        if self.settings_modal.open {
+            if event.keysym == Keysym::Escape {
+                self.settings_modal.close();
+                self.shm_full_dirty = true;
+                self.dirty = true;
+            }
+            return;
+        }
 
         if ctrl {
             match event.keysym {
@@ -649,11 +1099,18 @@ impl KeyboardHandler for ViewApp {
                     } else {
                         self.save_overwrite();
                     }
-                    self.draw(qh);
+                    return;
+                }
+                Keysym::z | Keysym::Z => {
+                    self.undo_edit();
+                    return;
+                }
+                Keysym::c | Keysym::C => {
+                    self.copy_image_to_clipboard();
                     return;
                 }
                 Keysym::q | Keysym::Q | Keysym::w | Keysym::W => {
-                    self.exit = true;
+                    self.request_close_window();
                     return;
                 }
                 _ => {}
@@ -661,20 +1118,20 @@ impl KeyboardHandler for ViewApp {
         }
 
         match event.keysym {
-            Keysym::Right | Keysym::space | Keysym::Page_Down => self.step_image(1),
-            Keysym::Left | Keysym::BackSpace | Keysym::Page_Up => self.step_image(-1),
+            Keysym::Right | Keysym::space | Keysym::Page_Down => self.request_step_image(1),
+            Keysym::Left | Keysym::BackSpace | Keysym::Page_Up => self.request_step_image(-1),
             Keysym::Home => {
                 if !self.images.is_empty() {
-                    self.index = 0;
-                    self.load_current(false);
+                    self.request_jump_image(0);
                 }
             }
             Keysym::End => {
                 if !self.images.is_empty() {
-                    self.index = self.images.len() - 1;
-                    self.load_current(false);
+                    let last = self.images.len() - 1;
+                    self.request_jump_image(last);
                 }
             }
+            Keysym::F11 => self.toggle_fullscreen(),
             Keysym::r | Keysym::R | Keysym::bracketright => self.rotate_cw(),
             Keysym::l | Keysym::L | Keysym::bracketleft => self.rotate_ccw(),
             Keysym::h | Keysym::H => self.flip_h(),
@@ -682,7 +1139,7 @@ impl KeyboardHandler for ViewApp {
             Keysym::c | Keysym::C => {
                 self.crop_mode = !self.crop_mode;
                 self.crop_rect = None;
-                self.crop_dragging = false;
+                self.crop_drag = None;
                 self.dirty = true;
             }
             Keysym::Return | Keysym::KP_Enter if self.crop_mode => {
@@ -690,6 +1147,8 @@ impl KeyboardHandler for ViewApp {
             }
             Keysym::i | Keysym::I => {
                 self.show_info = !self.show_info;
+                self.app_cfg.show_info = self.show_info;
+                self.save_app_cfg();
                 self.dirty = true;
             }
             Keysym::F5 => self.toggle_slideshow(),
@@ -708,7 +1167,7 @@ impl KeyboardHandler for ViewApp {
                 if self.crop_mode {
                     self.crop_mode = false;
                     self.crop_rect = None;
-                    self.crop_dragging = false;
+                    self.crop_drag = None;
                     self.dirty = true;
                 } else if self.slideshow {
                     self.slideshow = false;
@@ -716,8 +1175,10 @@ impl KeyboardHandler for ViewApp {
                 } else if self.show_info {
                     self.show_info = false;
                     self.dirty = true;
+                } else if self.fullscreen {
+                    self.toggle_fullscreen();
                 } else {
-                    self.exit = true;
+                    self.request_close_window();
                 }
             }
             _ => {}
@@ -741,10 +1202,6 @@ impl KeyboardHandler for ViewApp {
             let now = Instant::now();
             self.held_nav = Some((event.keysym, now + Duration::from_millis(200), now));
         }
-
-        if self.dirty {
-            self.draw(qh);
-        }
     }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
@@ -761,17 +1218,103 @@ impl KeyboardHandler for ViewApp {
 }
 
 impl PointerHandler for ViewApp {
-    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_pos = event.position;
-                    if self.crop_dragging {
-                        if let (Some((x0, y0, _, _)), Some((ix, iy))) = (
+                    let px_f = (event.position.0 * BUF_SCALE as f64) as f32;
+                    let py_f = (event.position.1 * BUF_SCALE as f64) as f32;
+                    if self.pending_action.is_some() {
+                        let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
+                            if ok.contains(px_f, py_f) {
+                                Some(true)
+                            } else if cancel.contains(px_f, py_f) {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        });
+                        if next_hov != self.renderer.hovered_confirm {
+                            self.renderer.hovered_confirm = next_hov;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if self.settings_modal.open {
+                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        if self.settings_modal.on_pointer_motion(px_f, py_f, ui_s) {
+                            self.shm_full_dirty = true;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if let Some(drag) = self.crop_drag {
+                        if let (Some((x0, y0, x1, y1)), Some((ix, iy)), Some(img)) = (
                             self.crop_rect,
                             self.screen_to_img_coords(event.position.0, event.position.1),
+                            self.current_img.as_ref(),
                         ) {
-                            self.crop_rect = Some((x0, y0, ix, iy));
+                            let max_w = img.width as f64;
+                            let max_h = img.height as f64;
+                            match drag {
+                                CropDrag::New => {
+                                    self.crop_rect = Some((x0, y0, ix, iy));
+                                }
+                                CropDrag::Move(lx, ly) => {
+                                    let min_x = x0.min(x1);
+                                    let min_y = y0.min(y1);
+                                    let cw = (x1 - x0).abs();
+                                    let ch = (y1 - y0).abs();
+                                    let dx = ix - lx;
+                                    let dy = iy - ly;
+                                    let nx0 = (min_x + dx).clamp(0.0, (max_w - cw).max(0.0));
+                                    let ny0 = (min_y + dy).clamp(0.0, (max_h - ch).max(0.0));
+                                    self.crop_rect = Some((nx0, ny0, nx0 + cw, ny0 + ch));
+                                    self.crop_drag = Some(CropDrag::Move(ix, iy));
+                                }
+                                CropDrag::Resize(handle) => {
+                                    let (mut ax0, mut ay0, mut ax1, mut ay1) =
+                                        (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                                    let min_sz = 4.0_f64.min(max_w).min(max_h);
+                                    let left_max = (ax1 - min_sz).max(0.0);
+                                    let right_min = (ax0 + min_sz).min(max_w);
+                                    let top_max = (ay1 - min_sz).max(0.0);
+                                    let bot_min = (ay0 + min_sz).min(max_h);
+                                    match handle {
+                                        0 => {
+                                            ax0 = ix.clamp(0.0, left_max);
+                                            ay0 = iy.clamp(0.0, top_max);
+                                        }
+                                        1 => {
+                                            ay0 = iy.clamp(0.0, top_max);
+                                        }
+                                        2 => {
+                                            ax1 = ix.clamp(right_min, max_w);
+                                            ay0 = iy.clamp(0.0, top_max);
+                                        }
+                                        3 => {
+                                            ax1 = ix.clamp(right_min, max_w);
+                                        }
+                                        4 => {
+                                            ax1 = ix.clamp(right_min, max_w);
+                                            ay1 = iy.clamp(bot_min, max_h);
+                                        }
+                                        5 => {
+                                            ay1 = iy.clamp(bot_min, max_h);
+                                        }
+                                        6 => {
+                                            ax0 = ix.clamp(0.0, left_max);
+                                            ay1 = iy.clamp(bot_min, max_h);
+                                        }
+                                        7 => {
+                                            ax0 = ix.clamp(0.0, left_max);
+                                        }
+                                        _ => {}
+                                    }
+                                    self.crop_rect = Some((ax0, ay0, ax1, ay1));
+                                }
+                            }
                             self.dirty = true;
                         }
                     } else if self.dragging {
@@ -780,6 +1323,7 @@ impl PointerHandler for ViewApp {
                         self.drag_last_pos = event.position;
                         self.pan_x += dx;
                         self.pan_y += dy;
+                        self.clamp_pan();
                         self.auto_fit = false;
                         self.dirty = true;
                     } else {
@@ -792,16 +1336,45 @@ impl PointerHandler for ViewApp {
                 }
                 PointerEventKind::Leave { .. } => {
                     self.dragging = false;
-                    if self.renderer.hovered.is_some() {
+                    if self.settings_modal.open && self.settings_modal.clear_hover() {
+                        self.shm_full_dirty = true;
+                        self.dirty = true;
+                    }
+                    if self.renderer.hovered.is_some() || self.renderer.hovered_confirm.is_some() {
                         self.renderer.hovered = None;
+                        self.renderer.hovered_confirm = None;
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                    let px_f = (event.position.0 * BUF_SCALE as f64) as f32;
+                    let py_f = (event.position.1 * BUF_SCALE as f64) as f32;
+                    if self.pending_action.is_some() {
+                        if let Some((ok, cancel)) = self.renderer.confirm_rects {
+                            if ok.contains(px_f, py_f) {
+                                self.execute_pending_action();
+                            } else if cancel.contains(px_f, py_f) {
+                                self.pending_action = None;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if self.settings_modal.open {
+                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let (redraw, action) = self.settings_modal.on_pointer_press(px_f, py_f, ui_s);
+                        if let Some(act) = action {
+                            self.handle_settings_action(act);
+                        } else if redraw {
+                            self.shm_full_dirty = true;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     if let Some(hit) = self.renderer.hit_test(event.position.0, event.position.1) {
                         match hit {
-                            ViewHit::Prev => self.step_image(-1),
-                            ViewHit::Next => self.step_image(1),
+                            ViewHit::Prev => self.request_step_image(-1),
+                            ViewHit::Next => self.request_step_image(1),
                             ViewHit::RotateLeft => self.rotate_ccw(),
                             ViewHit::RotateRight => self.rotate_cw(),
                             ViewHit::FlipH => self.flip_h(),
@@ -809,11 +1382,20 @@ impl PointerHandler for ViewApp {
                             ViewHit::ToggleCrop => {
                                 self.crop_mode = !self.crop_mode;
                                 self.crop_rect = None;
-                                self.crop_dragging = false;
+                                self.crop_drag = None;
+                                self.dirty = true;
+                            }
+                            ViewHit::ApplyCrop => self.apply_crop(),
+                            ViewHit::CancelCrop => {
+                                self.crop_mode = false;
+                                self.crop_rect = None;
+                                self.crop_drag = None;
                                 self.dirty = true;
                             }
                             ViewHit::ToggleInfo => {
                                 self.show_info = !self.show_info;
+                                self.app_cfg.show_info = self.show_info;
+                                self.save_app_cfg();
                                 self.dirty = true;
                             }
                             ViewHit::ToggleSlideshow => self.toggle_slideshow(),
@@ -827,12 +1409,25 @@ impl PointerHandler for ViewApp {
                     }
 
                     if self.crop_mode {
-                        if let Some((ix, iy)) =
-                            self.screen_to_img_coords(event.position.0, event.position.1)
+                        if let Some(handle_drag) =
+                            self.hit_test_crop_handle(event.position.0, event.position.1)
                         {
-                            self.crop_rect = Some((ix, iy, ix, iy));
-                            self.crop_dragging = true;
-                            self.dirty = true;
+                            self.crop_drag = Some(handle_drag);
+                        } else {
+                            let vp = ViewRenderer::viewport_rect_for(
+                                (self.width * BUF_SCALE) as i32,
+                                (self.height * BUF_SCALE) as i32,
+                                BUF_SCALE as f32,
+                            );
+                            if vp.contains(px_f as f64, py_f as f64) {
+                                if let Some((ix, iy)) =
+                                    self.screen_to_img_coords(event.position.0, event.position.1)
+                                {
+                                    self.crop_rect = Some((ix, iy, ix, iy));
+                                    self.crop_drag = Some(CropDrag::New);
+                                    self.dirty = true;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -857,10 +1452,32 @@ impl PointerHandler for ViewApp {
                     }
                 }
                 PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                    if self.settings_modal.on_pointer_release() {
+                        self.shm_full_dirty = true;
+                        self.dirty = true;
+                    }
                     self.dragging = false;
-                    self.crop_dragging = false;
+                    if let Some(CropDrag::Resize(_)) | Some(CropDrag::New) = self.crop_drag.take() {
+                        if let Some((x0, y0, x1, y1)) = self.crop_rect {
+                            self.crop_rect = Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)));
+                        }
+                    } else {
+                        self.crop_drag = None;
+                    }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.settings_modal.open {
+                        let px_delta = if vertical.discrete != 0 {
+                            (vertical.discrete as f32) * 36.0 * BUF_SCALE as f32
+                        } else {
+                            (vertical.absolute as f32) * 2.5 * BUF_SCALE as f32
+                        };
+                        if self.settings_modal.scroll_by(px_delta) {
+                            self.shm_full_dirty = true;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     // Cursor-anchored smooth mouse-wheel zoom!
                     let dir = if vertical.discrete != 0 {
                         -vertical.discrete as f64
@@ -877,10 +1494,6 @@ impl PointerHandler for ViewApp {
                 }
                 _ => {}
             }
-        }
-
-        if self.dirty {
-            self.draw(qh);
         }
     }
 }
@@ -996,6 +1609,10 @@ fn main() {
     let pool = SlotPool::new((init_w * init_h * 4 * 4) as usize, &shm)
         .expect("failed to allocate initial wl_shm pool");
 
+    let app_cfg = ViewAppConfig::load();
+    let initial_auto_fit = app_cfg.auto_fit;
+    let initial_show_info = app_cfg.show_info;
+
     let mut app = ViewApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -1011,6 +1628,8 @@ fn main() {
         dirty: true,
         exit: false,
         theme,
+        app_cfg,
+        settings_modal: SettingsModalState::new(),
         images,
         index,
         prefetcher: ImagePrefetcher::spawn(16),
@@ -1018,14 +1637,17 @@ fn main() {
         loading: false,
         error_msg: None,
         modified: false,
+        undo_stack: Vec::new(),
+        pending_action: None,
+        fullscreen: false,
         zoom: 1.0,
         pan_x: 0.0,
         pan_y: 0.0,
-        auto_fit: true,
+        auto_fit: initial_auto_fit,
         crop_mode: false,
         crop_rect: None,
-        crop_dragging: false,
-        show_info: false,
+        crop_drag: None,
+        show_info: initial_show_info,
         exif_tags: Vec::new(),
         slideshow: false,
         slideshow_last: Instant::now(),
@@ -1033,9 +1655,14 @@ fn main() {
         status_until: None,
         last_title: "VEXEL View".to_string(),
         last_theme_poll: Instant::now(),
+        frame_pending_since: None,
         text_engine: TextEngine::new(),
         renderer: ViewRenderer::new(),
         canvas: None,
+        shm_argb: Vec::new(),
+        shm_full_dirty: true,
+        img_generation: 0,
+        theme_generation: 0,
         pointer: None,
         keyboard: None,
         modifiers: Modifiers::default(),
@@ -1070,9 +1697,11 @@ fn main() {
         }
 
         app.drain_prefetcher();
-        app.process_key_repeat(&qh);
+        app.process_key_repeat();
 
-        if app.slideshow && app.slideshow_last.elapsed() >= Duration::from_millis(3500) {
+        if app.slideshow
+            && app.slideshow_last.elapsed() >= Duration::from_secs(app.app_cfg.slideshow_secs.clamp(1, 60))
+        {
             app.slideshow_last = Instant::now();
             app.step_image(1);
         }
@@ -1087,12 +1716,12 @@ fn main() {
 
         app.update_title();
 
-        if app.last_theme_poll.elapsed() >= Duration::from_millis(800) {
+        if app.last_theme_poll.elapsed() >= Duration::from_millis(4000) {
             app.last_theme_poll = Instant::now();
             app.sync_theme_from_wm();
         }
 
-        if app.dirty {
+        if app.dirty && app.can_draw_now() {
             app.draw(&qh);
         }
 
@@ -1106,7 +1735,14 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let poll_ms = if app.held_nav.is_some() || app.loading { 14 } else { 100 };
+            let poll_ms = if app.held_nav.is_some()
+                || app.loading
+                || (app.dirty && app.frame_pending_since.is_some())
+            {
+                8
+            } else {
+                100
+            };
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 if guard.read().is_err() {

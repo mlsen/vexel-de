@@ -2,9 +2,7 @@ mod backend;
 mod ui;
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -30,9 +28,11 @@ use smithay_client_toolkit::{
 };
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{Canvas, KeyRepeater, TextEngine};
+use vexel_protocol::Theme;
+use vexel_ui::{
+    query_wm_locale, query_wm_theme, write_clipboard_text, Canvas, InputKey, KeyRepeater,
+    ScrollbarHit, TextEngine, TextInput, TextInputEvent,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -44,11 +44,31 @@ use crate::backend::{
     infer_category, Category, InstalledProfilePkg, NixSystemInfo, PackageEntry, StoreWorker,
     WorkerCmd, WorkerEvent,
 };
-use crate::ui::{RenderView, StoreHit, StoreRenderer, StoreTab};
+use crate::ui::{ModalInfo, RenderView, StoreHit, StoreRenderer, StoreTab};
 
 const BTN_LEFT: u32 = 0x110;
 const BUF_SCALE: u32 = 2;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
+
+#[derive(Debug, Clone)]
+enum PendingConfirm {
+    RemovePkg {
+        element_key: String,
+        attr: String,
+        name: String,
+    },
+    GarbageCollect,
+    SystemUpdate {
+        boot_only: bool,
+    },
+    SystemRollback,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SbDrag {
+    List { grab_offset_y: f32 },
+    Log { grab_offset_y: f32 },
+}
 
 struct StoreApp {
     registry_state: RegistryState,
@@ -71,8 +91,9 @@ struct StoreApp {
     theme: Theme,
     tab: StoreTab,
     category: Category,
-    query: String,
-    search_focused: bool,
+    search_input: TextInput,
+    search_debounce: Option<Instant>,
+    last_searched_query: String,
 
     curated: Vec<PackageEntry>,
     search_results: Vec<PackageEntry>,
@@ -85,14 +106,22 @@ struct StoreApp {
     selected: Option<usize>,
     scroll_row: usize,
     hovered: Option<StoreHit>,
+    sb_drag: Option<SbDrag>,
+    list_sb_hovered: bool,
+    log_sb_hovered: bool,
 
     worker: StoreWorker,
     busy_label: Option<String>,
+    busy_started: Option<Instant>,
+    last_spinner_tick: Instant,
     logs: Vec<String>,
+    log_scroll: Option<usize>,
     status_msg: String,
     status_is_err: bool,
     status_until: Option<Instant>,
+    pending_confirm: Option<PendingConfirm>,
     last_theme_poll: Instant,
+    frame_pending_since: Option<Instant>,
 
     text_engine: TextEngine,
     renderer: StoreRenderer,
@@ -109,24 +138,58 @@ impl StoreApp {
     fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
         self.status_msg = msg.into();
         self.status_is_err = is_err;
-        self.status_until = Some(Instant::now() + Duration::from_secs(6));
+        // Errors stay visible until dismissed or superseded by a new action.
+        self.status_until = if is_err {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_secs(6))
+        };
         self.dirty = true;
     }
 
+    fn clear_status(&mut self) {
+        if !self.status_msg.is_empty() {
+            self.status_msg.clear();
+            self.status_is_err = false;
+            self.status_until = None;
+            self.dirty = true;
+        }
+    }
+
+    fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.log_scroll = None;
+    }
+
     fn push_log(&mut self, line: String) {
-        if self.logs.len() >= 120 {
-            self.logs.drain(..40);
+        if self.logs.len() >= 240 {
+            let drain = 60;
+            self.logs.drain(..drain);
+            if let Some(off) = self.log_scroll.as_mut() {
+                *off = off.saturating_sub(drain);
+            }
         }
         self.logs.push(line);
         self.dirty = true;
     }
 
     fn rebuild_visible_packages(&mut self) {
+        let q_lower = self.search_input.text().trim().to_ascii_lowercase();
+        let matches_query = |p: &PackageEntry| -> bool {
+            q_lower.is_empty()
+                || p.attr.to_ascii_lowercase().contains(&q_lower)
+                || p.name.to_ascii_lowercase().contains(&q_lower)
+                || p.description.to_ascii_lowercase().contains(&q_lower)
+        };
+
         let mut list: Vec<PackageEntry> = match self.tab {
             StoreTab::Discover => self
                 .curated
                 .iter()
-                .filter(|p| self.category == Category::All || p.category == self.category)
+                .filter(|p| {
+                    (self.category == Category::All || p.category == self.category)
+                        && matches_query(p)
+                })
                 .cloned()
                 .collect(),
             StoreTab::Search => self.search_results.clone(),
@@ -154,6 +217,7 @@ impl StoreApp {
                         }
                     }
                 })
+                .filter(matches_query)
                 .collect(),
             StoreTab::System => Vec::new(),
         };
@@ -188,25 +252,92 @@ impl StoreApp {
         }
     }
 
-    fn trigger_search(&mut self) {
-        let q = self.query.trim().to_string();
+    fn trigger_search(&mut self, blur_input: bool) {
+        self.search_debounce = None;
+        let q = self.search_input.text().trim().to_string();
         if q.is_empty() {
-            self.tab = StoreTab::Discover;
+            self.last_searched_query.clear();
+            if self.tab == StoreTab::Search {
+                self.tab = StoreTab::Discover;
+            }
             self.rebuild_visible_packages();
             return;
         }
         self.tab = StoreTab::Search;
-        self.search_focused = false;
-        self.logs.clear();
+        if blur_input {
+            self.search_input.focused = false;
+        }
+        self.last_searched_query = q.clone();
+        self.clear_status();
+        self.clear_logs();
         self.worker.send(WorkerCmd::Search(q));
         self.dirty = true;
     }
 
+    fn on_search_text_changed(&mut self) {
+        let q = self.search_input.text().trim().to_string();
+        if self.tab == StoreTab::Discover || self.tab == StoreTab::Installed {
+            self.scroll_row = 0;
+            self.rebuild_visible_packages();
+        } else if self.tab == StoreTab::Search {
+            if q.is_empty() {
+                self.search_debounce = None;
+                self.search_results.clear();
+                self.last_searched_query.clear();
+                self.rebuild_visible_packages();
+            } else if q.len() >= 2 && q != self.last_searched_query {
+                self.search_debounce = Some(Instant::now() + Duration::from_millis(420));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn execute_confirmed_action(&mut self) {
+        let Some(pending) = self.pending_confirm.take() else {
+            return;
+        };
+        if self.busy_label.is_some() {
+            self.dirty = true;
+            return;
+        }
+        self.clear_status();
+        self.clear_logs();
+        match pending {
+            PendingConfirm::RemovePkg {
+                element_key, attr, ..
+            } => {
+                self.worker.send(WorkerCmd::Remove { element_key, attr });
+            }
+            PendingConfirm::GarbageCollect => {
+                self.worker.send(WorkerCmd::GarbageCollect);
+            }
+            PendingConfirm::SystemUpdate { boot_only } => {
+                self.worker.send(WorkerCmd::SystemUpdate { boot_only });
+            }
+            PendingConfirm::SystemRollback => {
+                self.worker.send(WorkerCmd::SystemRollback);
+            }
+        }
+        self.dirty = true;
+    }
+
     fn handle_hit(&mut self, hit: StoreHit) {
+        if self.pending_confirm.is_some() {
+            match hit {
+                StoreHit::ModalConfirm => self.execute_confirmed_action(),
+                StoreHit::ModalCancel => {
+                    self.pending_confirm = None;
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match hit {
             StoreHit::SelectTab(tab) => {
                 self.tab = tab;
-                self.search_focused = false;
+                self.search_input.focused = false;
                 self.selected = Some(0);
                 self.scroll_row = 0;
                 if tab == StoreTab::System {
@@ -222,21 +353,35 @@ impl StoreApp {
                 self.rebuild_visible_packages();
             }
             StoreHit::SearchInput => {
-                self.search_focused = true;
+                self.search_input.focused = true;
                 self.dirty = true;
             }
+            StoreHit::SearchClear => {
+                self.search_input.clear();
+                self.search_input.focused = true;
+                self.search_debounce = None;
+                self.last_searched_query.clear();
+                if self.tab == StoreTab::Search {
+                    self.search_results.clear();
+                }
+                self.rebuild_visible_packages();
+            }
             StoreHit::RunSearch => {
-                self.trigger_search();
+                self.trigger_search(true);
             }
             StoreHit::Refresh => {
+                self.clear_status();
                 self.sys_bins = detect_system_binaries();
                 self.worker.send(WorkerCmd::RefreshInstalled);
+                if self.tab == StoreTab::System {
+                    self.worker.send(WorkerCmd::RefreshSystemInfo);
+                }
                 self.set_status(vexel_i18n::t("store.status.refreshed"), false);
             }
             StoreHit::SelectRow(idx) => {
                 if idx < self.visible_packages.len() {
                     self.selected = Some(idx);
-                    self.search_focused = false;
+                    self.search_input.focused = false;
                     self.dirty = true;
                 }
             }
@@ -246,7 +391,8 @@ impl StoreApp {
                 }
                 if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
                     let attr = pkg.attr.clone();
-                    self.logs.clear();
+                    self.clear_status();
+                    self.clear_logs();
                     self.worker.send(WorkerCmd::Install(attr));
                 }
             }
@@ -256,12 +402,13 @@ impl StoreApp {
                 }
                 if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
                     if let Some(el) = pkg.profile_element.clone() {
-                        let attr = pkg.attr.clone();
-                        self.logs.clear();
-                        self.worker.send(WorkerCmd::Remove {
+                        self.pending_confirm = Some(PendingConfirm::RemovePkg {
                             element_key: el,
-                            attr,
+                            attr: pkg.attr.clone(),
+                            name: pkg.name.clone(),
                         });
+                        self.hovered = None;
+                        self.dirty = true;
                     }
                 }
             }
@@ -271,6 +418,7 @@ impl StoreApp {
                 }
                 if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
                     let attr = pkg.attr.clone();
+                    self.clear_status();
                     self.worker.send(WorkerCmd::RunOnce(attr));
                 }
             }
@@ -287,20 +435,60 @@ impl StoreApp {
                     }
                 }
             }
+            StoreHit::CopyLogs => {
+                if !self.logs.is_empty() {
+                    let joined = self.logs.join("\n");
+                    if write_clipboard_text(&joined) || copy_to_clipboard(&joined) {
+                        self.set_status(vexel_i18n::t("ux.copied_toast"), false);
+                    } else {
+                        self.set_status(vexel_i18n::t("ux.copy_failed"), true);
+                    }
+                }
+            }
+            StoreHit::SystemUpdateSwitch => {
+                if self.busy_label.is_some() || !self.sys_info.config_mode.can_update_system() {
+                    return;
+                }
+                self.pending_confirm = Some(PendingConfirm::SystemUpdate { boot_only: false });
+                self.hovered = None;
+                self.dirty = true;
+            }
+            StoreHit::SystemUpdateBoot => {
+                if self.busy_label.is_some() || !self.sys_info.config_mode.can_update_system() {
+                    return;
+                }
+                self.pending_confirm = Some(PendingConfirm::SystemUpdate { boot_only: true });
+                self.hovered = None;
+                self.dirty = true;
+            }
+            StoreHit::SystemRollback => {
+                if self.busy_label.is_some() || !self.sys_info.can_rollback {
+                    return;
+                }
+                self.pending_confirm = Some(PendingConfirm::SystemRollback);
+                self.hovered = None;
+                self.dirty = true;
+            }
             StoreHit::UpgradeAll => {
                 if self.busy_label.is_some() {
                     return;
                 }
-                self.logs.clear();
+                self.clear_status();
+                self.clear_logs();
                 self.worker.send(WorkerCmd::UpgradeAll);
             }
             StoreHit::GarbageCollect => {
                 if self.busy_label.is_some() {
                     return;
                 }
-                self.logs.clear();
-                self.worker.send(WorkerCmd::GarbageCollect);
+                self.pending_confirm = Some(PendingConfirm::GarbageCollect);
+                self.hovered = None;
+                self.dirty = true;
             }
+            StoreHit::DismissStatus => {
+                self.clear_status();
+            }
+            StoreHit::ModalConfirm | StoreHit::ModalCancel => {}
         }
     }
 
@@ -332,6 +520,8 @@ impl StoreApp {
                 }
                 WorkerEvent::TaskStarted(label) => {
                     self.busy_label = Some(label);
+                    self.busy_started = Some(Instant::now());
+                    self.last_spinner_tick = Instant::now();
                     self.dirty = true;
                 }
                 WorkerEvent::TaskLog(line) => {
@@ -339,6 +529,7 @@ impl StoreApp {
                 }
                 WorkerEvent::TaskFinished { ok, message } => {
                     self.busy_label = None;
+                    self.busy_started = None;
                     if !message.is_empty() {
                         self.set_status(message, !ok);
                     } else {
@@ -350,50 +541,81 @@ impl StoreApp {
     }
 
     fn handle_key_action(&mut self, sym: Keysym, utf8: Option<&str>) {
+        // Confirmation modal grabs Return / Escape exclusively.
+        if self.pending_confirm.is_some() {
+            match sym {
+                Keysym::Return | Keysym::KP_Enter => self.execute_confirmed_action(),
+                Keysym::Escape => {
+                    self.pending_confirm = None;
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.modifiers.ctrl && (sym == Keysym::q || sym == Keysym::Q) {
+            self.exit = true;
+            return;
+        }
         if self.modifiers.ctrl && (sym == Keysym::f || sym == Keysym::F) {
-            self.search_focused = true;
+            self.search_input.focused = true;
+            self.search_input.select_all();
             self.dirty = true;
             return;
         }
-        if !self.search_focused && sym == Keysym::slash {
-            self.search_focused = true;
+        if !self.search_input.focused && sym == Keysym::slash {
+            self.search_input.focused = true;
             self.dirty = true;
             return;
         }
 
-        if self.search_focused {
-            match sym {
-                Keysym::Escape => {
-                    if !self.query.is_empty() {
-                        self.query.clear();
+        if self.search_input.focused {
+            let key = keysym_to_input_key(sym);
+            match self.search_input.handle_key(
+                key,
+                utf8,
+                self.modifiers.ctrl,
+                self.modifiers.shift,
+                self.modifiers.alt,
+            ) {
+                TextInputEvent::Changed => self.on_search_text_changed(),
+                TextInputEvent::Moved => self.dirty = true,
+                TextInputEvent::Submitted => self.trigger_search(true),
+                TextInputEvent::Cancelled => {
+                    if !self.search_input.text().is_empty() {
+                        self.search_input.clear();
+                        self.on_search_text_changed();
                     }
-                    self.search_focused = false;
+                    self.search_input.focused = false;
                     self.dirty = true;
                 }
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.trigger_search();
-                }
-                Keysym::BackSpace => {
-                    self.query.pop();
-                    self.dirty = true;
-                }
-                _ => {
-                    if !self.modifiers.ctrl && !self.modifiers.alt {
-                        if let Some(txt) = utf8 {
-                            for ch in txt.chars() {
-                                if !ch.is_control() {
-                                    self.query.push(ch);
-                                    self.dirty = true;
-                                }
-                            }
-                        }
-                    }
-                }
+                TextInputEvent::Ignored => {}
             }
             return;
         }
 
         match sym {
+            Keysym::Escape => {
+                if self.status_is_err {
+                    self.clear_status();
+                }
+            }
+            Keysym::_1 => self.handle_hit(StoreHit::SelectTab(StoreTab::Discover)),
+            Keysym::_2 => self.handle_hit(StoreHit::SelectTab(StoreTab::Search)),
+            Keysym::_3 => self.handle_hit(StoreHit::SelectTab(StoreTab::Installed)),
+            Keysym::_4 => self.handle_hit(StoreHit::SelectTab(StoreTab::System)),
+            Keysym::Return | Keysym::KP_Enter => {
+                if self.tab != StoreTab::System && self.busy_label.is_none() {
+                    if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
+                        if pkg.profile_element.is_some() {
+                            self.handle_hit(StoreHit::RemovePkg);
+                        } else {
+                            self.handle_hit(StoreHit::InstallPkg);
+                        }
+                    }
+                }
+            }
             Keysym::Up | Keysym::k => {
                 if let Some(sel) = self.selected {
                     if sel > 0 {
@@ -416,6 +638,20 @@ impl StoreApp {
                     self.dirty = true;
                 }
             }
+            Keysym::Home => {
+                if !self.visible_packages.is_empty() {
+                    self.selected = Some(0);
+                    self.clamp_scroll();
+                    self.dirty = true;
+                }
+            }
+            Keysym::End => {
+                if !self.visible_packages.is_empty() {
+                    self.selected = Some(self.visible_packages.len() - 1);
+                    self.clamp_scroll();
+                    self.dirty = true;
+                }
+            }
             Keysym::Page_Up => {
                 let step = self.renderer.visible_rows.max(1);
                 if let Some(sel) = self.selected {
@@ -427,7 +663,8 @@ impl StoreApp {
             Keysym::Page_Down => {
                 let step = self.renderer.visible_rows.max(1);
                 if let Some(sel) = self.selected {
-                    self.selected = Some((sel + step).min(self.visible_packages.len().saturating_sub(1)));
+                    self.selected =
+                        Some((sel + step).min(self.visible_packages.len().saturating_sub(1)));
                     self.clamp_scroll();
                     self.dirty = true;
                 }
@@ -443,21 +680,36 @@ impl StoreApp {
     }
 
     fn poll_theme(&mut self) {
-        if self.last_theme_poll.elapsed() < Duration::from_secs(2) {
+        if self.last_theme_poll.elapsed() < Duration::from_secs(4) {
             return;
         }
         self.last_theme_poll = Instant::now();
         if let Some(new_theme) = query_wm_theme() {
             if new_theme.meta.id != self.theme.meta.id
+                || new_theme.typography.ui_font != self.theme.typography.ui_font
+                || new_theme.typography.mono_font != self.theme.typography.mono_font
                 || (new_theme.typography.ui_scale - self.theme.typography.ui_scale).abs() > 0.01
             {
                 self.theme = new_theme;
                 self.dirty = true;
             }
         }
+        if let Some(loc) = query_wm_locale() {
+            if loc.active != vexel_i18n::current_locale() {
+                vexel_i18n::set_locale(&loc.active);
+                self.window.set_title(vexel_i18n::t("store.window_title"));
+                self.dirty = true;
+            }
+        }
     }
 
-    fn render(&mut self) {
+    fn can_draw_now(&self) -> bool {
+        self.frame_pending_since
+            .map(|t| t.elapsed() >= Duration::from_millis(33))
+            .unwrap_or(true)
+    }
+
+    fn render(&mut self, qh: &QueueHandle<Self>) {
         let bw = (self.width * BUF_SCALE).max(1);
         let bh = (self.height * BUF_SCALE).max(1);
 
@@ -473,26 +725,94 @@ impl StoreApp {
             return;
         };
 
+        let modal_strings: Option<(String, String, String, String, bool)> =
+            self.pending_confirm.as_ref().map(|p| match p {
+                PendingConfirm::RemovePkg { name, .. } => (
+                    vexel_i18n::t("ux.confirm_remove_pkg_title"),
+                    vexel_i18n::tf("ux.confirm_remove_pkg_msg", &[("pkg", name)]),
+                    vexel_i18n::t("ux.btn_remove"),
+                    vexel_i18n::t("ux.btn_cancel"),
+                    true,
+                ),
+                PendingConfirm::GarbageCollect => (
+                    vexel_i18n::t("ux.confirm_gc_title"),
+                    if self.sys_info.config_mode.can_update_system() {
+                        vexel_i18n::t("ux.confirm_gc_nixos_msg")
+                    } else {
+                        vexel_i18n::t("ux.confirm_gc_msg")
+                    },
+                    vexel_i18n::t("ux.btn_apply"),
+                    vexel_i18n::t("ux.btn_cancel"),
+                    true,
+                ),
+                PendingConfirm::SystemUpdate { boot_only } => (
+                    if *boot_only {
+                        vexel_i18n::t("ux.confirm_sys_boot_title")
+                    } else {
+                        vexel_i18n::t("ux.confirm_sys_switch_title")
+                    },
+                    if *boot_only {
+                        vexel_i18n::t("ux.confirm_sys_boot_msg")
+                    } else {
+                        vexel_i18n::t("ux.confirm_sys_switch_msg")
+                    },
+                    vexel_i18n::t("ux.btn_apply"),
+                    vexel_i18n::t("ux.btn_cancel"),
+                    false,
+                ),
+                PendingConfirm::SystemRollback => (
+                    vexel_i18n::t("ux.confirm_sys_rollback_title"),
+                    vexel_i18n::t("ux.confirm_sys_rollback_msg"),
+                    vexel_i18n::t("ux.btn_apply"),
+                    vexel_i18n::t("ux.btn_cancel"),
+                    true,
+                ),
+            });
+        let modal = modal_strings
+            .as_ref()
+            .map(|(title, message, confirm, cancel, destructive)| ModalInfo {
+                title,
+                message,
+                confirm_label: confirm,
+                cancel_label: cancel,
+                destructive: *destructive,
+            });
+
+        let busy_elapsed_secs = self
+            .busy_started
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+
         let view = RenderView {
             theme: &self.theme,
             tab: self.tab,
             category: self.category,
-            query: &self.query,
-            search_focused: self.search_focused,
             packages: &self.visible_packages,
             selected: self.selected,
             scroll_row: self.scroll_row,
             hovered: self.hovered.as_ref(),
             sys_info: &self.sys_info,
             busy_label: self.busy_label.as_deref(),
+            busy_elapsed_secs,
             logs: &self.logs,
+            log_scroll: self.log_scroll,
             status_msg: &self.status_msg,
             status_is_err: self.status_is_err,
             last_search_fallback: self.last_search_fallback,
+            list_sb_hovered: self.list_sb_hovered,
+            list_sb_dragging: matches!(self.sb_drag, Some(SbDrag::List { .. })),
+            log_sb_hovered: self.log_sb_hovered,
+            log_sb_dragging: matches!(self.sb_drag, Some(SbDrag::Log { .. })),
+            modal,
         };
 
-        self.renderer
-            .render(canvas, &mut self.text_engine, &view, BUF_SCALE as f32);
+        self.renderer.render(
+            canvas,
+            &mut self.text_engine,
+            &mut self.search_input,
+            &view,
+            BUF_SCALE as f32,
+        );
 
         let stride = (bw * 4) as i32;
         if let Ok((buffer, shm_slice)) =
@@ -504,32 +824,41 @@ impl StoreApp {
             surface.set_buffer_scale(BUF_SCALE as i32);
             let _ = buffer.attach_to(surface);
             surface.damage_buffer(0, 0, bw as i32, bh as i32);
+            surface.frame(qh, surface.clone());
             surface.commit();
+            self.frame_pending_since = Some(Instant::now());
         }
         self.dirty = false;
     }
 }
 
-fn query_wm_theme() -> Option<Theme> {
-    let sock = default_socket_path();
-    let mut stream = UnixStream::connect(&sock).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
-    let req = IpcRequest::new(1, IpcMethod::GetTheme);
-    let payload = serde_json::to_string(&req).ok()?;
-    writeln!(stream, "{payload}").ok()?;
-    stream.flush().ok()?;
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&line).ok()?;
-    serde_json::from_value(resp.result?).ok()
+fn keysym_to_input_key(sym: Keysym) -> InputKey {
+    match sym {
+        Keysym::Return | Keysym::KP_Enter => InputKey::Return,
+        Keysym::Escape => InputKey::Escape,
+        Keysym::BackSpace => InputKey::BackSpace,
+        Keysym::Delete => InputKey::Delete,
+        Keysym::Left => InputKey::Left,
+        Keysym::Right => InputKey::Right,
+        Keysym::Home => InputKey::Home,
+        Keysym::End => InputKey::End,
+        Keysym::a | Keysym::A => InputKey::Char('a'),
+        Keysym::c | Keysym::C => InputKey::Char('c'),
+        Keysym::x | Keysym::X => InputKey::Char('x'),
+        Keysym::v | Keysym::V => InputKey::Char('v'),
+        Keysym::u | Keysym::U => InputKey::Char('u'),
+        Keysym::k | Keysym::K => InputKey::Char('k'),
+        Keysym::w | Keysym::W => InputKey::Char('w'),
+        _ => InputKey::Other,
+    }
 }
 
 impl CompositorHandler for StoreApp {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending_since = None;
+    }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
@@ -620,10 +949,53 @@ impl PointerHandler for StoreApp {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        let s = self.renderer.render_scale;
         for ev in events {
             self.pointer_pos = ev.position;
+            let px = (ev.position.0 as f32) * s;
+            let py = (ev.position.1 as f32) * s;
+
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    if let Some(drag) = self.sb_drag {
+                        match drag {
+                            SbDrag::List { grab_offset_y } => {
+                                if let Some(sb) = self.renderer.list_scrollbar {
+                                    let off = sb.offset_for_pointer(py, grab_offset_y);
+                                    if off != self.scroll_row {
+                                        self.scroll_row = off;
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
+                            SbDrag::Log { grab_offset_y } => {
+                                if let Some(sb) = self.renderer.log_scrollbar {
+                                    let off = sb.offset_for_pointer(py, grab_offset_y);
+                                    let next = if off >= sb.max_offset { None } else { Some(off) };
+                                    if next != self.log_scroll {
+                                        self.log_scroll = next;
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    let list_hov = self
+                        .renderer
+                        .list_scrollbar
+                        .is_some_and(|sb| sb.hit_test(px, py, 4.0 * s) != ScrollbarHit::None);
+                    let log_hov = self
+                        .renderer
+                        .log_scrollbar
+                        .is_some_and(|sb| sb.hit_test(px, py, 4.0 * s) != ScrollbarHit::None);
+                    if list_hov != self.list_sb_hovered || log_hov != self.log_sb_hovered {
+                        self.list_sb_hovered = list_hov;
+                        self.log_sb_hovered = log_hov;
+                        self.dirty = true;
+                    }
+
                     let next = self.renderer.hit_test(ev.position.0, ev.position.1);
                     if next != self.hovered {
                         self.hovered = next;
@@ -631,28 +1003,121 @@ impl PointerHandler for StoreApp {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.hovered.is_some() {
+                    if self.sb_drag.is_none()
+                        && (self.hovered.is_some() || self.list_sb_hovered || self.log_sb_hovered)
+                    {
                         self.hovered = None;
+                        self.list_sb_hovered = false;
+                        self.log_sb_hovered = false;
                         self.dirty = true;
                     }
                 }
-                PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                PointerEventKind::Press {
+                    button: BTN_LEFT, ..
+                } => {
+                    // Check scrollbars first (when no confirmation modal is open).
+                    if self.pending_confirm.is_none() {
+                        if let Some(sb) = self.renderer.list_scrollbar {
+                            match sb.hit_test(px, py, 4.0 * s) {
+                                ScrollbarHit::Thumb => {
+                                    self.sb_drag = Some(SbDrag::List {
+                                        grab_offset_y: py - sb.thumb.y,
+                                    });
+                                    self.dirty = true;
+                                    continue;
+                                }
+                                ScrollbarHit::TrackAbove => {
+                                    self.scroll_row =
+                                        self.scroll_row.saturating_sub(sb.visible_items.max(1));
+                                    self.dirty = true;
+                                    continue;
+                                }
+                                ScrollbarHit::TrackBelow => {
+                                    self.scroll_row = (self.scroll_row + sb.visible_items.max(1))
+                                        .min(sb.max_offset);
+                                    self.dirty = true;
+                                    continue;
+                                }
+                                ScrollbarHit::None => {}
+                            }
+                        }
+                        if let Some(sb) = self.renderer.log_scrollbar {
+                            match sb.hit_test(px, py, 4.0 * s) {
+                                ScrollbarHit::Thumb => {
+                                    self.sb_drag = Some(SbDrag::Log {
+                                        grab_offset_y: py - sb.thumb.y,
+                                    });
+                                    self.dirty = true;
+                                    continue;
+                                }
+                                ScrollbarHit::TrackAbove => {
+                                    let cur = self.log_scroll.unwrap_or(sb.max_offset);
+                                    self.log_scroll =
+                                        Some(cur.saturating_sub(sb.visible_items.max(1)));
+                                    self.dirty = true;
+                                    continue;
+                                }
+                                ScrollbarHit::TrackBelow => {
+                                    let cur = self.log_scroll.unwrap_or(sb.max_offset);
+                                    let next = (cur + sb.visible_items.max(1)).min(sb.max_offset);
+                                    self.log_scroll =
+                                        if next >= sb.max_offset { None } else { Some(next) };
+                                    self.dirty = true;
+                                    continue;
+                                }
+                                ScrollbarHit::None => {}
+                            }
+                        }
+                    }
+
                     if let Some(hit) = self.renderer.hit_test(ev.position.0, ev.position.1) {
                         self.handle_hit(hit);
-                    } else if self.search_focused {
-                        self.search_focused = false;
+                    } else if self.pending_confirm.is_some() {
+                        // Clicking outside modal cancels it cleanly.
+                        self.pending_confirm = None;
+                        self.dirty = true;
+                    } else if self.search_input.focused {
+                        self.search_input.focused = false;
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Release {
+                    button: BTN_LEFT, ..
+                } => {
+                    if self.sb_drag.take().is_some() {
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.pending_confirm.is_some() {
+                        continue;
+                    }
                     let delta = if vertical.discrete != 0 {
-                        vertical.discrete
+                        vertical.discrete * 3
                     } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 { 1 } else { -1 }
+                        if vertical.absolute > 0.0 { 3 } else { -3 }
                     } else {
                         0
                     };
-                    if delta != 0 && !self.visible_packages.is_empty() {
+                    if delta == 0 {
+                        continue;
+                    }
+
+                    // Route scroll wheel to log box when pointer is over it.
+                    if self.renderer.is_over_log_box(ev.position.0, ev.position.1)
+                        && !self.logs.is_empty()
+                    {
+                        let vis = self.renderer.visible_log_lines.max(1);
+                        let max_off = self.logs.len().saturating_sub(vis);
+                        let cur = self.log_scroll.unwrap_or(max_off);
+                        let next = if delta > 0 {
+                            (cur + delta as usize).min(max_off)
+                        } else {
+                            cur.saturating_sub((-delta) as usize)
+                        };
+                        self.log_scroll = if next >= max_off { None } else { Some(next) };
+                        self.dirty = true;
+                    } else if !self.visible_packages.is_empty() {
                         let vis = self.renderer.visible_rows.max(1);
                         let max_scroll = self.visible_packages.len().saturating_sub(vis);
                         if delta > 0 {
@@ -740,6 +1205,9 @@ fn main() {
         .init();
 
     vexel_i18n::init();
+    if let Some(loc) = query_wm_locale() {
+        vexel_i18n::set_locale(&loc.active);
+    }
 
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
@@ -791,8 +1259,9 @@ fn main() {
         theme,
         tab: StoreTab::Discover,
         category: Category::All,
-        query: String::new(),
-        search_focused: false,
+        search_input: TextInput::new(),
+        search_debounce: None,
+        last_searched_query: String::new(),
 
         curated,
         search_results: Vec::new(),
@@ -805,14 +1274,22 @@ fn main() {
         selected: Some(0),
         scroll_row: 0,
         hovered: None,
+        sb_drag: None,
+        list_sb_hovered: false,
+        log_sb_hovered: false,
 
         worker: StoreWorker::spawn(),
         busy_label: None,
+        busy_started: None,
+        last_spinner_tick: Instant::now(),
         logs: Vec::new(),
+        log_scroll: None,
         status_msg: String::new(),
         status_is_err: false,
         status_until: None,
+        pending_confirm: None,
         last_theme_poll: Instant::now(),
+        frame_pending_since: None,
 
         text_engine: TextEngine::new(),
         renderer: StoreRenderer::new(),
@@ -843,6 +1320,21 @@ fn main() {
 
         app.poll_worker();
 
+        if let Some(due) = app.search_debounce {
+            if Instant::now() >= due {
+                app.search_debounce = None;
+                if app.tab == StoreTab::Search && app.busy_label.is_none() {
+                    app.trigger_search(false);
+                }
+            }
+        }
+
+        if app.busy_label.is_some() && app.last_spinner_tick.elapsed() >= Duration::from_millis(33)
+        {
+            app.last_spinner_tick = Instant::now();
+            app.dirty = true;
+        }
+
         if let Some(until) = app.status_until {
             if Instant::now() >= until {
                 app.status_until = None;
@@ -853,8 +1345,8 @@ fn main() {
 
         app.poll_theme();
 
-        if app.dirty && app.configured {
-            app.render();
+        if app.dirty && app.configured && app.can_draw_now() {
+            app.render(&qh);
         }
 
         let _ = conn.flush();
@@ -862,7 +1354,15 @@ fn main() {
             break;
         }
 
-        let base_timeout = if app.busy_label.is_some() { 40 } else { 100 };
+        let base_timeout = if app.dirty && app.frame_pending_since.is_some() {
+            16
+        } else if app.busy_label.is_some() {
+            33
+        } else if app.search_debounce.is_some() {
+            50
+        } else {
+            100
+        };
         let timeout_ms = app.key_repeater.poll_timeout_ms(base_timeout);
 
         if let Some(guard) = event_queue.prepare_read() {

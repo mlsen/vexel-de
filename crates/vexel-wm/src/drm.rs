@@ -28,7 +28,7 @@ use smithay::{
         udev::{self, UdevBackend, UdevEvent},
     },
     desktop::layer_map_for_output,
-    output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
+    output::{Mode as OutputMode, Output, OutputModeSource, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
         drm::{
@@ -62,9 +62,12 @@ struct DrmOutputSurface {
     global: GlobalId,
     compositor: VexelDrmCompositor,
     phys_size: Size<i32, Physical>,
+    last_scale: f64,
+    force_full_frames: u8,
     bg_elem_id: Id,
     bg_commit: CommitCounter,
     last_damage_gen: u64,
+    last_rendered_gen: u64,
     last_full_redraw: Instant,
     last_frame_sent_gen: u64,
     last_frame_sent: Instant,
@@ -570,9 +573,12 @@ pub fn run_drm_backend(
             global,
             compositor,
             phys_size: (w as i32, h as i32).into(),
+            last_scale: out_scale,
+            force_full_frames: 0,
             bg_elem_id: Id::new(),
             bg_commit: CommitCounter::default(),
             last_damage_gen: 0,
+            last_rendered_gen: 0,
             last_full_redraw: Instant::now(),
             last_frame_sent_gen: 0,
             last_frame_sent: Instant::now(),
@@ -619,14 +625,20 @@ pub fn run_drm_backend(
     );
 
     loop {
-        // Drain Wayland, libinput, DRM VBlank & IPC events BEFORE rendering (0ms extra latency!)
-        for _ in 0..8 {
+        // Drain pending Wayland, libinput, DRM VBlank & IPC events BEFORE rendering (0ms extra latency!)
+        // Stop early as soon as a pass produces no new damage or VBlank completions to avoid
+        // spinning 8x epoll_wait/flush_clients on every 1000Hz mouse packet.
+        for pass in 0..4 {
+            let gen_before = state.damage_generation;
             let _ = state.display_handle.flush_clients();
             if let Err(err) = event_loop.dispatch(Some(Duration::ZERO), state) {
                 error!(error = %err, "calloop dispatch error");
                 return Ok(());
             }
             let _ = state.display_handle.flush_clients();
+            if state.damage_generation == gen_before && (pass > 0 || vblank_done.borrow().is_empty()) {
+                break;
+            }
         }
 
         // Process VBlank completions right after draining DRM events and pace client frame callbacks to VBlank!
@@ -670,6 +682,8 @@ pub fn run_drm_backend(
                 if let Err(err) = s.compositor.reset_state() {
                     warn!(output = %s.output.name(), error = %err, "DRM reset_state failed on resume");
                 }
+                s.compositor.reset_buffer_ages();
+                s.force_full_frames = 4;
                 s.waiting_vblank = false;
             }
             state.night_light_dirty = true;
@@ -766,6 +780,8 @@ pub fn run_drm_backend(
                                     s.phys_size = (nw as i32, nh as i32).into();
                                     s.output.change_current_state(Some(out_mode), None, None, None);
                                     s.output.set_preferred(out_mode);
+                                    s.compositor.reset_buffer_ages();
+                                    s.force_full_frames = 4;
                                     s.waiting_vblank = false;
                                     layout_changed = true;
                                     info!(
@@ -910,9 +926,12 @@ pub fn run_drm_backend(
                         global,
                         compositor,
                         phys_size: (w as i32, h as i32).into(),
+                        last_scale: out_scale,
+                        force_full_frames: 0,
                         bg_elem_id: Id::new(),
                         bg_commit: CommitCounter::default(),
                         last_damage_gen: 0,
+                        last_rendered_gen: 0,
                         last_full_redraw: Instant::now(),
                         last_frame_sent_gen: 0,
                         last_frame_sent: Instant::now(),
@@ -928,6 +947,7 @@ pub fn run_drm_backend(
 
             if layout_changed {
                 state.relayout_outputs();
+                state.clamp_windows_to_outputs();
                 // Keep pointer inside valid output bounds after unplugging a display
                 if let Some(primary) = state.primary_output() {
                     let any_contains = state.outputs.iter().any(|o| {
@@ -958,6 +978,7 @@ pub fn run_drm_backend(
         // Render each output that is ready for a new frame
         let clear_color = state.bg_clear_color();
         let elapsed = state.start_time.elapsed();
+        let animating = state.prune_finished_animations();
 
         for s in &mut surfaces {
             if s.waiting_vblank && s.last_queue.elapsed() < Duration::from_millis(250) {
@@ -972,8 +993,49 @@ pub fn run_drm_backend(
                 s.last_frame_sent = Instant::now();
             }
 
+            let cur_scale_f64 = s.output.current_scale().fractional_scale();
+            if (cur_scale_f64 - s.last_scale).abs() > 1e-4 {
+                s.last_scale = cur_scale_f64;
+                // Smithay's OutputDamageTracker only invalidates on size/transform/clear_color
+                // changes, NOT scale-only changes! Reset buffer ages and recreate the internal
+                // damage tracker, then force full-frame repaints across all swapchain slots so
+                // virtio-gpu/KMS never alternates between stale and newly-scaled buffers.
+                s.compositor.reset_buffer_ages();
+                s.compositor.set_output_mode_source(OutputModeSource::Static {
+                    size: s.phys_size,
+                    scale: Scale::from(cur_scale_f64),
+                    transform: s.output.current_transform(),
+                });
+                s.compositor.set_output_mode_source((&s.output).into());
+                s.force_full_frames = 4;
+            }
+
+            let out_name = s.output.name();
+            let has_screencopy = state
+                .pending_screencopies
+                .iter()
+                .any(|r| !r.send_damage && (r.output_name == out_name || r.output_name == "unknown"));
+            let need_full_refresh = s.force_full_frames > 0
+                || (force_full_redraw && s.last_full_redraw.elapsed() >= Duration::from_millis(500));
+            if state.damage_generation == s.last_rendered_gen
+                && !animating
+                && state.pending_screenshot.is_none()
+                && !has_screencopy
+                && !need_full_refresh
+            {
+                if state.damage_generation != s.last_frame_sent_gen
+                    && s.last_frame_sent.elapsed() >= Duration::from_millis(16)
+                {
+                    send_output_frames(state, &s.output, elapsed);
+                    s.last_frame_sent_gen = state.damage_generation;
+                    s.last_frame_sent = Instant::now();
+                }
+                continue;
+            }
+            let render_gen = state.damage_generation;
+
             let out_geo = state.output_geometry_or_default(Some(&s.output));
-            let scale = Scale::from(s.output.current_scale().fractional_scale());
+            let scale = Scale::from(cur_scale_f64);
             let mut elements = collect_output_elements(&mut renderer, state, &s.output);
 
             if let Some(shot_path) = state.pending_screenshot.take() {
@@ -1037,8 +1099,9 @@ pub fn run_drm_backend(
             // Pushing a persistent full-output opaque background element whose CommitCounter only
             // bumps when input/Wayland state changed forces a clean full-frame repaint with zero
             // swapchain churn and zero idle CPU overhead.
-            if force_full_redraw {
-                let dirty = state.damage_generation != s.last_damage_gen
+            if force_full_redraw || s.force_full_frames > 0 {
+                let dirty = s.force_full_frames > 0
+                    || state.damage_generation != s.last_damage_gen
                     || s.last_full_redraw.elapsed() >= Duration::from_millis(500);
                 if dirty {
                     s.bg_commit.increment();
@@ -1060,6 +1123,10 @@ pub fn run_drm_backend(
                 .render_frame(&mut renderer, &elements, clear_color, frame_flags)
             {
                 Ok(res) => {
+                    s.last_rendered_gen = render_gen;
+                    if s.force_full_frames > 0 {
+                        s.force_full_frames -= 1;
+                    }
                     if !res.is_empty {
                         if res.needs_sync() {
                             if let PrimaryPlaneElement::Swapchain(ref elem) = res.primary_element {
@@ -1097,7 +1164,6 @@ pub fn run_drm_backend(
         }
 
         state.check_idle_lock();
-        let animating = state.prune_finished_animations();
         state.space.refresh();
         state.popups.cleanup();
 
@@ -1107,7 +1173,7 @@ pub fn run_drm_backend(
         let any_waiting_vblank = surfaces.iter().any(|s| s.waiting_vblank);
         let any_pending_frame = surfaces
             .iter()
-            .any(|s| state.damage_generation != s.last_frame_sent_gen);
+            .any(|s| state.damage_generation != s.last_frame_sent_gen || s.force_full_frames > 0);
         let sleep_ms = if animating || any_waiting_vblank {
             8
         } else if any_pending_frame {

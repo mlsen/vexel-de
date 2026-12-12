@@ -22,11 +22,17 @@
     memorySize = 4096;
     cores = 4;
     graphics = true;
-    diskSize = 8192;
+    diskSize = 16384;
+    # Persist /nix/.rw-store on vexel-vm.qcow2 instead of ephemeral tmpfs so
+    # nix-profile installs and fetched flake-registry files stay in sync with
+    # /nix/var/nix/db and ~/.cache/nix across VM reboots.
+    writableStoreUseTmpfs = false;
     resolution = { x = 2560; y = 1440; };
     # Use VirtIO-VGA-GL (VirGL host-GPU 3D acceleration!) at crisp 2560x1440 with SDL
+    # + host CPU passthrough (AVX2/FMA/SSE4.2) for fast software rasterizers
     # + VirtIO-PCI tablet for lower pointer latency & higher polling rate than usb-tablet.
     qemu.options = [
+      "-cpu host"
       "-vga none"
       "-device virtio-vga-gl,xres=2560,yres=1440"
       "-display sdl,gl=on,show-cursor=off"
@@ -49,6 +55,41 @@
       VEXEL_DRM_MODE=2560x1440 vexel-wm --scale 1.75 2>&1 | tee /tmp/vexel-wm.log
     fi
   '';
+
+  programs.fish.loginShellInit = ''
+    if test -z "$WAYLAND_DISPLAY"; and test (tty 2>/dev/null; or echo none) = "/dev/tty1"
+      echo "Starting VEXEL DE (DRM/KMS)..."
+      env VEXEL_DRM_MODE=2560x1440 vexel-wm --scale 1.75 2>&1 | tee /tmp/vexel-wm.log
+    end
+  '';
+
+  # Enable Flakes & Nix command out of the box for vexel-store and CLI workflows
+  nix.settings = {
+    experimental-features = [ "nix-command" "flakes" ];
+    trusted-users = [ "root" "ml" ];
+  };
+
+  # Compressed in-RAM swap protects the 4 GiB dev VM against OOM kills during heavy Nix evals
+  zramSwap.enable = true;
+
+  # Self-heal /nix/var/nix/db against the VM overlayfs on boot so dangling `.drv`
+  # entries from older tmpfs boots or host-side GC never break `vexel-store` evals.
+  systemd.services.vexel-vm-nix-store-repair = {
+    description = "Verify and repair Nix store DB against VM overlayfs";
+    before = [ "nix-daemon.service" "nix-daemon.socket" ];
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      for _ in 1 2 3; do
+        if ${config.nix.package}/bin/nix-store --verify --repair; then
+          break
+        fi
+      done || true
+    '';
+  };
 
   # Audio & D-Bus services used by VEXEL DE
   security.rtkit.enable = true;

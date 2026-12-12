@@ -73,3 +73,15 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.usvg]
 opt-level = 3
+[profile.dev.package.smithay]
+opt-level = 2
+[profile.dev.package.smithay-client-toolkit]
+opt-level = 2
+[profile.dev.package.wayland-server]
+opt-level = 2
+[profile.dev.package.wayland-client]
+opt-level = 2
+[profile.dev.package.calloop]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2

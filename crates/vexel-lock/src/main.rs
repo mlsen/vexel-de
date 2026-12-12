@@ -36,7 +36,10 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
-use vexel_ui::{render_theme_wallpaper, Canvas, Color, KeyRepeater, TextAlign, TextEngine, TextStyle};
+use vexel_ui::{
+    draw_spinner, render_theme_wallpaper, Canvas, Color, InputKey, KeyRepeater, TextAlign,
+    TextEngine, TextInput, TextInputEvent, TextStyle, UiRect,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -72,7 +75,10 @@ struct LockSurface {
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
+    wallpaper_cache: Option<Canvas>,
     unlock_btn_rect: Option<(f32, f32, f32, f32)>,
+    eye_btn_rect: Option<UiRect>,
+    layout_btn_rect: Option<UiRect>,
 }
 
 struct LockApp {
@@ -92,12 +98,18 @@ struct LockApp {
     hostname: String,
     demo_password: Option<String>,
 
-    password: String,
+    password_input: TextInput,
+    modifiers: Modifiers,
+    kb_layout_short: String,
+    battery_label: Option<String>,
     checking: bool,
+    checking_since: Option<Instant>,
     auth_rx: Option<Receiver<AuthResult>>,
     error_msg: String,
     error_until: Option<Instant>,
+    error_shake_start: Option<Instant>,
     hover_unlock: bool,
+    hover_layout: bool,
     unlocked: bool,
 
     clock_hm: String,
@@ -114,6 +126,19 @@ impl LockApp {
     fn mark_all_dirty(&mut self) {
         for s in &mut self.surfaces {
             s.dirty = true;
+        }
+    }
+
+    fn mark_primary_dirty(&mut self) {
+        if let Some(s) = self.surfaces.first_mut() {
+            s.dirty = true;
+        }
+    }
+
+    fn switch_kb_layout(&mut self) {
+        if let Some(short) = switch_wm_keyboard_layout() {
+            self.kb_layout_short = short;
+            self.mark_primary_dirty();
         }
     }
 
@@ -157,7 +182,10 @@ impl LockApp {
             configured: false,
             dirty: true,
             canvas: None,
+            wallpaper_cache: None,
             unlock_btn_rect: None,
+            eye_btn_rect: None,
+            layout_btn_rect: None,
         });
     }
 
@@ -165,13 +193,20 @@ impl LockApp {
         if self.checking {
             return;
         }
+        if self.password_input.is_empty() && self.demo_password.as_deref() != Some("") {
+            self.error_shake_start = Some(Instant::now());
+            self.mark_primary_dirty();
+            return;
+        }
         self.checking = true;
+        self.checking_since = Some(Instant::now());
         self.error_msg.clear();
         self.error_until = None;
-        self.mark_all_dirty();
+        self.mark_primary_dirty();
 
         let user = self.username.clone();
-        let pw = std::mem::take(&mut self.password);
+        let pw = self.password_input.text().to_string();
+        self.password_input.clear();
         let demo = self.demo_password.clone();
         let (tx, rx) = mpsc::channel();
         self.auth_rx = Some(rx);
@@ -196,7 +231,7 @@ impl LockApp {
 
         let phys_w = w_log * BUF_SCALE;
         let phys_h = h_log * BUF_SCALE;
-        let scale = BUF_SCALE as f32;
+        let scale = vexel_ui::ui_layout_scale(BUF_SCALE as f32);
 
         let need_new = self.surfaces[idx]
             .canvas
@@ -235,34 +270,110 @@ impl LockApp {
         let ui_font = Some(self.theme.typography.ui_font.as_str());
         let mono_font = Some(self.theme.typography.mono_font.as_str());
 
-        // Active theme procedural Mockup wallpaper backdrop (dimmed slightly for crisp clock legibility)
-        if let Some(wp) = render_theme_wallpaper(
-            (w_log / 2).max(160),
-            (h_log / 2).max(100),
-            &self.theme.meta.id,
-            c_bg,
-            c_accent,
-            0.75,
-        ) {
-            canvas.draw_rgba_scaled(
-                wp.as_rgba_bytes(),
-                wp.width(),
-                wp.height(),
-                0,
-                0,
-                phys_w as i32,
-                phys_h as i32,
-            );
-            canvas.fill_rect_fast(0, 0, phys_w as i32, phys_h as i32, Color::rgba(6, 9, 14, 96));
+        // Cached pre-rendered dimmed wallpaper per LockSurface (eliminates per-keystroke re-raster!)
+        let wp_stale = self.surfaces[idx]
+            .wallpaper_cache
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if wp_stale {
+            if let Some(mut wp_canvas) = Canvas::new(phys_w, phys_h) {
+                if let Some(wp) = render_theme_wallpaper(
+                    (w_log / 2).max(160),
+                    (h_log / 2).max(100),
+                    &self.theme.meta.id,
+                    c_bg,
+                    c_accent,
+                    0.75,
+                ) {
+                    wp_canvas.draw_rgba_scaled(
+                        wp.as_rgba_bytes(),
+                        wp.width(),
+                        wp.height(),
+                        0,
+                        0,
+                        phys_w as i32,
+                        phys_h as i32,
+                    );
+                    wp_canvas.fill_rect_fast(0, 0, phys_w as i32, phys_h as i32, Color::rgba(6, 9, 14, 96));
+                } else {
+                    wp_canvas.clear(Color::rgba(
+                        c_bg.r.saturating_sub(6),
+                        c_bg.g.saturating_sub(6),
+                        c_bg.b.saturating_sub(4),
+                        255,
+                    ));
+                }
+                self.surfaces[idx].wallpaper_cache = Some(wp_canvas);
+            }
+        }
+        if let Some(ref wp_cached) = self.surfaces[idx].wallpaper_cache {
+            canvas.as_rgba_bytes_mut().copy_from_slice(wp_cached.as_rgba_bytes());
         } else {
-            canvas.clear(Color::rgba(
-                c_bg.r.saturating_sub(6),
-                c_bg.g.saturating_sub(6),
-                c_bg.b.saturating_sub(4),
-                255,
-            ));
+            canvas.clear(c_bg);
         }
         canvas.fill_rect_fast(0, 0, phys_w as i32, (4.0 * scale) as i32, c_accent);
+
+        // Top-right status pills: Battery (if present) + clickable Keyboard Layout switcher
+        let mut layout_btn_rect = None;
+        if primary {
+            let pill_h = 26.0 * scale;
+            let pill_y = 18.0 * scale;
+            let mut right_x = w - 20.0 * scale;
+
+            let kb_w = 54.0 * scale;
+            let kb_x = right_x - kb_w;
+            canvas.fill_rounded_rect(
+                kb_x,
+                pill_y,
+                kb_w,
+                pill_h,
+                6.0 * scale,
+                if self.hover_layout { c_accent.with_alpha(90) } else { c_surface.with_alpha(210) },
+            );
+            canvas.stroke_rounded_rect(kb_x, pill_y, kb_w, pill_h, 6.0 * scale, 1.0 * scale, c_border);
+            self.text_engine.draw_text(
+                &mut canvas,
+                &self.kb_layout_short,
+                kb_x as i32,
+                pill_y as i32,
+                kb_w as i32,
+                pill_h as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 11.5 * scale,
+                    bold: true,
+                    color: c_text,
+                    align: TextAlign::Center,
+                },
+            );
+            layout_btn_rect = Some(UiRect::new(kb_x, pill_y, kb_w, pill_h));
+            right_x = kb_x - 8.0 * scale;
+
+            if let Some(ref bat) = self.battery_label {
+                let bat_w = 72.0 * scale;
+                let bat_x = right_x - bat_w;
+                canvas.fill_rounded_rect(bat_x, pill_y, bat_w, pill_h, 6.0 * scale, c_surface.with_alpha(210));
+                canvas.stroke_rounded_rect(bat_x, pill_y, bat_w, pill_h, 6.0 * scale, 1.0 * scale, c_border);
+                self.text_engine.draw_text(
+                    &mut canvas,
+                    bat,
+                    bat_x as i32,
+                    pill_y as i32,
+                    bat_w as i32,
+                    pill_h as i32,
+                    TextStyle {
+                        font_family: mono_font,
+                        monospace: true,
+                        size: 11.0 * scale,
+                        bold: true,
+                        color: c_text_sec,
+                        align: TextAlign::Center,
+                    },
+                );
+            }
+        }
 
         // Big Hero Clock
         let clock_y = h * 0.16;
@@ -299,11 +410,25 @@ impl LockApp {
         );
 
         let mut unlock_btn_rect = None;
+        let mut eye_btn_rect = None;
 
         if primary {
-            let card_w = (368.0 * scale).min(w - 40.0 * scale);
-            let card_h = 252.0 * scale;
-            let card_x = (w - card_w) * 0.5;
+            let shake_dx = self
+                .error_shake_start
+                .map(|st| {
+                    let t = st.elapsed().as_secs_f32();
+                    if t < 0.34 {
+                        let decay = 1.0 - (t / 0.34);
+                        (t * 42.0).sin() * 12.0 * decay * scale
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+
+            let card_w = (378.0 * scale).min(w - 40.0 * scale);
+            let card_h = 264.0 * scale;
+            let card_x = (w - card_w) * 0.5 + shake_dx;
             let card_y = (clock_y + 136.0 * scale).min(h - card_h - 36.0 * scale);
 
             canvas.fill_rounded_rect(
@@ -391,79 +516,86 @@ impl LockApp {
                 },
             );
 
-            // Password input box
             let inp_x = card_x + 24.0 * scale;
             let inp_y = card_y + 136.0 * scale;
             let inp_w = card_w - 48.0 * scale;
             let inp_h = 38.0 * scale;
-            canvas.fill_rounded_rect(
-                inp_x,
-                inp_y,
-                inp_w,
-                inp_h,
-                8.0 * scale,
-                Color::rgba(0, 0, 0, 88),
-            );
-            canvas.stroke_rounded_rect(
-                inp_x,
-                inp_y,
-                inp_w,
-                inp_h,
-                8.0 * scale,
-                (1.5 * scale).max(1.0),
-                if !self.error_msg.is_empty() {
-                    c_err
-                } else {
-                    c_accent
-                },
-            );
 
-            let dots = if self.checking {
-                vexel_i18n::t("lock.checking_password")
-            } else if self.password.is_empty() {
-                vexel_i18n::t("lock.password_placeholder")
+            if self.checking {
+                canvas.fill_rounded_rect(inp_x, inp_y, inp_w, inp_h, 8.0 * scale, Color::rgba(0, 0, 0, 88));
+                canvas.stroke_rounded_rect(inp_x, inp_y, inp_w, inp_h, 8.0 * scale, (1.5 * scale).max(1.0), c_border);
+                let elapsed = self.checking_since.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+                draw_spinner(
+                    &mut canvas,
+                    inp_x + 22.0 * scale,
+                    inp_y + inp_h * 0.5,
+                    8.0 * scale,
+                    2.2 * scale,
+                    elapsed,
+                    c_accent,
+                );
+                let chk = vexel_i18n::t("lock.checking_password");
+                self.text_engine.draw_text(
+                    &mut canvas,
+                    &chk,
+                    (inp_x + 38.0 * scale) as i32,
+                    inp_y as i32,
+                    (inp_w - 48.0 * scale) as i32,
+                    inp_h as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 13.0 * scale,
+                        color: c_muted,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
             } else {
-                "•".repeat(self.password.chars().count().min(36))
-            };
-            self.text_engine.draw_text(
-                &mut canvas,
-                &dots,
-                (inp_x + 12.0 * scale) as i32,
-                inp_y as i32,
-                (inp_w - 24.0 * scale) as i32,
-                inp_h as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: if self.password.is_empty() || self.checking {
-                        13.0 * scale
-                    } else {
-                        18.0 * scale
-                    },
-                    color: if self.password.is_empty() || self.checking {
-                        c_muted
-                    } else {
-                        c_text
-                    },
-                    align: TextAlign::Center,
-                    ..Default::default()
-                },
-            );
+                let placeholder = vexel_i18n::t("lock.password_placeholder");
+                let caps_str = vexel_i18n::t("ux.caps_lock");
+                let caps_opt = if self.modifiers.caps_lock {
+                    Some(caps_str.as_str())
+                } else {
+                    None
+                };
+                let draw_res = self.password_input.render(
+                    &mut canvas,
+                    &mut self.text_engine,
+                    inp_x,
+                    inp_y,
+                    inp_w,
+                    inp_h,
+                    scale,
+                    &self.theme,
+                    &placeholder,
+                    14.0 * scale,
+                    caps_opt,
+                );
+                if !self.error_msg.is_empty() {
+                    canvas.stroke_rounded_rect(
+                        inp_x,
+                        inp_y,
+                        inp_w,
+                        inp_h,
+                        (5.0 * scale).min(inp_h * 0.35),
+                        1.5 * scale,
+                        c_err,
+                    );
+                }
+                eye_btn_rect = draw_res.action_rect;
+            }
 
-            // Unlock button
+            // Unlock button (visually disabled while checking)
             let btn_y = inp_y + inp_h + 12.0 * scale;
             let btn_h = 34.0 * scale;
-            canvas.fill_rounded_rect(
-                inp_x,
-                btn_y,
-                inp_w,
-                btn_h,
-                8.0 * scale,
-                if self.hover_unlock {
-                    c_accent
-                } else {
-                    c_accent.with_alpha(220)
-                },
-            );
+            let btn_bg = if self.checking {
+                c_border
+            } else if self.hover_unlock {
+                c_accent
+            } else {
+                c_accent.with_alpha(220)
+            };
+            canvas.fill_rounded_rect(inp_x, btn_y, inp_w, btn_h, 8.0 * scale, btn_bg);
             let unlock_lbl = if self.checking {
                 vexel_i18n::t("lock.checking_btn")
             } else {
@@ -480,7 +612,7 @@ impl LockApp {
                     font_family: ui_font,
                     size: 13.0 * scale,
                     bold: true,
-                    color: c_accent_txt,
+                    color: if self.checking { c_muted } else { c_accent_txt },
                     align: TextAlign::Center,
                     ..Default::default()
                 },
@@ -489,13 +621,13 @@ impl LockApp {
 
             // Error line below button
             if !self.error_msg.is_empty() {
-                self.text_engine.draw_text(
+                self.text_engine.draw_text_ellipsized(
                     &mut canvas,
                     &self.error_msg,
                     (card_x + 14.0 * scale) as i32,
-                    (btn_y + btn_h + 6.0 * scale) as i32,
+                    (btn_y + btn_h + 8.0 * scale) as i32,
                     (card_w - 28.0 * scale) as i32,
-                    (20.0 * scale) as i32,
+                    (22.0 * scale) as i32,
                     TextStyle {
                         font_family: ui_font,
                         size: 11.5 * scale,
@@ -527,6 +659,8 @@ impl LockApp {
 
         let surf_slot = &mut self.surfaces[idx];
         surf_slot.unlock_btn_rect = unlock_btn_rect;
+        surf_slot.eye_btn_rect = eye_btn_rect;
+        surf_slot.layout_btn_rect = layout_btn_rect;
 
         let stride = (phys_w * 4) as i32;
         if let Ok((buffer, shm_slice)) = surf_slot.pool.create_buffer(
@@ -726,41 +860,58 @@ impl KeyboardHandler for LockApp {
         if self.checking {
             return;
         }
-        match event.keysym {
-            Keysym::Return | Keysym::KP_Enter => {
+        let key = match event.keysym {
+            Keysym::Return | Keysym::KP_Enter => InputKey::Return,
+            Keysym::Escape => InputKey::Escape,
+            Keysym::BackSpace => InputKey::BackSpace,
+            Keysym::Delete => InputKey::Delete,
+            Keysym::Left => InputKey::Left,
+            Keysym::Right => InputKey::Right,
+            Keysym::Home => InputKey::Home,
+            Keysym::End => InputKey::End,
+            _ => event.keysym.key_char().map(InputKey::Char).unwrap_or(InputKey::Other),
+        };
+        match self.password_input.handle_key(
+            key,
+            event.utf8.as_deref(),
+            self.modifiers.ctrl,
+            self.modifiers.shift,
+            self.modifiers.alt,
+        ) {
+            TextInputEvent::Submitted => {
                 self.key_repeater.clear();
                 self.submit_password();
             }
-            Keysym::Escape => {
+            TextInputEvent::Cancelled => {
                 self.key_repeater.clear();
-                self.password.clear();
+                self.password_input.clear();
                 self.error_msg.clear();
-                self.mark_all_dirty();
+                self.mark_primary_dirty();
             }
-            Keysym::BackSpace => {
-                if self.password.pop().is_some() {
-                    self.mark_all_dirty();
-                }
-                self.key_repeater.on_press((event.raw_code, event.keysym, None));
-            }
-            _ => {
-                if let Some(txt) = event.utf8.as_deref() {
-                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                    if !clean.is_empty() {
-                        self.password.push_str(&clean);
-                        self.error_msg.clear();
-                        self.mark_all_dirty();
-                        self.key_repeater.on_press((event.raw_code, event.keysym, Some(clean)));
-                    }
+            TextInputEvent::Changed => {
+                self.error_msg.clear();
+                self.mark_primary_dirty();
+                if matches!(event.keysym, Keysym::BackSpace | Keysym::Delete) || event.utf8.is_some() {
+                    self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
                 }
             }
+            TextInputEvent::Moved => {
+                self.mark_primary_dirty();
+            }
+            TextInputEvent::Ignored => {}
         }
     }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
         self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
     }
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: u32) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+        let caps_changed = self.modifiers.caps_lock != modifiers.caps_lock;
+        self.modifiers = modifiers;
+        if caps_changed {
+            self.mark_primary_dirty();
+        }
+    }
 }
 
 impl PointerHandler for LockApp {
@@ -774,22 +925,43 @@ impl PointerHandler for LockApp {
                 .and_then(|s| s.unlock_btn_rect)
                 .map(|(x, y, w, h)| px >= x && px <= x + w && py >= y && py <= y + h)
                 .unwrap_or(false);
+            let over_eye = self
+                .surfaces
+                .first()
+                .and_then(|s| s.eye_btn_rect)
+                .map(|r| r.contains(px, py))
+                .unwrap_or(false);
+            let over_layout = self
+                .surfaces
+                .first()
+                .and_then(|s| s.layout_btn_rect)
+                .map(|r| r.contains(px, py))
+                .unwrap_or(false);
 
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    if over_btn != self.hover_unlock {
+                    if over_btn != self.hover_unlock || over_layout != self.hover_layout {
                         self.hover_unlock = over_btn;
-                        self.mark_all_dirty();
+                        self.hover_layout = over_layout;
+                        self.mark_primary_dirty();
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.hover_unlock {
+                    if self.hover_unlock || self.hover_layout {
                         self.hover_unlock = false;
-                        self.mark_all_dirty();
+                        self.hover_layout = false;
+                        self.mark_primary_dirty();
                     }
                 }
-                PointerEventKind::Press { button, .. } if button == BTN_LEFT && over_btn => {
-                    self.submit_password();
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    if over_eye && !self.checking {
+                        self.password_input.toggle_reveal();
+                        self.mark_primary_dirty();
+                    } else if over_layout {
+                        self.switch_kb_layout();
+                    } else if over_btn && !self.checking {
+                        self.submit_password();
+                    }
                 }
                 _ => {}
             }
@@ -880,12 +1052,18 @@ fn main() {
         hostname: current_hostname(),
         demo_password,
 
-        password: String::new(),
+        password_input: TextInput::new_password(),
+        modifiers: Modifiers::default(),
+        kb_layout_short: query_wm_keyboard_layout().unwrap_or_else(|| "US".into()),
+        battery_label: read_battery_label(),
         checking: false,
+        checking_since: None,
         auth_rx: None,
         error_msg: String::new(),
         error_until: None,
+        error_shake_start: None,
         hover_unlock: false,
+        hover_layout: false,
         unlocked: false,
 
         clock_hm,
@@ -914,15 +1092,29 @@ fn main() {
 
         if !app.checking {
             if let Some((_, sym, utf8)) = app.key_repeater.poll() {
-                if sym == Keysym::BackSpace {
-                    if app.password.pop().is_some() {
-                        app.mark_all_dirty();
-                    }
-                } else if let Some(txt) = utf8 {
-                    app.password.push_str(&txt);
+                let key = match sym {
+                    Keysym::BackSpace => InputKey::BackSpace,
+                    Keysym::Delete => InputKey::Delete,
+                    _ => InputKey::Other,
+                };
+                if matches!(
+                    app.password_input.handle_key(key, utf8.as_deref(), false, false, false),
+                    TextInputEvent::Changed
+                ) {
                     app.error_msg.clear();
-                    app.mark_all_dirty();
+                    app.mark_primary_dirty();
                 }
+            }
+        } else {
+            app.mark_primary_dirty();
+        }
+
+        if let Some(st) = app.error_shake_start {
+            if st.elapsed() < Duration::from_millis(360) {
+                app.mark_primary_dirty();
+            } else {
+                app.error_shake_start = None;
+                app.mark_primary_dirty();
             }
         }
 
@@ -930,6 +1122,7 @@ fn main() {
         if let Some(rx) = &app.auth_rx {
             if let Ok(res) = rx.try_recv() {
                 app.checking = false;
+                app.checking_since = None;
                 app.auth_rx = None;
                 match res {
                     AuthResult::Success => {
@@ -944,7 +1137,8 @@ fn main() {
                     AuthResult::Failed(msg) => {
                         app.error_msg = msg;
                         app.error_until = Some(Instant::now() + Duration::from_secs(4));
-                        app.mark_all_dirty();
+                        app.error_shake_start = Some(Instant::now());
+                        app.mark_primary_dirty();
                     }
                 }
             }
@@ -982,7 +1176,8 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let poll_ms = app.key_repeater.poll_timeout_ms(100);
+            let idle_ms = if app.checking || app.error_shake_start.is_some() { 16 } else { 100 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 let _ = guard.read();
@@ -991,4 +1186,60 @@ fn main() {
             }
         }
     }
+}
+
+fn query_wm_keyboard_layout() -> Option<String> {
+    let mut stream = UnixStream::connect(default_socket_path()).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let req = IpcRequest::new(2, IpcMethod::GetKeyboardLayout);
+    let mut line = serde_json::to_string(&req).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).ok()?;
+    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
+    let info: vexel_protocol::KeyboardLayoutInfo = serde_json::from_value(resp.result?).ok()?;
+    Some(info.active_short)
+}
+
+fn switch_wm_keyboard_layout() -> Option<String> {
+    let mut stream = UnixStream::connect(default_socket_path()).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let req = IpcRequest::new(3, IpcMethod::SwitchKeyboardLayout);
+    let mut line = serde_json::to_string(&req).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).ok()?;
+    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
+    let info: vexel_protocol::KeyboardLayoutInfo = serde_json::from_value(resp.result?).ok()?;
+    Some(info.active_short)
+}
+
+fn read_battery_label() -> Option<String> {
+    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+        if kind.trim() != "Battery" {
+            continue;
+        }
+        let cap = std::fs::read_to_string(path.join("capacity"))
+            .ok()?
+            .trim()
+            .parse::<u8>()
+            .ok()?;
+        let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
+        let prefix = if status.trim().eq_ignore_ascii_case("Charging") {
+            "⚡"
+        } else {
+            "BAT "
+        };
+        return Some(format!("{prefix}{cap}%"));
+    }
+    None
 }
