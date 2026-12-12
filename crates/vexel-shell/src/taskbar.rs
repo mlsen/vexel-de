@@ -193,8 +193,52 @@ impl TaskbarState {
         canvas.fill_rect(sliver_rect.x as f32, 4.0, 1.0, (h - 8).max(4) as f32, border);
         self.hit_zones.push((sliver_rect, TaskbarHit::ShowDesktop));
 
-        // Clock (HH:MM + DD.MM.YYYY) — clickable pill that opens the interactive Calendar Popup!
-        let clock_w = (92.0 * s).round() as i32;
+        // Clock (single-line "YYYY-MM-DD · HH:MM") — clickable pill opening the Calendar Popup!
+        let clock_size = (mono_size * 0.96).max(10.0);
+        let date_style = TextStyle {
+            font_family: Some(&mono_font),
+            monospace: true,
+            size: clock_size,
+            bold: false,
+            color: if self.calendar_open { accent } else { text_sec },
+            align: TextAlign::Left,
+        };
+        let sep_style = TextStyle {
+            font_family: Some(&mono_font),
+            monospace: true,
+            size: clock_size,
+            bold: false,
+            color: if self.calendar_open {
+                accent.with_alpha(180)
+            } else {
+                text_mut
+            },
+            align: TextAlign::Left,
+        };
+        let time_style = TextStyle {
+            font_family: Some(&mono_font),
+            monospace: true,
+            size: clock_size,
+            bold: true,
+            color: if self.calendar_open { accent } else { text_pri },
+            align: TextAlign::Left,
+        };
+        let clock_sep = " · ";
+        let has_date = !self.clock_date.is_empty();
+        let date_wf = if has_date {
+            text.measure_width(&self.clock_date, date_style)
+        } else {
+            0.0
+        };
+        let sep_wf = if has_date {
+            text.measure_width(clock_sep, sep_style)
+        } else {
+            0.0
+        };
+        let time_wf = text.measure_width(&self.clock_time, time_style);
+        let clock_content_w = (date_wf + sep_wf + time_wf).ceil() as i32;
+        let clock_pad = (9.0 * s).round() as i32;
+        let clock_w = clock_content_w + clock_pad * 2;
         let clock_x = sliver_rect.x - gap - clock_w;
         let clock_rect = HitRect {
             x: clock_x,
@@ -230,38 +274,35 @@ impl TaskbarState {
                 hover_col,
             );
         }
-        let half_h = (h - 2) / 2;
+        let content_x = clock_rect.x + (clock_rect.w - clock_content_w) / 2;
+        if has_date {
+            text.draw_text(
+                canvas,
+                &self.clock_date,
+                content_x,
+                clock_rect.y,
+                date_wf.ceil() as i32 + 4,
+                clock_rect.h,
+                date_style,
+            );
+            text.draw_text(
+                canvas,
+                clock_sep,
+                content_x + date_wf.round() as i32,
+                clock_rect.y,
+                sep_wf.ceil() as i32 + 4,
+                clock_rect.h,
+                sep_style,
+            );
+        }
         text.draw_text(
             canvas,
             &self.clock_time,
-            clock_x,
-            2,
-            clock_w - (6.0 * s).round() as i32,
-            half_h + 1,
-            TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: mono_size,
-                bold: true,
-                color: if self.calendar_open { accent } else { text_pri },
-                align: TextAlign::Right,
-            },
-        );
-        text.draw_text(
-            canvas,
-            &self.clock_date,
-            clock_x,
-            2 + half_h - 1,
-            clock_w - (6.0 * s).round() as i32,
-            half_h,
-            TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: (small_size * 0.90).max(9.0),
-                bold: false,
-                color: text_sec,
-                align: TextAlign::Right,
-            },
+            content_x + (date_wf + sep_wf).round() as i32,
+            clock_rect.y,
+            time_wf.ceil() as i32 + 4,
+            clock_rect.h,
+            time_style,
         );
         self.hit_zones.push((clock_rect, TaskbarHit::ClockBtn));
 
@@ -1264,5 +1305,38 @@ mod tests {
         let wide = fit_tray_icon_rect(btn, 48, 22, 0.61, 32);
         assert_eq!(wide.w, 32);
         assert!(wide.h >= 14 && wide.h <= 16);
+    }
+
+    #[test]
+    fn single_line_clock_pill_sizes_dynamically_for_date_and_time() {
+        let theme_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/catppuccin-mocha.toml");
+        let theme = Theme::from_file(theme_path).expect("load test theme");
+        let mut text = TextEngine::new();
+        let mut canvas = Canvas::new(1920, 80).expect("alloc canvas");
+
+        let mut tb_with_date =
+            TaskbarState::new(theme.clone(), "17:46".into(), "2026-12-12".into(), false);
+        tb_with_date.render(&mut canvas, &mut text, 2.0);
+        let clock_full = tb_with_date
+            .hit_zones
+            .iter()
+            .find(|(_, hit)| *hit == TaskbarHit::ClockBtn)
+            .map(|(r, _)| *r)
+            .expect("clock hit rect");
+
+        let mut tb_time_only = TaskbarState::new(theme, "17:46".into(), String::new(), false);
+        tb_time_only.render(&mut canvas, &mut text, 2.0);
+        let clock_short = tb_time_only
+            .hit_zones
+            .iter()
+            .find(|(_, hit)| *hit == TaskbarHit::ClockBtn)
+            .map(|(r, _)| *r)
+            .expect("time-only clock hit rect");
+
+        assert!(clock_full.w > clock_short.w);
+        assert!(clock_full.x > 0 && clock_full.x + clock_full.w < 1920);
+        assert_eq!(clock_full.y, clock_short.y);
+        assert_eq!(clock_full.h, clock_short.h);
     }
 }
