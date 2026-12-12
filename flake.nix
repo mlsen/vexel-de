@@ -77,6 +77,11 @@
             wayland-protocols
           ]);
 
+          preCheck = ''
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}"
+            export XKB_CONFIG_ROOT="${pkgs.xkeyboard_config}/share/X11/xkb"
+          '';
+
           # Runtime library search path for dlopen'd Wayland/EGL/GLES/XKB libs
           postFixup = ''
             mkdir -p $out/share/vexel/themes $out/share/wayland-sessions
