@@ -221,9 +221,10 @@ impl ClipApp {
         // Header
         let pad = 14.0 * s;
         let hdr_h = 38.0 * s;
+        let clip_title = vexel_i18n::t("clip.title");
         self.text_engine.draw_text(
             canvas,
-            "Zwischenablage",
+            &clip_title,
             pad as i32,
             (8.0 * s) as i32,
             (w - 130.0 * s) as i32,
@@ -252,9 +253,10 @@ impl ClipApp {
             if clr_hov { c_err.with_alpha(180) } else { c_surf },
         );
         canvas.stroke_rounded_rect(clr_x, clr_y, clr_w, clr_h, 6.0 * s, 1.0, if clr_hov { c_err } else { c_border });
+        let clear_lbl = vexel_i18n::t("clip.clear");
         self.text_engine.draw_text(
             canvas,
-            "Leeren",
+            &clear_lbl,
             clr_x as i32,
             clr_y as i32,
             clr_w as i32,
@@ -281,8 +283,9 @@ impl ClipApp {
         let srch_h = 32.0 * s;
         canvas.fill_rounded_rect(pad, srch_y, w - pad * 2.0, srch_h, 7.0 * s, c_surf);
         canvas.stroke_rounded_rect(pad, srch_y, w - pad * 2.0, srch_h, 7.0 * s, 1.0, c_accent);
+        let search_ph = vexel_i18n::t("clip.search_placeholder");
         let q_txt = if self.query.is_empty() {
-            "Verlauf durchsuchen..."
+            search_ph.as_str()
         } else {
             self.query.as_str()
         };
@@ -312,9 +315,10 @@ impl ClipApp {
         self.visible_rows = vis;
 
         if list.is_empty() {
+            let empty_lbl = vexel_i18n::t("clip.empty");
             self.text_engine.draw_text(
                 canvas,
-                "Noch keine Einträge — kopiere Text oder einen Screenshot!",
+                &empty_lbl,
                 pad as i32,
                 list_y as i32,
                 (w - pad * 2.0) as i32,
@@ -461,9 +465,10 @@ impl ClipApp {
                     5.0 * s,
                     if pin_hov || entry.pinned { c_accent.with_alpha(64) } else { Color::rgba(0, 0, 0, 38) },
                 );
+                let pin_lbl = vexel_i18n::t("clip.pin");
                 self.text_engine.draw_text(
                     canvas,
-                    "Pin",
+                    &pin_lbl,
                     pin_x as i32,
                     btn_y as i32,
                     pin_w as i32,
@@ -520,9 +525,10 @@ impl ClipApp {
         }
 
         // Footer hint
+        let footer_hint = vexel_i18n::t("clip.footer_hint");
         self.text_engine.draw_text(
             canvas,
-            "Enter Kopieren · Ctrl+P Anpinnen · Del Löschen · Esc Schließen",
+            &footer_hint,
             pad as i32,
             (h - foot_h) as i32,
             (w - pad * 2.0) as i32,
@@ -779,6 +785,8 @@ fn main() {
         )
         .init();
 
+    vexel_i18n::init();
+
     if std::env::args().any(|a| a == "--ingest-text") {
         ingest_from_stdin(false);
         return;
@@ -852,7 +860,7 @@ fn main() {
     };
 
     while !app.exit {
-        if event_queue.dispatch_pending(&mut app).is_err() {
+        if event_queue.dispatch_pending(&mut app).is_err() || app.exit {
             break;
         }
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
@@ -862,6 +870,9 @@ fn main() {
             app.render();
         }
         let _ = conn.flush();
+        if app.exit {
+            break;
+        }
 
         if let Some(guard) = event_queue.prepare_read() {
             let mut pfd = libc::pollfd {

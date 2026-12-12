@@ -12,6 +12,20 @@ pub enum NetKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatteryStatus {
+    pub percent: u8,
+    pub charging: bool,
+    pub full: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BluetoothStatus {
+    pub available: bool,
+    pub powered: bool,
+    pub connected_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemStatus {
     pub volume_pct: u8,
     pub muted: bool,
@@ -20,6 +34,8 @@ pub struct SystemStatus {
     pub net_label: String,
     pub wifi_enabled: bool,
     pub brightness_pct: Option<u8>,
+    pub battery: Option<BatteryStatus>,
+    pub bluetooth: BluetoothStatus,
 }
 
 impl Default for SystemStatus {
@@ -32,6 +48,8 @@ impl Default for SystemStatus {
             net_label: "Offline".to_string(),
             wifi_enabled: false,
             brightness_pct: None,
+            battery: None,
+            bluetooth: BluetoothStatus::default(),
         }
     }
 }
@@ -41,6 +59,8 @@ enum SysCmd {
     SetVolume(u8),
     ToggleMute,
     ToggleWifi(bool),
+    SetBrightness(u8),
+    ToggleBluetooth(bool),
 }
 
 /// Non-blocking background worker so `wpctl` / `pactl` / `nmcli` subprocesses NEVER stall
@@ -68,10 +88,12 @@ impl SystemWorker {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
 
-                    // Coalesce bursts (e.g. rapid volume slider dragging!)
+                    // Coalesce bursts (e.g. rapid volume/brightness slider dragging!)
                     let mut pending_vol: Option<u8> = None;
+                    let mut pending_bright: Option<u8> = None;
                     let mut toggle_mute = false;
                     let mut toggle_wifi_arg: Option<bool> = None;
+                    let mut toggle_bt_arg: Option<bool> = None;
                     let mut want_refresh = false;
 
                     let mut handle = |c: SysCmd| match c {
@@ -79,6 +101,8 @@ impl SystemWorker {
                         SysCmd::SetVolume(v) => pending_vol = Some(v),
                         SysCmd::ToggleMute => toggle_mute = !toggle_mute,
                         SysCmd::ToggleWifi(cur) => toggle_wifi_arg = Some(cur),
+                        SysCmd::SetBrightness(b) => pending_bright = Some(b),
+                        SysCmd::ToggleBluetooth(cur) => toggle_bt_arg = Some(cur),
                     };
 
                     if let Some(c) = first {
@@ -92,12 +116,20 @@ impl SystemWorker {
                         set_audio_volume_blocking(pct);
                         want_refresh = true;
                     }
+                    if let Some(pct) = pending_bright {
+                        set_brightness_blocking(pct);
+                        want_refresh = true;
+                    }
                     if toggle_mute {
                         toggle_audio_mute_blocking();
                         want_refresh = true;
                     }
                     if let Some(cur) = toggle_wifi_arg {
                         toggle_wifi_blocking(cur);
+                        want_refresh = true;
+                    }
+                    if let Some(cur) = toggle_bt_arg {
+                        toggle_bluetooth_blocking(cur);
                         want_refresh = true;
                     }
                     if want_refresh && status_tx.send(query_system_status()).is_err() {
@@ -125,6 +157,14 @@ impl SystemWorker {
         let _ = self.cmd_tx.send(SysCmd::ToggleWifi(currently_enabled));
     }
 
+    pub fn set_brightness(&self, pct: u8) {
+        let _ = self.cmd_tx.send(SysCmd::SetBrightness(pct.clamp(5, 100)));
+    }
+
+    pub fn toggle_bluetooth(&self, currently_powered: bool) {
+        let _ = self.cmd_tx.send(SysCmd::ToggleBluetooth(currently_powered));
+    }
+
     pub fn poll_latest(&self) -> Option<SystemStatus> {
         let mut latest = None;
         while let Ok(st) = self.status_rx.try_recv() {
@@ -150,6 +190,8 @@ pub fn query_system_status() -> SystemStatus {
     }
 
     st.brightness_pct = read_backlight_pct();
+    st.battery = read_battery_status();
+    st.bluetooth = read_bluetooth_status();
     st
 }
 
@@ -339,6 +381,161 @@ fn read_backlight_pct() -> Option<u8> {
     None
 }
 
+fn set_brightness_blocking(pct: u8) {
+    let clamped = pct.clamp(5, 100);
+    if Command::new("brightnessctl")
+        .args(["set", &format!("{clamped}%")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
+        for entry in entries.flatten() {
+            let max: u64 = match fs::read_to_string(entry.path().join("max_brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                Some(v) if v > 0 => v,
+                _ => continue,
+            };
+            let target = ((max * clamped as u64 + 50) / 100).max(1).min(max);
+            if fs::write(entry.path().join("brightness"), target.to_string()).is_ok() {
+                return;
+            }
+        }
+    }
+}
+
+/// Aggregates one or more system batteries (e.g. ThinkPad single or dual-battery packs)
+/// while skipping HID mouse/keyboard device batteries (`scope == "Device"`).
+pub fn aggregate_batteries(samples: &[(u8, u64, &str)]) -> Option<BatteryStatus> {
+    if samples.is_empty() {
+        return None;
+    }
+    let total_weight: u64 = samples.iter().map(|(_, w, _)| *w).sum();
+    let weighted: u64 = samples.iter().map(|(c, w, _)| (*c as u64) * (*w)).sum();
+    let pct = (weighted + total_weight / 2)
+        .checked_div(total_weight)
+        .unwrap_or_else(|| {
+            let sum: u64 = samples.iter().map(|(c, _, _)| *c as u64).sum();
+            (sum + samples.len() as u64 / 2) / samples.len() as u64
+        })
+        .min(100) as u8;
+    let charging = samples
+        .iter()
+        .any(|(_, _, s)| s.eq_ignore_ascii_case("Charging"));
+    let all_full = samples
+        .iter()
+        .all(|(_, _, s)| s.eq_ignore_ascii_case("Full") || (s.eq_ignore_ascii_case("Not charging") && pct >= 95));
+    Some(BatteryStatus {
+        percent: pct,
+        charging,
+        full: all_full && !charging,
+    })
+}
+
+fn read_battery_status() -> Option<BatteryStatus> {
+    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+    let mut raw: Vec<(u8, u64, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kind = fs::read_to_string(path.join("type")).unwrap_or_default();
+        if !kind.trim().eq_ignore_ascii_case("Battery") {
+            continue;
+        }
+        if let Ok(scope) = fs::read_to_string(path.join("scope")) {
+            if scope.trim().eq_ignore_ascii_case("Device") {
+                continue;
+            }
+        }
+        let Ok(cap_str) = fs::read_to_string(path.join("capacity")) else {
+            continue;
+        };
+        let Ok(cap) = cap_str.trim().parse::<u8>() else {
+            continue;
+        };
+        let weight = fs::read_to_string(path.join("energy_full"))
+            .or_else(|_| fs::read_to_string(path.join("charge_full")))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let status = fs::read_to_string(path.join("status"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        raw.push((cap.min(100), weight, status));
+    }
+    let refs: Vec<(u8, u64, &str)> = raw.iter().map(|(c, w, s)| (*c, *w, s.as_str())).collect();
+    aggregate_batteries(&refs)
+}
+
+pub fn parse_bluetoothctl_powered(output: &str) -> bool {
+    output.lines().any(|l| {
+        let t = l.trim();
+        t.eq_ignore_ascii_case("Powered: yes")
+    })
+}
+
+pub fn parse_bluetoothctl_connected(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        // Format: "Device AA:BB:CC:DD:EE:FF ThinkPad Headphones"
+        if let Some(rest) = trimmed.strip_prefix("Device ") {
+            if let Some((_, name)) = rest.split_once(' ') {
+                let name = name.trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_bluetooth_status() -> BluetoothStatus {
+    let has_adapter = fs::read_dir("/sys/class/bluetooth")
+        .ok()
+        .map(|it| {
+            it.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("hci"))
+        })
+        .unwrap_or(false);
+    if !has_adapter {
+        return BluetoothStatus::default();
+    }
+    let powered = Command::new("bluetoothctl")
+        .arg("show")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_bluetoothctl_powered(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(false);
+    let connected_name = if powered {
+        Command::new("bluetoothctl")
+            .args(["devices", "Connected"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_bluetoothctl_connected(&String::from_utf8_lossy(&o.stdout)))
+    } else {
+        None
+    };
+    BluetoothStatus {
+        available: true,
+        powered,
+        connected_name,
+    }
+}
+
+fn toggle_bluetooth_blocking(currently_powered: bool) {
+    let target = if currently_powered { "off" } else { "on" };
+    let _ = Command::new("bluetoothctl")
+        .args(["power", target])
+        .status();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +547,30 @@ mod tests {
         assert_eq!(
             parse_pactl_volume("Volume: front-left: 42598 /  65% / -11.20 dB,   front-right: 42598 /  65%"),
             Some(65)
+        );
+    }
+
+    #[test]
+    fn aggregates_single_and_dual_batteries() {
+        assert_eq!(aggregate_batteries(&[]), None);
+        let single = aggregate_batteries(&[(84, 57_000_000, "Discharging")]).unwrap();
+        assert_eq!(single.percent, 84);
+        assert!(!single.charging);
+        assert!(!single.full);
+
+        let dual = aggregate_batteries(&[(50, 24_000, "Charging"), (100, 48_000, "Full")]).unwrap();
+        assert_eq!(dual.percent, 83);
+        assert!(dual.charging);
+        assert!(!dual.full);
+    }
+
+    #[test]
+    fn parses_bluetoothctl_output() {
+        assert!(parse_bluetoothctl_powered("Controller AA:BB\n\tPowered: yes\n"));
+        assert!(!parse_bluetoothctl_powered("Controller AA:BB\n\tPowered: no\n"));
+        assert_eq!(
+            parse_bluetoothctl_connected("Device 11:22:33:44:55:66 Sony WH-1000XM5\n"),
+            Some("Sony WH-1000XM5".to_string())
         );
     }
 }

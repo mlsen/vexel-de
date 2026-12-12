@@ -49,10 +49,137 @@
         </fontconfig>
       '';
 
+      mkDevReloadScript = pkgs: pkgs.writeShellScript "vexel-dev-reload" ''
+        set -euo pipefail
+
+        PROFILE="debug"
+        CARGO_FLAGS=()
+        TARGETS=()
+        RESET=0
+        RESTART_WM=0
+
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --release|-r)
+              PROFILE="release"
+              CARGO_FLAGS+=(--release)
+              ;;
+            --reset)
+              RESET=1
+              ;;
+            --restart-wm)
+              RESTART_WM=1
+              ;;
+            -h|--help)
+              cat <<'HELP'
+Usage: vexel-dev-reload [OPTIONS] [TARGET...]
+
+Fast live UI & app reload inside a running VEXEL DE session (Bare-Metal or Live-USB).
+
+Targets (default: shell):
+  shell       Build vexel-shell and hot-swap taskbar/overlays without closing windows
+  wm          Build vexel-wm (use --restart-wm to trigger Live-ISO supervisor restart)
+  files|term|edit|view|settings|taskmgr|store|shot|clip|lock|ctl
+              Build crate(s) and point running vexel-wm at target/<profile>
+  all         Build the entire workspace and hot-swap vexel-shell
+
+Options:
+  -r, --release   Build with --release instead of fast debug profile
+  --restart-wm    Stage freshly built vexel-wm to /tmp/vexel-dev-wm and restart WM
+  --reset         Clear dev-bin override and restore system vexel-shell
+HELP
+              exit 0
+              ;;
+            *)
+              TARGETS+=("$1")
+              ;;
+          esac
+          shift
+        done
+
+        if [ "$RESET" -eq 1 ]; then
+          rm -f /tmp/vexel-dev-wm
+          vexel-ctl dev-bin --clear >/dev/null
+          vexel-ctl shell restart >/dev/null
+          echo "Reset VEXEL session back to system binaries."
+          exit 0
+        fi
+
+        if [ ! -f Cargo.toml ]; then
+          echo "Error: run vexel-dev-reload from the vexel-de repository root (Cargo.toml not found)." >&2
+          exit 1
+        fi
+
+        if [ "''${#TARGETS[@]}" -eq 0 ]; then
+          TARGETS=("shell")
+        fi
+
+        REPO_ROOT="$(pwd)"
+        BIN_DIR="$REPO_ROOT/target/$PROFILE"
+        WANT_SHELL=0
+        WANT_WM=0
+
+        for t in "''${TARGETS[@]}"; do
+          case "$t" in
+            all)
+              cargo build "''${CARGO_FLAGS[@]}" --workspace
+              WANT_SHELL=1
+              WANT_WM=1
+              ;;
+            shell|vexel-shell)
+              cargo build "''${CARGO_FLAGS[@]}" -p vexel-shell
+              WANT_SHELL=1
+              ;;
+            wm|vexel-wm)
+              cargo build "''${CARGO_FLAGS[@]}" -p vexel-wm
+              WANT_WM=1
+              ;;
+            vexel-*)
+              cargo build "''${CARGO_FLAGS[@]}" -p "$t"
+              ;;
+            *)
+              cargo build "''${CARGO_FLAGS[@]}" -p "vexel-$t"
+              ;;
+          esac
+        done
+
+        # Tell running vexel-wm to prefer newly built binaries from target/<profile>
+        if [ -d "$BIN_DIR" ]; then
+          vexel-ctl dev-bin "$BIN_DIR" >/dev/null 2>&1 || true
+        fi
+
+        if [ "$WANT_SHELL" -eq 1 ] && [ -x "$BIN_DIR/vexel-shell" ]; then
+          vexel-ctl shell restart --bin "$BIN_DIR/vexel-shell" >/dev/null
+          echo "Hot-reloaded vexel-shell from $BIN_DIR/vexel-shell"
+        fi
+
+        if [ "$WANT_WM" -eq 1 ] && [ -x "$BIN_DIR/vexel-wm" ]; then
+          if [ "$RESTART_WM" -eq 1 ]; then
+            ln -sf "$BIN_DIR/vexel-wm" /tmp/vexel-dev-wm
+            touch /tmp/vexel-restart-wm
+            echo "Staged $BIN_DIR/vexel-wm -> restarting vexel-wm..."
+            pkill -TERM -x vexel-wm || pkill -TERM -x .vexel-wm-wrapped || true
+          else
+            echo "Built $BIN_DIR/vexel-wm (re-run with --restart-wm on Live-USB to swap live WM)."
+          fi
+        fi
+      '';
+
       mkVexelPackage = pkgs:
         let
           runtimeLibs = mkRuntimeLibs pkgs;
           fontsConf = mkFontsConf pkgs;
+          devReload = mkDevReloadScript pkgs;
+          archiveTools = with pkgs; [
+            libarchive
+            _7zz
+            gnutar
+            gzip
+            bzip2
+            xz
+            zstd
+            unzip
+          ];
         in
         pkgs.rustPlatform.buildRustPackage {
           pname = "vexel-de";
@@ -71,6 +198,7 @@
             clang
             wayland-scanner
             makeWrapper
+            addDriverRunpath
           ];
 
           buildInputs = runtimeLibs ++ (with pkgs; [
@@ -80,13 +208,17 @@
           preCheck = ''
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}"
             export XKB_CONFIG_ROOT="${pkgs.xkeyboard_config}/share/X11/xkb"
+            export PATH="${pkgs.lib.makeBinPath archiveTools}:$PATH"
           '';
 
-          # Runtime library search path for dlopen'd Wayland/EGL/GLES/XKB libs
+          # Patch ELF RUNPATH (instead of leaking LD_LIBRARY_PATH to child apps!)
+          # and prepend /run/opengl-driver/lib via addDriverRunpath for AMD/Intel/NVIDIA bare-metal drivers.
           postFixup = ''
-            mkdir -p $out/share/vexel/themes $out/share/wayland-sessions
+            mkdir -p $out/share/vexel/themes $out/share/vexel/locales $out/share/wayland-sessions $out/share/applications
             cp -r themes/*.toml $out/share/vexel/themes/
+            cp -r locales/*.toml $out/share/vexel/locales/
             cp config/vexel.kdl $out/share/vexel/vexel.kdl
+            install -m 0755 ${devReload} $out/bin/vexel-dev-reload
 
             cat > $out/share/wayland-sessions/vexel.desktop <<EOF
             [Desktop Entry]
@@ -97,10 +229,105 @@
             DesktopNames=VEXEL
             EOF
 
-            for bin in vexel-wm vexel-shell vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip vexel-edit; do
-              wrapProgram $out/bin/$bin \
-                --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
-                --set-default VEXEL_THEMES_DIR "$out/share/vexel/themes"
+            cat > $out/share/applications/vexel-term.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL Terminal
+            Comment=Native GPU-accelerated Wayland terminal emulator
+            Exec=$out/bin/vexel-term
+            Icon=utilities-terminal
+            Type=Application
+            Categories=System;TerminalEmulator;
+            EOF
+
+            cat > $out/share/applications/vexel-files.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL Files
+            Comment=Native dual-pane Wayland file manager
+            Exec=$out/bin/vexel-files %U
+            Icon=system-file-manager
+            Type=Application
+            MimeType=inode/directory;
+            Categories=System;FileManager;
+            EOF
+
+            cat > $out/share/applications/vexel-edit.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL Edit
+            Comment=Modal code & text editor with syntax highlighting
+            Exec=$out/bin/vexel-edit %F
+            Icon=accessories-text-editor
+            Type=Application
+            MimeType=text/plain;text/markdown;application/json;
+            Categories=Utility;TextEditor;Development;
+            EOF
+
+            cat > $out/share/applications/vexel-view.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL View
+            Comment=Fast native image viewer
+            Exec=$out/bin/vexel-view %F
+            Icon=image-x-generic
+            Type=Application
+            MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;image/svg+xml;
+            Categories=Graphics;Viewer;
+            EOF
+
+            cat > $out/share/applications/vexel-taskmgr.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL Task Manager
+            Comment=System performance, process & user service monitor
+            Exec=$out/bin/vexel-taskmgr
+            Icon=utilities-system-monitor
+            Type=Application
+            Categories=System;Monitor;
+            EOF
+
+            cat > $out/share/applications/vexel-settings.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL Settings
+            Comment=Configure display, themes, keyboard, pointer & locale
+            Exec=$out/bin/vexel-settings
+            Icon=preferences-system
+            Type=Application
+            Categories=Settings;DesktopSettings;
+            EOF
+
+            cat > $out/share/applications/vexel-shot.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL Screenshot
+            Comment=Region, window & full-screen capture with annotations
+            Exec=$out/bin/vexel-shot
+            Icon=applets-screenshooter
+            Type=Application
+            Categories=Graphics;Utility;
+            EOF
+
+            cat > $out/share/applications/vexel-store.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL Store
+            Comment=Native NixOS & nixpkgs software manager
+            Exec=$out/bin/vexel-store
+            Icon=system-software-install
+            Type=Application
+            Categories=System;PackageManager;
+            EOF
+
+            rpath="${pkgs.lib.makeLibraryPath runtimeLibs}"
+            for bin in vexel-wm vexel-shell vexel-ctl vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip vexel-edit vexel-store; do
+              patchelf --add-rpath "$rpath" "$out/bin/$bin"
+              addDriverRunpath "$out/bin/$bin"
+
+              extra_args=()
+              if [ "$bin" = "vexel-files" ]; then
+                extra_args+=(--suffix PATH : "${pkgs.lib.makeBinPath archiveTools}")
+              fi
+              if [ "$bin" = "vexel-wm" ]; then
+                extra_args+=(--set-default XKB_CONFIG_ROOT "${pkgs.xkeyboard_config}/share/X11/xkb")
+              fi
+              wrapProgram "$out/bin/$bin" \
+                --set-default VEXEL_THEMES_DIR "$out/share/vexel/themes" \
+                --set-default VEXEL_LOCALES_DIR "$out/share/vexel/locales" \
+                "''${extra_args[@]}"
             done
           '';
 
@@ -115,10 +342,25 @@
         };
     in
     {
-      packages = forAllSystems (pkgs: {
-        default = mkVexelPackage pkgs;
-        vexel-de = mkVexelPackage pkgs;
-      });
+      overlays = {
+        default = final: _prev: {
+          vexel-de = mkVexelPackage final;
+        };
+        vexel = final: _prev: {
+          vexel-de = mkVexelPackage final;
+        };
+      };
+
+      packages = forAllSystems (pkgs:
+        let
+          base = {
+            default = mkVexelPackage pkgs;
+            vexel-de = mkVexelPackage pkgs;
+          };
+        in
+        base // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          iso = self.nixosConfigurations.vexel-iso.config.system.build.isoImage;
+        });
 
       devShells = forAllSystems (pkgs:
         let
@@ -140,6 +382,8 @@
               wayland-scanner
               foot
               wl-clipboard
+              libarchive
+              _7zz
             ];
 
             buildInputs = runtimeLibs ++ (with pkgs; [
@@ -158,6 +402,7 @@
               echo "    cargo run -p vexel-wm            # Nested VEXEL WM"
               echo "    cargo run -p vexel-wm -- --outputs 2  # Dual-Monitor-Simulation"
               echo "    nix run .#vm                     # NixOS QEMU-VM direkt in VEXEL DE!"
+              echo "    nix build .#iso                  # Bootfähiges Bare-Metal Live-USB Dev-ISO!"
               echo ""
             '';
           };
@@ -179,6 +424,15 @@
         modules = [
           self.nixosModules.vexel
           ./nix/vm.nix
+        ];
+      };
+
+      # Bootable Bare-Metal Live-USB ISO with VEXEL DE + Full Rust Dev & Hot-Reload Toolchain!
+      nixosConfigurations.vexel-iso = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          self.nixosModules.vexel
+          (import ./nix/iso.nix { inherit self mkRuntimeLibs mkFontsConf; })
         ];
       };
 

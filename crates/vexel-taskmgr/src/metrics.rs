@@ -329,7 +329,7 @@ pub fn sort_processes(list: &mut [ProcEntry], col: ProcSortCol, asc: bool) {
 
 pub fn send_signal(pid: i32, sig: i32) -> Result<(), String> {
     if pid <= 1 || pid == std::process::id() as i32 {
-        return Err("Geschützter Systemprozess".into());
+        return Err(vexel_i18n::t("taskmgr.protected_proc"));
     }
     let ret = unsafe { libc::kill(pid, sig) };
     if ret == 0 {

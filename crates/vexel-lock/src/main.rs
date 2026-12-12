@@ -376,7 +376,7 @@ impl LockApp {
             );
             self.text_engine.draw_text(
                 &mut canvas,
-                &format!("{}  ·  VEXEL DE Gesperrt", self.hostname),
+                &vexel_i18n::tf("lock.locked_subtitle", &[("host", &self.hostname)]),
                 (card_x + 16.0 * scale) as i32,
                 (av_y + av_d + 31.0 * scale) as i32,
                 (card_w - 32.0 * scale) as i32,
@@ -419,9 +419,9 @@ impl LockApp {
             );
 
             let dots = if self.checking {
-                "Überprüfe Passwort...".to_string()
+                vexel_i18n::t("lock.checking_password")
             } else if self.password.is_empty() {
-                "Passwort eingeben...".to_string()
+                vexel_i18n::t("lock.password_placeholder")
             } else {
                 "•".repeat(self.password.chars().count().min(36))
             };
@@ -464,9 +464,14 @@ impl LockApp {
                     c_accent.with_alpha(220)
                 },
             );
+            let unlock_lbl = if self.checking {
+                vexel_i18n::t("lock.checking_btn")
+            } else {
+                vexel_i18n::t("lock.unlock_btn")
+            };
             self.text_engine.draw_text(
                 &mut canvas,
-                if self.checking { "Prüfe..." } else { "Entsperren (Enter)" },
+                &unlock_lbl,
                 inp_x as i32,
                 btn_y as i32,
                 inp_w as i32,
@@ -502,9 +507,10 @@ impl LockApp {
                 );
             }
         } else {
+            let sec_lbl = vexel_i18n::t("lock.secondary_monitor");
             self.text_engine.draw_text(
                 &mut canvas,
-                "Bildschirm gesperrt · Bitte am Hauptmonitor entsperren",
+                &sec_lbl,
                 0,
                 (h * 0.55) as i32,
                 phys_w as i32,
@@ -562,33 +568,15 @@ fn current_clock_strings() -> (String, String) {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&now, &mut tm) };
 
-    let hm = format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
-    let days = [
-        "Sonntag",
-        "Montag",
-        "Dienstag",
-        "Mittwoch",
-        "Donnerstag",
-        "Freitag",
-        "Samstag",
-    ];
-    let months = [
-        "Januar",
-        "Februar",
-        "März",
-        "April",
-        "Mai",
-        "Juni",
-        "Juli",
-        "August",
-        "September",
-        "Oktober",
-        "November",
-        "Dezember",
-    ];
-    let wday = days.get(tm.tm_wday as usize).copied().unwrap_or("");
-    let month = months.get(tm.tm_mon as usize).copied().unwrap_or("");
-    let date = format!("{wday}, {}. {month} {}", tm.tm_mday, tm.tm_year + 1900);
+    let hm = vexel_i18n::format_time(tm.tm_hour.max(0) as u32, tm.tm_min.max(0) as u32);
+    // tm_wday: 0=Sun..6=Sat -> weekday_mon0: 0=Mon..6=Sun
+    let weekday_mon0 = ((tm.tm_wday + 6) % 7) as u32;
+    let date = vexel_i18n::format_long_date(
+        tm.tm_year + 1900,
+        (tm.tm_mon + 1).max(1) as u32,
+        tm.tm_mday.max(1) as u32,
+        weekday_mon0,
+    );
     (hm, date)
 }
 
@@ -838,6 +826,8 @@ fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    vexel_i18n::init();
 
     let demo_password = parse_demo_password();
 

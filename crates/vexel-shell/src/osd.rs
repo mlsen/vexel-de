@@ -117,12 +117,12 @@ pub fn render_osd(
     let (badge, label, pct, bar_col) = match kind {
         OsdKind::Volume { pct, muted } => {
             if muted || pct == 0 {
-                ("MUTE", "Ton aus", 0u8, err)
+                ("MUTE", vexel_i18n::t("shell.osd.muted"), 0u8, err)
             } else {
-                ("VOL", "Lautstärke", pct.min(100), accent)
+                ("VOL", vexel_i18n::t("shell.osd.volume"), pct.min(100), accent)
             }
         }
-        OsdKind::Brightness { pct } => ("BRI", "Helligkeit", pct.min(100), warn),
+        OsdKind::Brightness { pct } => ("BRI", vexel_i18n::t("shell.osd.brightness"), pct.min(100), warn),
     };
 
     let pad = 12.0 * s;
@@ -156,7 +156,7 @@ pub fn render_osd(
 
     text.draw_text(
         canvas,
-        label,
+        &label,
         content_x as i32,
         top_y as i32,
         (content_w * 0.68) as i32,

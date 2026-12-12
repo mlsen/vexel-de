@@ -2,6 +2,7 @@ mod grid;
 mod palette;
 mod pty;
 mod renderer;
+mod split;
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -52,6 +53,7 @@ use crate::grid::{GridPos, SearchMatch, TerminalGrid};
 use crate::palette::TerminalPalette;
 use crate::pty::Pty;
 use crate::renderer::{SearchOverlay, TabBarHit, TermRenderer};
+use crate::split::{find_neighbor, FocusDirection, PaneId, RemoveOutcome, SplitAxis, SplitId, SplitNode};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_MIDDLE: u32 = 0x112;
@@ -73,15 +75,23 @@ struct Cli {
 }
 
 struct PaneSession {
+    id: PaneId,
     pty: Pty,
     parser: vte::Parser,
     grid: TerminalGrid,
 }
 
 impl PaneSession {
-    fn spawn(cols: usize, rows: usize, command: Option<&[String]>, cwd: Option<&str>) -> std::io::Result<Self> {
+    fn spawn(
+        id: PaneId,
+        cols: usize,
+        rows: usize,
+        command: Option<&[String]>,
+        cwd: Option<&str>,
+    ) -> std::io::Result<Self> {
         let pty = Pty::spawn(cols as u16, rows as u16, command, cwd)?;
         Ok(Self {
+            id,
             pty,
             parser: vte::Parser::new(),
             grid: TerminalGrid::new(cols, rows),
@@ -144,26 +154,68 @@ impl PaneSession {
 }
 
 struct TabSession {
+    tree: SplitNode,
     panes: Vec<PaneSession>,
-    active_pane: usize,
+    active_pane: PaneId,
 }
 
 impl TabSession {
-    fn spawn(cols: usize, rows: usize, command: Option<&[String]>, cwd: Option<&str>) -> std::io::Result<Self> {
-        let pane = PaneSession::spawn(cols, rows, command, cwd)?;
+    fn spawn(
+        pane_id: PaneId,
+        cols: usize,
+        rows: usize,
+        command: Option<&[String]>,
+        cwd: Option<&str>,
+    ) -> std::io::Result<Self> {
+        let pane = PaneSession::spawn(pane_id, cols, rows, command, cwd)?;
         Ok(Self {
+            tree: SplitNode::leaf(pane_id),
             panes: vec![pane],
-            active_pane: 0,
+            active_pane: pane_id,
         })
     }
 
-    fn active_pane(&self) -> &PaneSession {
-        &self.panes[self.active_pane.min(self.panes.len().saturating_sub(1))]
+    fn pane(&self, id: PaneId) -> Option<&PaneSession> {
+        self.panes.iter().find(|p| p.id == id)
     }
 
-    fn active_pane_mut(&mut self) -> &mut PaneSession {
-        let idx = self.active_pane.min(self.panes.len().saturating_sub(1));
-        &mut self.panes[idx]
+    fn pane_mut(&mut self, id: PaneId) -> Option<&mut PaneSession> {
+        self.panes.iter_mut().find(|p| p.id == id)
+    }
+
+    fn active_pane(&self) -> Option<&PaneSession> {
+        self.pane(self.active_pane).or_else(|| self.panes.first())
+    }
+
+    fn active_pane_mut(&mut self) -> Option<&mut PaneSession> {
+        let id = self.active_pane;
+        if let Some(pos) = self.panes.iter().position(|p| p.id == id) {
+            return self.panes.get_mut(pos);
+        }
+        self.panes.first_mut()
+    }
+
+    /// Remove a pane from both the split tree and the pane list.
+    /// Returns `true` if the tab still has remaining panes, `false` if empty.
+    fn remove_pane(&mut self, target_id: PaneId) -> bool {
+        self.panes.retain(|p| p.id != target_id);
+        match self.tree.remove_leaf(target_id) {
+            RemoveOutcome::RemovedLast => false,
+            RemoveOutcome::Removed { fallback_focus } => {
+                if self.active_pane == target_id || self.pane(self.active_pane).is_none() {
+                    self.active_pane = fallback_focus;
+                }
+                !self.panes.is_empty()
+            }
+            RemoveOutcome::NotFound => {
+                if self.pane(self.active_pane).is_none() {
+                    if let Some(first) = self.panes.first() {
+                        self.active_pane = first.id;
+                    }
+                }
+                !self.panes.is_empty()
+            }
+        }
     }
 }
 
@@ -193,6 +245,8 @@ struct TermApp {
     cwd: Option<String>,
     tabs: Vec<TabSession>,
     active_tab: usize,
+    next_pane_id: PaneId,
+    next_split_id: SplitId,
 
     search_open: bool,
     search_query: String,
@@ -212,46 +266,86 @@ struct TermApp {
     clipboard_text: String,
     modifiers: Modifiers,
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
+    pointer_pos: (f64, f64),
     selecting: bool,
+    dragging_divider: Option<SplitId>,
     last_click: Option<(Instant, GridPos)>,
+    last_divider_click: Option<(Instant, SplitId)>,
     last_serial: u32,
 }
 
 impl TermApp {
+    fn alloc_pane_id(&mut self) -> PaneId {
+        let id = self.next_pane_id;
+        self.next_pane_id += 1;
+        id
+    }
+
+    fn alloc_split_id(&mut self) -> SplitId {
+        let id = self.next_split_id;
+        self.next_split_id += 1;
+        id
+    }
+
     fn active_pane_mut(&mut self) -> Option<&mut PaneSession> {
-        self.tabs.get_mut(self.active_tab).map(TabSession::active_pane_mut)
+        self.tabs.get_mut(self.active_tab).and_then(TabSession::active_pane_mut)
     }
 
     fn active_pane_ref(&self) -> Option<&PaneSession> {
-        self.tabs.get(self.active_tab).map(TabSession::active_pane)
+        self.tabs.get(self.active_tab).and_then(TabSession::active_pane)
     }
 
-    fn grid_dims_for_panes(&mut self, pane_count: usize) -> (usize, usize) {
-        self.renderer.compute_grid_dims(
-            &mut self.text_engine,
-            &self.theme,
-            self.width.max(320),
-            self.height.max(200),
-            self.font_pt,
-            2.0,
-            pane_count,
-        )
-    }
-
-    fn sync_all_tab_sizes(&mut self) {
-        for idx in 0..self.tabs.len() {
-            let n = self.tabs[idx].panes.len().clamp(1, 2);
-            let (cols, rows) = self.grid_dims_for_panes(n);
-            for pane in &mut self.tabs[idx].panes {
-                pane.resize(cols, rows);
+    fn sync_tab_sizes(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        let buf_scale = 2.0;
+        let w = self.width.max(320);
+        let h = self.height.max(200);
+        self.renderer
+            .ensure_font_metrics(&mut self.text_engine, &self.theme, self.font_pt, buf_scale);
+        let (layouts, _) = TermRenderer::compute_layout_for_tree(&tab.tree, w, h, buf_scale);
+        let dims: Vec<(PaneId, usize, usize)> = layouts
+            .into_iter()
+            .map(|l| {
+                let (cols, rows) = self.renderer.compute_grid_dims_for_rect(l.rect, buf_scale);
+                (l.pane_id, cols, rows)
+            })
+            .collect();
+        if let Some(tab_mut) = self.tabs.get_mut(idx) {
+            for (pane_id, cols, rows) in dims {
+                if let Some(pane) = tab_mut.pane_mut(pane_id) {
+                    pane.resize(cols, rows);
+                }
             }
         }
         self.dirty = true;
     }
 
+    fn sync_all_tab_sizes(&mut self) {
+        for idx in 0..self.tabs.len() {
+            self.sync_tab_sizes(idx);
+        }
+        self.dirty = true;
+    }
+
     fn spawn_new_tab(&mut self, command: Option<&[String]>) {
-        let (cols, rows) = self.grid_dims_for_panes(1);
-        match TabSession::spawn(cols, rows, command, self.cwd.as_deref()) {
+        let buf_scale = 2.0;
+        let w = self.width.max(320);
+        let h = self.height.max(200);
+        self.renderer
+            .ensure_font_metrics(&mut self.text_engine, &self.theme, self.font_pt, buf_scale);
+        let bounds = TermRenderer::content_bounds_phys(w, h, buf_scale);
+        let (cols, rows) = self.renderer.compute_grid_dims_for_rect(bounds, buf_scale);
+        let cwd = if command.is_none() {
+            self.active_pane_ref()
+                .and_then(|p| p.pty.cwd())
+                .or_else(|| self.cwd.clone())
+        } else {
+            self.cwd.clone()
+        };
+        let pane_id = self.alloc_pane_id();
+        match TabSession::spawn(pane_id, cols, rows, command, cwd.as_deref()) {
             Ok(tab) => {
                 self.tabs.push(tab);
                 self.active_tab = self.tabs.len() - 1;
@@ -261,45 +355,100 @@ impl TermApp {
         }
     }
 
-    fn toggle_split_pane(&mut self) {
+    fn split_active_pane(&mut self, axis: SplitAxis) {
+        let buf_scale = 2.0;
+        let w = self.width.max(320);
+        let h = self.height.max(200);
+        self.renderer
+            .ensure_font_metrics(&mut self.text_engine, &self.theme, self.font_pt, buf_scale);
+
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        if tab.panes.len() >= 2 {
-            if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
-                let remove_idx = tab_mut.active_pane.min(tab_mut.panes.len() - 1);
-                tab_mut.panes.remove(remove_idx);
-                tab_mut.active_pane = 0;
-            }
-            self.sync_all_tab_sizes();
+        let target_id = tab.active_pane;
+        let (layouts, _) = TermRenderer::compute_layout_for_tree(&tab.tree, w, h, buf_scale);
+        let Some(target_rect) = layouts.iter().find(|l| l.pane_id == target_id).map(|l| l.rect) else {
+            return;
+        };
+
+        let (min_w, min_h) = self.renderer.min_pane_size_phys(buf_scale);
+        let div_px = TermRenderer::divider_px(buf_scale);
+        let fits = match axis {
+            SplitAxis::SideBySide => target_rect.w >= min_w * 2 + div_px,
+            SplitAxis::TopBottom => target_rect.h >= min_h * 2 + div_px,
+        };
+        if !fits {
+            warn!(?axis, "active pane is too small to split further");
             return;
         }
-        let (cols, rows) = self.grid_dims_for_panes(2);
-        match PaneSession::spawn(cols, rows, None, self.cwd.as_deref()) {
+
+        let mut half_rect = target_rect;
+        match axis {
+            SplitAxis::SideBySide => half_rect.w = ((target_rect.w - div_px) / 2).max(min_w),
+            SplitAxis::TopBottom => half_rect.h = ((target_rect.h - div_px) / 2).max(min_h),
+        }
+        let (cols, rows) = self.renderer.compute_grid_dims_for_rect(half_rect, buf_scale);
+        let cwd = tab
+            .pane(target_id)
+            .and_then(|p| p.pty.cwd())
+            .or_else(|| self.cwd.clone());
+
+        let new_pane_id = self.alloc_pane_id();
+        let split_id = self.alloc_split_id();
+        match PaneSession::spawn(new_pane_id, cols, rows, None, cwd.as_deref()) {
             Ok(pane) => {
                 if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
-                    tab_mut.panes.push(pane);
-                    tab_mut.active_pane = tab_mut.panes.len() - 1;
+                    if tab_mut.tree.split_leaf(target_id, new_pane_id, split_id, axis) {
+                        tab_mut.panes.push(pane);
+                        tab_mut.active_pane = new_pane_id;
+                    }
                 }
-                self.sync_all_tab_sizes();
+                self.sync_tab_sizes(self.active_tab);
             }
             Err(err) => error!(error = %err, "failed to spawn split pane PTY"),
         }
     }
 
-    fn close_active_pane_or_tab(&mut self) {
-        let multi = self
-            .tabs
-            .get(self.active_tab)
-            .map(|t| t.panes.len() > 1)
-            .unwrap_or(false);
-        if multi {
-            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                let idx = tab.active_pane.min(tab.panes.len() - 1);
-                tab.panes.remove(idx);
-                tab.active_pane = tab.active_pane.min(tab.panes.len().saturating_sub(1));
+    fn focus_pane_direction(&mut self, dir: FocusDirection) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.panes.len() <= 1 {
+            return;
+        }
+        let w = self.width.max(320);
+        let h = self.height.max(200);
+        let (layouts, _) = TermRenderer::compute_layout_for_tree(&tab.tree, w, h, 2.0);
+        if let Some(next_id) = find_neighbor(&layouts, tab.active_pane, dir) {
+            if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
+                tab_mut.active_pane = next_id;
+                self.dirty = true;
             }
-            self.sync_all_tab_sizes();
+        }
+    }
+
+    fn resize_active_pane(&mut self, axis: SplitAxis, delta: f32) {
+        let changed = self
+            .tabs
+            .get_mut(self.active_tab)
+            .map(|tab| tab.tree.resize_pane(tab.active_pane, axis, delta))
+            .unwrap_or(false);
+        if changed {
+            self.sync_tab_sizes(self.active_tab);
+        }
+    }
+
+    fn close_active_pane_or_tab(&mut self) {
+        let keep_tab = self
+            .tabs
+            .get_mut(self.active_tab)
+            .map(|tab| {
+                let target = tab.active_pane;
+                tab.remove_pane(target)
+            })
+            .unwrap_or(false);
+        if keep_tab {
+            self.sync_tab_sizes(self.active_tab);
         } else {
             self.close_tab(self.active_tab);
         }
@@ -348,6 +497,7 @@ impl TermApp {
         if idx >= self.tabs.len() {
             return;
         }
+        self.dragging_divider = None;
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.exit = true;
@@ -458,14 +608,17 @@ impl TermApp {
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                let title = &t.active_pane().grid.title;
+                let title = t
+                    .active_pane()
+                    .map(|p| p.grid.title.as_str())
+                    .unwrap_or("vexel-term");
                 let base = if title.is_empty() || title == "vexel-term" {
                     format!("Shell {}", i + 1)
                 } else {
-                    title.clone()
+                    title.to_string()
                 };
                 if t.panes.len() > 1 {
-                    format!("{base} [2]")
+                    format!("{base} [{}]", t.panes.len())
                 } else {
                     base
                 }
@@ -483,7 +636,8 @@ impl TermApp {
 
         if let Some(ref mut canvas) = self.canvas {
             if let Some(tab) = self.tabs.get(self.active_tab) {
-                let pane_grids: Vec<&TerminalGrid> = tab.panes.iter().map(|p| &p.grid).collect();
+                let pane_grids: Vec<(PaneId, &TerminalGrid)> =
+                    tab.panes.iter().map(|p| (p.id, &p.grid)).collect();
                 let search_ov = if self.search_open {
                     Some(SearchOverlay {
                         query: &self.search_query,
@@ -500,8 +654,10 @@ impl TermApp {
                     &self.palette,
                     &tab_titles,
                     self.active_tab,
+                    &tab.tree,
                     &pane_grids,
                     tab.active_pane,
+                    self.dragging_divider,
                     search_ov,
                     self.font_pt,
                     self.focused,
@@ -705,19 +861,34 @@ impl KeyboardHandler for TermApp {
                     self.draw(qh);
                     return;
                 }
-                Keysym::D | Keysym::d => {
-                    self.toggle_split_pane();
+                Keysym::E | Keysym::e | Keysym::D | Keysym::d => {
+                    self.split_active_pane(SplitAxis::SideBySide);
                     self.draw(qh);
                     return;
                 }
                 Keysym::O | Keysym::o => {
-                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                        if tab.panes.len() > 1 {
-                            tab.active_pane = (tab.active_pane + 1) % tab.panes.len();
-                            self.dirty = true;
-                            self.draw(qh);
-                        }
-                    }
+                    self.split_active_pane(SplitAxis::TopBottom);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Left => {
+                    self.focus_pane_direction(FocusDirection::Left);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Right => {
+                    self.focus_pane_direction(FocusDirection::Right);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Up => {
+                    self.focus_pane_direction(FocusDirection::Up);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Down => {
+                    self.focus_pane_direction(FocusDirection::Down);
+                    self.draw(qh);
                     return;
                 }
                 Keysym::F | Keysym::f => {
@@ -751,6 +922,32 @@ impl KeyboardHandler for TermApp {
                         self.dirty = true;
                         self.draw(qh);
                     }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if ctrl && alt && !shift {
+            match event.keysym {
+                Keysym::Left => {
+                    self.resize_active_pane(SplitAxis::SideBySide, -0.05);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Right => {
+                    self.resize_active_pane(SplitAxis::SideBySide, 0.05);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Up => {
+                    self.resize_active_pane(SplitAxis::TopBottom, -0.05);
+                    self.draw(qh);
+                    return;
+                }
+                Keysym::Down => {
+                    self.resize_active_pane(SplitAxis::TopBottom, 0.05);
+                    self.draw(qh);
                     return;
                 }
                 _ => {}
@@ -842,39 +1039,73 @@ impl PointerHandler for TermApp {
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.pointer_pos = event.position;
+                    if let Some(split_id) = self.dragging_divider {
+                        let px = (event.position.0 * self.renderer.render_scale as f64).round() as i32;
+                        let py = (event.position.1 * self.renderer.render_scale as f64).round() as i32;
+                        if let Some(div) = self
+                            .renderer
+                            .divider_layouts
+                            .iter()
+                            .copied()
+                            .find(|d| d.split_id == split_id)
+                        {
+                            let new_ratio = div.ratio_for_pointer(px, py);
+                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                if tab.tree.set_ratio(split_id, new_ratio) {
+                                    self.sync_tab_sizes(self.active_tab);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let next_tab_hover = self.renderer.hit_test_tabbar(event.position.0, event.position.1);
                     if next_tab_hover != self.renderer.hovered_tab {
                         self.renderer.hovered_tab = next_tab_hover;
                         self.dirty = true;
                     }
+                    let next_div_hover = if next_tab_hover.is_none() && !self.selecting {
+                        self.renderer
+                            .hit_test_divider(event.position.0, event.position.1)
+                            .map(|d| d.split_id)
+                    } else {
+                        None
+                    };
+                    if next_div_hover != self.renderer.hovered_divider {
+                        self.renderer.hovered_divider = next_div_hover;
+                        self.dirty = true;
+                    }
                     if self.selecting {
                         let active = self.active_tab;
                         if let Some(tab) = self.tabs.get_mut(active) {
-                            let p_idx = tab.active_pane.min(tab.panes.len().saturating_sub(1));
-                            let pane = &mut tab.panes[p_idx];
-                            if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
-                                p_idx,
-                                event.position.0,
-                                event.position.1,
-                                pane.grid.cols,
-                                pane.grid.rows,
-                            ) {
-                                if let Some((start, _)) = pane.grid.selection {
-                                    pane.grid.selection = Some((start, pos));
-                                    self.dirty = true;
+                            let pane_id = tab.active_pane;
+                            if let Some(pane) = tab.pane_mut(pane_id) {
+                                if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
+                                    pane_id,
+                                    event.position.0,
+                                    event.position.1,
+                                    pane.grid.cols,
+                                    pane.grid.rows,
+                                ) {
+                                    if let Some((start, _)) = pane.grid.selection {
+                                        pane.grid.selection = Some((start, pos));
+                                        self.dirty = true;
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.renderer.hovered_tab.is_some() {
+                    if self.renderer.hovered_tab.is_some() || self.renderer.hovered_divider.is_some() {
                         self.renderer.hovered_tab = None;
+                        self.renderer.hovered_divider = None;
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Press { button: BTN_LEFT, serial, .. } => {
                     self.last_serial = serial;
+                    self.pointer_pos = event.position;
                     if let Some(hit) = self.renderer.hit_test_tabbar(event.position.0, event.position.1) {
                         match hit {
                             TabBarHit::SelectTab(i) => {
@@ -888,64 +1119,86 @@ impl PointerHandler for TermApp {
                         }
                         continue;
                     }
+                    if let Some(div) = self.renderer.hit_test_divider(event.position.0, event.position.1) {
+                        let is_dbl = self
+                            .last_divider_click
+                            .map(|(t, id)| t.elapsed() < Duration::from_millis(350) && id == div.split_id)
+                            .unwrap_or(false);
+                        self.last_divider_click = Some((Instant::now(), div.split_id));
+                        if is_dbl {
+                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                if tab.tree.set_ratio(div.split_id, 0.5) {
+                                    self.sync_tab_sizes(self.active_tab);
+                                }
+                            }
+                        } else {
+                            self.dragging_divider = Some(div.split_id);
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     let active = self.active_tab;
                     let clicked_pane = self.renderer.hit_test_pane(event.position.0, event.position.1);
                     if let Some(tab) = self.tabs.get_mut(active) {
-                        if let Some(pi) = clicked_pane {
-                            if pi < tab.panes.len() && pi != tab.active_pane {
-                                tab.active_pane = pi;
+                        if let Some(pane_id) = clicked_pane {
+                            if tab.pane(pane_id).is_some() && pane_id != tab.active_pane {
+                                tab.active_pane = pane_id;
                                 self.dirty = true;
                             }
                         }
-                        let p_idx = tab.active_pane.min(tab.panes.len().saturating_sub(1));
-                        let pane = &mut tab.panes[p_idx];
-                        if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
-                            p_idx,
-                            event.position.0,
-                            event.position.1,
-                            pane.grid.cols,
-                            pane.grid.rows,
-                        ) {
-                            // Ctrl+Click opens clickable URLs directly in the default browser
-                            if self.modifiers.ctrl {
-                                if let Some(url) = pane.grid.extract_url_at(pos.row, pos.col) {
-                                    info!(url = %url, "opening clicked terminal URL");
-                                    let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-                                    continue;
-                                }
-                            }
-                            let is_dbl = self
-                                .last_click
-                                .map(|(t, p)| t.elapsed() < Duration::from_millis(350) && p == pos)
-                                .unwrap_or(false);
-                            self.last_click = Some((Instant::now(), pos));
-                            if is_dbl {
-                                // Select whole word around cursor
-                                if let Some(line) = pane.grid.visible_row(pos.row) {
-                                    let is_word = |c: char| !c.is_whitespace();
-                                    let mut c0 = pos.col;
-                                    let mut c1 = pos.col;
-                                    while c0 > 0 && is_word(line[c0 - 1].ch) {
-                                        c0 -= 1;
+                        let pane_id = tab.active_pane;
+                        if let Some(pane) = tab.pane_mut(pane_id) {
+                            if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
+                                pane_id,
+                                event.position.0,
+                                event.position.1,
+                                pane.grid.cols,
+                                pane.grid.rows,
+                            ) {
+                                // Ctrl+Click opens clickable URLs directly in the default browser
+                                if self.modifiers.ctrl {
+                                    if let Some(url) = pane.grid.extract_url_at(pos.row, pos.col) {
+                                        info!(url = %url, "opening clicked terminal URL");
+                                        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                                        continue;
                                     }
-                                    while c1 + 1 < line.len() && is_word(line[c1 + 1].ch) {
-                                        c1 += 1;
-                                    }
-                                    pane.grid.selection = Some((
-                                        GridPos { row: pos.row, col: c0 },
-                                        GridPos { row: pos.row, col: c1 },
-                                    ));
                                 }
-                                self.selecting = false;
-                            } else {
-                                pane.grid.selection = Some((pos, pos));
-                                self.selecting = true;
+                                let is_dbl = self
+                                    .last_click
+                                    .map(|(t, p)| t.elapsed() < Duration::from_millis(350) && p == pos)
+                                    .unwrap_or(false);
+                                self.last_click = Some((Instant::now(), pos));
+                                if is_dbl {
+                                    // Select whole word around cursor
+                                    if let Some(line) = pane.grid.visible_row(pos.row) {
+                                        let is_word = |c: char| !c.is_whitespace();
+                                        let mut c0 = pos.col;
+                                        let mut c1 = pos.col;
+                                        while c0 > 0 && is_word(line[c0 - 1].ch) {
+                                            c0 -= 1;
+                                        }
+                                        while c1 + 1 < line.len() && is_word(line[c1 + 1].ch) {
+                                            c1 += 1;
+                                        }
+                                        pane.grid.selection = Some((
+                                            GridPos { row: pos.row, col: c0 },
+                                            GridPos { row: pos.row, col: c1 },
+                                        ));
+                                    }
+                                    self.selecting = false;
+                                } else {
+                                    pane.grid.selection = Some((pos, pos));
+                                    self.selecting = true;
+                                }
+                                self.dirty = true;
                             }
-                            self.dirty = true;
                         }
                     }
                 }
                 PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                    if self.dragging_divider.take().is_some() {
+                        self.dirty = true;
+                    }
                     if self.selecting {
                         self.selecting = false;
                         // Clear trivial 1-cell click without drag
@@ -961,6 +1214,14 @@ impl PointerHandler for TermApp {
                 }
                 PointerEventKind::Press { button: BTN_MIDDLE, serial, .. } => {
                     self.last_serial = serial;
+                    self.pointer_pos = event.position;
+                    if let Some(pane_id) = self.renderer.hit_test_pane(event.position.0, event.position.1) {
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            if tab.pane(pane_id).is_some() {
+                                tab.active_pane = pane_id;
+                            }
+                        }
+                    }
                     self.paste_clipboard();
                 }
                 PointerEventKind::Axis { vertical, .. } => {
@@ -972,7 +1233,15 @@ impl PointerHandler for TermApp {
                         0
                     };
                     if delta != 0 {
-                        if let Some(pane) = self.active_pane_mut() {
+                        let hovered_pane = self.renderer.hit_test_pane(self.pointer_pos.0, self.pointer_pos.1);
+                        let target = if let Some(pid) = hovered_pane {
+                            self.tabs
+                                .get_mut(self.active_tab)
+                                .and_then(|t| t.pane_mut(pid))
+                        } else {
+                            self.active_pane_mut()
+                        };
+                        if let Some(pane) = target {
                             pane.grid.scroll_view(delta as isize);
                             self.dirty = true;
                         }
@@ -1133,6 +1402,8 @@ fn main() {
         )
         .init();
 
+    vexel_i18n::init();
+
     let cli = Cli::parse();
 
     let conn = Connection::connect_to_env().unwrap_or_else(|e| {
@@ -1188,6 +1459,8 @@ fn main() {
         cwd: cli.cwd,
         tabs: Vec::new(),
         active_tab: 0,
+        next_pane_id: 1,
+        next_split_id: 1,
         search_open: false,
         search_query: String::new(),
         search_matches: Vec::new(),
@@ -1204,8 +1477,11 @@ fn main() {
         clipboard_text: String::new(),
         modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
+        pointer_pos: (0.0, 0.0),
         selecting: false,
+        dragging_divider: None,
         last_click: None,
+        last_divider_click: None,
         last_serial: 0,
     };
 
@@ -1226,6 +1502,9 @@ fn main() {
     while !app.exit {
         if let Err(err) = event_queue.dispatch_pending(&mut app) {
             error!(error = %err, "Wayland dispatch error");
+            break;
+        }
+        if app.exit {
             break;
         }
 
@@ -1253,26 +1532,22 @@ fn main() {
         let mut closed_tabs = Vec::new();
         let mut resized_any = false;
         for idx in 0..app.tabs.len() {
-            let mut closed_panes = Vec::new();
-            for p_idx in 0..app.tabs[idx].panes.len() {
-                let (got_data, eof) = app.tabs[idx].panes[p_idx].drain_pty();
+            let mut closed_pane_ids = Vec::new();
+            for pane in &mut app.tabs[idx].panes {
+                let (got_data, eof) = pane.drain_pty();
                 if got_data && idx == app.active_tab {
                     app.dirty = true;
                 }
                 if eof {
-                    closed_panes.push(p_idx);
+                    closed_pane_ids.push(pane.id);
                 }
             }
-            for p_idx in closed_panes.into_iter().rev() {
-                app.tabs[idx].panes.remove(p_idx);
+            for pane_id in closed_pane_ids {
+                let still_has_panes = app.tabs[idx].remove_pane(pane_id);
                 resized_any = true;
-            }
-            if app.tabs[idx].panes.is_empty() {
-                closed_tabs.push(idx);
-            } else {
-                let max_p = app.tabs[idx].panes.len() - 1;
-                if app.tabs[idx].active_pane > max_p {
-                    app.tabs[idx].active_pane = max_p;
+                if !still_has_panes {
+                    closed_tabs.push(idx);
+                    break;
                 }
             }
         }
@@ -1297,7 +1572,7 @@ fn main() {
             app.draw(&qh);
         }
 
-        if conn.flush().is_err() {
+        if conn.flush().is_err() || app.exit {
             break;
         }
 

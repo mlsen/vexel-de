@@ -62,7 +62,7 @@ use crate::notifications::{
 use crate::osd::{adjust_backlight, render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
 use crate::popup_menu::{render_tooltip, PopupMenuAction, PopupMenuEntry, PopupMenuState};
-use crate::quick_settings::{QuickSettingsHit, QuickSettingsState, QS_HEIGHT, QS_WIDTH};
+use crate::quick_settings::{quick_settings_height, QuickSettingsHit, QuickSettingsState, QS_WIDTH};
 use crate::system::{NetKind, SystemStatus, SystemWorker};
 use crate::taskbar::{PinnedAppEntry, TaskbarHit, TaskbarState};
 use crate::time::local_clock_strings;
@@ -256,6 +256,7 @@ impl ShellApp {
         tb.volume_pct = self.system_status.volume_pct;
         tb.muted = self.system_status.muted;
         tb.net_online = self.system_status.net_kind != NetKind::Offline;
+        tb.battery = self.system_status.battery.clone();
         tb.dnd = self.notifications.dnd;
         tb.notification_count = self.notifications.items.len();
         tb.quick_settings_open = self.quick_settings.is_some();
@@ -389,7 +390,7 @@ impl ShellApp {
     fn open_desktop_context_menu(&mut self, x: i32, y: i32, qh: &QueueHandle<Self>) {
         let entries = vec![
             PopupMenuEntry::Item {
-                label: "Terminal öffnen".into(),
+                label: vexel_i18n::t("shell.menu.open_terminal"),
                 shortcut: Some("Sup+Ret".into()),
                 enabled: true,
                 checked: false,
@@ -397,7 +398,7 @@ impl ShellApp {
                 action: PopupMenuAction::Spawn("vexel-term".into()),
             },
             PopupMenuEntry::Item {
-                label: "Dateien öffnen".into(),
+                label: vexel_i18n::t("shell.menu.open_files"),
                 shortcut: Some("Sup+E".into()),
                 enabled: true,
                 checked: false,
@@ -405,7 +406,7 @@ impl ShellApp {
                 action: PopupMenuAction::Spawn("vexel-files".into()),
             },
             PopupMenuEntry::Item {
-                label: "Code-Editor (Vim)".into(),
+                label: vexel_i18n::t("shell.menu.open_editor"),
                 shortcut: None,
                 enabled: true,
                 checked: false,
@@ -413,7 +414,7 @@ impl ShellApp {
                 action: PopupMenuAction::Spawn("vexel-edit".into()),
             },
             PopupMenuEntry::Item {
-                label: "Screenshot aufnehmen".into(),
+                label: vexel_i18n::t("shell.menu.take_screenshot"),
                 shortcut: Some("Print".into()),
                 enabled: true,
                 checked: false,
@@ -438,7 +439,7 @@ impl ShellApp {
                 action: PopupMenuAction::SetTheme("slate-carbon".into()),
             },
             PopupMenuEntry::Item {
-                label: "Einstellungen & Themes".into(),
+                label: vexel_i18n::t("shell.menu.settings_themes"),
                 shortcut: Some("Sup+I".into()),
                 enabled: true,
                 checked: false,
@@ -447,7 +448,7 @@ impl ShellApp {
             },
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item {
-                label: "Desktop anzeigen".into(),
+                label: vexel_i18n::t("shell.menu.show_desktop"),
                 shortcut: None,
                 enabled: true,
                 checked: false,
@@ -455,7 +456,7 @@ impl ShellApp {
                 action: PopupMenuAction::ShowDesktop,
             },
             PopupMenuEntry::Item {
-                label: "Config neu laden".into(),
+                label: vexel_i18n::t("shell.menu.reload_config"),
                 shortcut: Some("Sup+Sh+R".into()),
                 enabled: true,
                 checked: false,
@@ -464,7 +465,7 @@ impl ShellApp {
             },
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item {
-                label: "Bildschirm sperren".into(),
+                label: vexel_i18n::t("shell.menu.lock_screen"),
                 shortcut: Some("Sup+L".into()),
                 enabled: true,
                 checked: false,
@@ -580,21 +581,22 @@ impl ShellApp {
             Some("vexel-quick-settings"),
             target_output,
         );
+        let qs_h = quick_settings_height(&self.system_status);
         layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
         layer.set_margin(0, 10, (bar_h as i32) + 8, 0);
-        layer.set_size(QS_WIDTH, QS_HEIGHT);
+        layer.set_size(QS_WIDTH, qs_h);
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.commit();
 
-        let pool = SlotPool::new((QS_WIDTH * QS_HEIGHT * 4 * 4) as usize, &self.shm)
+        let pool = SlotPool::new((QS_WIDTH * qs_h * 4 * 4) as usize, &self.shm)
             .expect("failed to allocate quick settings wl_shm pool");
 
         self.quick_settings = Some(ActiveQuickSettings {
             layer,
             pool,
             width: QS_WIDTH,
-            height: QS_HEIGHT,
+            height: qs_h,
             configured: false,
             dirty: true,
             state: QuickSettingsState::new(),
@@ -866,6 +868,7 @@ impl ShellApp {
         let dnd = self.notifications.dnd;
         let vol = self.system_status.volume_pct;
         let muted = self.system_status.muted;
+        let battery = &self.system_status.battery;
 
         for bar in &mut self.bars {
             if bar.taskbar.volume_pct != vol
@@ -873,12 +876,14 @@ impl ShellApp {
                 || bar.taskbar.net_online != net_online
                 || bar.taskbar.dnd != dnd
                 || bar.taskbar.notification_count != count
+                || &bar.taskbar.battery != battery
             {
                 bar.taskbar.volume_pct = vol;
                 bar.taskbar.muted = muted;
                 bar.taskbar.net_online = net_online;
                 bar.taskbar.dnd = dnd;
                 bar.taskbar.notification_count = count;
+                bar.taskbar.battery = battery.clone();
                 bar.dirty = true;
             }
         }
@@ -2250,12 +2255,12 @@ impl PointerHandler for ShellApp {
             if is_qs {
                 match event.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        let dragging = self
+                        let (dragging_vol, dragging_br) = self
                             .quick_settings
                             .as_ref()
-                            .map(|q| q.state.dragging_volume)
-                            .unwrap_or(false);
-                        if dragging {
+                            .map(|q| (q.state.dragging_volume, q.state.dragging_brightness))
+                            .unwrap_or((false, false));
+                        if dragging_vol {
                             if let Some(pct) = self
                                 .quick_settings
                                 .as_ref()
@@ -2266,6 +2271,20 @@ impl PointerHandler for ShellApp {
                                     self.system_status.muted = false;
                                     self.sys_worker.set_volume(pct);
                                     self.sync_taskbar_status_fields();
+                                    if let Some(qs) = &mut self.quick_settings {
+                                        qs.dirty = true;
+                                    }
+                                }
+                            }
+                        } else if dragging_br {
+                            if let Some(pct) = self
+                                .quick_settings
+                                .as_ref()
+                                .and_then(|q| q.state.brightness_pct_from_x(event.position.0))
+                            {
+                                if self.system_status.brightness_pct != Some(pct) {
+                                    self.system_status.brightness_pct = Some(pct);
+                                    self.sys_worker.set_brightness(pct);
                                     if let Some(qs) = &mut self.quick_settings {
                                         qs.dirty = true;
                                     }
@@ -2282,6 +2301,7 @@ impl PointerHandler for ShellApp {
                     PointerEventKind::Leave { .. } => {
                         if let Some(qs) = &mut self.quick_settings {
                             qs.state.dragging_volume = false;
+                            qs.state.dragging_brightness = false;
                             if qs.state.hovered.is_some() {
                                 qs.state.hovered = None;
                                 qs.dirty = true;
@@ -2291,6 +2311,7 @@ impl PointerHandler for ShellApp {
                     PointerEventKind::Release { button: BTN_LEFT, .. } => {
                         if let Some(qs) = &mut self.quick_settings {
                             qs.state.dragging_volume = false;
+                            qs.state.dragging_brightness = false;
                         }
                     }
                     PointerEventKind::Press { button: BTN_LEFT, .. } => {
@@ -2338,6 +2359,17 @@ impl PointerHandler for ShellApp {
                                     qs.dirty = true;
                                 }
                             }
+                            Some(QuickSettingsHit::ToggleBluetooth) => {
+                                let cur = self.system_status.bluetooth.powered;
+                                self.sys_worker.toggle_bluetooth(cur);
+                                self.system_status.bluetooth.powered = !cur;
+                                if cur {
+                                    self.system_status.bluetooth.connected_name = None;
+                                }
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
+                                }
+                            }
                             Some(QuickSettingsHit::VolumeSlider) => {
                                 if let Some(qs) = &mut self.quick_settings {
                                     qs.state.dragging_volume = true;
@@ -2351,6 +2383,22 @@ impl PointerHandler for ShellApp {
                                     self.system_status.muted = false;
                                     self.sys_worker.set_volume(pct);
                                     self.sync_taskbar_status_fields();
+                                    if let Some(qs) = &mut self.quick_settings {
+                                        qs.dirty = true;
+                                    }
+                                }
+                            }
+                            Some(QuickSettingsHit::BrightnessSlider) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.dragging_brightness = true;
+                                }
+                                if let Some(pct) = self
+                                    .quick_settings
+                                    .as_ref()
+                                    .and_then(|q| q.state.brightness_pct_from_x(event.position.0))
+                                {
+                                    self.system_status.brightness_pct = Some(pct);
+                                    self.sys_worker.set_brightness(pct);
                                     if let Some(qs) = &mut self.quick_settings {
                                         qs.dirty = true;
                                     }
@@ -2499,7 +2547,7 @@ impl PointerHandler for ShellApp {
                             ov.state
                                 .hit_test_power(event.position.0, event.position.1)
                                 .and_then(|idx| ov.state.power_items.get(idx))
-                                .map(|&(_, cmd, _)| crate::overlay::OverlayAction::PowerAction(cmd))
+                                .map(|(_, cmd, _)| crate::overlay::OverlayAction::PowerAction(cmd))
                         });
                         if let Some(act) = power_act {
                             self.trigger_overlay_action(act, qh);
@@ -2612,7 +2660,7 @@ impl PointerHandler for ShellApp {
                                 if let Some(pin) = self.pinned_apps.get(idx).cloned() {
                                     let entries = vec![
                                         PopupMenuEntry::Item {
-                                            label: format!("{} starten", pin.name),
+                                            label: vexel_i18n::tf("shell.menu.launch_pinned", &[("name", &pin.name)]),
                                             shortcut: None,
                                             enabled: true,
                                             checked: false,
@@ -2621,7 +2669,7 @@ impl PointerHandler for ShellApp {
                                         },
                                         PopupMenuEntry::Separator,
                                         PopupMenuEntry::Item {
-                                            label: "Von Taskleiste lösen".into(),
+                                            label: vexel_i18n::t("shell.menu.unpin_taskbar"),
                                             shortcut: None,
                                             enabled: true,
                                             checked: false,
@@ -2635,14 +2683,14 @@ impl PointerHandler for ShellApp {
                             (Some(TaskbarHit::TaskBtn(id)), BTN_RIGHT) => {
                                 if let Some(win) = self.all_windows.iter().find(|w| w.id == id).cloned() {
                                     let toggle_lbl = if win.minimized {
-                                        "Wiederherstellen"
+                                        vexel_i18n::t("shell.menu.restore")
                                     } else {
-                                        "Minimieren"
+                                        vexel_i18n::t("shell.menu.minimize")
                                     };
                                     let max_lbl = if win.snap == Some(vexel_protocol::SnapZone::Maximize) {
-                                        "Verkleinern"
+                                        vexel_i18n::t("shell.menu.unmaximize")
                                     } else {
-                                        "Maximieren"
+                                        vexel_i18n::t("shell.menu.maximize")
                                     };
                                     let app_exec = find_app_for_id(&self.apps, &win.app_id)
                                         .map(|a| a.exec.clone())
@@ -2654,7 +2702,7 @@ impl PointerHandler for ShellApp {
                                             .any(|e| e.eq_ignore_ascii_case(&app_exec));
                                     let mut entries = vec![
                                         PopupMenuEntry::Item {
-                                            label: toggle_lbl.into(),
+                                            label: toggle_lbl,
                                             shortcut: None,
                                             enabled: true,
                                             checked: false,
@@ -2662,7 +2710,7 @@ impl PointerHandler for ShellApp {
                                             action: PopupMenuAction::ToggleWindow(id),
                                         },
                                         PopupMenuEntry::Item {
-                                            label: max_lbl.into(),
+                                            label: max_lbl,
                                             shortcut: Some("Sup+↑".into()),
                                             enabled: true,
                                             checked: false,
@@ -2670,7 +2718,7 @@ impl PointerHandler for ShellApp {
                                             action: PopupMenuAction::MaximizeWindow(id),
                                         },
                                         PopupMenuEntry::Item {
-                                            label: "Auf allen Desktops".into(),
+                                            label: vexel_i18n::t("shell.menu.all_desktops"),
                                             shortcut: Some("Sup+Ctl+S".into()),
                                             enabled: true,
                                             checked: win.sticky,
@@ -2683,7 +2731,7 @@ impl PointerHandler for ShellApp {
                                         for d in 1..=self.desktop_state.count.min(4) {
                                             if d != win.desktop || win.sticky {
                                                 entries.push(PopupMenuEntry::Item {
-                                                    label: format!("Auf Desktop {d} verschieben"),
+                                                    label: vexel_i18n::tf("shell.menu.move_to_desktop", &[("desktop", &d.to_string())]),
                                                     shortcut: None,
                                                     enabled: true,
                                                     checked: false,
@@ -2697,7 +2745,7 @@ impl PointerHandler for ShellApp {
                                         entries.push(PopupMenuEntry::Separator);
                                         if is_pinned {
                                             entries.push(PopupMenuEntry::Item {
-                                                label: "Von Taskleiste lösen".into(),
+                                                label: vexel_i18n::t("shell.menu.unpin_taskbar"),
                                                 shortcut: None,
                                                 enabled: true,
                                                 checked: false,
@@ -2706,7 +2754,7 @@ impl PointerHandler for ShellApp {
                                             });
                                         } else {
                                             entries.push(PopupMenuEntry::Item {
-                                                label: "An Taskleiste anpinnen".into(),
+                                                label: vexel_i18n::t("shell.menu.pin_taskbar"),
                                                 shortcut: None,
                                                 enabled: true,
                                                 checked: false,
@@ -2721,7 +2769,7 @@ impl PointerHandler for ShellApp {
                                     }
                                     entries.push(PopupMenuEntry::Separator);
                                     entries.push(PopupMenuEntry::Item {
-                                        label: "Schließen".into(),
+                                        label: vexel_i18n::t("shell.menu.close"),
                                         shortcut: Some("Alt+F4".into()),
                                         enabled: true,
                                         checked: false,
@@ -2891,10 +2939,49 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                         app.close_popup_menu();
                         app.hide_tooltip();
                     } else if trimmed == "reload_config" {
+                        vexel_i18n::reload();
+                        app.apps = scan_desktop_apps();
                         app.reload_pinned_apps();
+                        let (ct, cd) = local_clock_strings();
+                        app.clock_time = ct;
+                        app.clock_date = cd;
+                        for bar in &mut app.bars {
+                            bar.taskbar.clock_time = app.clock_time.clone();
+                            bar.taskbar.clock_date = app.clock_date.clone();
+                            bar.dirty = true;
+                        }
+                        if let Some(qs) = &mut app.quick_settings {
+                            qs.dirty = true;
+                        }
+                        if let Some(cal) = &mut app.calendar {
+                            cal.dirty = true;
+                        }
                         app.sync_theme_from_wm();
                         app.sync_kb_layout_from_wm();
                         app.last_theme_poll = Instant::now();
+                    } else if let Some(rest) = trimmed.strip_prefix("locale_changed") {
+                        let spec = rest.trim();
+                        if spec.is_empty() {
+                            vexel_i18n::reload();
+                        } else {
+                            vexel_i18n::set_locale(spec);
+                        }
+                        app.apps = scan_desktop_apps();
+                        app.rebuild_pinned_entries();
+                        let (ct, cd) = local_clock_strings();
+                        app.clock_time = ct;
+                        app.clock_date = cd;
+                        for bar in &mut app.bars {
+                            bar.taskbar.clock_time = app.clock_time.clone();
+                            bar.taskbar.clock_date = app.clock_date.clone();
+                            bar.dirty = true;
+                        }
+                        if let Some(qs) = &mut app.quick_settings {
+                            qs.dirty = true;
+                        }
+                        if let Some(cal) = &mut app.calendar {
+                            cal.dirty = true;
+                        }
                     } else if trimmed == "layout_changed" {
                         app.sync_kb_layout_from_wm();
                     } else if trimmed == "nightlight_changed" {
@@ -2945,6 +3032,8 @@ fn main() {
         )
         .init();
 
+    vexel_i18n::init();
+
     let conn = Connection::connect_to_env().unwrap_or_else(|e| {
         error!(error = %e, "failed to connect to WAYLAND_DISPLAY");
         std::process::exit(1);
@@ -2993,7 +3082,7 @@ fn main() {
         clock_date,
         kb_layout_short: ipc_client::get_keyboard_layout()
             .map(|l| l.active_short)
-            .unwrap_or_else(|| "DE".to_string()),
+            .unwrap_or_else(|| "US".to_string()),
         night_light_enabled: ipc_client::get_night_light()
             .map(|n| n.enabled)
             .unwrap_or(false),
@@ -3046,6 +3135,9 @@ fn main() {
             error!(error = %err, "Wayland dispatch error — exiting vexel-shell");
             break;
         }
+        if app.exit {
+            break;
+        }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             app.apply_overlay_key(sym, utf8.as_deref(), &qh);
@@ -3067,7 +3159,7 @@ fn main() {
         }
         app.draw_dirty(&qh);
 
-        if conn.flush().is_err() {
+        if conn.flush().is_err() || app.exit {
             break;
         }
 

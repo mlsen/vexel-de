@@ -161,6 +161,9 @@ fn main() {
         None => VexelConfig::default(),
     };
 
+    vexel_i18n::init_with_config(config.locale.as_deref());
+    info!(locale = %vexel_i18n::current_locale(), "initialized i18n locale");
+
     let cli_scale_override = cli.scale.filter(|s| s.is_finite() && (0.5..=3.0).contains(s));
     if let Some(scale) = cli_scale_override {
         config.ui_scale = Some(scale);
@@ -191,6 +194,12 @@ fn main() {
 
     let apply_host_theme_sync = matches!(backend, BackendChoice::Drm)
         || env::var("VEXEL_THEME_SYNC").as_deref() == Ok("1");
+    let session_backend_name = if matches!(backend, BackendChoice::Drm) {
+        "drm"
+    } else {
+        "winit"
+    };
+    env::set_var("VEXEL_SESSION_BACKEND", session_backend_name);
 
     let mut state = VexelState::new(
         &mut display,

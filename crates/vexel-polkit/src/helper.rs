@@ -46,7 +46,7 @@ pub fn current_session_id() -> Option<String> {
 /// Runs the system's setuid `polkit-agent-helper-1` to verify a user's password for `cookie`.
 pub fn authenticate_with_helper(username: &str, cookie: &str, password: &str) -> Result<(), String> {
     let Some(helper) = find_polkit_helper() else {
-        return Err("polkit-agent-helper-1 nicht gefunden".into());
+        return Err(vexel_i18n::t("polkit.helper_not_found"));
     };
 
     let mut child = Command::new(helper)
@@ -55,25 +55,25 @@ pub fn authenticate_with_helper(username: &str, cookie: &str, password: &str) ->
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Konnte {helper} nicht starten: {e}"))?;
+        .map_err(|e| vexel_i18n::tf("polkit.helper_spawn_failed", &[("helper", helper), ("error", &e.to_string())]))?;
 
     let mut stdin = child
         .stdin
         .take()
-        .ok_or_else(|| "Kein stdin für polkit-agent-helper-1".to_string())?;
+        .ok_or_else(|| vexel_i18n::t("polkit.helper_no_stdin"))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "Kein stdout für polkit-agent-helper-1".to_string())?;
+        .ok_or_else(|| vexel_i18n::t("polkit.helper_no_stdout"))?;
 
     // Protocol: first line is cookie, then helper prompts PAM_PROMPT_ECHO_OFF, we send password.
-    writeln!(stdin, "{cookie}").map_err(|e| format!("Cookie-Write fehlgeschlagen: {e}"))?;
+    writeln!(stdin, "{cookie}").map_err(|e| vexel_i18n::tf("polkit.cookie_write_failed", &[("error", &e.to_string())]))?;
     let _ = stdin.flush();
 
     let reader = BufReader::new(stdout);
     let mut sent_password = false;
     let mut succeeded = false;
-    let mut last_err = String::from("Authentifizierung fehlgeschlagen");
+    let mut last_err = vexel_i18n::t("polkit.auth_failed");
 
     for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();

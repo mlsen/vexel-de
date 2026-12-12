@@ -91,7 +91,11 @@ impl Pty {
             env::set_var("TERM", "xterm-256color");
             env::set_var("COLORTERM", "truecolor");
             env::set_var("TERM_PROGRAM", "vexel-term");
-            env::remove_var("DISPLAY");
+            // Only strip DISPLAY when running nested (winit) so host X11 doesn't leak;
+            // on bare-metal DRM keep DISPLAY for xwayland-satellite X11 apps.
+            if env::var("VEXEL_SESSION_BACKEND").as_deref() == Ok("winit") {
+                env::remove_var("DISPLAY");
+            }
 
             let mut c_ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
             c_ptrs.push(std::ptr::null());
@@ -170,6 +174,21 @@ impl Pty {
         let mut status: libc::c_int = 0;
         let res = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
         res > 0
+    }
+
+    /// Resolve the current working directory of the foreground process (or shell child) via `/proc`.
+    pub fn cwd(&self) -> Option<String> {
+        let fg_pid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        if fg_pid > 0 {
+            if let Ok(path) = std::fs::read_link(format!("/proc/{fg_pid}/cwd")) {
+                if let Some(s) = path.to_str() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        std::fs::read_link(format!("/proc/{}/cwd", self.child_pid))
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
     }
 }
 

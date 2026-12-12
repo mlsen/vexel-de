@@ -78,6 +78,12 @@ pub struct KeyboardLayoutInfo {
     pub active_short: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocaleStateInfo {
+    pub configured: String,
+    pub active: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputInfo {
     pub name: String,
@@ -122,12 +128,18 @@ pub enum IpcMethod {
     CloseWindow { id: u64 },
     ShowDesktop,
     SetTheme { name: String },
+    GetLocale,
+    SetLocale { locale: String },
     SetScale { scale: f32 },
     SetOutputScale { name: String, scale: f32 },
     SnapFocused { zone: SnapZone },
     Spawn { command: String },
     CaptureScreen { path: String },
     SetClipboard { text: Option<String>, png_path: Option<String> },
+    /// Hot-restart vexel-shell (optionally using a specific binary path for rapid UI dev iteration)
+    RestartShell { bin: Option<String> },
+    /// Override/clear directory checked first for `vexel-*` binaries during live development
+    SetDevBinDir { dir: Option<String> },
     Reload,
 }
 

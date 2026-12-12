@@ -2942,6 +2942,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
@@ -2953,6 +2954,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "serde_json",
+ "vexel-i18n",
  "vexel-protocol",
 ]
 
@@ -2966,6 +2968,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
@@ -2984,9 +2987,18 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
+]
+
+[[package]]
+name = "vexel-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
 ]
 
 [[package]]
@@ -2999,6 +3011,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
@@ -3014,6 +3027,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
@@ -3041,6 +3055,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
@@ -3055,6 +3070,7 @@ dependencies = [
  "smithay-client-toolkit",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
@@ -3072,6 +3088,24 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
+ "vexel-protocol",
+ "vexel-ui",
+ "wayland-client",
+]
+
+[[package]]
+name = "vexel-store"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "smithay-client-toolkit",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
@@ -3087,6 +3121,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
@@ -3103,6 +3138,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "vte",
@@ -3132,6 +3168,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
@@ -3148,6 +3185,7 @@ dependencies = [
  "smithay",
  "tracing",
  "tracing-subscriber",
+ "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",
 ]

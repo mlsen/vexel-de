@@ -67,13 +67,13 @@ pub enum Annotation {
 
 pub fn decode_vxsh(bytes: &[u8]) -> Result<CapturedFrame, String> {
     if bytes.len() < 12 || &bytes[0..4] != b"VXSH" {
-        return Err("Ungültiges VXSH-Screenshot-Format".into());
+        return Err(vexel_i18n::t("shot.err_invalid_format"));
     }
     let width = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     let height = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     if bytes.len() < 12 + expected || width == 0 || height == 0 {
-        return Err("Unvollständiger Screenshot-Buffer".into());
+        return Err(vexel_i18n::t("shot.err_incomplete_buffer"));
     }
     Ok(CapturedFrame {
         width,

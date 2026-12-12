@@ -640,7 +640,7 @@ pub fn mount_network_share(req: &ConnectRequest) -> Result<PathBuf, String> {
         NetworkProtocol::Nfs => normalize_nfs_export(&req.share),
     };
     if req.protocol == NetworkProtocol::Smb && share.is_empty() {
-        return Err("Bitte eine SMB-Freigabe angeben (oder 'Suchen' nutzen).".into());
+        return Err(vexel_i18n::t("files.err.smb_share_required"));
     }
 
     // 1. Check if already mounted anywhere
@@ -703,7 +703,7 @@ fn mount_smb(
 
     // Kernel CIFS mount via Polkit (`pkexec mount -t cifs`)
     if !has_command("pkexec") {
-        return Err("Weder GVFS noch pkexec verfügbar (cifs-utils + polkit benötigt).".into());
+        return Err(vexel_i18n::t("files.err.smb_tools_missing"));
     }
 
     let mp = managed_mount_point(NetworkProtocol::Smb, host, share);
@@ -799,7 +799,7 @@ fn mount_nfs(host: &str, export: &str) -> Result<PathBuf, String> {
         return Err(format!("NFS-Mount fehlgeschlagen: {}", run_cmd_err(&out)));
     }
 
-    Err("NFS-Mount benötigt nfs-utils + polkit (oder gvfs).".into())
+    Err(vexel_i18n::t("files.err.nfs_tools_missing"))
 }
 
 pub fn unmount_network_share(mount: &NetworkMount) -> Result<(), String> {
@@ -814,7 +814,7 @@ pub fn unmount_network_share(mount: &NetworkMount) -> Result<(), String> {
             if out.status.success() {
                 Ok(())
             } else {
-                Err(format!("Aushängen fehlgeschlagen: {}", run_cmd_err(&out)))
+                Err(vexel_i18n::tf("files.err.unmount_failed", &[("error", &run_cmd_err(&out))]))
             }
         }
         MountBackend::Kernel => {
@@ -840,7 +840,7 @@ pub fn unmount_network_share(mount: &NetworkMount) -> Result<(), String> {
                 cleanup_managed_mount_dir(&mount.mount_point);
                 Ok(())
             } else {
-                Err(format!("Aushängen fehlgeschlagen: {}", run_cmd_err(&out)))
+                Err(vexel_i18n::tf("files.err.unmount_failed", &[("error", &run_cmd_err(&out))]))
             }
         }
     }

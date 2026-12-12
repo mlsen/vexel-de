@@ -46,7 +46,7 @@ use tracing::{error, info, warn};
 
 use crate::cursors::CursorAtlas;
 use crate::decorations::{capture_missing_alt_tab_thumbs, VexelRenderElement};
-use crate::input::process_input_event;
+use crate::input::{process_input_event, release_all_pressed_keys};
 use crate::screencopy::fulfill_screencopies_offscreen;
 use crate::state::{build_gamma_lut, VexelState};
 use crate::winit::collect_output_elements;
@@ -59,7 +59,7 @@ struct DrmOutputSurface {
     crtc: crtc::Handle,
     current_drm_mode: DrmMode,
     output: Output,
-    _global: GlobalId,
+    global: GlobalId,
     compositor: VexelDrmCompositor,
     phys_size: Size<i32, Physical>,
     bg_elem_id: Id,
@@ -130,6 +130,50 @@ fn parse_preferred_mode_env() -> Option<(u16, u16)> {
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
+fn mode_refresh_mhz(mode: &DrmMode) -> i32 {
+    let htotal = mode.hsync().2 as u64;
+    let vtotal = mode.vsync().2 as u64;
+    let clock_khz = mode.clock() as u64;
+    if htotal > 0 && vtotal > 0 && clock_khz > 0 {
+        let mhz = (clock_khz * 1_000_000) / (htotal * vtotal);
+        if (24_000..=1_000_000).contains(&mhz) {
+            return mhz as i32;
+        }
+    }
+    ((mode.vrefresh() as i32) * 1000).max(60_000)
+}
+
+/// Picks the best DRM mode for a connector:
+/// 1. If `VEXEL_DRM_MODE=WxH` matches, picks the highest refresh rate at that resolution.
+/// 2. Otherwise finds the connector's PREFERRED resolution (or first mode) and picks the
+///    highest refresh rate available at that exact native resolution (so 144/165/240Hz
+///    monitors whose EDID marks 60Hz as PREFERRED still run at full refresh rate!).
+fn pick_best_drm_mode(modes: &[DrmMode], preferred_env: Option<(u16, u16)>) -> Option<DrmMode> {
+    if modes.is_empty() {
+        return None;
+    }
+    if let Some((ew, eh)) = preferred_env {
+        if let Some(&m) = modes
+            .iter()
+            .filter(|m| m.size() == (ew, eh))
+            .max_by_key(|m| mode_refresh_mhz(m))
+        {
+            return Some(m);
+        }
+    }
+    let preferred = modes
+        .iter()
+        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+        .or_else(|| modes.first())?;
+    let target_size = preferred.size();
+    modes
+        .iter()
+        .filter(|m| m.size() == target_size)
+        .max_by_key(|m| mode_refresh_mhz(m))
+        .copied()
+        .or(Some(*preferred))
+}
+
 fn is_virtual_drm_driver(driver: &str) -> bool {
     matches!(
         driver.to_ascii_lowercase().as_str(),
@@ -147,14 +191,54 @@ fn needs_full_redraw_driver(driver: &str) -> bool {
     )
 }
 
+fn gpu_has_connected_display(gpu_path: &std::path::Path) -> bool {
+    let Some(card_name) = gpu_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let prefix = format!("{card_name}-");
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        if let Ok(status) = std::fs::read_to_string(entry.path().join("status")) {
+            if status.trim() == "connected" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn find_drm_gpu(seat_name: &str) -> Result<PathBuf, String> {
+    if let Ok(explicit) = std::env::var("VEXEL_DRM_DEVICE") {
+        let p = PathBuf::from(explicit.trim());
+        if p.exists() {
+            info!(gpu = %p.display(), "using explicit VEXEL_DRM_DEVICE");
+            return Ok(p);
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(Some(primary)) = udev::primary_gpu(seat_name) {
-        return Ok(primary);
+        candidates.push(primary);
     }
     if let Ok(gpus) = udev::all_gpus(seat_name) {
-        if let Some(first) = gpus.into_iter().next() {
-            return Ok(first);
+        for g in gpus {
+            if !candidates.contains(&g) {
+                candidates.push(g);
+            }
         }
+    }
+    // Prefer a GPU that actually has a physically connected display (crucial for hybrid laptops & dual-GPU desktops)
+    if let Some(connected) = candidates.iter().find(|p| gpu_has_connected_display(p)) {
+        return Ok(connected.clone());
+    }
+    if let Some(first) = candidates.into_iter().next() {
+        return Ok(first);
     }
     let fallback = PathBuf::from("/dev/dri/card0");
     if fallback.exists() {
@@ -301,6 +385,10 @@ pub fn run_drm_backend(
         })
         .map_err(|e| format!("failed to register libinput source: {e}"))?;
 
+    let session_active = Rc::new(Cell::new(true));
+    let session_active_cb = session_active.clone();
+    let session_paused = Rc::new(Cell::new(false));
+    let session_paused_cb = session_paused.clone();
     let session_resumed = Rc::new(Cell::new(false));
     let session_resumed_cb = session_resumed.clone();
     let mut libinput_for_session = libinput_ctx.clone();
@@ -308,13 +396,17 @@ pub fn run_drm_backend(
         .insert_source(session_notifier, move |event, _, state| match event {
             SessionEvent::PauseSession => {
                 info!("session paused (VT switch)");
+                release_all_pressed_keys(state);
                 libinput_for_session.suspend();
+                session_active_cb.set(false);
+                session_paused_cb.set(true);
             }
             SessionEvent::ActivateSession => {
                 info!("session resumed (VT switch)");
                 if let Err(err) = libinput_for_session.resume() {
                     warn!(error = ?err, "failed to resume libinput");
                 }
+                session_active_cb.set(true);
                 session_resumed_cb.set(true);
                 state.mark_dirty();
             }
@@ -364,16 +456,7 @@ pub fn run_drm_backend(
         if conn_info.state() != connector::State::Connected {
             continue;
         }
-        let Some(&drm_mode) = preferred_env_mode
-            .and_then(|(ew, eh)| conn_info.modes().iter().find(|m| m.size() == (ew, eh)))
-            .or_else(|| {
-                conn_info
-                    .modes()
-                    .iter()
-                    .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-            })
-            .or_else(|| conn_info.modes().first())
-        else {
+        let Some(drm_mode) = pick_best_drm_mode(conn_info.modes(), preferred_env_mode) else {
             continue;
         };
 
@@ -410,7 +493,7 @@ pub fn run_drm_backend(
         let conn_name = format!("{:?}-{}", conn_info.interface(), conn_info.interface_id());
         let (phys_w, phys_h) = conn_info.size().unwrap_or((0, 0));
         let (w, h) = drm_mode.size();
-        let refresh = (drm_mode.vrefresh() as i32) * 1000;
+        let refresh = mode_refresh_mhz(&drm_mode);
 
         let output = Output::new(
             conn_name.clone(),
@@ -484,7 +567,7 @@ pub fn run_drm_backend(
             crtc: crtc_handle,
             current_drm_mode: drm_mode,
             output,
-            _global: global,
+            global,
             compositor,
             phys_size: (w as i32, h as i32).into(),
             bg_elem_id: Id::new(),
@@ -563,8 +646,26 @@ pub fn run_drm_backend(
             }
         }
 
-        // Recover KMS state after VT switch back
+        // Process queued Ctrl+Alt+F1..F12 VT switch on bare-metal DRM/KMS
+        if let Some(vt) = state.pending_vt_switch.take() {
+            if let Err(err) = session.change_vt(vt) {
+                warn!(vt, error = %err, "failed to switch VT");
+            }
+        }
+
+        // Pause DRM cleanly when switching away to another VT (or before system suspend)
+        if session_paused.replace(false) {
+            drm.pause();
+            for s in &mut surfaces {
+                s.waiting_vblank = false;
+            }
+        }
+
+        // Recover KMS state after VT switch back or system resume
         if session_resumed.replace(false) {
+            if let Err(err) = drm.activate(true) {
+                warn!(error = %err, "DRM activate failed on session resume");
+            }
             for s in &mut surfaces {
                 if let Err(err) = s.compositor.reset_state() {
                     warn!(output = %s.output.name(), error = %err, "DRM reset_state failed on resume");
@@ -573,6 +674,20 @@ pub fn run_drm_backend(
             }
             state.night_light_dirty = true;
             state.vrr_dirty = true;
+            state.mark_dirty();
+        }
+
+        // Never issue DRM modeset / page-flip calls while another VT owns the GPU
+        if !session_active.get() || !session.is_active() {
+            state.space.refresh();
+            state.popups.cleanup();
+            let _ = state.display_handle.flush_clients();
+            if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(100)), state) {
+                error!(error = %err, "calloop dispatch error");
+                break;
+            }
+            let _ = state.display_handle.flush_clients();
+            continue;
         }
 
         // Apply Night-Light DRM CRTC Gamma-LUT when toggled or temperature changed
@@ -593,62 +708,244 @@ pub fn run_drm_backend(
             }
         }
 
-        // Dynamic live mode resize for virtual GPUs (driven by udev DRM hotplug events;
-        // falls back to a gentle 2s check only if UdevBackend is unavailable).
+        // Dynamic DRM connector hotplug (bare-metal monitor plug/unplug + virtual GPU live resize).
+        // Driven by udev DRM hotplug events; falls back to a gentle 2s check only on virtual GPUs if udev is unavailable.
         let check_hotplug = hotplug_pending.replace(false);
-        if is_virtual_drm && (check_hotplug || !udev_hotplug_active) {
+        let virtual_poll = is_virtual_drm
+            && !udev_hotplug_active
+            && surfaces.iter().any(|s| s.last_mode_poll.elapsed() >= Duration::from_secs(2));
+        if check_hotplug || virtual_poll {
             let mut layout_changed = false;
+            let now = Instant::now();
             for s in &mut surfaces {
-                if !check_hotplug && s.last_mode_poll.elapsed() < Duration::from_secs(2) {
-                    continue;
+                s.last_mode_poll = now;
+            }
+
+            if let Ok(res_handles) = drm.resource_handles() {
+                // 1. Remove disconnected outputs (keep at least 0 safely; relayout afterward)
+                let mut idx = 0;
+                while idx < surfaces.len() {
+                    let conn = surfaces[idx].connector;
+                    let still_connected = drm
+                        .get_connector(conn, true)
+                        .map(|c| c.state() == connector::State::Connected)
+                        .unwrap_or(false);
+                    if !still_connected {
+                        let removed = surfaces.remove(idx);
+                        info!(output = %removed.output.name(), "DRM monitor disconnected — removing output");
+                        used_crtcs.remove(&removed.crtc);
+                        state.space.unmap_output(&removed.output);
+                        state.outputs.retain(|o| o != &removed.output);
+                        state.display_handle.remove_global::<VexelState>(removed.global);
+                        layout_changed = true;
+                    } else {
+                        idx += 1;
+                    }
                 }
-                s.last_mode_poll = Instant::now();
-                let Ok(conn_info) = drm.get_connector(s.connector, true) else {
-                    continue;
-                };
-                let Some(&pref_mode) = conn_info
-                    .modes()
-                    .iter()
-                    .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-                else {
-                    continue;
-                };
-                if pref_mode.size() != s.current_drm_mode.size() {
-                    let (nw, nh) = pref_mode.size();
-                    if nw >= 640 && nh >= 480 {
-                        match s.compositor.use_mode(pref_mode) {
-                            Ok(()) => {
-                                let refresh = (pref_mode.vrefresh() as i32) * 1000;
-                                let out_mode = OutputMode {
-                                    size: (nw as i32, nh as i32).into(),
-                                    refresh: refresh.max(60_000),
-                                };
-                                s.current_drm_mode = pref_mode;
-                                s.phys_size = (nw as i32, nh as i32).into();
-                                s.output.change_current_state(Some(out_mode), None, None, None);
-                                s.output.set_preferred(out_mode);
-                                s.waiting_vblank = false;
-                                layout_changed = true;
-                                info!(
-                                    output = %s.output.name(),
-                                    width = nw,
-                                    height = nh,
-                                    "live-resized DRM output mode"
-                                );
-                            }
-                            Err(err) => {
-                                warn!(
-                                    output = %s.output.name(),
-                                    error = %err,
-                                    "failed to live-resize DRM output mode"
-                                );
+
+                // 2. Check existing connected outputs for preferred mode changes (e.g. QEMU resize / EDID switch)
+                for s in &mut surfaces {
+                    let Ok(conn_info) = drm.get_connector(s.connector, true) else {
+                        continue;
+                    };
+                    let Some(pref_mode) = pick_best_drm_mode(conn_info.modes(), preferred_env_mode)
+                    else {
+                        continue;
+                    };
+                    if pref_mode.size() != s.current_drm_mode.size() {
+                        let (nw, nh) = pref_mode.size();
+                        if nw >= 640 && nh >= 480 {
+                            match s.compositor.use_mode(pref_mode) {
+                                Ok(()) => {
+                                    let refresh = mode_refresh_mhz(&pref_mode);
+                                    let out_mode = OutputMode {
+                                        size: (nw as i32, nh as i32).into(),
+                                        refresh,
+                                    };
+                                    s.current_drm_mode = pref_mode;
+                                    s.phys_size = (nw as i32, nh as i32).into();
+                                    s.output.change_current_state(Some(out_mode), None, None, None);
+                                    s.output.set_preferred(out_mode);
+                                    s.waiting_vblank = false;
+                                    layout_changed = true;
+                                    info!(
+                                        output = %s.output.name(),
+                                        width = nw,
+                                        height = nh,
+                                        "live-resized DRM output mode"
+                                    );
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        output = %s.output.name(),
+                                        error = %err,
+                                        "failed to live-resize DRM output mode"
+                                    );
+                                }
                             }
                         }
                     }
                 }
+
+                // 3. Add newly connected monitors (HDMI / USB-C dock / DisplayPort hotplug)
+                let fallback_scale = state.output_scale_f64();
+                for &conn_handle in res_handles.connectors() {
+                    if surfaces.iter().any(|s| s.connector == conn_handle) {
+                        continue;
+                    }
+                    let Ok(conn_info) = drm.get_connector(conn_handle, true) else {
+                        continue;
+                    };
+                    if conn_info.state() != connector::State::Connected {
+                        continue;
+                    }
+                    let Some(drm_mode) = pick_best_drm_mode(conn_info.modes(), preferred_env_mode)
+                    else {
+                        continue;
+                    };
+
+                    let mut chosen_crtc = None;
+                    for &enc_handle in conn_info.encoders() {
+                        if let Ok(enc_info) = drm.get_encoder(enc_handle) {
+                            for crtc_handle in res_handles.filter_crtcs(enc_info.possible_crtcs()) {
+                                if !used_crtcs.contains(&crtc_handle) {
+                                    chosen_crtc = Some(crtc_handle);
+                                    break;
+                                }
+                            }
+                        }
+                        if chosen_crtc.is_some() {
+                            break;
+                        }
+                    }
+                    let Some(crtc_handle) = chosen_crtc else {
+                        warn!(connector = ?conn_handle, "hotplug: no free CRTC for new monitor");
+                        continue;
+                    };
+
+                    let drm_surface = match drm.create_surface(crtc_handle, drm_mode, &[conn_handle]) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            warn!(connector = ?conn_handle, error = %err, "hotplug: failed to create DrmSurface");
+                            continue;
+                        }
+                    };
+
+                    let conn_name = format!("{:?}-{}", conn_info.interface(), conn_info.interface_id());
+                    let (phys_w, phys_h) = conn_info.size().unwrap_or((0, 0));
+                    let (w, h) = drm_mode.size();
+                    let refresh = mode_refresh_mhz(&drm_mode);
+
+                    let output = Output::new(
+                        conn_name.clone(),
+                        PhysicalProperties {
+                            size: (phys_w as i32, phys_h as i32).into(),
+                            subpixel: Subpixel::Unknown,
+                            make: "VEXEL".into(),
+                            model: conn_name.clone(),
+                        },
+                    );
+                    let global = output.create_global::<VexelState>(&state.display_handle);
+                    let out_mode = OutputMode {
+                        size: (w as i32, h as i32).into(),
+                        refresh: refresh.max(60_000),
+                    };
+                    let (out_scale, out_dpi) = recommend_output_scale(
+                        &conn_name,
+                        w,
+                        phys_w,
+                        &state.config.output_scales,
+                        fallback_scale,
+                        cli_scale_override,
+                    );
+                    output.change_current_state(
+                        Some(out_mode),
+                        Some(Transform::Normal),
+                        Some(smithay::output::Scale::Fractional(out_scale)),
+                        Some((0, 0).into()),
+                    );
+                    output.set_preferred(out_mode);
+
+                    let allocator = GbmAllocator::new(
+                        gbm.clone(),
+                        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+                    );
+                    let exporter = GbmFramebufferExporter::new(gbm.clone(), None);
+                    let cursor_gbm = if no_hw_cursors { None } else { Some(gbm.clone()) };
+                    let compositor = match DrmCompositor::new(
+                        &output,
+                        drm_surface,
+                        None,
+                        allocator,
+                        exporter,
+                        color_formats,
+                        render_formats.clone(),
+                        drm.cursor_size(),
+                        cursor_gbm,
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            error!(output = %conn_name, error = %err, "hotplug: failed to create DrmCompositor");
+                            state.display_handle.remove_global::<VexelState>(global);
+                            continue;
+                        }
+                    };
+
+                    used_crtcs.insert(crtc_handle);
+                    info!(
+                        output = %conn_name,
+                        width = w,
+                        height = h,
+                        dpi = ?out_dpi.map(|d| d.round() as u32),
+                        scale = out_scale,
+                        refresh_hz = drm_mode.vrefresh(),
+                        "hotplug: added new DRM/KMS monitor"
+                    );
+                    state.outputs.push(output.clone());
+                    surfaces.push(DrmOutputSurface {
+                        connector: conn_handle,
+                        crtc: crtc_handle,
+                        current_drm_mode: drm_mode,
+                        output,
+                        global,
+                        compositor,
+                        phys_size: (w as i32, h as i32).into(),
+                        bg_elem_id: Id::new(),
+                        bg_commit: CommitCounter::default(),
+                        last_damage_gen: 0,
+                        last_full_redraw: Instant::now(),
+                        last_frame_sent_gen: 0,
+                        last_frame_sent: Instant::now(),
+                        last_mode_poll: Instant::now(),
+                        waiting_vblank: false,
+                        last_queue: Instant::now(),
+                    });
+                    state.night_light_dirty = true;
+                    state.vrr_dirty = true;
+                    layout_changed = true;
+                }
             }
+
             if layout_changed {
                 state.relayout_outputs();
+                // Keep pointer inside valid output bounds after unplugging a display
+                if let Some(primary) = state.primary_output() {
+                    let any_contains = state.outputs.iter().any(|o| {
+                        state
+                            .space
+                            .output_geometry(o)
+                            .map(|g| g.to_f64().contains(state.pointer_location))
+                            .unwrap_or(false)
+                    });
+                    if !any_contains {
+                        let pgeo = state.output_geometry_or_default(Some(&primary));
+                        state.pointer_location = (
+                            pgeo.loc.x as f64 + pgeo.size.w as f64 * 0.5,
+                            pgeo.loc.y as f64 + pgeo.size.h as f64 * 0.5,
+                        )
+                            .into();
+                    }
+                }
                 state.mark_dirty();
             }
         }

@@ -122,7 +122,7 @@ fn register_with_authority(conn: &Connection) -> Result<(), String> {
             ("unix-process", m)
         };
 
-    let locale = std::env::var("LANG").unwrap_or_else(|_| "de_DE.UTF-8".to_string());
+    let locale = vexel_i18n::polkit_locale();
     let subject = (subject_kind, subject_details);
 
     proxy
@@ -142,12 +142,14 @@ fn main() {
         )
         .init();
 
+    vexel_i18n::init();
+
     if std::env::args().any(|a| a == "--test-dialog") {
         let user = username_for_uid(unsafe { libc::getuid() });
         let outcome = show_auth_prompt(
             AuthPromptRequest {
                 action_id: "org.vexel.admin.test".into(),
-                message: "Systemänderungen erfordern Administratorrechte.".into(),
+                message: vexel_i18n::t("polkit.test_message"),
                 username: user,
                 error_hint: String::new(),
             },

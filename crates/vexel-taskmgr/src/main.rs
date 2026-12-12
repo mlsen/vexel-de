@@ -168,9 +168,9 @@ impl TaskMgrApp {
         self.dirty = true;
     }
 
-    fn control_selected_service(&mut self, action: &str, label: &str) {
+    fn control_selected_service(&mut self, action: &str, label_key: &str) {
         let Some(idx) = self.selected_service else {
-            self.set_status("Kein Dienst ausgewählt");
+            self.set_status(vexel_i18n::t("taskmgr.status_no_service"));
             return;
         };
         let Some(unit) = self.services.get(idx).map(|s| s.unit.clone()) else {
@@ -179,7 +179,11 @@ impl TaskMgrApp {
         match control_user_service(&unit, action) {
             Ok(()) => {
                 self.refresh_services();
-                self.set_status(format!("{unit}: {label} erfolgreich"));
+                let action_lbl = vexel_i18n::t(label_key);
+                self.set_status(vexel_i18n::tf(
+                    "taskmgr.status_svc_ok",
+                    &[("unit", &unit), ("action", &action_lbl)],
+                ));
             }
             Err(e) => self.set_status(format!("{unit}: {e}")),
         }
@@ -226,7 +230,7 @@ impl TaskMgrApp {
 
     fn apply_signal(&mut self, sig: i32, sig_name: &str) {
         let Some(pid) = self.selected_pid else {
-            self.set_status("Kein Prozess ausgewählt");
+            self.set_status(vexel_i18n::t("taskmgr.status_no_proc"));
             return;
         };
         let proc_name = self
@@ -239,7 +243,14 @@ impl TaskMgrApp {
 
         match send_signal(pid, sig) {
             Ok(()) => {
-                self.set_status(format!("{sig_name} an {proc_name} (PID {pid}) gesendet"));
+                self.set_status(vexel_i18n::tf(
+                    "taskmgr.status_signal_sent",
+                    &[
+                        ("signal", sig_name),
+                        ("name", &proc_name),
+                        ("pid", &pid.to_string()),
+                    ],
+                ));
                 self.resample_now();
             }
             Err(e) => {
@@ -250,7 +261,7 @@ impl TaskMgrApp {
 
     fn toggle_pause_resume(&mut self) {
         let Some(pid) = self.selected_pid else {
-            self.set_status("Kein Prozess ausgewählt");
+            self.set_status(vexel_i18n::t("taskmgr.status_no_proc"));
             return;
         };
         let is_stopped = self
@@ -261,9 +272,11 @@ impl TaskMgrApp {
             .map(|p| p.state == 'T')
             .unwrap_or(false);
         if is_stopped {
-            self.apply_signal(libc::SIGCONT, "SIGCONT (Weiter)");
+            let lbl = vexel_i18n::t("taskmgr.status_sigcont");
+            self.apply_signal(libc::SIGCONT, &lbl);
         } else {
-            self.apply_signal(libc::SIGSTOP, "SIGSTOP (Pause)");
+            let lbl = vexel_i18n::t("taskmgr.status_sigstop");
+            self.apply_signal(libc::SIGSTOP, &lbl);
         }
     }
 
@@ -349,12 +362,15 @@ impl TaskMgrApp {
                     self.dirty = true;
                 }
             }
-            TaskMgrHit::SvcStart => self.control_selected_service("start", "gestartet"),
-            TaskMgrHit::SvcStop => self.control_selected_service("stop", "gestoppt"),
-            TaskMgrHit::SvcRestart => self.control_selected_service("restart", "neu gestartet"),
+            TaskMgrHit::SvcStart => self.control_selected_service("start", "taskmgr.status_svc_started"),
+            TaskMgrHit::SvcStop => self.control_selected_service("stop", "taskmgr.status_svc_stopped"),
+            TaskMgrHit::SvcRestart => self.control_selected_service("restart", "taskmgr.status_svc_restarted"),
             TaskMgrHit::SvcRefresh => {
                 self.refresh_services();
-                self.set_status(format!("{} User-Dienste geladen", self.services.len()));
+                self.set_status(vexel_i18n::tf(
+                    "taskmgr.status_svc_loaded",
+                    &[("count", &self.services.len().to_string())],
+                ));
             }
         }
     }
@@ -747,7 +763,7 @@ impl KeyboardHandler for TaskMgrApp {
             Keysym::p | Keysym::P => self.toggle_pause_resume(),
             Keysym::r | Keysym::F5 => {
                 self.resample_now();
-                self.set_status("Aktualisiert");
+                self.set_status(vexel_i18n::t("taskmgr.status_refreshed"));
             }
             _ => {}
         }
@@ -874,6 +890,8 @@ fn main() {
         )
         .init();
 
+    vexel_i18n::init();
+
     let initial_tab = parse_initial_tab();
 
     let conn = match Connection::connect_to_env() {
@@ -896,7 +914,7 @@ fn main() {
 
     let surface = compositor_state.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title("VEXEL Task Manager");
+    window.set_title(vexel_i18n::t("taskmgr.window_title"));
     window.set_app_id("vexel-taskmgr");
     window.set_min_size(Some((580, 380)));
     window.commit();
@@ -965,6 +983,9 @@ fn main() {
             error!("Wayland dispatch error: {e}");
             break;
         }
+        if app.exit {
+            break;
+        }
 
         // Held-key repeat for fast typing, backspace & list navigation
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
@@ -992,6 +1013,9 @@ fn main() {
         }
 
         let _ = conn.flush();
+        if app.exit {
+            break;
+        }
 
         let rem = SAMPLE_INTERVAL
             .saturating_sub(app.last_sample.elapsed())

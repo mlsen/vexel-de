@@ -46,11 +46,13 @@ pub enum BindAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyboardConfig {
+    #[serde(default = "default_kb_model")]
+    pub model: String,
     #[serde(default = "default_kb_layout")]
     pub layout: String,
-    #[serde(default)]
+    #[serde(default = "default_kb_variant")]
     pub variant: String,
-    #[serde(default)]
+    #[serde(default = "default_kb_options")]
     pub options: String,
     #[serde(default = "default_repeat_delay")]
     pub repeat_delay: i32,
@@ -58,8 +60,20 @@ pub struct KeyboardConfig {
     pub repeat_rate: i32,
 }
 
+fn default_kb_model() -> String {
+    "pc105".to_string()
+}
+
 fn default_kb_layout() -> String {
-    "de,us".to_string()
+    "us".to_string()
+}
+
+fn default_kb_variant() -> String {
+    "altgr-intl".to_string()
+}
+
+fn default_kb_options() -> String {
+    "caps:escape,terminate:ctrl_alt_bksp".to_string()
 }
 
 fn default_repeat_delay() -> i32 {
@@ -73,9 +87,10 @@ fn default_repeat_rate() -> i32 {
 impl Default for KeyboardConfig {
     fn default() -> Self {
         Self {
+            model: default_kb_model(),
             layout: default_kb_layout(),
-            variant: String::new(),
-            options: String::new(),
+            variant: default_kb_variant(),
+            options: default_kb_options(),
             repeat_delay: default_repeat_delay(),
             repeat_rate: default_repeat_rate(),
         }
@@ -188,6 +203,8 @@ impl Keybind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VexelConfig {
     pub theme: String,
+    #[serde(default)]
+    pub locale: Option<String>,
     pub ui_scale: Option<f32>,
     #[serde(default)]
     pub output_scales: HashMap<String, f32>,
@@ -218,6 +235,7 @@ impl Default for VexelConfig {
     fn default() -> Self {
         Self {
             theme: "slate-carbon".to_string(),
+            locale: None,
             ui_scale: Some(1.15),
             output_scales: HashMap::new(),
             pinned_apps: vec![
@@ -456,6 +474,17 @@ impl VexelConfig {
             }
         }
 
+        if let Some(locale_node) = doc.get("locale") {
+            if let Some(val) = locale_node.entries().first().and_then(|e| e.value().as_string()) {
+                let trimmed = val.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    cfg.locale = None;
+                } else {
+                    cfg.locale = Some(trimmed.to_string());
+                }
+            }
+        }
+
         if let Some(wp_node) = doc.get("wallpaper") {
             if let Some(val) = wp_node.entries().first().and_then(|e| e.value().as_string()) {
                 let trimmed = val.trim();
@@ -517,6 +546,16 @@ impl VexelConfig {
                         cfg.focus_follows_mouse = b;
                     }
                 }
+                if let Some(loc_node) = children.get("locale") {
+                    if let Some(val) = loc_node.entries().first().and_then(|e| e.value().as_string()) {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                            cfg.locale = None;
+                        } else {
+                            cfg.locale = Some(trimmed.to_string());
+                        }
+                    }
+                }
             }
         }
 
@@ -570,6 +609,9 @@ impl VexelConfig {
         if let Some(input_node) = doc.get("input") {
             if let Some(children) = input_node.children() {
                 if let Some(kb) = children.get("keyboard").and_then(|n| n.children()) {
+                    if let Some(v) = kb.get("model").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()) {
+                        cfg.input.keyboard.model = v.trim().to_string();
+                    }
                     if let Some(v) = kb.get("layout").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()) {
                         let trimmed = v.trim();
                         if !trimmed.is_empty() {
@@ -698,6 +740,12 @@ impl VexelConfig {
         out.push_str("// VEXEL DE — Benutzer-Konfiguration (~/.config/vexel/vexel.kdl)\n");
         out.push_str("// Generiert / bearbeitet via vexel-settings. Live-Reload mit Super+Shift+R.\n\n");
         out.push_str(&format!("theme \"{}\"\n", escape_kdl_str(&self.theme)));
+        if let Some(ref loc) = self.locale {
+            let trimmed = loc.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                out.push_str(&format!("locale \"{}\"\n", escape_kdl_str(trimmed)));
+            }
+        }
         if let Some(ref wp) = self.wallpaper {
             if !wp.trim().is_empty() {
                 out.push_str(&format!("wallpaper \"{}\"\n", escape_kdl_str(wp.trim())));
@@ -777,13 +825,10 @@ impl VexelConfig {
             let kb = &self.input.keyboard;
             if kb != &KeyboardConfig::default() {
                 out.push_str("    keyboard {\n");
+                out.push_str(&format!("        model \"{}\"\n", escape_kdl_str(&kb.model)));
                 out.push_str(&format!("        layout \"{}\"\n", escape_kdl_str(&kb.layout)));
-                if !kb.variant.is_empty() {
-                    out.push_str(&format!("        variant \"{}\"\n", escape_kdl_str(&kb.variant)));
-                }
-                if !kb.options.is_empty() {
-                    out.push_str(&format!("        options \"{}\"\n", escape_kdl_str(&kb.options)));
-                }
+                out.push_str(&format!("        variant \"{}\"\n", escape_kdl_str(&kb.variant)));
+                out.push_str(&format!("        options \"{}\"\n", escape_kdl_str(&kb.options)));
                 out.push_str(&format!("        repeat-delay {}\n", kb.repeat_delay.clamp(100, 1000)));
                 out.push_str(&format!("        repeat-rate {}\n", kb.repeat_rate.clamp(5, 100)));
                 out.push_str("    }\n");
@@ -993,7 +1038,24 @@ mod tests {
         let cfg = VexelConfig::from_file(&path).expect("failed to parse config/vexel.kdl");
         assert_eq!(cfg.theme, "slate-carbon");
         assert_eq!(cfg.ui_scale, Some(1.25));
+        assert_eq!(cfg.input.keyboard.model, "pc105");
+        assert_eq!(cfg.input.keyboard.layout, "us");
+        assert_eq!(cfg.input.keyboard.variant, "altgr-intl");
+        assert_eq!(cfg.input.keyboard.options, "caps:escape,terminate:ctrl_alt_bksp");
         assert!(cfg.keybinds.len() >= 8);
+    }
+
+    #[test]
+    fn kdl_roundtrips_cleared_keyboard_variant_and_options() {
+        let mut cfg = VexelConfig::default();
+        cfg.input.keyboard.layout = "de".into();
+        cfg.input.keyboard.variant.clear();
+        cfg.input.keyboard.options.clear();
+        let kdl = cfg.to_kdl_string();
+        let parsed = VexelConfig::from_kdl_str(&kdl).expect("re-parse must succeed");
+        assert_eq!(parsed.input.keyboard.layout, "de");
+        assert_eq!(parsed.input.keyboard.variant, "");
+        assert_eq!(parsed.input.keyboard.options, "");
     }
 
     #[test]
@@ -1032,6 +1094,7 @@ mod tests {
         cfg.input.pointer.natural_scroll = true;
         cfg.input.pointer.accel_speed = 0.35;
         cfg.input.pointer.flat_accel = true;
+        cfg.locale = Some("de".into());
         cfg.night_light_enabled = true;
         cfg.night_light_temp_k = 3600;
         cfg.vrr = VrrMode::OnDemand;
@@ -1039,6 +1102,7 @@ mod tests {
         let kdl = cfg.to_kdl_string();
         let parsed = VexelConfig::from_kdl_str(&kdl).expect("serialized KDL must re-parse");
         assert_eq!(parsed.theme, "frosted-fluent");
+        assert_eq!(parsed.locale.as_deref(), Some("de"));
         assert!((parsed.ui_scale.unwrap() - 1.5).abs() < 0.01);
         assert!((parsed.output_scales["HDMIA-1"] - 1.75).abs() < 0.01);
         assert!((parsed.output_scales["DisplayPort-1"] - 1.0).abs() < 0.01);

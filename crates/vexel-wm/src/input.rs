@@ -124,8 +124,18 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
         state.modifiers_logo = modifiers.logo;
         state.modifiers_alt = modifiers.alt;
 
+        let raw_sym = handle.modified_sym().raw();
+        if key_state == KeyState::Pressed
+            && (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw_sym)
+        {
+            let vt = (raw_sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32;
+            info!(vt, "queued VT switch via Ctrl+Alt+F{}", vt);
+            state.pending_vt_switch = Some(vt);
+            return FilterResult::Intercept(());
+        }
+
         if !state.is_screen_locked() {
-            let sym = handle.modified_sym().raw();
+            let sym = raw_sym;
             let is_super_key = sym == keysyms::KEY_Super_L || sym == keysyms::KEY_Super_R;
 
             if key_state == KeyState::Pressed {
@@ -485,6 +495,7 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                 {
                     if let Some(toplevel) = window.toplevel() {
                         toplevel.send_close();
+                        let _ = state.display_handle.flush_clients();
                     }
                 }
                 (TitlebarBtn::Maximize, Some(HitResult::MaximizeButton(window)))

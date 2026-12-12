@@ -12,6 +12,7 @@ smithay-client-toolkit = { version = "0.19", default-features = false, features 
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+vexel-i18n.workspace = true
 vexel-protocol.workspace = true
 vexel-ui.workspace = true
 vte = "0.15"

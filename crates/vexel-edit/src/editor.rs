@@ -149,7 +149,7 @@ impl EditorBuffer {
             self.path = Some(p);
         }
         let Some(path) = self.path.clone() else {
-            return Err("Kein Dateiname — nutze :w <pfad>".into());
+            return Err(vexel_i18n::t("edit.err_no_filename"));
         };
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -159,14 +159,20 @@ impl EditorBuffer {
         let mut content = self.lines.join("\n");
         content.push('\n');
         let tmp = path.with_extension("vexel-edit.tmp");
-        fs::write(&tmp, content.as_bytes()).map_err(|e| format!("Schreibfehler: {e}"))?;
-        fs::rename(&tmp, &path).map_err(|e| format!("Rename-Fehler: {e}"))?;
+        fs::write(&tmp, content.as_bytes()).map_err(|e| {
+            vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())])
+        })?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            vexel_i18n::tf("edit.err_rename", &[("error", &e.to_string())])
+        })?;
         self.modified = false;
         self.refresh_git_diff();
-        Ok(format!(
-            "\"{}\" {} Zeilen geschrieben",
-            path.display(),
-            self.lines.len()
+        Ok(vexel_i18n::tf(
+            "edit.written_lines",
+            &[
+                ("path", &path.display().to_string()),
+                ("lines", &self.lines.len().to_string()),
+            ],
         ))
     }
 

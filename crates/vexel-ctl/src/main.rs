@@ -25,6 +25,11 @@ enum Command {
         #[command(subcommand)]
         action: ThemeAction,
     },
+    /// Manage UI language and locale (i18n / l10n)
+    Locale {
+        #[command(subcommand)]
+        action: LocaleAction,
+    },
     /// Manage UI scaling
     Ui {
         #[command(subcommand)]
@@ -62,6 +67,29 @@ enum Command {
     },
     /// Toggle the Quick Settings & Notification Center flyout
     QuickSettings,
+    /// Manage the live vexel-shell process (instant UI hot-reload!)
+    Shell {
+        #[command(subcommand)]
+        action: ShellAction,
+    },
+    /// Point running vexel-wm at a Cargo target directory (e.g. ./target/debug) for instant live app reloads
+    DevBin {
+        /// Directory containing freshly built `vexel-*` binaries (omit with --clear to reset)
+        dir: Option<String>,
+        /// Clear the dev binary override and return to system binaries
+        #[arg(long, default_value_t = false)]
+        clear: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ShellAction {
+    /// Hot-restart vexel-shell without closing any open windows
+    Restart {
+        /// Optional explicit path to a freshly built vexel-shell binary
+        #[arg(long)]
+        bin: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -76,6 +104,16 @@ enum ThemeAction {
         #[arg(long, default_value_t = false)]
         host: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum LocaleAction {
+    /// Print active and configured locale as JSON
+    Get,
+    /// Switch active locale live ("auto", "en", "de", or custom locale code)
+    Set { locale: String },
+    /// List all available locales (built-in and external TOML catalogs)
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -227,6 +265,22 @@ fn main() {
             }
             return;
         }
+        Command::Locale {
+            action: LocaleAction::List,
+        } => {
+            vexel_i18n::init();
+            let locales = vexel_i18n::available_locales();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "configured": vexel_i18n::configured_locale(),
+                    "active": vexel_i18n::current_locale(),
+                    "available": locales,
+                }))
+                .unwrap()
+            );
+            return;
+        }
         Command::Theme {
             action: ThemeAction::Sync { host },
         } => {
@@ -275,6 +329,11 @@ fn main() {
             ThemeAction::Set { name } => IpcMethod::SetTheme { name },
             ThemeAction::Sync { .. } => unreachable!(),
         },
+        Command::Locale { action } => match action {
+            LocaleAction::Get => IpcMethod::GetLocale,
+            LocaleAction::Set { locale } => IpcMethod::SetLocale { locale },
+            LocaleAction::List => unreachable!(),
+        },
         Command::Ui {
             action: UiAction::Scale { factor },
         } => IpcMethod::SetScale { scale: factor },
@@ -312,6 +371,12 @@ fn main() {
             },
         },
         Command::Vrr { mode } => IpcMethod::SetVrr { mode: mode.into() },
+        Command::Shell {
+            action: ShellAction::Restart { bin },
+        } => IpcMethod::RestartShell { bin },
+        Command::DevBin { dir, clear } => IpcMethod::SetDevBinDir {
+            dir: if clear { None } else { dir },
+        },
         Command::Notify { .. } | Command::QuickSettings => unreachable!(),
     };
 

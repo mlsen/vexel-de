@@ -3,8 +3,21 @@
 
 theme "slate-carbon"
 
+// Sprache / Locale ("auto" = System-Umgebung LC_ALL/LC_MESSAGES/LANG, oder "de", "en", ...):
+// locale "auto"
+
 ui {
     scale 1.25
+}
+
+// Tastaturlayout (exakt wie Mint: US AltGr-Intl + Caps Lock als Escape)
+input {
+    keyboard {
+        model "pc105"
+        layout "us"
+        variant "altgr-intl"
+        options "caps:escape,terminate:ctrl_alt_bksp"
+    }
 }
 
 // Optionales eigenes Bild-Wallpaper (PNG/JPG/WebP; leer = prozedurales Theme-Wallpaper):

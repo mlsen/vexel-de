@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use vexel_protocol::{Appearance, DesktopStateInfo, Theme, WindowInfo};
 use vexel_ui::{Canvas, Color, IconPixmap, TextAlign, TextEngine, TextStyle};
 
+use crate::system::BatteryStatus;
 use crate::tray::TrayItem;
 
 #[derive(Debug, Clone)]
@@ -63,6 +64,7 @@ pub struct TaskbarState {
     pub volume_pct: u8,
     pub muted: bool,
     pub net_online: bool,
+    pub battery: Option<BatteryStatus>,
     pub dnd: bool,
     pub notification_count: usize,
     pub kb_layout_short: String,
@@ -96,9 +98,10 @@ impl TaskbarState {
             volume_pct: 65,
             muted: false,
             net_online: true,
+            battery: None,
             dnd: false,
             notification_count: 0,
-            kb_layout_short: "DE".to_string(),
+            kb_layout_short: "US".to_string(),
             show_telemetry,
             hit_zones: Vec::new(),
             render_scale: 2.0,
@@ -296,24 +299,43 @@ impl TaskbarState {
         );
         self.hit_zones.push((kb_rect, TaskbarHit::LayoutBtn));
 
-        // Quick Settings Cluster Pill (Audio · Network · DND / Notification Badge)
+        // Quick Settings Cluster Pill (Audio · Network · [Battery] · [DND] / Notification Badge)
         let vol_lbl = if self.muted {
             "MUTE".to_string()
         } else {
             format!("VOL {}%", self.volume_pct)
         };
         let net_lbl = if self.net_online { "NET" } else { "OFF" };
-        let qs_txt = if self.dnd {
-            format!("{vol_lbl}  ·  {net_lbl}  ·  DND")
-        } else {
-            format!("{vol_lbl}  ·  {net_lbl}")
-        };
+        let mut qs_parts = vec![vol_lbl, net_lbl.to_string()];
+        let mut low_battery = false;
+        if let Some(ref bat) = self.battery {
+            let tag = if bat.charging {
+                format!("CHG {}%", bat.percent)
+            } else {
+                format!("BAT {}%", bat.percent)
+            };
+            if !bat.charging && bat.percent <= 20 {
+                low_battery = true;
+            }
+            qs_parts.push(tag);
+        }
+        if self.dnd {
+            qs_parts.push("DND".to_string());
+        }
+        let qs_txt = qs_parts.join("  ·  ");
+        let err_col = Color::from_hex_or(&self.theme.colors.err, Color::rgba(229, 91, 105, 255));
         let qs_style = TextStyle {
             font_family: Some(&mono_font),
             monospace: true,
             size: (small_size * 0.94).max(9.5),
-            bold: self.quick_settings_open,
-            color: if self.quick_settings_open { accent } else { text_pri },
+            bold: self.quick_settings_open || low_battery,
+            color: if self.quick_settings_open {
+                accent
+            } else if low_battery {
+                err_col
+            } else {
+                text_pri
+            },
             align: TextAlign::Left,
         };
         let badge_extra = if self.notification_count > 0 {
@@ -596,9 +618,10 @@ impl TaskbarState {
         canvas.fill_rect(gx + g_cell + g_gap, gy + g_cell + g_gap, g_cell, g_cell, accent);
 
         let start_lbl_x = (gx + g_total + 7.0 * s).round() as i32;
+        let start_lbl = vexel_i18n::t("shell.start");
         text.draw_text(
             canvas,
-            "Start",
+            &start_lbl,
             start_lbl_x,
             start_rect.y,
             start_rect.x + start_rect.w - start_lbl_x - 4,
@@ -690,9 +713,10 @@ impl TaskbarState {
                     align: TextAlign::Center,
                 },
             );
+            let search_lbl = vexel_i18n::t("shell.search_placeholder");
             text.draw_text(
                 canvas,
-                "Suchen...",
+                &search_lbl,
                 search_rect.x + (8.0 * s).round() as i32,
                 search_rect.y,
                 (kbd_x - search_rect.x - (10.0 * s).round() as i32).max(24),
@@ -1018,12 +1042,13 @@ impl TaskbarState {
                 // Window title label
                 let lbl_x = bx + badge_s + (6.0 * s).round() as i32;
                 let lbl_w = (rect.x + rect.w - lbl_x - (7.0 * s).round() as i32).max(0);
+                let fallback_win = vexel_i18n::t("shell.window_fallback");
                 let label = if !win.title.is_empty() {
                     win.title.as_str()
                 } else if !win.app_id.is_empty() {
                     win.app_id.as_str()
                 } else {
-                    "Window"
+                    fallback_win.as_str()
                 };
                 let lbl_col = if win.focused && !win.minimized {
                     text_pri

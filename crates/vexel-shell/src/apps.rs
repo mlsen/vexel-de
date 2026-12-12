@@ -38,72 +38,80 @@ pub fn find_app_for_id<'a>(apps: &'a [DesktopApp], needle: &str) -> Option<&'a D
 pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     let mut apps = vec![
         DesktopApp {
-            name: "VEXEL Terminal".to_string(),
-            comment: "Natives Rust-Terminal (Tabs, TrueColor, Scrollback)".to_string(),
+            name: vexel_i18n::t("shell.apps.term_name"),
+            comment: vexel_i18n::t("shell.apps.term_comment"),
             exec: "vexel-term".to_string(),
             badge: ">_".to_string(),
             icon: "utilities-terminal".to_string(),
             desktop_id: "vexel-term".to_string(),
         },
         DesktopApp {
-            name: "VEXEL Files".to_string(),
-            comment: "Nativer High-Performance Dateimanager (Tabs, Dual-Pane)".to_string(),
+            name: vexel_i18n::t("shell.apps.files_name"),
+            comment: vexel_i18n::t("shell.apps.files_comment"),
             exec: "vexel-files".to_string(),
             badge: "FS".to_string(),
             icon: "system-file-manager".to_string(),
             desktop_id: "vexel-files".to_string(),
         },
         DesktopApp {
-            name: "VEXEL View".to_string(),
-            comment: "Schneller Bildbetrachter & Editor (Zoom, Drehen, Spiegeln)".to_string(),
+            name: vexel_i18n::t("shell.apps.view_name"),
+            comment: vexel_i18n::t("shell.apps.view_comment"),
             exec: "vexel-view".to_string(),
             badge: "IM".to_string(),
             icon: "image-x-generic".to_string(),
             desktop_id: "vexel-view".to_string(),
         },
         DesktopApp {
-            name: "VEXEL Task Manager".to_string(),
-            comment: "Prozesse, Live CPU/RAM-Graphen & VEXEL PSS-Telemetrie".to_string(),
+            name: vexel_i18n::t("shell.apps.taskmgr_name"),
+            comment: vexel_i18n::t("shell.apps.taskmgr_comment"),
             exec: "vexel-taskmgr".to_string(),
             badge: "TM".to_string(),
             icon: "utilities-system-monitor".to_string(),
             desktop_id: "vexel-taskmgr".to_string(),
         },
         DesktopApp {
-            name: "VEXEL Einstellungen".to_string(),
-            comment: "Themes, Bildschirme, Tastenkürzel, Audio & System".to_string(),
+            name: vexel_i18n::t("shell.apps.settings_name"),
+            comment: vexel_i18n::t("shell.apps.settings_comment"),
             exec: "vexel-settings".to_string(),
             badge: "ST".to_string(),
             icon: "preferences-system".to_string(),
             desktop_id: "vexel-settings".to_string(),
         },
         DesktopApp {
-            name: "VEXEL Snipping Tool".to_string(),
-            comment: "Screenshots & Annotationen (Super+Shift+S / Print)".to_string(),
+            name: vexel_i18n::t("shell.apps.shot_name"),
+            comment: vexel_i18n::t("shell.apps.shot_comment"),
             exec: "vexel-shot".to_string(),
             badge: "SS".to_string(),
             icon: "applets-screenshooter".to_string(),
             desktop_id: "vexel-shot".to_string(),
         },
         DesktopApp {
-            name: "VEXEL Clipboard".to_string(),
-            comment: "Zwischenablage-Verlauf & Pins (Super+V)".to_string(),
+            name: vexel_i18n::t("shell.apps.clip_name"),
+            comment: vexel_i18n::t("shell.apps.clip_comment"),
             exec: "vexel-clip".to_string(),
             badge: "CB".to_string(),
             icon: "edit-paste".to_string(),
             desktop_id: "vexel-clip".to_string(),
         },
         DesktopApp {
-            name: "VEXEL Edit (Vim)".to_string(),
-            comment: "Schneller Code-Editor mit Vim-Modus & Syntax-Highlighting".to_string(),
+            name: vexel_i18n::t("shell.apps.edit_name"),
+            comment: vexel_i18n::t("shell.apps.edit_comment"),
             exec: "vexel-edit".to_string(),
             badge: "ED".to_string(),
             icon: "accessories-text-editor".to_string(),
             desktop_id: "vexel-edit".to_string(),
         },
         DesktopApp {
-            name: "Terminal (foot)".to_string(),
-            comment: "Fallback Wayland Terminal".to_string(),
+            name: vexel_i18n::t("shell.apps.store_name"),
+            comment: vexel_i18n::t("shell.apps.store_comment"),
+            exec: "vexel-store".to_string(),
+            badge: "ST".to_string(),
+            icon: "system-software-install".to_string(),
+            desktop_id: "vexel-store".to_string(),
+        },
+        DesktopApp {
+            name: vexel_i18n::t("shell.apps.foot_name"),
+            comment: vexel_i18n::t("shell.apps.foot_comment"),
             exec: "foot -f monospace:size=11".to_string(),
             badge: "FT".to_string(),
             icon: "foot".to_string(),
@@ -112,15 +120,10 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     ];
 
     let mut seen_names: HashSet<String> = HashSet::new();
-    seen_names.insert("vexel terminal".to_string());
-    seen_names.insert("vexel files".to_string());
-    seen_names.insert("vexel view".to_string());
-    seen_names.insert("vexel task manager".to_string());
-    seen_names.insert("vexel einstellungen".to_string());
-    seen_names.insert("vexel snipping tool".to_string());
-    seen_names.insert("vexel clipboard".to_string());
-    seen_names.insert("vexel edit (vim)".to_string());
-    seen_names.insert("terminal (foot)".to_string());
+    for a in &apps {
+        seen_names.insert(a.name.to_ascii_lowercase());
+        seen_names.insert(a.desktop_id.to_ascii_lowercase());
+    }
 
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(home) = env::var("HOME") {
@@ -148,8 +151,11 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
                 continue;
             }
             if let Some(app) = parse_desktop_file(&path) {
-                let key = app.name.to_ascii_lowercase();
-                if seen_names.insert(key) {
+                let name_key = app.name.to_ascii_lowercase();
+                let id_key = app.desktop_id.to_ascii_lowercase();
+                if !seen_names.contains(&name_key) && !seen_names.contains(&id_key) {
+                    seen_names.insert(name_key);
+                    seen_names.insert(id_key);
                     apps.push(app);
                 }
             }
@@ -157,8 +163,8 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     }
 
     // Keep pinned VEXEL core apps first, sort remaining alphabetically
-    if apps.len() > 9 {
-        apps[9..].sort_by_key(|a| a.name.to_ascii_lowercase());
+    if apps.len() > 10 {
+        apps[10..].sort_by_key(|a| a.name.to_ascii_lowercase());
     }
     apps
 }
@@ -166,8 +172,7 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
 fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
     let content = fs::read_to_string(path).ok()?;
     let mut in_entry = false;
-    let mut name: Option<String> = None;
-    let mut comment: Option<String> = None;
+    let mut localized_fields: Vec<(String, String)> = Vec::new();
     let mut exec: Option<String> = None;
     let mut icon: Option<String> = None;
     let mut is_app = false;
@@ -189,14 +194,17 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        match k.trim() {
-            "Type" => is_app = v.trim() == "Application",
-            "Name" if name.is_none() => name = Some(v.trim().to_string()),
-            "Comment" if comment.is_none() => comment = Some(v.trim().to_string()),
-            "Exec" if exec.is_none() => exec = Some(clean_exec(v.trim())),
-            "Icon" if icon.is_none() => icon = Some(v.trim().to_string()),
-            "NoDisplay" | "Hidden" if v.trim().eq_ignore_ascii_case("true") => hidden = true,
-            "Terminal" if v.trim().eq_ignore_ascii_case("true") => terminal = true,
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "Type" => is_app = val == "Application",
+            "Exec" if exec.is_none() => exec = Some(clean_exec(val)),
+            "Icon" if icon.is_none() => icon = Some(val.to_string()),
+            "NoDisplay" | "Hidden" if val.eq_ignore_ascii_case("true") => hidden = true,
+            "Terminal" if val.eq_ignore_ascii_case("true") => terminal = true,
+            k if k == "Name" || k.starts_with("Name[") || k == "Comment" || k.starts_with("Comment[") => {
+                localized_fields.push((k.to_string(), val.to_string()));
+            }
             _ => {}
         }
     }
@@ -204,7 +212,7 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
     if !is_app || hidden {
         return None;
     }
-    let name = name?;
+    let name = vexel_i18n::pick_desktop_localized(&localized_fields, "Name")?.to_string();
     let raw_exec = exec?;
     if raw_exec.is_empty() {
         return None;
@@ -217,7 +225,9 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
     };
 
     let badge = make_badge(&name);
-    let comment = comment.unwrap_or_else(|| "Anwendung starten".to_string());
+    let comment = vexel_i18n::pick_desktop_localized(&localized_fields, "Comment")
+        .map(str::to_string)
+        .unwrap_or_else(|| vexel_i18n::t("shell.launch_app_fallback"));
     let desktop_id = path
         .file_stem()
         .and_then(|s| s.to_str())

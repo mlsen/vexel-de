@@ -16,10 +16,17 @@ let
         }
       '';
 
+  localeLine =
+    if cfg.locale == "auto" then
+      ""
+    else
+      ''locale "${cfg.locale}"
+'';
+
   generatedKdl = ''
     // Managed by VEXEL DE Home-Manager module
     theme "${cfg.theme}"
-
+    ${localeLine}
     ui {
         scale ${toString cfg.scale}
     }
@@ -50,6 +57,13 @@ in
       ];
       default = "slate-carbon";
       description = "Active VEXEL DE theme.";
+    };
+
+    locale = lib.mkOption {
+      type = lib.types.str;
+      default = "auto";
+      example = "de";
+      description = "UI locale (\"auto\", \"en\", \"de\", or custom locale code).";
     };
 
     scale = lib.mkOption {

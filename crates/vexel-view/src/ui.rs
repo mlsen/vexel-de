@@ -211,7 +211,7 @@ impl ViewRenderer {
                         },
                     );
                 } else {
-                    let hint = "Zuschneiden aktiv: Bereich mit Maus aufziehen · Enter anwenden · Esc abbrechen";
+                    let hint = vexel_i18n::t("view.crop_hint");
                     let bw = (480.0 * s).min(vp.w as f32 - 24.0);
                     let bh = 28.0 * s;
                     let bx = vp.x as f32 + (vp.w as f32 - bw) * 0.5;
@@ -220,7 +220,7 @@ impl ViewRenderer {
                     canvas.stroke_rounded_rect(bx, by, bw, bh, r_sm, 1.0, accent);
                     text.draw_text(
                         canvas,
-                        hint,
+                        &hint,
                         bx as i32,
                         by as i32,
                         bw as i32,
@@ -241,14 +241,14 @@ impl ViewRenderer {
             if show_info {
                 let mut rows: Vec<(String, String)> = vec![
                     (
-                        "Datei".into(),
+                        vexel_i18n::t("view.info_file"),
                         img.path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default(),
                     ),
                     (
-                        "Auflösung".into(),
+                        vexel_i18n::t("view.info_resolution"),
                         format!(
                             "{} × {} px ({:.2} MP)",
                             img.width,
@@ -257,11 +257,11 @@ impl ViewRenderer {
                         ),
                     ),
                     (
-                        "Seitenverh.".into(),
+                        vexel_i18n::t("view.info_aspect"),
                         format!("{:.2}:1", img.width as f64 / img.height.max(1) as f64),
                     ),
                     (
-                        "Format / Größe".into(),
+                        vexel_i18n::t("view.info_format_size"),
                         format!("{}  ·  {}", img.format_label, format_bytes(img.file_size)),
                     ),
                 ];
@@ -275,9 +275,10 @@ impl ViewRenderer {
                 let cy = vp.y as f32 + 12.0 * s;
                 canvas.fill_rounded_rect(cx, cy, card_w, card_h, 7.0 * s, bar_bg.with_alpha(232));
                 canvas.stroke_rounded_rect(cx, cy, card_w, card_h, 7.0 * s, 1.0, border);
+                let info_title = vexel_i18n::t("view.info_title");
                 text.draw_text(
                     canvas,
-                    "Bild- & EXIF-Informationen",
+                    &info_title,
                     (cx + 12.0 * s) as i32,
                     (cy + 8.0 * s) as i32,
                     (card_w - 24.0 * s) as i32,
@@ -331,15 +332,15 @@ impl ViewRenderer {
             }
         } else {
             let msg = if let Some(err) = error_msg {
-                err
+                err.to_string()
             } else if loading {
-                "Lade Bild…"
+                vexel_i18n::t("view.loading")
             } else {
-                "Kein Bild im Ordner gefunden — öffne ein Bild über VEXEL Files oder `vexel-view <pfad>`"
+                vexel_i18n::t("view.empty_folder")
             };
             text.draw_text(
                 canvas,
-                msg,
+                &msg,
                 (24.0 * s).round() as i32,
                 vp.y + vp.h / 2 - (18.0 * s).round() as i32,
                 (vp.w - (48.0 * s).round() as i32).max(100),
@@ -487,18 +488,29 @@ impl ViewRenderer {
         };
 
         let has_img = current_img.is_some();
-        push_btn(&mut rx, "Kopie", ViewHit::SaveCopy, false, false, has_img);
-        push_btn(&mut rx, "Speichern", ViewHit::Save, false, modified, has_img);
+        let copy_lbl = vexel_i18n::t("view.btn_copy");
+        let save_lbl = vexel_i18n::t("view.btn_save");
+        let reset_lbl = vexel_i18n::t("view.btn_reset");
+        let fit_lbl = vexel_i18n::t("view.btn_fit");
+        let slide_lbl = if slideshow {
+            vexel_i18n::t("view.btn_slideshow_on")
+        } else {
+            vexel_i18n::t("view.btn_slideshow_off")
+        };
+        let info_lbl = vexel_i18n::t("view.btn_info");
+        let crop_lbl = vexel_i18n::t("view.btn_crop");
+        push_btn(&mut rx, &copy_lbl, ViewHit::SaveCopy, false, false, has_img);
+        push_btn(&mut rx, &save_lbl, ViewHit::Save, false, modified, has_img);
         if modified {
-            push_btn(&mut rx, "Reset", ViewHit::ResetEdits, true, false, has_img);
+            push_btn(&mut rx, &reset_lbl, ViewHit::ResetEdits, true, false, has_img);
         }
         rx -= (4.0 * s).round() as i32;
         push_btn(&mut rx, "1:1", ViewHit::Zoom100, false, false, has_img);
-        push_btn(&mut rx, "Fit", ViewHit::Fit, false, false, has_img);
+        push_btn(&mut rx, &fit_lbl, ViewHit::Fit, false, false, has_img);
         rx -= (4.0 * s).round() as i32;
-        push_btn(&mut rx, if slideshow { "Dia ●" } else { "Dia" }, ViewHit::ToggleSlideshow, slideshow, false, total > 1);
-        push_btn(&mut rx, "Info", ViewHit::ToggleInfo, show_info, false, has_img);
-        push_btn(&mut rx, "Crop", ViewHit::ToggleCrop, crop_mode, false, has_img);
+        push_btn(&mut rx, &slide_lbl, ViewHit::ToggleSlideshow, slideshow, false, total > 1);
+        push_btn(&mut rx, &info_lbl, ViewHit::ToggleInfo, show_info, false, has_img);
+        push_btn(&mut rx, &crop_lbl, ViewHit::ToggleCrop, crop_mode, false, has_img);
         rx -= (4.0 * s).round() as i32;
         push_btn(&mut rx, "⇅", ViewHit::FlipV, false, false, has_img);
         push_btn(&mut rx, "⇄", ViewHit::FlipH, false, false, has_img);
@@ -514,7 +526,7 @@ impl ViewRenderer {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let title_str = if modified {
-                format!("{fname}  ● geändert")
+                vexel_i18n::tf("view.modified_suffix", &[("name", &fname)])
             } else {
                 fname
             };

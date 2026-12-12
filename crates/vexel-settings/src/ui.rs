@@ -45,17 +45,17 @@ impl NewActionKind {
         Self::Reload,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Spawn => "App starten",
-            Self::ToggleLauncher => "Quick Launcher",
-            Self::ToggleStartMenu => "Startmenü",
-            Self::ToggleMaximize => "Maximieren",
-            Self::CloseFocused => "Fenster schließen",
-            Self::SnapLeft => "Snap Links",
-            Self::SnapRight => "Snap Rechts",
-            Self::SwitchKeyboardLayout => "Layout wechseln",
-            Self::Reload => "Config Reload",
+            Self::Spawn => vexel_i18n::t("settings.keybinds.kind_spawn"),
+            Self::ToggleLauncher => vexel_i18n::t("settings.keybinds.kind_launcher"),
+            Self::ToggleStartMenu => vexel_i18n::t("settings.keybinds.kind_start"),
+            Self::ToggleMaximize => vexel_i18n::t("settings.keybinds.kind_maximize"),
+            Self::CloseFocused => vexel_i18n::t("settings.keybinds.kind_close"),
+            Self::SnapLeft => vexel_i18n::t("settings.keybinds.kind_snap_left"),
+            Self::SnapRight => vexel_i18n::t("settings.keybinds.kind_snap_right"),
+            Self::SwitchKeyboardLayout => vexel_i18n::t("settings.keybinds.kind_layout"),
+            Self::Reload => vexel_i18n::t("settings.keybinds.kind_reload"),
         }
     }
 
@@ -83,7 +83,8 @@ pub enum SettingsHit {
     SetNightLightTemp(u32),
     SetVrrMode(VrrMode),
     // Input (XKB & libinput)
-    SetKbLayout(&'static str),
+    SetKbLayout(&'static str, &'static str),
+    ToggleCapsEscape,
     StepRepeatDelay(i32),
     StepRepeatRate(i32),
     ToggleTapToClick,
@@ -108,7 +109,8 @@ pub enum SettingsHit {
     ToggleWifi,
     RefreshAudioNet,
     OpenTaskMgr,
-    // System
+    // System & Language
+    SetLocale(String),
     SetIdleLock(u64), // 0 = off, else seconds
     ReloadWm,
     ResetDefaults,
@@ -249,9 +251,10 @@ impl SettingsRenderer {
                 ..Default::default()
             },
         );
+        let subtitle_lbl = vexel_i18n::t("settings.subtitle");
         text.draw_text(
             canvas,
-            "Systemeinstellungen",
+            &subtitle_lbl,
             (16.0 * s) as i32,
             (36.0 * s) as i32,
             (sb_w - 32.0 * s) as i32,
@@ -266,13 +269,13 @@ impl SettingsRenderer {
         );
 
         let nav_items = [
-            (SettingsPage::Appearance, "TH", "Erscheinungsbild"),
-            (SettingsPage::Displays, "DP", "Bildschirme"),
-            (SettingsPage::Input, "IN", "Eingabe & Maus"),
-            (SettingsPage::Desktop, "WM", "Fenster & Desktops"),
-            (SettingsPage::Keybinds, "KB", "Tastenkürzel"),
-            (SettingsPage::AudioNet, "AN", "Audio & Netzwerk"),
-            (SettingsPage::System, "SY", "System & Über"),
+            (SettingsPage::Appearance, "TH", vexel_i18n::t("settings.nav_appearance")),
+            (SettingsPage::Displays, "DP", vexel_i18n::t("settings.nav_displays")),
+            (SettingsPage::Input, "IN", vexel_i18n::t("settings.nav_input")),
+            (SettingsPage::Desktop, "WM", vexel_i18n::t("settings.nav_desktop")),
+            (SettingsPage::Keybinds, "KB", vexel_i18n::t("settings.nav_keybinds")),
+            (SettingsPage::AudioNet, "AN", vexel_i18n::t("settings.nav_audionet")),
+            (SettingsPage::System, "SY", vexel_i18n::t("settings.nav_system")),
         ];
 
         let mut ny = 68.0 * s;
@@ -336,7 +339,7 @@ impl SettingsRenderer {
 
             text.draw_text(
                 canvas,
-                label,
+                &label,
                 (bx + bw + 10.0 * s) as i32,
                 ny as i32,
                 (nw - bw - 24.0 * s) as i32,
@@ -383,10 +386,12 @@ impl SettingsRenderer {
             );
             text.draw_text(
                 canvas,
-                &format!(
-                    "Scale {:.0}% · {} Fenster",
-                    stats.ui_scale * 100.0,
-                    stats.window_count
+                &vexel_i18n::tf(
+                    "settings.sidebar_scale_windows",
+                    &[
+                        ("scale", &format!("{:.0}", stats.ui_scale * 100.0)),
+                        ("count", &stats.window_count.to_string()),
+                    ],
                 ),
                 (18.0 * s) as i32,
                 (info_y + 21.0 * s) as i32,
@@ -473,13 +478,14 @@ impl SettingsRenderer {
             1.0,
             if st.unsaved { c_accent } else { c_border },
         );
+        let save_lbl = if st.unsaved {
+            vexel_i18n::t("settings.save_unsaved")
+        } else {
+            vexel_i18n::t("settings.save_saved")
+        };
         text.draw_text(
             canvas,
-            if st.unsaved {
-                "Speichern & Anwenden *"
-            } else {
-                "Speichern (Ctrl+S)"
-            },
+            &save_lbl,
             save_x as i32,
             save_y as i32,
             save_w as i32,
@@ -515,12 +521,15 @@ impl SettingsRenderer {
         let foot_txt = if !st.status_msg.is_empty() {
             st.status_msg.to_string()
         } else if st.unsaved {
-            format!(
-                "Ungespeicherte Änderungen  ·  {}",
-                st.config_path.display()
+            vexel_i18n::tf(
+                "settings.footer_unsaved",
+                &[("path", &st.config_path.display().to_string())],
             )
         } else {
-            format!("Gespeichert  ·  {}", st.config_path.display())
+            vexel_i18n::tf(
+                "settings.footer_saved",
+                &[("path", &st.config_path.display().to_string())],
+            )
         };
         text.draw_text(
             canvas,
@@ -567,9 +576,10 @@ impl SettingsRenderer {
         let ui_font = Some(st.theme.typography.ui_font.as_str());
         let mono_font = Some(st.theme.typography.mono_font.as_str());
 
+        let app_title = vexel_i18n::t("settings.appearance.title");
         text.draw_text(
             canvas,
-            "Erscheinungsbild & Themes",
+            &app_title,
             x as i32,
             y as i32,
             w as i32,
@@ -583,9 +593,10 @@ impl SettingsRenderer {
                 ..Default::default()
             },
         );
+        let app_sub = vexel_i18n::t("settings.appearance.subtitle");
         text.draw_text(
             canvas,
-            "Klicke ein Theme an — es wird sofort live auf Compositor, Taskbar und alle VEXEL-Apps angewendet.",
+            &app_sub,
             x as i32,
             (y + 26.0 * s) as i32,
             w as i32,
@@ -713,9 +724,10 @@ impl SettingsRenderer {
                     ..Default::default()
                 },
             );
+            let sub_txt = vexel_i18n::t(choice.subtitle_key);
             text.draw_text(
                 canvas,
-                choice.subtitle,
+                &sub_txt,
                 (cx + 8.0 * s) as i32,
                 (cy + 94.0 * s) as i32,
                 (card_w - 16.0 * s) as i32,
@@ -742,7 +754,10 @@ impl SettingsRenderer {
         let cur_scale = st.config.ui_scale.unwrap_or(st.theme.typography.ui_scale);
         text.draw_text(
             canvas,
-            &format!("Globale UI-Skalierung ({:.0}%)", cur_scale * 100.0),
+            &vexel_i18n::tf(
+                "settings.appearance.global_scale",
+                &[("pct", &format!("{:.0}", cur_scale * 100.0))],
+            ),
             (x + 14.0 * s) as i32,
             (scale_y + 12.0 * s) as i32,
             (w - 28.0 * s) as i32,
@@ -756,9 +771,10 @@ impl SettingsRenderer {
                 ..Default::default()
             },
         );
+        let scale_sub = vexel_i18n::t("settings.appearance.global_scale_sub");
         text.draw_text(
             canvas,
-            "Skaliert Taskbar, Titelleisten, Schriften und alle Wayland-Fenster live (auch per Super+7..0).",
+            &scale_sub,
             (x + 14.0 * s) as i32,
             (scale_y + 32.0 * s) as i32,
             (w - 28.0 * s) as i32,
@@ -856,15 +872,17 @@ impl SettingsRenderer {
         // Left: Custom Wallpaper
         canvas.fill_rounded_rect(x, sync_y, half_w, sync_h, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, sync_y, half_w, sync_h, 9.0 * s, 1.0, c_border);
+        let default_wp = vexel_i18n::t("settings.appearance.default_wallpaper");
         let wp_label = st
             .config
             .wallpaper
             .as_deref()
             .and_then(|p| Path::new(p).file_name().and_then(|f| f.to_str()))
-            .unwrap_or("Prozedurales Theme-Wallpaper");
+            .unwrap_or(&default_wp);
+        let wp_hdr = vexel_i18n::t("settings.appearance.custom_wallpaper");
         text.draw_text(
             canvas,
-            "Eigenes Wallpaper",
+            &wp_hdr,
             (x + 12.0 * s) as i32,
             (sync_y + 10.0 * s) as i32,
             (half_w - 24.0 * s) as i32,
@@ -895,6 +913,7 @@ impl SettingsRenderer {
             },
         );
         let pick_hit = SettingsHit::PickWallpaper;
+        let pick_lbl = vexel_i18n::t("settings.appearance.choose_image");
         self.draw_pill_btn(
             canvas,
             text,
@@ -903,7 +922,7 @@ impl SettingsRenderer {
             sync_y + 47.0 * s,
             106.0 * s,
             24.0 * s,
-            "Bild wählen",
+            &pick_lbl,
             false,
             st.hovered == Some(&pick_hit),
             c_accent.with_alpha(38),
@@ -915,6 +934,7 @@ impl SettingsRenderer {
             pick_hit,
         );
         let clr_hit = SettingsHit::ClearWallpaper;
+        let def_lbl = vexel_i18n::t("settings.appearance.default_btn");
         self.draw_pill_btn(
             canvas,
             text,
@@ -923,7 +943,7 @@ impl SettingsRenderer {
             sync_y + 47.0 * s,
             104.0 * s,
             24.0 * s,
-            "Standard",
+            &def_lbl,
             st.config.wallpaper.is_none(),
             st.hovered == Some(&clr_hit),
             c_surface,
@@ -939,9 +959,10 @@ impl SettingsRenderer {
         let rx = x + half_w + half_gap;
         canvas.fill_rounded_rect(rx, sync_y, half_w, sync_h, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(rx, sync_y, half_w, sync_h, 9.0 * s, 1.0, c_border);
+        let sync_title = vexel_i18n::t("settings.appearance.theme_sync_title");
         text.draw_text(
             canvas,
-            "GTK 3/4, Qt 5/6 & Portal Sync",
+            &sync_title,
             (rx + 12.0 * s) as i32,
             (sync_y + 10.0 * s) as i32,
             (half_w - 24.0 * s) as i32,
@@ -955,9 +976,10 @@ impl SettingsRenderer {
                 ..Default::default()
             },
         );
+        let sync_sub = vexel_i18n::t("settings.appearance.theme_sync_sub");
         text.draw_text(
             canvas,
-            "Schreibt Farb-Tokens nach ~/.config/vexel & gtk/qt.",
+            &sync_sub,
             (rx + 12.0 * s) as i32,
             (sync_y + 28.0 * s) as i32,
             (half_w - 24.0 * s) as i32,
@@ -971,6 +993,7 @@ impl SettingsRenderer {
             },
         );
         let hit = SettingsHit::RunThemeSync;
+        let sync_btn = vexel_i18n::t("settings.appearance.theme_sync_btn");
         self.draw_pill_btn(
             canvas,
             text,
@@ -979,7 +1002,7 @@ impl SettingsRenderer {
             sync_y + 47.0 * s,
             162.0 * s,
             24.0 * s,
-            "Theme-Sync ausführen",
+            &sync_btn,
             false,
             st.hovered == Some(&hit),
             c_ok.with_alpha(45),
@@ -1015,9 +1038,10 @@ impl SettingsRenderer {
         let ui_font = Some(st.theme.typography.ui_font.as_str());
         let mono_font = Some(st.theme.typography.mono_font.as_str());
 
+        let disp_title = vexel_i18n::t("settings.displays.title");
         text.draw_text(
             canvas,
-            "Bildschirme & Per-Monitor-Skalierung",
+            &disp_title,
             x as i32,
             y as i32,
             (w - 150.0 * s) as i32,
@@ -1033,6 +1057,7 @@ impl SettingsRenderer {
         );
 
         let ref_hit = SettingsHit::RefreshOutputs;
+        let ref_lbl = vexel_i18n::t("settings.displays.refresh");
         self.draw_pill_btn(
             canvas,
             text,
@@ -1041,7 +1066,7 @@ impl SettingsRenderer {
             y,
             134.0 * s,
             28.0 * s,
-            "Aktualisieren",
+            &ref_lbl,
             false,
             st.hovered == Some(&ref_hit),
             c_surface,
@@ -1060,9 +1085,10 @@ impl SettingsRenderer {
         canvas.stroke_rounded_rect(x, map_y, w, map_h, 9.0 * s, 1.0, c_border);
 
         if st.outputs.is_empty() {
+            let no_out = vexel_i18n::t("settings.displays.no_outputs");
             text.draw_text(
                 canvas,
-                "Keine aktiven Outputs vom Compositor gemeldet (vexel-wm läuft?).",
+                &no_out,
                 x as i32,
                 map_y as i32,
                 w as i32,
@@ -1177,7 +1203,7 @@ impl SettingsRenderer {
             let override_scale = st.config.output_scales.get(&out.name).copied();
             text.draw_text(
                 canvas,
-                &format!("Ausgewählter Monitor: {}", out.name),
+                &vexel_i18n::tf("settings.displays.selected_monitor", &[("name", &out.name)]),
                 (x + 14.0 * s) as i32,
                 (det_y + 12.0 * s) as i32,
                 (w - 28.0 * s) as i32,
@@ -1193,9 +1219,17 @@ impl SettingsRenderer {
             );
             text.draw_text(
                 canvas,
-                &format!(
-                    "Physisch: {}×{} @ {:.1} Hz   ·   Logisch: {}×{}   ·   Position: ({}, {})",
-                    out.width, out.height, hz, out.logical_width, out.logical_height, out.x, out.y
+                &vexel_i18n::tf(
+                    "settings.displays.monitor_metrics",
+                    &[
+                        ("pw", &out.width.to_string()),
+                        ("ph", &out.height.to_string()),
+                        ("hz", &vexel_i18n::format_decimal(hz as f64, 1)),
+                        ("lw", &out.logical_width.to_string()),
+                        ("lh", &out.logical_height.to_string()),
+                        ("x", &out.x.to_string()),
+                        ("y", &out.y.to_string()),
+                    ],
                 ),
                 (x + 14.0 * s) as i32,
                 (det_y + 38.0 * s) as i32,
@@ -1211,9 +1245,15 @@ impl SettingsRenderer {
                 },
             );
             let mode_txt = if let Some(sc) = override_scale {
-                format!("Per-Monitor Override aktiv: {:.0}% (in vexel.kdl gespeichert)", sc * 100.0)
+                vexel_i18n::tf(
+                    "settings.displays.override_active",
+                    &[("pct", &format!("{:.0}", sc * 100.0))],
+                )
             } else {
-                format!("Skalierung: Global / Auto-DPI ({:.0}%)", out.scale * 100.0)
+                vexel_i18n::tf(
+                    "settings.displays.scale_global",
+                    &[("pct", &format!("{:.0}", out.scale * 100.0))],
+                )
             };
             text.draw_text(
                 canvas,
@@ -1231,8 +1271,9 @@ impl SettingsRenderer {
                 },
             );
 
+            let auto_lbl = vexel_i18n::t("settings.displays.auto");
             let opts: [(u32, &str); 7] = [
-                (0, "Auto"),
+                (0, &auto_lbl),
                 (100, "100%"),
                 (115, "115%"),
                 (125, "125%"),
@@ -1282,9 +1323,9 @@ impl SettingsRenderer {
 
         text.draw_text(
             canvas,
-            &format!(
-                "Nachtlicht (DRM Gamma-LUT: {}K) & Adaptive Sync (VRR)",
-                st.config.night_light_temp_k
+            &vexel_i18n::tf(
+                "settings.displays.night_light_hdr",
+                &[("temp", &st.config.night_light_temp_k.to_string())],
             ),
             (x + 14.0 * s) as i32,
             (nl_y + 10.0 * s) as i32,
@@ -1303,9 +1344,14 @@ impl SettingsRenderer {
         let nl_toggle = SettingsHit::ToggleNightLight;
         let mut nx = x + 14.0 * s;
         let ny1 = nl_y + 38.0 * s;
+        let nl_lbl = if st.config.night_light_enabled {
+            vexel_i18n::t("settings.displays.night_light_on")
+        } else {
+            vexel_i18n::t("settings.displays.night_light_off")
+        };
         self.draw_pill_btn(
             canvas, text, s, nx, ny1, 134.0 * s, 26.0 * s,
-            if st.config.night_light_enabled { "Nachtlicht: Aktiv" } else { "Nachtlicht: Aus" },
+            &nl_lbl,
             st.config.night_light_enabled, st.hovered == Some(&nl_toggle),
             c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, nl_toggle,
         );
@@ -1322,9 +1368,10 @@ impl SettingsRenderer {
         }
 
         let ny2 = nl_y + 74.0 * s;
+        let vrr_lbl = vexel_i18n::t("settings.displays.vrr_label");
         text.draw_text(
             canvas,
-            "VRR / Adaptive Sync:",
+            &vrr_lbl,
             (x + 14.0 * s) as i32,
             ny2 as i32,
             (150.0 * s) as i32,
@@ -1339,14 +1386,14 @@ impl SettingsRenderer {
         );
         let mut vx = x + 168.0 * s;
         for (mode, lbl) in [
-            (VrrMode::Off, "Aus"),
-            (VrrMode::OnDemand, "Bei Bedarf"),
-            (VrrMode::Always, "Immer"),
+            (VrrMode::Off, vexel_i18n::t("settings.displays.vrr_off")),
+            (VrrMode::OnDemand, vexel_i18n::t("settings.displays.vrr_on_demand")),
+            (VrrMode::Always, vexel_i18n::t("settings.displays.vrr_always")),
         ] {
             let hit = SettingsHit::SetVrrMode(mode);
             let pw = 92.0 * s;
             self.draw_pill_btn(
-                canvas, text, s, vx, ny2, pw, 26.0 * s, lbl,
+                canvas, text, s, vx, ny2, pw, 26.0 * s, &lbl,
                 st.config.vrr == mode, st.hovered == Some(&hit),
                 c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
             );
@@ -1378,9 +1425,10 @@ impl SettingsRenderer {
         let ui_font = Some(st.theme.typography.ui_font.as_str());
         let mono_font = Some(st.theme.typography.mono_font.as_str());
 
+        let kb_title = vexel_i18n::t("settings.keybinds.title");
         text.draw_text(
             canvas,
-            "Tastenkürzel (vexel.kdl)",
+            &kb_title,
             x as i32,
             y as i32,
             w as i32,
@@ -1401,9 +1449,10 @@ impl SettingsRenderer {
         canvas.fill_rounded_rect(x, add_y, w, add_h, 8.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, add_y, w, add_h, 8.0 * s, 1.0, c_border);
 
+        let add_hint = vexel_i18n::t("settings.keybinds.add_hint");
         text.draw_text(
             canvas,
-            "Neues Kürzel hinzufügen (oder unten auf ein Kürzel klicken zum Neu-Aufnehmen):",
+            &add_hint,
             (x + 12.0 * s) as i32,
             (add_y + 8.0 * s) as i32,
             (w - 24.0 * s) as i32,
@@ -1424,11 +1473,11 @@ impl SettingsRenderer {
         // 1. Combo capture button
         let combo_w = 148.0 * s;
         let combo_lbl = if cap_new {
-            "Taste drücken..."
+            vexel_i18n::t("settings.keybinds.press_key")
         } else if st.new_combo_label.is_empty() {
-            "Kürzel wählen"
+            vexel_i18n::t("settings.keybinds.choose_combo")
         } else {
-            st.new_combo_label
+            st.new_combo_label.to_string()
         };
         let cap_hit = SettingsHit::StartCaptureNew;
         self.draw_pill_btn(
@@ -1439,7 +1488,7 @@ impl SettingsRenderer {
             ry,
             combo_w,
             rh,
-            combo_lbl,
+            &combo_lbl,
             cap_new,
             st.hovered == Some(&cap_hit),
             c_surface,
@@ -1455,6 +1504,7 @@ impl SettingsRenderer {
         let kind_x = x + 12.0 * s + combo_w + 8.0 * s;
         let kind_w = 132.0 * s;
         let kind_hit = SettingsHit::CycleNewActionKind;
+        let kind_lbl = st.new_action_kind.label();
         self.draw_pill_btn(
             canvas,
             text,
@@ -1463,7 +1513,7 @@ impl SettingsRenderer {
             ry,
             kind_w,
             rh,
-            st.new_action_kind.label(),
+            &kind_lbl,
             false,
             st.hovered == Some(&kind_hit),
             c_surface,
@@ -1494,7 +1544,7 @@ impl SettingsRenderer {
             let shown = if st.new_cmd_focused {
                 format!("{}|", st.new_cmd_input)
             } else if st.new_cmd_input.is_empty() {
-                "Befehl (z.B. firefox)".to_string()
+                vexel_i18n::t("settings.keybinds.cmd_placeholder")
             } else {
                 st.new_cmd_input.to_string()
             };
@@ -1522,6 +1572,7 @@ impl SettingsRenderer {
         }
 
         let add_hit = SettingsHit::AddKeybind;
+        let add_lbl = vexel_i18n::t("settings.keybinds.add_btn");
         self.draw_pill_btn(
             canvas,
             text,
@@ -1530,7 +1581,7 @@ impl SettingsRenderer {
             ry,
             add_btn_w,
             rh,
-            "+ Hinzufügen",
+            &add_lbl,
             true,
             st.hovered == Some(&add_hit),
             c_accent,
@@ -1571,7 +1622,7 @@ impl SettingsRenderer {
 
             let is_capturing = st.capturing_row == Some(Some(idx));
             let combo_txt = if is_capturing {
-                "Taste drücken...".to_string()
+                vexel_i18n::t("settings.keybinds.press_key")
             } else {
                 bind.combo_string()
             };
@@ -1624,6 +1675,7 @@ impl SettingsRenderer {
             // Delete button
             let del_hit = SettingsHit::DeleteRow(idx);
             let del_hov = st.hovered == Some(&del_hit);
+            let del_lbl = vexel_i18n::t("settings.keybinds.delete_short");
             self.draw_pill_btn(
                 canvas,
                 text,
@@ -1632,7 +1684,7 @@ impl SettingsRenderer {
                 chip_y,
                 del_w,
                 chip_h,
-                "Entf.",
+                &del_lbl,
                 false,
                 del_hov,
                 if del_hov { c_err.with_alpha(180) } else { Color::rgba(0, 0, 0, 35) },
@@ -1670,9 +1722,10 @@ impl SettingsRenderer {
         let ui_font = Some(st.theme.typography.ui_font.as_str());
         let mono_font = Some(st.theme.typography.mono_font.as_str());
 
+        let an_title = vexel_i18n::t("settings.audionet.title");
         text.draw_text(
             canvas,
-            "Audio & Netzwerk",
+            &an_title,
             x as i32,
             y as i32,
             (w - 150.0 * s) as i32,
@@ -1687,6 +1740,7 @@ impl SettingsRenderer {
             },
         );
         let ref_hit = SettingsHit::RefreshAudioNet;
+        let ref_lbl = vexel_i18n::t("settings.displays.refresh");
         self.draw_pill_btn(
             canvas,
             text,
@@ -1695,7 +1749,7 @@ impl SettingsRenderer {
             y,
             134.0 * s,
             28.0 * s,
-            "Aktualisieren",
+            &ref_lbl,
             false,
             st.hovered == Some(&ref_hit),
             c_surface,
@@ -1714,9 +1768,15 @@ impl SettingsRenderer {
         canvas.stroke_rounded_rect(x, ay, w, ah, 9.0 * s, 1.0, c_border);
 
         let vol_lbl = if st.audio_net.muted {
-            format!("Lautstärke: {}% (Stummgeschaltet)", st.audio_net.volume_pct)
+            vexel_i18n::tf(
+                "settings.audionet.volume_muted",
+                &[("pct", &st.audio_net.volume_pct.to_string())],
+            )
         } else {
-            format!("Lautstärke: {}%", st.audio_net.volume_pct)
+            vexel_i18n::tf(
+                "settings.audionet.volume",
+                &[("pct", &st.audio_net.volume_pct.to_string())],
+            )
         };
         text.draw_text(
             canvas,
@@ -1736,6 +1796,11 @@ impl SettingsRenderer {
         );
 
         let mute_hit = SettingsHit::ToggleMute;
+        let mute_lbl = if st.audio_net.muted {
+            vexel_i18n::t("settings.audionet.unmute")
+        } else {
+            vexel_i18n::t("settings.audionet.mute")
+        };
         self.draw_pill_btn(
             canvas,
             text,
@@ -1744,7 +1809,7 @@ impl SettingsRenderer {
             ay + 14.0 * s,
             122.0 * s,
             28.0 * s,
-            if st.audio_net.muted { "Ton an" } else { "Stumm" },
+            &mute_lbl,
             st.audio_net.muted,
             st.hovered == Some(&mute_hit),
             c_surface,
@@ -1789,9 +1854,10 @@ impl SettingsRenderer {
         canvas.fill_rounded_rect(x, ny, w, nh, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, ny, w, nh, 9.0 * s, 1.0, c_border);
 
+        let net_hdr = vexel_i18n::t("settings.audionet.network_title");
         text.draw_text(
             canvas,
-            "Netzwerk (NetworkManager / nmcli)",
+            &net_hdr,
             (x + 14.0 * s) as i32,
             (ny + 14.0 * s) as i32,
             (w - 180.0 * s) as i32,
@@ -1822,6 +1888,11 @@ impl SettingsRenderer {
             },
         );
         let wifi_hit = SettingsHit::ToggleWifi;
+        let wifi_lbl = if st.audio_net.wifi_enabled {
+            vexel_i18n::t("settings.audionet.wifi_on")
+        } else {
+            vexel_i18n::t("settings.audionet.wifi_off")
+        };
         self.draw_pill_btn(
             canvas,
             text,
@@ -1830,11 +1901,7 @@ impl SettingsRenderer {
             ny + 30.0 * s,
             122.0 * s,
             32.0 * s,
-            if st.audio_net.wifi_enabled {
-                "WLAN: An"
-            } else {
-                "WLAN: Aus"
-            },
+            &wifi_lbl,
             st.audio_net.wifi_enabled,
             st.hovered == Some(&wifi_hit),
             c_surface,
@@ -1851,9 +1918,10 @@ impl SettingsRenderer {
         let th = 68.0 * s;
         canvas.fill_rounded_rect(x, ty, w, th, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, ty, w, th, 9.0 * s, 1.0, c_border);
+        let res_hint = vexel_i18n::t("settings.audionet.resources_hint");
         text.draw_text(
             canvas,
-            "Ressourcen, Prozesse & VEXEL PSS-Telemetrie",
+            &res_hint,
             (x + 14.0 * s) as i32,
             ty as i32,
             (w - 210.0 * s) as i32,
@@ -1867,6 +1935,7 @@ impl SettingsRenderer {
             },
         );
         let tm_hit = SettingsHit::OpenTaskMgr;
+        let tm_lbl = vexel_i18n::t("settings.audionet.open_taskmgr");
         self.draw_pill_btn(
             canvas,
             text,
@@ -1875,7 +1944,7 @@ impl SettingsRenderer {
             ty + (th - 32.0 * s) * 0.5,
             170.0 * s,
             32.0 * s,
-            "Task Manager öffnen",
+            &tm_lbl,
             false,
             st.hovered == Some(&tm_hit),
             c_accent.with_alpha(48),
@@ -1912,9 +1981,10 @@ impl SettingsRenderer {
         let ui_font = Some(st.theme.typography.ui_font.as_str());
         let mono_font = Some(st.theme.typography.mono_font.as_str());
 
+        let sys_title = vexel_i18n::t("settings.system.title");
         text.draw_text(
             canvas,
-            "System & Über VEXEL DE",
+            &sys_title,
             x as i32,
             y as i32,
             w as i32,
@@ -1929,28 +1999,156 @@ impl SettingsRenderer {
             },
         );
 
-        let card_y = y + 40.0 * s;
-        let rows: Vec<(&str, String)> = vec![
-            ("Desktop", "VEXEL DE 0.1.0 (Rust + Smithay 0.7 Wayland)".into()),
-            ("Betriebssystem", st.host.os_name.clone()),
-            ("Hostname", st.host.hostname.clone()),
-            ("Kernel", st.host.kernel.clone()),
+        // Card 1: Language & Region (live i18n/l10n selector)
+        let lang_y = y + 34.0 * s;
+        let lang_h = 98.0 * s;
+        canvas.fill_rounded_rect(x, lang_y, w, lang_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, lang_y, w, lang_h, 9.0 * s, 1.0, c_border);
+
+        let cur_meta = vexel_i18n::current_meta();
+        let lang_hdr = vexel_i18n::tf(
+            "settings.system.language_hdr",
+            &[("name", &cur_meta.name), ("code", &cur_meta.code)],
+        );
+        text.draw_text(
+            canvas,
+            &lang_hdr,
+            (x + 14.0 * s) as i32,
+            (lang_y + 10.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let preview_txt = vexel_i18n::tf(
+            "settings.system.language_preview",
+            &[
+                ("date", &vexel_i18n::format_date(2026, 12, 12)),
+                ("time", &vexel_i18n::format_time(14, 30)),
+                ("number", &vexel_i18n::format_decimal(12.5, 1)),
+            ],
+        );
+        text.draw_text(
+            canvas,
+            &preview_txt,
+            (x + 14.0 * s) as i32,
+            (lang_y + 30.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (16.0 * s) as i32,
+            TextStyle {
+                font_family: mono_font,
+                monospace: true,
+                size: 10.5 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let mut lx = x + 14.0 * s;
+        let ly = lang_y + 54.0 * s;
+        let configured_loc = st.config.locale.as_deref().unwrap_or("auto");
+        let auto_hit = SettingsHit::SetLocale("auto".to_string());
+        let auto_lbl = vexel_i18n::t("settings.system.language_auto");
+        let auto_w = 82.0 * s;
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            lx,
+            ly,
+            auto_w,
+            28.0 * s,
+            &auto_lbl,
+            configured_loc.eq_ignore_ascii_case("auto") || configured_loc.is_empty(),
+            st.hovered == Some(&auto_hit),
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            auto_hit,
+        );
+        lx += auto_w + 8.0 * s;
+
+        for loc in vexel_i18n::available_locales() {
+            let hit = SettingsHit::SetLocale(loc.code.clone());
+            let lbl = format!("{} ({})", loc.name, loc.code);
+            let pw = 122.0 * s;
+            let active = configured_loc.eq_ignore_ascii_case(&loc.code);
+            self.draw_pill_btn(
+                canvas,
+                text,
+                s,
+                lx,
+                ly,
+                pw,
+                28.0 * s,
+                &lbl,
+                active,
+                st.hovered == Some(&hit),
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                ui_font,
+                hit,
+            );
+            lx += pw + 8.0 * s;
+            if lx + pw > x + w - 10.0 * s {
+                break;
+            }
+        }
+
+        // Card 2: Host / About VEXEL DE
+        let card_y = lang_y + lang_h + 12.0 * s;
+        let rows: Vec<(String, String)> = vec![
             (
-                "Prozessor",
-                format!("{} ({} Kerne)", st.host.cpu_model, st.host.cpu_cores),
+                vexel_i18n::t("settings.system.row_desktop"),
+                "VEXEL DE 0.1.0 (Rust + Smithay 0.7 Wayland)".into(),
             ),
-            ("Arbeitsspeicher", format!("{:.1} GiB RAM", st.host.ram_total_gib)),
-            ("Wayland Display", st.host.wayland_display.clone()),
-            ("Konfiguration", st.config_path.display().to_string()),
+            (vexel_i18n::t("settings.system.row_os"), st.host.os_name.clone()),
+            (vexel_i18n::t("settings.system.row_hostname"), st.host.hostname.clone()),
+            (vexel_i18n::t("settings.system.row_kernel"), st.host.kernel.clone()),
+            (
+                vexel_i18n::t("settings.system.row_cpu"),
+                vexel_i18n::tf(
+                    "settings.system.cpu_cores",
+                    &[
+                        ("model", &st.host.cpu_model),
+                        ("cores", &st.host.cpu_cores.to_string()),
+                    ],
+                ),
+            ),
+            (
+                vexel_i18n::t("settings.system.row_ram"),
+                format!("{} GiB RAM", vexel_i18n::format_decimal(st.host.ram_total_gib, 1)),
+            ),
+            (
+                vexel_i18n::t("settings.system.row_display"),
+                st.host.wayland_display.clone(),
+            ),
+            (
+                vexel_i18n::t("settings.system.row_config"),
+                st.config_path.display().to_string(),
+            ),
         ];
 
-        let row_h = 30.0 * s;
-        let card_h = rows.len() as f32 * row_h + 16.0 * s;
+        let row_h = 24.0 * s;
+        let card_h = rows.len() as f32 * row_h + 14.0 * s;
         canvas.fill_rounded_rect(x, card_y, w, card_h, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, card_y, w, card_h, 9.0 * s, 1.0, c_border);
 
         for (i, (k, v)) in rows.iter().enumerate() {
-            let ry = card_y + 8.0 * s + i as f32 * row_h;
+            let ry = card_y + 7.0 * s + i as f32 * row_h;
             text.draw_text(
                 canvas,
                 k,
@@ -1960,7 +2158,7 @@ impl SettingsRenderer {
                 row_h as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.0 * s,
+                    size: 11.5 * s,
                     bold: true,
                     color: c_muted,
                     align: TextAlign::Left,
@@ -1977,7 +2175,7 @@ impl SettingsRenderer {
                 TextStyle {
                     font_family: mono_font,
                     monospace: true,
-                    size: 11.5 * s,
+                    size: 11.0 * s,
                     color: if i == 0 { c_ok } else { c_text },
                     align: TextAlign::Left,
                     ..Default::default()
@@ -1986,11 +2184,12 @@ impl SettingsRenderer {
         }
 
         // Action buttons row
-        let act_y = card_y + card_h + 16.0 * s;
-        let bh = 34.0 * s;
+        let act_y = card_y + card_h + 12.0 * s;
+        let bh = 32.0 * s;
         let mut bx = x;
 
         let rel_hit = SettingsHit::ReloadWm;
+        let rel_lbl = vexel_i18n::t("settings.system.reload_wm");
         self.draw_pill_btn(
             canvas,
             text,
@@ -1999,7 +2198,7 @@ impl SettingsRenderer {
             act_y,
             162.0 * s,
             bh,
-            "WM Config neu laden",
+            &rel_lbl,
             false,
             st.hovered == Some(&rel_hit),
             c_surface,
@@ -2013,6 +2212,7 @@ impl SettingsRenderer {
         bx += 172.0 * s;
 
         let dir_hit = SettingsHit::OpenConfigDir;
+        let dir_lbl = vexel_i18n::t("settings.system.open_config_dir");
         self.draw_pill_btn(
             canvas,
             text,
@@ -2021,7 +2221,7 @@ impl SettingsRenderer {
             act_y,
             162.0 * s,
             bh,
-            "Config-Ordner öffnen",
+            &dir_lbl,
             false,
             st.hovered == Some(&dir_hit),
             c_surface,
@@ -2036,6 +2236,7 @@ impl SettingsRenderer {
 
         let rst_hit = SettingsHit::ResetDefaults;
         let rst_hov = st.hovered == Some(&rst_hit);
+        let rst_lbl = vexel_i18n::t("settings.system.reset_defaults");
         self.draw_pill_btn(
             canvas,
             text,
@@ -2044,7 +2245,7 @@ impl SettingsRenderer {
             act_y,
             156.0 * s,
             bh,
-            "Standardwerte laden",
+            &rst_lbl,
             false,
             rst_hov,
             if rst_hov { c_err.with_alpha(150) } else { c_surface },
@@ -2057,21 +2258,24 @@ impl SettingsRenderer {
         );
 
         // Idle Auto-Lock Card
-        let idle_y = act_y + bh + 16.0 * s;
-        let idle_h = 88.0 * s;
+        let idle_y = act_y + bh + 12.0 * s;
+        let idle_h = 80.0 * s;
         canvas.fill_rounded_rect(x, idle_y, w, idle_h, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, idle_y, w, idle_h, 9.0 * s, 1.0, c_border);
         let cur_idle = st.config.idle_lock_secs.unwrap_or(0);
         let idle_hdr = if cur_idle == 0 {
-            "Auto-Lock bei Inaktivität (Aus)".to_string()
+            vexel_i18n::t("settings.system.idle_lock_off")
         } else {
-            format!("Auto-Lock bei Inaktivität ({} Min)", cur_idle / 60)
+            vexel_i18n::tf(
+                "settings.system.idle_lock_min",
+                &[("mins", &(cur_idle / 60).to_string())],
+            )
         };
         text.draw_text(
             canvas,
             &idle_hdr,
             (x + 14.0 * s) as i32,
-            (idle_y + 12.0 * s) as i32,
+            (idle_y + 10.0 * s) as i32,
             (w - 28.0 * s) as i32,
             (20.0 * s) as i32,
             TextStyle {
@@ -2083,18 +2287,19 @@ impl SettingsRenderer {
                 ..Default::default()
             },
         );
-        let idle_presets: &[(u64, &str)] = &[
-            (0, "Aus"),
-            (120, "2 Min"),
-            (300, "5 Min"),
-            (600, "10 Min"),
-            (900, "15 Min"),
-            (1800, "30 Min"),
-        ];
+        let idle_presets: [u64; 6] = [0, 120, 300, 600, 900, 1800];
         let mut ix = x + 14.0 * s;
-        let iy = idle_y + 44.0 * s;
-        for &(secs, lbl) in idle_presets {
+        let iy = idle_y + 40.0 * s;
+        for secs in idle_presets {
             let hit = SettingsHit::SetIdleLock(secs);
+            let lbl = if secs == 0 {
+                vexel_i18n::t("settings.system.idle_off")
+            } else {
+                vexel_i18n::tf(
+                    "settings.system.idle_min_fmt",
+                    &[("mins", &(secs / 60).to_string())],
+                )
+            };
             let pw = 74.0 * s;
             self.draw_pill_btn(
                 canvas,
@@ -2104,7 +2309,7 @@ impl SettingsRenderer {
                 iy,
                 pw,
                 28.0 * s,
-                lbl,
+                &lbl,
                 cur_idle == secs,
                 st.hovered == Some(&hit),
                 c_surface,
@@ -2141,9 +2346,10 @@ impl SettingsRenderer {
         let ui_font = Some(st.theme.typography.ui_font.as_str());
         let mono_font = Some(st.theme.typography.mono_font.as_str());
 
+        let in_title = vexel_i18n::t("settings.input.title");
         text.draw_text(
             canvas,
-            "Eingabe & Maus",
+            &in_title,
             x as i32,
             y as i32,
             w as i32,
@@ -2157,9 +2363,10 @@ impl SettingsRenderer {
                 ..Default::default()
             },
         );
+        let in_sub = vexel_i18n::t("settings.input.subtitle");
         text.draw_text(
             canvas,
-            "XKB-Tastaturlayouts, Wiederholrate und libinput-Optionen für Touchpad & Maus",
+            &in_sub,
             x as i32,
             (y + 26.0 * s) as i32,
             w as i32,
@@ -2180,9 +2387,14 @@ impl SettingsRenderer {
         canvas.stroke_rounded_rect(x, kb_y, w, kb_h, 8.0 * s, 1.0, c_border);
 
         let kb = &st.config.input.keyboard;
+        let active_lbl = if kb.variant.is_empty() {
+            kb.layout.clone()
+        } else {
+            format!("{} ({})", kb.layout, kb.variant)
+        };
         text.draw_text(
             canvas,
-            &format!("Tastatur (XKB) — Aktiv: {}", kb.layout),
+            &vexel_i18n::tf("settings.input.keyboard_hdr", &[("active", &active_lbl)]),
             (x + 14.0 * s) as i32,
             (kb_y + 12.0 * s) as i32,
             (w - 28.0 * s) as i32,
@@ -2197,30 +2409,34 @@ impl SettingsRenderer {
             },
         );
 
-        let layouts: &[(&str, &str)] = &[
-            ("de,us", "DE + US"),
-            ("de", "Deutsch (DE)"),
-            ("us", "English (US)"),
-            ("de,us,fr", "DE + US + FR"),
+        let layouts: &[(&str, &str, &str)] = &[
+            ("us", "altgr-intl", "US AltGr-Intl"),
+            ("de,us", "", "DE + US"),
+            ("de", "", "Deutsch (DE)"),
+            ("us", "", "English (US)"),
         ];
         let mut lx = x + 14.0 * s;
         let ly = kb_y + 42.0 * s;
-        for &(val, lbl) in layouts {
-            let hit = SettingsHit::SetKbLayout(val);
-            let pw = 104.0 * s;
+        for &(lay, var, lbl) in layouts {
+            let hit = SettingsHit::SetKbLayout(lay, var);
+            let pw = 108.0 * s;
+            let active = kb.layout == lay && kb.variant == var;
             self.draw_pill_btn(
                 canvas, text, s, lx, ly, pw, 28.0 * s, lbl,
-                kb.layout == val, st.hovered == Some(&hit),
+                active, st.hovered == Some(&hit),
                 c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
             );
             lx += pw + 8.0 * s;
         }
 
-        // Repeat delay & rate steppers
+        // Repeat delay & rate steppers + Caps Lock -> Escape option
         let row2_y = kb_y + 88.0 * s;
         text.draw_text(
             canvas,
-            &format!("Wiederhol-Verzögerung: {} ms", kb.repeat_delay),
+            &vexel_i18n::tf(
+                "settings.input.repeat_delay",
+                &[("ms", &kb.repeat_delay.to_string())],
+            ),
             (x + 14.0 * s) as i32,
             row2_y as i32,
             (230.0 * s) as i32,
@@ -2245,10 +2461,40 @@ impl SettingsRenderer {
             false, st.hovered == Some(&d_plus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, d_plus,
         );
 
+        let caps_esc_on = kb.options.split(',').any(|o| o.trim() == "caps:escape");
+        let caps_hit = SettingsHit::ToggleCapsEscape;
+        let caps_lbl = if caps_esc_on {
+            vexel_i18n::t("settings.input.caps_esc_on")
+        } else {
+            vexel_i18n::t("settings.input.caps_esc_off")
+        };
+        self.draw_pill_btn(
+            canvas,
+            text,
+            s,
+            x + 340.0 * s,
+            row2_y,
+            156.0 * s,
+            26.0 * s,
+            &caps_lbl,
+            caps_esc_on,
+            st.hovered == Some(&caps_hit),
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            ui_font,
+            caps_hit,
+        );
+
         let row3_y = kb_y + 124.0 * s;
         text.draw_text(
             canvas,
-            &format!("Wiederhol-Rate: {} Zeichen/s", kb.repeat_rate),
+            &vexel_i18n::tf(
+                "settings.input.repeat_rate",
+                &[("rate", &kb.repeat_rate.to_string())],
+            ),
             (x + 14.0 * s) as i32,
             row3_y as i32,
             (230.0 * s) as i32,
@@ -2280,9 +2526,10 @@ impl SettingsRenderer {
         canvas.stroke_rounded_rect(x, ptr_y, w, ptr_h, 8.0 * s, 1.0, c_border);
 
         let ptr = &st.config.input.pointer;
+        let ptr_hdr = vexel_i18n::t("settings.input.pointer_hdr");
         text.draw_text(
             canvas,
-            "Maus & Touchpad (libinput)",
+            &ptr_hdr,
             (x + 14.0 * s) as i32,
             (ptr_y + 12.0 * s) as i32,
             (w - 28.0 * s) as i32,
@@ -2297,17 +2544,41 @@ impl SettingsRenderer {
             },
         );
 
-        let toggles: [(SettingsHit, &str, bool); 3] = [
-            (SettingsHit::ToggleTapToClick, if ptr.tap_to_click { "Tap-to-Click: Ein" } else { "Tap-to-Click: Aus" }, ptr.tap_to_click),
-            (SettingsHit::ToggleNaturalScroll, if ptr.natural_scroll { "Natural Scroll: Ein" } else { "Natural Scroll: Aus" }, ptr.natural_scroll),
-            (SettingsHit::ToggleFlatAccel, if ptr.flat_accel { "Profil: Flat (Raw)" } else { "Profil: Adaptive" }, ptr.flat_accel),
+        let toggles: [(SettingsHit, String, bool); 3] = [
+            (
+                SettingsHit::ToggleTapToClick,
+                if ptr.tap_to_click {
+                    vexel_i18n::t("settings.input.tap_on")
+                } else {
+                    vexel_i18n::t("settings.input.tap_off")
+                },
+                ptr.tap_to_click,
+            ),
+            (
+                SettingsHit::ToggleNaturalScroll,
+                if ptr.natural_scroll {
+                    vexel_i18n::t("settings.input.natural_on")
+                } else {
+                    vexel_i18n::t("settings.input.natural_off")
+                },
+                ptr.natural_scroll,
+            ),
+            (
+                SettingsHit::ToggleFlatAccel,
+                if ptr.flat_accel {
+                    vexel_i18n::t("settings.input.profile_flat")
+                } else {
+                    vexel_i18n::t("settings.input.profile_adaptive")
+                },
+                ptr.flat_accel,
+            ),
         ];
         let mut tx = x + 14.0 * s;
         let ty = ptr_y + 44.0 * s;
         for (hit, lbl, active) in toggles {
             let pw = 148.0 * s;
             self.draw_pill_btn(
-                canvas, text, s, tx, ty, pw, 30.0 * s, lbl,
+                canvas, text, s, tx, ty, pw, 30.0 * s, &lbl,
                 active, st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
             );
             tx += pw + 8.0 * s;
@@ -2316,7 +2587,10 @@ impl SettingsRenderer {
         let sp_y = ptr_y + 94.0 * s;
         text.draw_text(
             canvas,
-            &format!("Zeigergeschwindigkeit: {:+.2}", ptr.accel_speed),
+            &vexel_i18n::tf(
+                "settings.input.pointer_speed",
+                &[("speed", &format!("{:+.2}", ptr.accel_speed))],
+            ),
             (x + 14.0 * s) as i32,
             sp_y as i32,
             (230.0 * s) as i32,
@@ -2370,9 +2644,10 @@ impl SettingsRenderer {
         let ui_font = Some(st.theme.typography.ui_font.as_str());
         let mono_font = Some(st.theme.typography.mono_font.as_str());
 
+        let desk_title = vexel_i18n::t("settings.desktop.title");
         text.draw_text(
             canvas,
-            "Fenster & Virtuelle Desktops",
+            &desk_title,
             x as i32,
             y as i32,
             w as i32,
@@ -2386,9 +2661,10 @@ impl SettingsRenderer {
                 ..Default::default()
             },
         );
+        let desk_sub = vexel_i18n::t("settings.desktop.subtitle");
         text.draw_text(
             canvas,
-            "Fokus-Verhalten, Arbeitsflächen-Anzahl und automatische Window-Rules (vexel.kdl)",
+            &desk_sub,
             x as i32,
             (y + 26.0 * s) as i32,
             w as i32,
@@ -2410,19 +2686,22 @@ impl SettingsRenderer {
 
         let ffm_hit = SettingsHit::ToggleFocusFollowsMouse;
         let ffm_lbl = if st.config.focus_follows_mouse {
-            "Focus-Follows-Mouse: Aktiv"
+            vexel_i18n::t("settings.desktop.ffm_on")
         } else {
-            "Focus-Follows-Mouse: Aus (Click-to-Focus)"
+            vexel_i18n::t("settings.desktop.ffm_off")
         };
         self.draw_pill_btn(
-            canvas, text, s, x + 14.0 * s, c1_y + 14.0 * s, 270.0 * s, 30.0 * s, ffm_lbl,
+            canvas, text, s, x + 14.0 * s, c1_y + 14.0 * s, 270.0 * s, 30.0 * s, &ffm_lbl,
             st.config.focus_follows_mouse, st.hovered == Some(&ffm_hit),
             c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, ffm_hit,
         );
 
         text.draw_text(
             canvas,
-            &format!("Virtuelle Desktops: {}", st.config.desktops),
+            &vexel_i18n::tf(
+                "settings.desktop.virtual_desktops",
+                &[("count", &st.config.desktops.to_string())],
+            ),
             (x + 14.0 * s) as i32,
             (c1_y + 62.0 * s) as i32,
             (170.0 * s) as i32,
@@ -2456,7 +2735,10 @@ impl SettingsRenderer {
 
         text.draw_text(
             canvas,
-            &format!("Window-Rules ({})", st.config.window_rules.len()),
+            &vexel_i18n::tf(
+                "settings.desktop.window_rules",
+                &[("count", &st.config.window_rules.len().to_string())],
+            ),
             (x + 14.0 * s) as i32,
             (c2_y + 12.0 * s) as i32,
             (w - 28.0 * s) as i32,
@@ -2490,9 +2772,10 @@ impl SettingsRenderer {
 
         let mut ry = c2_y + 78.0 * s;
         if st.config.window_rules.is_empty() {
+            let no_rules = vexel_i18n::t("settings.desktop.no_rules");
             text.draw_text(
                 canvas,
-                "Noch keine Window-Rules konfiguriert — Preset anklicken oder in vexel.kdl eintragen.",
+                &no_rules,
                 (x + 14.0 * s) as i32,
                 ry as i32,
                 (w - 28.0 * s) as i32,
@@ -2587,34 +2870,43 @@ impl SettingsRenderer {
 
 fn describe_action(action: &BindAction) -> String {
     match action {
-        BindAction::Spawn(cmd) => format!("App starten: {cmd}"),
+        BindAction::Spawn(cmd) => vexel_i18n::tf("settings.keybinds.desc_spawn", &[("cmd", cmd)]),
         BindAction::Snap(z) => match z {
-            SnapZone::Left => "Aero-Snap: Links".into(),
-            SnapZone::Right => "Aero-Snap: Rechts".into(),
-            SnapZone::Maximize => "Aero-Snap: Maximieren".into(),
-            SnapZone::TopLeft => "Aero-Snap: Oben-Links".into(),
-            SnapZone::TopRight => "Aero-Snap: Oben-Rechts".into(),
-            SnapZone::BottomLeft => "Aero-Snap: Unten-Links".into(),
-            SnapZone::BottomRight => "Aero-Snap: Unten-Rechts".into(),
+            SnapZone::Left => vexel_i18n::t("settings.keybinds.desc_snap_left"),
+            SnapZone::Right => vexel_i18n::t("settings.keybinds.desc_snap_right"),
+            SnapZone::Maximize => vexel_i18n::t("settings.keybinds.desc_snap_max"),
+            SnapZone::TopLeft => vexel_i18n::t("settings.keybinds.desc_snap_tl"),
+            SnapZone::TopRight => vexel_i18n::t("settings.keybinds.desc_snap_tr"),
+            SnapZone::BottomLeft => vexel_i18n::t("settings.keybinds.desc_snap_bl"),
+            SnapZone::BottomRight => vexel_i18n::t("settings.keybinds.desc_snap_br"),
         },
-        BindAction::ToggleMaximize => "Fenster maximieren / wiederherstellen".into(),
-        BindAction::CloseFocused => "Aktives Fenster schließen".into(),
-        BindAction::ToggleLauncher => "Quick Launcher umschalten".into(),
-        BindAction::ToggleStartMenu => "Startmenü umschalten".into(),
-        BindAction::SetTheme(t) => format!("Theme wechseln: {t}"),
-        BindAction::SetScale(sc) => format!("Skalierung setzen: {:.0}%", sc * 100.0),
-        BindAction::SwitchDesktop(d) => format!("Zu Desktop {d} wechseln"),
-        BindAction::MoveWindowToDesktop(d) => format!("Fenster auf Desktop {d} verschieben"),
+        BindAction::ToggleMaximize => vexel_i18n::t("settings.keybinds.desc_toggle_max"),
+        BindAction::CloseFocused => vexel_i18n::t("settings.keybinds.desc_close"),
+        BindAction::ToggleLauncher => vexel_i18n::t("settings.keybinds.desc_launcher"),
+        BindAction::ToggleStartMenu => vexel_i18n::t("settings.keybinds.desc_start"),
+        BindAction::SetTheme(t) => vexel_i18n::tf("settings.keybinds.desc_theme", &[("theme", t)]),
+        BindAction::SetScale(sc) => vexel_i18n::tf(
+            "settings.keybinds.desc_scale",
+            &[("pct", &format!("{:.0}", sc * 100.0))],
+        ),
+        BindAction::SwitchDesktop(d) => vexel_i18n::tf(
+            "settings.keybinds.desc_desktop",
+            &[("desktop", &d.to_string())],
+        ),
+        BindAction::MoveWindowToDesktop(d) => vexel_i18n::tf(
+            "settings.keybinds.desc_move_desktop",
+            &[("desktop", &d.to_string())],
+        ),
         BindAction::SwitchDesktopDelta(delta) => {
             if *delta >= 0 {
-                "Nächster virtueller Desktop".into()
+                vexel_i18n::t("settings.keybinds.desc_desktop_next")
             } else {
-                "Vorheriger virtueller Desktop".into()
+                vexel_i18n::t("settings.keybinds.desc_desktop_prev")
             }
         }
-        BindAction::ToggleSticky => "Fenster auf allen Desktops (Sticky)".into(),
-        BindAction::SwitchKeyboardLayout => "Tastaturlayout wechseln (DE/US)".into(),
-        BindAction::Reload => "Konfiguration & Theme neu laden".into(),
+        BindAction::ToggleSticky => vexel_i18n::t("settings.keybinds.desc_sticky"),
+        BindAction::SwitchKeyboardLayout => vexel_i18n::t("settings.keybinds.desc_layout"),
+        BindAction::Reload => vexel_i18n::t("settings.keybinds.desc_reload"),
     }
 }
 

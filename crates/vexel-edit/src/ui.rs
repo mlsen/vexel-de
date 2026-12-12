@@ -338,9 +338,10 @@ impl EditRenderer {
             canvas.fill_rect_fast(0, tb_h, sidebar_w, editor_y1 - tb_h, c_title);
             canvas.fill_rect_fast(sidebar_w - 1, tb_h, 1, editor_y1 - tb_h, c_border);
             let hdr_h = (24.0 * s).round() as i32;
+            let exp_lbl = vexel_i18n::t("edit.explorer");
             text.draw_text(
                 canvas,
-                "EXPLORER",
+                &exp_lbl,
                 (10.0 * s) as i32,
                 tb_h + (2.0 * s) as i32,
                 sidebar_w - (20.0 * s) as i32,
@@ -682,7 +683,7 @@ impl EditRenderer {
             VimMode::Command => format!(":{}|", buf.command_buf),
             VimMode::Search => format!("/{}|", buf.command_buf),
             _ if !status_msg.is_empty() => status_msg.to_string(),
-            _ => "Vim: i Insert · v Visual · dd/yy/p · u/Ctrl+R Undo · / Suche · :w :q :wq · Ctrl+S Speichern".to_string(),
+            _ => vexel_i18n::t("edit.status_hint"),
         };
         let echo_col = match buf.mode {
             VimMode::Command | VimMode::Search => c_text,
@@ -719,7 +720,7 @@ impl EditRenderer {
             canvas.fill_rounded_rect(px0, py0, pw, ph, 8.0 * s, c_title.with_alpha(248));
             canvas.stroke_rounded_rect(px0, py0, pw, ph, 8.0 * s, (1.5 * s).max(1.5), c_accent);
 
-            let q_disp = format!("Projektsuche: {}|", ps.query);
+            let q_disp = vexel_i18n::tf("edit.project_search", &[("query", ps.query)]);
             text.draw_text(
                 canvas,
                 &q_disp,
@@ -756,9 +757,14 @@ impl EditRenderer {
             canvas.fill_rect_fast(px0 as i32 + 8, (py0 + hdr_h) as i32, pw as i32 - 16, 1, c_border);
 
             if ps.hits.is_empty() {
+                let ps_empty = if ps.query.is_empty() {
+                    vexel_i18n::t("edit.project_search_hint")
+                } else {
+                    vexel_i18n::t("edit.project_search_empty")
+                };
                 text.draw_text(
                     canvas,
-                    if ps.query.is_empty() { "Suchbegriff eingeben (Enter = Öffnen, Esc = Schließen)" } else { "Keine Treffer im Projekt" },
+                    &ps_empty,
                     (px0 + 12.0 * s) as i32,
                     (py0 + hdr_h + 6.0 * s) as i32,
                     (pw - 24.0 * s) as i32,

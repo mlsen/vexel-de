@@ -124,7 +124,7 @@ impl DecodedImage {
     /// Atomically saves the edited RGBA image to `dst` in its matching format (PNG/JPEG/WebP/BMP/TIFF).
     pub fn save_to(&self, dst: &Path) -> Result<u64, String> {
         let rgba_img = RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
-            .ok_or_else(|| "ungültige Bilddimensionen".to_string())?;
+            .ok_or_else(|| vexel_i18n::t("view.err_invalid_dims"))?;
         let dyn_img = DynamicImage::ImageRgba8(rgba_img);
 
         let fmt = ImageFormat::from_path(dst).unwrap_or(ImageFormat::Png);

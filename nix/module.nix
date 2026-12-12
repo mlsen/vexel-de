@@ -37,6 +37,18 @@ in
       default = true;
       description = "Install SMB/CIFS and NFS client utilities (cifs-utils, nfs-utils, gvfs) for vexel-files network share mounting.";
     };
+
+    enableBacklight = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Install brightnessctl and backlight udev rules for laptop display brightness keys and Quick Settings slider.";
+    };
+
+    enableThemeSyncTools = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Enable dconf, gsettings (glib), xdg-utils, zenity, and Freedesktop icon themes for full desktop integration.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -49,9 +61,24 @@ in
       pkgs.cifs-utils
       pkgs.nfs-utils
       pkgs.samba
+    ] ++ lib.optionals cfg.enableBacklight [
+      pkgs.brightnessctl
+    ] ++ lib.optionals cfg.enableThemeSyncTools [
+      pkgs.glib
+      pkgs.xdg-utils
+      pkgs.zenity
+      pkgs.adwaita-icon-theme
+      pkgs.hicolor-icon-theme
     ];
 
     services.gvfs.enable = lib.mkIf cfg.enableNetworkShares true;
+
+    # Allow members of the `video` group direct sysfs backlight fallback alongside logind/brightnessctl
+    services.udev.extraRules = lib.mkIf cfg.enableBacklight ''
+      ACTION=="add", SUBSYSTEM=="backlight", RUN+="${pkgs.coreutils}/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="${pkgs.coreutils}/bin/chmod g+w /sys/class/backlight/%k/brightness"
+    '';
+
+    programs.dconf.enable = lib.mkIf cfg.enableThemeSyncTools true;
 
     services.displayManager.sessionPackages = [
       cfg.package
@@ -87,6 +114,8 @@ in
       XDG_CURRENT_DESKTOP = "VEXEL";
       XDG_SESSION_TYPE = "wayland";
       NIXOS_OZONE_WL = "1";
+      MOZ_ENABLE_WAYLAND = "1";
+      QT_QPA_PLATFORM = "wayland;xcb";
     };
   };
 }

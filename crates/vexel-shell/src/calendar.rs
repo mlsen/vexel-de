@@ -88,22 +88,8 @@ fn iso_weeks_in_year(year: i32) -> u32 {
     }
 }
 
-pub fn month_name_de(month: u32) -> &'static str {
-    match month {
-        1 => "Januar",
-        2 => "Februar",
-        3 => "März",
-        4 => "April",
-        5 => "Mai",
-        6 => "Juni",
-        7 => "Juli",
-        8 => "August",
-        9 => "September",
-        10 => "Oktober",
-        11 => "November",
-        12 => "Dezember",
-        _ => "Monat",
-    }
+pub fn month_name_localized(month: u32) -> String {
+    vexel_i18n::month_name(month)
 }
 
 pub struct CalendarState {
@@ -235,9 +221,10 @@ impl CalendarState {
             },
         );
         let today_kw = iso_week_number(self.today_ymd.0, self.today_ymd.1, self.today_ymd.2);
+        let week_abbr = vexel_i18n::t("shell.calendar.week_abbr");
         text.draw_text(
             canvas,
-            &format!("{clock_date}  ·  KW {today_kw:02}"),
+            &format!("{clock_date}  ·  {week_abbr} {today_kw:02}"),
             pad,
             y + (22.0 * s).round() as i32,
             (180.0 * s).round() as i32,
@@ -277,9 +264,10 @@ impl CalendarState {
                 card
             },
         );
+        let today_lbl = vexel_i18n::t("shell.calendar.today");
         text.draw_text(
             canvas,
-            "Heute",
+            &today_lbl,
             today_rect.x,
             today_rect.y,
             today_rect.w,
@@ -379,7 +367,7 @@ impl CalendarState {
             self.hit_zones.push((rect, hit));
         }
 
-        let month_title = format!("{} {}", month_name_de(self.view_month), self.view_year);
+        let month_title = format!("{} {}", month_name_localized(self.view_month), self.view_year);
         text.draw_text(
             canvas,
             &month_title,
@@ -402,12 +390,22 @@ impl CalendarState {
         let inner_w = w - pad * 2;
         let cell_w = inner_w / 8;
         let hdr_row_h = (22.0 * s).round() as i32;
-        let col_labels = ["KW", "Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+        let wd_short = vexel_i18n::weekdays_short();
+        let col_labels: [String; 8] = [
+            week_abbr,
+            wd_short[0].clone(),
+            wd_short[1].clone(),
+            wd_short[2].clone(),
+            wd_short[3].clone(),
+            wd_short[4].clone(),
+            wd_short[5].clone(),
+            wd_short[6].clone(),
+        ];
         for (col, lbl) in col_labels.iter().enumerate() {
             let cx = pad + (col as i32) * cell_w;
             text.draw_text(
                 canvas,
-                lbl,
+                lbl.as_str(),
                 cx,
                 y,
                 cell_w,

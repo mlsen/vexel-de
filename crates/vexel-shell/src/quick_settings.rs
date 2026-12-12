@@ -8,6 +8,17 @@ use crate::taskbar::HitRect;
 pub const QS_WIDTH: u32 = 368;
 pub const QS_HEIGHT: u32 = 528;
 
+pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
+    let mut h = QS_HEIGHT;
+    if sys.bluetooth.available || sys.battery.is_some() {
+        h += 60;
+    }
+    if sys.brightness_pct.is_some() {
+        h += 54;
+    }
+    h
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuickSettingsHit {
     Close,
@@ -16,7 +27,9 @@ pub enum QuickSettingsHit {
     ToggleWifi,
     ToggleDnd,
     ToggleNightLight,
+    ToggleBluetooth,
     VolumeSlider,
+    BrightnessSlider,
     SetScale(u32), // scale * 100 (e.g. 125 -> 1.25)
     SetTheme(&'static str),
     ClearNotifications,
@@ -26,7 +39,9 @@ pub enum QuickSettingsHit {
 pub struct QuickSettingsState {
     pub hovered: Option<QuickSettingsHit>,
     pub dragging_volume: bool,
+    pub dragging_brightness: bool,
     pub slider_rect: Option<HitRect>,
+    pub brightness_slider_rect: Option<HitRect>,
     pub hit_zones: Vec<(HitRect, QuickSettingsHit)>,
     pub render_scale: f32,
 }
@@ -36,7 +51,9 @@ impl QuickSettingsState {
         Self {
             hovered: None,
             dragging_volume: false,
+            dragging_brightness: false,
             slider_rect: None,
+            brightness_slider_rect: None,
             hit_zones: Vec::new(),
             render_scale: 2.0,
         }
@@ -59,6 +76,13 @@ impl QuickSettingsState {
         Some((frac * 100.0).round() as u8)
     }
 
+    pub fn brightness_pct_from_x(&self, px: f64) -> Option<u8> {
+        let rect = self.brightness_slider_rect?;
+        let sx = px * (self.render_scale as f64);
+        let frac = ((sx - rect.x as f64) / (rect.w.max(1) as f64)).clamp(0.0, 1.0);
+        Some((frac * 100.0).round().clamp(5.0, 100.0) as u8)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -74,6 +98,7 @@ impl QuickSettingsState {
     ) {
         self.hit_zones.clear();
         self.slider_rect = None;
+        self.brightness_slider_rect = None;
         self.render_scale = buf_scale;
 
         let w = canvas.width() as i32;
@@ -124,9 +149,10 @@ impl QuickSettingsState {
 
         // 1. Header
         let hdr_h = (24.0 * s).round() as i32;
+        let qs_title = vexel_i18n::t("shell.quick_settings.title");
         text.draw_text(
             canvas,
-            "Quick Settings",
+            &qs_title,
             pad,
             y,
             w - pad * 2 - (28.0 * s).round() as i32,
@@ -160,9 +186,10 @@ impl QuickSettingsState {
                 card
             },
         );
+        let settings_short = vexel_i18n::t("shell.quick_settings.settings_short");
         text.draw_text(
             canvas,
-            "Einstell.",
+            &settings_short,
             settings_rect.x,
             settings_rect.y,
             settings_rect.w,
@@ -223,41 +250,56 @@ impl QuickSettingsState {
         let tile_h = (52.0 * s).round() as i32;
 
         let audio_sub = if sys.muted {
-            "Stumm".to_string()
+            vexel_i18n::t("shell.quick_settings.muted")
         } else {
-            format!("{}% aktiv", sys.volume_pct)
+            vexel_i18n::tf(
+                "shell.quick_settings.volume_active",
+                &[("pct", &sys.volume_pct.to_string())],
+            )
         };
         let net_title = match sys.net_kind {
-            NetKind::Wifi => "WLAN",
-            NetKind::Ethernet => "Ethernet",
-            NetKind::Offline => "Netzwerk",
+            NetKind::Wifi => vexel_i18n::t("shell.quick_settings.wifi"),
+            NetKind::Ethernet => vexel_i18n::t("shell.quick_settings.ethernet"),
+            NetKind::Offline => vexel_i18n::t("shell.quick_settings.network"),
         };
-        let tiles: [(QuickSettingsHit, &str, String, bool); 4] = [
+        let net_sub = if sys.net_kind == NetKind::Offline {
+            vexel_i18n::t("shell.quick_settings.offline")
+        } else {
+            sys.net_label.clone()
+        };
+        let tiles: [(QuickSettingsHit, String, String, bool); 4] = [
             (
                 QuickSettingsHit::ToggleMute,
-                "Audio",
+                vexel_i18n::t("shell.quick_settings.audio"),
                 audio_sub,
                 !sys.muted,
             ),
             (
                 QuickSettingsHit::ToggleWifi,
                 net_title,
-                sys.net_label.clone(),
+                net_sub,
                 sys.net_kind != NetKind::Offline,
             ),
             (
                 QuickSettingsHit::ToggleDnd,
-                "Nicht stören",
-                if dnd { "Toasts stumm".into() } else { "Benachr. an".into() },
+                vexel_i18n::t("shell.quick_settings.dnd"),
+                if dnd {
+                    vexel_i18n::t("shell.quick_settings.dnd_on")
+                } else {
+                    vexel_i18n::t("shell.quick_settings.dnd_off")
+                },
                 dnd,
             ),
             (
                 QuickSettingsHit::ToggleNightLight,
-                "Nachtlicht",
+                vexel_i18n::t("shell.quick_settings.night_light"),
                 if night_light_enabled {
-                    format!("{night_light_temp_k}K aktiv")
+                    vexel_i18n::tf(
+                        "shell.quick_settings.night_light_on",
+                        &[("temp", &night_light_temp_k.to_string())],
+                    )
                 } else {
-                    "Aus (6500K)".into()
+                    vexel_i18n::t("shell.quick_settings.night_light_off")
                 },
                 night_light_enabled,
             ),
@@ -306,7 +348,7 @@ impl QuickSettingsState {
             let tpad = (10.0 * s).round() as i32;
             text.draw_text(
                 canvas,
-                label,
+                &label,
                 rect.x + tpad,
                 rect.y + (7.0 * s).round() as i32,
                 rect.w - tpad * 2,
@@ -339,13 +381,132 @@ impl QuickSettingsState {
             self.hit_zones.push((rect, hit));
         }
 
-        y += tile_h * 2 + gap + (12.0 * s).round() as i32;
+        y += tile_h * 2 + gap * 2;
+
+        // 2b. Optional Laptop Row: Bluetooth Toggle + Battery Status Card
+        let mut extra_tiles: Vec<(Option<QuickSettingsHit>, String, String, bool, bool)> = Vec::new();
+        if sys.bluetooth.available {
+            let bt_sub = if sys.bluetooth.powered {
+                sys.bluetooth
+                    .connected_name
+                    .clone()
+                    .unwrap_or_else(|| vexel_i18n::t("shell.quick_settings.bt_on"))
+            } else {
+                vexel_i18n::t("shell.quick_settings.bt_off")
+            };
+            extra_tiles.push((
+                Some(QuickSettingsHit::ToggleBluetooth),
+                vexel_i18n::t("shell.quick_settings.bluetooth"),
+                bt_sub,
+                sys.bluetooth.powered,
+                false,
+            ));
+        }
+        if let Some(ref bat) = sys.battery {
+            let bat_sub = if bat.charging {
+                vexel_i18n::tf("shell.quick_settings.bat_charging", &[("pct", &bat.percent.to_string())])
+            } else if bat.full {
+                vexel_i18n::tf("shell.quick_settings.bat_full", &[("pct", &bat.percent.to_string())])
+            } else {
+                vexel_i18n::tf("shell.quick_settings.bat_discharging", &[("pct", &bat.percent.to_string())])
+            };
+            let is_low = !bat.charging && bat.percent <= 20;
+            extra_tiles.push((
+                None,
+                vexel_i18n::t("shell.quick_settings.battery"),
+                bat_sub,
+                bat.charging,
+                is_low,
+            ));
+        }
+        if !extra_tiles.is_empty() {
+            let cols = extra_tiles.len() as i32;
+            let e_tile_w = (inner_w - gap * (cols - 1)) / cols;
+            let tpad = (10.0 * s).round() as i32;
+            for (idx, (hit_opt, label, sub, active, warn_low)) in extra_tiles.into_iter().enumerate() {
+                let rect = HitRect {
+                    x: pad + (idx as i32) * (e_tile_w + gap),
+                    y,
+                    w: e_tile_w,
+                    h: tile_h,
+                };
+                let hovered = hit_opt.is_some() && self.hovered == hit_opt;
+                let tile_bg = if warn_low {
+                    err.with_alpha(48)
+                } else if active {
+                    if hovered { accent.with_alpha(230) } else { accent }
+                } else if hovered {
+                    hover_bg
+                } else {
+                    card
+                };
+                let fg_pri = if active && !warn_low { accent_txt } else { text_pri };
+                let fg_sec = if warn_low {
+                    err
+                } else if active {
+                    accent_txt.with_alpha(210)
+                } else {
+                    text_sec
+                };
+                canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r, tile_bg);
+                if !active || warn_low {
+                    canvas.stroke_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        tile_r,
+                        (1.0 * s).max(1.0),
+                        if warn_low { err } else { border },
+                    );
+                }
+                text.draw_text(
+                    canvas,
+                    &label,
+                    rect.x + tpad,
+                    rect.y + (7.0 * s).round() as i32,
+                    rect.w - tpad * 2,
+                    (20.0 * s).round() as i32,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: body_sz,
+                        bold: true,
+                        color: fg_pri,
+                        align: TextAlign::Left,
+                    },
+                );
+                text.draw_text(
+                    canvas,
+                    &sub,
+                    rect.x + tpad,
+                    rect.y + (27.0 * s).round() as i32,
+                    rect.w - tpad * 2,
+                    (18.0 * s).round() as i32,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: small_sz,
+                        bold: false,
+                        color: fg_sec,
+                        align: TextAlign::Left,
+                    },
+                );
+                if let Some(hit) = hit_opt {
+                    self.hit_zones.push((rect, hit));
+                }
+            }
+            y += tile_h + (12.0 * s).round() as i32;
+        } else {
+            y += (4.0 * s).round() as i32;
+        }
 
         // 3. Volume Slider
         let vol_lbl_h = (18.0 * s).round() as i32;
+        let vol_lbl = vexel_i18n::t("shell.quick_settings.volume");
         text.draw_text(
             canvas,
-            "Lautstärke",
+            &vol_lbl,
             pad,
             y,
             inner_w / 2,
@@ -360,7 +521,10 @@ impl QuickSettingsState {
             },
         );
         let vol_val = if sys.muted {
-            format!("Stumm ({}%)", sys.volume_pct)
+            vexel_i18n::tf(
+                "shell.quick_settings.volume_muted_pct",
+                &[("pct", &sys.volume_pct.to_string())],
+            )
         } else {
             format!("{}%", sys.volume_pct)
         };
@@ -421,10 +585,85 @@ impl QuickSettingsState {
         self.hit_zones.push((slider_rect, QuickSettingsHit::VolumeSlider));
         y += slider_hit_h + (12.0 * s).round() as i32;
 
+        // 3b. Optional Laptop Backlight Brightness Slider
+        if let Some(bright_pct) = sys.brightness_pct {
+            let br_lbl = vexel_i18n::t("shell.quick_settings.brightness");
+            text.draw_text(
+                canvas,
+                &br_lbl,
+                pad,
+                y,
+                inner_w / 2,
+                vol_lbl_h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: true,
+                    color: text_sec,
+                    align: TextAlign::Left,
+                },
+            );
+            let br_val = format!("{bright_pct}%");
+            text.draw_text(
+                canvas,
+                &br_val,
+                pad + inner_w / 2,
+                y,
+                inner_w / 2,
+                vol_lbl_h,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: small_sz,
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Right,
+                },
+            );
+            y += vol_lbl_h + (6.0 * s).round() as i32;
+
+            let br_rect = HitRect {
+                x: pad,
+                y,
+                w: inner_w,
+                h: slider_hit_h,
+            };
+            let br_track_y = y as f32 + (slider_hit_h as f32 - track_h) * 0.5;
+            canvas.fill_rounded_rect(
+                br_rect.x as f32,
+                br_track_y,
+                br_rect.w as f32,
+                track_h,
+                track_h * 0.5,
+                border,
+            );
+            let bfrac = (bright_pct as f32 / 100.0).clamp(0.0, 1.0);
+            let bfill_w = (br_rect.w as f32 * bfrac).max(track_h);
+            canvas.fill_rounded_rect(
+                br_rect.x as f32,
+                br_track_y,
+                bfill_w,
+                track_h,
+                track_h * 0.5,
+                accent,
+            );
+            let bknob_x = (br_rect.x as f32 + br_rect.w as f32 * bfrac - knob_d * 0.5)
+                .clamp(br_rect.x as f32, (br_rect.x + br_rect.w) as f32 - knob_d);
+            let bknob_y = y as f32 + (slider_hit_h as f32 - knob_d) * 0.5;
+            canvas.fill_rounded_rect(bknob_x, bknob_y, knob_d, knob_d, knob_d * 0.5, accent_txt);
+            canvas.stroke_rounded_rect(bknob_x, bknob_y, knob_d, knob_d, knob_d * 0.5, (1.5 * s).max(1.0), accent);
+
+            self.brightness_slider_rect = Some(br_rect);
+            self.hit_zones.push((br_rect, QuickSettingsHit::BrightnessSlider));
+            y += slider_hit_h + (12.0 * s).round() as i32;
+        }
+
         // 4. Live UI Scale Pills
+        let scale_lbl = vexel_i18n::t("shell.quick_settings.scale");
         text.draw_text(
             canvas,
-            "Skalierung",
+            &scale_lbl,
             pad,
             y,
             inner_w,
@@ -575,7 +814,10 @@ impl QuickSettingsState {
         y += (10.0 * s).round() as i32;
 
         // 6. Notification Center Header + List
-        let notif_hdr = format!("Benachrichtigungen ({})", notifications.len());
+        let notif_hdr = vexel_i18n::tf(
+            "shell.quick_settings.notifications_header",
+            &[("count", &notifications.len().to_string())],
+        );
         text.draw_text(
             canvas,
             &notif_hdr,
@@ -609,9 +851,10 @@ impl QuickSettingsState {
                     hover_bg,
                 );
             }
+            let clr_lbl = vexel_i18n::t("shell.quick_settings.clear_all");
             text.draw_text(
                 canvas,
-                "Alle löschen",
+                &clr_lbl,
                 clr_rect.x,
                 clr_rect.y,
                 clr_rect.w,
@@ -631,9 +874,10 @@ impl QuickSettingsState {
 
         let rem_h = (h - y - pad).max(0);
         if notifications.is_empty() {
+            let no_notif = vexel_i18n::t("shell.quick_settings.no_notifications");
             text.draw_text(
                 canvas,
-                "Keine Benachrichtigungen",
+                &no_notif,
                 pad,
                 y,
                 inner_w,

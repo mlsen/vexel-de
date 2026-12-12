@@ -5,10 +5,12 @@ use vexel_ui::{Canvas, Color, RasterizedGlyph, TextAlign, TextEngine, TextStyle}
 
 use crate::grid::{GridPos, SearchMatch, TermColor, TerminalGrid};
 use crate::palette::TerminalPalette;
+use crate::split::{DividerLayout, PaneId, PaneLayout, PaneRect, SplitId, SplitNode};
 
 pub const TABBAR_HEIGHT_LOGICAL: i32 = 30;
 pub const GRID_PAD_X_LOGICAL: i32 = 10;
 pub const GRID_PAD_Y_LOGICAL: i32 = 8;
+pub const SPLIT_DIVIDER_LOGICAL: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -101,10 +103,10 @@ pub struct TermRenderer {
     pub atlas: GlyphAtlas,
     pub tab_hits: Vec<(Rect, TabBarHit)>,
     pub hovered_tab: Option<TabBarHit>,
+    pub hovered_divider: Option<SplitId>,
     pub render_scale: f32,
-    pub grid_origin_phys: (i32, i32),
-    /// Per-pane `(origin_x, origin_y, width_px)` in physical pixels for click-to-focus & hit-testing
-    pub pane_rects_phys: Vec<(i32, i32, i32)>,
+    pub pane_layouts: Vec<PaneLayout>,
+    pub divider_layouts: Vec<DividerLayout>,
 }
 
 impl TermRenderer {
@@ -113,26 +115,99 @@ impl TermRenderer {
             atlas: GlyphAtlas::new(),
             tab_hits: Vec::new(),
             hovered_tab: None,
+            hovered_divider: None,
             render_scale: 2.0,
-            grid_origin_phys: (20, 76),
-            pane_rects_phys: Vec::new(),
+            pane_layouts: Vec::new(),
+            divider_layouts: Vec::new(),
         }
     }
 
-    pub fn hit_test_pane(&self, logical_x: f64, logical_y: f64) -> Option<usize> {
+    pub fn divider_px(buf_scale: f32) -> i32 {
+        (SPLIT_DIVIDER_LOGICAL as f32 * buf_scale).round().max(2.0) as i32
+    }
+
+    pub fn content_bounds_phys(logical_w: u32, logical_h: u32, buf_scale: f32) -> PaneRect {
+        let phys_w = (logical_w as f32 * buf_scale).round() as i32;
+        let phys_h = (logical_h as f32 * buf_scale).round() as i32;
+        let tab_h = (TABBAR_HEIGHT_LOGICAL as f32 * buf_scale).round() as i32;
+        PaneRect {
+            x: 0,
+            y: tab_h,
+            w: phys_w.max(1),
+            h: (phys_h - tab_h).max(1),
+        }
+    }
+
+    pub fn ensure_font_metrics(
+        &mut self,
+        text: &mut TextEngine,
+        theme: &Theme,
+        font_pt: f32,
+        buf_scale: f32,
+    ) {
+        let size_px = (font_pt * buf_scale).clamp(14.0, 64.0);
+        self.atlas
+            .ensure_metrics(text, &theme.typography.mono_font, size_px);
+    }
+
+    pub fn compute_layout_for_tree(
+        tree: &SplitNode,
+        logical_w: u32,
+        logical_h: u32,
+        buf_scale: f32,
+    ) -> (Vec<PaneLayout>, Vec<DividerLayout>) {
+        let bounds = Self::content_bounds_phys(logical_w, logical_h, buf_scale);
+        let div_px = Self::divider_px(buf_scale);
+        let mut panes = Vec::new();
+        let mut dividers = Vec::new();
+        tree.layout(bounds, div_px, &mut panes, &mut dividers);
+        (panes, dividers)
+    }
+
+    pub fn min_pane_size_phys(&self, buf_scale: f32) -> (i32, i32) {
+        let pad_x = (GRID_PAD_X_LOGICAL as f32 * buf_scale).round() as i32;
+        let pad_y = (GRID_PAD_Y_LOGICAL as f32 * buf_scale).round() as i32;
+        let sb_reserve = (8.0 * buf_scale).round() as i32;
+        let min_w = pad_x * 2 + sb_reserve + self.atlas.cell_w * 10;
+        let min_h = pad_y * 2 + self.atlas.cell_h * 2;
+        (min_w, min_h)
+    }
+
+    pub fn compute_grid_dims_for_rect(&self, rect: PaneRect, buf_scale: f32) -> (usize, usize) {
+        let pad_x = (GRID_PAD_X_LOGICAL as f32 * buf_scale).round() as i32;
+        let pad_y = (GRID_PAD_Y_LOGICAL as f32 * buf_scale).round() as i32;
+        let sb_reserve = (8.0 * buf_scale).round() as i32;
+
+        let usable_w = (rect.w - pad_x * 2 - sb_reserve).max(self.atlas.cell_w * 10);
+        let usable_h = (rect.h - pad_y * 2).max(self.atlas.cell_h * 2);
+
+        let cols = (usable_w / self.atlas.cell_w).max(10) as usize;
+        let rows = (usable_h / self.atlas.cell_h).max(2) as usize;
+        (cols, rows)
+    }
+
+    pub fn hit_test_divider(&self, logical_x: f64, logical_y: f64) -> Option<DividerLayout> {
         let px = (logical_x * self.render_scale as f64).round() as i32;
         let py = (logical_y * self.render_scale as f64).round() as i32;
-        for (i, &(ox, oy, pw)) in self.pane_rects_phys.iter().enumerate() {
-            if py >= oy && px >= ox - 8 && px <= ox + pw + 8 {
-                return Some(i);
-            }
-        }
-        None
+        let margin = (4.0 * self.render_scale).round().max(4.0) as i32;
+        self.divider_layouts
+            .iter()
+            .copied()
+            .find(|div| div.hit_test(px, py, margin))
+    }
+
+    pub fn hit_test_pane(&self, logical_x: f64, logical_y: f64) -> Option<PaneId> {
+        let px = (logical_x * self.render_scale as f64).round() as i32;
+        let py = (logical_y * self.render_scale as f64).round() as i32;
+        self.pane_layouts
+            .iter()
+            .find(|p| p.rect.contains(px, py))
+            .map(|p| p.pane_id)
     }
 
     pub fn pixel_to_cell_in_pane(
         &self,
-        pane_idx: usize,
+        pane_id: PaneId,
         logical_x: f64,
         logical_y: f64,
         cols: usize,
@@ -140,14 +215,18 @@ impl TermRenderer {
     ) -> Option<GridPos> {
         let px = (logical_x * self.render_scale as f64).round() as i32;
         let py = (logical_y * self.render_scale as f64).round() as i32;
-        let (ox, oy) = self
-            .pane_rects_phys
-            .get(pane_idx)
-            .map(|&(x, y, _)| (x, y))
-            .unwrap_or(self.grid_origin_phys);
-        if py < oy {
+        let pad_x = (GRID_PAD_X_LOGICAL as f32 * self.render_scale).round() as i32;
+        let pad_y = (GRID_PAD_Y_LOGICAL as f32 * self.render_scale).round() as i32;
+        let rect = self
+            .pane_layouts
+            .iter()
+            .find(|p| p.pane_id == pane_id)?
+            .rect;
+        if py < rect.y {
             return None;
         }
+        let ox = rect.x + pad_x;
+        let oy = rect.y + pad_y;
         let col = ((px - ox).max(0) / self.atlas.cell_w.max(1)) as usize;
         let row = ((py - oy).max(0) / self.atlas.cell_h.max(1)) as usize;
         Some(GridPos {
@@ -167,38 +246,6 @@ impl TermRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn compute_grid_dims(
-        &mut self,
-        text: &mut TextEngine,
-        theme: &Theme,
-        logical_w: u32,
-        logical_h: u32,
-        font_pt: f32,
-        buf_scale: f32,
-        pane_count: usize,
-    ) -> (usize, usize) {
-        let phys_w = (logical_w as f32 * buf_scale).round() as i32;
-        let phys_h = (logical_h as f32 * buf_scale).round() as i32;
-        let size_px = (font_pt * buf_scale).clamp(14.0, 64.0);
-        self.atlas
-            .ensure_metrics(text, &theme.typography.mono_font, size_px);
-
-        let pad_x = (GRID_PAD_X_LOGICAL as f32 * buf_scale).round() as i32;
-        let pad_y = (GRID_PAD_Y_LOGICAL as f32 * buf_scale).round() as i32;
-        let tab_h = (TABBAR_HEIGHT_LOGICAL as f32 * buf_scale).round() as i32;
-        let sb_reserve = (8.0 * buf_scale).round() as i32;
-        let n = pane_count.clamp(1, 2) as i32;
-        let pane_phys_w = phys_w / n;
-
-        let usable_w = (pane_phys_w - pad_x * 2 - sb_reserve).max(self.atlas.cell_w * 10);
-        let usable_h = (phys_h - tab_h - pad_y * 2).max(self.atlas.cell_h * 2);
-
-        let cols = (usable_w / self.atlas.cell_w).max(10) as usize;
-        let rows = (usable_h / self.atlas.cell_h).max(2) as usize;
-        (cols, rows)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         canvas: &mut Canvas,
@@ -207,18 +254,25 @@ impl TermRenderer {
         palette: &TerminalPalette,
         tab_titles: &[String],
         active_tab: usize,
-        panes: &[&TerminalGrid],
-        active_pane: usize,
+        tree: &SplitNode,
+        panes: &[(PaneId, &TerminalGrid)],
+        active_pane: PaneId,
+        dragging_divider: Option<SplitId>,
         search: Option<SearchOverlay<'_>>,
         font_pt: f32,
         window_focused: bool,
         buf_scale: f32,
     ) {
         self.tab_hits.clear();
-        self.pane_rects_phys.clear();
+        self.pane_layouts.clear();
+        self.divider_layouts.clear();
         self.render_scale = buf_scale;
 
-        let Some(&grid) = panes.get(active_pane).or_else(|| panes.first()) else {
+        let Some(&(_, grid)) = panes
+            .iter()
+            .find(|&&(id, _)| id == active_pane)
+            .or_else(|| panes.first())
+        else {
             return;
         };
 
@@ -428,34 +482,44 @@ impl TermRenderer {
         );
         self.tab_hits.push((plus_rect, TabBarHit::NewTab));
 
-        // 2. Terminal Cell Grid(s) — single pane or side-by-side split panes!
+        // 2. Terminal Cell Grid(s) — arbitrary 2D binary split-pane layout!
         let pad_x = (GRID_PAD_X_LOGICAL as f32 * s).round() as i32;
         let pad_y = (GRID_PAD_Y_LOGICAL as f32 * s).round() as i32;
-        let oy = tab_h + pad_y;
-        self.grid_origin_phys = (pad_x, oy);
+        let content_bounds = PaneRect {
+            x: 0,
+            y: tab_h,
+            w: w.max(1),
+            h: (h - tab_h).max(1),
+        };
+        let div_px = Self::divider_px(s);
+        tree.layout(
+            content_bounds,
+            div_px,
+            &mut self.pane_layouts,
+            &mut self.divider_layouts,
+        );
 
         let cw = self.atlas.cell_w;
         let ch = self.atlas.cell_h;
-        let pane_count = panes.len().max(1);
-        let pane_slot_w = w / pane_count as i32;
+        let multi_pane = self.pane_layouts.len() > 1;
 
-        for (p_idx, p_grid) in panes.iter().enumerate() {
-            let slot_x = (p_idx as i32) * pane_slot_w;
-            let slot_right = if p_idx + 1 == pane_count { w } else { slot_x + pane_slot_w };
-            let ox = slot_x + pad_x;
-            self.pane_rects_phys.push((ox, oy, slot_right - slot_x - pad_x * 2));
+        for pane_layout in &self.pane_layouts {
+            let Some(&(_, p_grid)) = panes.iter().find(|&&(id, _)| id == pane_layout.pane_id)
+            else {
+                continue;
+            };
+            let rect = pane_layout.rect;
+            let ox = rect.x + pad_x;
+            let oy = rect.y + pad_y;
+            let slot_right = rect.right();
+            let slot_bottom = rect.bottom();
 
-            let is_active_pane = p_idx == active_pane;
+            let is_active_pane = pane_layout.pane_id == active_pane;
             let pane_focused = window_focused && is_active_pane;
-            if pane_count > 1 {
-                if p_idx > 0 {
-                    let div_w = (2.0 * s).round().max(2.0) as i32;
-                    canvas.fill_rect_fast(slot_x, tab_h, div_w, h - tab_h, palette.border);
-                }
-                if is_active_pane {
-                    let bar_h = (2.0 * s).round().max(2.0) as i32;
-                    canvas.fill_rect_fast(slot_x, tab_h, slot_right - slot_x, bar_h, palette.accent);
-                }
+
+            if multi_pane && is_active_pane {
+                let bar_h = (2.0 * s).round().max(2.0) as i32;
+                canvas.fill_rect_fast(rect.x, rect.y, rect.w, bar_h, palette.accent);
             }
 
             let cursor_vis = p_grid.cursor_visible && p_grid.scroll_offset == 0;
@@ -466,14 +530,14 @@ impl TermRenderer {
                     continue;
                 };
                 let cell_y = oy + (row as i32) * ch;
-                if cell_y >= h {
+                if cell_y + ch > slot_bottom {
                     break;
                 }
                 let abs_line = p_grid.abs_line_for_visible_row(row);
 
                 for (col, &cell) in line.iter().enumerate().take(p_grid.cols) {
                     let cell_x = ox + (col as i32) * cw;
-                    if cell_x >= slot_right {
+                    if cell_x + cw > slot_right {
                         break;
                     }
 
@@ -561,8 +625,8 @@ impl TermRenderer {
             // 3. Subtle right-edge scrollback indicator per pane
             let sb_len = p_grid.scrollback.len();
             if sb_len > 0 && !p_grid.is_alt_screen() {
-                let track_y = tab_h + pad_y;
-                let track_h = (h - track_y - pad_y).max(20);
+                let track_y = rect.y + pad_y;
+                let track_h = (rect.h - pad_y * 2).max(20);
                 let total_lines = (sb_len + p_grid.rows) as f32;
                 let thumb_h = ((p_grid.rows as f32 / total_lines) * track_h as f32)
                     .clamp(24.0 * s, track_h as f32);
@@ -579,6 +643,18 @@ impl TermRenderer {
             }
         }
 
+        // 3b. Render split dividers (accent highlight on hover or active drag)
+        for div in &self.divider_layouts {
+            let highlighted = dragging_divider == Some(div.split_id)
+                || self.hovered_divider == Some(div.split_id);
+            let col = if highlighted {
+                palette.accent
+            } else {
+                palette.border
+            };
+            canvas.fill_rect_fast(div.rect.x, div.rect.y, div.rect.w, div.rect.h, col);
+        }
+
         // 4. Floating Scrollback Search Bar (Ctrl+Shift+F)
         if let Some(so) = search {
             let bar_w = (310.0 * s).min((w as f32) - 24.0 * s).max(160.0);
@@ -590,7 +666,7 @@ impl TermRenderer {
 
             let count_lbl = if so.matches.is_empty() {
                 if so.query.is_empty() {
-                    "Suchen...".to_string()
+                    vexel_i18n::t("term.search_placeholder")
                 } else {
                     "0/0".to_string()
                 }

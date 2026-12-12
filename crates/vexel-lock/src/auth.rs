@@ -39,14 +39,12 @@ pub fn verify_password(username: &str, password: &str, demo_password: Option<&st
         return if password == expected {
             AuthResult::Success
         } else {
-            AuthResult::Failed("Falsches Passwort".into())
+            AuthResult::Failed(vexel_i18n::t("lock.wrong_password"))
         };
     }
 
     let Some(helper) = find_chkpwd_binary() else {
-        return AuthResult::Failed(
-            "Kein unix_chkpwd gefunden (starte mit --demo-password zum Testen)".into(),
-        );
+        return AuthResult::Failed(vexel_i18n::t("lock.no_chkpwd"));
     };
 
     let mut child = match Command::new(helper)
@@ -57,7 +55,12 @@ pub fn verify_password(username: &str, password: &str, demo_password: Option<&st
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return AuthResult::Failed(format!("Auth-Helper Fehler: {e}")),
+        Err(e) => {
+            return AuthResult::Failed(vexel_i18n::tf(
+                "lock.auth_helper_error",
+                &[("error", &e.to_string())],
+            ))
+        }
     };
 
     if let Some(mut stdin) = child.stdin.take() {
@@ -69,8 +72,11 @@ pub fn verify_password(username: &str, password: &str, demo_password: Option<&st
 
     match child.wait() {
         Ok(status) if status.success() => AuthResult::Success,
-        Ok(_) => AuthResult::Failed("Falsches Passwort".into()),
-        Err(e) => AuthResult::Failed(format!("Auth-Fehler: {e}")),
+        Ok(_) => AuthResult::Failed(vexel_i18n::t("lock.wrong_password")),
+        Err(e) => AuthResult::Failed(vexel_i18n::tf(
+            "lock.auth_error",
+            &[("error", &e.to_string())],
+        )),
     }
 }
 

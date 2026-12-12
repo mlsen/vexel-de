@@ -41,8 +41,8 @@ use wayland_client::{
 
 use crate::backend::{
     bundled_theme_choices, fallback_theme, ipc_get_stats, ipc_get_theme, ipc_list_outputs,
-    ipc_reload, ipc_set_output_scale, ipc_set_scale, ipc_set_theme, ipc_spawn, load_active_config,
-    read_host_info, AudioNetStatus, HostInfo, SysControlWorker, ThemeChoice,
+    ipc_reload, ipc_set_locale, ipc_set_output_scale, ipc_set_scale, ipc_set_theme, ipc_spawn,
+    load_active_config, read_host_info, AudioNetStatus, HostInfo, SysControlWorker, ThemeChoice,
 };
 use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState};
 
@@ -64,7 +64,7 @@ fn parse_initial_page() -> SettingsPage {
                 "desktop" | "windows" | "rules" => SettingsPage::Desktop,
                 "keybinds" | "keys" | "shortcuts" => SettingsPage::Keybinds,
                 "audio" | "network" | "sound" => SettingsPage::AudioNet,
-                "system" | "about" => SettingsPage::System,
+                "system" | "about" | "language" | "locale" | "region" => SettingsPage::System,
                 _ => SettingsPage::Appearance,
             };
         }
@@ -158,18 +158,24 @@ impl SettingsApp {
                 match ipc_reload() {
                     Ok(()) => {
                         self.refresh_wm_state();
-                        self.set_status(format!(
-                            "Gespeichert & live geladen ({})",
-                            self.config_path.display()
+                        self.set_status(vexel_i18n::tf(
+                            "settings.status.saved_live",
+                            &[("path", &self.config_path.display().to_string())],
                         ));
                     }
                     Err(err) => {
-                        self.set_status(format!("Gespeichert (WM Reload: {err})"));
+                        self.set_status(vexel_i18n::tf(
+                            "settings.status.saved_wm_err",
+                            &[("error", &err)],
+                        ));
                     }
                 }
             }
             Err(err) => {
-                self.set_status(format!("Speichern fehlgeschlagen: {err}"));
+                self.set_status(vexel_i18n::tf(
+                    "settings.status.save_failed",
+                    &[("error", &err.to_string())],
+                ));
             }
         }
     }
@@ -212,10 +218,16 @@ impl SettingsApp {
                             if let Some(live) = ipc_get_theme() {
                                 self.theme = live;
                             }
-                            self.set_status(format!("Theme '{}' live aktiviert", choice.name));
+                            self.set_status(vexel_i18n::tf(
+                                "settings.status.theme_live",
+                                &[("name", choice.name)],
+                            ));
                         }
                         Err(e) => {
-                            self.set_status(format!("Theme '{}' gewählt ({e})", choice.name));
+                            self.set_status(vexel_i18n::tf(
+                                "settings.status.theme_selected",
+                                &[("name", choice.name), ("error", &e)],
+                            ));
                         }
                     }
                 }
@@ -230,16 +242,30 @@ impl SettingsApp {
                 self.apply_global_scale(next_pct as f32 / 100.0);
             }
             SettingsHit::RunThemeSync => {
-                let is_nested = std::env::var_os("DISPLAY").is_some();
+                let is_nested = match std::env::var("VEXEL_SESSION_BACKEND").as_deref() {
+                    Ok("drm") => false,
+                    Ok("winit") => true,
+                    _ => std::env::var_os("DISPLAY").is_some(),
+                };
                 match vexel_protocol::sync_theme_to_system(&self.theme, !is_nested) {
                     Ok(rep) => {
-                        self.set_status(format!(
-                            "Theme-Sync OK ({} Dateien, Host={})",
-                            rep.written_files.len(),
-                            if rep.host_applied { "aktiv" } else { "geschützt/nested" }
+                        let host_lbl = if rep.host_applied {
+                            vexel_i18n::t("settings.status.theme_sync_active")
+                        } else {
+                            vexel_i18n::t("settings.status.theme_sync_nested")
+                        };
+                        self.set_status(vexel_i18n::tf(
+                            "settings.status.theme_sync_ok",
+                            &[
+                                ("count", &rep.written_files.len().to_string()),
+                                ("host", &host_lbl),
+                            ],
                         ));
                     }
-                    Err(e) => self.set_status(format!("Theme-Sync Fehler: {e}")),
+                    Err(e) => self.set_status(vexel_i18n::tf(
+                        "settings.status.theme_sync_err",
+                        &[("error", &e.to_string())],
+                    )),
                 }
             }
             SettingsHit::SelectOutput(idx) => {
@@ -259,7 +285,10 @@ impl SettingsApp {
                         let _ = ipc_set_output_scale(&out.name, global);
                         self.unsaved = true;
                         self.refresh_wm_state();
-                        self.set_status(format!("{}: auf Auto/Global gesetzt", out.name));
+                        self.set_status(vexel_i18n::tf(
+                            "settings.status.output_auto",
+                            &[("name", &out.name)],
+                        ));
                     } else {
                         let sc = (pct as f32 / 100.0).clamp(0.5, 3.0);
                         self.config.output_scales.insert(out.name.clone(), sc);
@@ -267,7 +296,10 @@ impl SettingsApp {
                         match ipc_set_output_scale(&out.name, sc) {
                             Ok(()) => {
                                 self.refresh_wm_state();
-                                self.set_status(format!("{}: Skalierung {pct}% live aktiv", out.name));
+                                self.set_status(vexel_i18n::tf(
+                                    "settings.status.output_scale_live",
+                                    &[("name", &out.name), ("pct", &pct.to_string())],
+                                ));
                             }
                             Err(e) => self.set_status(format!("{}: {e}", out.name)),
                         }
@@ -276,7 +308,10 @@ impl SettingsApp {
             }
             SettingsHit::RefreshOutputs => {
                 self.refresh_wm_state();
-                self.set_status(format!("{} Monitor(e) erkannt", self.outputs.len()));
+                self.set_status(vexel_i18n::tf(
+                    "settings.status.monitors_detected",
+                    &[("count", &self.outputs.len().to_string())],
+                ));
             }
             SettingsHit::ToggleNightLight => {
                 self.config.night_light_enabled = !self.config.night_light_enabled;
@@ -305,14 +340,14 @@ impl SettingsApp {
             }
             SettingsHit::AddKeybind => {
                 if self.new_key.is_empty() {
-                    self.set_status("Bitte zuerst ein Tastenkürzel aufnehmen!");
+                    self.set_status(vexel_i18n::t("settings.status.capture_first"));
                     return;
                 }
                 let action = match self.new_action_kind {
                     NewActionKind::Spawn => {
                         let cmd = self.new_cmd_input.trim();
                         if cmd.is_empty() {
-                            self.set_status("Bitte einen Befehl zum Starten eingeben!");
+                            self.set_status(vexel_i18n::t("settings.status.enter_cmd_first"));
                             return;
                         }
                         BindAction::Spawn(cmd.to_string())
@@ -337,7 +372,10 @@ impl SettingsApp {
                 self.new_mods = VexelMods::default();
                 self.new_cmd_input.clear();
                 self.unsaved = true;
-                self.set_status(format!("Kürzel '{lbl}' hinzugefügt (Ctrl+S zum Aktivieren)"));
+                self.set_status(vexel_i18n::tf(
+                    "settings.status.keybind_added",
+                    &[("combo", &lbl)],
+                ));
             }
             SettingsHit::RecaptureRow(idx) => {
                 if idx < self.config.keybinds.len() {
@@ -349,9 +387,9 @@ impl SettingsApp {
                 if idx < self.config.keybinds.len() {
                     let removed = self.config.keybinds.remove(idx);
                     self.unsaved = true;
-                    self.set_status(format!(
-                        "Kürzel '{}' entfernt (Ctrl+S zum Speichern)",
-                        removed.combo_string()
+                    self.set_status(vexel_i18n::tf(
+                        "settings.status.keybind_removed",
+                        &[("combo", &removed.combo_string())],
                     ));
                 }
             }
@@ -375,7 +413,7 @@ impl SettingsApp {
             }
             SettingsHit::RefreshAudioNet => {
                 self.sys_worker.refresh();
-                self.set_status("Audio & Netzwerk aktualisiert");
+                self.set_status(vexel_i18n::t("settings.status.audio_net_refreshed"));
             }
             SettingsHit::OpenTaskMgr => {
                 ipc_spawn("vexel-taskmgr");
@@ -384,29 +422,86 @@ impl SettingsApp {
                 if let Some(path) = pick_wallpaper_dialog() {
                     self.config.wallpaper = Some(path.clone());
                     self.save_and_apply();
-                    self.set_status(format!("Wallpaper gesetzt: {path}"));
+                    self.set_status(vexel_i18n::tf(
+                        "settings.status.wallpaper_set",
+                        &[("path", &path)],
+                    ));
                 } else {
-                    self.set_status("Kein Bild gewählt (zenity/kdialog oder Pfad in vexel.kdl)");
+                    self.set_status(vexel_i18n::t("settings.status.wallpaper_none"));
                 }
             }
             SettingsHit::ClearWallpaper => {
                 self.config.wallpaper = None;
                 self.save_and_apply();
-                self.set_status("Prozedurales Theme-Wallpaper aktiv");
+                self.set_status(vexel_i18n::t("settings.status.wallpaper_default"));
+            }
+            SettingsHit::SetLocale(spec) => {
+                let is_auto = spec.is_empty() || spec.eq_ignore_ascii_case("auto");
+                self.config.locale = if is_auto { None } else { Some(spec.clone()) };
+                let active = vexel_i18n::set_locale(&spec);
+                self.window.set_title(vexel_i18n::t("settings.window_title"));
+                let _ = ipc_set_locale(if is_auto { "auto" } else { &spec });
+                self.save_and_apply();
+                let meta = vexel_i18n::current_meta();
+                let lbl = if is_auto {
+                    vexel_i18n::t("common.auto")
+                } else {
+                    meta.name
+                };
+                self.set_status(vexel_i18n::tf(
+                    "settings.status.locale_set",
+                    &[("label", &lbl), ("code", &active)],
+                ));
             }
             SettingsHit::SetIdleLock(secs) => {
                 self.config.idle_lock_secs = if secs > 0 { Some(secs) } else { None };
                 self.save_and_apply();
                 if secs == 0 {
-                    self.set_status("Auto-Lock deaktiviert");
+                    self.set_status(vexel_i18n::t("settings.status.idle_lock_off"));
                 } else {
-                    self.set_status(format!("Auto-Lock nach {} Min aktiv", secs / 60));
+                    self.set_status(vexel_i18n::tf(
+                        "settings.status.idle_lock_min",
+                        &[("mins", &(secs / 60).to_string())],
+                    ));
                 }
             }
-            SettingsHit::SetKbLayout(layout) => {
+            SettingsHit::SetKbLayout(layout, variant) => {
                 self.config.input.keyboard.layout = layout.to_string();
+                self.config.input.keyboard.variant = variant.to_string();
                 self.save_and_apply();
-                self.set_status(format!("XKB-Layout auf '{layout}' umgestellt"));
+                if variant.is_empty() {
+                    self.set_status(vexel_i18n::tf(
+                        "settings.status.kb_layout_set",
+                        &[("layout", layout)],
+                    ));
+                } else {
+                    self.set_status(vexel_i18n::tf(
+                        "settings.status.kb_layout_variant_set",
+                        &[("layout", layout), ("variant", variant)],
+                    ));
+                }
+            }
+            SettingsHit::ToggleCapsEscape => {
+                let mut opts: Vec<String> = self
+                    .config
+                    .input
+                    .keyboard
+                    .options
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if let Some(pos) = opts.iter().position(|o| o == "caps:escape") {
+                    opts.remove(pos);
+                    self.config.input.keyboard.options = opts.join(",");
+                    self.save_and_apply();
+                    self.set_status(vexel_i18n::t("settings.status.caps_escape_off"));
+                } else {
+                    opts.push("caps:escape".to_string());
+                    self.config.input.keyboard.options = opts.join(",");
+                    self.save_and_apply();
+                    self.set_status(vexel_i18n::t("settings.status.caps_escape_on"));
+                }
             }
             SettingsHit::StepRepeatDelay(delta) => {
                 let next = (self.config.input.keyboard.repeat_delay + delta).clamp(100, 1000);
@@ -484,10 +579,15 @@ impl SettingsApp {
             }
             SettingsHit::ReloadWm => match ipc_reload() {
                 Ok(()) => {
+                    vexel_i18n::reload();
+                    self.window.set_title(vexel_i18n::t("settings.window_title"));
                     self.refresh_wm_state();
-                    self.set_status("vexel-wm Konfiguration neu geladen");
+                    self.set_status(vexel_i18n::t("settings.status.wm_reloaded"));
                 }
-                Err(e) => self.set_status(format!("Reload fehlgeschlagen: {e}")),
+                Err(e) => self.set_status(vexel_i18n::tf(
+                    "settings.status.reload_failed",
+                    &[("error", &e)],
+                )),
             },
             SettingsHit::OpenConfigDir => {
                 let dir = self
@@ -501,7 +601,7 @@ impl SettingsApp {
             SettingsHit::ResetDefaults => {
                 self.config = VexelConfig::default();
                 self.unsaved = true;
-                self.set_status("Standardwerte geladen — klicke 'Speichern & Anwenden'");
+                self.set_status(vexel_i18n::t("settings.status.defaults_loaded"));
             }
             SettingsHit::SaveAndApply => {
                 self.save_and_apply();
@@ -513,12 +613,19 @@ impl SettingsApp {
         self.config.ui_scale = Some(scale);
         self.theme.typography.ui_scale = scale;
         self.unsaved = true;
+        let pct = format!("{:.0}", scale * 100.0);
         match ipc_set_scale(scale) {
             Ok(()) => {
                 self.refresh_wm_state();
-                self.set_status(format!("Skalierung {:.0}% live aktiv", scale * 100.0));
+                self.set_status(vexel_i18n::tf(
+                    "settings.status.scale_live",
+                    &[("pct", &pct)],
+                ));
             }
-            Err(e) => self.set_status(format!("Skalierung {:.0}% vorgemerkt ({e})", scale * 100.0)),
+            Err(e) => self.set_status(vexel_i18n::tf(
+                "settings.status.scale_staged",
+                &[("pct", &pct), ("error", &e)],
+            )),
         }
     }
 
@@ -1045,6 +1152,8 @@ fn main() {
         )
         .init();
 
+    vexel_i18n::init();
+
     let initial_page = parse_initial_page();
 
     let conn = match Connection::connect_to_env() {
@@ -1067,7 +1176,7 @@ fn main() {
 
     let surface = compositor_state.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title("VEXEL Einstellungen");
+    window.set_title(vexel_i18n::t("settings.window_title"));
     window.set_app_id("vexel-settings");
     window.set_min_size(Some((760, 500)));
     window.commit();
@@ -1141,6 +1250,9 @@ fn main() {
             error!("Wayland dispatch error: {e}");
             break;
         }
+        if app.exit {
+            break;
+        }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             if app.new_cmd_focused {
@@ -1189,6 +1301,9 @@ fn main() {
         }
 
         let _ = conn.flush();
+        if app.exit {
+            break;
+        }
 
         if let Some(guard) = event_queue.prepare_read() {
             let mut pfd = libc::pollfd {

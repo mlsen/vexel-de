@@ -470,7 +470,9 @@ impl XdgShellHandler for VexelState {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.mark_dirty();
         let key = surface.wl_surface().id().protocol_id();
-        self.window_meta.remove(&key);
+        if let Some(meta) = self.window_meta.remove(&key) {
+            self.window_mru.retain(|&id| id != meta.id);
+        }
         self.title_cache.remove(&key);
         self.chrome_cache.remove(&key);
         self.window_anims.remove(&key);
@@ -492,6 +494,10 @@ impl XdgShellHandler for VexelState {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             self.focus_window(&top, serial);
         } else {
+            if let Some(kb) = self.seat.get_keyboard() {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                kb.set_focus(self, None, serial);
+            }
             self.notify_shell("windows_changed");
         }
     }

@@ -233,7 +233,7 @@ impl NotificationStore {
                 app_name
             },
             summary: if summary.is_empty() {
-                "Benachrichtigung".to_string()
+                vexel_i18n::t("shell.notification_default")
             } else {
                 summary
             },

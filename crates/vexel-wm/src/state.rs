@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,8 +50,8 @@ use smithay::{
 };
 use tracing::{info, warn};
 use vexel_protocol::{
-    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, NightLightInfo,
-    PointerConfig, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowInfo,
+    DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, LocaleStateInfo,
+    NightLightInfo, PointerConfig, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowInfo,
 };
 use vexel_ui::TextEngine;
 
@@ -293,6 +293,14 @@ pub struct VexelState {
     pub last_user_activity: Instant,
     /// When set via `CaptureScreen` IPC, next rendered frame writes a raw RGBA dump to this path.
     pub pending_screenshot: Option<PathBuf>,
+    /// Queued VT switch (1..=12) triggered by Ctrl+Alt+F1..F12 on bare-metal DRM/KMS.
+    pub pending_vt_switch: Option<i32>,
+    /// Active XWayland DISPLAY (e.g. `:0`) managed by `xwayland-satellite` on DRM sessions.
+    pub xwayland_display: Option<String>,
+    /// Handle to the auto-spawned `vexel-shell` child process so `restart_shell` can hot-swap it.
+    pub shell_child: Option<Child>,
+    /// Optional dev binary directory (from `VEXEL_BIN_DIR` or `vexel-ctl dev-bin`) checked first for `vexel-*` apps.
+    pub dev_bin_dir: Option<PathBuf>,
 }
 
 impl VexelState {
@@ -335,7 +343,7 @@ impl VexelState {
         let kb_cfg = &config.input.keyboard;
         let xkb_cfg = XkbConfig {
             rules: "",
-            model: "",
+            model: kb_cfg.model.as_str(),
             layout: kb_cfg.layout.as_str(),
             variant: kb_cfg.variant.as_str(),
             options: if kb_cfg.options.is_empty() {
@@ -429,6 +437,12 @@ impl VexelState {
             damage_generation: 1,
             last_user_activity: Instant::now(),
             pending_screenshot: None,
+            pending_vt_switch: None,
+            xwayland_display: None,
+            shell_child: None,
+            dev_bin_dir: std::env::var_os("VEXEL_BIN_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir()),
         }
     }
 
@@ -1499,81 +1513,130 @@ impl VexelState {
         if let Some(win) = self.focused_window() {
             if let Some(toplevel) = win.toplevel() {
                 toplevel.send_close();
+                let _ = self.display_handle.flush_clients();
             }
         }
     }
 
-    pub fn spawn_shell_if_enabled(&self) {
+    pub fn resolve_first_party_bin(&self, program: &str) -> PathBuf {
+        if let Some(ref dev_dir) = self.dev_bin_dir {
+            let candidate = dev_dir.join(program);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        if let Some(sibling) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join(program)))
+            .filter(|p| p.is_file())
+        {
+            return sibling;
+        }
+        PathBuf::from(program)
+    }
+
+    fn apply_session_env(&self, cmd: &mut Command) {
+        cmd.env("WAYLAND_DISPLAY", &self.socket_name);
+        if let Some(ref disp) = self.xwayland_display {
+            cmd.env("DISPLAY", disp);
+        } else {
+            cmd.env_remove("DISPLAY");
+        }
+    }
+
+    fn spawn_shell_process(&mut self, override_bin: Option<&str>) -> Result<String, String> {
+        // Terminate any previously tracked shell process before launching the replacement
+        if let Some(mut old) = self.shell_child.take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+
+        let bin = match override_bin {
+            Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+            _ => self.resolve_first_party_bin("vexel-shell"),
+        };
+
+        let mut cmd = Command::new(&bin);
+        self.apply_session_env(&mut cmd);
+        match cmd.spawn() {
+            Ok(child) => {
+                let resolved = bin.display().to_string();
+                info!(path = %resolved, pid = child.id(), "spawned vexel-shell");
+                self.shell_child = Some(child);
+                Ok(resolved)
+            }
+            Err(err) => {
+                warn!(path = %bin.display(), error = %err, "failed to spawn vexel-shell");
+                Err(format!("failed to spawn {}: {err}", bin.display()))
+            }
+        }
+    }
+
+    pub fn spawn_shell_if_enabled(&mut self) {
         if self.apply_host_theme_sync {
             self.bootstrap_session_daemons();
         }
         if !self.auto_spawn_shell {
             return;
         }
-        let sibling = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|dir| dir.join("vexel-shell")));
-
-        if let Some(bin) = sibling.filter(|p| p.exists()) {
-            match Command::new(&bin)
-                .env("WAYLAND_DISPLAY", &self.socket_name)
-                .env_remove("DISPLAY")
-                .spawn()
-            {
-                Ok(_) => {
-                    info!(path = %bin.display(), "auto-spawned vexel-shell taskbar");
-                    return;
-                }
-                Err(err) => {
-                    warn!(path = %bin.display(), error = %err, "failed to spawn sibling vexel-shell")
-                }
-            }
-        }
-
-        if Command::new("vexel-shell")
-            .env("WAYLAND_DISPLAY", &self.socket_name)
-            .env_remove("DISPLAY")
-            .spawn()
-            .is_ok()
-        {
-            info!("auto-spawned vexel-shell from PATH");
-        } else {
-            info!("vexel-shell binary not found — run `cargo build` to enable auto-spawned taskbar");
+        if let Err(err) = self.spawn_shell_process(None) {
+            info!(error = %err, "vexel-shell binary not found — run `cargo build` to enable auto-spawned taskbar");
         }
     }
 
-    fn bootstrap_session_daemons(&self) {
+    pub fn restart_shell(&mut self, override_bin: Option<&str>) -> Result<String, String> {
+        self.spawn_shell_process(override_bin)
+    }
+
+    fn pick_free_x11_display() -> String {
+        for n in 0..16 {
+            let sock = PathBuf::from(format!("/tmp/.X11-unix/X{n}"));
+            if !sock.exists() {
+                return format!(":{n}");
+            }
+        }
+        ":0".to_string()
+    }
+
+    fn bootstrap_session_daemons(&mut self) {
         std::env::set_var("XDG_CURRENT_DESKTOP", "VEXEL");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
 
-        // 1. Export Wayland session variables to systemd/D-Bus for xdg-desktop-portal
-        let _ = Command::new("dbus-update-activation-environment")
-            .args(["--systemd", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"])
-            .env("WAYLAND_DISPLAY", &self.socket_name)
-            .spawn();
-
-        // 2. Auto-start native PolicyKit agent (sibling binary or PATH)
-        let polkit_bin = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("vexel-polkit")))
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| PathBuf::from("vexel-polkit"));
-        if Command::new(&polkit_bin)
+        // 1. Auto-start xwayland-satellite first so DISPLAY can be exported to D-Bus/systemd & apps
+        let x_disp = Self::pick_free_x11_display();
+        if Command::new("xwayland-satellite")
+            .arg(&x_disp)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .spawn()
             .is_ok()
         {
-            info!(bin = %polkit_bin.display(), "auto-started vexel-polkit authentication agent");
+            std::env::set_var("DISPLAY", &x_disp);
+            self.xwayland_display = Some(x_disp.clone());
+            info!(display = %x_disp, "auto-started xwayland-satellite bridge");
         }
 
-        // 3. Auto-start xwayland-satellite if available for seamless X11 app & Steam support
-        if Command::new("xwayland-satellite")
-            .env("WAYLAND_DISPLAY", &self.socket_name)
-            .spawn()
-            .is_ok()
-        {
-            std::env::set_var("DISPLAY", ":0");
-            info!("auto-started xwayland-satellite bridge (DISPLAY=:0)");
+        // 2. Export Wayland (+ XWayland) session variables to systemd/D-Bus for xdg-desktop-portal
+        let mut dbus_args = vec![
+            "--systemd",
+            "WAYLAND_DISPLAY",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_TYPE",
+            "VEXEL_SESSION_BACKEND",
+        ];
+        if self.xwayland_display.is_some() {
+            dbus_args.push("DISPLAY");
+        }
+        let mut dbus_cmd = Command::new("dbus-update-activation-environment");
+        dbus_cmd.args(&dbus_args);
+        self.apply_session_env(&mut dbus_cmd);
+        let _ = dbus_cmd.spawn();
+
+        // 3. Auto-start native PolicyKit agent (dev_bin_dir -> sibling -> PATH)
+        let polkit_bin = self.resolve_first_party_bin("vexel-polkit");
+        let mut polkit_cmd = Command::new(&polkit_bin);
+        self.apply_session_env(&mut polkit_cmd);
+        if polkit_cmd.spawn().is_ok() {
+            info!(bin = %polkit_bin.display(), "auto-started vexel-polkit authentication agent");
         }
     }
 
@@ -1594,21 +1657,26 @@ impl VexelState {
             return;
         };
         let args: Vec<&str> = parts.collect();
-        // Resolve first-party VEXEL binaries next to vexel-wm first (works seamlessly in cargo dev builds!)
+        // Resolve first-party VEXEL binaries via dev_bin_dir -> sibling -> PATH
         let resolved = if program.starts_with("vexel-") {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|dir| dir.join(program)))
-                .filter(|p| p.exists())
-                .unwrap_or_else(|| PathBuf::from(program))
+            self.resolve_first_party_bin(program)
         } else {
             PathBuf::from(program)
         };
-        match Command::new(&resolved)
-            .args(&args)
-            .env("WAYLAND_DISPLAY", &self.socket_name)
-            .env_remove("DISPLAY")
-            .spawn()
+        let mut command = Command::new(&resolved);
+        command.args(&args);
+        self.apply_session_env(&mut command);
+        if let Some(ref loc) = self.config.locale {
+            let trimmed = loc.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                command.env("VEXEL_LOCALE", trimmed);
+            } else {
+                command.env_remove("VEXEL_LOCALE");
+            }
+        } else {
+            command.env_remove("VEXEL_LOCALE");
+        }
+        match command.spawn()
         {
             Ok(_) => info!(command = cmd, resolved = %resolved.display(), wayland_display = %self.socket_name, "spawned Wayland app"),
             Err(err) => warn!(command = cmd, error = %err, "failed to spawn app"),
@@ -1679,7 +1747,7 @@ impl VexelState {
         if let Some(kb) = self.seat.get_keyboard() {
             let xkb_cfg = XkbConfig {
                 rules: "",
-                model: "",
+                model: kb_cfg.model.as_str(),
                 layout: kb_cfg.layout.as_str(),
                 variant: kb_cfg.variant.as_str(),
                 options: if kb_cfg.options.is_empty() {
@@ -1843,8 +1911,11 @@ impl VexelState {
         self.night_light_dirty = true;
         self.vrr_mode = self.config.vrr;
         self.vrr_dirty = true;
+        let loc_spec = self.config.locale.as_deref().unwrap_or("auto");
+        vexel_i18n::set_locale(loc_spec);
         self.apply_input_config();
         self.notify_shell("reload_config");
+        self.notify_shell(&format!("locale_changed {}", vexel_i18n::configured_locale()));
         self.mark_dirty();
         Ok(())
     }
@@ -1915,6 +1986,7 @@ impl VexelState {
                 | IpcMethod::GetDesktops
                 | IpcMethod::GetKeyboardLayout
                 | IpcMethod::GetNightLight
+                | IpcMethod::GetLocale
         ) {
             self.mark_dirty();
         }
@@ -2025,6 +2097,7 @@ impl VexelState {
                 if let Some(win) = self.find_window_by_id(id) {
                     if let Some(toplevel) = win.toplevel() {
                         toplevel.send_close();
+                        let _ = self.display_handle.flush_clients();
                     }
                     IpcResponse::ok(req.id, json!({ "closed": id }))
                 } else {
@@ -2042,6 +2115,29 @@ impl VexelState {
                 }
                 Err(msg) => IpcResponse::err(req.id, -32602, msg),
             },
+            IpcMethod::GetLocale => {
+                let info = LocaleStateInfo {
+                    configured: vexel_i18n::configured_locale(),
+                    active: vexel_i18n::current_locale(),
+                };
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
+            IpcMethod::SetLocale { locale } => {
+                let trimmed = locale.trim();
+                self.config.locale = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                let active = vexel_i18n::set_locale(trimmed);
+                info!(configured = %vexel_i18n::configured_locale(), active = %active, "switched active locale via IPC");
+                self.notify_shell(&format!("locale_changed {}", vexel_i18n::configured_locale()));
+                let info = LocaleStateInfo {
+                    configured: vexel_i18n::configured_locale(),
+                    active,
+                };
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
             IpcMethod::SetScale { scale } => {
                 if !scale.is_finite() || !(0.5..=3.0).contains(&scale) {
                     return IpcResponse::err(req.id, -32602, "scale must be between 0.5 and 3.0");
@@ -2120,6 +2216,30 @@ impl VexelState {
                     IpcResponse::err(req.id, -32602, "missing text or png_path")
                 }
             }
+            IpcMethod::RestartShell { bin } => match self.restart_shell(bin.as_deref()) {
+                Ok(path) => IpcResponse::ok(req.id, json!({ "restarted": true, "bin": path })),
+                Err(msg) => IpcResponse::err(req.id, -32000, msg),
+            },
+            IpcMethod::SetDevBinDir { dir } => match dir {
+                Some(ref raw) if !raw.trim().is_empty() => {
+                    let p = PathBuf::from(raw.trim());
+                    if !p.is_dir() {
+                        return IpcResponse::err(
+                            req.id,
+                            -32602,
+                            format!("directory does not exist: {}", p.display()),
+                        );
+                    }
+                    self.dev_bin_dir = Some(p.clone());
+                    info!(dir = %p.display(), "updated VEXEL dev binary override directory");
+                    IpcResponse::ok(req.id, json!({ "dev_bin_dir": p.display().to_string() }))
+                }
+                _ => {
+                    self.dev_bin_dir = None;
+                    info!("cleared VEXEL dev binary override directory");
+                    IpcResponse::ok(req.id, json!({ "dev_bin_dir": null }))
+                }
+            },
             IpcMethod::Reload => match self.reload_config_and_theme() {
                 Ok(()) => IpcResponse::ok(
                     req.id,
@@ -2537,5 +2657,100 @@ mod tests {
         ));
         assert!(vrr_resp.error.is_none());
         assert!(state.desired_vrr_enabled());
+    }
+
+    #[test]
+    fn default_xkb_keymap_matches_mint_altgr_intl_and_caps_escape() {
+        use smithay::backend::input::KeyState;
+        use smithay::input::keyboard::{keysyms, FilterResult, Keycode};
+        use smithay::utils::SERIAL_COUNTER;
+
+        let (_ev, _disp, mut state) = make_test_state();
+        let info = state.keyboard_layout_info();
+        assert_eq!(info.layouts, vec!["us".to_string()]);
+        assert_eq!(info.active_short, "US");
+
+        let kb = state.seat.get_keyboard().expect("keyboard initialized");
+        let layout_name = kb.with_xkb_state(&mut state, |ctx| {
+            let xkb = ctx.xkb().lock().unwrap();
+            xkb.layout_name(xkb.active_layout()).to_string()
+        });
+        assert!(
+            layout_name.contains("AltGr"),
+            "expected us(altgr-intl) layout name, got: {layout_name}"
+        );
+
+        // Caps Lock (evdev 58 -> XKB 66) must map to Escape via caps:escape
+        let caps_sym = kb.input(
+            &mut state,
+            Keycode::new(58 + 8),
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            1,
+            |_, _, handle| FilterResult::Intercept(handle.modified_sym().raw()),
+        );
+        assert_eq!(caps_sym, Some(keysyms::KEY_Escape));
+        let _ = kb.input(
+            &mut state,
+            Keycode::new(58 + 8),
+            KeyState::Released,
+            SERIAL_COUNTER.next_serial(),
+            2,
+            |_, _, _| FilterResult::Intercept(()),
+        );
+
+        // Right Alt / AltGr (evdev 100 -> XKB 108) + Q (evdev 16 -> XKB 24) must produce 'ä'
+        let _ = kb.input(
+            &mut state,
+            Keycode::new(100 + 8),
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            3,
+            |_, _, _| FilterResult::Intercept(()),
+        );
+        let ae_sym = kb.input(
+            &mut state,
+            Keycode::new(16 + 8),
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            4,
+            |_, _, handle| FilterResult::Intercept(handle.modified_sym().raw()),
+        );
+        assert_eq!(ae_sym, Some(keysyms::KEY_adiaeresis));
+        let _ = kb.input(
+            &mut state,
+            Keycode::new(16 + 8),
+            KeyState::Released,
+            SERIAL_COUNTER.next_serial(),
+            5,
+            |_, _, _| FilterResult::Intercept(()),
+        );
+        let _ = kb.input(
+            &mut state,
+            Keycode::new(100 + 8),
+            KeyState::Released,
+            SERIAL_COUNTER.next_serial(),
+            6,
+            |_, _, _| FilterResult::Intercept(()),
+        );
+
+        // Super (evdev 125 -> XKB 133) + Space (evdev 57 -> XKB 65) must still produce Space (launcher!)
+        let _ = kb.input(
+            &mut state,
+            Keycode::new(125 + 8),
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            7,
+            |_, _, _| FilterResult::Intercept(()),
+        );
+        let space_sym = kb.input(
+            &mut state,
+            Keycode::new(57 + 8),
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            8,
+            |_, mods, handle| FilterResult::Intercept((mods.logo, handle.modified_sym().raw())),
+        );
+        assert_eq!(space_sym, Some((true, keysyms::KEY_space)));
     }
 }

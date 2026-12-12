@@ -8,6 +8,15 @@
   # Enable VEXEL DE via our first-class NixOS module!
   programs.vexel.enable = true;
 
+  # Match Mint host XKB keyboard layout (US AltGr-Intl + Caps Lock -> Escape)
+  services.xserver.xkb = {
+    model = "pc105";
+    layout = "us";
+    variant = "altgr-intl";
+    options = "caps:escape,terminate:ctrl_alt_bksp";
+  };
+  console.useXkbConfig = true;
+
   # QEMU/KVM VM settings (hardware-accelerated on AMD KVM host)
   virtualisation = {
     memorySize = 4096;

@@ -698,10 +698,14 @@ impl FilesRenderer {
             line_t as f32,
             border,
         );
-        for (i, (lbl, mode)) in [("Liste", ViewMode::List), ("Icons", ViewMode::Icons)]
-            .into_iter()
-            .enumerate()
+        for (i, (lbl, mode)) in [
+            (vexel_i18n::t("files.view_list"), ViewMode::List),
+            (vexel_i18n::t("files.view_icons"), ViewMode::Icons),
+        ]
+        .into_iter()
+        .enumerate()
         {
+            let lbl = lbl.as_str();
             let sr = Rect {
                 x: seg_bg_r.x + (i as i32) * seg_w_each,
                 y: btn_y,
@@ -758,13 +762,14 @@ impl FilesRenderer {
         }
         rx -= btn_gap;
 
-        let right_btns: [(&str, UiHit, bool); 4] = [
-            ("Split", UiHit::ToggleDualPane, dual_pane),
-            (".Dot", UiHit::ToggleHidden, show_hidden),
-            ("+Ordner", UiHit::NewFolder, false),
-            (">_ Term", UiHit::OpenTerminal, false),
+        let right_btns: [(String, UiHit, bool); 4] = [
+            (vexel_i18n::t("files.split"), UiHit::ToggleDualPane, dual_pane),
+            (".Dot".into(), UiHit::ToggleHidden, show_hidden),
+            (vexel_i18n::t("files.btn_new_folder"), UiHit::NewFolder, false),
+            (">_ Term".into(), UiHit::OpenTerminal, false),
         ];
         for (lbl, hit, active) in right_btns {
+            let lbl = lbl.as_str();
             let tw = text
                 .measure_width(
                     lbl,
@@ -1003,17 +1008,17 @@ impl FilesRenderer {
             canvas.fill_rect_fast(0, body_y, w, bar_h, bar_bg);
             canvas.fill_rect_fast(0, body_y + bar_h - line_t, w, line_t, accent);
             let prompt = match input_mode {
-                InputMode::Filter => "Filter:",
-                InputMode::RecursiveSearch => "Suche (rekursiv):",
-                InputMode::NewFolder => "Neuer Ordner:",
-                InputMode::NewFile => "Neue Datei:",
-                InputMode::Rename => "Umbenennen:",
-                _ => "",
+                InputMode::Filter => vexel_i18n::t("files.input_filter"),
+                InputMode::RecursiveSearch => vexel_i18n::t("files.input_search"),
+                InputMode::NewFolder => vexel_i18n::t("files.input_new_folder"),
+                InputMode::NewFile => vexel_i18n::t("files.input_new_file"),
+                InputMode::Rename => vexel_i18n::t("files.input_rename"),
+                _ => String::new(),
             };
             let pw = (112.0 * s).round() as i32;
             text.draw_text(
                 canvas,
-                prompt,
+                &prompt,
                 (12.0 * s).round() as i32,
                 body_y,
                 pw,
@@ -1092,19 +1097,25 @@ impl FilesRenderer {
                 .network_proto
                 .map(|pr| format!("[{}]  ", pr.badge()))
                 .unwrap_or_default();
-            format!(
-                "{net_tag}{dirs} Ordner, {files} Dateien ({}){sel_info}",
-                format_size(total_sz)
-            )
+            let counts = vexel_i18n::tf(
+                "files.status_counts",
+                &[
+                    ("dirs", &dirs.to_string()),
+                    ("files", &files.to_string()),
+                    ("size", &format_size(total_sz)),
+                ],
+            );
+            format!("{net_tag}{counts}{sel_info}")
         } else {
             String::new()
         };
 
         let right_status = match clipboard_desc {
-            Some(cb) => format!("{cb}  ·  Frei: {free_space_str}"),
-            None => format!(
-                "Ctrl+1/2 Ansicht  ·  Ctrl+K Netz  ·  F3 Split  ·  Frei: {free_space_str}"
+            Some(cb) => format!(
+                "{cb}  ·  {}",
+                vexel_i18n::tf("files.status_free", &[("free", free_space_str)])
             ),
+            None => vexel_i18n::tf("files.status_hints", &[("free", free_space_str)]),
         };
         let rs_w = (w as f32 * 0.48).round() as i32;
         text.draw_text(
@@ -1155,9 +1166,10 @@ impl FilesRenderer {
             canvas.fill_rect_fast(sidebar_w - line_t, body_y, line_t, body_h, border);
 
             let mut sy = body_y + (10.0 * s).round() as i32;
+            let places_hdr = vexel_i18n::t("files.places_hdr");
             text.draw_text(
                 canvas,
-                "ORTE & LAUFWERKE",
+                &places_hdr,
                 (12.0 * s).round() as i32,
                 sy,
                 sidebar_w - (20.0 * s).round() as i32,
@@ -1271,9 +1283,10 @@ impl FilesRenderer {
                 );
                 sy += (8.0 * s).round() as i32;
 
+                let net_hdr = vexel_i18n::t("files.network_hdr");
                 text.draw_text(
                     canvas,
-                    "NETZWERK (SMB/NFS)",
+                    &net_hdr,
                     (12.0 * s).round() as i32,
                     sy,
                     sidebar_w - (20.0 * s).round() as i32,
@@ -1574,9 +1587,10 @@ impl FilesRenderer {
                     line_t as f32,
                     if conn_hov { accent } else { border },
                 );
+                let conn_btn = vexel_i18n::t("files.connect_btn");
                 text.draw_text(
                     canvas,
-                    "+ Verbinden...",
+                    &conn_btn,
                     conn_r.x,
                     conn_r.y,
                     conn_r.w,
@@ -1654,31 +1668,31 @@ impl FilesRenderer {
                 (pw - size_w - kind_w - mod_w - sb_w - (12.0 * s).round() as i32).max(90);
 
             let arrow = if pane.sort_asc { " ▲" } else { " ▼" };
-            let cols: [(SortColumn, &str, i32, i32, TextAlign); 4] = [
+            let cols: [(SortColumn, String, i32, i32, TextAlign); 4] = [
                 (
                     SortColumn::Name,
-                    "Name",
+                    vexel_i18n::t("files.col_name"),
                     px + (10.0 * s).round() as i32,
                     name_w,
                     TextAlign::Left,
                 ),
                 (
                     SortColumn::Size,
-                    "Größe",
+                    vexel_i18n::t("files.col_size"),
                     px + (10.0 * s).round() as i32 + name_w,
                     size_w,
                     TextAlign::Right,
                 ),
                 (
                     SortColumn::Kind,
-                    "Typ",
+                    vexel_i18n::t("files.col_type"),
                     px + (10.0 * s).round() as i32 + name_w + size_w,
                     kind_w,
                     TextAlign::Center,
                 ),
                 (
                     SortColumn::Modified,
-                    "Geändert",
+                    vexel_i18n::t("files.col_modified"),
                     px + (10.0 * s).round() as i32 + name_w + size_w + kind_w,
                     mod_w,
                     TextAlign::Right,
@@ -1760,13 +1774,13 @@ impl FilesRenderer {
                 self.grid_cols_per_pane[p_idx] = 1;
                 self.visible_rows_per_pane[p_idx] = 1;
                 let empty_lbl = if !pane.filter.is_empty() {
-                    "Keine Treffer für diesen Filter"
+                    vexel_i18n::t("files.no_filter_matches")
                 } else {
-                    "Ordner ist leer"
+                    vexel_i18n::t("files.folder_empty")
                 };
                 text.draw_text(
                     canvas,
-                    empty_lbl,
+                    &empty_lbl,
                     px + (16.0 * s).round() as i32,
                     list_y + (24.0 * s).round() as i32,
                     pw - (32.0 * s).round() as i32,
@@ -1957,9 +1971,10 @@ impl FilesRenderer {
 
                     // Kind
                     if kind_w > 0 {
+                        let kind_lbl = entry.kind.label();
                         text.draw_text(
                             canvas,
-                            entry.kind.label(),
+                            &kind_lbl,
                             px + (10.0 * s).round() as i32 + name_w + size_w,
                             ry,
                             kind_w,
@@ -2559,9 +2574,10 @@ impl FilesRenderer {
             let mut cy = my + (14.0 * s).round() as i32;
 
             // Header title
+            let modal_title = vexel_i18n::t("files.net_modal_title");
             text.draw_text(
                 canvas,
-                "Mit Netzwerk verbinden (SMB / NFS)",
+                &modal_title,
                 mx + pad,
                 cy,
                 inner_w,
@@ -2730,7 +2746,7 @@ impl FilesRenderer {
                 canvas,
                 text,
                 &mut self.modal_hit_zones,
-                "Server / IP",
+                &vexel_i18n::t("files.net_server"),
                 &dlg.host,
                 "z. B. 192.168.1.10 oder nas.local",
                 false,
@@ -2744,13 +2760,17 @@ impl FilesRenderer {
             // Field 2: Share / Export + inline "Suchen" probe button
             let probe_w = (76.0 * s).round() as i32;
             let share_w = inner_w - probe_w - (8.0 * s).round() as i32;
-            let share_lbl = if is_smb { "Freigabe (Share)" } else { "Export-Pfad" };
+            let share_lbl = if is_smb {
+                vexel_i18n::t("files.net_share")
+            } else {
+                vexel_i18n::t("files.net_export")
+            };
             let share_ph = if is_smb { "z. B. media" } else { "z. B. /export/media" };
             draw_field(
                 canvas,
                 text,
                 &mut self.modal_hit_zones,
-                share_lbl,
+                &share_lbl,
                 &dlg.share,
                 share_ph,
                 false,
@@ -2784,9 +2804,10 @@ impl FilesRenderer {
                 line_t as f32,
                 if probe_hov { accent } else { border },
             );
+            let probe_lbl = vexel_i18n::t("files.net_probe");
             text.draw_text(
                 canvas,
-                "Suchen",
+                &probe_lbl,
                 probe_r.x,
                 probe_r.y,
                 probe_r.w,
@@ -2867,7 +2888,7 @@ impl FilesRenderer {
                     canvas,
                     text,
                     &mut self.modal_hit_zones,
-                    "Benutzer (leer = Gast)",
+                    &vexel_i18n::t("files.net_user"),
                     &dlg.username,
                     "gast",
                     false,
@@ -2880,7 +2901,7 @@ impl FilesRenderer {
                     canvas,
                     text,
                     &mut self.modal_hit_zones,
-                    "Passwort (optional)",
+                    &vexel_i18n::t("files.net_password"),
                     &dlg.password,
                     "••••••",
                     true,
@@ -3001,9 +3022,10 @@ impl FilesRenderer {
                 line_t as f32,
                 border,
             );
+            let cancel_lbl = vexel_i18n::t("common.cancel");
             text.draw_text(
                 canvas,
-                "Abbrechen",
+                &cancel_lbl,
                 cancel_r.x,
                 cancel_r.y,
                 cancel_r.w,
@@ -3027,9 +3049,10 @@ impl FilesRenderer {
                 r_sm,
                 accent,
             );
+            let conn_lbl = vexel_i18n::t("files.net_connect");
             text.draw_text(
                 canvas,
-                "Verbinden",
+                &conn_lbl,
                 sub_r.x,
                 sub_r.y,
                 sub_r.w,

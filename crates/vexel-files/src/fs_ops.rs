@@ -43,17 +43,17 @@ impl EntryKind {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            EntryKind::Dir => "Ordner",
-            EntryKind::Code => "Code",
-            EntryKind::Config => "Config",
-            EntryKind::Text => "Dokument",
-            EntryKind::Image => "Bild",
-            EntryKind::AudioVideo => "Medien",
-            EntryKind::Archive => "Archiv",
-            EntryKind::Binary => "Programm",
-            EntryKind::File => "Datei",
+            EntryKind::Dir => vexel_i18n::t("files.kind.dir"),
+            EntryKind::Code => vexel_i18n::t("files.kind.code"),
+            EntryKind::Config => vexel_i18n::t("files.kind.config"),
+            EntryKind::Text => vexel_i18n::t("files.kind.text"),
+            EntryKind::Image => vexel_i18n::t("files.kind.image"),
+            EntryKind::AudioVideo => vexel_i18n::t("files.kind.media"),
+            EntryKind::Archive => vexel_i18n::t("files.kind.archive"),
+            EntryKind::Binary => vexel_i18n::t("files.kind.binary"),
+            EntryKind::File => vexel_i18n::t("files.kind.file"),
         }
     }
 }
@@ -90,24 +90,24 @@ pub fn home_dir() -> PathBuf {
 pub fn discover_sidebar_places() -> Vec<SidebarPlace> {
     let home = home_dir();
     let mut places = vec![SidebarPlace {
-        label: "Home".into(),
+        label: vexel_i18n::t("files.place_home"),
         badge: "HM".into(),
         path: home.clone(),
     }];
 
     let candidates: &[(&str, &str, &[&str])] = &[
-        ("Desktop", "DK", &["Desktop", "Schreibtisch"]),
-        ("Dokumente", "DO", &["Documents", "Dokumente"]),
-        ("Downloads", "DL", &["Downloads"]),
-        ("Bilder", "IM", &["Pictures", "Bilder"]),
-        ("Code", "CD", &["Code", "Projects", "src"]),
+        ("files.place_desktop", "DK", &["Desktop", "Schreibtisch"]),
+        ("files.place_documents", "DO", &["Documents", "Dokumente"]),
+        ("files.place_downloads", "DL", &["Downloads"]),
+        ("files.place_pictures", "IM", &["Pictures", "Bilder"]),
+        ("files.place_code", "CD", &["Code", "Projects", "src"]),
     ];
-    for &(label, badge, names) in candidates {
+    for &(label_key, badge, names) in candidates {
         for name in names {
             let p = home.join(name);
             if p.is_dir() {
                 places.push(SidebarPlace {
-                    label: label.into(),
+                    label: vexel_i18n::t(label_key),
                     badge: badge.into(),
                     path: p,
                 });
@@ -117,7 +117,7 @@ pub fn discover_sidebar_places() -> Vec<SidebarPlace> {
     }
 
     places.push(SidebarPlace {
-        label: "Dateisystem /".into(),
+        label: vexel_i18n::t("files.place_root"),
         badge: "/".into(),
         path: PathBuf::from("/"),
     });
@@ -174,9 +174,8 @@ pub fn classify_entry(name: &str, is_dir: bool, is_exec: bool) -> (EntryKind, St
         "mp4" | "mkv" | "webm" | "mov" | "mp3" | "flac" | "ogg" | "wav" | "opus" => {
             EntryKind::AudioVideo
         }
-        "zip" | "tar" | "gz" | "xz" | "zst" | "bz2" | "7z" | "rar" | "deb" | "rpm" => {
-            EntryKind::Archive
-        }
+        "zip" | "tar" | "gz" | "xz" | "zst" | "bz2" | "lz4" | "7z" | "rar" | "iso" | "cab"
+        | "cpio" | "tgz" | "txz" | "tbz2" | "tzst" | "deb" | "rpm" => EntryKind::Archive,
         _ if is_exec => EntryKind::Binary,
         _ => EntryKind::File,
     };
@@ -311,13 +310,12 @@ pub fn format_timestamp(epoch_secs: i64) -> String {
     unsafe {
         libc::localtime_r(&t, &mut tm);
     }
-    format!(
-        "{:02}.{:02}.{:04} {:02}:{:02}",
-        tm.tm_mday,
-        tm.tm_mon + 1,
+    vexel_i18n::format_datetime(
         tm.tm_year + 1900,
-        tm.tm_hour,
-        tm.tm_min
+        (tm.tm_mon + 1).max(1) as u32,
+        tm.tm_mday.max(1) as u32,
+        tm.tm_hour.max(0) as u32,
+        tm.tm_min.max(0) as u32,
     )
 }
 
@@ -397,7 +395,7 @@ pub fn move_to_trash(path: &Path) -> Result<PathBuf, String> {
     let base_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| "Ungültiger Dateiname".to_string())?;
+        .ok_or_else(|| vexel_i18n::t("files.err.invalid_filename"))?;
     let dst = unique_dest_path(&files_dir, &base_name);
     let trash_name = dst
         .file_name()
@@ -434,11 +432,17 @@ pub fn move_to_trash(path: &Path) -> Result<PathBuf, String> {
 
 /// Permanently deletes a file or directory (useful on SMB/NFS shares to avoid copying to local Trash).
 pub fn permanent_delete(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("Löschen fehlgeschlagen: {e}"))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        vexel_i18n::tf("files.err.delete_failed", &[("error", &e.to_string())])
+    })?;
     if meta.is_dir() {
-        fs::remove_dir_all(path).map_err(|e| format!("Ordner löschen fehlgeschlagen: {e}"))
+        fs::remove_dir_all(path).map_err(|e| {
+            vexel_i18n::tf("files.err.delete_dir_failed", &[("error", &e.to_string())])
+        })
     } else {
-        fs::remove_file(path).map_err(|e| format!("Datei löschen fehlgeschlagen: {e}"))
+        fs::remove_file(path).map_err(|e| {
+            vexel_i18n::tf("files.err.delete_file_failed", &[("error", &e.to_string())])
+        })
     }
 }
 
@@ -547,6 +551,20 @@ pub fn open_terminal_in(dir: &Path) {
     let _ = Command::new("foot").current_dir(dir).spawn();
 }
 
+pub fn unique_dir_path(dest_dir: &Path, name: &str) -> PathBuf {
+    let candidate = dest_dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    for i in 1..1000 {
+        let next = dest_dir.join(format!("{name} ({i})"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    dest_dir.join(format!("{name}_extracted"))
+}
+
 pub fn is_archive_path(path: &Path) -> bool {
     let lower = path
         .file_name()
@@ -562,7 +580,13 @@ pub fn is_archive_path(path: &Path) -> bool {
         || lower.ends_with(".tar.bz2")
         || lower.ends_with(".tbz2")
         || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tzst")
+        || lower.ends_with(".tar.lz4")
         || lower.ends_with(".7z")
+        || lower.ends_with(".rar")
+        || lower.ends_with(".iso")
+        || lower.ends_with(".cab")
+        || lower.ends_with(".cpio")
 }
 
 fn archive_folder_stem(path: &Path) -> String {
@@ -571,7 +595,24 @@ fn archive_folder_stem(path: &Path) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or("extracted");
     let lower = name.to_ascii_lowercase();
-    for suffix in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz", ".tbz2", ".zip", ".tar", ".7z"] {
+    for suffix in [
+        ".tar.gz",
+        ".tar.xz",
+        ".tar.bz2",
+        ".tar.zst",
+        ".tar.lz4",
+        ".tgz",
+        ".txz",
+        ".tbz2",
+        ".tzst",
+        ".zip",
+        ".tar",
+        ".7z",
+        ".rar",
+        ".iso",
+        ".cab",
+        ".cpio",
+    ] {
         if lower.ends_with(suffix) && name.len() > suffix.len() {
             return name[..name.len() - suffix.len()].to_string();
         }
@@ -579,61 +620,215 @@ fn archive_folder_stem(path: &Path) -> String {
     format!("{name}_extracted")
 }
 
-/// Extracts `.zip`, `.tar.*`, `.tar`, or `.7z` into a fresh subfolder inside `dest_dir`.
-pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
-    if !archive.is_file() {
-        return Err("Archivdatei existiert nicht".into());
+fn create_extract_staging_dir(dest_dir: &Path) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    for attempt in 0..64u32 {
+        let cand = dest_dir.join(format!(".vexel-extract-{pid}-{nanos}-{attempt}"));
+        if !cand.exists() {
+            fs::create_dir(&cand).map_err(|e| format!("Zielordner-Fehler: {e}"))?;
+            return Ok(cand);
+        }
     }
-    let stem = archive_folder_stem(archive);
-    let out_dir = unique_dest_path(dest_dir, &stem);
-    fs::create_dir_all(&out_dir).map_err(|e| format!("Zielordner-Fehler: {e}"))?;
+    Err(vexel_i18n::t("files.err.temp_extract_failed"))
+}
 
+fn clear_dir_contents(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+enum ToolAttempt {
+    Ok,
+    NotFound,
+    Failed(String),
+}
+
+fn run_extract_cmd(mut cmd: Command) -> ToolAttempt {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    match cmd.output() {
+        Ok(out) if out.status.success() => ToolAttempt::Ok,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            if detail.is_empty() {
+                ToolAttempt::Failed(format!("Entpacken fehlgeschlagen (Exit {:?})", out.status.code()))
+            } else {
+                let short: String = detail.chars().take(90).collect();
+                ToolAttempt::Failed(format!("Entpacken fehlgeschlagen: {short}"))
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => ToolAttempt::NotFound,
+        Err(e) => ToolAttempt::Failed(format!("Archiv-Tool Fehler: {e}")),
+    }
+}
+
+fn build_extract_commands(archive: &Path, staging_dir: &Path) -> Vec<Command> {
     let lower = archive
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let status = if lower.ends_with(".zip") {
-        Command::new("unzip")
-            .args(["-q", "-o"])
-            .arg(archive)
-            .arg("-d")
-            .arg(&out_dir)
-            .status()
-            .or_else(|_| {
-                Command::new("bsdtar")
-                    .arg("-xf")
-                    .arg(archive)
-                    .arg("-C")
-                    .arg(&out_dir)
-                    .status()
-            })
-    } else if lower.ends_with(".7z") {
-        Command::new("7z")
-            .arg("x")
+    let mk_tar = || {
+        let mut c = Command::new("tar");
+        c.arg("-xf").arg(archive).arg("-C").arg(staging_dir);
+        c
+    };
+    let mk_bsdtar = || {
+        let mut c = Command::new("bsdtar");
+        c.arg("-xf").arg(archive).arg("-C").arg(staging_dir);
+        c
+    };
+    let mk_7z = |bin: &str| {
+        let mut c = Command::new(bin);
+        c.arg("x")
             .arg("-y")
-            .arg(format!("-o{}", out_dir.display()))
+            .arg("-bd")
+            .arg("-p")
+            .arg(format!("-o{}", staging_dir.display()))
+            .arg(archive);
+        c
+    };
+    let mk_unzip = || {
+        let mut c = Command::new("unzip");
+        c.args(["-q", "-o"]).arg(archive).arg("-d").arg(staging_dir);
+        c
+    };
+    let mk_unrar = || {
+        let mut c = Command::new("unrar");
+        c.args(["x", "-o+", "-inul", "-p-"])
             .arg(archive)
-            .status()
-    } else {
-        Command::new("tar")
-            .arg("-xf")
-            .arg(archive)
-            .arg("-C")
-            .arg(&out_dir)
-            .status()
+            .arg(format!("{}/", staging_dir.display()));
+        c
     };
 
-    match status {
-        Ok(s) if s.success() => Ok(out_dir),
-        Ok(s) => {
-            let _ = fs::remove_dir_all(&out_dir);
-            Err(format!("Entpacken fehlgeschlagen (Exit {:?})", s.code()))
+    if lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tzst")
+        || lower.ends_with(".tar.lz4")
+    {
+        vec![mk_tar(), mk_bsdtar()]
+    } else if lower.ends_with(".zip") {
+        vec![mk_bsdtar(), mk_7z("7zz"), mk_7z("7z"), mk_unzip()]
+    } else if lower.ends_with(".rar") {
+        vec![mk_7z("7zz"), mk_7z("7z"), mk_bsdtar(), mk_unrar()]
+    } else {
+        // .7z, .iso, .cab, .cpio
+        vec![mk_7z("7zz"), mk_7z("7z"), mk_bsdtar()]
+    }
+}
+
+/// Smart-extracts an archive into `dest_dir`:
+/// - Extracts into a hidden staging directory on the same filesystem.
+/// - If the archive contains a single top-level directory (ignoring macOS `__MACOSX`),
+///   moves that directory directly into `dest_dir` (no `foo/foo/` double-nesting).
+/// - Otherwise renames the staging directory to `<archive_stem>` (no tarbomb clutter).
+/// - Existing folders are never overwritten (`unique_dir_path`).
+pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !archive.is_file() {
+        return Err("Archivdatei existiert nicht".into());
+    }
+    let staging_dir = create_extract_staging_dir(dest_dir)?;
+
+    let mut succeeded = false;
+    let mut first_failure: Option<String> = None;
+
+    for cmd in build_extract_commands(archive, &staging_dir) {
+        match run_extract_cmd(cmd) {
+            ToolAttempt::Ok => {
+                succeeded = true;
+                break;
+            }
+            ToolAttempt::NotFound => {}
+            ToolAttempt::Failed(msg) => {
+                if first_failure.is_none() {
+                    first_failure = Some(msg);
+                }
+                clear_dir_contents(&staging_dir);
+            }
         }
+    }
+
+    if !succeeded {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(first_failure.unwrap_or_else(|| {
+            "Kein passendes Archiv-Tool gefunden (bsdtar / 7zz / tar)".into()
+        }));
+    }
+
+    let entries: Vec<fs::DirEntry> = fs::read_dir(&staging_dir)
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&staging_dir);
+            format!("Entpack-Ordner konnte nicht gelesen werden: {e}")
+        })?
+        .flatten()
+        .collect();
+
+    if entries.is_empty() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err("Archiv ist leer".into());
+    }
+
+    // Ignore macOS metadata folder when deciding if there is a single real top-level directory
+    let significant: Vec<&fs::DirEntry> = entries
+        .iter()
+        .filter(|e| e.file_name().to_str() != Some("__MACOSX"))
+        .collect();
+
+    if significant.len() == 1 {
+        let only = significant[0];
+        let only_path = only.path();
+        let is_real_dir = fs::symlink_metadata(&only_path)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false);
+        if is_real_dir {
+            let folder_name = only.file_name().to_string_lossy().into_owned();
+            let final_dest = unique_dir_path(dest_dir, &folder_name);
+            return match fs::rename(&only_path, &final_dest) {
+                Ok(()) => {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    Ok(final_dest)
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    Err(format!("Verschieben fehlgeschlagen: {e}"))
+                }
+            };
+        }
+    }
+
+    let stem = archive_folder_stem(archive);
+    let final_dest = unique_dir_path(dest_dir, &stem);
+    match fs::rename(&staging_dir, &final_dest) {
+        Ok(()) => Ok(final_dest),
         Err(e) => {
-            let _ = fs::remove_dir_all(&out_dir);
-            Err(format!("Archiv-Tool nicht gefunden: {e}"))
+            let _ = fs::remove_dir_all(&staging_dir);
+            Err(format!("Umbenennen fehlgeschlagen: {e}"))
         }
     }
 }
@@ -643,7 +838,7 @@ pub fn compress_to_tar_gz(src: &Path, dest_dir: &Path) -> Result<PathBuf, String
     let name = src
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| "Ungültiger Quellpfad".to_string())?;
+        .ok_or_else(|| vexel_i18n::t("files.err.invalid_source"))?;
     let parent = src.parent().unwrap_or_else(|| Path::new("."));
     let out_file = unique_dest_path(dest_dir, &format!("{name}.tar.gz"));
 
@@ -797,11 +992,81 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(found[0].name.ends_with("needle_report.txt"));
 
-        // Compress + extract roundtrip
+        // Compress + extract roundtrip (single loose file -> wrapped in archive-name folder)
         let archive = compress_to_tar_gz(&sample, &tmp).expect("tar.gz compress");
         assert!(archive.is_file());
         let extracted = extract_archive(&archive, &tmp).expect("tar.gz extract");
         assert!(extracted.join("needle_report.txt").is_file());
+
+        // Smart-Extract: archive with a single top-level folder -> unwraps directly (no alpha/alpha/)
+        let dir_archive = compress_to_tar_gz(&tmp.join("alpha"), &tmp).expect("dir tar.gz compress");
+        let unwrap_dest = tmp.join("unwrap_here");
+        fs::create_dir_all(&unwrap_dest).unwrap();
+        let unwrapped = extract_archive(&dir_archive, &unwrap_dest).expect("smart unwrap");
+        assert_eq!(unwrapped, unwrap_dest.join("alpha"));
+        assert!(unwrapped.join("beta/needle_report.txt").is_file());
+
+        // Second extract into same dir does not overwrite existing folder
+        let unwrapped2 = extract_archive(&dir_archive, &unwrap_dest).expect("smart unwrap unique");
+        assert_eq!(unwrapped2, unwrap_dest.join("alpha (1)"));
+        assert!(unwrapped2.join("beta/needle_report.txt").is_file());
+
+        // Smart-Extract: archive with multiple loose files -> wrapped into archive stem folder
+        let multi_src = tmp.join("multi_src");
+        fs::create_dir_all(&multi_src).unwrap();
+        fs::write(multi_src.join("a.txt"), "a").unwrap();
+        fs::write(multi_src.join("b.txt"), "b").unwrap();
+        let multi_tar = tmp.join("bundle.tar.gz");
+        let status = Command::new("tar")
+            .args(["-czf"])
+            .arg(&multi_tar)
+            .arg("-C")
+            .arg(&multi_src)
+            .args(["a.txt", "b.txt"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let multi_out = extract_archive(&multi_tar, &unwrap_dest).expect("multi-file wrap");
+        assert_eq!(multi_out, unwrap_dest.join("bundle"));
+        assert!(multi_out.join("a.txt").is_file());
+        assert!(multi_out.join("b.txt").is_file());
+
+        // Smart-Extract: .zip and .7z (when bsdtar / 7zz are available in PATH)
+        let zip_file = tmp.join("pkg.zip");
+        if Command::new("bsdtar")
+            .args(["-a", "-cf"])
+            .arg(&zip_file)
+            .arg("-C")
+            .arg(&tmp)
+            .arg("alpha")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            let zip_dest = tmp.join("zip_out");
+            fs::create_dir_all(&zip_dest).unwrap();
+            let out = extract_archive(&zip_file, &zip_dest).expect("zip smart extract");
+            assert_eq!(out, zip_dest.join("alpha"));
+            assert!(out.join("beta/needle_report.txt").is_file());
+        }
+
+        let sz_file = tmp.join("bundle7z.7z");
+        if Command::new("7zz")
+            .args(["a", "-bd"])
+            .arg(&sz_file)
+            .arg(multi_src.join("a.txt"))
+            .arg(multi_src.join("b.txt"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            let sz_dest = tmp.join("sz_out");
+            fs::create_dir_all(&sz_dest).unwrap();
+            let out = extract_archive(&sz_file, &sz_dest).expect("7z smart extract");
+            assert_eq!(out, sz_dest.join("bundle7z"));
+            assert!(out.join("a.txt").is_file());
+            assert!(out.join("b.txt").is_file());
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

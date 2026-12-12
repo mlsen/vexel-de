@@ -25,7 +25,7 @@ const CATPPUCCIN_MOCHA_TOML: &str = include_str!("../../../themes/catppuccin-moc
 pub struct ThemeChoice {
     pub id: &'static str,
     pub name: &'static str,
-    pub subtitle: &'static str,
+    pub subtitle_key: &'static str,
     pub theme: Theme,
 }
 
@@ -34,44 +34,44 @@ pub fn bundled_theme_choices() -> Vec<ThemeChoice> {
         ThemeChoice {
             id: "slate-carbon",
             name: "Slate Carbon",
-            subtitle: "Kontraststarkes Dunkel-Theme",
+            subtitle_key: "settings.themes.slate_carbon",
             theme: Theme::from_toml_str(SLATE_CARBON_TOML).expect("valid slate-carbon theme"),
         },
         ThemeChoice {
             id: "frosted-fluent",
             name: "Frosted Fluent",
-            subtitle: "Modernes Blau-Schiefer (Fluent)",
+            subtitle_key: "settings.themes.frosted_fluent",
             theme: Theme::from_toml_str(FROSTED_FLUENT_TOML).expect("valid frosted-fluent theme"),
         },
         ThemeChoice {
             id: "crisp-daylight",
             name: "Crisp Daylight",
-            subtitle: "Helles Tageslicht-Theme",
+            subtitle_key: "settings.themes.crisp_daylight",
             theme: Theme::from_toml_str(CRISP_DAYLIGHT_TOML).expect("valid crisp-daylight theme"),
         },
         ThemeChoice {
             id: "catppuccin-latte",
             name: "Catppuccin Latte",
-            subtitle: "Pastell-Hell · Mauve",
+            subtitle_key: "settings.themes.catppuccin_latte",
             theme: Theme::from_toml_str(CATPPUCCIN_LATTE_TOML).expect("valid catppuccin-latte theme"),
         },
         ThemeChoice {
             id: "catppuccin-frappe",
             name: "Catppuccin Frappé",
-            subtitle: "Sanftes Dunkel · Mauve",
+            subtitle_key: "settings.themes.catppuccin_frappe",
             theme: Theme::from_toml_str(CATPPUCCIN_FRAPPE_TOML).expect("valid catppuccin-frappe theme"),
         },
         ThemeChoice {
             id: "catppuccin-macchiato",
             name: "Catppuccin Macchiato",
-            subtitle: "Sattes Dunkel · Mauve",
+            subtitle_key: "settings.themes.catppuccin_macchiato",
             theme: Theme::from_toml_str(CATPPUCCIN_MACCHIATO_TOML)
                 .expect("valid catppuccin-macchiato theme"),
         },
         ThemeChoice {
             id: "catppuccin-mocha",
             name: "Catppuccin Mocha",
-            subtitle: "Tiefes Dunkel · Mauve",
+            subtitle_key: "settings.themes.catppuccin_mocha",
             theme: Theme::from_toml_str(CATPPUCCIN_MOCHA_TOML).expect("valid catppuccin-mocha theme"),
         },
     ]
@@ -117,8 +117,12 @@ pub fn load_active_config() -> (VexelConfig, PathBuf) {
 
 fn send_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
     let sock = default_socket_path();
-    let mut stream = UnixStream::connect(&sock)
-        .map_err(|e| format!("IPC nicht erreichbar ({}): {e}", sock.display()))?;
+    let mut stream = UnixStream::connect(&sock).map_err(|e| {
+        vexel_i18n::tf(
+            "settings.status.ipc_unreachable",
+            &[("path", &sock.display().to_string()), ("error", &e.to_string())],
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
 
@@ -178,6 +182,13 @@ pub fn ipc_set_output_scale(name: &str, scale: f32) -> Result<(), String> {
 
 pub fn ipc_reload() -> Result<(), String> {
     send_ipc(IpcMethod::Reload).map(|_| ())
+}
+
+pub fn ipc_set_locale(locale: &str) -> Result<(), String> {
+    send_ipc(IpcMethod::SetLocale {
+        locale: locale.to_string(),
+    })
+    .map(|_| ())
 }
 
 pub fn ipc_spawn(cmd: &str) {

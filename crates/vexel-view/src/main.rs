@@ -314,7 +314,7 @@ impl ViewApp {
         let cw = (x1 - x0).abs().round() as u32;
         let ch = (y1 - y0).abs().round() as u32;
         if cw < 4 || ch < 4 {
-            self.set_status("Auswahl zu klein zum Zuschneiden (mind. 4×4 px)");
+            self.set_status(vexel_i18n::t("view.status_crop_too_small"));
             return;
         }
         let cropped = self
@@ -326,21 +326,24 @@ impl ViewApp {
             self.modified = true;
             self.crop_mode = false;
             self.fit_to_window();
-            self.set_status(format!("Zugeschnitten auf {cw} × {ch} px (Ctrl+S zum Speichern)"));
+            self.set_status(vexel_i18n::tf(
+                "view.status_cropped",
+                &[("w", &cw.to_string()), ("h", &ch.to_string())],
+            ));
         }
     }
 
     fn toggle_slideshow(&mut self) {
         if self.images.len() <= 1 {
-            self.set_status("Diashow benötigt mind. 2 Bilder im Ordner");
+            self.set_status(vexel_i18n::t("view.status_slideshow_min"));
             return;
         }
         self.slideshow = !self.slideshow;
         self.slideshow_last = Instant::now();
         if self.slideshow {
-            self.set_status("Diashow gestartet (3.5s Intervall · F5/Esc = Stopp)");
+            self.set_status(vexel_i18n::t("view.status_slideshow_start"));
         } else {
-            self.set_status("Diashow pausiert");
+            self.set_status(vexel_i18n::t("view.status_slideshow_pause"));
         }
     }
 
@@ -353,7 +356,7 @@ impl ViewApp {
             } else {
                 self.dirty = true;
             }
-            self.set_status("90° im Uhrzeigersinn gedreht (Ctrl+S zum Speichern)");
+            self.set_status(vexel_i18n::t("view.status_rot_cw"));
         }
     }
 
@@ -366,7 +369,7 @@ impl ViewApp {
             } else {
                 self.dirty = true;
             }
-            self.set_status("90° gegen Uhrzeigersinn gedreht (Ctrl+S zum Speichern)");
+            self.set_status(vexel_i18n::t("view.status_rot_ccw"));
         }
     }
 
@@ -375,7 +378,7 @@ impl ViewApp {
             img.flip_horizontal();
             self.modified = true;
             self.dirty = true;
-            self.set_status("Horizontal gespiegelt (Ctrl+S zum Speichern)");
+            self.set_status(vexel_i18n::t("view.status_flip_h"));
         }
     }
 
@@ -384,7 +387,7 @@ impl ViewApp {
             img.flip_vertical();
             self.modified = true;
             self.dirty = true;
-            self.set_status("Vertikal gespiegelt (Ctrl+S zum Speichern)");
+            self.set_status(vexel_i18n::t("view.status_flip_v"));
         }
     }
 
@@ -392,7 +395,7 @@ impl ViewApp {
         if let Some(path) = self.images.get(self.index).cloned() {
             self.prefetcher.invalidate(&path);
             self.load_current(true);
-            self.set_status("Änderungen zurückgesetzt");
+            self.set_status(vexel_i18n::t("view.status_reset"));
         }
     }
 
@@ -411,7 +414,7 @@ impl ViewApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.set_status(format!("Gespeichert: {fname}"));
+                self.set_status(vexel_i18n::tf("view.status_saved", &[("name", &fname)]));
             }
             Err(e) => self.set_status(e),
         }
@@ -431,7 +434,7 @@ impl ViewApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.set_status(format!("Kopie gespeichert: {fname}"));
+                self.set_status(vexel_i18n::tf("view.status_copy_saved", &[("name", &fname)]));
             }
             Err(e) => self.set_status(e),
         }
@@ -709,7 +712,7 @@ impl KeyboardHandler for ViewApp {
                     self.dirty = true;
                 } else if self.slideshow {
                     self.slideshow = false;
-                    self.set_status("Diashow gestoppt");
+                    self.set_status(vexel_i18n::t("view.status_slideshow_stop"));
                 } else if self.show_info {
                     self.show_info = false;
                     self.dirty = true;
@@ -959,6 +962,8 @@ fn main() {
         )
         .init();
 
+    vexel_i18n::init();
+
     let cli = Cli::parse();
     let target = resolve_initial_target(&cli.path);
     let (images, index) = scan_folder_images(&target);
@@ -983,7 +988,7 @@ fn main() {
 
     let surface = compositor_state.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title("VEXEL View");
+    window.set_title(vexel_i18n::t("view.window_title"));
     window.set_app_id("vexel-view");
     window.set_min_size(Some((520, 340)));
     window.commit();
@@ -1060,6 +1065,9 @@ fn main() {
             error!(error = %err, "Wayland dispatch error");
             break;
         }
+        if app.exit {
+            break;
+        }
 
         app.drain_prefetcher();
         app.process_key_repeat(&qh);
@@ -1088,7 +1096,7 @@ fn main() {
             app.draw(&qh);
         }
 
-        if conn.flush().is_err() {
+        if conn.flush().is_err() || app.exit {
             break;
         }
 

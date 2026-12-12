@@ -318,12 +318,12 @@ impl ShotApp {
         let bh = 28.0 * s;
 
         let tools = [
-            (ToolKind::Select, "Bereich"),
-            (ToolKind::Rect, "Rahmen"),
-            (ToolKind::Arrow, "Pfeil"),
-            (ToolKind::Highlight, "Marker"),
-            (ToolKind::Freehand, "Stift"),
-            (ToolKind::Blur, "Zensur"),
+            (ToolKind::Select, vexel_i18n::t("shot.tool_select")),
+            (ToolKind::Rect, vexel_i18n::t("shot.tool_rect")),
+            (ToolKind::Arrow, vexel_i18n::t("shot.tool_arrow")),
+            (ToolKind::Highlight, vexel_i18n::t("shot.tool_highlight")),
+            (ToolKind::Freehand, vexel_i18n::t("shot.tool_freehand")),
+            (ToolKind::Blur, vexel_i18n::t("shot.tool_blur")),
         ];
         for (kind, lbl) in tools {
             let bw = 58.0 * s;
@@ -346,7 +346,7 @@ impl ShotApp {
             );
             self.text_engine.draw_text(
                 canvas,
-                lbl,
+                &lbl,
                 tx as i32,
                 by as i32,
                 bw as i32,
@@ -394,14 +394,14 @@ impl ShotApp {
 
         // Right-aligned action buttons
         let actions = [
-            (ShotHit::Cancel, "Esc", 38.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::OpenViewer, "View", 46.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::Save, "Speichern", 70.0 * s, c_ok.with_alpha(215), Color::rgba(12, 16, 22, 255)),
-            (ShotHit::Copy, "Kopieren", 66.0 * s, c_accent, c_accent_txt),
-            (ShotHit::DelayedRecapture, "3s", 32.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::WindowCapture, "Fenster", 54.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::FullScreen, "Voll", 38.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::Undo, "Undo", 42.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::Cancel, "Esc".to_string(), 38.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::OpenViewer, "View".to_string(), 46.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::Save, vexel_i18n::t("shot.btn_save"), 70.0 * s, c_ok.with_alpha(215), Color::rgba(12, 16, 22, 255)),
+            (ShotHit::Copy, vexel_i18n::t("shot.btn_copy"), 66.0 * s, c_accent, c_accent_txt),
+            (ShotHit::DelayedRecapture, "3s".to_string(), 32.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::WindowCapture, vexel_i18n::t("shot.btn_window"), 54.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::FullScreen, vexel_i18n::t("shot.btn_full"), 38.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::Undo, vexel_i18n::t("shot.btn_undo"), 42.0 * s, Color::rgba(0, 0, 0, 60), c_text),
         ];
         let mut rx = tb_x + tb_w - 8.0 * s;
         for (hit, lbl, bw, bg, fg) in actions {
@@ -414,7 +414,7 @@ impl ShotApp {
             canvas.fill_rounded_rect(rx, by, bw, bh, 6.0 * s, draw_bg);
             self.text_engine.draw_text(
                 canvas,
-                lbl,
+                &lbl,
                 rx as i32,
                 by as i32,
                 bw as i32,
@@ -730,6 +730,8 @@ fn main() {
         )
         .init();
 
+    vexel_i18n::init();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let full_only = args.iter().any(|a| a == "--full");
     let mut delay_secs: u64 = 0;
@@ -853,10 +855,16 @@ fn main() {
             error!("Wayland dispatch error: {e}");
             break;
         }
+        if app.exit {
+            break;
+        }
         if app.dirty && app.configured {
             app.render();
         }
         let _ = conn.flush();
+        if app.exit {
+            break;
+        }
 
         if let Some(guard) = event_queue.prepare_read() {
             let mut pfd = libc::pollfd {

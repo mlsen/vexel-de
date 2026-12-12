@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/vexel-protocol",
+  "crates/vexel-i18n",
   "crates/vexel-ui",
   "crates/vexel-wm",
   "crates/vexel-shell",
@@ -16,6 +17,7 @@ members = [
   "crates/vexel-shot",
   "crates/vexel-clip",
   "crates/vexel-edit",
+  "crates/vexel-store",
 ]
 
 [workspace.package]
@@ -36,6 +38,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tiny-skia = "0.11"
 cosmic-text = "0.12"
 vexel-protocol = { path = "crates/vexel-protocol" }
+vexel-i18n = { path = "crates/vexel-i18n" }
 vexel-ui = { path = "crates/vexel-ui" }
 
 [profile.release]

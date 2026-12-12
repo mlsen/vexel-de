@@ -22,7 +22,7 @@ Ein leichtgewichtiges, modernes Wayland Desktop Environment für Linux im klassi
 
 - **Native First-Party Core-Apps (`vexel-ui`):**
   - **`vexel-files`:** Tabs, Dual-Pane (`F3`), Listen- & Icon-Ansicht mit asynchronen Thumbnails, SMB/NFS-Netzwerkfreigaben, Freedesktop-Papierkorb, rekursive Suche (`Ctrl+Shift+F`), Archiv-Entpacken/`.tar.gz`-Packen (`Ctrl+E`) & Maus-Drag-and-Drop.
-  - **`vexel-term`:** Tabs, Side-by-Side Split-Panes (`Ctrl+Shift+D` / `Ctrl+Shift+O`), 24-Bit TrueColor, Scrollback-Suche (`Ctrl+Shift+F`), klickbare URLs (`Ctrl+Click`), Live-Font-Zoom (`Ctrl++/-/0`) & Wayland-Clipboard.
+  - **`vexel-term`:** Tabs, rekursive Split-Panes (`Ctrl+Shift+E` nebeneinander / `Ctrl+Shift+O` untereinander, Fokus via `Ctrl+Shift+←/→/↑/↓` & ziehbare Divider), 24-Bit TrueColor, Scrollback-Suche (`Ctrl+Shift+F`), klickbare URLs (`Ctrl+Click`), Live-Font-Zoom (`Ctrl++/-/0`) & Wayland-Clipboard.
   - **`vexel-edit`:** Vim-Modal-Editor mit Syntax-Highlighting, Tabs, Smart-Auto-Indent, Bracket-Matching (`%`), Live-Git-Diff-Gutter, klappbarer Projekt-Explorer-Sidebar (`Ctrl+B`) & Projektsuche (`Ctrl+Shift+F`).
   - **`vexel-taskmgr`**, **`vexel-view`**, **`vexel-settings`**: System-Monitor, schneller Bildbetrachter & native Einstellungs-App mit KDL-Writer.
 
@@ -42,6 +42,13 @@ cargo run -p vexel-wm -- --outputs 2
 
 # NixOS QEMU/KVM Test-VM mit VirGL-3D-Beschleunigung direkt in VEXEL DE booten
 nix run .#vm
+
+# Bootfähiges Bare-Metal Live-USB Dev-ISO bauen (inkl. Rust-Toolchain & Hot-Reload)
+nix build .#iso
+
+# Im laufenden VEXEL-System (Bare-Metal oder Live-USB) UI/Shell live neu laden
+vexel-dev-reload              # baut vexel-shell und tauscht Taskbar/Shell ohne Fensterverlust aus
+vexel-dev-reload files edit   # baut Core-Apps und registriert target/debug im laufenden vexel-wm
 ```
 
 Weitere Details zur Architektur und dem NixOS-/Home-Manager-Modul stehen in [**ARCHITECTURE.md**](ARCHITECTURE.md).

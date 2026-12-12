@@ -175,7 +175,7 @@ impl EditApp {
             return;
         }
         if !force && self.tabs[idx].modified {
-            self.set_status("Ungespeicherte Änderungen! Nutze :w oder :q!");
+            self.set_status(vexel_i18n::t("edit.unsaved_warning"));
             return;
         }
         self.tabs.remove(idx);
@@ -235,7 +235,7 @@ impl EditApp {
                     match EditorBuffer::from_file(PathBuf::from(p)) {
                         Ok(b) => {
                             self.tabs[self.active_tab] = b;
-                            self.set_status(format!("Geöffnet: {p}"));
+                            self.set_status(vexel_i18n::tf("edit.opened", &[("path", p)]));
                         }
                         Err(e) => self.set_status(e),
                     }
@@ -255,27 +255,27 @@ impl EditApp {
                 "rnu" | "relativenumber" => {
                     self.buf_mut().relative_numbers = true;
                     self.buf_mut().show_numbers = true;
-                    self.set_status("relativenumber aktiviert");
+                    self.set_status(vexel_i18n::t("edit.relnum_on"));
                 }
                 "nornu" | "norelativenumber" => {
                     self.buf_mut().relative_numbers = false;
-                    self.set_status("relativenumber deaktiviert");
+                    self.set_status(vexel_i18n::t("edit.relnum_off"));
                 }
                 "nu" | "number" => {
                     self.buf_mut().show_numbers = true;
-                    self.set_status("Zeilennummern aktiviert");
+                    self.set_status(vexel_i18n::t("edit.num_on"));
                 }
                 "nonu" | "nonumber" => {
                     self.buf_mut().show_numbers = false;
-                    self.set_status("Zeilennummern ausgeblendet");
+                    self.set_status(vexel_i18n::t("edit.num_off"));
                 }
-                other => self.set_status(format!("Unbekannte Option: {other}")),
+                other => self.set_status(vexel_i18n::tf("edit.unknown_option", &[("opt", other)])),
             },
             "noh" | "nohlsearch" => {
                 self.buf_mut().search_query.clear();
                 self.dirty = true;
             }
-            _ => self.set_status(format!("Unbekannter Befehl: :{cmd}")),
+            _ => self.set_status(vexel_i18n::tf("edit.unknown_command", &[("cmd", cmd)])),
         }
     }
 
@@ -441,7 +441,7 @@ impl EditApp {
                         self.buf_mut().search_query = q;
                         self.buf_mut().mode = VimMode::Normal;
                         if !self.buf_mut().search_next(true) {
-                            self.set_status("Kein Treffer gefunden");
+                            self.set_status(vexel_i18n::t("edit.no_match"));
                         }
                         self.sync_visible();
                         self.dirty = true;
@@ -629,7 +629,7 @@ impl EditApp {
                 }
                 ('y', 'y') => {
                     self.buf_mut().yank_current_line();
-                    self.set_status("1 Zeile kopiert (yank + clipboard)");
+                    self.set_status(vexel_i18n::t("edit.yank_line"));
                     return false;
                 }
                 ('g', 'g') => {
@@ -665,7 +665,7 @@ impl EditApp {
             match ch {
                 'y' => {
                     self.buf_mut().yank_or_delete_visual(false);
-                    self.set_status("Auswahl kopiert (yank + clipboard)");
+                    self.set_status(vexel_i18n::t("edit.yank_selection"));
                     return false;
                 }
                 'd' | 'x' => {
@@ -857,7 +857,7 @@ impl EditApp {
             }
             'n' => {
                 if !self.buf_mut().search_next(!shift) {
-                    self.set_status("Kein weiterer Treffer");
+                    self.set_status(vexel_i18n::t("edit.no_next_match"));
                 }
                 self.sync_visible();
                 self.dirty = true;
@@ -865,7 +865,7 @@ impl EditApp {
             }
             'N' => {
                 if !self.buf_mut().search_next(false) {
-                    self.set_status("Kein vorheriger Treffer");
+                    self.set_status(vexel_i18n::t("edit.no_prev_match"));
                 }
                 self.sync_visible();
                 self.dirty = true;
@@ -1155,6 +1155,8 @@ fn main() {
         )
         .init();
 
+    vexel_i18n::init();
+
     let mut tabs: Vec<EditorBuffer> = Vec::new();
     for arg in std::env::args().skip(1) {
         if arg.starts_with('-') {
@@ -1189,7 +1191,7 @@ fn main() {
 
     let surface = compositor_state.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title("VEXEL Edit");
+    window.set_title(vexel_i18n::t("edit.window_title"));
     window.set_app_id("vexel-edit");
     window.set_min_size(Some((520, 340)));
     window.commit();
@@ -1254,6 +1256,9 @@ fn main() {
             error!("Wayland dispatch error: {e}");
             break;
         }
+        if app.exit {
+            break;
+        }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             app.process_key(sym, utf8.as_deref());
@@ -1286,6 +1291,9 @@ fn main() {
         }
 
         let _ = conn.flush();
+        if app.exit {
+            break;
+        }
 
         if let Some(guard) = event_queue.prepare_read() {
             let mut pfd = libc::pollfd {

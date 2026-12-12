@@ -42,7 +42,7 @@ pub struct OverlayState {
     pub selected: usize,
     pub items: Vec<OverlayItem>,
     pub right_items: Vec<(String, String, OverlayAction)>,
-    pub power_items: Vec<(&'static str, &'static str, bool)>,
+    pub power_items: Vec<(String, &'static str, bool)>,
     pub hit_items: Vec<(HitRect, usize)>,
     pub hit_right: Vec<(HitRect, usize)>,
     pub hit_power: Vec<(HitRect, usize)>,
@@ -61,19 +61,19 @@ impl OverlayState {
             ("Catppuccin Frappé".into(), "Dark".into(), OverlayAction::SetTheme("catppuccin-frappe".into())),
             ("Catppuccin Macchiato".into(), "Dark".into(), OverlayAction::SetTheme("catppuccin-macchiato".into())),
             ("Catppuccin Mocha".into(), "Dark".into(), OverlayAction::SetTheme("catppuccin-mocha".into())),
-            ("Desktop anzeigen".into(), "WM".into(), OverlayAction::ShowDesktop),
-            ("Einstellungen".into(), "Super+I".into(), OverlayAction::Spawn("vexel-settings".into())),
-            ("Bildschirm sperren".into(), "Super+L".into(), OverlayAction::Spawn("vexel-lock".into())),
-            ("Config neu laden".into(), "KDL".into(), OverlayAction::Reload),
-            ("Quick Launcher".into(), "Alt+Sp".into(), OverlayAction::OpenLauncher),
+            (vexel_i18n::t("shell.overlay.show_desktop"), "WM".into(), OverlayAction::ShowDesktop),
+            (vexel_i18n::t("shell.overlay.settings"), "Super+I".into(), OverlayAction::Spawn("vexel-settings".into())),
+            (vexel_i18n::t("shell.overlay.lock_screen"), "Super+L".into(), OverlayAction::Spawn("vexel-lock".into())),
+            (vexel_i18n::t("shell.overlay.reload_config"), "KDL".into(), OverlayAction::Reload),
+            (vexel_i18n::t("shell.overlay.quick_launcher"), "Alt+Sp".into(), OverlayAction::OpenLauncher),
         ];
 
         let power_items = vec![
-            ("Sperren", "lock", false),
-            ("Abmelden", "logout", false),
-            ("Standby", "suspend", false),
-            ("Neustart", "reboot", false),
-            ("Aus", "poweroff", true),
+            (vexel_i18n::t("shell.overlay.power_lock"), "lock", false),
+            (vexel_i18n::t("shell.overlay.power_logout"), "logout", false),
+            (vexel_i18n::t("shell.overlay.power_suspend"), "suspend", false),
+            (vexel_i18n::t("shell.overlay.power_reboot"), "reboot", false),
+            (vexel_i18n::t("shell.overlay.power_off"), "poweroff", true),
         ];
 
         let mut st = Self {
@@ -143,13 +143,13 @@ impl OverlayState {
                 cmd_item("SC", "> Scale: 125% (1.25)", "vexel-ctl ui scale 1.25", "CMD", OverlayAction::SetScale(1.25)),
                 cmd_item("SC", "> Scale: 140% (1.4)", "vexel-ctl ui scale 1.4", "CMD", OverlayAction::SetScale(1.4)),
                 cmd_item("SC", "> Scale: 160% (1.6)", "vexel-ctl ui scale 1.6", "CMD", OverlayAction::SetScale(1.6)),
-                cmd_item("LK", "> Bildschirm sperren", "VEXEL Lockscreen aktivieren (Super+L)", "PWR", OverlayAction::PowerAction("lock")),
-                cmd_item("LO", "> Abmelden (Logout)", "Aktuelle VEXEL-Sitzung beenden", "PWR", OverlayAction::PowerAction("logout")),
-                cmd_item("ZZ", "> Standby (Suspend)", "System in den Energiesparmodus versetzen", "PWR", OverlayAction::PowerAction("suspend")),
-                cmd_item("RB", "> Neustart (Reboot)", "Computer neu starten", "PWR", OverlayAction::PowerAction("reboot")),
-                cmd_item("PW", "> Herunterfahren (Poweroff)", "Computer ausschalten", "PWR", OverlayAction::PowerAction("poweroff")),
-                cmd_item("WM", "> Desktop anzeigen", "Alle Fenster minimieren / wiederherstellen", "CMD", OverlayAction::ShowDesktop),
-                cmd_item("RL", "> Konfiguration neu laden", "vexel.kdl & aktives Theme neu einlesen", "CMD", OverlayAction::Reload),
+                cmd_item("LK", &vexel_i18n::t("shell.overlay.cmd_lock"), &vexel_i18n::t("shell.overlay.cmd_lock_sub"), "PWR", OverlayAction::PowerAction("lock")),
+                cmd_item("LO", &vexel_i18n::t("shell.overlay.cmd_logout"), &vexel_i18n::t("shell.overlay.cmd_logout_sub"), "PWR", OverlayAction::PowerAction("logout")),
+                cmd_item("ZZ", &vexel_i18n::t("shell.overlay.cmd_suspend"), &vexel_i18n::t("shell.overlay.cmd_suspend_sub"), "PWR", OverlayAction::PowerAction("suspend")),
+                cmd_item("RB", &vexel_i18n::t("shell.overlay.cmd_reboot"), &vexel_i18n::t("shell.overlay.cmd_reboot_sub"), "PWR", OverlayAction::PowerAction("reboot")),
+                cmd_item("PW", &vexel_i18n::t("shell.overlay.cmd_poweroff"), &vexel_i18n::t("shell.overlay.cmd_poweroff_sub"), "PWR", OverlayAction::PowerAction("poweroff")),
+                cmd_item("WM", &vexel_i18n::t("shell.overlay.cmd_show_desktop"), &vexel_i18n::t("shell.overlay.cmd_show_desktop_sub"), "CMD", OverlayAction::ShowDesktop),
+                cmd_item("RL", &vexel_i18n::t("shell.overlay.cmd_reload"), &vexel_i18n::t("shell.overlay.cmd_reload_sub"), "CMD", OverlayAction::Reload),
             ]
         };
 
@@ -187,7 +187,7 @@ impl OverlayState {
                     badge: "=".into(),
                     icon_name: String::new(),
                     title: format!("{expr} = {formatted}"),
-                    subtitle: "Live-Rechner · Enter übernimmt Ergebnis".into(),
+                    subtitle: vexel_i18n::t("shell.overlay.calc_subtitle"),
                     tag: "CALC",
                     is_calc: true,
                     action: OverlayAction::CalcResult(formatted),
@@ -223,9 +223,9 @@ impl OverlayState {
                             icon_name,
                             title: format!("@ {title}"),
                             subtitle: if w.minimized {
-                                "Minimiert · Enter stellt wieder her".into()
+                                vexel_i18n::t("shell.overlay.win_minimized")
                             } else {
-                                "Offenes Fenster fokussieren".into()
+                                vexel_i18n::t("shell.overlay.win_focus")
                             },
                             tag: "WIN",
                             is_calc: false,
@@ -269,7 +269,7 @@ impl OverlayState {
                                 badge: "@".into(),
                                 icon_name,
                                 title: format!("@ {title}"),
-                                subtitle: "Offenes Fenster fokussieren".into(),
+                                subtitle: vexel_i18n::t("shell.overlay.win_focus"),
                                 tag: "WIN",
                                 is_calc: false,
                                 action: OverlayAction::FocusWindow(w.id),
@@ -443,8 +443,9 @@ impl OverlayState {
             color: if self.query.is_empty() { text_mut } else { text_pri },
             align: TextAlign::Left,
         };
+        let placeholder = vexel_i18n::t("shell.overlay.launcher_placeholder");
         let shown_text = if self.query.is_empty() {
-            "Apps, = Rechner (2560/1.25), > Commands, @ Fenster..."
+            placeholder.as_str()
         } else {
             self.query.as_str()
         };
@@ -466,9 +467,10 @@ impl OverlayState {
         let foot_y = h - foot_h;
         canvas.fill_rect(2.0, foot_y as f32, (w - 4) as f32, (foot_h - 2) as f32, surface);
         canvas.fill_rect(2.0, foot_y as f32, (w - 4) as f32, s.max(1.0), border);
+        let footer_txt = vexel_i18n::t("shell.overlay.launcher_footer");
         text.draw_text(
             canvas,
-            "↑↓ Auswahl   ↵ Ausführen   > Cmd   @ Fenster   = Rechnen   ESC",
+            &footer_txt,
             pad,
             foot_y,
             w - pad * 2,
@@ -491,9 +493,10 @@ impl OverlayState {
         let row_pad = (8.0 * s).round() as i32;
 
         if self.items.is_empty() {
+            let empty_txt = vexel_i18n::t("shell.overlay.no_matches");
             text.draw_text(
                 canvas,
-                "Keine Treffer — tippe > theme, @foot oder 144 * 16",
+                &empty_txt,
                 pad,
                 list_y,
                 w - pad * 2,
@@ -725,8 +728,9 @@ impl OverlayState {
                 align: TextAlign::Left,
             },
         );
+        let start_ph = vexel_i18n::t("shell.overlay.start_placeholder");
         let shown = if self.query.is_empty() {
-            "Programme filtern..."
+            start_ph.as_str()
         } else {
             self.query.as_str()
         };
@@ -759,7 +763,8 @@ impl OverlayState {
         let p_w = (p_avail / p_count.max(1)).max(40);
         let p_h = (foot_h - (10.0 * s).round() as i32).max(18);
         let p_y = foot_y + (foot_h - p_h) / 2;
-        for (p_idx, &(label, _cmd, danger)) in self.power_items.iter().enumerate() {
+        for (p_idx, (label, _cmd, danger)) in self.power_items.iter().enumerate() {
+            let danger = *danger;
             let rect = HitRect {
                 x: pad + (p_idx as i32) * (p_w + p_gap),
                 y: p_y,
@@ -812,9 +817,10 @@ impl OverlayState {
         canvas.fill_rect(split_x as f32, body_y as f32, s.max(1.0), body_h as f32, border);
 
         let sec_h = (22.0 * s).round() as i32;
+        let sec_apps = vexel_i18n::t("shell.overlay.section_apps");
         text.draw_text(
             canvas,
-            "PROGRAMME",
+            &sec_apps,
             pad,
             body_y + (4.0 * s) as i32,
             split_x - pad * 2,
@@ -828,9 +834,10 @@ impl OverlayState {
                 align: TextAlign::Left,
             },
         );
+        let sec_sys = vexel_i18n::t("shell.overlay.section_system");
         text.draw_text(
             canvas,
-            "THEMES & SYSTEM",
+            &sec_sys,
             split_x + pad,
             body_y + (4.0 * s) as i32,
             w - split_x - pad * 2,

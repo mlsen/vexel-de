@@ -134,10 +134,10 @@ impl TaskMgrRenderer {
         canvas.fill_rect_fast(0, top_h as i32 - 1, w as i32, 1, c_border);
 
         let tabs = [
-            (TaskMgrTab::Processes, "Prozesse"),
-            (TaskMgrTab::Performance, "Leistung"),
-            (TaskMgrTab::VexelDe, "VEXEL DE"),
-            (TaskMgrTab::Services, "Dienste"),
+            (TaskMgrTab::Processes, vexel_i18n::t("taskmgr.tab_processes")),
+            (TaskMgrTab::Performance, vexel_i18n::t("taskmgr.tab_performance")),
+            (TaskMgrTab::VexelDe, vexel_i18n::t("taskmgr.tab_vexel")),
+            (TaskMgrTab::Services, vexel_i18n::t("taskmgr.tab_services")),
         ];
 
         let mut tx = 12.0 * s;
@@ -148,7 +148,7 @@ impl TaskMgrRenderer {
             let hovered = st.hovered == Some(TaskMgrHit::Tab(tab_id));
             let tab_w = (88.0 * s).max(
                 text.measure_width(
-                    label,
+                    &label,
                     TextStyle {
                         font_family: ui_font,
                         size: 13.0 * s,
@@ -181,7 +181,7 @@ impl TaskMgrRenderer {
 
             text.draw_text(
                 canvas,
-                label,
+                &label,
                 tx as i32,
                 tab_y as i32,
                 tab_w as i32,
@@ -313,22 +313,24 @@ impl TaskMgrRenderer {
         let left_status = if !st.status_msg.is_empty() {
             st.status_msg.to_string()
         } else {
-            format!(
-                "{} Prozesse · {} Threads · Load {} · Uptime {}",
-                st.snapshot.total_procs,
-                st.snapshot.total_threads,
-                st.snapshot.load_avg,
-                st.snapshot.uptime_str
+            vexel_i18n::tf(
+                "taskmgr.status_summary",
+                &[
+                    ("procs", &st.snapshot.total_procs.to_string()),
+                    ("threads", &st.snapshot.total_threads.to_string()),
+                    ("load", &st.snapshot.load_avg),
+                    ("uptime", &st.snapshot.uptime_str),
+                ],
             )
         };
         let hint = match st.tab {
-            TaskMgrTab::Processes => "1-4 Tabs · / Filter · Del Beenden · Shift+Del Kill · P Pause",
-            TaskMgrTab::Performance => "1-4 Tabs · 1s Live-Sampling · Q/Esc Beenden",
-            TaskMgrTab::VexelDe => "1-4 Tabs · Ziel: < 50 MiB Gesamt-PSS · Del Beenden",
-            TaskMgrTab::Services => "1-4 Tabs · ↑/↓ Auswählen · Start/Stop/Neustart (systemd --user)",
+            TaskMgrTab::Processes => vexel_i18n::t("taskmgr.hint_processes"),
+            TaskMgrTab::Performance => vexel_i18n::t("taskmgr.hint_performance"),
+            TaskMgrTab::VexelDe => vexel_i18n::t("taskmgr.hint_vexel"),
+            TaskMgrTab::Services => vexel_i18n::t("taskmgr.hint_services"),
         };
         let hint_w = text.measure_width(
-            hint,
+            &hint,
             TextStyle {
                 font_family: ui_font,
                 size: 11.0 * s,
@@ -359,7 +361,7 @@ impl TaskMgrRenderer {
         if w > hint_w + 180.0 * s {
             text.draw_text(
                 canvas,
-                hint,
+                &hint,
                 (w - hint_w - 10.0 * s) as i32,
                 sy as i32,
                 hint_w as i32,
@@ -416,10 +418,14 @@ impl TaskMgrRenderer {
         let is_stopped = selected_proc.map(|p| p.state == 'T').unwrap_or(false);
 
         // Action buttons aligned right
-        let pause_label = if is_stopped { "Weiter (P)" } else { "Pause (P)" };
+        let pause_label = if is_stopped {
+            vexel_i18n::t("taskmgr.btn_resume")
+        } else {
+            vexel_i18n::t("taskmgr.btn_pause")
+        };
         let btns = [
-            (TaskMgrHit::BtnKill, "Kill (9)", 76.0 * s, true),
-            (TaskMgrHit::BtnTerminate, "Beenden", 84.0 * s, false),
+            (TaskMgrHit::BtnKill, vexel_i18n::t("taskmgr.btn_kill"), 76.0 * s, true),
+            (TaskMgrHit::BtnTerminate, vexel_i18n::t("taskmgr.btn_terminate"), 84.0 * s, false),
             (TaskMgrHit::BtnPauseResume, pause_label, 86.0 * s, false),
         ];
 
@@ -459,7 +465,7 @@ impl TaskMgrRenderer {
             canvas.stroke_rounded_rect(bx, btn_y, bw, btn_h, 5.0 * s, 1.0, border);
             text.draw_text(
                 canvas,
-                label,
+                &label,
                 bx as i32,
                 btn_y as i32,
                 bw as i32,
@@ -494,8 +500,9 @@ impl TaskMgrRenderer {
         );
         self.push_hit(pad, btn_y, filter_w, btn_h, TaskMgrHit::FilterBox);
 
+        let filter_ph = vexel_i18n::t("taskmgr.filter_placeholder");
         let filter_text = if st.filter.is_empty() && !st.filter_focused {
-            "Filter (/ oder Ctrl+F): Name, PID, Befehl..."
+            filter_ph.as_str()
         } else if st.filter_focused {
             ""
         } else {
@@ -575,38 +582,38 @@ impl TaskMgrRenderer {
                 .max(60.0);
 
         let cols = [
-            (Some(ProcSortCol::Name), "Prozess", 12.0 * s, col_name_w, TextAlign::Left),
+            (Some(ProcSortCol::Name), vexel_i18n::t("taskmgr.col_process"), 12.0 * s, col_name_w, TextAlign::Left),
             (
                 Some(ProcSortCol::Pid),
-                "PID",
+                vexel_i18n::t("taskmgr.col_pid"),
                 12.0 * s + col_name_w,
                 col_pid_w,
                 TextAlign::Right,
             ),
             (
                 Some(ProcSortCol::Cpu),
-                "CPU %",
+                vexel_i18n::t("taskmgr.col_cpu"),
                 12.0 * s + col_name_w + col_pid_w,
                 col_cpu_w,
                 TextAlign::Right,
             ),
             (
                 Some(ProcSortCol::Mem),
-                "Speicher",
+                vexel_i18n::t("taskmgr.col_memory"),
                 12.0 * s + col_name_w + col_pid_w + col_cpu_w,
                 col_mem_w,
                 TextAlign::Right,
             ),
             (
                 Some(ProcSortCol::State),
-                "St",
+                vexel_i18n::t("taskmgr.col_state"),
                 12.0 * s + col_name_w + col_pid_w + col_cpu_w + col_mem_w,
                 col_st_w,
                 TextAlign::Center,
             ),
             (
                 None,
-                "Befehl",
+                vexel_i18n::t("taskmgr.col_command"),
                 12.0 * s + col_name_w + col_pid_w + col_cpu_w + col_mem_w + col_st_w + 6.0 * s,
                 col_cmd_w,
                 TextAlign::Left,
@@ -882,9 +889,10 @@ impl TaskMgrRenderer {
         canvas.fill_rounded_rect(cpu_x, cpu_y, card_w, top_cards_h, 8.0 * s, c_surface);
         canvas.stroke_rounded_rect(cpu_x, cpu_y, card_w, top_cards_h, 8.0 * s, 1.0, c_border);
 
+        let cpu_hdr = vexel_i18n::t("taskmgr.cpu_usage");
         text.draw_text(
             canvas,
-            "CPU-Auslastung",
+            &cpu_hdr,
             (cpu_x + 12.0 * s) as i32,
             (cpu_y + 8.0 * s) as i32,
             (card_w * 0.6) as i32,
@@ -916,9 +924,9 @@ impl TaskMgrRenderer {
         );
         text.draw_text(
             canvas,
-            &format!(
-                "{} logische Kerne · 60s Verlauf",
-                st.snapshot.per_core_pct.len()
+            &vexel_i18n::tf(
+                "taskmgr.cpu_cores_history",
+                &[("cores", &st.snapshot.per_core_pct.len().to_string())],
             ),
             (cpu_x + 12.0 * s) as i32,
             (cpu_y + 28.0 * s) as i32,
@@ -955,9 +963,10 @@ impl TaskMgrRenderer {
         } else {
             0.0
         };
+        let ram_hdr = vexel_i18n::t("taskmgr.ram_title");
         text.draw_text(
             canvas,
-            "Arbeitsspeicher (RAM)",
+            &ram_hdr,
             (ram_x + 12.0 * s) as i32,
             (ram_y + 8.0 * s) as i32,
             (card_w * 0.6) as i32,
@@ -989,13 +998,15 @@ impl TaskMgrRenderer {
         );
         text.draw_text(
             canvas,
-            &format!(
-                "{} / {} · Cache {} · Swap {}/{}",
-                format_kib(st.snapshot.mem_used_kib),
-                format_kib(st.snapshot.mem_total_kib),
-                format_kib(st.snapshot.mem_cached_kib),
-                format_kib(st.snapshot.swap_used_kib),
-                format_kib(st.snapshot.swap_total_kib)
+            &vexel_i18n::tf(
+                "taskmgr.ram_detail",
+                &[
+                    ("used", &format_kib(st.snapshot.mem_used_kib)),
+                    ("total", &format_kib(st.snapshot.mem_total_kib)),
+                    ("cache", &format_kib(st.snapshot.mem_cached_kib)),
+                    ("swap_used", &format_kib(st.snapshot.swap_used_kib)),
+                    ("swap_total", &format_kib(st.snapshot.swap_total_kib)),
+                ],
             ),
             (ram_x + 12.0 * s) as i32,
             (ram_y + 28.0 * s) as i32,
@@ -1030,9 +1041,10 @@ impl TaskMgrRenderer {
         canvas.fill_rounded_rect(pad, cores_y, full_w, cores_h, 8.0 * s, c_surface);
         canvas.stroke_rounded_rect(pad, cores_y, full_w, cores_h, 8.0 * s, 1.0, c_border);
 
+        let cores_hdr = vexel_i18n::t("taskmgr.cpu_cores_live");
         text.draw_text(
             canvas,
-            "CPU-Kerne (Live)",
+            &cores_hdr,
             (pad + 12.0 * s) as i32,
             (cores_y + 8.0 * s) as i32,
             (220.0 * s) as i32,
@@ -1136,9 +1148,9 @@ impl TaskMgrRenderer {
             canvas.stroke_rounded_rect(pad, info_y, full_w, info_h, 8.0 * s, 1.0, c_border);
 
             let items = [
-                ("Kernel", st.snapshot.kernel_str.as_str()),
-                ("Uptime", st.snapshot.uptime_str.as_str()),
-                ("Load Average", st.snapshot.load_avg.as_str()),
+                (vexel_i18n::t("taskmgr.info_kernel"), st.snapshot.kernel_str.as_str()),
+                (vexel_i18n::t("taskmgr.info_uptime"), st.snapshot.uptime_str.as_str()),
+                (vexel_i18n::t("taskmgr.info_load"), st.snapshot.load_avg.as_str()),
             ];
             let seg_w = full_w / 4.0;
             for (i, (k, v)) in items.iter().enumerate() {
@@ -1180,9 +1192,10 @@ impl TaskMgrRenderer {
                 st.snapshot.total_procs, st.snapshot.total_threads
             );
             let ix = pad + 14.0 * s + 3.0 * seg_w;
+            let pt_hdr = vexel_i18n::t("taskmgr.info_procs_threads");
             text.draw_text(
                 canvas,
-                "Prozesse / Threads",
+                &pt_hdr,
                 ix as i32,
                 (info_y + 7.0 * s) as i32,
                 (seg_w - 20.0 * s) as i32,
@@ -1267,9 +1280,10 @@ impl TaskMgrRenderer {
         canvas.fill_rounded_rect(pad, card_y, card_w, card_h, 8.0 * s, c_surface);
         canvas.stroke_rounded_rect(pad, card_y, card_w, card_h, 8.0 * s, 1.0, c_border);
 
+        let budget_title = vexel_i18n::t("taskmgr.vexel_budget_title");
         text.draw_text(
             canvas,
-            "VEXEL DE RAM-Budget (Exakter PSS aus /proc/*/smaps_rollup)",
+            &budget_title,
             (pad + 14.0 * s) as i32,
             (card_y + 10.0 * s) as i32,
             (card_w * 0.72) as i32,
@@ -1285,9 +1299,9 @@ impl TaskMgrRenderer {
         );
 
         let badge = if total_pss_mib <= budget_mib {
-            "IM BUDGET (< 50 MiB)"
+            vexel_i18n::t("taskmgr.budget_ok")
         } else {
-            "ÜBER 50 MiB ZIEL"
+            vexel_i18n::t("taskmgr.budget_over")
         };
         let badge_w = 152.0 * s;
         let bx = pad + card_w - badge_w - 14.0 * s;
@@ -1302,7 +1316,7 @@ impl TaskMgrRenderer {
         canvas.stroke_rounded_rect(bx, card_y + 10.0 * s, badge_w, 22.0 * s, 5.0 * s, 1.0, budget_col);
         text.draw_text(
             canvas,
-            badge,
+            &badge,
             bx as i32,
             (card_y + 10.0 * s) as i32,
             badge_w as i32,
@@ -1317,12 +1331,14 @@ impl TaskMgrRenderer {
             },
         );
 
-        let summary_line = format!(
-            "{:.1} MiB PSS  ·  {} RSS  ·  {:.1}% CPU  ·  {} aktive VEXEL-Komponenten",
-            total_pss_mib,
-            format_kib(total_rss_kib),
-            total_cpu,
-            vexel_procs.len()
+        let summary_line = vexel_i18n::tf(
+            "taskmgr.vexel_summary",
+            &[
+                ("pss", &vexel_i18n::format_decimal(total_pss_mib, 1)),
+                ("rss", &format_kib(total_rss_kib)),
+                ("cpu", &vexel_i18n::format_decimal(total_cpu as f64, 1)),
+                ("count", &vexel_procs.len().to_string()),
+            ],
         );
         text.draw_text(
             canvas,
@@ -1370,9 +1386,10 @@ impl TaskMgrRenderer {
             (bar_h + 6.0 * s) as i32,
             c_text,
         );
+        let target_lbl = vexel_i18n::t("taskmgr.target_50_mib");
         text.draw_text(
             canvas,
-            "50 MiB Ziel",
+            &target_lbl,
             (marker_x - 36.0 * s) as i32,
             (bar_y + bar_h + 3.0 * s) as i32,
             (74.0 * s) as i32,
@@ -1407,29 +1424,29 @@ impl TaskMgrRenderer {
         let c_cmd = (card_w - c_name - c_pid - c_cpu - c_pss - c_rss - c_thr - 12.0 * s).max(40.0);
 
         let headers = [
-            ("Komponente", pad + 8.0 * s, c_name, TextAlign::Left),
-            ("PID", pad + 8.0 * s + c_name, c_pid, TextAlign::Right),
-            ("CPU %", pad + 8.0 * s + c_name + c_pid, c_cpu, TextAlign::Right),
+            (vexel_i18n::t("taskmgr.col_component"), pad + 8.0 * s, c_name, TextAlign::Left),
+            (vexel_i18n::t("taskmgr.col_pid"), pad + 8.0 * s + c_name, c_pid, TextAlign::Right),
+            (vexel_i18n::t("taskmgr.col_cpu"), pad + 8.0 * s + c_name + c_pid, c_cpu, TextAlign::Right),
             (
-                "PSS (exakt)",
+                vexel_i18n::t("taskmgr.col_pss"),
                 pad + 8.0 * s + c_name + c_pid + c_cpu,
                 c_pss,
                 TextAlign::Right,
             ),
             (
-                "RSS",
+                vexel_i18n::t("taskmgr.col_rss"),
                 pad + 8.0 * s + c_name + c_pid + c_cpu + c_pss,
                 c_rss,
                 TextAlign::Right,
             ),
             (
-                "Threads",
+                vexel_i18n::t("taskmgr.col_threads"),
                 pad + 8.0 * s + c_name + c_pid + c_cpu + c_pss + c_rss,
                 c_thr,
                 TextAlign::Right,
             ),
             (
-                "Befehl",
+                vexel_i18n::t("taskmgr.col_command"),
                 pad + 16.0 * s + c_name + c_pid + c_cpu + c_pss + c_rss + c_thr,
                 c_cmd,
                 TextAlign::Left,
@@ -1438,7 +1455,7 @@ impl TaskMgrRenderer {
         for (lbl, hx, hw, align) in headers {
             text.draw_text(
                 canvas,
-                lbl,
+                &lbl,
                 hx as i32,
                 tbl_y as i32,
                 hw as i32,
@@ -1635,15 +1652,15 @@ impl TaskMgrRenderer {
         let mut bx = pad;
         let has_sel = st.selected_service.is_some_and(|i| i < st.services.len());
 
-        let buttons: [(TaskMgrHit, &str, Color, bool); 4] = [
-            (TaskMgrHit::SvcStart, "Starten", c_ok, has_sel),
-            (TaskMgrHit::SvcStop, "Stoppen", c_err, has_sel),
-            (TaskMgrHit::SvcRestart, "Neustart", c_warn, has_sel),
-            (TaskMgrHit::SvcRefresh, "Aktualisieren", c_accent, true),
+        let buttons: [(TaskMgrHit, String, Color, bool); 4] = [
+            (TaskMgrHit::SvcStart, vexel_i18n::t("taskmgr.svc_start"), c_ok, has_sel),
+            (TaskMgrHit::SvcStop, vexel_i18n::t("taskmgr.svc_stop"), c_err, has_sel),
+            (TaskMgrHit::SvcRestart, vexel_i18n::t("taskmgr.svc_restart"), c_warn, has_sel),
+            (TaskMgrHit::SvcRefresh, vexel_i18n::t("taskmgr.svc_refresh"), c_accent, true),
         ];
         for (hit, lbl, col, enabled) in buttons {
             let bw = (text.measure_width(
-                lbl,
+                &lbl,
                 TextStyle {
                     font_family: ui_font,
                     size: 12.0 * s,
@@ -1672,7 +1689,7 @@ impl TaskMgrRenderer {
             );
             text.draw_text(
                 canvas,
-                lbl,
+                &lbl,
                 bx as i32,
                 btn_y as i32,
                 bw as i32,
@@ -1695,11 +1712,13 @@ impl TaskMgrRenderer {
         // Right counter
         let active_cnt = st.services.iter().filter(|u| u.active == "active").count();
         let failed_cnt = st.services.iter().filter(|u| u.active == "failed").count();
-        let summary = format!(
-            "systemd --user: {} Dienste ({} aktiv, {} fehler)",
-            st.services.len(),
-            active_cnt,
-            failed_cnt
+        let summary = vexel_i18n::tf(
+            "taskmgr.svc_summary",
+            &[
+                ("total", &st.services.len().to_string()),
+                ("active", &active_cnt.to_string()),
+                ("failed", &failed_cnt.to_string()),
+            ],
         );
         text.draw_text(
             canvas,
@@ -1731,14 +1750,14 @@ impl TaskMgrRenderer {
 
         let mut hx = pad;
         for (lbl, cw) in [
-            ("Unit", col_unit),
-            ("Status", col_active),
-            ("Zustand", col_sub),
-            ("Beschreibung", col_desc),
+            (vexel_i18n::t("taskmgr.svc_col_unit"), col_unit),
+            (vexel_i18n::t("taskmgr.svc_col_status"), col_active),
+            (vexel_i18n::t("taskmgr.svc_col_state"), col_sub),
+            (vexel_i18n::t("taskmgr.svc_col_desc"), col_desc),
         ] {
             text.draw_text(
                 canvas,
-                lbl,
+                &lbl,
                 hx as i32,
                 hdr_y as i32,
                 cw as i32,
@@ -1763,9 +1782,10 @@ impl TaskMgrRenderer {
         self.visible_rows = vis;
 
         if st.services.is_empty() {
+            let empty_svc = vexel_i18n::t("taskmgr.svc_empty");
             text.draw_text(
                 canvas,
-                "Keine systemd User-Dienste gefunden (läuft systemd --user?).",
+                &empty_svc,
                 pad as i32,
                 (rows_y + 18.0 * s) as i32,
                 (w - pad * 2.0) as i32,

@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -248,6 +248,17 @@ impl TabData {
     }
 }
 
+enum ArchiveEvent {
+    Extracted {
+        dest_dir: PathBuf,
+        result: Result<PathBuf, String>,
+    },
+    Compressed {
+        dest_dir: PathBuf,
+        result: Result<PathBuf, String>,
+    },
+}
+
 struct FilesApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -281,6 +292,9 @@ struct FilesApp {
     net_tx: Sender<NetworkEvent>,
     net_rx: Receiver<NetworkEvent>,
     net_busy: bool,
+    archive_tx: Sender<ArchiveEvent>,
+    archive_rx: Receiver<ArchiveEvent>,
+    archive_in_flight: usize,
 
     input_mode: InputMode,
     input_buf: String,
@@ -466,7 +480,7 @@ impl FilesApp {
 
         if dir == 0 {
             self.icon_scale = 1.0;
-            self.set_status("Zoom: 100%");
+            self.set_status(vexel_i18n::t("files.status.zoom_100"));
             return;
         }
 
@@ -476,7 +490,7 @@ impl FilesApp {
                 self.tab_mut().panes[p_idx].view_mode = ViewMode::Icons;
                 self.tab_mut().panes[p_idx].scroll = 0;
                 self.icon_scale = 0.85;
-                self.set_status("Icon-Ansicht (85%)");
+                self.set_status(vexel_i18n::t("files.status.icon_view_85"));
             }
             return;
         }
@@ -484,7 +498,7 @@ impl FilesApp {
         if dir < 0 && self.icon_scale <= MIN_SCALE + 0.02 {
             self.tab_mut().panes[p_idx].view_mode = ViewMode::List;
             self.tab_mut().panes[p_idx].scroll = 0;
-            self.set_status("Listen-Ansicht");
+            self.set_status(vexel_i18n::t("files.status.list_view"));
             return;
         }
 
@@ -492,7 +506,10 @@ impl FilesApp {
         if (next - self.icon_scale).abs() > 0.001 {
             self.icon_scale = next;
             let pct = (self.icon_scale * 100.0).round() as i32;
-            self.set_status(format!("Icon-Zoom: {pct}%"));
+            self.set_status(vexel_i18n::tf(
+                "files.status.icon_zoom",
+                &[("pct", &pct.to_string())],
+            ));
         }
     }
 
@@ -534,7 +551,7 @@ impl FilesApp {
             self.navigate_active(entry.path);
         } else {
             open_with_default_app(&entry.path);
-            self.set_status(format!("Geöffnet: {}", entry.name));
+            self.set_status(vexel_i18n::tf("files.status.opened", &[("name", &entry.name)]));
         }
     }
 
@@ -587,10 +604,14 @@ impl FilesApp {
         match res {
             Ok(()) => {
                 self.reload_active_tab();
-                let verb = if is_move { "Verschoben" } else { "Kopiert" };
+                let verb = if is_move {
+                    vexel_i18n::t("files.status.moved")
+                } else {
+                    vexel_i18n::t("files.status.copied_verb")
+                };
                 self.set_status(format!("{verb}: {} → {}", entry.name, dst_dir.display()));
             }
-            Err(e) => self.set_status(format!("Fehler: {e}")),
+            Err(e) => self.set_status(vexel_i18n::tf("files.status.error", &[("error", &e.to_string())])),
         }
     }
 
@@ -618,10 +639,14 @@ impl FilesApp {
                     self.clipboard = None;
                 }
                 self.reload_active_tab();
-                let verb = if is_cut { "Verschoben" } else { "Eingefügt" };
+                let verb = if is_cut {
+                    vexel_i18n::t("files.status.moved")
+                } else {
+                    vexel_i18n::t("files.status.pasted_verb")
+                };
                 self.set_status(format!("{verb}: {name}"));
             }
-            Err(e) => self.set_status(format!("Einfügen fehlgeschlagen: {e}")),
+            Err(e) => self.set_status(vexel_i18n::tf("files.status.paste_failed", &[("error", &e.to_string())])),
         }
     }
 
@@ -730,7 +755,7 @@ impl FilesApp {
                 }
             }
         }
-        self.set_status(format!("Hänge {} aus …", mnt.label));
+        self.set_status(vexel_i18n::tf("files.status.unmounting", &[("label", &mnt.label)]));
         self.net_busy = true;
         spawn_unmount_task(mnt, self.net_tx.clone());
     }
@@ -750,7 +775,7 @@ impl FilesApp {
             dlg.active_field = NetField::Password;
             self.open_network_dialog(dlg);
         } else {
-            self.set_status(format!("Verbinde mit {} …", bm.display_uri()));
+            self.set_status(vexel_i18n::tf("files.status.connecting", &[("uri", &bm.display_uri())]));
             self.net_busy = true;
             let req = ConnectRequest {
                 protocol: bm.protocol,
@@ -788,7 +813,7 @@ impl FilesApp {
                     self.close_network_dialog();
                     self.refresh_mounts();
                     self.navigate_active(target_path);
-                    self.set_status(format!("Verbunden: {label}"));
+                    self.set_status(vexel_i18n::tf("files.status.connected", &[("label", &label)]));
                 }
                 NetworkEvent::MountError(err) => {
                     if let Some(ref mut dlg) = self.net_dialog {
@@ -811,7 +836,7 @@ impl FilesApp {
                         }
                     }
                     self.refresh_free_space();
-                    self.set_status(format!("Ausgehängt: {label}"));
+                    self.set_status(vexel_i18n::tf("files.status.unmounted", &[("label", &label)]));
                 }
                 NetworkEvent::UnmountError(err) => {
                     self.set_status(err);
@@ -899,44 +924,44 @@ impl FilesApp {
         let entries = if let Some(ref entry) = target_entry {
             self.context_target = Some(entry.path.clone());
             let mut v = Vec::with_capacity(18);
-            v.push(item(ContextAction::Open, "Öffnen", "Enter", true, false));
+            v.push(item(ContextAction::Open, &vexel_i18n::t("files.ctx.open"), "Enter", true, false));
             if entry.is_dir {
                 v.push(item(
                     ContextAction::OpenInNewTab,
-                    "In neuem Tab öffnen",
+                    &vexel_i18n::t("files.ctx.open_new_tab"),
                     "",
                     true,
                     false,
                 ));
             } else {
+                if is_archive_path(&entry.path) {
+                    v.push(item(
+                        ContextAction::ExtractArchive,
+                        &vexel_i18n::t("files.ctx.extract_here"),
+                        "Ctrl+E",
+                        true,
+                        false,
+                    ));
+                }
                 v.push(item(
                     ContextAction::OpenInEditor,
-                    "In VEXEL Edit öffnen",
+                    &vexel_i18n::t("files.ctx.open_editor"),
                     "",
                     true,
                     false,
                 ));
             }
             v.push(ContextMenuEntry::Separator);
-            v.push(item(ContextAction::Copy, "Kopieren", "Ctrl+C", true, false));
-            v.push(item(ContextAction::Cut, "Ausschneiden", "Ctrl+X", true, false));
-            v.push(item(ContextAction::Paste, "Einfügen", "Ctrl+V", has_clip, false));
-            v.push(item(ContextAction::Duplicate, "Duplizieren", "", true, false));
+            v.push(item(ContextAction::Copy, &vexel_i18n::t("files.ctx.copy"), "Ctrl+C", true, false));
+            v.push(item(ContextAction::Cut, &vexel_i18n::t("files.ctx.cut"), "Ctrl+X", true, false));
+            v.push(item(ContextAction::Paste, &vexel_i18n::t("files.ctx.paste"), "Ctrl+V", has_clip, false));
+            v.push(item(ContextAction::Duplicate, &vexel_i18n::t("files.ctx.duplicate"), "", true, false));
             v.push(ContextMenuEntry::Separator);
-            v.push(item(ContextAction::Rename, "Umbenennen", "F2", true, false));
-            v.push(item(ContextAction::CopyPath, "Pfad kopieren", "", true, false));
-            if !entry.is_dir && is_archive_path(&entry.path) {
-                v.push(item(
-                    ContextAction::ExtractArchive,
-                    "Hier entpacken",
-                    "Ctrl+E",
-                    true,
-                    false,
-                ));
-            }
+            v.push(item(ContextAction::Rename, &vexel_i18n::t("files.ctx.rename"), "F2", true, false));
+            v.push(item(ContextAction::CopyPath, &vexel_i18n::t("files.ctx.copy_path"), "", true, false));
             v.push(item(
                 ContextAction::CompressTarGz,
-                "Als .tar.gz archivieren",
+                &vexel_i18n::t("files.ctx.compress_tgz"),
                 "",
                 true,
                 false,
@@ -944,35 +969,36 @@ impl FilesApp {
             if !is_remote {
                 v.push(item(
                     ContextAction::Trash,
-                    "In den Papierkorb",
-                    "Entf",
+                    &vexel_i18n::t("files.ctx.trash"),
+                    "Del",
                     true,
                     true,
                 ));
             }
             v.push(item(
                 ContextAction::PermanentDelete,
-                "Endgültig löschen",
-                "Shift+Entf",
+                &vexel_i18n::t("files.ctx.delete_permanent"),
+                "Shift+Del",
                 true,
                 true,
             ));
             v.push(ContextMenuEntry::Separator);
             v.push(item(
                 ContextAction::NewFolder,
-                "Neuer Ordner...",
+                &vexel_i18n::t("files.ctx.new_folder"),
                 "Ctrl+Shift+N",
                 true,
                 false,
             ));
-            v.push(item(ContextAction::NewFile, "Neue Datei...", "", true, false));
+            v.push(item(ContextAction::NewFile, &vexel_i18n::t("files.ctx.new_file"), "", true, false));
+            let term_lbl = if entry.is_dir {
+                vexel_i18n::t("files.ctx.terminal_in_folder")
+            } else {
+                vexel_i18n::t("files.ctx.terminal_here")
+            };
             v.push(item(
                 ContextAction::OpenTerminal,
-                if entry.is_dir {
-                    "Terminal in Ordner öffnen"
-                } else {
-                    "Terminal hier öffnen"
-                },
+                &term_lbl,
                 "F4",
                 true,
                 false,
@@ -981,46 +1007,46 @@ impl FilesApp {
         } else {
             self.context_target = None;
             let hidden_lbl = if self.show_hidden {
-                "✓ Versteckte Dateien"
+                vexel_i18n::t("files.ctx.hidden_checked")
             } else {
-                "Versteckte Dateien"
+                vexel_i18n::t("files.ctx.hidden_unchecked")
             };
             let view_lbl = match self.tab().active().view_mode {
-                ViewMode::List => "Icon-Ansicht",
-                ViewMode::Icons => "Listen-Ansicht",
+                ViewMode::List => vexel_i18n::t("files.ctx.icon_view"),
+                ViewMode::Icons => vexel_i18n::t("files.ctx.list_view"),
             };
             let view_sc = match self.tab().active().view_mode {
                 ViewMode::List => "Ctrl+2",
                 ViewMode::Icons => "Ctrl+1",
             };
             let thumb_lbl = if self.thumbnails_enabled {
-                "✓ Vorschaubilder (Thumbnails)"
+                vexel_i18n::t("files.ctx.thumbs_checked")
             } else {
-                "Vorschaubilder (Thumbnails)"
+                vexel_i18n::t("files.ctx.thumbs_unchecked")
             };
             vec![
                 item(
                     ContextAction::NewFolder,
-                    "Neuer Ordner...",
+                    &vexel_i18n::t("files.ctx.new_folder"),
                     "Ctrl+Shift+N",
                     true,
                     false,
                 ),
-                item(ContextAction::NewFile, "Neue Datei...", "", true, false),
+                item(ContextAction::NewFile, &vexel_i18n::t("files.ctx.new_file"), "", true, false),
                 item(
                     ContextAction::RecursiveSearch,
-                    "Rekursiv suchen...",
+                    &vexel_i18n::t("files.ctx.recursive_search"),
                     "Ctrl+Shift+F",
                     true,
                     false,
                 ),
-                item(ContextAction::Paste, "Einfügen", "Ctrl+V", has_clip, false),
+                item(ContextAction::Paste, &vexel_i18n::t("files.ctx.paste"), "Ctrl+V", has_clip, false),
                 ContextMenuEntry::Separator,
-                item(ContextAction::ToggleViewMode, view_lbl, view_sc, true, false),
-                item(ContextAction::ToggleThumbnails, thumb_lbl, "", true, false),
+                item(ContextAction::ToggleViewMode, &view_lbl, view_sc, true, false),
+                item(ContextAction::ToggleThumbnails, &thumb_lbl, "", true, false),
                 item(
                     ContextAction::OpenNetworkDialog,
-                    "Netzwerk verbinden (SMB/NFS)...",
+                    &vexel_i18n::t("files.ctx.connect_network"),
                     "Ctrl+K",
                     true,
                     false,
@@ -1028,14 +1054,14 @@ impl FilesApp {
                 ContextMenuEntry::Separator,
                 item(
                     ContextAction::OpenTerminal,
-                    "Terminal hier öffnen",
+                    &vexel_i18n::t("files.ctx.terminal_here"),
                     "F4",
                     true,
                     false,
                 ),
-                item(ContextAction::CopyPath, "Ordnerpfad kopieren", "", true, false),
-                item(ContextAction::ToggleHidden, hidden_lbl, "Ctrl+H", true, false),
-                item(ContextAction::Refresh, "Aktualisieren", "Ctrl+R", true, false),
+                item(ContextAction::CopyPath, &vexel_i18n::t("files.ctx.copy_folder_path"), "", true, false),
+                item(ContextAction::ToggleHidden, &hidden_lbl, "Ctrl+H", true, false),
+                item(ContextAction::Refresh, &vexel_i18n::t("files.ctx.refresh"), "Ctrl+R", true, false),
             ]
         };
 
@@ -1069,9 +1095,9 @@ impl FilesApp {
             Ok(()) => {
                 self.reload_active_tab();
                 self.select_entry_by_name(&new_name);
-                self.set_status(format!("Dupliziert: {new_name}"));
+                self.set_status(vexel_i18n::tf("files.status.duplicated", &[("name", &new_name)]));
             }
-            Err(e) => self.set_status(format!("Duplizieren fehlgeschlagen: {e}")),
+            Err(e) => self.set_status(vexel_i18n::tf("files.status.duplicate_failed", &[("error", &e.to_string())])),
         }
     }
 
@@ -1100,9 +1126,9 @@ impl FilesApp {
                     .cloned()
                 {
                     if open_in_editor(&entry.path) {
-                        self.set_status(format!("In VEXEL Edit geöffnet: {}", entry.name));
+                        self.set_status(vexel_i18n::tf("files.status.opened_in_edit", &[("name", &entry.name)]));
                     } else {
-                        self.set_status("vexel-edit nicht gefunden");
+                        self.set_status(vexel_i18n::t("files.status.edit_not_found"));
                     }
                 }
             }
@@ -1115,7 +1141,7 @@ impl FilesApp {
                     .cloned()
                 {
                     self.clipboard = Some(FileClipOp::Copy(e.path));
-                    self.set_status(format!("Kopiert: {}", e.name));
+                    self.set_status(vexel_i18n::tf("files.status.copied", &[("name", &e.name)]));
                 }
             }
             ContextAction::Cut => {
@@ -1127,7 +1153,7 @@ impl FilesApp {
                     .cloned()
                 {
                     self.clipboard = Some(FileClipOp::Cut(e.path));
-                    self.set_status(format!("Ausgeschnitten: {}", e.name));
+                    self.set_status(vexel_i18n::tf("files.status.cut", &[("name", &e.name)]));
                 }
             }
             ContextAction::Paste => self.paste_clipboard(),
@@ -1149,9 +1175,9 @@ impl FilesApp {
                 let p = target.unwrap_or_else(|| self.tab().active().dir.clone());
                 let path_str = p.to_string_lossy().into_owned();
                 if set_wm_clipboard_text(&path_str) {
-                    self.set_status(format!("Pfad kopiert: {path_str}"));
+                    self.set_status(vexel_i18n::tf("files.status.path_copied", &[("path", &path_str)]));
                 } else {
-                    self.set_status(format!("Zwischenablage nicht erreichbar: {path_str}"));
+                    self.set_status(vexel_i18n::tf("files.status.clipboard_unavailable", &[("path", &path_str)]));
                 }
             }
             ContextAction::ExtractArchive => self.extract_selected_archive(),
@@ -1178,7 +1204,7 @@ impl FilesApp {
                     .filter(|p| p.is_dir())
                     .unwrap_or_else(|| self.tab().active().dir.clone());
                 open_terminal_in(&dir);
-                self.set_status(format!("Terminal gestartet in {}", dir.display()));
+                self.set_status(vexel_i18n::tf("files.status.terminal_started", &[("dir", &dir.display().to_string())]));
             }
             ContextAction::ToggleViewMode => {
                 let next = match self.tab().active().view_mode {
@@ -1193,9 +1219,9 @@ impl FilesApp {
                     self.thumbs.bump_generation();
                 }
                 self.set_status(if self.thumbnails_enabled {
-                    "Vorschaubilder aktiviert"
+                    vexel_i18n::t("files.status.thumbs_on")
                 } else {
-                    "Vorschaubilder deaktiviert"
+                    vexel_i18n::t("files.status.thumbs_off")
                 });
             }
             ContextAction::OpenNetworkDialog => {
@@ -1208,7 +1234,7 @@ impl FilesApp {
             ContextAction::Refresh => {
                 self.thumbs.clear();
                 self.reload_active_tab();
-                self.set_status("Ansicht aktualisiert");
+                self.set_status(vexel_i18n::t("files.status.refreshed"));
             }
         }
     }
@@ -1224,15 +1250,13 @@ impl FilesApp {
             return;
         };
         if find_network_mount_for_path(&entry.path, &self.net_mounts).is_some() {
-            self.set_status(
-                "Netzwerkfreigabe: Zum direkten Löschen Shift+Entf oder Rechtsklick nutzen.",
-            );
+            self.set_status(vexel_i18n::t("files.status.remote_delete_hint"));
             return;
         }
         match move_to_trash(&entry.path) {
             Ok(_) => {
                 self.reload_active_tab();
-                self.set_status(format!("In Papierkorb verschoben: {}", entry.name));
+                self.set_status(vexel_i18n::tf("files.status.trashed", &[("name", &entry.name)]));
             }
             Err(e) => self.set_status(e),
         }
@@ -1251,7 +1275,7 @@ impl FilesApp {
         match permanent_delete(&entry.path) {
             Ok(()) => {
                 self.reload_active_tab();
-                self.set_status(format!("Endgültig gelöscht: {}", entry.name));
+                self.set_status(vexel_i18n::tf("files.status.deleted_permanent", &[("name", &entry.name)]));
             }
             Err(e) => self.set_status(e),
         }
@@ -1286,7 +1310,7 @@ impl FilesApp {
                         dlg.active_field = NetField::Password;
                         self.open_network_dialog(dlg);
                     } else {
-                        self.set_status(format!("Verbinde mit {text} …"));
+                        self.set_status(vexel_i18n::tf("files.status.connecting", &[("uri", &text)]));
                         self.net_busy = true;
                         let req = ConnectRequest {
                             protocol: parsed.protocol,
@@ -1314,7 +1338,7 @@ impl FilesApp {
                 if expanded.is_dir() {
                     self.navigate_active(expanded);
                 } else {
-                    self.set_status(format!("Pfad nicht gefunden: {text}"));
+                    self.set_status(vexel_i18n::tf("files.status.path_not_found", &[("path", &text)]));
                 }
             }
             InputMode::NewFolder => {
@@ -1324,9 +1348,9 @@ impl FilesApp {
                         Ok(()) => {
                             self.reload_active_tab();
                             self.select_entry_by_name(&text);
-                            self.set_status(format!("Ordner erstellt: {text}"));
+                            self.set_status(vexel_i18n::tf("files.status.folder_created", &[("name", &text)]));
                         }
-                        Err(e) => self.set_status(format!("Ordner-Fehler: {e}")),
+                        Err(e) => self.set_status(vexel_i18n::tf("files.status.folder_error", &[("error", &e.to_string())])),
                     }
                 }
             }
@@ -1334,15 +1358,15 @@ impl FilesApp {
                 if !text.is_empty() && !text.contains('/') {
                     let dst = self.tab().active().dir.join(&text);
                     if dst.exists() {
-                        self.set_status(format!("Existiert bereits: {text}"));
+                        self.set_status(vexel_i18n::tf("files.status.already_exists", &[("name", &text)]));
                     } else {
                         match fs::File::create(&dst) {
                             Ok(_) => {
                                 self.reload_active_tab();
                                 self.select_entry_by_name(&text);
-                                self.set_status(format!("Datei erstellt: {text}"));
+                                self.set_status(vexel_i18n::tf("files.status.file_created", &[("name", &text)]));
                             }
-                            Err(e) => self.set_status(format!("Datei-Fehler: {e}")),
+                            Err(e) => self.set_status(vexel_i18n::tf("files.status.file_error", &[("error", &e.to_string())])),
                         }
                     }
                 }
@@ -1361,9 +1385,9 @@ impl FilesApp {
                             Ok(()) => {
                                 self.reload_active_tab();
                                 self.select_entry_by_name(&text);
-                                self.set_status(format!("Umbenannt: {} → {text}", entry.name));
+                                self.set_status(vexel_i18n::tf("files.status.renamed", &[("old", &entry.name), ("new", &text)]));
                             }
-                            Err(e) => self.set_status(format!("Umbenennen-Fehler: {e}")),
+                            Err(e) => self.set_status(vexel_i18n::tf("files.status.rename_error", &[("error", &e.to_string())])),
                         }
                     }
                 }
@@ -1387,7 +1411,10 @@ impl FilesApp {
             p.entries = hits;
             p.selected = 0;
             p.scroll = 0;
-            self.set_status(format!("Rekursive Suche \"{q}\": {count} Treffer"));
+            self.set_status(vexel_i18n::tf(
+                "files.status.search_results",
+                &[("query", &q), ("count", &count.to_string())],
+            ));
         }
     }
 
@@ -1402,20 +1429,24 @@ impl FilesApp {
             return;
         };
         if entry.is_dir || !is_archive_path(&entry.path) {
-            self.set_status("Keine unterstützte Archivdatei ausgewählt");
+            self.set_status(vexel_i18n::t("files.status.no_archive_selected"));
             return;
         }
         let dest_dir = self.tab().active().dir.clone();
-        match extract_archive(&entry.path, &dest_dir) {
-            Ok(out_dir) => {
-                self.reload_active_tab();
-                self.set_status(format!(
-                    "Entpackt nach {}",
-                    out_dir.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                ));
-            }
-            Err(e) => self.set_status(e),
-        }
+        let archive_path = entry.path.clone();
+        let name = entry.name.clone();
+        self.archive_in_flight += 1;
+        self.status_msg = vexel_i18n::tf("files.status.extracting", &[("name", &name)]);
+        self.status_msg_until = None;
+        self.dirty = true;
+
+        let tx = self.archive_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("vexel-extract".into())
+            .spawn(move || {
+                let result = extract_archive(&archive_path, &dest_dir);
+                let _ = tx.send(ArchiveEvent::Extracted { dest_dir, result });
+            });
     }
 
     fn compress_selected_tar_gz(&mut self) {
@@ -1429,15 +1460,70 @@ impl FilesApp {
             return;
         };
         let dest_dir = self.tab().active().dir.clone();
-        match compress_to_tar_gz(&entry.path, &dest_dir) {
-            Ok(out_file) => {
-                self.reload_active_tab();
-                self.set_status(format!(
-                    "Archiv erstellt: {}",
-                    out_file.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                ));
+        let src_path = entry.path.clone();
+        let name = entry.name.clone();
+        self.archive_in_flight += 1;
+        self.status_msg = vexel_i18n::tf("files.status.archiving", &[("name", &name)]);
+        self.status_msg_until = None;
+        self.dirty = true;
+
+        let tx = self.archive_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("vexel-compress".into())
+            .spawn(move || {
+                let result = compress_to_tar_gz(&src_path, &dest_dir);
+                let _ = tx.send(ArchiveEvent::Compressed { dest_dir, result });
+            });
+    }
+
+    fn reload_panes_in_dir(&mut self, dir: &Path) {
+        let show = self.show_hidden;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                if pane.dir == dir {
+                    pane.reload(show);
+                }
             }
-            Err(e) => self.set_status(e),
+        }
+        self.refresh_free_space();
+        self.dirty = true;
+    }
+
+    fn drain_archive_events(&mut self) {
+        while let Ok(ev) = self.archive_rx.try_recv() {
+            self.archive_in_flight = self.archive_in_flight.saturating_sub(1);
+            match ev {
+                ArchiveEvent::Extracted { dest_dir, result } => match result {
+                    Ok(out_dir) => {
+                        self.reload_panes_in_dir(&dest_dir);
+                        let out_name = out_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if self.tab().active().dir == dest_dir && !out_name.is_empty() {
+                            self.select_entry_by_name(&out_name);
+                        }
+                        self.set_status(vexel_i18n::tf("files.status.extracted_to", &[("name", &out_name)]));
+                    }
+                    Err(e) => self.set_status(e),
+                },
+                ArchiveEvent::Compressed { dest_dir, result } => match result {
+                    Ok(out_file) => {
+                        self.reload_panes_in_dir(&dest_dir);
+                        let out_name = out_file
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if self.tab().active().dir == dest_dir && !out_name.is_empty() {
+                            self.select_entry_by_name(&out_name);
+                        }
+                        self.set_status(vexel_i18n::tf("files.status.archive_created", &[("name", &out_name)]));
+                    }
+                    Err(e) => self.set_status(e),
+                },
+            }
         }
     }
 
@@ -1446,7 +1532,7 @@ impl FilesApp {
             return;
         }
         if dst_dir.starts_with(&src_path) {
-            self.set_status("Kann Ordner nicht in sich selbst verschieben");
+            self.set_status(vexel_i18n::t("files.status.cannot_move_into_self"));
             return;
         }
         let Some(name) = src_path.file_name().and_then(|n| n.to_str()) else {
@@ -1462,14 +1548,19 @@ impl FilesApp {
         match res {
             Ok(()) => {
                 self.reload_active_tab();
+                let verb = if is_copy {
+                    vexel_i18n::t("files.status.copied_verb")
+                } else {
+                    vexel_i18n::t("files.status.moved")
+                };
                 self.set_status(format!(
                     "{}: {} -> {}",
-                    if is_copy { "Kopiert" } else { "Verschoben" },
+                    verb,
                     name,
                     dst_dir.file_name().and_then(|n| n.to_str()).unwrap_or("")
                 ));
             }
-            Err(e) => self.set_status(format!("Drag & Drop Fehler: {e}")),
+            Err(e) => self.set_status(vexel_i18n::tf("files.status.dnd_error", &[("error", &e.to_string())])),
         }
     }
 
@@ -1607,17 +1698,23 @@ impl FilesApp {
         ];
 
         let clip_desc = self.clipboard.as_ref().map(|op| match op {
-            FileClipOp::Copy(p) => format!(
-                "Kopiert: {}",
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+            FileClipOp::Copy(p) => vexel_i18n::tf(
+                "files.status.copied",
+                &[(
+                    "name",
+                    &p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )],
             ),
-            FileClipOp::Cut(p) => format!(
-                "Ausgeschn.: {}",
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+            FileClipOp::Cut(p) => vexel_i18n::tf(
+                "files.status.clip_cut_short",
+                &[(
+                    "name",
+                    &p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )],
             ),
         });
 
@@ -2030,7 +2127,7 @@ impl KeyboardHandler for FilesApp {
                         .cloned()
                     {
                         self.clipboard = Some(FileClipOp::Copy(e.path));
-                        self.set_status(format!("Kopiert: {}", e.name));
+                        self.set_status(vexel_i18n::tf("files.status.copied", &[("name", &e.name)]));
                     }
                 }
                 Keysym::x | Keysym::X => {
@@ -2042,7 +2139,7 @@ impl KeyboardHandler for FilesApp {
                         .cloned()
                     {
                         self.clipboard = Some(FileClipOp::Cut(e.path));
-                        self.set_status(format!("Ausgeschnitten: {}", e.name));
+                        self.set_status(vexel_i18n::tf("files.status.cut", &[("name", &e.name)]));
                     }
                 }
                 Keysym::v | Keysym::V => self.paste_clipboard(),
@@ -2155,7 +2252,7 @@ impl KeyboardHandler for FilesApp {
             Keysym::F4 => {
                 let dir = self.tab().active().dir.clone();
                 open_terminal_in(&dir);
-                self.set_status(format!("Terminal gestartet in {}", dir.display()));
+                self.set_status(vexel_i18n::tf("files.status.terminal_started", &[("dir", &dir.display().to_string())]));
             }
             Keysym::F5 => self.copy_or_move_to_other_pane(false),
             Keysym::F6 => self.copy_or_move_to_other_pane(true),
@@ -2402,7 +2499,7 @@ impl PointerHandler for FilesApp {
                         Some(UiHit::OpenTerminal) => {
                             let dir = self.tab().active().dir.clone();
                             open_terminal_in(&dir);
-                            self.set_status(format!("Terminal gestartet in {}", dir.display()));
+                            self.set_status(vexel_i18n::tf("files.status.terminal_started", &[("dir", &dir.display().to_string())]));
                         }
                         Some(UiHit::FocusPathEdit) => {
                             self.input_mode = InputMode::PathEdit;
@@ -2422,7 +2519,7 @@ impl PointerHandler for FilesApp {
                             if idx < self.net_bookmarks.len() {
                                 let removed = self.net_bookmarks.remove(idx);
                                 save_bookmarks(&self.net_bookmarks);
-                                self.set_status(format!("Lesezeichen entfernt: {}", removed.label));
+                                self.set_status(vexel_i18n::tf("files.status.bookmark_removed", &[("label", &removed.label)]));
                             }
                         }
                         Some(UiHit::OpenNetworkDialog) => {
@@ -2652,6 +2749,8 @@ fn main() {
         )
         .init();
 
+    vexel_i18n::init();
+
     let cli = Cli::parse();
     let start_dir = if !cli.path.trim().is_empty() && PathBuf::from(&cli.path).is_dir() {
         PathBuf::from(&cli.path)
@@ -2679,6 +2778,7 @@ fn main() {
     let net_mounts = discover_network_mounts();
     let net_bookmarks = load_bookmarks();
     let (net_tx, net_rx) = mpsc::channel::<NetworkEvent>();
+    let (archive_tx, archive_rx) = mpsc::channel::<ArchiveEvent>();
 
     let init_w: u32 = 1080;
     let init_h: u32 = 660;
@@ -2720,6 +2820,9 @@ fn main() {
         net_tx,
         net_rx,
         net_busy: false,
+        archive_tx,
+        archive_rx,
+        archive_in_flight: 0,
         input_mode: InputMode::None,
         input_buf: String::new(),
         clipboard: None,
@@ -2757,11 +2860,15 @@ fn main() {
             error!(error = %err, "Wayland dispatch error");
             break;
         }
+        if app.exit {
+            break;
+        }
 
         if app.thumbs.drain_ready() {
             app.dirty = true;
         }
         app.drain_network_events();
+        app.drain_archive_events();
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             if app.net_dialog.is_some() {
@@ -2797,7 +2904,7 @@ fn main() {
             app.draw(&qh);
         }
 
-        if conn.flush().is_err() {
+        if conn.flush().is_err() || app.exit {
             break;
         }
 
@@ -2809,7 +2916,7 @@ fn main() {
             };
             let base_timeout = if app.dirty {
                 16
-            } else if app.thumbs.has_in_flight() || app.net_busy {
+            } else if app.thumbs.has_in_flight() || app.net_busy || app.archive_in_flight > 0 {
                 25
             } else {
                 150

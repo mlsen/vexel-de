@@ -183,9 +183,10 @@ impl PromptApp {
                 align: TextAlign::Center,
             },
         );
+        let title_str = vexel_i18n::t("polkit.title");
         self.text_engine.draw_text(
             canvas,
-            "Authentifizierung erforderlich",
+            &title_str,
             (50.0 * s) as i32,
             (8.0 * s) as i32,
             (w - 66.0 * s) as i32,
@@ -218,7 +219,10 @@ impl PromptApp {
         );
         self.text_engine.draw_text(
             canvas,
-            &format!("Benutzer: {}  ·  Aktion: {}", self.req.username, self.req.action_id),
+            &vexel_i18n::tf(
+                "polkit.user_action",
+                &[("user", &self.req.username), ("action", &self.req.action_id)],
+            ),
             (18.0 * s) as i32,
             (84.0 * s) as i32,
             (w - 36.0 * s) as i32,
@@ -250,7 +254,7 @@ impl PromptApp {
         );
 
         let dots = if self.password.is_empty() {
-            "Passwort eingeben...".to_string()
+            vexel_i18n::t("polkit.password_placeholder")
         } else {
             "•".repeat(self.password.chars().count().min(40))
         };
@@ -313,9 +317,10 @@ impl PromptApp {
             },
         );
         canvas.stroke_rounded_rect(cancel_x, btn_y, cancel_w, btn_h, 7.0 * s, 1.0, c_border);
+        let cancel_lbl = vexel_i18n::t("common.cancel");
         self.text_engine.draw_text(
             canvas,
-            "Abbrechen",
+            &cancel_lbl,
             cancel_x as i32,
             btn_y as i32,
             cancel_w as i32,
@@ -341,9 +346,10 @@ impl PromptApp {
                 c_accent.with_alpha(225)
             },
         );
+        let auth_lbl = vexel_i18n::t("polkit.authenticate");
         self.text_engine.draw_text(
             canvas,
-            "Authentifizieren",
+            &auth_lbl,
             submit_x as i32,
             btn_y as i32,
             submit_w as i32,
@@ -455,7 +461,10 @@ pub fn show_auth_prompt(req: AuthPromptRequest, cancelled: Arc<AtomicBool>) -> P
     };
 
     while app.done.is_none() && !cancelled.load(Ordering::Relaxed) {
-        if event_queue.dispatch_pending(&mut app).is_err() {
+        if event_queue.dispatch_pending(&mut app).is_err()
+            || app.done.is_some()
+            || cancelled.load(Ordering::Relaxed)
+        {
             break;
         }
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
@@ -472,6 +481,9 @@ pub fn show_auth_prompt(req: AuthPromptRequest, cancelled: Arc<AtomicBool>) -> P
             app.render();
         }
         let _ = conn.flush();
+        if app.done.is_some() || cancelled.load(Ordering::Relaxed) {
+            break;
+        }
 
         if let Some(guard) = event_queue.prepare_read() {
             let mut pfd = libc::pollfd {
