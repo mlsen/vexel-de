@@ -443,6 +443,50 @@ fn app_badge_label(app_id: &str, title: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TitlebarChromeGeometry {
+    rounded: bool,
+    border_pad: i32,
+    canvas_rect: Rectangle<i32, Logical>,
+    side_y: i32,
+    side_h: i32,
+}
+
+fn compute_titlebar_chrome_geometry(
+    layout: &TitlebarLayout,
+    snapped: bool,
+    window_radius: u32,
+    bw: i32,
+) -> TitlebarChromeGeometry {
+    let rounded = !snapped && window_radius > 1;
+    // When rounded, extend the titlebar canvas outward by `bw` on left/top/right so its rounded
+    // stroke aligns pixel-for-pixel with the outer solid borders below the titlebar.
+    let border_pad = if rounded { bw } else { 0 };
+    let tb_w = layout.titlebar.size.w.max(24);
+    let tb_h = layout.titlebar.size.h.max(20);
+    let canvas_rect = Rectangle::new(
+        (layout.titlebar.loc.x - border_pad, layout.titlebar.loc.y - border_pad).into(),
+        (tb_w + border_pad * 2, tb_h + border_pad).into(),
+    );
+    let side_y = if rounded {
+        layout.outer.loc.y + layout.titlebar.size.h
+    } else {
+        layout.outer.loc.y
+    };
+    let side_h = if rounded {
+        (layout.outer.size.h - layout.titlebar.size.h).max(1)
+    } else {
+        layout.outer.size.h
+    };
+    TitlebarChromeGeometry {
+        rounded,
+        border_pad,
+        canvas_rect,
+        side_y,
+        side_h,
+    }
+}
+
 /// Push SSD titlebar (full 2x HiDPI cached Mockup chrome!), focus border, and soft drop shadow
 /// in **front-to-back** order.
 #[allow(clippy::too_many_arguments)]
@@ -494,6 +538,15 @@ pub fn push_window_chrome(
     let layout = compute_titlebar_layout(local_client_loc, geo.size, &state.theme);
     let _ = local_pointer;
     let is_maximized = state.window_snap(window) == Some(SnapZone::Maximize);
+    let top_radius = if snapped {
+        0
+    } else {
+        state.theme.geometry.window_radius as i32
+    };
+    let chrome_geo =
+        compute_titlebar_chrome_geometry(&layout, snapped, state.theme.geometry.window_radius, bw);
+    let rounded = chrome_geo.rounded;
+    let border_pad = chrome_geo.border_pad;
 
     let hover_btn: u8 = match (&win_key, &state.hovered_titlebar_btn) {
         (Some(wk), Some((hk, TitlebarBtn::Close))) if wk == hk => 3,
@@ -516,8 +569,11 @@ pub fn push_window_chrome(
         const BUF_SCALE: i32 = 2;
         let tb_w = layout.titlebar.size.w.max(24);
         let tb_h = layout.titlebar.size.h.max(20);
-        let buf_w = (tb_w * BUF_SCALE) as u32;
-        let buf_h = (tb_h * BUF_SCALE) as u32;
+        let canvas_loc = chrome_geo.canvas_rect.loc;
+        let canvas_w = chrome_geo.canvas_rect.size.w;
+        let canvas_h = chrome_geo.canvas_rect.size.h;
+        let buf_w = (canvas_w * BUF_SCALE) as u32;
+        let buf_h = (canvas_h * BUF_SCALE) as u32;
 
         let pressed_btn: u8 = match state.pressed_titlebar_btn.as_ref() {
             Some((pk, TitlebarBtn::Minimize)) if pk == win_key && hover_btn == 1 => 1,
@@ -527,7 +583,7 @@ pub fn push_window_chrome(
         };
 
         let blur_pos_q = if is_fluent {
-            (layout.titlebar.loc.x / 32, layout.titlebar.loc.y / 32)
+            (canvas_loc.x / 32, canvas_loc.y / 32)
         } else {
             (0, 0)
         };
@@ -535,8 +591,8 @@ pub fn push_window_chrome(
         let cache_key = TitleCacheKey {
             title: display_title.clone(),
             app_id: app_id.clone(),
-            width: tb_w,
-            height: tb_h,
+            width: canvas_w,
+            height: canvas_h,
             focused: is_focused,
             snapped,
             maximized: is_maximized,
@@ -558,6 +614,10 @@ pub fn push_window_chrome(
                 let s = BUF_SCALE as f32;
                 let w = buf_w as f32;
                 let h = buf_h as f32;
+                let pad_x = (border_pad * BUF_SCALE) as f32;
+                let pad_y = (border_pad * BUF_SCALE) as f32;
+                let inner_w = (tb_w * BUF_SCALE) as f32;
+                let inner_h = (tb_h * BUF_SCALE) as f32;
                 canvas.clear(Color::TRANSPARENT);
 
                 let tb_hex = if is_focused {
@@ -589,11 +649,18 @@ pub fn push_window_chrome(
                 };
 
                 // Rounded top-corners titlebar fill (with real Frosted Fluent blurred wallpaper backdrop!)
-                let radius = if snapped {
-                    0.0
+                let radius = if rounded {
+                    (top_radius as f32 * s).min(h * 0.48)
                 } else {
-                    (state.theme.geometry.window_radius as f32 * s).min(h * 0.48)
+                    0.0
                 };
+                let bw_px = (bw as f32 * s).max(1.5);
+                let b_col = Color::rgba(
+                    (border_col[0] * 255.0).round() as u8,
+                    (border_col[1] * 255.0).round() as u8,
+                    (border_col[2] * 255.0).round() as u8,
+                    (border_col[3] * 255.0).round() as u8,
+                );
                 let blurred_match = if is_fluent {
                     state
                         .blurred_wallpaper_cache
@@ -604,55 +671,66 @@ pub fn push_window_chrome(
                     None
                 };
                 if let Some(((ow, oh), blurred_wp)) = blurred_match {
-                    let u0 = (layout.titlebar.loc.x as f32 / ow).clamp(0.0, 1.0);
-                    let v0 = (layout.titlebar.loc.y as f32 / oh).clamp(0.0, 1.0);
-                    let u1 = ((layout.titlebar.loc.x + tb_w) as f32 / ow).clamp(0.0, 1.0);
-                    let v1 = ((layout.titlebar.loc.y + tb_h) as f32 / oh).clamp(0.0, 1.0);
+                    let u0 = (canvas_loc.x as f32 / ow).clamp(0.0, 1.0);
+                    let v0 = (canvas_loc.y as f32 / oh).clamp(0.0, 1.0);
+                    let u1 = ((canvas_loc.x + canvas_w) as f32 / ow).clamp(0.0, 1.0);
+                    let v1 = ((canvas_loc.y + canvas_h) as f32 / oh).clamp(0.0, 1.0);
                     canvas.fill_frosted_backdrop(blurred_wp, u0, v0, u1, v1, tb_bg, radius, false);
-                } else if radius > 0.5 {
-                    canvas.fill_rounded_rect(0.0, 0.0, w, h + radius, radius, tb_bg);
+                } else if rounded {
+                    // Inset opaque-border fills to the stroke centerline so anti-aliased outer
+                    // corners stay crisp without a dark background fringe.
+                    let fill_inset = if b_col.a == 255 { bw_px * 0.5 } else { 0.0 };
+                    canvas.fill_rounded_rect(
+                        fill_inset,
+                        fill_inset,
+                        (w - fill_inset * 2.0).max(1.0),
+                        h + radius - fill_inset,
+                        (radius - fill_inset).max(0.0),
+                        tb_bg,
+                    );
                 } else {
                     canvas.fill_rect_fast(0, 0, buf_w as i32, buf_h as i32, tb_bg);
                 }
 
-                // Subtle Frosted Fluent glass specular highlight along top edge
+                // Subtle Frosted Fluent glass specular highlight along top inner edge
                 if is_fluent {
+                    let hl_inset = (radius * 0.6).max(pad_x);
                     canvas.fill_rect_fast(
-                        (radius * 0.6) as i32,
-                        0,
-                        (w - radius * 1.2).max(1.0) as i32,
+                        hl_inset as i32,
+                        pad_y as i32,
+                        (w - hl_inset * 2.0).max(1.0) as i32,
                         s as i32,
                         Color::rgba(255, 255, 255, if is_focused { 26 } else { 14 }),
                     );
                 }
 
-                // Crisp top/side rounded border stroke inside the titlebar canvas when rounded
-                if radius > 0.5 {
-                    let b_col = Color::rgba(
-                        (border_col[0] * 255.0).round() as u8,
-                        (border_col[1] * 255.0).round() as u8,
-                        (border_col[2] * 255.0).round() as u8,
-                        (border_col[3] * 255.0).round() as u8,
-                    );
+                // Crisp bottom divider line strictly inside the left/right borders
+                canvas.fill_rect_fast(
+                    pad_x as i32,
+                    (h - s.max(1.0)) as i32,
+                    inner_w as i32,
+                    s.max(1.0) as i32,
+                    divider,
+                );
+
+                // Crisp top/side rounded border stroke aligned with outer solid borders below
+                if rounded {
                     canvas.stroke_rounded_rect(
                         0.0,
                         0.0,
                         w,
                         h + radius,
                         radius,
-                        (bw as f32 * s).max(1.5),
+                        bw_px,
                         b_col,
                     );
                 }
 
-                // Crisp bottom divider line
-                canvas.fill_rect_fast(0, (h - s.max(1.0)) as i32, buf_w as i32, s.max(1.0) as i32, divider);
-
                 // Left Mockup App Badge (`.win-app-badge`: accent_soft pill + monospace icon!)
-                let badge_x = (layout.accent_badge.loc.x - layout.titlebar.loc.x) as f32 * s;
+                let badge_x = pad_x + (layout.accent_badge.loc.x - layout.titlebar.loc.x) as f32 * s;
                 let badge_h = (tb_h as f32 * 0.62).clamp(16.0, 22.0) * s;
                 let badge_w = badge_h * 1.18;
-                let badge_y = (h - badge_h) * 0.5;
+                let badge_y = pad_y + (inner_h - badge_h) * 0.5;
                 let badge_bg = if is_focused {
                     accent.with_alpha(if is_light { 34 } else { 46 })
                 } else {
@@ -681,7 +759,8 @@ pub fn push_window_chrome(
 
                 // Window title text
                 let title_x = (badge_x + badge_w + 8.0 * s).round() as i32;
-                let min_rel_x = ((layout.min_btn.loc.x - layout.titlebar.loc.x) as f32 * s).round() as i32;
+                let min_rel_x =
+                    (pad_x + (layout.min_btn.loc.x - layout.titlebar.loc.x) as f32 * s).round() as i32;
                 let title_w = (min_rel_x - 8 * BUF_SCALE - title_x).max(0);
                 if title_w > 16 {
                     let ui_family = state.theme.typography.ui_font.clone();
@@ -690,9 +769,9 @@ pub fn push_window_chrome(
                         &mut canvas,
                         &display_title,
                         title_x,
-                        0,
+                        pad_y as i32,
                         title_w,
-                        buf_h as i32,
+                        inner_h as i32,
                         TextStyle {
                             font_family: Some(&ui_family),
                             monospace: false,
@@ -706,8 +785,8 @@ pub fn push_window_chrome(
 
                 // Window control buttons (Minimize / Maximize / Close) with rounded hover pills
                 let draw_btn = |canvas: &mut Canvas, rect: Rectangle<i32, Logical>, kind: u8| {
-                    let bx = (rect.loc.x - layout.titlebar.loc.x) as f32 * s;
-                    let by = (rect.loc.y - layout.titlebar.loc.y) as f32 * s;
+                    let bx = pad_x + (rect.loc.x - layout.titlebar.loc.x) as f32 * s;
+                    let by = pad_y + (rect.loc.y - layout.titlebar.loc.y) as f32 * s;
                     let bw_f = rect.size.w as f32 * s;
                     let bh_f = rect.size.h as f32 * s;
                     let is_hov = hover_btn == kind;
@@ -802,7 +881,7 @@ pub fn push_window_chrome(
         if let Some(cached) = state.title_cache.get(win_key) {
             if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                layout.titlebar.loc.to_f64().to_physical(scale),
+                canvas_loc.to_f64().to_physical(scale),
                 &cached.buffer,
                 None,
                 None,
@@ -817,17 +896,12 @@ pub fn push_window_chrome(
     // 2. Crisp outer 1px border + 3. Soft multi-layer drop shadow (cached persistent SolidColorBuffers!)
     if let Some(key) = win_key {
         let chrome = state.chrome_cache.entry(key).or_default();
-        let top_radius = if snapped {
-            0
-        } else {
-            state.theme.geometry.window_radius as i32
-        };
-        if top_radius > 1 {
-            // Titlebar canvas already strokes the rounded top arch — only draw left/right below the
-            // corner arc and the bottom edge so sharp square border corners never jut out!
-            let trim_top = top_radius.min(layout.titlebar.size.h / 2);
-            let side_y = layout.outer.loc.y + trim_top;
-            let side_h = (layout.outer.size.h - trim_top).max(1);
+        if rounded {
+            // Titlebar canvas already draws the rounded top arch and titlebar-height side borders
+            // at `[outer.x - bw, outer.x + outer.w + bw]`. Continue left/right solid borders below
+            // the titlebar so there is never an overlapping double vertical border.
+            let side_y = chrome_geo.side_y;
+            let side_h = chrome_geo.side_h;
             push_solid_cached(
                 out,
                 &mut chrome.borders[1],
@@ -1562,4 +1636,57 @@ pub fn push_monitor_seam(
         with_alpha(col, 0.45),
         scale,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn test_theme() -> Theme {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/catppuccin-mocha.toml");
+        Theme::from_file(path).expect("load catppuccin-mocha test theme")
+    }
+
+    #[test]
+    fn rounded_titlebar_aligns_seamlessly_with_outer_side_borders() {
+        let theme = test_theme();
+        let client_loc = Point::from((120, 80));
+        let client_size = Size::from((640, 420));
+        let layout = compute_titlebar_layout(client_loc, client_size, &theme);
+
+        for bw in [1, 2] {
+            let g = compute_titlebar_chrome_geometry(&layout, false, 8, bw);
+            assert!(g.rounded);
+            assert_eq!(g.border_pad, bw);
+            // Horizontal edges of the rounded titlebar canvas match the outer side borders exactly.
+            assert_eq!(g.canvas_rect.loc.x, layout.outer.loc.x - bw);
+            assert_eq!(
+                g.canvas_rect.loc.x + g.canvas_rect.size.w,
+                layout.outer.loc.x + layout.outer.size.w + bw
+            );
+            // Vertical seam: titlebar canvas ends right where the solid side borders begin (zero overlap).
+            assert_eq!(g.canvas_rect.loc.y, layout.outer.loc.y - bw);
+            assert_eq!(g.canvas_rect.loc.y + g.canvas_rect.size.h, g.side_y);
+            assert_eq!(g.side_y, client_loc.y);
+            assert_eq!(g.side_y + g.side_h, layout.outer.loc.y + layout.outer.size.h);
+        }
+    }
+
+    #[test]
+    fn snapped_or_square_titlebar_uses_unpadded_canvas_and_full_side_borders() {
+        let theme = test_theme();
+        let layout = compute_titlebar_layout((100, 60).into(), (500, 300).into(), &theme);
+
+        for (snapped, radius) in [(true, 8), (false, 0), (false, 1)] {
+            let g = compute_titlebar_chrome_geometry(&layout, snapped, radius, 1);
+            assert!(!g.rounded);
+            assert_eq!(g.border_pad, 0);
+            assert_eq!(g.canvas_rect, layout.titlebar);
+            assert_eq!(g.side_y, layout.outer.loc.y);
+            assert_eq!(g.side_h, layout.outer.size.h);
+        }
+    }
 }
