@@ -40,7 +40,6 @@ use wayland_client::{
 };
 
 const BTN_LEFT: u32 = 0x110;
-const BUF_SCALE: u32 = 2;
 const DIALOG_W: u32 = 524;
 const DIALOG_H: u32 = 336;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
@@ -80,6 +79,7 @@ struct PromptApp {
 
     layer: LayerSurface,
     pool: SlotPool,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     done: Option<PromptOutcome>,
@@ -154,13 +154,19 @@ impl PromptApp {
         if !self.configured {
             return;
         }
-        let phys_w = DIALOG_W * BUF_SCALE;
-        let phys_h = DIALOG_H * BUF_SCALE;
-        let s = vexel_ui::ui_layout_scale(BUF_SCALE as f32);
+        let buf_scale = self.buf_scale.clamp(1, 3);
+        let phys_w = DIALOG_W * buf_scale;
+        let phys_h = DIALOG_H * buf_scale;
+        let s = vexel_ui::ui_layout_scale(buf_scale as f32);
         let w = phys_w as f32;
         let h = phys_h as f32;
 
-        if self.canvas.is_none() {
+        let need_new = self
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
             self.canvas = Canvas::new(phys_w, phys_h);
         }
         let Some(canvas) = self.canvas.as_mut() else {
@@ -467,7 +473,7 @@ impl PromptApp {
         ) {
             canvas.write_wl_shm_argb8888(shm_slice);
             let wl_surf = self.layer.wl_surface();
-            wl_surf.set_buffer_scale(BUF_SCALE as i32);
+            wl_surf.set_buffer_scale(buf_scale as i32);
             let _ = buffer.attach_to(wl_surf);
             wl_surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
             wl_surf.commit();
@@ -542,6 +548,7 @@ pub fn show_auth_prompt(
         layer_shell,
         layer,
         pool,
+        buf_scale: 1,
         configured: false,
         dirty: true,
         done: None,
@@ -630,11 +637,21 @@ pub fn show_auth_prompt(
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle = if app.checking || app.error_shake_start.is_some() { 16 } else { 80 };
+            let idle = if app.checking || app.error_shake_start.is_some() { 16 } else { 250 };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let _ = guard.read();
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
             } else {
                 drop(guard);
             }
@@ -645,8 +662,12 @@ pub fn show_auth_prompt(
 }
 
 impl CompositorHandler for PromptApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {
-        self.dirty = true;
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+        let next = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != next {
+            self.buf_scale = next;
+            self.dirty = true;
+        }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
@@ -759,9 +780,10 @@ impl KeyboardHandler for PromptApp {
 
 impl PointerHandler for PromptApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        let bs = self.buf_scale.clamp(1, 3) as f64;
         for ev in events {
-            let px = (ev.position.0 * BUF_SCALE as f64) as f32;
-            let py = (ev.position.1 * BUF_SCALE as f64) as f32;
+            let px = (ev.position.0 * bs) as f32;
+            let py = (ev.position.1 * bs) as f32;
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     let h = self.hit_test(px, py);

@@ -49,7 +49,6 @@ use wayland_client::{
 use crate::auth::{current_hostname, current_username, verify_password, AuthResult};
 
 const BTN_LEFT: u32 = 0x110;
-const BUF_SCALE: u32 = 2;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
 
 enum LockSurfaceKind {
@@ -72,6 +71,7 @@ struct LockSurface {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -168,6 +168,12 @@ impl LockApp {
             return;
         };
 
+        let buf_scale = self
+            .output_state
+            .info(&output)
+            .map(|i| i.scale_factor.clamp(1, 3) as u32)
+            .unwrap_or(1);
+
         let Ok(pool) = SlotPool::new(1920 * 1080 * 4, &self.shm) else {
             warn!("failed to create shm pool for lock surface");
             return;
@@ -179,6 +185,7 @@ impl LockApp {
             pool,
             width: 1280,
             height: 720,
+            buf_scale,
             configured: false,
             dirty: true,
             canvas: None,
@@ -191,11 +198,6 @@ impl LockApp {
 
     fn submit_password(&mut self) {
         if self.checking {
-            return;
-        }
-        if self.password_input.is_empty() && self.demo_password.as_deref() != Some("") {
-            self.error_shake_start = Some(Instant::now());
-            self.mark_primary_dirty();
             return;
         }
         self.checking = true;
@@ -221,17 +223,17 @@ impl LockApp {
 
     fn render_surface(&mut self, idx: usize) {
         let primary = idx == 0;
-        let (w_log, h_log) = {
+        let (w_log, h_log, buf_scale) = {
             let s = &self.surfaces[idx];
             if !s.configured || s.width < 16 || s.height < 16 {
                 return;
             }
-            (s.width, s.height)
+            (s.width, s.height, s.buf_scale.clamp(1, 3))
         };
 
-        let phys_w = w_log * BUF_SCALE;
-        let phys_h = h_log * BUF_SCALE;
-        let scale = vexel_ui::ui_layout_scale(BUF_SCALE as f32);
+        let phys_w = w_log * buf_scale;
+        let phys_h = h_log * buf_scale;
+        let scale = vexel_ui::ui_layout_scale(buf_scale as f32);
 
         let need_new = self.surfaces[idx]
             .canvas
@@ -671,7 +673,7 @@ impl LockApp {
         ) {
             canvas.write_wl_shm_argb8888(shm_slice);
             let wl_surf = surf_slot.kind.wl_surface();
-            wl_surf.set_buffer_scale(BUF_SCALE as i32);
+            wl_surf.set_buffer_scale(buf_scale as i32);
             let _ = buffer.attach_to(wl_surf);
             wl_surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
             wl_surf.commit();
@@ -728,8 +730,20 @@ fn parse_demo_password() -> Option<String> {
 }
 
 impl CompositorHandler for LockApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {
-        self.mark_all_dirty();
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
+        let scale = new_factor.clamp(1, 3) as u32;
+        for s in &mut self.surfaces {
+            if s.kind.wl_surface() == surface && s.buf_scale != scale {
+                s.buf_scale = scale;
+                s.dirty = true;
+            }
+        }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
@@ -747,6 +761,7 @@ impl OutputHandler for LockApp {
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.surfaces.retain(|s| s.wl_output != output);
+        self.mark_primary_dirty();
     }
 }
 
@@ -917,8 +932,15 @@ impl KeyboardHandler for LockApp {
 impl PointerHandler for LockApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for ev in events {
-            let px = (ev.position.0 * BUF_SCALE as f64) as f32;
-            let py = (ev.position.1 * BUF_SCALE as f64) as f32;
+            let Some(primary) = self.surfaces.first() else {
+                continue;
+            };
+            if primary.kind.wl_surface() != &ev.surface {
+                continue;
+            }
+            let buf_scale = primary.buf_scale.clamp(1, 3) as f64;
+            let px = (ev.position.0 * buf_scale) as f32;
+            let py = (ev.position.1 * buf_scale) as f32;
             let over_btn = self
                 .surfaces
                 .first()
@@ -1150,6 +1172,7 @@ fn main() {
             if hm != app.clock_hm || date != app.clock_date {
                 app.clock_hm = hm;
                 app.clock_date = date;
+                app.battery_label = read_battery_label();
                 app.mark_all_dirty();
             }
         }
@@ -1176,11 +1199,21 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle_ms = if app.checking || app.error_shake_start.is_some() { 16 } else { 100 };
+            let idle_ms = if app.checking || app.error_shake_start.is_some() { 16 } else { 500 };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let _ = guard.read();
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
             } else {
                 drop(guard);
             }
@@ -1228,11 +1261,16 @@ fn read_battery_label() -> Option<String> {
         if kind.trim() != "Battery" {
             continue;
         }
-        let cap = std::fs::read_to_string(path.join("capacity"))
-            .ok()?
-            .trim()
-            .parse::<u8>()
-            .ok()?;
+        if let Ok(p) = std::fs::read_to_string(path.join("present")) {
+            if p.trim() == "0" {
+                continue;
+            }
+        }
+        let Ok(cap) = std::fs::read_to_string(path.join("capacity"))
+            .and_then(|s| s.trim().parse::<u8>().map_err(|_| std::io::Error::other("parse")))
+        else {
+            continue;
+        };
         let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
         let prefix = if status.trim().eq_ignore_ascii_case("Charging") {
             "⚡"

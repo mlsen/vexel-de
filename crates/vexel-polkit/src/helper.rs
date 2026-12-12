@@ -27,17 +27,37 @@ pub fn username_for_uid(uid: u32) -> String {
     env::var("USER").unwrap_or_else(|_| format!("uid-{uid}"))
 }
 
-pub fn current_session_id() -> Option<String> {
+pub fn current_session_id(conn: &zbus::blocking::Connection) -> Option<String> {
     if let Ok(id) = env::var("XDG_SESSION_ID") {
         let trimmed = id.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
-    if let Ok(raw) = std::fs::read_to_string("/proc/self/sessionid") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && trimmed != "4294967295" {
-            return Some(trimmed.to_string());
+    // Query real systemd-logind session ID for our PID (never trust /proc/self/sessionid audit ID)
+    if let Ok(mgr) = zbus::blocking::Proxy::new(
+        conn,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    ) {
+        if let Ok(sess_path) = mgr.call::<_, _, zbus::zvariant::OwnedObjectPath>(
+            "GetSessionByPID",
+            &(std::process::id(),),
+        ) {
+            if let Ok(sess) = zbus::blocking::Proxy::new(
+                conn,
+                "org.freedesktop.login1",
+                sess_path.as_str(),
+                "org.freedesktop.login1.Session",
+            ) {
+                if let Ok(id) = sess.get_property::<String>("Id") {
+                    let trimmed = id.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
         }
     }
     None
@@ -79,9 +99,19 @@ pub fn authenticate_with_helper(username: &str, cookie: &str, password: &str) ->
         let trimmed = line.trim();
         if trimmed.starts_with("PAM_PROMPT_ECHO_OFF") || trimmed.starts_with("PAM_PROMPT_ECHO_ON") {
             if !sent_password {
-                let _ = writeln!(stdin, "{password}");
+                let mut pw_line = format!("{password}\n");
+                let _ = stdin.write_all(pw_line.as_bytes());
                 let _ = stdin.flush();
+                unsafe {
+                    for b in pw_line.as_bytes_mut() {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 sent_password = true;
+            } else {
+                // Do not deadlock on a second PAM prompt; close stdin and let helper finish
+                break;
             }
         } else if let Some(msg) = trimmed.strip_prefix("PAM_ERROR_MSG ") {
             last_err = msg.trim().to_string();

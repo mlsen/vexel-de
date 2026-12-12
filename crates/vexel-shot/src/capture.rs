@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use image::{ImageFormat, RgbaImage};
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, SnapZone, Theme, WindowInfo};
+use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, OutputInfo, SnapZone, Theme, WindowInfo};
 use vexel_ui::{Canvas, Color};
 
 #[derive(Debug, Clone)]
@@ -162,19 +162,71 @@ pub fn query_wm_windows() -> Vec<WindowInfo> {
         .unwrap_or_default()
 }
 
+pub fn query_wm_outputs() -> Vec<OutputInfo> {
+    let sock = default_socket_path();
+    let Ok(mut stream) = UnixStream::connect(sock) else {
+        return Vec::new();
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let req = IpcRequest::new(1, IpcMethod::ListOutputs);
+    let Ok(line) = serde_json::to_string(&req) else {
+        return Vec::new();
+    };
+    if writeln!(stream, "{line}").is_err() {
+        return Vec::new();
+    }
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    if reader.read_line(&mut resp_line).is_err() {
+        return Vec::new();
+    }
+    let Ok(resp) = serde_json::from_str::<IpcResponse>(&resp_line) else {
+        return Vec::new();
+    };
+    resp.result
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
 /// Computes a window-capture selection rectangle in frame coordinates from the focused WM window.
-pub fn focused_window_selection(frame_w: u32, frame_h: u32, windows: &[WindowInfo]) -> (f32, f32, f32, f32) {
+pub fn focused_window_selection(
+    frame_w: u32,
+    frame_h: u32,
+    windows: &[WindowInfo],
+    outputs: &[OutputInfo],
+) -> (f32, f32, f32, f32) {
     let fw = frame_w as f32;
     let fh = frame_h as f32;
     let bar_h = (fh * 0.045).clamp(32.0, 56.0);
     let work_h = (fh - bar_h).max(64.0);
     if let Some(win) = windows.iter().find(|w| w.focused && !w.minimized) {
-        // Use exact WM window geometry whenever available!
+        // Use exact WM window geometry whenever available, converting logical WM coords
+        // into physical frame pixels using the output's scale and origin!
         if win.width >= 32 && win.height >= 32 {
-            let x0 = (win.x as f32).clamp(0.0, fw - 16.0);
-            let y0 = (win.y as f32).clamp(0.0, fh - 16.0);
-            let x1 = ((win.x + win.width) as f32).clamp(x0 + 16.0, fw);
-            let y1 = ((win.y + win.height) as f32).clamp(y0 + 16.0, fh);
+            let out = outputs
+                .iter()
+                .find(|o| !win.output.is_empty() && o.name == win.output)
+                .or_else(|| outputs.first());
+            let (ox, oy, scale_x, scale_y) = if let Some(o) = out {
+                let sx = if o.logical_width > 0 {
+                    fw / o.logical_width as f32
+                } else {
+                    o.scale.max(0.5)
+                };
+                let sy = if o.logical_height > 0 {
+                    fh / o.logical_height as f32
+                } else {
+                    o.scale.max(0.5)
+                };
+                (o.x as f32, o.y as f32, sx, sy)
+            } else {
+                (0.0, 0.0, 1.0, 1.0)
+            };
+            let x0 = ((win.x as f32 - ox) * scale_x).clamp(0.0, fw - 16.0);
+            let y0 = ((win.y as f32 - oy) * scale_y).clamp(0.0, fh - 16.0);
+            let x1 = (((win.x + win.width) as f32 - ox) * scale_x).clamp(x0 + 16.0, fw);
+            let y1 = (((win.y + win.height) as f32 - oy) * scale_y).clamp(y0 + 16.0, fh);
             return (x0, y0, x1, y1);
         }
         if let Some(snap) = win.snap {
@@ -197,6 +249,8 @@ pub fn focused_window_selection(frame_w: u32, frame_h: u32, windows: &[WindowInf
 pub fn spawn_via_wm(cmd: &str) {
     let sock = default_socket_path();
     if let Ok(mut stream) = UnixStream::connect(sock) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
         let req = IpcRequest::new(
             2,
             IpcMethod::Spawn {
@@ -207,6 +261,20 @@ pub fn spawn_via_wm(cmd: &str) {
             let _ = writeln!(stream, "{line}");
         }
     }
+}
+
+pub fn open_in_viewer(path: &Path) {
+    let view_bin = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("vexel-view")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("vexel-view"));
+    let _ = Command::new(view_bin)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 pub fn default_screenshot_path_in(custom_dir: Option<&str>) -> PathBuf {
@@ -231,8 +299,8 @@ pub fn default_screenshot_path_in(custom_dir: Option<&str>) -> PathBuf {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&now, &mut tm) };
 
-    let name = format!(
-        "vexel-{:04}{:02}{:02}-{:02}{:02}{:02}.png",
+    let stem = format!(
+        "vexel-{:04}{:02}{:02}-{:02}{:02}{:02}",
         tm.tm_year + 1900,
         tm.tm_mon + 1,
         tm.tm_mday,
@@ -240,7 +308,17 @@ pub fn default_screenshot_path_in(custom_dir: Option<&str>) -> PathBuf {
         tm.tm_min,
         tm.tm_sec
     );
-    dir.join(name)
+    let candidate = dir.join(format!("{stem}.png"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 1u32..=999 {
+        let alt = dir.join(format!("{stem}-{n}.png"));
+        if !alt.exists() {
+            return alt;
+        }
+    }
+    candidate
 }
 
 /// Draws all annotations onto `canvas`, translating from source coordinates by `(ox, oy)` and scaling by `scale`.
@@ -482,6 +560,8 @@ pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> bool {
     if fs::write(&clip_png, png_bytes).is_ok() {
         let sock = default_socket_path();
         if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
             let req = IpcRequest::new(
                 3,
                 IpcMethod::SetClipboard {
@@ -508,6 +588,7 @@ pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> bool {
                         if let Some(mut stdin) = child.stdin.take() {
                             let _ = stdin.write_all(png_bytes);
                         }
+                        let _ = child.wait();
                     }
                     return true;
                 }

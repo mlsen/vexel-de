@@ -47,7 +47,6 @@ use wayland_client::{
 use crate::store::{restore_to_clipboard, ClipContent, ClipEntry, ClipStore};
 
 const BTN_LEFT: u32 = 0x110;
-const BUF_SCALE: u32 = 2;
 const POPUP_W: u32 = 538;
 const POPUP_H: u32 = 608;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
@@ -80,6 +79,7 @@ struct ClipApp {
 
     layer: LayerSurface,
     pool: SlotPool,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -165,20 +165,20 @@ impl ClipApp {
         }
     }
 
-    fn filtered_entries(&self) -> Vec<ClipEntry> {
+    fn filtered_indices(&self) -> Vec<usize> {
         let q = self.search_input.text();
         self.store
             .entries
             .iter()
-            .filter(|e| e.matches_query(q))
-            .cloned()
+            .enumerate()
+            .filter_map(|(idx, e)| e.matches_query(q).then_some(idx))
             .collect()
     }
 
     fn toggle_pin_preserving_selection(&mut self, id: u64) {
         self.store.toggle_pin(id);
-        let list = self.filtered_entries();
-        if let Some(pos) = list.iter().position(|e| e.id == id) {
+        let indices = self.filtered_indices();
+        if let Some(pos) = indices.iter().position(|&i| self.store.entries[i].id == id) {
             self.selected = pos;
             let vis = self.visible_rows.max(1);
             if self.selected < self.scroll {
@@ -197,7 +197,7 @@ impl ClipApp {
             }
         }
         self.store.delete(id);
-        let new_len = self.filtered_entries().len();
+        let new_len = self.filtered_indices().len();
         self.selected = self.selected.min(new_len.saturating_sub(1));
         self.dirty = true;
     }
@@ -233,7 +233,7 @@ impl ClipApp {
     }
 
     fn move_sel(&mut self, delta: isize) {
-        let total = self.filtered_entries().len();
+        let total = self.filtered_indices().len();
         if total == 0 {
             self.selected = 0;
             self.scroll = 0;
@@ -265,8 +265,9 @@ impl ClipApp {
     }
 
     fn activate_selected(&mut self) {
-        let list = self.filtered_entries();
-        if let Some(entry) = list.get(self.selected).cloned() {
+        let indices = self.filtered_indices();
+        if let Some(&idx) = indices.get(self.selected) {
+            let entry = self.store.entries[idx].clone();
             self.activate_entry(&entry);
         } else {
             self.exit = true;
@@ -338,14 +339,20 @@ impl ClipApp {
         }
         self.hits.clear();
 
-        let phys_w = POPUP_W * BUF_SCALE;
-        let phys_h = POPUP_H * BUF_SCALE;
-        let s = vexel_ui::ui_layout_scale(BUF_SCALE as f32);
+        let buf_scale = self.buf_scale.clamp(1, 3);
+        let phys_w = POPUP_W * buf_scale;
+        let phys_h = POPUP_H * buf_scale;
+        let s = vexel_ui::ui_layout_scale(buf_scale as f32);
         let w = phys_w as f32;
         let h = phys_h as f32;
 
-        let list = self.filtered_entries();
-        if self.canvas.is_none() {
+        let list = self.filtered_indices();
+        let need_new = self
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
             self.canvas = Canvas::new(phys_w, phys_h);
         }
         let Some(canvas) = self.canvas.as_mut() else {
@@ -534,7 +541,7 @@ impl ClipApp {
             let start = self.scroll.min(list.len().saturating_sub(vis));
             let end = (start + vis).min(list.len());
             for (slot, abs_idx) in (start..end).enumerate() {
-                let entry = &list[abs_idx];
+                let entry = &self.store.entries[list[abs_idx]];
                 let ry = list_y + slot as f32 * (row_h + row_gap);
                 let rw = w - pad * 2.0 - sb_pad;
                 let is_sel = abs_idx == self.selected;
@@ -812,7 +819,7 @@ impl ClipApp {
                 &mut self.text_engine,
                 phys_w as f32,
                 phys_h as f32,
-                ui_layout_scale(BUF_SCALE as f32),
+                ui_layout_scale(buf_scale as f32),
                 &self.theme,
                 &title,
                 &subtitle,
@@ -831,7 +838,7 @@ impl ClipApp {
         ) {
             canvas.write_wl_shm_argb8888(shm_slice);
             let wl_surf = self.layer.wl_surface();
-            wl_surf.set_buffer_scale(BUF_SCALE as i32);
+            wl_surf.set_buffer_scale(buf_scale as i32);
             let _ = buffer.attach_to(wl_surf);
             wl_surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
             wl_surf.commit();
@@ -873,8 +880,12 @@ fn ingest_from_stdin(is_png: bool) {
 }
 
 impl CompositorHandler for ClipApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {
-        self.dirty = true;
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+        let next = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != next {
+            self.buf_scale = next;
+            self.dirty = true;
+        }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
@@ -957,9 +968,10 @@ impl KeyboardHandler for ClipApp {
                 return;
             }
             Keysym::p | Keysym::P if ctrl => {
-                let list = self.filtered_entries();
-                if let Some(e) = list.get(self.selected) {
-                    self.toggle_pin_preserving_selection(e.id);
+                let list = self.filtered_indices();
+                if let Some(&idx) = list.get(self.selected) {
+                    let id = self.store.entries[idx].id;
+                    self.toggle_pin_preserving_selection(id);
                 }
                 return;
             }
@@ -968,9 +980,10 @@ impl KeyboardHandler for ClipApp {
                 return;
             }
             Keysym::Delete if self.search_input.is_empty() => {
-                let list = self.filtered_entries();
-                if let Some(e) = list.get(self.selected) {
-                    self.delete_entry_with_undo(e.id);
+                let list = self.filtered_indices();
+                if let Some(&idx) = list.get(self.selected) {
+                    let id = self.store.entries[idx].id;
+                    self.delete_entry_with_undo(id);
                 }
                 return;
             }
@@ -981,8 +994,9 @@ impl KeyboardHandler for ClipApp {
                         if let Some(d) = ch.to_digit(10) {
                             if d >= 1 {
                                 let idx = (d - 1) as usize;
-                                let list = self.filtered_entries();
-                                if let Some(entry) = list.get(idx).cloned() {
+                                let list = self.filtered_indices();
+                                if let Some(&entry_idx) = list.get(idx) {
+                                    let entry = self.store.entries[entry_idx].clone();
                                     self.activate_entry(&entry);
                                     return;
                                 }
@@ -1006,13 +1020,14 @@ impl KeyboardHandler for ClipApp {
 
 impl PointerHandler for ClipApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        let bs = self.buf_scale.clamp(1, 3);
         for ev in events {
-            let px = (ev.position.0 * BUF_SCALE as f64) as f32;
-            let py = (ev.position.1 * BUF_SCALE as f64) as f32;
+            let px = (ev.position.0 * bs as f64) as f32;
+            let py = (ev.position.1 * bs as f64) as f32;
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     if self.settings_modal.open {
-                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let ui_s = ui_layout_scale(bs as f32);
                         if self.settings_modal.on_pointer_motion(px, py, ui_s) {
                             self.dirty = true;
                         }
@@ -1035,7 +1050,7 @@ impl PointerHandler for ClipApp {
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     if self.settings_modal.open {
-                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let ui_s = ui_layout_scale(bs as f32);
                         let (redraw, action) = self.settings_modal.on_pointer_press(px, py, ui_s);
                         if let Some(act) = action {
                             self.handle_settings_action(act);
@@ -1081,9 +1096,9 @@ impl PointerHandler for ClipApp {
                 PointerEventKind::Axis { vertical, .. } => {
                     if self.settings_modal.open {
                         let px_delta = if vertical.discrete != 0 {
-                            (vertical.discrete as f32) * 36.0 * BUF_SCALE as f32
+                            (vertical.discrete as f32) * 36.0 * bs as f32
                         } else {
-                            (vertical.absolute as f32) * 2.5 * BUF_SCALE as f32
+                            (vertical.absolute as f32) * 2.5 * bs as f32
                         };
                         if self.settings_modal.scroll_by(px_delta) {
                             self.dirty = true;
@@ -1098,7 +1113,7 @@ impl PointerHandler for ClipApp {
                         0
                     };
                     if delta != 0 {
-                        let total = self.filtered_entries().len();
+                        let total = self.filtered_indices().len();
                         let max_scroll = total.saturating_sub(self.visible_rows.max(1));
                         self.scroll = (self.scroll as isize + delta as isize)
                             .clamp(0, max_scroll as isize) as usize;
@@ -1191,6 +1206,7 @@ fn main() {
         layer_shell,
         layer,
         pool,
+        buf_scale: 1,
         configured: false,
         dirty: true,
         exit: false,
@@ -1224,6 +1240,12 @@ fn main() {
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             app.apply_repeatable_key(sym, utf8.as_deref());
         }
+        if let Some(at) = app.confirm_clear_at {
+            if at.elapsed() > Duration::from_secs(4) {
+                app.confirm_clear_at = None;
+                app.dirty = true;
+            }
+        }
         if app.dirty && app.configured {
             app.render();
         }
@@ -1238,10 +1260,21 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let poll_ms = app.key_repeater.poll_timeout_ms(100);
+            let idle = if app.confirm_clear_at.is_some() { 200 } else { 300 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(idle);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let _ = guard.read();
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
             } else {
                 drop(guard);
             }

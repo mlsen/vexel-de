@@ -2,11 +2,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use vexel_protocol::ClipAppConfig;
@@ -114,8 +114,36 @@ pub fn store_path() -> PathBuf {
     state_dir().join("clipboard.json")
 }
 
+pub fn volatile_store_path() -> PathBuf {
+    let dir = env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    dir.join("vexel-clipboard.json")
+}
+
+pub fn active_store_path() -> PathBuf {
+    let cfg = ClipAppConfig::load();
+    if cfg.persist_history {
+        store_path()
+    } else {
+        volatile_store_path()
+    }
+}
+
 pub fn images_dir() -> PathBuf {
-    state_dir().join("clip-imgs")
+    let cfg = ClipAppConfig::load();
+    if cfg.persist_history {
+        state_dir().join("clip-imgs")
+    } else {
+        let dir = env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        dir.join("vexel-clip-imgs")
+    }
 }
 
 fn unix_now() -> u64 {
@@ -133,7 +161,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 
 impl ClipStore {
     pub fn load() -> Self {
-        let path = store_path();
+        let path = active_store_path();
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut store) = serde_json::from_str::<ClipStore>(&raw) {
                 store.sort_entries();
@@ -148,17 +176,21 @@ impl ClipStore {
 
     pub fn save(&self) {
         let cfg = ClipAppConfig::load();
-        if !cfg.persist_history {
+        let path = if cfg.persist_history {
+            let _ = fs::remove_file(volatile_store_path());
+            store_path()
+        } else {
             let _ = fs::remove_file(store_path());
-            return;
-        }
-        let path = store_path();
+            volatile_store_path()
+        };
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            if cfg.persist_history {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
+            let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
             if fs::write(&tmp, json).is_ok() {
                 let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
                 let _ = fs::rename(&tmp, &path);
@@ -310,11 +342,21 @@ pub fn restore_to_clipboard(entry: &ClipEntry) -> bool {
     };
     let sock = vexel_protocol::ipc::default_socket_path();
     if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
         let req = vexel_protocol::IpcRequest::new(1, method);
         if let Ok(line) = serde_json::to_string(&req) {
-            if writeln!(stream, "{line}").is_ok() {
-                let _ = stream.flush();
-                return true;
+            if writeln!(stream, "{line}").is_ok() && stream.flush().is_ok() {
+                let mut resp_line = String::new();
+                let mut reader = BufReader::new(stream);
+                if reader.read_line(&mut resp_line).is_ok() {
+                    if let Ok(resp) = serde_json::from_str::<vexel_protocol::IpcResponse>(&resp_line)
+                    {
+                        if resp.error.is_none() {
+                            return true;
+                        }
+                    }
+                }
             }
         }
     }

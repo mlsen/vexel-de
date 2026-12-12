@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::CStr;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -10,6 +11,15 @@ pub enum AuthResult {
 }
 
 pub fn current_username() -> String {
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null() && !(*pw).pw_name.is_null() {
+            let name = CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
     env::var("USER")
         .or_else(|_| env::var("LOGNAME"))
         .unwrap_or_else(|_| "user".to_string())
@@ -68,6 +78,12 @@ pub fn verify_password(username: &str, password: &str, demo_password: Option<&st
         payload.push(0);
         let _ = stdin.write_all(&payload);
         let _ = stdin.flush();
+        for b in &mut payload {
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 
     match child.wait() {

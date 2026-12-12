@@ -39,13 +39,13 @@ use wayland_client::{
 
 use crate::capture::{
     copy_png_to_clipboard, default_screenshot_path_in, encode_cropped_png,
-    focused_window_selection, query_wm_theme, query_wm_windows, render_annotations,
-    request_wm_capture, save_png_file, spawn_via_wm, Annotation, CapturedFrame, ToolKind,
+    focused_window_selection, open_in_viewer, query_wm_outputs, query_wm_theme, query_wm_windows,
+    render_annotations, request_wm_capture, save_png_file, spawn_via_wm, Annotation, CapturedFrame,
+    ToolKind,
 };
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
-const BUF_SCALE: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelDragMode {
@@ -99,6 +99,7 @@ struct ShotApp {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -144,8 +145,9 @@ struct ShotApp {
 
 impl ShotApp {
     fn phys_to_frame(&self, px: f32, py: f32) -> (f32, f32) {
-        let pw = (self.width * BUF_SCALE).max(1) as f32;
-        let ph = (self.height * BUF_SCALE).max(1) as f32;
+        let bs = self.buf_scale.clamp(1, 3);
+        let pw = (self.width * bs).max(1) as f32;
+        let ph = (self.height * bs).max(1) as f32;
         let fx = (px / pw * self.frame.width as f32).clamp(0.0, self.frame.width as f32);
         let fy = (py / ph * self.frame.height as f32).clamp(0.0, self.frame.height as f32);
         (fx, fy)
@@ -267,7 +269,7 @@ impl ShotApp {
         }
         if open_viewer {
             if let Some(p) = saved_path {
-                spawn_via_wm(&format!("vexel-view {}", p.display()));
+                open_in_viewer(&p);
             }
         }
         self.exit = true;
@@ -391,9 +393,10 @@ impl ShotApp {
         }
         self.hits.clear();
 
-        let phys_w = self.width * BUF_SCALE;
-        let phys_h = self.height * BUF_SCALE;
-        let s = BUF_SCALE as f32;
+        let buf_scale = self.buf_scale.clamp(1, 3);
+        let phys_w = self.width * buf_scale;
+        let phys_h = self.height * buf_scale;
+        let s = buf_scale as f32;
         let w = phys_w as f32;
         let h = phys_h as f32;
 
@@ -705,7 +708,7 @@ impl ShotApp {
                 &mut self.text_engine,
                 phys_w as f32,
                 phys_h as f32,
-                ui_layout_scale(BUF_SCALE as f32),
+                ui_layout_scale(buf_scale as f32),
                 &self.theme,
                 &title,
                 &subtitle,
@@ -731,12 +734,12 @@ impl ShotApp {
             phys_w as i32,
             phys_h as i32,
             stride,
-            wl_shm::Format::Argb8888,
+            wl_shm::Format::Xrgb8888,
         ) {
             let copy_len = shm_slice.len().min(self.shm_argb.len());
             shm_slice[..copy_len].copy_from_slice(&self.shm_argb[..copy_len]);
             let wl_surf = self.layer.wl_surface();
-            wl_surf.set_buffer_scale(BUF_SCALE as i32);
+            wl_surf.set_buffer_scale(buf_scale as i32);
             let _ = buffer.attach_to(wl_surf);
             if full_swizzle || dirty_rects.is_empty() {
                 wl_surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
@@ -761,8 +764,14 @@ impl ShotApp {
 }
 
 impl CompositorHandler for ShotApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {
-        self.dirty = true;
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+        let next = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != next {
+            self.buf_scale = next;
+            self.base_dirty = true;
+            self.shm_full_dirty = true;
+            self.dirty = true;
+        }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
@@ -913,10 +922,12 @@ impl KeyboardHandler for ShotApp {
             }
             Keysym::w | Keysym::W => {
                 let wins = query_wm_windows();
+                let outs = query_wm_outputs();
                 self.selection = Some(focused_window_selection(
                     self.frame.width,
                     self.frame.height,
                     &wins,
+                    &outs,
                 ));
                 self.dirty = true;
             }
@@ -933,15 +944,16 @@ impl KeyboardHandler for ShotApp {
 
 impl PointerHandler for ShotApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        let bs = self.buf_scale.clamp(1, 3);
         for ev in events {
-            let px = (ev.position.0 * BUF_SCALE as f64) as f32;
-            let py = (ev.position.1 * BUF_SCALE as f64) as f32;
+            let px = (ev.position.0 * bs as f64) as f32;
+            let py = (ev.position.1 * bs as f64) as f32;
             self.cursor_phys = (px, py);
 
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     if self.settings_modal.open {
-                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let ui_s = ui_layout_scale(bs as f32);
                         if self.settings_modal.on_pointer_motion(px, py, ui_s) {
                             self.shm_full_dirty = true;
                             self.dirty = true;
@@ -1021,7 +1033,7 @@ impl PointerHandler for ShotApp {
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     if self.settings_modal.open {
-                        let ui_s = ui_layout_scale(BUF_SCALE as f32);
+                        let ui_s = ui_layout_scale(bs as f32);
                         let (redraw, action) = self.settings_modal.on_pointer_press(px, py, ui_s);
                         if let Some(act) = action {
                             self.handle_settings_action(act);
@@ -1061,10 +1073,12 @@ impl PointerHandler for ShotApp {
                             }
                             ShotHit::WindowCapture => {
                                 let wins = query_wm_windows();
+                                let outs = query_wm_outputs();
                                 self.selection = Some(focused_window_selection(
                                     self.frame.width,
                                     self.frame.height,
                                     &wins,
+                                    &outs,
                                 ));
                                 self.dirty = true;
                             }
@@ -1263,6 +1277,7 @@ fn main() {
         pool,
         width: 1280,
         height: 720,
+        buf_scale: 1,
         configured: false,
         dirty: true,
         exit: false,
@@ -1322,7 +1337,7 @@ fn main() {
             break;
         }
 
-        let poll_ms = if app.dirty && app.frame_pending { 8 } else { 60 };
+        let poll_ms = if app.dirty && app.frame_pending { 8 } else { 250 };
         if let Some(guard) = event_queue.prepare_read() {
             let mut pfd = libc::pollfd {
                 fd: guard.connection_fd().as_raw_fd(),
@@ -1330,8 +1345,18 @@ fn main() {
                 revents: 0,
             };
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let _ = guard.read();
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
             } else {
                 drop(guard);
             }

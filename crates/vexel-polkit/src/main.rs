@@ -2,8 +2,12 @@ mod dialog;
 mod helper;
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -18,13 +22,39 @@ const AGENT_OBJECT_PATH: &str = "/org/vexel/PolkitAgent";
 
 type Identity = (String, HashMap<String, OwnedValue>);
 
+#[derive(zbus::DBusError, Debug)]
+#[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
+enum PolkitError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    Cancelled(String),
+}
+
+struct ThreadResultFuture<T> {
+    state: Arc<Mutex<(Option<T>, Option<Waker>)>>,
+}
+
+impl<T> Future for ThreadResultFuture<T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(val) = guard.0.take() {
+            Poll::Ready(val)
+        } else {
+            guard.1 = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
 struct PolkitAgent {
     active_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 #[interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
 impl PolkitAgent {
-    fn begin_authentication(
+    async fn begin_authentication(
         &self,
         action_id: String,
         message: String,
@@ -32,20 +62,26 @@ impl PolkitAgent {
         _details: HashMap<String, String>,
         cookie: String,
         identities: Vec<Identity>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), PolkitError> {
         info!(action = %action_id, "Polkit BeginAuthentication received");
 
-        // Resolve preferred target username from identities list (usually unix-user)
-        let uid = identities
+        // Prefer the current session user if listed in identities, otherwise first unix-user.
+        let current_uid = unsafe { libc::getuid() };
+        let user_uids: Vec<u32> = identities
             .iter()
-            .find_map(|(kind, props)| {
+            .filter_map(|(kind, props)| {
                 if kind == "unix-user" {
                     props.get("uid").and_then(|v| u32::try_from(v).ok())
                 } else {
                     None
                 }
             })
-            .unwrap_or_else(|| unsafe { libc::getuid() });
+            .collect();
+        let uid = if user_uids.contains(&current_uid) {
+            current_uid
+        } else {
+            user_uids.first().copied().unwrap_or(current_uid)
+        };
         let username = username_for_uid(uid);
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -64,23 +100,40 @@ impl PolkitAgent {
             username: username.clone(),
             error_hint: String::new(),
         };
-        let result = match show_auth_prompt(
-            prompt_req,
-            cancel_flag.clone(),
-            Arc::new(move |pw: &str| {
-                let res = authenticate_with_helper(&user_for_auth, &cookie_for_auth, pw);
-                if res.is_ok() {
-                    info!(action = %action_for_log, user = %user_for_auth, "Polkit authentication succeeded");
-                } else if let Err(ref e) = res {
-                    warn!(error = %e, "Polkit authentication attempt failed");
+
+        // Run the Wayland dialog on a dedicated thread so zbus can concurrently dispatch
+        // CancelAuthentication calls while the prompt is open!
+        let state: Arc<Mutex<(Option<PromptOutcome>, Option<Waker>)>> =
+            Arc::new(Mutex::new((None, None)));
+        let state_bg = state.clone();
+        let cancel_bg = cancel_flag.clone();
+        let _ = std::thread::Builder::new()
+            .name("vexel-polkit-dialog".into())
+            .spawn(move || {
+                let outcome = show_auth_prompt(
+                    prompt_req,
+                    cancel_bg,
+                    Arc::new(move |pw: &str| {
+                        let res = authenticate_with_helper(&user_for_auth, &cookie_for_auth, pw);
+                        if res.is_ok() {
+                            info!(action = %action_for_log, user = %user_for_auth, "Polkit authentication succeeded");
+                        } else if let Err(ref e) = res {
+                            warn!(error = %e, "Polkit authentication attempt failed");
+                        }
+                        res
+                    }),
+                );
+                let mut guard = state_bg.lock().unwrap();
+                guard.0 = Some(outcome);
+                if let Some(waker) = guard.1.take() {
+                    waker.wake();
                 }
-                res
-            }),
-        ) {
+            });
+
+        let outcome = ThreadResultFuture { state }.await;
+        let result = match outcome {
             PromptOutcome::Authenticated => Ok(()),
-            PromptOutcome::Cancelled => {
-                Err(zbus::fdo::Error::Failed("Authentication dismissed".into()))
-            }
+            PromptOutcome::Cancelled => Err(PolkitError::Cancelled("Authentication dismissed".into())),
         };
 
         if let Ok(mut map) = self.active_cancels.lock() {
@@ -109,7 +162,7 @@ fn register_with_authority(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("Authority proxy error: {e}"))?;
 
     let (subject_kind, subject_details): (&str, HashMap<&str, Value<'_>>) =
-        if let Some(sid) = current_session_id() {
+        if let Some(sid) = current_session_id(conn) {
             let mut m = HashMap::new();
             m.insert("session-id", Value::from(sid));
             ("unix-session", m)
@@ -182,10 +235,23 @@ fn main() {
         std::process::exit(1);
     }
 
-    if let Err(e) = register_with_authority(&conn) {
-        warn!("{e} (Polkit daemon evtl. nicht aktiv — Agent bleibt im Standby)");
-    } else {
-        info!(path = AGENT_OBJECT_PATH, "vexel-polkit registered with PolicyKit1 Authority");
+    // Retry registration until polkitd is ready (handles early boot race cleanly)
+    let mut registered = false;
+    let mut attempt = 0u32;
+    while !registered {
+        match register_with_authority(&conn) {
+            Ok(()) => {
+                info!(path = AGENT_OBJECT_PATH, "vexel-polkit registered with PolicyKit1 Authority");
+                registered = true;
+            }
+            Err(e) => {
+                if attempt == 0 || attempt.is_multiple_of(10) {
+                    warn!("{e} (wird automatisch erneut versucht)");
+                }
+                attempt = attempt.saturating_add(1);
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        }
     }
 
     // Keep the D-Bus service alive quietly (zero CPU wakeups while idle!)

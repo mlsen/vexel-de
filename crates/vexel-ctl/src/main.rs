@@ -222,6 +222,8 @@ fn send_request(method: IpcMethod) -> Result<IpcResponse, String> {
     let socket = default_socket_path();
     let mut stream = UnixStream::connect(&socket)
         .map_err(|e| format!("could not connect to {} ({e}) — is vexel-wm running?", socket.display()))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
 
     let req = IpcRequest::new(1, method);
     let payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
@@ -239,6 +241,8 @@ fn send_shell_command(cmd: &str) -> Result<(), String> {
     let socket = default_shell_socket_path();
     let mut stream = UnixStream::connect(&socket)
         .map_err(|e| format!("could not connect to {} ({e}) — is vexel-shell running?", socket.display()))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
     writeln!(stream, "{cmd}").map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())
 }
