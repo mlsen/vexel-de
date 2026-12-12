@@ -1,3 +1,4 @@
+mod autostart;
 mod cursors;
 mod decorations;
 mod drm;

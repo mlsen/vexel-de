@@ -374,6 +374,8 @@ pub struct VexelConfig {
     #[serde(default)]
     pub pinned_apps: Vec<String>,
     #[serde(default)]
+    pub autostart: Vec<String>,
+    #[serde(default)]
     pub wallpaper: Option<String>,
     #[serde(default)]
     pub idle_lock_secs: Option<u64>,
@@ -412,6 +414,7 @@ impl Default for VexelConfig {
                 "vexel-files".to_string(),
                 "vexel-settings".to_string(),
             ],
+            autostart: Vec::new(),
             wallpaper: None,
             idle_lock_secs: None,
             desktops: default_desktop_count(),
@@ -686,6 +689,23 @@ impl VexelConfig {
                     }
                 }
                 cfg.pinned_apps = apps;
+            }
+        }
+
+        if let Some(auto_node) = doc.get("autostart") {
+            if let Some(children) = auto_node.children() {
+                let mut cmds = Vec::new();
+                for node in children.nodes() {
+                    if matches!(node.name().value(), "spawn" | "exec" | "cmd") {
+                        if let Some(val) = node.entries().first().and_then(|e| e.value().as_string()) {
+                            let trimmed = val.trim();
+                            if !trimmed.is_empty() && !cmds.iter().any(|x| x == trimmed) {
+                                cmds.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+                cfg.autostart = cmds;
             }
         }
 
@@ -1162,6 +1182,16 @@ impl VexelConfig {
             out.push_str(&format!("    app \"{}\"\n", escape_kdl_str(app)));
         }
         out.push_str("}\n\n");
+
+        if !self.autostart.is_empty() {
+            out.push_str("autostart {\n");
+            for cmd in &self.autostart {
+                if !cmd.trim().is_empty() {
+                    out.push_str(&format!("    spawn \"{}\"\n", escape_kdl_str(cmd.trim())));
+                }
+            }
+            out.push_str("}\n\n");
+        }
 
         if let Some(secs) = self.idle_lock_secs.filter(|&s| s > 0) {
             out.push_str("idle {\n");

@@ -2434,6 +2434,62 @@ impl VexelState {
             self.polkit_child = Some(child);
             info!(bin = %polkit_bin.display(), "auto-started vexel-polkit authentication agent");
         }
+
+        // 4. Run XDG autostart (.desktop) and vexel.kdl `autostart { spawn "..."; }` once per login session
+        self.run_session_autostart();
+    }
+
+    fn run_session_autostart(&self) {
+        // Guard against re-spawning autostart apps when vexel-wm hot-restarts in the same login session
+        let marker = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .map(|d| d.join("vexel-autostart.done"));
+        if let Some(ref m) = marker {
+            if m.exists() {
+                info!(marker = %m.display(), "skipping session autostart (already ran in this session)");
+                return;
+            }
+            let _ = fs::write(m, format!("{}\n", std::process::id()));
+        }
+
+        for entry in crate::autostart::discover_xdg_autostart() {
+            let mut cmd = Command::new(&entry.program);
+            cmd.args(&entry.args);
+            self.apply_session_env(&mut cmd);
+            match cmd.spawn() {
+                Ok(_) => info!(
+                    desktop = %entry.desktop_file,
+                    program = %entry.program,
+                    "launched XDG autostart app"
+                ),
+                Err(err) => warn!(
+                    desktop = %entry.desktop_file,
+                    program = %entry.program,
+                    error = %err,
+                    "failed to launch XDG autostart app"
+                ),
+            }
+        }
+
+        for raw in &self.config.autostart {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((prog, args)) = crate::autostart::parse_desktop_exec(trimmed) {
+                let mut cmd = Command::new(&prog);
+                cmd.args(&args);
+                self.apply_session_env(&mut cmd);
+                match cmd.spawn() {
+                    Ok(_) => info!(command = trimmed, "launched vexel.kdl autostart app"),
+                    Err(err) => warn!(
+                        command = trimmed,
+                        error = %err,
+                        "failed to launch vexel.kdl autostart app"
+                    ),
+                }
+            }
+        }
     }
 
     pub fn notify_shell(&self, cmd: &str) {
