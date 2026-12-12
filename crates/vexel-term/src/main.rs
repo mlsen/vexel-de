@@ -249,6 +249,7 @@ struct TermApp {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     focused: bool,
     dirty: bool,
@@ -326,7 +327,7 @@ impl TermApp {
         let Some(tab) = self.tabs.get(idx) else {
             return;
         };
-        let buf_scale = 2.0;
+        let buf_scale = self.buf_scale.clamp(1, 3) as f32;
         let w = self.width.max(320);
         let h = self.height.max(200);
         self.renderer.ensure_font_metrics(
@@ -362,7 +363,7 @@ impl TermApp {
     }
 
     fn spawn_new_tab(&mut self, command: Option<&[String]>) {
-        let buf_scale = 2.0;
+        let buf_scale = self.buf_scale.clamp(1, 3) as f32;
         let w = self.width.max(320);
         let h = self.height.max(200);
         self.renderer.ensure_font_metrics(
@@ -396,7 +397,7 @@ impl TermApp {
     }
 
     fn split_active_pane(&mut self, axis: SplitAxis) {
-        let buf_scale = 2.0;
+        let buf_scale = self.buf_scale.clamp(1, 3) as f32;
         let w = self.width.max(320);
         let h = self.height.max(200);
         self.renderer.ensure_font_metrics(
@@ -471,7 +472,7 @@ impl TermApp {
         }
         let w = self.width.max(320);
         let h = self.height.max(200);
-        let (layouts, _) = TermRenderer::compute_layout_for_tree(&tab.tree, w, h, 2.0);
+        let (layouts, _) = TermRenderer::compute_layout_for_tree(&tab.tree, w, h, self.buf_scale.clamp(1, 3) as f32);
         if let Some(next_id) = find_neighbor(&layouts, tab.active_pane, dir) {
             if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
                 tab_mut.active_pane = next_id;
@@ -1000,7 +1001,7 @@ impl TermApp {
         }
     }
 
-    fn run_context_menu_action(&mut self, action: TermMenuAction, qh: &QueueHandle<Self>) {
+    fn run_context_menu_action(&mut self, action: TermMenuAction, conn: &Connection, qh: &QueueHandle<Self>) {
         if let Some(menu) = self.context_menu.take() {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 if tab.pane(menu.pane_id).is_some() {
@@ -1010,7 +1011,7 @@ impl TermApp {
         }
         match action {
             TermMenuAction::Copy => self.copy_selection(qh),
-            TermMenuAction::Paste => self.paste_clipboard(),
+            TermMenuAction::Paste => self.paste_clipboard(conn),
             TermMenuAction::SplitH => self.split_active_pane(SplitAxis::SideBySide),
             TermMenuAction::SplitV => self.split_active_pane(SplitAxis::TopBottom),
             TermMenuAction::Search => {
@@ -1043,7 +1044,7 @@ impl TermApp {
         }
     }
 
-    fn paste_clipboard(&mut self) {
+    fn paste_clipboard(&mut self, conn: &Connection) {
         let mut pasted: Option<String> = None;
 
         if let Some(ref dd) = self.data_device {
@@ -1052,6 +1053,7 @@ impl TermApp {
                     .or_else(|_| offer.receive("UTF8_STRING".into()))
                     .or_else(|_| offer.receive("text/plain".into()))
                 {
+                    let _ = conn.flush();
                     let mut buf = String::new();
                     if pipe.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
                         pasted = Some(buf);
@@ -1090,16 +1092,21 @@ impl TermApp {
         if !self.configured || self.width == 0 || self.height == 0 || !self.can_draw_now() {
             return;
         }
-        let buf_scale: u32 = 2;
+        let buf_scale = self.buf_scale.clamp(1, 3);
         let phys_w = self.width * buf_scale;
         let phys_h = self.height * buf_scale;
         let stride = phys_w as i32 * 4;
+        let shm_fmt = if self.term_cfg.opacity < 0.999 {
+            wl_shm::Format::Argb8888
+        } else {
+            wl_shm::Format::Xrgb8888
+        };
 
         let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
             phys_w as i32,
             phys_h as i32,
             stride,
-            wl_shm::Format::Xrgb8888,
+            shm_fmt,
         ) else {
             warn!("failed to allocate wl_shm buffer for vexel-term");
             return;
@@ -1213,7 +1220,13 @@ impl TermApp {
 }
 
 impl CompositorHandler for TermApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+        let next = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != next {
+            self.buf_scale = next;
+            self.sync_all_tab_sizes();
+        }
+    }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending_since = None;
@@ -1350,7 +1363,7 @@ impl KeyboardHandler for TermApp {
         self.draw(qh);
     }
 
-    fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {
+    fn press_key(&mut self, conn: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {
         self.last_serial = serial;
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
@@ -1475,7 +1488,7 @@ impl KeyboardHandler for TermApp {
                     return;
                 }
                 Keysym::V | Keysym::v => {
-                    self.paste_clipboard();
+                    self.paste_clipboard(conn);
                     self.draw(qh);
                     return;
                 }
@@ -1654,7 +1667,7 @@ impl KeyboardHandler for TermApp {
 }
 
 impl PointerHandler for TermApp {
-    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, conn: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -1848,7 +1861,7 @@ impl PointerHandler for TermApp {
 
                     if self.context_menu.is_some() {
                         if let Some(act) = self.renderer.hit_test_menu(event.position.0, event.position.1) {
-                            self.run_context_menu_action(act, qh);
+                            self.run_context_menu_action(act, conn, qh);
                         } else {
                             self.context_menu = None;
                             self.dirty = true;
@@ -2090,7 +2103,7 @@ impl PointerHandler for TermApp {
                             }
                         }
                     }
-                    self.paste_clipboard();
+                    self.paste_clipboard(conn);
                 }
                 PointerEventKind::Axis { vertical, .. } => {
                     if self.settings_modal.open {
@@ -2472,6 +2485,7 @@ fn main() {
         pool,
         width: init_w,
         height: init_h,
+        buf_scale: 1,
         configured: false,
         focused: true,
         dirty: true,
@@ -2642,12 +2656,20 @@ fn main() {
                 }
             }
 
-            let base_ms = if app.dirty && app.frame_pending_since.is_some() { 16 } else { 50 };
+            let base_ms = if app.dirty && app.frame_pending_since.is_some() { 16 } else { 500 };
             let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
-            if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-                if guard.read().is_err() {
+            if ret > 0 {
+                if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
                     break;
+                }
+                if (fds[0].revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
                 }
             } else {
                 drop(guard);

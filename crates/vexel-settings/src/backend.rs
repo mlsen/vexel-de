@@ -86,17 +86,21 @@ pub fn user_config_path() -> PathBuf {
     PathBuf::from(home).join(".config/vexel/vexel.kdl")
 }
 
-pub fn load_active_config() -> (VexelConfig, PathBuf) {
+pub fn load_active_config() -> (VexelConfig, PathBuf, Option<String>) {
     let user_path = user_config_path();
+    let mut load_err = None;
     if user_path.exists() {
-        if let Ok(cfg) = VexelConfig::from_file(&user_path) {
-            return (cfg, user_path);
+        match VexelConfig::from_file(&user_path) {
+            Ok(cfg) => return (cfg, user_path, None),
+            Err(err) => {
+                load_err = Some(err.to_string());
+            }
         }
     }
     let repo_cfg = PathBuf::from("config/vexel.kdl");
     if repo_cfg.exists() {
         if let Ok(cfg) = VexelConfig::from_file(&repo_cfg) {
-            return (cfg, user_path);
+            return (cfg, user_path, load_err);
         }
     }
     if let Ok(exe) = env::current_exe() {
@@ -107,12 +111,12 @@ pub fn load_active_config() -> (VexelConfig, PathBuf) {
         {
             if share.exists() {
                 if let Ok(cfg) = VexelConfig::from_file(&share) {
-                    return (cfg, user_path);
+                    return (cfg, user_path, load_err);
                 }
             }
         }
     }
-    (VexelConfig::default(), user_path)
+    (VexelConfig::default(), user_path, load_err)
 }
 
 fn send_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
@@ -281,9 +285,9 @@ impl Default for AudioNetStatus {
         Self {
             volume_pct: 65,
             muted: false,
-            net_online: true,
-            net_label: "Verbunden".to_string(),
-            wifi_enabled: true,
+            net_online: false,
+            net_label: "...".to_string(),
+            wifi_enabled: false,
         }
     }
 }
@@ -373,6 +377,7 @@ impl SysControlWorker {
 fn query_audio_net() -> AudioNetStatus {
     let mut st = AudioNetStatus::default();
     if let Ok(out) = Command::new("wpctl")
+        .env("LC_ALL", "C")
         .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
         .output()
     {
@@ -384,6 +389,7 @@ fn query_audio_net() -> AudioNetStatus {
             }
         }
     } else if let Ok(out) = Command::new("pactl")
+        .env("LC_ALL", "C")
         .args(["get-sink-volume", "@DEFAULT_SINK@"])
         .output()
     {
@@ -399,6 +405,7 @@ fn query_audio_net() -> AudioNetStatus {
     }
 
     if let Ok(out) = Command::new("nmcli")
+        .env("LC_ALL", "C")
         .args(["-t", "-f", "TYPE,STATE,CONNECTION", "device"])
         .output()
     {
@@ -406,10 +413,24 @@ fn query_audio_net() -> AudioNetStatus {
             let txt = String::from_utf8_lossy(&out.stdout);
             let mut found = None;
             for line in txt.lines() {
-                let parts: Vec<&str> = line.split(':').collect();
-                if parts.len() >= 3 && parts[1] == "connected" {
-                    let kind = if parts[0] == "wifi" { "WLAN" } else { "LAN" };
-                    found = Some(format!("{kind}: {}", parts[2]));
+                let mut fields = Vec::new();
+                let mut cur = String::new();
+                let mut chars = line.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        if let Some(next) = chars.next() {
+                            cur.push(next);
+                        }
+                    } else if c == ':' {
+                        fields.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.push(c);
+                    }
+                }
+                fields.push(cur);
+                if fields.len() >= 3 && fields[1].starts_with("connected") {
+                    let kind = if fields[0] == "wifi" { "WLAN" } else { "LAN" };
+                    found = Some(format!("{kind}: {}", fields[2]));
                     break;
                 }
             }
@@ -423,7 +444,11 @@ fn query_audio_net() -> AudioNetStatus {
         }
     }
 
-    if let Ok(out) = Command::new("nmcli").args(["radio", "wifi"]).output() {
+    if let Ok(out) = Command::new("nmcli")
+        .env("LC_ALL", "C")
+        .args(["radio", "wifi"])
+        .output()
+    {
         if out.status.success() {
             st.wifi_enabled = String::from_utf8_lossy(&out.stdout).trim() == "enabled";
         }
@@ -434,6 +459,7 @@ fn query_audio_net() -> AudioNetStatus {
 fn apply_volume(pct: u8) {
     let frac = format!("{:.2}", pct as f32 / 100.0);
     if Command::new("wpctl")
+        .env("LC_ALL", "C")
         .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &frac])
         .status()
         .map(|s| s.success())
@@ -442,12 +468,14 @@ fn apply_volume(pct: u8) {
         return;
     }
     let _ = Command::new("pactl")
+        .env("LC_ALL", "C")
         .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{pct}%")])
         .status();
 }
 
 fn apply_toggle_mute() {
     if Command::new("wpctl")
+        .env("LC_ALL", "C")
         .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
         .status()
         .map(|s| s.success())
@@ -456,19 +484,24 @@ fn apply_toggle_mute() {
         return;
     }
     let _ = Command::new("pactl")
+        .env("LC_ALL", "C")
         .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
         .status();
 }
 
 fn apply_toggle_wifi() {
     let cur = Command::new("nmcli")
+        .env("LC_ALL", "C")
         .args(["radio", "wifi"])
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
         .unwrap_or(true);
     let next = if cur { "off" } else { "on" };
-    let _ = Command::new("nmcli").args(["radio", "wifi", next]).status();
+    let _ = Command::new("nmcli")
+        .env("LC_ALL", "C")
+        .args(["radio", "wifi", next])
+        .status();
 }
 
 #[cfg(test)]

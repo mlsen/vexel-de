@@ -51,7 +51,6 @@ use crate::backend::{
 use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState};
 
 const BTN_LEFT: u32 = 0x110;
-const BUF_SCALE: u32 = 2;
 
 fn parse_initial_page() -> SettingsPage {
     let mut args = std::env::args().skip(1);
@@ -92,6 +91,7 @@ struct SettingsApp {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -100,6 +100,7 @@ struct SettingsApp {
     themes: Vec<ThemeChoice>,
     config: VexelConfig,
     config_path: PathBuf,
+    config_load_error: Option<String>,
     unsaved: bool,
     page: SettingsPage,
 
@@ -188,6 +189,16 @@ impl SettingsApp {
     fn save_and_apply(&mut self) {
         self.config.apply_to_theme(&mut self.theme);
         self.dirty = true;
+        if let Some(ref parse_err) = self.config_load_error {
+            let bak = self.config_path.with_extension("kdl.bak");
+            let _ = std::fs::copy(&self.config_path, &bak);
+            warn!(error = %parse_err, backup = %bak.display(), "backed up unparseable vexel.kdl before saving");
+            self.config_load_error = None;
+        } else if self.config_path.exists() {
+            if let Ok(disk_cfg) = VexelConfig::from_file(&self.config_path) {
+                self.config.pinned_apps = disk_cfg.pinned_apps;
+            }
+        }
         match self.config.save_to_file(&self.config_path) {
             Ok(()) => {
                 self.unsaved = false;
@@ -812,8 +823,9 @@ impl SettingsApp {
             return;
         }
 
-        let phys_w = self.width * BUF_SCALE;
-        let phys_h = self.height * BUF_SCALE;
+        let buf_scale = self.buf_scale.clamp(1, 3);
+        let phys_w = self.width * buf_scale;
+        let phys_h = self.height * buf_scale;
 
         let new_combo = self.new_combo_display();
 
@@ -873,7 +885,7 @@ impl SettingsApp {
         self.renderer.render(
             canvas,
             &mut self.text_engine,
-            BUF_SCALE as f32,
+            buf_scale as f32,
             &ui_state,
             &mut self.search_input,
             &mut self.new_cmd_input,
@@ -893,7 +905,7 @@ impl SettingsApp {
         canvas.write_wl_shm_argb8888(shm_slice);
 
         let surf = self.window.wl_surface();
-        surf.set_buffer_scale(BUF_SCALE as i32);
+        surf.set_buffer_scale(buf_scale as i32);
         let _ = buffer.attach_to(surf);
         surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surf.frame(qh, surf.clone());
@@ -974,9 +986,13 @@ impl CompositorHandler for SettingsApp {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_surface::WlSurface,
-        _: i32,
+        new_factor: i32,
     ) {
-        self.dirty = true;
+        let next = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != next {
+            self.buf_scale = next;
+            self.dirty = true;
+        }
     }
     fn transform_changed(
         &mut self,
@@ -1322,9 +1338,10 @@ impl PointerHandler for SettingsApp {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        let bs = self.buf_scale.clamp(1, 3);
         for ev in events {
-            let px = (ev.position.0 * BUF_SCALE as f64) as f32;
-            let py = (ev.position.1 * BUF_SCALE as f64) as f32;
+            let px = (ev.position.0 * bs as f64) as f32;
+            let py = (ev.position.1 * bs as f64) as f32;
 
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -1375,7 +1392,7 @@ impl PointerHandler for SettingsApp {
                     }
                     let sb_hov = self
                         .renderer
-                        .hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                        .hit_test_scrollbar(px, py, bs as f32)
                         .is_some();
                     if sb_hov != self.renderer.hovered_scrollbar {
                         self.renderer.hovered_scrollbar = sb_hov;
@@ -1442,7 +1459,7 @@ impl PointerHandler for SettingsApp {
 
                     // Scrollbar click/drag
                     if let Some((is_kb, sb, sb_hit)) =
-                        self.renderer.hit_test_scrollbar(px, py, BUF_SCALE as f32)
+                        self.renderer.hit_test_scrollbar(px, py, bs as f32)
                     {
                         match sb_hit {
                             ScrollbarHit::Thumb => {
@@ -1586,7 +1603,15 @@ fn main() {
     window.commit();
 
     let theme = ipc_get_theme().unwrap_or_else(fallback_theme);
-    let (mut config, config_path) = load_active_config();
+    let (mut config, config_path, config_load_error) = load_active_config();
+    let (initial_status_msg, initial_status_until) = if let Some(ref err) = config_load_error {
+        (
+            format!("vexel.kdl parse error (backup on save): {err}"),
+            Some(Instant::now() + Duration::from_secs(12)),
+        )
+    } else {
+        (String::new(), None)
+    };
     // Sync config theme/scale with active compositor if running (reuse stats to avoid duplicate IPC)
     let initial_stats = ipc_get_stats();
     if let Some(ref stats) = initial_stats {
@@ -1620,6 +1645,7 @@ fn main() {
         pool,
         width: 960,
         height: 620,
+        buf_scale: 1,
         configured: false,
         dirty: true,
         exit: false,
@@ -1628,6 +1654,7 @@ fn main() {
         themes: bundled_theme_choices(),
         config,
         config_path,
+        config_load_error,
         unsaved: false,
         page: initial_page,
 
@@ -1663,8 +1690,8 @@ fn main() {
 
         hovered: None,
         dragging_volume: false,
-        status_msg: String::new(),
-        status_until: None,
+        status_msg: initial_status_msg,
+        status_until: initial_status_until,
         last_poll: Instant::now(),
         frame_pending: false,
         last_commit: Instant::now() - Duration::from_secs(1),
@@ -1798,11 +1825,21 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let base_ms = if app.dirty && app.frame_pending { 8 } else { 120 };
+            let base_ms = if app.dirty && app.frame_pending { 8 } else { 300 };
             let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let _ = guard.read();
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
             } else {
                 drop(guard);
             }

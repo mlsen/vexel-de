@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -554,9 +554,9 @@ impl TempCredFile {
         let mut f = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
+            .mode(0o600)
             .open(&path)
             .map_err(|e| format!("Credentials-Datei fehlgeschlagen: {e}"))?;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         writeln!(f, "username={username}")
             .and_then(|_| writeln!(f, "password={password}"))
             .and_then(|_| {

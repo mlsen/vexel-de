@@ -359,7 +359,16 @@ pub fn unique_dest_path(dest_dir: &Path, name: &str) -> PathBuf {
 }
 
 pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    if src.is_dir() {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, dst)?;
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
@@ -375,14 +384,29 @@ pub fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
     if fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    // Cross-filesystem fallback: copy + delete
+    // Cross-filesystem fallback: copy + delete (never follow symlinks!)
+    let meta = fs::symlink_metadata(src)?;
     copy_recursive(src, dst)?;
-    if src.is_dir() {
+    if meta.is_dir() && !meta.file_type().is_symlink() {
         fs::remove_dir_all(src)?;
     } else {
         fs::remove_file(src)?;
     }
     Ok(())
+}
+
+fn encode_trash_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for &b in path.as_os_str().as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Moves a file or directory safely to the Freedesktop Trash (`$XDG_DATA_HOME/Trash`).
@@ -427,11 +451,15 @@ pub fn move_to_trash(path: &Path) -> Result<PathBuf, String> {
     );
     let info_content = format!(
         "[Trash Info]\nPath={}\nDeletionDate={del_date}\n",
-        path.display()
+        encode_trash_path(path)
     );
-    let _ = fs::write(info_dir.join(format!("{trash_name}.trashinfo")), info_content);
+    let info_file = info_dir.join(format!("{trash_name}.trashinfo"));
+    let _ = fs::write(&info_file, info_content);
 
-    move_entry(path, &dst).map_err(|e| format!("Konnte nicht in Papierkorb verschieben: {e}"))?;
+    if let Err(e) = move_entry(path, &dst) {
+        let _ = fs::remove_file(&info_file);
+        return Err(format!("Konnte nicht in Papierkorb verschieben: {e}"));
+    }
     Ok(dst)
 }
 

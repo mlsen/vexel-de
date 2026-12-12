@@ -137,6 +137,7 @@ impl Pty {
     }
 
     pub fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
+        let mut waited_ms = 0u32;
         while !data.is_empty() {
             let n = unsafe {
                 libc::write(
@@ -147,12 +148,31 @@ impl Pty {
             };
             if n < 0 {
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::Interrupted {
-                    std::thread::yield_now();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    if waited_ms >= 500 {
+                        return Err(err);
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd: self.master.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let ret = unsafe { libc::poll(&mut pfd, 1, 25) };
+                    if ret < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "PTY closed"));
+                    }
+                    waited_ms += 25;
                     continue;
                 }
                 return Err(err);
             }
+            waited_ms = 0;
             data = &data[n as usize..];
         }
         Ok(())

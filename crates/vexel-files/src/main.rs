@@ -113,6 +113,7 @@ enum FileOpEvent {
     },
 }
 
+#[derive(Clone)]
 struct PaneState {
     dir: PathBuf,
     history_back: Vec<PathBuf>,
@@ -131,7 +132,13 @@ struct PaneState {
 }
 
 impl PaneState {
-    fn new(dir: PathBuf, show_hidden: bool, view_mode: ViewMode) -> Self {
+    fn new_with_sort(
+        dir: PathBuf,
+        show_hidden: bool,
+        view_mode: ViewMode,
+        sort_col: SortColumn,
+        sort_asc: bool,
+    ) -> Self {
         let mut p = Self {
             dir,
             history_back: Vec::new(),
@@ -141,8 +148,8 @@ impl PaneState {
             selected_set: HashSet::new(),
             selection_anchor: None,
             scroll: 0,
-            sort_col: SortColumn::Name,
-            sort_asc: true,
+            sort_col,
+            sort_asc,
             filter: String::new(),
             error: None,
             view_mode,
@@ -343,11 +350,20 @@ struct TabData {
 
 impl TabData {
     fn new(dir: PathBuf, show_hidden: bool, view_mode: ViewMode) -> Self {
+        Self::new_with_sort(dir, show_hidden, view_mode, SortColumn::Name, true)
+    }
+
+    fn new_with_sort(
+        dir: PathBuf,
+        show_hidden: bool,
+        view_mode: ViewMode,
+        sort_col: SortColumn,
+        sort_asc: bool,
+    ) -> Self {
+        let p0 = PaneState::new_with_sort(dir, show_hidden, view_mode, sort_col, sort_asc);
+        let p1 = p0.clone();
         Self {
-            panes: [
-                PaneState::new(dir.clone(), show_hidden, view_mode),
-                PaneState::new(dir, show_hidden, view_mode),
-            ],
+            panes: [p0, p1],
             active_pane: 0,
             dual_pane: false,
         }
@@ -387,6 +403,7 @@ struct FilesApp {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     frame_pending_since: Option<Instant>,
@@ -2133,7 +2150,7 @@ impl FilesApp {
         if !self.configured || self.width == 0 || self.height == 0 {
             return;
         }
-        let buf_scale: u32 = 2;
+        let buf_scale = self.buf_scale.clamp(1, 3);
         let phys_w = self.width * buf_scale;
         let phys_h = self.height * buf_scale;
         let stride = phys_w as i32 * 4;
@@ -2363,8 +2380,13 @@ impl CompositorHandler for FilesApp {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_surface::WlSurface,
-        _: i32,
+        new_factor: i32,
     ) {
+        let next = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != next {
+            self.buf_scale = next;
+            self.dirty = true;
+        }
     }
     fn transform_changed(
         &mut self,
@@ -3652,12 +3674,13 @@ fn main() {
     let initial_sort_col = FilesApp::sort_col_from_str(&app_cfg.sort_col);
     let initial_sort_asc = app_cfg.sort_asc;
     let initial_hidden = app_cfg.show_hidden;
-    let mut initial_tab = TabData::new(start_dir, initial_hidden, initial_view);
-    for pane in &mut initial_tab.panes {
-        pane.sort_col = initial_sort_col;
-        pane.sort_asc = initial_sort_asc;
-        pane.reload(initial_hidden);
-    }
+    let initial_tab = TabData::new_with_sort(
+        start_dir,
+        initial_hidden,
+        initial_view,
+        initial_sort_col,
+        initial_sort_asc,
+    );
 
     let mut app = FilesApp {
         registry_state: RegistryState::new(&globals),
@@ -3670,6 +3693,7 @@ fn main() {
         pool,
         width: init_w,
         height: init_h,
+        buf_scale: 1,
         configured: false,
         dirty: true,
         frame_pending_since: None,
@@ -3734,6 +3758,7 @@ fn main() {
 
     info!("vexel-files ready (list + icon grid + async thumbnails + SMB/NFS + dual-pane)");
 
+    let mut last_busy_redraw = Instant::now();
     while !app.exit {
         if let Err(err) = event_queue.dispatch_pending(&mut app) {
             error!(error = %err, "Wayland dispatch error");
@@ -3750,7 +3775,8 @@ fn main() {
         app.drain_archive_events();
         app.drain_fileop_events();
 
-        if app.is_busy() {
+        if app.is_busy() && last_busy_redraw.elapsed() >= Duration::from_millis(60) {
+            last_busy_redraw = Instant::now();
             app.dirty = true;
         }
 
@@ -3807,15 +3833,23 @@ fn main() {
             let base_timeout = if app.dirty {
                 16
             } else if app.thumbs.has_in_flight() || app.is_busy() {
-                25
+                60
             } else {
-                150
+                350
             };
             let poll_ms = app.key_repeater.poll_timeout_ms(base_timeout);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                if guard.read().is_err() {
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
                     break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
                 }
             } else {
                 drop(guard);

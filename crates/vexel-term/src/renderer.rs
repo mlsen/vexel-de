@@ -101,6 +101,9 @@ impl GlyphAtlas {
     ) -> &RasterizedGlyph {
         let key = (ch, bold, italic);
         if !self.cache.contains_key(&key) {
+            if self.cache.len() >= 4096 {
+                self.cache.clear();
+            }
             let g = text.rasterize_mono_glyph(ch, Some(&self.font_family), size_px, bold, italic);
             self.cache.insert(key, g);
         }
