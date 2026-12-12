@@ -12,6 +12,8 @@ pub enum ThemeError {
     Parse(#[from] toml::de::Error),
     #[error("invalid ui_scale {0} (must be between 0.5 and 3.0)")]
     InvalidScale(f32),
+    #[error("invalid theme field: {0}")]
+    InvalidField(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +109,15 @@ impl Theme {
         let s = self.typography.ui_scale;
         if !s.is_finite() || !(0.5..=3.0).contains(&s) {
             return Err(ThemeError::InvalidScale(s));
+        }
+        if !self.typography.base_size.is_finite() || self.typography.base_size <= 0.0 {
+            return Err(ThemeError::InvalidField("typography.base_size".into()));
+        }
+        if !self.typography.mono_size.is_finite() || self.typography.mono_size <= 0.0 {
+            return Err(ThemeError::InvalidField("typography.mono_size".into()));
+        }
+        if self.geometry.taskbar_height == 0 || self.geometry.titlebar_height == 0 {
+            return Err(ThemeError::InvalidField("geometry heights must be > 0".into()));
         }
         Ok(())
     }

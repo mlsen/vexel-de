@@ -413,6 +413,16 @@ impl Default for VexelConfig {
             keybinds: vec![
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "Space".into(),
+                    action: BindAction::ToggleLauncher,
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "d".into(),
+                    action: BindAction::ToggleStartMenu,
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
                     key: "Return".into(),
                     action: BindAction::Spawn("vexel-term".into()),
                 },
@@ -502,6 +512,11 @@ impl Default for VexelConfig {
                     action: BindAction::CloseFocused,
                 },
                 Keybind {
+                    mods: Modifiers { alt: true, ..Default::default() },
+                    key: "F4".into(),
+                    action: BindAction::CloseFocused,
+                },
+                Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
                     key: "1".into(),
                     action: BindAction::SetTheme("slate-carbon".into()),
@@ -530,6 +545,26 @@ impl Default for VexelConfig {
                     mods: Modifiers { super_key: true, ..Default::default() },
                     key: "6".into(),
                     action: BindAction::SetTheme("catppuccin-frappe".into()),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "7".into(),
+                    action: BindAction::SetScale(1.25),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "8".into(),
+                    action: BindAction::SetScale(1.5),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "9".into(),
+                    action: BindAction::SetScale(1.75),
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "0".into(),
+                    action: BindAction::SetScale(2.0),
                 },
                 Keybind {
                     mods: Modifiers { super_key: true, ctrl: true, ..Default::default() },
@@ -687,7 +722,7 @@ impl VexelConfig {
                 }
                 if let Some(d_node) = children.get("desktops") {
                     if let Some(n) = d_node.entries().first().and_then(|e| e.value().as_i64()) {
-                        cfg.desktops = (n as u8).clamp(1, 9);
+                        cfg.desktops = n.clamp(1, 9) as u8;
                     }
                 }
                 if let Some(ffm_node) = children.get("focus-follows-mouse") {
@@ -736,13 +771,13 @@ impl VexelConfig {
                                 rule.desktop = entry
                                     .value()
                                     .as_i64()
-                                    .map(|v| (v as u8).clamp(1, 9));
+                                    .map(|v| v.clamp(1, 9) as u8);
                             }
                             "width" => {
-                                rule.width = entry.value().as_i64().map(|v| (v as i32).clamp(160, 7680));
+                                rule.width = entry.value().as_i64().map(|v| v.clamp(160, 7680) as i32);
                             }
                             "height" => {
-                                rule.height = entry.value().as_i64().map(|v| (v as i32).clamp(120, 4320));
+                                rule.height = entry.value().as_i64().map(|v| v.clamp(120, 4320) as i32);
                             }
                             "snap" => {
                                 if let Some(z) = entry.value().as_string() {
@@ -763,6 +798,8 @@ impl VexelConfig {
         if let Some(input_node) = doc.get("input") {
             if let Some(children) = input_node.children() {
                 if let Some(kb) = children.get("keyboard").and_then(|n| n.children()) {
+                    let mut explicit_layout = false;
+                    let mut explicit_variant = false;
                     if let Some(v) = kb.get("model").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()) {
                         cfg.input.keyboard.model = v.trim().to_string();
                     }
@@ -770,19 +807,36 @@ impl VexelConfig {
                         let trimmed = v.trim();
                         if !trimmed.is_empty() {
                             cfg.input.keyboard.layout = trimmed.to_string();
+                            explicit_layout = true;
                         }
                     }
                     if let Some(v) = kb.get("variant").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()) {
                         cfg.input.keyboard.variant = v.trim().to_string();
+                        explicit_variant = true;
+                    }
+                    // If the user configures a non-US layout without specifying a variant,
+                    // clear the default "altgr-intl" variant so libxkbcommon compiles cleanly.
+                    if explicit_layout && !explicit_variant {
+                        let first_layout = cfg
+                            .input
+                            .keyboard
+                            .layout
+                            .split(',')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        if !first_layout.eq_ignore_ascii_case("us") {
+                            cfg.input.keyboard.variant.clear();
+                        }
                     }
                     if let Some(v) = kb.get("options").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()) {
                         cfg.input.keyboard.options = v.trim().to_string();
                     }
                     if let Some(v) = kb.get("repeat-delay").and_then(|n| n.entries().first()).and_then(|e| e.value().as_i64()) {
-                        cfg.input.keyboard.repeat_delay = (v as i32).clamp(100, 1000);
+                        cfg.input.keyboard.repeat_delay = v.clamp(100, 1000) as i32;
                     }
                     if let Some(v) = kb.get("repeat-rate").and_then(|n| n.entries().first()).and_then(|e| e.value().as_i64()) {
-                        cfg.input.keyboard.repeat_rate = (v as i32).clamp(5, 100);
+                        cfg.input.keyboard.repeat_rate = v.clamp(5, 100) as i32;
                     }
                 }
                 if let Some(ptr) = children.get("pointer").and_then(|n| n.children()) {
@@ -900,7 +954,7 @@ impl VexelConfig {
                     .and_then(|n| n.entries().first())
                     .and_then(|e| e.value().as_i64())
                 {
-                    cfg.terminal.padding = (v as i32).clamp(0, 32);
+                    cfg.terminal.padding = v.clamp(0, 32) as i32;
                 }
                 if let Some(v) = children
                     .get("cursor-style")
@@ -934,7 +988,7 @@ impl VexelConfig {
                     cfg.night_light_enabled = b;
                 }
                 if let Some(t) = children.get("night-light-temp").and_then(|n| n.entries().first()).and_then(|e| e.value().as_i64()) {
-                    cfg.night_light_temp_k = (t as u32).clamp(2500, 6500);
+                    cfg.night_light_temp_k = t.clamp(2500, 6500) as u32;
                 }
                 if let Some(v) = children.get("vrr").and_then(|n| n.entries().first()).and_then(|e| e.value().as_string()) {
                     cfg.vrr = match v.to_ascii_lowercase().as_str() {
@@ -1087,13 +1141,11 @@ impl VexelConfig {
             out.push_str("}\n\n");
         }
 
-        if !self.pinned_apps.is_empty() {
-            out.push_str("pinned {\n");
-            for app in &self.pinned_apps {
-                out.push_str(&format!("    app \"{}\"\n", escape_kdl_str(app)));
-            }
-            out.push_str("}\n\n");
+        out.push_str("pinned {\n");
+        for app in &self.pinned_apps {
+            out.push_str(&format!("    app \"{}\"\n", escape_kdl_str(app)));
         }
+        out.push_str("}\n\n");
 
         if let Some(secs) = self.idle_lock_secs.filter(|&s| s > 0) {
             out.push_str("idle {\n");
@@ -1251,8 +1303,12 @@ impl VexelConfig {
             fs::create_dir_all(parent)?;
         }
         let content = self.to_kdl_string();
-        // Atomic write via temp file in same directory
-        let tmp = path.with_extension("kdl.tmp");
+        // Atomic write via PID-scoped temp file in same directory
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("vexel.kdl");
+        let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
         fs::write(&tmp, content)?;
         fs::rename(&tmp, path)?;
         Ok(())
@@ -1260,7 +1316,11 @@ impl VexelConfig {
 }
 
 fn escape_kdl_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
 }
 
 fn snap_zone_name(zone: SnapZone) -> &'static str {
@@ -1333,7 +1393,17 @@ fn parse_combo(combo: &str) -> Result<(Modifiers, String), ConfigError> {
     let mut mods = Modifiers::default();
     let mut key: Option<String> = None;
 
-    for part in combo.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+    let trimmed = combo.trim();
+    // Preserve literal "+" key at the end (e.g. "Ctrl++" or "+")
+    let (prefix, trailing_plus) = if trimmed == "+" {
+        ("", true)
+    } else if let Some(rest) = trimmed.strip_suffix("++") {
+        (rest, true)
+    } else {
+        (trimmed, false)
+    };
+
+    for part in prefix.split('+').map(str::trim).filter(|s| !s.is_empty()) {
         match part.to_ascii_lowercase().as_str() {
             "super" | "mod4" | "logo" | "meta" => mods.super_key = true,
             "alt" | "mod1" => mods.alt = true,
@@ -1341,6 +1411,9 @@ fn parse_combo(combo: &str) -> Result<(Modifiers, String), ConfigError> {
             "shift" => mods.shift = true,
             _ => key = Some(part.to_string()),
         }
+    }
+    if trailing_plus {
+        key = Some("+".to_string());
     }
 
     let key = key.ok_or_else(|| ConfigError::Invalid(format!("missing key in bind \"{combo}\"")))?;
@@ -1381,6 +1454,11 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
                 .map(|e| e.value())
                 .and_then(|v| v.as_f64().map(|f| f as f32).or_else(|| v.as_i64().map(|i| i as f32)))
                 .ok_or_else(|| ConfigError::Invalid("scale requires numeric factor".into()))?;
+            if !val.is_finite() || !(0.5..=3.0).contains(&val) {
+                return Err(ConfigError::Invalid(format!(
+                    "bind scale {val} out of range 0.5..=3.0"
+                )));
+            }
             Ok(BindAction::SetScale(val))
         }
         "desktop" => {
@@ -1389,7 +1467,7 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
                 .first()
                 .and_then(|e| e.value().as_i64())
                 .ok_or_else(|| ConfigError::Invalid("desktop requires number 1..9".into()))?;
-            Ok(BindAction::SwitchDesktop((d as u8).clamp(1, 9)))
+            Ok(BindAction::SwitchDesktop(d.clamp(1, 9) as u8))
         }
         "move-to-desktop" => {
             let d = node
@@ -1397,7 +1475,7 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
                 .first()
                 .and_then(|e| e.value().as_i64())
                 .ok_or_else(|| ConfigError::Invalid("move-to-desktop requires number 1..9".into()))?;
-            Ok(BindAction::MoveWindowToDesktop((d as u8).clamp(1, 9)))
+            Ok(BindAction::MoveWindowToDesktop(d.clamp(1, 9) as u8))
         }
         "desktop-next" => Ok(BindAction::SwitchDesktopDelta(1)),
         "desktop-prev" => Ok(BindAction::SwitchDesktopDelta(-1)),

@@ -481,73 +481,101 @@ pub fn tnf(key: &str, count: usize, args: &[(&str, &str)]) -> String {
 
 /// Localized full month name (`month` in `1..=12`).
 pub fn month_name(month: u32) -> String {
-    let meta = current_meta();
-    meta.months
-        .get(month.saturating_sub(1) as usize)
-        .cloned()
+    state_lock()
+        .read()
+        .ok()
+        .and_then(|s| s.active.meta.months.get(month.saturating_sub(1) as usize).cloned())
         .unwrap_or_else(|| format!("{month:02}"))
 }
 
 /// Localized short month name (`month` in `1..=12`).
 pub fn month_short(month: u32) -> String {
-    let meta = current_meta();
-    meta.months_short
-        .get(month.saturating_sub(1) as usize)
-        .cloned()
+    state_lock()
+        .read()
+        .ok()
+        .and_then(|s| {
+            s.active
+                .meta
+                .months_short
+                .get(month.saturating_sub(1) as usize)
+                .cloned()
+        })
         .unwrap_or_else(|| format!("{month:02}"))
 }
 
 /// Localized full weekday name (`weekday_mon0`: `0` = Monday .. `6` = Sunday).
 pub fn weekday_name(weekday_mon0: u32) -> String {
-    let meta = current_meta();
-    meta.weekdays
-        .get((weekday_mon0 % 7) as usize)
-        .cloned()
+    state_lock()
+        .read()
+        .ok()
+        .and_then(|s| s.active.meta.weekdays.get((weekday_mon0 % 7) as usize).cloned())
         .unwrap_or_default()
 }
 
 /// Localized short weekday name (`weekday_mon0`: `0` = Monday .. `6` = Sunday).
 pub fn weekday_short(weekday_mon0: u32) -> String {
-    let meta = current_meta();
-    meta.weekdays_short
-        .get((weekday_mon0 % 7) as usize)
-        .cloned()
+    state_lock()
+        .read()
+        .ok()
+        .and_then(|s| {
+            s.active
+                .meta
+                .weekdays_short
+                .get((weekday_mon0 % 7) as usize)
+                .cloned()
+        })
         .unwrap_or_default()
 }
 
 /// All 7 localized short weekday headers (Monday .. Sunday).
 pub fn weekdays_short() -> [String; 7] {
-    current_meta().weekdays_short
+    state_lock()
+        .read()
+        .map(|s| s.active.meta.weekdays_short.clone())
+        .unwrap_or_else(|_| LocaleMeta::default().weekdays_short)
 }
 
 /// First day of week (`0` = Monday, `6` = Sunday).
 pub fn first_day_of_week() -> u8 {
-    current_meta().first_day_of_week
+    state_lock()
+        .read()
+        .map(|s| s.active.meta.first_day_of_week)
+        .unwrap_or(0)
 }
 
 /// Formats a numeric date using the active locale's `date_format` (e.g. `12.12.2026` or `2026-12-12`).
 pub fn format_date(year: i32, month: u32, day: u32) -> String {
-    let meta = current_meta();
+    if let Ok(s) = state_lock().read() {
+        let meta = &s.active.meta;
+        return apply_date_template(&meta.date_format, meta, year, month, day, None);
+    }
+    let meta = LocaleMeta::default();
     apply_date_template(&meta.date_format, &meta, year, month, day, None)
 }
 
 /// Formats a short date using `short_date_format`.
 pub fn format_short_date(year: i32, month: u32, day: u32) -> String {
-    let meta = current_meta();
+    if let Ok(s) = state_lock().read() {
+        let meta = &s.active.meta;
+        return apply_date_template(&meta.short_date_format, meta, year, month, day, None);
+    }
+    let meta = LocaleMeta::default();
     apply_date_template(&meta.short_date_format, &meta, year, month, day, None)
 }
 
 /// Formats a long date including weekday and month name (e.g. `Samstag, 12. Dezember 2026` / `Saturday, December 12, 2026`).
 /// `weekday_mon0`: `0` = Monday .. `6` = Sunday.
 pub fn format_long_date(year: i32, month: u32, day: u32, weekday_mon0: u32) -> String {
-    let meta = current_meta();
+    if let Ok(s) = state_lock().read() {
+        let meta = &s.active.meta;
+        return apply_date_template(&meta.long_date_format, meta, year, month, day, Some(weekday_mon0));
+    }
+    let meta = LocaleMeta::default();
     apply_date_template(&meta.long_date_format, &meta, year, month, day, Some(weekday_mon0))
 }
 
-/// Formats time (`hour`: `0..=23`, `minute`: `0..=59`) respecting `time_24h`.
-pub fn format_time(hour: u32, minute: u32) -> String {
-    let meta = current_meta();
-    if meta.time_24h {
+fn format_time_with(time_24h: bool, hour: u32, minute: u32) -> String {
+    if time_24h {
         format!("{hour:02}:{minute:02}")
     } else {
         let (h12, suffix) = match hour % 24 {
@@ -560,20 +588,37 @@ pub fn format_time(hour: u32, minute: u32) -> String {
     }
 }
 
+/// Formats time (`hour`: `0..=23`, `minute`: `0..=59`) respecting `time_24h`.
+pub fn format_time(hour: u32, minute: u32) -> String {
+    let time_24h = state_lock()
+        .read()
+        .map(|s| s.active.meta.time_24h)
+        .unwrap_or(true);
+    format_time_with(time_24h, hour, minute)
+}
+
 /// Formats date + time together (e.g. for file modification timestamps).
 pub fn format_datetime(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> String {
+    if let Ok(s) = state_lock().read() {
+        let meta = &s.active.meta;
+        let d = apply_date_template(&meta.date_format, meta, year, month, day, None);
+        let t = format_time_with(meta.time_24h, hour, minute);
+        return format!("{d} {t}");
+    }
     format!("{} {}", format_date(year, month, day), format_time(hour, minute))
 }
 
 /// Formats a floating-point number using the active locale's decimal separator.
 pub fn format_decimal(value: f64, decimals: usize) -> String {
-    let meta = current_meta();
     let s = format!("{value:.decimals$}");
-    if meta.decimal_sep == "." {
-        s
-    } else {
-        s.replace('.', &meta.decimal_sep)
+    if let Ok(guard) = state_lock().read() {
+        let sep = guard.active.meta.decimal_sep.as_str();
+        if sep == "." {
+            return s;
+        }
+        return s.replace('.', sep);
     }
+    s
 }
 
 /// Formats a byte size with locale-aware decimal separator.
@@ -773,6 +818,12 @@ fn locale_search_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from(home).join(".local/share/vexel/locales"));
     }
     dirs.push(PathBuf::from("locales"));
+    if let Ok(xdg_dirs) = env::var("XDG_DATA_DIRS") {
+        for part in xdg_dirs.split(':').filter(|p| !p.trim().is_empty()) {
+            dirs.push(PathBuf::from(part).join("vexel/locales"));
+        }
+    }
+    dirs.push(PathBuf::from("/run/current-system/sw/share/vexel/locales"));
     dirs.push(PathBuf::from("/usr/share/vexel/locales"));
     dirs
 }
@@ -804,7 +855,12 @@ fn load_catalog(code: &str) -> Option<Catalog> {
 
 fn read_locale_from_vexel_kdl() -> Option<String> {
     let mut paths = Vec::new();
-    if let Ok(home) = env::var("HOME") {
+    if let Ok(xdg_cfg) = env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg_cfg.trim();
+        if !trimmed.is_empty() {
+            paths.push(PathBuf::from(trimmed).join("vexel/vexel.kdl"));
+        }
+    } else if let Ok(home) = env::var("HOME") {
         paths.push(PathBuf::from(home).join(".config/vexel/vexel.kdl"));
     }
     paths.push(PathBuf::from("config/vexel.kdl"));

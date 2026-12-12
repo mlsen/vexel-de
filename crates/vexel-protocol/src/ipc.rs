@@ -6,20 +6,40 @@ use serde_json::Value;
 
 pub const JSONRPC_VERSION: &str = "2.0";
 
+fn runtime_socket_dir() -> (PathBuf, String) {
+    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return (PathBuf::from(trimmed), String::new());
+        }
+    }
+    #[cfg(unix)]
+    let suffix = {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata("/proc/self")
+            .map(|m| m.uid())
+            .unwrap_or(0);
+        format!("-{uid}")
+    };
+    #[cfg(not(unix))]
+    let suffix = String::new();
+    (PathBuf::from("/tmp"), suffix)
+}
+
 pub fn default_socket_path() -> PathBuf {
     if let Ok(path) = env::var("VEXEL_IPC_SOCKET") {
         return PathBuf::from(path);
     }
-    let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(runtime_dir).join("vexel-ipc.sock")
+    let (dir, suffix) = runtime_socket_dir();
+    dir.join(format!("vexel-ipc{suffix}.sock"))
 }
 
 pub fn default_shell_socket_path() -> PathBuf {
     if let Ok(path) = env::var("VEXEL_SHELL_SOCKET") {
         return PathBuf::from(path);
     }
-    let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(runtime_dir).join("vexel-shell.sock")
+    let (dir, suffix) = runtime_socket_dir();
+    dir.join(format!("vexel-shell{suffix}.sock"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

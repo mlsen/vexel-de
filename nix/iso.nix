@@ -78,6 +78,11 @@ let
         bind "Super+Left" { snap "left"; }
         bind "Super+Right" { snap "right"; }
         bind "Super+Up" { toggle-maximize; }
+        bind "Super+Down" { minimize-or-unmaximize; }
+        bind "Super+Shift+Left" { move-to-monitor-prev; }
+        bind "Super+Shift+Right" { move-to-monitor-next; }
+        bind "Super+Ctrl+Shift+Left" { move-to-desktop-prev; }
+        bind "Super+Ctrl+Shift+Right" { move-to-desktop-next; }
         bind "Super+q" { close-focused; }
         bind "Alt+F4" { close-focused; }
         bind "Super+1" { theme "slate-carbon"; }
@@ -145,6 +150,7 @@ in
   };
   services.blueman.enable = true;
   services.upower.enable = true;
+  services.power-profiles-daemon.enable = true;
   services.libinput.enable = true;
 
   # Allow running prebuilt Linux binaries (e.g. agy / Antigravity CLI) directly in Live-USB
@@ -197,7 +203,9 @@ in
   };
 
   # Live user permissions for DRM, libinput, backlight, audio, NetworkManager & SSH key
+  # Password "vexel" enables vexel-lock & vexel-polkit out of the box (TTY1 still autologins!)
   users.users.nixos = {
+    password = "vexel";
     extraGroups = [
       "wheel"
       "video"
