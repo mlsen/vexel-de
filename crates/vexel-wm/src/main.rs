@@ -64,6 +64,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_shell: bool,
 
+    /// Run in greetd greeter kiosk mode: spawn CMD without vexel-shell, session daemons,
+    /// or user keybinds, and exit cleanly as soon as CMD terminates.
+    #[arg(long, value_name = "CMD")]
+    greeter: Option<String>,
+
     /// Number of simulated side-by-side outputs in nested winit mode (e.g. --outputs 2)
     #[arg(long, default_value_t = 1)]
     outputs: u8,
@@ -191,8 +196,13 @@ fn main() {
     let loop_handle = event_loop.handle();
     let loop_signal = event_loop.get_signal();
 
-    let apply_host_theme_sync = matches!(backend, BackendChoice::Drm)
-        || env::var("VEXEL_THEME_SYNC").as_deref() == Ok("1");
+    let greeter_cmd = cli
+        .greeter
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let apply_host_theme_sync = greeter_cmd.is_none()
+        && (matches!(backend, BackendChoice::Drm)
+            || env::var("VEXEL_THEME_SYNC").as_deref() == Ok("1"));
     let session_backend_name = if matches!(backend, BackendChoice::Drm) {
         "drm"
     } else {
@@ -209,8 +219,9 @@ fn main() {
         themes_dir,
         theme,
         socket_name.clone(),
-        !cli.no_shell,
+        !cli.no_shell && greeter_cmd.is_none(),
         apply_host_theme_sync,
+        greeter_cmd,
     );
 
     loop_handle
@@ -247,6 +258,7 @@ fn main() {
         wayland_display = %socket_name,
         theme = %state.theme.meta.name,
         scale = state.theme.typography.ui_scale,
+        greeter = state.is_greeter_mode(),
         "starting vexel-wm"
     );
 

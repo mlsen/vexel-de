@@ -53,7 +53,7 @@ pub fn process_input_event<I: InputBackend>(state: &mut VexelState, event: Input
         }
         InputEvent::GestureSwipeBegin { event, .. } => {
             let fingers = event.fingers();
-            if fingers == 3 && !state.is_screen_locked() {
+            if fingers == 3 && !state.is_screen_locked() && !state.is_greeter_mode() {
                 state.swipe_gesture = Some((fingers, 0.0, 0.0));
             } else if let Some(pointer) = state.seat.get_pointer() {
                 pointer.gesture_swipe_begin(
@@ -83,7 +83,11 @@ pub fn process_input_event<I: InputBackend>(state: &mut VexelState, event: Input
         }
         InputEvent::GestureSwipeEnd { event, .. } => {
             if let Some((fingers, dx, dy)) = state.swipe_gesture.take() {
-                if !event.cancelled() && !state.is_screen_locked() && fingers == 3 {
+                if !event.cancelled()
+                    && !state.is_screen_locked()
+                    && !state.is_greeter_mode()
+                    && fingers == 3
+                {
                     if dx.abs() >= 60.0 && dx.abs() > dy.abs() * 1.4 {
                         // 3-finger horizontal swipe switches virtual desktops
                         state.switch_desktop_delta(if dx > 0.0 { -1 } else { 1 });
@@ -289,7 +293,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
         let raw_sym = handle.modified_sym().raw();
         if key_state == KeyState::Pressed && raw_sym == keysyms::KEY_Terminate_Server {
             info!("Terminate_Server (Ctrl+Alt+Backspace) pressed — exiting compositor");
-            state.loop_signal.stop();
+            state.request_exit();
             return FilterResult::Intercept(());
         }
         if key_state == KeyState::Pressed
@@ -301,7 +305,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
             return FilterResult::Intercept(());
         }
 
-        if !state.is_screen_locked() {
+        if !state.is_screen_locked() && !state.is_greeter_mode() {
             let sym = raw_sym;
             let is_super_key = sym == keysyms::KEY_Super_L || sym == keysyms::KEY_Super_R;
 

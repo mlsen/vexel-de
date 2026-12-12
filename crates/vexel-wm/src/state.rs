@@ -23,7 +23,7 @@ use smithay::{
     },
     output::Output,
     reexports::{
-        calloop::{LoopHandle, LoopSignal},
+        calloop::{channel as calloop_channel, LoopHandle, LoopSignal},
         input::{AccelProfile, ClickMethod, Device as LibinputDevice, ScrollMethod},
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
@@ -63,7 +63,7 @@ use smithay::{
         viewporter::ViewporterState,
     },
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use vexel_protocol::{
     ColorSchemePreference, DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse,
     KeyboardLayoutInfo, LocaleStateInfo, NightLightInfo, PointerConfig, SnapZone, SystemStats,
@@ -299,6 +299,12 @@ pub struct VexelState {
     pub auto_spawn_shell: bool,
     /// When true (DRM/KMS session or VEXEL_THEME_SYNC=1), theme changes also sync GTK/Qt/Portal.
     pub apply_host_theme_sync: bool,
+    /// Optional `--greeter <CMD>` kiosk mode command (used by `greetd` for `vexel-greeter`).
+    pub greeter_cmd: Option<String>,
+    /// PID of the spawned greeter child process (terminated on Drop if still alive).
+    pub greeter_pid: Option<u32>,
+    /// Set by `request_exit()` to terminate the backend main loop cleanly.
+    pub should_exit: bool,
 
     pub text_engine: TextEngine,
     pub title_cache: HashMap<WindowKey, TitlebarTextCache>,
@@ -370,6 +376,7 @@ impl VexelState {
         socket_name: String,
         auto_spawn_shell: bool,
         apply_host_theme_sync: bool,
+        greeter_cmd: Option<String>,
     ) -> Self {
         let dh = display.handle();
 
@@ -565,6 +572,9 @@ impl VexelState {
             socket_name,
             auto_spawn_shell,
             apply_host_theme_sync,
+            greeter_cmd,
+            greeter_pid: None,
+            should_exit: false,
             text_engine: TextEngine::new(),
             title_cache: HashMap::new(),
             chrome_cache: HashMap::new(),
@@ -600,6 +610,15 @@ impl VexelState {
             shell_notify_tx,
             theme_sync_tx,
         }
+    }
+
+    pub fn is_greeter_mode(&self) -> bool {
+        self.greeter_cmd.is_some()
+    }
+
+    pub fn request_exit(&mut self) {
+        self.should_exit = true;
+        self.loop_signal.stop();
     }
 
     pub fn mark_dirty(&mut self) {
@@ -1200,7 +1219,7 @@ impl VexelState {
                 }
             } else {
                 info!("laptop lid closed (single display) — locking session and blanking display");
-                if !self.is_screen_locked() {
+                if !self.is_screen_locked() && !self.is_greeter_mode() {
                     self.spawn_command("vexel-lock");
                 }
                 self.dpms_off = true;
@@ -2335,6 +2354,10 @@ impl VexelState {
     }
 
     pub fn spawn_shell_if_enabled(&mut self) {
+        if let Some(cmd_line) = self.greeter_cmd.clone() {
+            self.spawn_greeter_process(&cmd_line);
+            return;
+        }
         if self.apply_host_theme_sync {
             self.bootstrap_session_daemons();
         }
@@ -2345,6 +2368,58 @@ impl VexelState {
         }
         if let Err(err) = self.spawn_shell_process(None) {
             info!(error = %err, "vexel-shell binary not found — run `cargo build` to enable auto-spawned taskbar");
+        }
+    }
+
+    fn spawn_greeter_process(&mut self, cmd_line: &str) {
+        let Some((program, args)) = crate::autostart::parse_desktop_exec(cmd_line) else {
+            error!(command = %cmd_line, "invalid --greeter command line — exiting compositor");
+            self.request_exit();
+            return;
+        };
+
+        let bin = if program.starts_with("vexel-") && !program.contains('/') {
+            self.resolve_first_party_bin(&program)
+        } else {
+            PathBuf::from(&program)
+        };
+
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args);
+        cmd.env("XDG_CURRENT_DESKTOP", "VEXEL");
+        cmd.env("XDG_SESSION_TYPE", "wayland");
+        self.apply_session_env(&mut cmd);
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let pid = child.id();
+                self.greeter_pid = Some(pid);
+                info!(bin = %bin.display(), pid, "spawned greeter process");
+
+                let (tx, rx) = calloop_channel::channel::<()>();
+                if let Err(err) = self.loop_handle.insert_source(rx, |evt, _, state| {
+                    if matches!(evt, calloop_channel::Event::Msg(()) | calloop_channel::Event::Closed) {
+                        state.greeter_pid = None;
+                        state.request_exit();
+                    }
+                }) {
+                    warn!(error = %err, "failed to register greeter exit channel");
+                }
+
+                let _ = std::thread::Builder::new()
+                    .name("vexel-greeter-wait".into())
+                    .spawn(move || {
+                        match child.wait() {
+                            Ok(status) => info!(pid, status = %status, "greeter process exited — shutting down compositor"),
+                            Err(err) => warn!(pid, error = %err, "failed waiting on greeter process — shutting down compositor"),
+                        }
+                        let _ = tx.send(());
+                    });
+            }
+            Err(err) => {
+                error!(bin = %bin.display(), error = %err, "failed to spawn greeter process — exiting compositor");
+                self.request_exit();
+            }
         }
     }
 
@@ -2861,6 +2936,9 @@ impl VexelState {
     }
 
     pub fn check_idle_lock(&mut self) {
+        if self.is_greeter_mode() {
+            return;
+        }
         if self.has_active_idle_inhibitor() {
             self.last_user_activity = Instant::now();
             return;
@@ -3131,6 +3209,9 @@ impl VexelState {
                 }
             }
             IpcMethod::Spawn { command } => {
+                if self.is_greeter_mode() {
+                    return IpcResponse::err(req.id, -32003, "disabled in greeter mode");
+                }
                 self.spawn_command(&command);
                 IpcResponse::ok(req.id, json!({ "spawned": command }))
             }
@@ -3173,30 +3254,40 @@ impl VexelState {
                     IpcResponse::err(req.id, -32602, "missing text or png_path")
                 }
             }
-            IpcMethod::RestartShell { bin } => match self.restart_shell(bin.as_deref()) {
-                Ok(path) => IpcResponse::ok(req.id, json!({ "restarted": true, "bin": path })),
-                Err(msg) => IpcResponse::err(req.id, -32000, msg),
-            },
-            IpcMethod::SetDevBinDir { dir } => match dir {
-                Some(ref raw) if !raw.trim().is_empty() => {
-                    let p = PathBuf::from(raw.trim());
-                    if !p.is_dir() {
-                        return IpcResponse::err(
-                            req.id,
-                            -32602,
-                            format!("directory does not exist: {}", p.display()),
-                        );
+            IpcMethod::RestartShell { bin } => {
+                if self.is_greeter_mode() {
+                    return IpcResponse::err(req.id, -32003, "disabled in greeter mode");
+                }
+                match self.restart_shell(bin.as_deref()) {
+                    Ok(path) => IpcResponse::ok(req.id, json!({ "restarted": true, "bin": path })),
+                    Err(msg) => IpcResponse::err(req.id, -32000, msg),
+                }
+            }
+            IpcMethod::SetDevBinDir { dir } => {
+                if self.is_greeter_mode() {
+                    return IpcResponse::err(req.id, -32003, "disabled in greeter mode");
+                }
+                match dir {
+                    Some(ref raw) if !raw.trim().is_empty() => {
+                        let p = PathBuf::from(raw.trim());
+                        if !p.is_dir() {
+                            return IpcResponse::err(
+                                req.id,
+                                -32602,
+                                format!("directory does not exist: {}", p.display()),
+                            );
+                        }
+                        self.dev_bin_dir = Some(p.clone());
+                        info!(dir = %p.display(), "updated VEXEL dev binary override directory");
+                        IpcResponse::ok(req.id, json!({ "dev_bin_dir": p.display().to_string() }))
                     }
-                    self.dev_bin_dir = Some(p.clone());
-                    info!(dir = %p.display(), "updated VEXEL dev binary override directory");
-                    IpcResponse::ok(req.id, json!({ "dev_bin_dir": p.display().to_string() }))
+                    _ => {
+                        self.dev_bin_dir = None;
+                        info!("cleared VEXEL dev binary override directory");
+                        IpcResponse::ok(req.id, json!({ "dev_bin_dir": null }))
+                    }
                 }
-                _ => {
-                    self.dev_bin_dir = None;
-                    info!("cleared VEXEL dev binary override directory");
-                    IpcResponse::ok(req.id, json!({ "dev_bin_dir": null }))
-                }
-            },
+            }
             IpcMethod::Reload => match self.reload_config_and_theme() {
                 Ok(()) => IpcResponse::ok(
                     req.id,
@@ -3458,6 +3549,11 @@ impl VexelState {
 
 impl Drop for VexelState {
     fn drop(&mut self) {
+        if let Some(pid) = self.greeter_pid.take() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
         for slot in [&mut self.shell_child, &mut self.xwayland_child, &mut self.polkit_child] {
             if let Some(mut child) = slot.take() {
                 let _ = child.kill();
@@ -3559,6 +3655,7 @@ mod tests {
             "wayland-vexel-test".into(),
             false,
             false,
+            None,
         );
 
         let output = Output::new(
@@ -3790,5 +3887,40 @@ mod tests {
             |_, mods, handle| FilterResult::Intercept((mods.logo, handle.modified_sym().raw())),
         );
         assert_eq!(space_sym, Some((true, keysyms::KEY_space)));
+    }
+
+    #[test]
+    fn greeter_mode_blocks_spawn_and_requests_clean_exit() {
+        let (mut event_loop, mut display, mut state) = make_test_state();
+        state.greeter_cmd = Some("true".into());
+        assert!(state.is_greeter_mode());
+        assert!(!state.should_exit);
+
+        let spawn_resp = state.handle_ipc_request(IpcRequest::new(
+            1,
+            IpcMethod::Spawn {
+                command: "vexel-term".into(),
+            },
+        ));
+        assert!(spawn_resp.error.is_some());
+
+        let restart_resp = state.handle_ipc_request(IpcRequest::new(
+            2,
+            IpcMethod::RestartShell { bin: None },
+        ));
+        assert!(restart_resp.error.is_some());
+
+        let kb_resp = state.handle_ipc_request(IpcRequest::new(3, IpcMethod::GetKeyboardLayout));
+        assert!(kb_resp.result.is_some());
+
+        state.spawn_shell_if_enabled();
+        for _ in 0..50 {
+            let _ = event_loop.dispatch(Some(Duration::from_millis(10)), &mut state);
+            if state.should_exit {
+                break;
+            }
+        }
+        assert!(state.should_exit, "compositor should exit promptly once greeter command terminates");
+        let _ = &mut display;
     }
 }

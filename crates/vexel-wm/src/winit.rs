@@ -423,7 +423,7 @@ pub fn run_winit_backend(
     let mut running = true;
     let mut last_rendered_gen: u64 = 0;
     let mut last_frame_sent = std::time::Instant::now() - Duration::from_millis(16);
-    while running {
+    while running && !state.should_exit {
         let mut force_redraw = false;
         let status = winit_evt_loop.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
@@ -440,7 +440,7 @@ pub fn run_winit_backend(
             WinitEvent::CloseRequested => {
                 info!("winit window closed — shutting down vexel-wm");
                 running = false;
-                state.loop_signal.stop();
+                state.request_exit();
             }
             WinitEvent::Focus(false) => {
                 release_all_pressed_keys(state);
@@ -460,6 +460,10 @@ pub fn run_winit_backend(
             let _ = state.display_handle.flush_clients();
             if let Err(err) = event_loop.dispatch(Some(Duration::ZERO), state) {
                 error!(error = %err, "calloop dispatch error");
+                running = false;
+                break;
+            }
+            if state.should_exit {
                 running = false;
                 break;
             }

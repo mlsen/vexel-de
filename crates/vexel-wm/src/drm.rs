@@ -738,7 +738,7 @@ pub fn run_drm_backend(
         "vexel-wm DRM/KMS backend running"
     );
 
-    loop {
+    while !state.should_exit {
         // Drain pending Wayland, libinput, DRM VBlank & IPC events BEFORE rendering (0ms extra latency!)
         // Stop early as soon as a pass produces no new damage or VBlank completions to avoid
         // spinning 8x epoll_wait/flush_clients on every 1000Hz mouse packet.
@@ -750,6 +750,9 @@ pub fn run_drm_backend(
                 return Ok(());
             }
             let _ = state.display_handle.flush_clients();
+            if state.should_exit {
+                return Ok(());
+            }
             if state.damage_generation == gen_before && (pass > 0 || vblank_done.borrow().is_empty()) {
                 break;
             }
@@ -1393,6 +1396,9 @@ pub fn run_drm_backend(
             break;
         }
         let _ = state.display_handle.flush_clients();
+        if state.should_exit {
+            break;
+        }
     }
 
     Ok(())
