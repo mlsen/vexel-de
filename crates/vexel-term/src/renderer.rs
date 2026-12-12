@@ -677,6 +677,15 @@ impl TermRenderer {
 
             let cursor_vis = p_grid.cursor_visible && p_grid.scroll_offset == 0;
             let pane_search = if is_active_pane { search.as_ref() } else { None };
+            let effective_cursor_style = match p_grid.cursor_shape_override {
+                Some(1 | 2) => CursorStyle::Block,
+                Some(3 | 4) => CursorStyle::Underline,
+                Some(5 | 6) => CursorStyle::Beam,
+                _ => term_cfg.cursor_style,
+            };
+
+            // Pre-index search matches for visible rows (O(matches) once instead of O(rows*cols*matches))
+            let mut row_matches: Vec<(usize, usize, bool)> = Vec::new();
 
             for row in 0..p_grid.rows {
                 let Some(line) = p_grid.visible_row(row) else {
@@ -687,6 +696,14 @@ impl TermRenderer {
                     break;
                 }
                 let abs_line = p_grid.abs_line_for_visible_row(row);
+                row_matches.clear();
+                if let Some(so) = pane_search {
+                    for (mi, m) in so.matches.iter().enumerate() {
+                        if m.abs_line == abs_line {
+                            row_matches.push((m.col_start, m.col_end, mi == so.active_idx));
+                        }
+                    }
+                }
 
                 for (col, &cell) in line.iter().enumerate().take(p_grid.cols) {
                     let cell_x = ox + (col as i32) * cw;
@@ -698,12 +715,10 @@ impl TermRenderer {
                     let is_sel = p_grid.is_selected(row, col);
 
                     let mut match_kind: u8 = 0; // 1 = match, 2 = active match
-                    if let Some(so) = pane_search {
-                        for (mi, m) in so.matches.iter().enumerate() {
-                            if m.abs_line == abs_line && col >= m.col_start && col < m.col_end {
-                                match_kind = if mi == so.active_idx { 2 } else { 1 };
-                                break;
-                            }
+                    for &(c0, c1, is_act) in &row_matches {
+                        if col >= c0 && col < c1 {
+                            match_kind = if is_act { 2 } else { 1 };
+                            break;
                         }
                     }
 
@@ -724,7 +739,7 @@ impl TermRenderer {
                     // Cell background fill (skip default bg unless inverted/selected/match/cursor!)
                     let is_block_cursor = is_cursor
                         && pane_focused
-                        && term_cfg.cursor_style == CursorStyle::Block;
+                        && effective_cursor_style == CursorStyle::Block;
                     if is_block_cursor {
                         canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.cursor);
                         fg_col = palette.bg.with_alpha(255);
@@ -780,7 +795,7 @@ impl TermRenderer {
                     // Non-block focused cursor (Beam / Underline) and unfocused cursor indicator
                     if is_cursor && pane_focused {
                         let t = (2.0 * s).round().max(2.0) as i32;
-                        match term_cfg.cursor_style {
+                        match effective_cursor_style {
                             CursorStyle::Block => {}
                             CursorStyle::Beam => {
                                 canvas.fill_rect_fast(cell_x, cell_y, t, ch, palette.cursor);
@@ -922,8 +937,12 @@ impl TermRenderer {
             let pad = 5.0 * s;
             let menu_w = 186.0 * s;
             let menu_h = pad * 2.0 + item_h * items.len() as f32;
-            let mx = ((menu.x as f32) * s).clamp(6.0 * s, (w as f32 - menu_w - 6.0 * s).max(6.0 * s));
-            let my = ((menu.y as f32) * s).clamp(tab_h as f32 + 4.0 * s, (h as f32 - menu_h - 6.0 * s).max(tab_h as f32 + 4.0 * s));
+            let mx = ((menu.x as f32) * self.render_scale)
+                .clamp(6.0 * s, (w as f32 - menu_w - 6.0 * s).max(6.0 * s));
+            let my = ((menu.y as f32) * self.render_scale).clamp(
+                tab_h as f32 + 4.0 * s,
+                (h as f32 - menu_h - 6.0 * s).max(tab_h as f32 + 4.0 * s),
+            );
             let mr = UiRect::new(mx, my, menu_w, menu_h);
             self.menu_rect = Some(mr);
 

@@ -1047,16 +1047,49 @@ impl TermApp {
     fn paste_clipboard(&mut self, conn: &Connection) {
         let mut pasted: Option<String> = None;
 
-        if let Some(ref dd) = self.data_device {
+        // Avoid self-paste deadlock: if this terminal owns the active Wayland clipboard source,
+        // serve our own buffer directly instead of blocking on a pipe our own main thread would write!
+        if self.clipboard_source.is_some() && !self.clipboard_text.is_empty() {
+            pasted = Some(self.clipboard_text.clone());
+        } else if let Some(ref dd) = self.data_device {
             if let Some(offer) = dd.data().selection_offer() {
                 if let Ok(mut pipe) = offer.receive("text/plain;charset=utf-8".into())
                     .or_else(|_| offer.receive("UTF8_STRING".into()))
                     .or_else(|_| offer.receive("text/plain".into()))
                 {
                     let _ = conn.flush();
-                    let mut buf = String::new();
-                    if pipe.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
-                        pasted = Some(buf);
+                    // Bounded 250ms non-blocking poll so a stalled external client never freezes the terminal
+                    use std::os::fd::AsRawFd;
+                    let fd = pipe.as_raw_fd();
+                    unsafe {
+                        let flags = libc::fcntl(fd, libc::F_GETFL);
+                        if flags >= 0 {
+                            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                        }
+                    }
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let deadline = Instant::now() + Duration::from_millis(250);
+                    while Instant::now() < deadline && raw.len() < 4 * 1024 * 1024 {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        let mut pfd = libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(250) as i32) };
+                        if rc <= 0 {
+                            break;
+                        }
+                        match pipe.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    if !raw.is_empty() {
+                        pasted = Some(String::from_utf8_lossy(&raw).into_owned());
                     }
                 }
             }
@@ -1069,9 +1102,11 @@ impl TermApp {
         if let Some(txt) = pasted {
             if let Some(pane) = self.active_pane_mut() {
                 if pane.grid.bracketed_paste {
-                    let mut framed = Vec::with_capacity(txt.len() + 16);
+                    // Strip embedded bracketed-paste end sequences to prevent escape injection
+                    let sanitized = txt.replace("\x1b[201~", "");
+                    let mut framed = Vec::with_capacity(sanitized.len() + 16);
                     framed.extend_from_slice(b"\x1b[200~");
-                    framed.extend_from_slice(txt.as_bytes());
+                    framed.extend_from_slice(sanitized.as_bytes());
                     framed.extend_from_slice(b"\x1b[201~");
                     pane.send_bytes(&framed);
                 } else {
@@ -1968,6 +2003,15 @@ impl PointerHandler for TermApp {
                                 pane.grid.cols,
                                 pane.grid.rows,
                             ) {
+                                // Forward mouse clicks to TUI apps (tmux, neovim, btop, lazygit) unless Shift is held
+                                if !self.modifiers.shift && pane.grid.mouse_mode != 0 {
+                                    let mods_bits = (if self.modifiers.alt { 8 } else { 0 })
+                                        | (if self.modifiers.ctrl { 16 } else { 0 });
+                                    if let Some(seq) = pane.grid.encode_mouse_event(0, pos.col, pos.row, true, mods_bits) {
+                                        pane.send_bytes(&seq);
+                                        continue;
+                                    }
+                                }
                                 // Ctrl+Click opens clickable URLs directly in the default browser
                                 if self.modifiers.ctrl {
                                     if let Some(url) = pane.grid.extract_url_at(pos.row, pos.col) {
@@ -2038,6 +2082,28 @@ impl PointerHandler for TermApp {
                     }
                     if self.dragging_divider.take().is_some() {
                         self.dirty = true;
+                    }
+                    if !self.modifiers.shift {
+                        let px = self.pointer_pos.0;
+                        let py = self.pointer_pos.1;
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            let pane_id = tab.active_pane;
+                            if let Some(pane) = tab.pane_mut(pane_id) {
+                                if pane.grid.mouse_mode != 0 {
+                                    if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
+                                        pane_id,
+                                        px,
+                                        py,
+                                        pane.grid.cols,
+                                        pane.grid.rows,
+                                    ) {
+                                        if let Some(seq) = pane.grid.encode_mouse_event(0, pos.col, pos.row, false, 0) {
+                                            pane.send_bytes(&seq);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     if self.selecting {
                         self.selecting = false;
@@ -2125,17 +2191,41 @@ impl PointerHandler for TermApp {
                         0
                     };
                     if delta != 0 {
-                        let hovered_pane = self.renderer.hit_test_pane(self.pointer_pos.0, self.pointer_pos.1);
-                        let target = if let Some(pid) = hovered_pane {
-                            self.tabs
-                                .get_mut(self.active_tab)
-                                .and_then(|t| t.pane_mut(pid))
-                        } else {
-                            self.active_pane_mut()
-                        };
-                        if let Some(pane) = target {
-                            pane.grid.scroll_view(delta as isize);
-                            self.dirty = true;
+                        let shift_held = self.modifiers.shift;
+                        let px = self.pointer_pos.0;
+                        let py = self.pointer_pos.1;
+                        let hovered_pane = self.renderer.hit_test_pane(px, py);
+                        let pid = hovered_pane.unwrap_or_else(|| {
+                            self.tabs.get(self.active_tab).map(|t| t.active_pane).unwrap_or(0)
+                        });
+                        let active_tab = self.active_tab;
+                        if let Some(pane) = self.tabs.get_mut(active_tab).and_then(|t| t.pane_mut(pid)) {
+                            if !shift_held && pane.grid.mouse_mode != 0 {
+                                // Wheel Up = button 64, Wheel Down = button 65
+                                let btn = if delta > 0 { 64u8 } else { 65u8 };
+                                let pos = self
+                                    .renderer
+                                    .pixel_to_cell_in_pane(pid, px, py, pane.grid.cols, pane.grid.rows)
+                                    .unwrap_or(GridPos { row: 0, col: 0 });
+                                if let Some(seq) = pane.grid.encode_mouse_event(btn, pos.col, pos.row, true, 0) {
+                                    pane.send_bytes(&seq);
+                                }
+                            } else if pane.grid.is_alt_screen() && pane.grid.alt_scroll {
+                                // Alternate screen wheel-to-arrows (less, man, git log)
+                                let seq: &[u8] = if delta > 0 {
+                                    if pane.grid.app_cursor_keys { b"\x1bOA" } else { b"\x1b[A" }
+                                } else if pane.grid.app_cursor_keys {
+                                    b"\x1bOB"
+                                } else {
+                                    b"\x1b[B"
+                                };
+                                for _ in 0..delta.unsigned_abs().min(6) {
+                                    pane.send_bytes(seq);
+                                }
+                            } else {
+                                pane.grid.scroll_view(delta as isize);
+                                self.dirty = true;
+                            }
                         }
                     }
                 }

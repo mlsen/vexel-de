@@ -92,6 +92,18 @@ pub struct TerminalGrid {
     pub app_cursor_keys: bool,
     pub bracketed_paste: bool,
     pub auto_wrap: bool,
+    /// Active terminal mouse reporting mode (0=off, 1000=normal, 1002=drag, 1003=any-motion)
+    pub mouse_mode: u16,
+    /// SGR extended mouse coordinates (`?1006h`)
+    pub mouse_sgr: bool,
+    /// Translate mouse wheel to Up/Down arrows on alternate screen (`?1007h`, default on)
+    pub alt_scroll: bool,
+    /// Synchronized Output (`?2026h`/`?2026l`)
+    pub synchronized_output: bool,
+    /// Focus in/out reporting (`?1004h`)
+    pub focus_reporting: bool,
+    /// Optional DECSCUSR cursor style override (`CSI Ps SP q`: 1/2=Block, 3/4=Underline, 5/6=Beam)
+    pub cursor_shape_override: Option<u8>,
     pub bell_count: u64,
     pub outgoing_responses: Vec<Vec<u8>>,
 
@@ -125,6 +137,12 @@ impl TerminalGrid {
             app_cursor_keys: false,
             bracketed_paste: false,
             auto_wrap: true,
+            mouse_mode: 0,
+            mouse_sgr: false,
+            alt_scroll: true,
+            synchronized_output: false,
+            focus_reporting: false,
+            cursor_shape_override: None,
             bell_count: 0,
             outgoing_responses: Vec::new(),
             selection: None,
@@ -372,17 +390,62 @@ impl TerminalGrid {
         None
     }
 
+    /// Encodes a mouse press/release/wheel/motion event for apps requesting DECSET ?1000/?1002/?1003/?1006.
+    pub fn encode_mouse_event(
+        &self,
+        button_code: u8,
+        col: usize,
+        row: usize,
+        press: bool,
+        mods_bits: u8,
+    ) -> Option<Vec<u8>> {
+        if self.mouse_mode == 0 {
+            return None;
+        }
+        let cb = button_code | mods_bits;
+        let x = col + 1;
+        let y = row + 1;
+        if self.mouse_sgr {
+            let suffix = if press { 'M' } else { 'm' };
+            Some(format!("\x1b[<{cb};{x};{y}{suffix}").into_bytes())
+        } else {
+            let b = if press { cb } else { 3 | mods_bits };
+            let cx = (x.min(223) as u8) + 32;
+            let cy = (y.min(223) as u8) + 32;
+            Some(vec![0x1b, b'[', b'M', b + 32, cx, cy])
+        }
+    }
+
     fn scroll_up_region(&mut self, top: usize, bottom: usize, count: usize) {
         if top > bottom || bottom >= self.rows {
             return;
         }
         let n = count.min(bottom - top + 1);
-        for _ in 0..n {
-            let removed = self.cells.remove(top);
-            if top == 0 && bottom == self.rows - 1 && !self.is_alt_screen() {
-                self.push_scrollback(removed);
+        let blank = self.blank_cell();
+        let save_sb = top == 0 && bottom == self.rows - 1 && !self.is_alt_screen();
+        if save_sb {
+            for _ in 0..n {
+                let mut recycled = if self.scrollback.len() >= self.max_scrollback {
+                    self.scrollback.pop_front()
+                } else {
+                    None
+                };
+                self.cells[top..=bottom].rotate_left(1);
+                let new_row = if let Some(mut r) = recycled.take() {
+                    r.clear();
+                    r.resize(self.cols, blank);
+                    r
+                } else {
+                    vec![blank; self.cols]
+                };
+                let evicted = std::mem::replace(&mut self.cells[bottom], new_row);
+                self.push_scrollback(evicted);
             }
-            self.cells.insert(bottom, vec![self.blank_cell(); self.cols]);
+        } else {
+            self.cells[top..=bottom].rotate_left(n);
+            for row in &mut self.cells[(bottom + 1 - n)..=bottom] {
+                row.fill(blank);
+            }
         }
     }
 
@@ -391,9 +454,10 @@ impl TerminalGrid {
             return;
         }
         let n = count.min(bottom - top + 1);
-        for _ in 0..n {
-            self.cells.remove(bottom);
-            self.cells.insert(top, vec![self.blank_cell(); self.cols]);
+        let blank = self.blank_cell();
+        self.cells[top..=bottom].rotate_right(n);
+        for row in &mut self.cells[top..(top + n)] {
+            row.fill(blank);
         }
     }
 
@@ -644,6 +708,17 @@ impl Perform for TerminalGrid {
                                 self.leave_alt_screen(false);
                             }
                         }
+                        1000 | 1002 | 1003 => {
+                            let mode = sub.first().copied().unwrap_or(0);
+                            if enable {
+                                self.mouse_mode = mode;
+                            } else if self.mouse_mode == mode {
+                                self.mouse_mode = 0;
+                            }
+                        }
+                        1004 => self.focus_reporting = enable,
+                        1006 => self.mouse_sgr = enable,
+                        1007 => self.alt_scroll = enable,
                         1049 => {
                             if enable {
                                 self.enter_alt_screen(true);
@@ -652,6 +727,7 @@ impl Perform for TerminalGrid {
                             }
                         }
                         2004 => self.bracketed_paste = enable,
+                        2026 => self.synchronized_output = enable,
                         _ => {}
                     }
                 }
@@ -847,6 +923,11 @@ impl Perform for TerminalGrid {
             }
             'c' if intermediates.is_empty() => {
                 self.outgoing_responses.push(b"\x1b[?62;c".to_vec());
+            }
+            'q' if intermediates == *b" " => {
+                // DECSCUSR: CSI Ps SP q (0=default, 1/2=block, 3/4=underline, 5/6=beam)
+                let ps = param_or(params, 0, 0) as u8;
+                self.cursor_shape_override = if ps == 0 { None } else { Some(ps) };
             }
             _ => {}
         }
