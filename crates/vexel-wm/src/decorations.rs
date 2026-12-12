@@ -277,7 +277,8 @@ fn load_custom_wallpaper_canvas(path: &str, w: u32, h: u32) -> Option<Canvas> {
     Some(canvas)
 }
 
-/// Renders (and caches) either the configured custom image wallpaper or the procedural theme wallpaper.
+/// Renders (and caches) either the configured custom image wallpaper or the procedural theme wallpaper
+/// at crisp HiDPI physical resolution (scaled up to 2x for sharp 4K/Retina displays).
 pub fn push_wallpaper(
     out: &mut Vec<VexelRenderElement>,
     renderer: &mut GlesRenderer,
@@ -286,8 +287,9 @@ pub fn push_wallpaper(
     logical_size: Size<i32, Logical>,
     scale: Scale<f64>,
 ) {
-    let w = logical_size.w.max(1);
-    let h = logical_size.h.max(1);
+    let buf_scale: i32 = if scale.x > 1.25 { 2 } else { 1 };
+    let w = (logical_size.w.max(1) * buf_scale).min(4096);
+    let h = (logical_size.h.max(1) * buf_scale).min(2304);
     let wp_path_str = state.config.wallpaper.as_deref().unwrap_or("");
     let theme_id_str = state.theme.meta.id.as_str();
     let need_blur = state.theme.effects.blur_radius > 0;
@@ -332,7 +334,7 @@ pub fn push_wallpaper(
                     &state.theme.meta.id,
                     fb_bg,
                     fb_acc,
-                    1.0,
+                    buf_scale as f32,
                 )
             });
             if let Some(canvas) = canvas {
@@ -348,7 +350,7 @@ pub fn push_wallpaper(
                     canvas.as_rgba_bytes(),
                     Fourcc::Xbgr8888,
                     (w, h),
-                    1,
+                    buf_scale,
                     Transform::Normal,
                     Some(vec![Rectangle::from_size((w, h).into())]),
                 );
@@ -365,7 +367,14 @@ pub fn push_wallpaper(
                 None
             };
             if let Some(canvas) = custom_canvas.or_else(|| {
-                render_theme_wallpaper(w as u32, h as u32, &state.theme.meta.id, fb_bg, fb_acc, 1.0)
+                render_theme_wallpaper(
+                    w as u32,
+                    h as u32,
+                    &state.theme.meta.id,
+                    fb_bg,
+                    fb_acc,
+                    buf_scale as f32,
+                )
             }) {
                 if let Some(blurred) = canvas.blur_downsampled(state.theme.effects.blur_radius) {
                     state.blurred_wallpaper_cache.insert(key, blurred);
@@ -383,7 +392,7 @@ pub fn push_wallpaper(
             buf,
             None,
             None,
-            None,
+            Some(logical_size),
             Kind::Unspecified,
         ) {
             out.push(VexelRenderElement::Memory(elem));
@@ -617,6 +626,25 @@ pub fn push_window_chrome(
                     );
                 }
 
+                // Crisp top/side rounded border stroke inside the titlebar canvas when rounded
+                if radius > 0.5 {
+                    let b_col = Color::rgba(
+                        (border_col[0] * 255.0).round() as u8,
+                        (border_col[1] * 255.0).round() as u8,
+                        (border_col[2] * 255.0).round() as u8,
+                        (border_col[3] * 255.0).round() as u8,
+                    );
+                    canvas.stroke_rounded_rect(
+                        0.0,
+                        0.0,
+                        w,
+                        h + radius,
+                        radius,
+                        (bw as f32 * s).max(1.5),
+                        b_col,
+                    );
+                }
+
                 // Crisp bottom divider line
                 canvas.fill_rect_fast(0, (h - s.max(1.0)) as i32, buf_w as i32, s.max(1.0) as i32, divider);
 
@@ -789,12 +817,62 @@ pub fn push_window_chrome(
     // 2. Crisp outer 1px border + 3. Soft multi-layer drop shadow (cached persistent SolidColorBuffers!)
     if let Some(key) = win_key {
         let chrome = state.chrome_cache.entry(key).or_default();
-        push_border_frame(out, &mut chrome.borders, layout.outer, bw, border_col, scale);
+        let top_radius = if snapped {
+            0
+        } else {
+            state.theme.geometry.window_radius as i32
+        };
+        if top_radius > 1 {
+            // Titlebar canvas already strokes the rounded top arch — only draw left/right below the
+            // corner arc and the bottom edge so sharp square border corners never jut out!
+            let trim_top = top_radius.min(layout.titlebar.size.h / 2);
+            let side_y = layout.outer.loc.y + trim_top;
+            let side_h = (layout.outer.size.h - trim_top).max(1);
+            push_solid_cached(
+                out,
+                &mut chrome.borders[1],
+                Rectangle::new(
+                    (layout.outer.loc.x - bw, layout.outer.loc.y + layout.outer.size.h).into(),
+                    (layout.outer.size.w + bw * 2, bw).into(),
+                ),
+                border_col,
+                scale,
+            );
+            push_solid_cached(
+                out,
+                &mut chrome.borders[2],
+                Rectangle::new((layout.outer.loc.x - bw, side_y).into(), (bw, side_h).into()),
+                border_col,
+                scale,
+            );
+            push_solid_cached(
+                out,
+                &mut chrome.borders[3],
+                Rectangle::new(
+                    (layout.outer.loc.x + layout.outer.size.w, side_y).into(),
+                    (bw, side_h).into(),
+                ),
+                border_col,
+                scale,
+            );
+        } else {
+            push_border_frame(out, &mut chrome.borders, layout.outer, bw, border_col, scale);
+        }
         if !snapped {
+            let shadow_outer = if top_radius > 2 {
+                // Slightly recess shadow top below rounded corner arc so no square shadow ears peek above
+                let r_off = (top_radius / 2).min(5);
+                Rectangle::new(
+                    (layout.outer.loc.x, layout.outer.loc.y + r_off).into(),
+                    (layout.outer.size.w, (layout.outer.size.h - r_off).max(1)).into(),
+                )
+            } else {
+                layout.outer
+            };
             push_window_shadow(
                 out,
                 &mut chrome.shadows,
-                layout.outer,
+                shadow_outer,
                 is_focused,
                 is_light,
                 shadow_strength,

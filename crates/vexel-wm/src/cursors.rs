@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use smithay::{
@@ -101,7 +104,7 @@ impl CursorAtlas {
     fn get_or_build(&mut self, shape: CursorShape) -> &CachedCursor {
         self.cache
             .entry(shape)
-            .or_insert_with(|| build_cursor(shape))
+            .or_insert_with(|| load_system_xcursor(shape).unwrap_or_else(|| build_cursor(shape)))
     }
 
     /// Pushes the active cursor (WM override, client surface cursor, or named shape)
@@ -209,6 +212,154 @@ impl CursorAtlas {
             }
         }
     }
+}
+
+fn xcursor_names(shape: CursorShape) -> &'static [&'static str] {
+    match shape {
+        CursorShape::Default => &["left_ptr", "default", "arrow"],
+        CursorShape::Pointer => &["pointer", "hand2", "hand1"],
+        CursorShape::Text => &["xterm", "text", "ibeam"],
+        CursorShape::Grab => &["grab", "openhand", "hand1"],
+        CursorShape::Grabbing => &["grabbing", "closedhand", "dnd-move"],
+        CursorShape::EwResize => &["ew-resize", "sb_h_double_arrow", "size_hor", "col-resize"],
+        CursorShape::NsResize => &["ns-resize", "sb_v_double_arrow", "size_ver", "row-resize"],
+        CursorShape::NwseResize => &["nwse-resize", "size_fdiag", "bd_double_arrow"],
+        CursorShape::NeswResize => &["nesw-resize", "size_bdiag", "fd_double_arrow"],
+        CursorShape::Move => &["move", "fleur", "all-scroll"],
+        CursorShape::Crosshair => &["crosshair", "cross", "tcross"],
+        CursorShape::Wait => &["watch", "wait", "left_ptr_watch"],
+        CursorShape::NotAllowed => &["not-allowed", "crossed_circle", "no-drop"],
+    }
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn parse_xcursor_bytes(bytes: &[u8], preferred_px: u32) -> Option<CachedCursor> {
+    if bytes.len() < 16 || &bytes[0..4] != b"Xcur" {
+        return None;
+    }
+    let header_len = read_u32_le(bytes, 4)? as usize;
+    let ntoc = read_u32_le(bytes, 12)? as usize;
+    const TYPE_IMAGE: u32 = 0xfffd_0002;
+
+    let mut best_pos: Option<(u32, usize)> = None;
+    for i in 0..ntoc.min(512) {
+        let toc_off = header_len + i * 12;
+        let Some(ctype) = read_u32_le(bytes, toc_off) else {
+            break;
+        };
+        if ctype != TYPE_IMAGE {
+            continue;
+        }
+        let subtype = read_u32_le(bytes, toc_off + 4)?;
+        let pos = read_u32_le(bytes, toc_off + 8)? as usize;
+        let diff = subtype.abs_diff(preferred_px);
+        if best_pos.map(|(bd, _)| diff < bd).unwrap_or(true) {
+            best_pos = Some((diff, pos));
+        }
+    }
+
+    let (_, pos) = best_pos?;
+    if pos + 36 > bytes.len() {
+        return None;
+    }
+    let img_hdr = read_u32_le(bytes, pos)? as usize;
+    let nominal = read_u32_le(bytes, pos + 8)?;
+    let w = read_u32_le(bytes, pos + 16)?;
+    let h = read_u32_le(bytes, pos + 20)?;
+    let xhot = read_u32_le(bytes, pos + 24)?;
+    let yhot = read_u32_le(bytes, pos + 28)?;
+    if w == 0 || h == 0 || w > 256 || h > 256 || img_hdr < 36 {
+        return None;
+    }
+    let px_start = pos + img_hdr;
+    let px_len = (w as usize) * (h as usize) * 4;
+    let src = bytes.get(px_start..px_start + px_len)?;
+
+    // XCursor pixels are premultiplied ARGB8888 (little-endian BGRA) -> swap B & R for Abgr8888 (RGBA)
+    let mut rgba = vec![0u8; px_len];
+    for (s, d) in src.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+
+    let buf_scale = ((nominal.max(w.max(h)) as f64 / 24.0).round() as i32).clamp(1, 3);
+    let buffer = MemoryRenderBuffer::from_slice(
+        &rgba,
+        Fourcc::Abgr8888,
+        (w as i32, h as i32),
+        buf_scale,
+        Transform::Normal,
+        None,
+    );
+    Some(CachedCursor {
+        buffer,
+        hotspot: Point::from((xhot as f64 / buf_scale as f64, yhot as f64 / buf_scale as f64)),
+    })
+}
+
+fn load_system_xcursor(shape: CursorShape) -> Option<CachedCursor> {
+    let target_px: u32 = env::var("XCURSOR_SIZE")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|s| (s * 2).clamp(24, 96))
+        .unwrap_or(48);
+
+    let mut themes: Vec<String> = Vec::new();
+    if let Ok(t) = env::var("XCURSOR_THEME") {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            themes.push(trimmed.to_string());
+        }
+    }
+    for fallback in [
+        "Bibata-Modern-Classic",
+        "Adwaita",
+        "Breeze",
+        "breeze_cursors",
+        "default",
+    ] {
+        if !themes.iter().any(|x| x.eq_ignore_ascii_case(fallback)) {
+            themes.push(fallback.to_string());
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = env::var("HOME") {
+        roots.push(PathBuf::from(&home).join(".icons"));
+        roots.push(PathBuf::from(&home).join(".local/share/icons"));
+    }
+    if let Ok(xdg_dirs) = env::var("XDG_DATA_DIRS") {
+        for part in xdg_dirs.split(':').filter(|s| !s.trim().is_empty()) {
+            roots.push(PathBuf::from(part).join("icons"));
+        }
+    }
+    roots.push(PathBuf::from("/run/current-system/sw/share/icons"));
+    roots.push(PathBuf::from("/usr/share/icons"));
+
+    let names = xcursor_names(shape);
+    for theme in &themes {
+        for root in &roots {
+            let cur_dir = root.join(theme).join("cursors");
+            if !Path::new(&cur_dir).is_dir() {
+                continue;
+            }
+            for &name in names {
+                let p = cur_dir.join(name);
+                if let Ok(bytes) = fs::read(&p) {
+                    if let Some(cur) = parse_xcursor_bytes(&bytes, target_px) {
+                        return Some(cur);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn build_cursor(shape: CursorShape) -> CachedCursor {

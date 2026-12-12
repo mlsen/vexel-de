@@ -2,14 +2,16 @@ use std::time::{Duration, Instant};
 
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+        GestureEndEvent, GestureSwipeUpdateEvent as InputSwipeUpdateEvent, InputBackend,
+        InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        PointerMotionEvent, Switch, SwitchState, SwitchToggleEvent,
     },
     input::{
         keyboard::{keysyms, FilterResult, ModifiersState},
         pointer::{
             AxisFrame, ButtonEvent, CursorIcon, Focus, GrabStartData as PointerGrabStartData,
-            MotionEvent,
+            MotionEvent, RelativeMotionEvent,
         },
     },
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
@@ -27,14 +29,57 @@ const BTN_RIGHT: u32 = 0x111;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(350);
 
 pub fn process_input_event<I: InputBackend>(state: &mut VexelState, event: InputEvent<I>) {
-    state.mark_dirty();
     state.touch_activity();
     match event {
-        InputEvent::Keyboard { event, .. } => handle_keyboard::<I>(state, event),
+        InputEvent::Keyboard { event, .. } => {
+            state.mark_dirty();
+            handle_keyboard::<I>(state, event);
+        }
         InputEvent::PointerMotion { event, .. } => handle_pointer_motion::<I>(state, event),
-        InputEvent::PointerMotionAbsolute { event, .. } => handle_pointer_motion_abs::<I>(state, event),
-        InputEvent::PointerButton { event, .. } => handle_pointer_button::<I>(state, event),
-        InputEvent::PointerAxis { event, .. } => handle_pointer_axis::<I>(state, event),
+        InputEvent::PointerMotionAbsolute { event, .. } => {
+            handle_pointer_motion_abs::<I>(state, event)
+        }
+        InputEvent::PointerButton { event, .. } => {
+            state.mark_dirty();
+            handle_pointer_button::<I>(state, event);
+        }
+        InputEvent::PointerAxis { event, .. } => {
+            state.mark_dirty();
+            handle_pointer_axis::<I>(state, event);
+        }
+        InputEvent::GestureSwipeBegin { event, .. } => {
+            state.swipe_gesture = Some((event.fingers(), 0.0, 0.0));
+        }
+        InputEvent::GestureSwipeUpdate { event, .. } => {
+            if let Some((_, ref mut dx, ref mut dy)) = state.swipe_gesture {
+                let d = event.delta();
+                *dx += d.x;
+                *dy += d.y;
+            }
+        }
+        InputEvent::GestureSwipeEnd { event, .. } => {
+            if let Some((fingers, dx, dy)) = state.swipe_gesture.take() {
+                if !event.cancelled() && !state.is_screen_locked() && fingers == 3 {
+                    if dx.abs() >= 60.0 && dx.abs() > dy.abs() * 1.4 {
+                        // 3-finger horizontal swipe switches virtual desktops
+                        state.switch_desktop_delta(if dx > 0.0 { -1 } else { 1 });
+                    } else if dy <= -60.0 && dy.abs() > dx.abs() * 1.4 {
+                        // 3-finger swipe up toggles Quick Launcher
+                        state.notify_shell("toggle_launcher");
+                    }
+                }
+            }
+        }
+        InputEvent::SwitchToggle { event, .. } => {
+            if event.switch() == Some(Switch::Lid)
+                && event.state() == SwitchState::On
+                && state.outputs.len() <= 1
+                && !state.is_screen_locked()
+            {
+                info!("laptop lid closed — launching vexel-lock");
+                state.spawn_command("vexel-lock");
+            }
+        }
         _ => {}
     }
 }
@@ -191,6 +236,22 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
                     }
                     keysyms::KEY_XF86AudioMute => {
                         osd_cmd = Some("osd vol_mute");
+                        return FilterResult::Intercept(());
+                    }
+                    keysyms::KEY_XF86AudioMicMute => {
+                        osd_cmd = Some("osd mic_mute");
+                        return FilterResult::Intercept(());
+                    }
+                    keysyms::KEY_XF86AudioPlay | keysyms::KEY_XF86AudioPause => {
+                        osd_cmd = Some("osd media_play_pause");
+                        return FilterResult::Intercept(());
+                    }
+                    keysyms::KEY_XF86AudioNext => {
+                        osd_cmd = Some("osd media_next");
+                        return FilterResult::Intercept(());
+                    }
+                    keysyms::KEY_XF86AudioPrev => {
+                        osd_cmd = Some("osd media_prev");
                         return FilterResult::Intercept(());
                     }
                     keysyms::KEY_XF86MonBrightnessUp => {
@@ -490,9 +551,22 @@ fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::Poin
         return;
     }
 
-    let raw_pos = state.pointer_location + event.delta();
+    let prev_out = state.output_at(state.pointer_location).map(|o| o.name());
+    let delta = event.delta();
+    let delta_unaccel = event.delta_unaccel();
+    let raw_pos = state.pointer_location + delta;
     let pos = state.clamp_pointer_to_outputs(state.pointer_location, raw_pos);
     state.pointer_location = pos;
+    let cur_out = state.output_at(pos).map(|o| o.name());
+
+    if let Some(ref name) = cur_out {
+        state.mark_output_dirty(name);
+    }
+    if prev_out != cur_out {
+        if let Some(ref name) = prev_out {
+            state.mark_output_dirty(name);
+        }
+    }
 
     let serial = SERIAL_COUNTER.next_serial();
     update_pointer_hover(state, pos, serial);
@@ -501,11 +575,20 @@ fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::Poin
     if let Some(pointer) = state.seat.get_pointer() {
         pointer.motion(
             state,
-            under,
+            under.clone(),
             &MotionEvent {
                 location: pos,
                 serial,
                 time: event.time_msec(),
+            },
+        );
+        pointer.relative_motion(
+            state,
+            under,
+            &RelativeMotionEvent {
+                delta,
+                delta_unaccel,
+                utime: event.time(),
             },
         );
         pointer.frame(state);
@@ -528,8 +611,19 @@ fn handle_pointer_motion_abs<I: InputBackend>(
         return;
     }
 
+    let prev_out = state.output_at(state.pointer_location).map(|o| o.name());
     let pos = event.position_transformed(smithay::utils::Size::from((total_w, total_h)));
     state.pointer_location = pos;
+    let cur_out = state.output_at(pos).map(|o| o.name());
+
+    if let Some(ref name) = cur_out {
+        state.mark_output_dirty(name);
+    }
+    if prev_out != cur_out {
+        if let Some(ref name) = prev_out {
+            state.mark_output_dirty(name);
+        }
+    }
 
     let serial = SERIAL_COUNTER.next_serial();
     update_pointer_hover(state, pos, serial);

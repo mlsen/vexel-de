@@ -72,6 +72,7 @@ struct DrmOutputSurface {
     last_frame_sent_gen: u64,
     last_frame_sent: Instant,
     last_mode_poll: Instant,
+    last_vrr_active: bool,
     waiting_vblank: bool,
     last_queue: Instant,
 }
@@ -108,7 +109,17 @@ fn apply_crtc_vrr(drm: &DrmDevice, crtc: crtc::Handle, enable: bool) {
 }
 
 fn send_output_frames(state: &VexelState, output: &Output, elapsed: Duration) {
+    let out_geo = state.space.output_geometry(output);
+    let multi = state.outputs.len() > 1;
     state.space.elements().for_each(|window| {
+        if multi {
+            if let (Some(og), Some(wloc)) = (out_geo, state.space.element_location(window)) {
+                let wgeo = Rectangle::new(wloc, window.geometry().size);
+                if !og.overlaps(wgeo) {
+                    return;
+                }
+            }
+        }
         window.send_frame(
             output,
             elapsed,
@@ -424,7 +435,7 @@ pub fn run_drm_backend(
         Ok(udev_backend) => {
             let hp_cb = hotplug_pending.clone();
             if let Err(err) = loop_handle.insert_source(udev_backend, move |event, _, _| {
-                if matches!(event, UdevEvent::Changed { .. }) {
+                if matches!(event, UdevEvent::Changed { .. } | UdevEvent::Added { .. }) {
                     hp_cb.set(true);
                 }
             }) {
@@ -583,6 +594,7 @@ pub fn run_drm_backend(
             last_frame_sent_gen: 0,
             last_frame_sent: Instant::now(),
             last_mode_poll: Instant::now(),
+            last_vrr_active: false,
             waiting_vblank: false,
             last_queue: Instant::now(),
         });
@@ -712,15 +724,19 @@ pub fn run_drm_backend(
             }
         }
 
-        // Apply Variable Refresh Rate (VRR_ENABLED) when mode or OnDemand condition changed
-        let want_vrr = state.desired_vrr_enabled();
-        if state.vrr_dirty || want_vrr != state.last_vrr_active {
-            state.vrr_dirty = false;
-            state.last_vrr_active = want_vrr;
-            for s in &surfaces {
+        // Apply Variable Refresh Rate (VRR_ENABLED) per-output when mode or fullscreen state changed
+        let vrr_forced = state.vrr_dirty;
+        state.vrr_dirty = false;
+        let mut any_vrr = false;
+        for s in &mut surfaces {
+            let want_vrr = state.desired_vrr_for_output(&s.output.name());
+            any_vrr |= want_vrr;
+            if vrr_forced || want_vrr != s.last_vrr_active {
+                s.last_vrr_active = want_vrr;
                 apply_crtc_vrr(&drm, s.crtc, want_vrr);
             }
         }
+        state.last_vrr_active = any_vrr;
 
         // Dynamic DRM connector hotplug (bare-metal monitor plug/unplug + virtual GPU live resize).
         // Driven by udev DRM hotplug events; falls back to a gentle 2s check only on virtual GPUs if udev is unavailable.
@@ -936,6 +952,7 @@ pub fn run_drm_backend(
                         last_frame_sent_gen: 0,
                         last_frame_sent: Instant::now(),
                         last_mode_poll: Instant::now(),
+                        last_vrr_active: false,
                         waiting_vblank: false,
                         last_queue: Instant::now(),
                     });
@@ -1011,28 +1028,29 @@ pub fn run_drm_backend(
             }
 
             let out_name = s.output.name();
+            let out_gen = state.output_damage_generation(&out_name);
             let has_screencopy = state
                 .pending_screencopies
                 .iter()
                 .any(|r| !r.send_damage && (r.output_name == out_name || r.output_name == "unknown"));
             let need_full_refresh = s.force_full_frames > 0
                 || (force_full_redraw && s.last_full_redraw.elapsed() >= Duration::from_millis(500));
-            if state.damage_generation == s.last_rendered_gen
+            if out_gen == s.last_rendered_gen
                 && !animating
                 && state.pending_screenshot.is_none()
                 && !has_screencopy
                 && !need_full_refresh
             {
-                if state.damage_generation != s.last_frame_sent_gen
+                if out_gen != s.last_frame_sent_gen
                     && s.last_frame_sent.elapsed() >= Duration::from_millis(16)
                 {
                     send_output_frames(state, &s.output, elapsed);
-                    s.last_frame_sent_gen = state.damage_generation;
+                    s.last_frame_sent_gen = out_gen;
                     s.last_frame_sent = Instant::now();
                 }
                 continue;
             }
-            let render_gen = state.damage_generation;
+            let render_gen = out_gen;
 
             let out_geo = state.output_geometry_or_default(Some(&s.output));
             let scale = Scale::from(cur_scale_f64);
@@ -1171,15 +1189,19 @@ pub fn run_drm_backend(
         // All inputs, DRM VBlanks, Wayland clients, IPC & udev wake calloop immediately (0ms).
         // Use a longer idle sleep when no VBlank or animation is in flight to eliminate idle CPU wakeups.
         let any_waiting_vblank = surfaces.iter().any(|s| s.waiting_vblank);
-        let any_pending_frame = surfaces
-            .iter()
-            .any(|s| state.damage_generation != s.last_frame_sent_gen || s.force_full_frames > 0);
-        let sleep_ms = if animating || any_waiting_vblank {
+        let any_pending_frame = surfaces.iter().any(|s| {
+            state.output_damage_generation(&s.output.name()) != s.last_frame_sent_gen
+                || s.force_full_frames > 0
+        });
+        let sleep_ms = if animating {
+            4
+        } else if any_waiting_vblank {
             8
         } else if any_pending_frame {
             12
         } else {
-            50
+            // Deep idle sleep: calloop wakes in 0ms on any input/Wayland/DRM/IPC/udev event!
+            500
         };
         if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(sleep_ms)), state) {
             error!(error = %err, "calloop dispatch error");

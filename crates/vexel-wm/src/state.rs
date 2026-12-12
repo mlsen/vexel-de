@@ -40,7 +40,14 @@ use smithay::{
         fractional_scale::{with_fractional_scale, FractionalScaleManagerState},
         idle_inhibit::IdleInhibitManagerState,
         output::OutputManagerState,
-        selection::data_device::DataDeviceState,
+        pointer_constraints::PointerConstraintsState,
+        presentation::PresentationState,
+        relative_pointer::RelativePointerManagerState,
+        selection::{
+            data_device::DataDeviceState,
+            primary_selection::PrimarySelectionState,
+            wlr_data_control::DataControlState,
+        },
         session_lock::{LockSurface, SessionLockManagerState},
         shell::{
             wlr_layer::{Layer, WlrLayerShellState},
@@ -227,6 +234,14 @@ pub struct VexelState {
     pub idle_inhibit_state: IdleInhibitManagerState,
     pub seat_state: SeatState<VexelState>,
     pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
+    pub data_control_state: DataControlState,
+    #[allow(dead_code)]
+    pub relative_pointer_state: RelativePointerManagerState,
+    #[allow(dead_code)]
+    pub pointer_constraints_state: PointerConstraintsState,
+    #[allow(dead_code)]
+    pub presentation_state: PresentationState,
     pub popups: PopupManager,
 
     pub seat: Seat<VexelState>,
@@ -235,6 +250,8 @@ pub struct VexelState {
     pub wm_cursor_override: Option<CursorIcon>,
     pub modifiers_logo: bool,
     pub modifiers_alt: bool,
+    /// Accumulated 3-finger touchpad swipe gesture `(fingers, dx, dy)` for virtual desktop switching.
+    pub swipe_gesture: Option<(u32, f64, f64)>,
     /// Dedicated Super-Tap-on-Release state machine (tap Super -> Start Menu, chords never trigger).
     pub super_tap_armed: bool,
     pub super_tap_pressed_at: Option<Instant>,
@@ -305,6 +322,9 @@ pub struct VexelState {
     pub window_meta: HashMap<WindowKey, WindowMeta>,
     /// Incremented whenever input, Wayland commits, or WM state mutates visual output.
     pub damage_generation: u64,
+    /// Per-output damage generation so pointer/client updates on one monitor don't force static
+    /// sibling monitors to re-render and page-flip unnecessarily.
+    pub output_damage_gen: HashMap<String, u64>,
     /// Timestamp of last user keyboard/pointer activity for optional Idle Auto-Lock.
     pub last_user_activity: Instant,
     /// When set via `CaptureScreen` IPC, next rendered frame writes a raw RGBA dump to this path.
@@ -315,6 +335,10 @@ pub struct VexelState {
     pub xwayland_display: Option<String>,
     /// Handle to the auto-spawned `vexel-shell` child process so `restart_shell` can hot-swap it.
     pub shell_child: Option<Child>,
+    /// Handle to auto-spawned `xwayland-satellite` so WM exit/restart leaves zero duplicate daemons.
+    pub xwayland_child: Option<Child>,
+    /// Handle to auto-spawned `vexel-polkit` so WM exit/restart leaves zero duplicate daemons.
+    pub polkit_child: Option<Child>,
     /// Optional dev binary directory (from `VEXEL_BIN_DIR` or `vexel-ctl dev-bin`) checked first for `vexel-*` apps.
     pub dev_bin_dir: Option<PathBuf>,
     /// Background-sampled PSS (KiB) so `GetStats` never stalls the compositor thread on `/proc/self/smaps_rollup`.
@@ -356,6 +380,11 @@ impl VexelState {
         let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
+        let data_control_state = DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
+        let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
+        let presentation_state = PresentationState::new::<Self>(&dh, libc::CLOCK_MONOTONIC as u32);
         let desktop_count = config.desktops.clamp(1, 9);
         let night_light_enabled = config.night_light_enabled;
         let night_light_temp_k = config.night_light_temp_k.clamp(2500, 6500);
@@ -480,6 +509,11 @@ impl VexelState {
             idle_inhibit_state,
             seat_state,
             data_device_state,
+            primary_selection_state,
+            data_control_state,
+            relative_pointer_state,
+            pointer_constraints_state,
+            presentation_state,
             popups: PopupManager::default(),
             seat,
             pointer_location: Point::from((0.0, 0.0)),
@@ -487,6 +521,7 @@ impl VexelState {
             wm_cursor_override: None,
             modifiers_logo: false,
             modifiers_alt: false,
+            swipe_gesture: None,
             super_tap_armed: false,
             super_tap_pressed_at: None,
             pressed_keys: Vec::new(),
@@ -533,11 +568,14 @@ impl VexelState {
             cascade_step: 0,
             window_meta: HashMap::new(),
             damage_generation: 1,
+            output_damage_gen: HashMap::new(),
             last_user_activity: Instant::now(),
             pending_screenshot: None,
             pending_vt_switch: None,
             xwayland_display: None,
             shell_child: None,
+            xwayland_child: None,
+            polkit_child: None,
             dev_bin_dir: std::env::var_os("VEXEL_BIN_DIR")
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir()),
@@ -549,6 +587,26 @@ impl VexelState {
 
     pub fn mark_dirty(&mut self) {
         self.damage_generation = self.damage_generation.wrapping_add(1);
+        for out in &self.outputs {
+            let entry = self.output_damage_gen.entry(out.name()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
+    }
+
+    pub fn mark_output_dirty(&mut self, output_name: &str) {
+        self.damage_generation = self.damage_generation.wrapping_add(1);
+        let entry = self
+            .output_damage_gen
+            .entry(output_name.to_string())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    pub fn output_damage_generation(&self, output_name: &str) -> u64 {
+        self.output_damage_gen
+            .get(output_name)
+            .copied()
+            .unwrap_or(self.damage_generation)
     }
 
     // -------------------------------------------------------------------------
@@ -2181,14 +2239,14 @@ impl VexelState {
 
         // 1. Auto-start xwayland-satellite first so DISPLAY can be exported to D-Bus/systemd & apps
         let x_disp = Self::pick_free_x11_display();
-        if Command::new("xwayland-satellite")
+        if let Ok(child) = Command::new("xwayland-satellite")
             .arg(&x_disp)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .spawn()
-            .is_ok()
         {
             std::env::set_var("DISPLAY", &x_disp);
             self.xwayland_display = Some(x_disp.clone());
+            self.xwayland_child = Some(child);
             info!(display = %x_disp, "auto-started xwayland-satellite bridge");
         }
 
@@ -2215,7 +2273,8 @@ impl VexelState {
         let polkit_bin = self.resolve_first_party_bin("vexel-polkit");
         let mut polkit_cmd = Command::new(&polkit_bin);
         self.apply_session_env(&mut polkit_cmd);
-        if polkit_cmd.spawn().is_ok() {
+        if let Ok(child) = polkit_cmd.spawn() {
+            self.polkit_child = Some(child);
             info!(bin = %polkit_bin.display(), "auto-started vexel-polkit authentication agent");
         }
     }
@@ -2423,13 +2482,38 @@ impl VexelState {
         self.night_light_info()
     }
 
+    pub fn window_is_fullscreen(&self, window: &Window) -> bool {
+        Self::window_key(window)
+            .and_then(|k| self.window_meta.get(&k))
+            .map(|m| m.fullscreen_saved_ssd.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn desired_vrr_for_output(&self, output_name: &str) -> bool {
+        match self.vrr_mode {
+            VrrMode::Off => false,
+            VrrMode::Always => true,
+            // Only enable adaptive sync on outputs actively displaying a true Fullscreen window
+            // (prevents VRR flicker when maximizing browsers/terminals on 144Hz VA/OLED panels).
+            VrrMode::OnDemand => self.space.elements().any(|w| {
+                self.window_is_visible(w)
+                    && self.window_is_fullscreen(w)
+                    && self
+                        .output_for_window(w)
+                        .map(|o| o.name() == output_name)
+                        .unwrap_or(false)
+            }),
+        }
+    }
+
     pub fn desired_vrr_enabled(&self) -> bool {
         match self.vrr_mode {
             VrrMode::Off => false,
             VrrMode::Always => true,
-            VrrMode::OnDemand => self.window_meta.values().any(|m| {
-                !m.minimized && m.snap == Some(SnapZone::Maximize) && m.desktop == self.active_desktop
-            }),
+            VrrMode::OnDemand => self
+                .space
+                .elements()
+                .any(|w| self.window_is_visible(w) && self.window_is_fullscreen(w)),
         }
     }
 
@@ -3085,6 +3169,17 @@ impl VexelState {
             });
             if let Some(new_loc) = apply_loc {
                 self.space.map_element(window, new_loc, true);
+            }
+        }
+    }
+}
+
+impl Drop for VexelState {
+    fn drop(&mut self) {
+        for slot in [&mut self.shell_child, &mut self.xwayland_child, &mut self.polkit_child] {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
             }
         }
     }

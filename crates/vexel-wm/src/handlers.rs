@@ -1,9 +1,10 @@
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_fractional_scale, delegate_idle_inhibit, delegate_layer_shell, delegate_output,
-    delegate_seat, delegate_session_lock, delegate_shm, delegate_viewporter,
-    delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_control, delegate_data_device,
+    delegate_dmabuf, delegate_fractional_scale, delegate_idle_inhibit, delegate_layer_shell,
+    delegate_output, delegate_pointer_constraints, delegate_presentation,
+    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_session_lock,
+    delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface as DesktopLayerSurface, PopupKind},
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
@@ -31,11 +32,16 @@ use smithay::{
         fractional_scale::{with_fractional_scale, FractionalScaleHandler},
         idle_inhibit::IdleInhibitHandler,
         output::OutputHandler,
+        pointer_constraints::PointerConstraintsHandler,
         selection::{
             data_device::{
                 request_data_device_client_selection, set_data_device_focus, ClientDndGrabHandler,
                 DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
             },
+            primary_selection::{
+                set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
+            },
+            wlr_data_control::{DataControlHandler, DataControlState},
             SelectionHandler, SelectionSource, SelectionTarget,
         },
         session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker},
@@ -162,7 +168,8 @@ impl SeatHandler for VexelState {
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let dh = &self.display_handle;
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
-        set_data_device_focus(dh, seat, client);
+        set_data_device_focus(dh, seat, client.clone());
+        set_primary_focus(dh, seat, client);
     }
 }
 
@@ -271,6 +278,28 @@ impl DataDeviceHandler for VexelState {
     fn data_device_state(&self) -> &DataDeviceState {
         &self.data_device_state
     }
+}
+
+impl PrimarySelectionHandler for VexelState {
+    fn primary_selection_state(&self) -> &PrimarySelectionState {
+        &self.primary_selection_state
+    }
+}
+
+impl DataControlHandler for VexelState {
+    fn data_control_state(&self) -> &DataControlState {
+        &self.data_control_state
+    }
+}
+
+impl PointerConstraintsHandler for VexelState {
+    fn new_constraint(&mut self, _surface: &WlSurface, _pointer: &smithay::input::pointer::PointerHandle<Self>) {}
+    fn cursor_position_hint(
+        &mut self,
+        _surface: &WlSurface,
+        _pointer: &smithay::input::pointer::PointerHandle<Self>,
+        _location: smithay::utils::Point<f64, smithay::utils::Logical>,
+    ) {}
 }
 
 impl ClientDndGrabHandler for VexelState {}
@@ -814,6 +843,11 @@ delegate_cursor_shape!(VexelState);
 delegate_session_lock!(VexelState);
 delegate_idle_inhibit!(VexelState);
 delegate_data_device!(VexelState);
+delegate_primary_selection!(VexelState);
+delegate_data_control!(VexelState);
+delegate_relative_pointer!(VexelState);
+delegate_pointer_constraints!(VexelState);
+delegate_presentation!(VexelState);
 delegate_output!(VexelState);
 delegate_fractional_scale!(VexelState);
 delegate_viewporter!(VexelState);
