@@ -354,7 +354,7 @@ pub struct VexelState {
     /// Non-blocking channel to deliver control notifications to `vexel-shell` off the main thread.
     pub shell_notify_tx: SyncSender<String>,
     /// Serialized background worker channel for GTK/Qt/Portal theme sync (coalesces rapid switches).
-    pub theme_sync_tx: SyncSender<(Theme, ColorSchemePreference, bool)>,
+    pub theme_sync_tx: SyncSender<(Theme, ColorSchemePreference, Option<String>, bool)>,
 }
 
 impl VexelState {
@@ -462,7 +462,7 @@ impl VexelState {
             });
 
         let (theme_sync_tx, theme_sync_rx) =
-            mpsc::sync_channel::<(Theme, ColorSchemePreference, bool)>(4);
+            mpsc::sync_channel::<(Theme, ColorSchemePreference, Option<String>, bool)>(4);
         let _ = std::thread::Builder::new()
             .name("vexel-theme-sync".into())
             .spawn(move || {
@@ -471,8 +471,13 @@ impl VexelState {
                     while let Ok(next) = theme_sync_rx.try_recv() {
                         latest = next;
                     }
-                    let (theme, scheme, apply_host) = latest;
-                    match vexel_protocol::sync_theme_with_scheme(&theme, scheme, apply_host) {
+                    let (theme, scheme, cursor_override, apply_host) = latest;
+                    match vexel_protocol::sync_theme_with_options(
+                        &theme,
+                        scheme,
+                        cursor_override.as_deref(),
+                        apply_host,
+                    ) {
                         Ok(report) => {
                             if apply_host && !report.portal_synced {
                                 warn!(
@@ -2486,11 +2491,33 @@ impl VexelState {
         Ok(display_name)
     }
 
+    /// Applies the effective XCursor theme to `XCURSOR_THEME` so `CursorAtlas` and newly spawned
+    /// Wayland/XWayland clients immediately pick up Bibata / Catppuccin / Adwaita cursor switches.
+    pub fn apply_cursor_theme(&self) {
+        let preferred = self
+            .theme
+            .effective_cursor_theme(self.config.cursor_theme.as_deref());
+        let resolved = vexel_protocol::select_installed_cursor_theme(&preferred)
+            .unwrap_or(preferred);
+        let current = std::env::var("XCURSOR_THEME").unwrap_or_default();
+        if current != resolved {
+            std::env::set_var("XCURSOR_THEME", &resolved);
+            if self.apply_host_theme_sync {
+                let mut cmd = Command::new("dbus-update-activation-environment");
+                cmd.args(["--systemd", "XCURSOR_THEME"]);
+                let _ = cmd.spawn();
+            }
+            info!(cursor_theme = %resolved, "updated active XCursor theme");
+        }
+    }
+
     /// Queues GTK/Qt/Portal theme sync on the serialized background worker so theme switches stay instant.
     pub fn spawn_theme_sync(&self) {
+        self.apply_cursor_theme();
         let _ = self.theme_sync_tx.try_send((
             self.theme.clone(),
             self.config.color_scheme,
+            self.config.cursor_theme.clone(),
             self.apply_host_theme_sync,
         ));
     }

@@ -3,6 +3,7 @@ id = "crisp-daylight"
 name = "Crisp Daylight"
 appearance = "light"
 icon_theme = "Colloid-Light"
+cursor_theme = "Bibata-Modern-Classic"
 
 [typography]
 ui_font = "Inter"

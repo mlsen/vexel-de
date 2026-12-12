@@ -48,6 +48,9 @@ pub struct ThemeMeta {
     /// Optional Freedesktop icon theme name (e.g. `"Colloid-Purple-Catppuccin-Dark"`).
     #[serde(default)]
     pub icon_theme: Option<String>,
+    /// Optional XCursor theme name (e.g. `"Bibata-Modern-Classic"`, `"catppuccin-mocha-mauve-cursors"`).
+    #[serde(default)]
+    pub cursor_theme: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +171,26 @@ impl Theme {
                 }
             }
         }
+    }
+
+    /// Returns the preferred XCursor theme name, honoring an explicit user override if set.
+    pub fn effective_cursor_theme(&self, override_theme: Option<&str>) -> String {
+        if let Some(ov) = override_theme
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            return ov.to_string();
+        }
+        if let Some(th) = self
+            .meta
+            .cursor_theme
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return th.to_string();
+        }
+        "Bibata-Modern-Classic".to_string()
     }
 }
 

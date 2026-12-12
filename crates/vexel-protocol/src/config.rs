@@ -365,6 +365,8 @@ pub struct VexelConfig {
     #[serde(default)]
     pub color_scheme: ColorSchemePreference,
     #[serde(default)]
+    pub cursor_theme: Option<String>,
+    #[serde(default)]
     pub locale: Option<String>,
     pub ui_scale: Option<f32>,
     #[serde(default)]
@@ -401,6 +403,7 @@ impl Default for VexelConfig {
         Self {
             theme: "slate-carbon".to_string(),
             color_scheme: ColorSchemePreference::Auto,
+            cursor_theme: None,
             locale: None,
             ui_scale: Some(1.15),
             output_scales: HashMap::new(),
@@ -638,6 +641,17 @@ impl VexelConfig {
             }
         }
 
+        if let Some(cur_node) = doc.get("cursor-theme") {
+            if let Some(val) = cur_node.entries().first().and_then(|e| e.value().as_string()) {
+                let trimmed = val.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    cfg.cursor_theme = None;
+                } else {
+                    cfg.cursor_theme = Some(trimmed.to_string());
+                }
+            }
+        }
+
         if let Some(locale_node) = doc.get("locale") {
             if let Some(val) = locale_node.entries().first().and_then(|e| e.value().as_string()) {
                 let trimmed = val.trim();
@@ -723,6 +737,16 @@ impl VexelConfig {
                 if let Some(cs_node) = children.get("color-scheme") {
                     if let Some(val) = cs_node.entries().first().and_then(|e| e.value().as_string()) {
                         cfg.color_scheme = ColorSchemePreference::from_kdl_str(val);
+                    }
+                }
+                if let Some(cur_node) = children.get("cursor-theme") {
+                    if let Some(val) = cur_node.entries().first().and_then(|e| e.value().as_string()) {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                            cfg.cursor_theme = None;
+                        } else {
+                            cfg.cursor_theme = Some(trimmed.to_string());
+                        }
                     }
                 }
             }
@@ -1060,6 +1084,12 @@ impl VexelConfig {
         out.push_str(&format!("theme \"{}\"\n", escape_kdl_str(&self.theme)));
         if self.color_scheme != ColorSchemePreference::Auto {
             out.push_str(&format!("color-scheme \"{}\"\n", self.color_scheme.as_str()));
+        }
+        if let Some(ref cur) = self.cursor_theme {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                out.push_str(&format!("cursor-theme \"{}\"\n", escape_kdl_str(trimmed)));
+            }
         }
         if let Some(ref loc) = self.locale {
             let trimmed = loc.trim();

@@ -99,13 +99,25 @@ pub fn merge_gtk_settings_ini_with_appearance(
     merge_gtk_settings_ini_with_icon_theme(existing, theme, effective_appearance, None)
 }
 
-/// Merges VEXEL dark-mode, font, decoration-layout & optional icon-theme keys into an existing
-/// GTK `settings.ini` without clobbering unrelated user settings.
+/// Merges VEXEL dark-mode, font, decoration-layout & optional icon/cursor theme keys into an
+/// existing GTK `settings.ini` without clobbering unrelated user settings.
 pub fn merge_gtk_settings_ini_with_icon_theme(
     existing: &str,
     theme: &Theme,
     effective_appearance: Appearance,
     icon_theme: Option<&str>,
+) -> String {
+    merge_gtk_settings_ini_full(existing, theme, effective_appearance, icon_theme, None)
+}
+
+/// Merges VEXEL dark-mode, font, decoration-layout, icon-theme & cursor-theme keys into an
+/// existing GTK `settings.ini` without clobbering unrelated user settings.
+pub fn merge_gtk_settings_ini_full(
+    existing: &str,
+    theme: &Theme,
+    effective_appearance: Appearance,
+    icon_theme: Option<&str>,
+    cursor_theme: Option<&str>,
 ) -> String {
     let prefer_dark = if effective_appearance == Appearance::Dark {
         "1"
@@ -121,6 +133,7 @@ pub fn merge_gtk_settings_ini_with_icon_theme(
     // GNOME's default `appmenu:close` which hides Minimize & Maximize buttons.
     const DECORATION_LAYOUT: &str = "menu:minimize,maximize,close";
     let icon_theme = icon_theme.map(str::trim).filter(|s| !s.is_empty());
+    let cursor_theme = cursor_theme.map(str::trim).filter(|s| !s.is_empty());
 
     let mut out = Vec::new();
     let mut in_settings = false;
@@ -129,6 +142,7 @@ pub fn merge_gtk_settings_ini_with_icon_theme(
     let mut wrote_font = false;
     let mut wrote_deco = false;
     let mut wrote_icon = false;
+    let mut wrote_cursor = false;
 
     for line in existing.lines() {
         let trimmed = line.trim();
@@ -150,6 +164,12 @@ pub fn merge_gtk_settings_ini_with_icon_theme(
                     if !wrote_icon {
                         out.push(format!("gtk-icon-theme-name={icon}"));
                         wrote_icon = true;
+                    }
+                }
+                if let Some(cur) = cursor_theme {
+                    if !wrote_cursor {
+                        out.push(format!("gtk-cursor-theme-name={cur}"));
+                        wrote_cursor = true;
                     }
                 }
             }
@@ -184,6 +204,13 @@ pub fn merge_gtk_settings_ini_with_icon_theme(
                     continue;
                 }
             }
+            if trimmed.starts_with("gtk-cursor-theme-name") {
+                if let Some(cur) = cursor_theme {
+                    out.push(format!("gtk-cursor-theme-name={cur}"));
+                    wrote_cursor = true;
+                    continue;
+                }
+            }
         }
         out.push(line.to_string());
     }
@@ -199,6 +226,9 @@ pub fn merge_gtk_settings_ini_with_icon_theme(
         if let Some(icon) = icon_theme {
             out.push(format!("gtk-icon-theme-name={icon}"));
         }
+        if let Some(cur) = cursor_theme {
+            out.push(format!("gtk-cursor-theme-name={cur}"));
+        }
     } else if in_settings {
         if !wrote_dark {
             out.push(format!("gtk-application-prefer-dark-theme={prefer_dark}"));
@@ -212,6 +242,11 @@ pub fn merge_gtk_settings_ini_with_icon_theme(
         if let Some(icon) = icon_theme {
             if !wrote_icon {
                 out.push(format!("gtk-icon-theme-name={icon}"));
+            }
+        }
+        if let Some(cur) = cursor_theme {
+            if !wrote_cursor {
+                out.push(format!("gtk-cursor-theme-name={cur}"));
             }
         }
     }
@@ -555,6 +590,37 @@ pub fn select_installed_icon_theme(
     None
 }
 
+/// Resolves the best installed XCursor theme matching `preferred`, checking for a `cursors/` directory.
+pub fn select_installed_cursor_theme(preferred: &str) -> Option<String> {
+    let roots = xdg_icon_roots();
+    if roots.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<&str> = Vec::new();
+    let pref = preferred.trim();
+    if !pref.is_empty() {
+        candidates.push(pref);
+    }
+    for fb in [
+        "Bibata-Modern-Classic",
+        "catppuccin-mocha-mauve-cursors",
+        "catppuccin-mocha-dark-cursors",
+        "Adwaita",
+        "Breeze",
+        "breeze_cursors",
+    ] {
+        if !candidates.iter().any(|c| c.eq_ignore_ascii_case(fb)) {
+            candidates.push(fb);
+        }
+    }
+    for cand in candidates {
+        if roots.iter().any(|root| root.join(cand).join("cursors").is_dir()) {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
 fn merge_qtct_conf(existing: &str, color_scheme_path: &Path, icon_theme: Option<&str>) -> String {
     let path_str = color_scheme_path.to_string_lossy();
     let icon_theme = icon_theme.map(str::trim).filter(|s| !s.is_empty());
@@ -691,9 +757,25 @@ pub fn sync_theme_with_scheme(
     scheme: ColorSchemePreference,
     apply_to_host: bool,
 ) -> Result<ThemeSyncReport, String> {
+    sync_theme_with_options(theme, scheme, None, apply_to_host)
+}
+
+/// Synchronizes VEXEL theme tokens with explicit color-scheme and cursor-theme overrides.
+pub fn sync_theme_with_options(
+    theme: &Theme,
+    scheme: ColorSchemePreference,
+    cursor_theme_override: Option<&str>,
+    apply_to_host: bool,
+) -> Result<ThemeSyncReport, String> {
     let config_home = xdg_config_home()
         .ok_or_else(|| "cannot resolve XDG_CONFIG_HOME or HOME for theme sync".to_string())?;
-    sync_theme_into_dir_with_scheme(theme, scheme, &config_home, apply_to_host)
+    sync_theme_into_dir_with_options(
+        theme,
+        scheme,
+        cursor_theme_override,
+        &config_home,
+        apply_to_host,
+    )
 }
 
 pub fn sync_theme_into_dir(
@@ -701,12 +783,28 @@ pub fn sync_theme_into_dir(
     config_home: &Path,
     apply_to_host: bool,
 ) -> Result<ThemeSyncReport, String> {
-    sync_theme_into_dir_with_scheme(theme, ColorSchemePreference::Auto, config_home, apply_to_host)
+    sync_theme_into_dir_with_options(
+        theme,
+        ColorSchemePreference::Auto,
+        None,
+        config_home,
+        apply_to_host,
+    )
 }
 
 pub fn sync_theme_into_dir_with_scheme(
     theme: &Theme,
     scheme: ColorSchemePreference,
+    config_home: &Path,
+    apply_to_host: bool,
+) -> Result<ThemeSyncReport, String> {
+    sync_theme_into_dir_with_options(theme, scheme, None, config_home, apply_to_host)
+}
+
+pub fn sync_theme_into_dir_with_options(
+    theme: &Theme,
+    scheme: ColorSchemePreference,
+    cursor_theme_override: Option<&str>,
     config_home: &Path,
     apply_to_host: bool,
 ) -> Result<ThemeSyncReport, String> {
@@ -730,8 +828,11 @@ pub fn sync_theme_into_dir_with_scheme(
     let preferred_icon = theme.effective_icon_theme(effective_appearance);
     let resolved_icon = select_installed_icon_theme(&preferred_icon, effective_appearance);
     let env_icon = resolved_icon.as_deref().unwrap_or(&preferred_icon);
+    let preferred_cursor = theme.effective_cursor_theme(cursor_theme_override);
+    let resolved_cursor = select_installed_cursor_theme(&preferred_cursor);
+    let env_cursor = resolved_cursor.as_deref().unwrap_or(&preferred_cursor);
     let env_content = format!(
-        "VEXEL_THEME={}\nVEXEL_APPEARANCE={}\nVEXEL_COLOR_SCHEME={scheme_name}\nVEXEL_COLOR_SCHEME_MODE={}\nVEXEL_ACCENT={}\nVEXEL_ICON_THEME={env_icon}\n",
+        "VEXEL_THEME={}\nVEXEL_APPEARANCE={}\nVEXEL_COLOR_SCHEME={scheme_name}\nVEXEL_COLOR_SCHEME_MODE={}\nVEXEL_ACCENT={}\nVEXEL_ICON_THEME={env_icon}\nVEXEL_CURSOR_THEME={env_cursor}\n",
         theme.meta.id,
         if effective_appearance == Appearance::Dark { "dark" } else { "light" },
         scheme.as_str(),
@@ -746,11 +847,12 @@ pub fn sync_theme_into_dir_with_scheme(
             let dir = config_home.join(gtk_sub);
             let ini_path = dir.join("settings.ini");
             let existing = fs::read_to_string(&ini_path).unwrap_or_default();
-            let merged = merge_gtk_settings_ini_with_icon_theme(
+            let merged = merge_gtk_settings_ini_full(
                 &existing,
                 theme,
                 effective_appearance,
                 resolved_icon.as_deref(),
+                resolved_cursor.as_deref(),
             );
             ensure_write(&ini_path, &merged, &mut written)?;
             ensure_gtk_css_import(&dir, &gtk_css, &mut written)?;
@@ -766,7 +868,7 @@ pub fn sync_theme_into_dir_with_scheme(
             ensure_write(&conf_path, &merged, &mut written)?;
         }
 
-        // Live xdg-desktop-portal / GNOME / GTK4 / Zed / Chromium / Firefox dark-light, font, icon & button-layout sync
+        // Live xdg-desktop-portal / GNOME / GTK4 / Zed / Chromium / Firefox dark-light, font, icon, cursor & button-layout sync
         let font_pt = ((theme.typography.base_size * 72.0 / 96.0).round() as u32).clamp(8, 20);
         let mono_pt = ((theme.typography.mono_size * 72.0 / 96.0).round() as u32).clamp(8, 20);
         let font_val = format!("{} {}", theme.typography.ui_font, font_pt);
@@ -783,6 +885,14 @@ pub fn sync_theme_into_dir_with_scheme(
                 "icon-theme",
                 "/org/gnome/desktop/interface/icon-theme",
                 icon_name,
+            );
+        }
+        if let Some(ref cursor_name) = resolved_cursor {
+            let _ = set_gnome_setting(
+                "org.gnome.desktop.interface",
+                "cursor-theme",
+                "/org/gnome/desktop/interface/cursor-theme",
+                cursor_name,
             );
         }
         let _ = set_gnome_setting(
@@ -881,15 +991,27 @@ mod tests {
             "Colloid-Purple-Catppuccin-Light"
         );
 
-        let existing_gtk = "[Settings]\ngtk-icon-theme-name=Papirus-Dark\n";
-        let merged_gtk = merge_gtk_settings_ini_with_icon_theme(
+        assert_eq!(
+            theme.effective_cursor_theme(None),
+            "catppuccin-mocha-mauve-cursors"
+        );
+        assert_eq!(
+            theme.effective_cursor_theme(Some("Bibata-Modern-Classic")),
+            "Bibata-Modern-Classic"
+        );
+
+        let existing_gtk = "[Settings]\ngtk-icon-theme-name=Papirus-Dark\ngtk-cursor-theme-name=Adwaita\n";
+        let merged_gtk = merge_gtk_settings_ini_full(
             existing_gtk,
             &theme,
             Appearance::Dark,
             Some("Colloid-Purple-Catppuccin-Dark"),
+            Some("catppuccin-mocha-mauve-cursors"),
         );
         assert!(merged_gtk.contains("gtk-icon-theme-name=Colloid-Purple-Catppuccin-Dark"));
+        assert!(merged_gtk.contains("gtk-cursor-theme-name=catppuccin-mocha-mauve-cursors"));
         assert!(!merged_gtk.contains("Papirus-Dark"));
+        assert!(!merged_gtk.contains("gtk-cursor-theme-name=Adwaita"));
 
         let merged_qt = merge_qtct_conf(
             "[Appearance]\nicon_theme=Papirus-Dark\n",

@@ -18,4 +18,7 @@ pub use ipc::{
     LocaleStateInfo, NightLightInfo, OutputInfo, SnapZone, SystemStats, VrrMode, WindowInfo,
 };
 pub use theme::{Appearance, Density, Theme, ThemeError};
-pub use theme_sync::{sync_theme_to_system, sync_theme_with_scheme, ThemeSyncReport};
+pub use theme_sync::{
+    select_installed_cursor_theme, sync_theme_to_system, sync_theme_with_options,
+    sync_theme_with_scheme, ThemeSyncReport,
+};

@@ -3,6 +3,7 @@ id = "catppuccin-macchiato"
 name = "Catppuccin Macchiato"
 appearance = "dark"
 icon_theme = "Colloid-Purple-Catppuccin-Dark"
+cursor_theme = "catppuccin-mocha-mauve-cursors"
 
 [typography]
 ui_font = "Inter"

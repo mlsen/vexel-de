@@ -89,12 +89,14 @@ struct CachedCursor {
 #[derive(Default)]
 pub struct CursorAtlas {
     cache: HashMap<(CursorShape, i32), CachedCursor>,
+    loaded_theme: String,
 }
 
 impl CursorAtlas {
     pub fn new() -> Self {
         let mut atlas = Self {
             cache: HashMap::new(),
+            loaded_theme: env::var("XCURSOR_THEME").unwrap_or_default(),
         };
         // Pre-warm default arrow at 1x and 2x so frame 0 has zero rasterization overhead
         atlas.get_or_build(CursorShape::Default, 1);
@@ -103,6 +105,11 @@ impl CursorAtlas {
     }
 
     fn get_or_build(&mut self, shape: CursorShape, scale_int: i32) -> &CachedCursor {
+        let active_theme = env::var("XCURSOR_THEME").unwrap_or_default();
+        if self.loaded_theme != active_theme {
+            self.cache.clear();
+            self.loaded_theme = active_theme;
+        }
         let s = scale_int.clamp(1, 3);
         self.cache.entry((shape, s)).or_insert_with(|| {
             load_system_xcursor(shape, s).unwrap_or_else(|| build_cursor(shape))
@@ -332,6 +339,8 @@ fn load_system_xcursor(shape: CursorShape, scale_int: i32) -> Option<CachedCurso
     }
     for fallback in [
         "Bibata-Modern-Classic",
+        "catppuccin-mocha-mauve-cursors",
+        "catppuccin-mocha-dark-cursors",
         "Adwaita",
         "Breeze",
         "breeze_cursors",

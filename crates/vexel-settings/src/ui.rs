@@ -82,6 +82,7 @@ pub enum SettingsHit {
     SetGlobalScale(u32), // scale * 100
     ScaleStep(i32),      // -5 or +5
     SetColorScheme(ColorSchemePreference),
+    SetCursorTheme(Option<String>),
     PickWallpaper,
     ClearWallpaper,
     RunThemeSync,
@@ -1173,8 +1174,105 @@ impl SettingsRenderer {
             cs_px += cs_pw + 8.0 * s;
         }
 
-        // Card 4: Custom Wallpaper + GTK/Qt/Portal Theme Sync (side by side)
-        let sync_y = cs_y + cs_h + 12.0 * s;
+        // Card 4: Cursor Theme Selector (Bibata / Catppuccin / Adwaita)
+        let cur_y = cs_y + cs_h + 12.0 * s;
+        let cur_h = 124.0 * s;
+        canvas.fill_rounded_rect(x, cur_y, w, cur_h, 9.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, cur_y, w, cur_h, 9.0 * s, 1.0, c_border);
+
+        let eff_cursor = st
+            .theme
+            .effective_cursor_theme(st.config.cursor_theme.as_deref());
+        let cur_title = vexel_i18n::t("settings.appearance.cursor_theme_title");
+        text.draw_text(
+            canvas,
+            &cur_title,
+            (x + 14.0 * s) as i32,
+            (cur_y + 11.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (19.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.5 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let cur_sub = vexel_i18n::tf(
+            "settings.appearance.cursor_theme_sub",
+            &[("effective", &eff_cursor)],
+        );
+        text.draw_text(
+            canvas,
+            &cur_sub,
+            (x + 14.0 * s) as i32,
+            (cur_y + 30.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (16.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 10.8 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let cur_opts: [(Option<&str>, String); 7] = [
+            (None, vexel_i18n::t("settings.appearance.cursor_theme_auto")),
+            (Some("Bibata-Modern-Classic"), "Bibata Classic".to_string()),
+            (Some("Bibata-Modern-Ice"), "Bibata Ice".to_string()),
+            (
+                Some("catppuccin-mocha-mauve-cursors"),
+                "Catppuccin Mauve".to_string(),
+            ),
+            (
+                Some("catppuccin-mocha-dark-cursors"),
+                "Catppuccin Mocha".to_string(),
+            ),
+            (
+                Some("catppuccin-latte-dark-cursors"),
+                "Catppuccin Latte".to_string(),
+            ),
+            (Some("Adwaita"), "Adwaita".to_string()),
+        ];
+        let cur_cols = 4usize;
+        let cur_gap = 8.0 * s;
+        let cur_pw = ((w - 28.0 * s - cur_gap * (cur_cols as f32 - 1.0)) / cur_cols as f32)
+            .clamp(98.0 * s, 160.0 * s);
+        let cur_ph = 26.0 * s;
+        for (idx, (val, label)) in cur_opts.iter().enumerate() {
+            let col = idx % cur_cols;
+            let row = idx / cur_cols;
+            let px = x + 14.0 * s + (col as f32) * (cur_pw + cur_gap);
+            let py = cur_y + 54.0 * s + (row as f32) * (cur_ph + 6.0 * s);
+            let hit = SettingsHit::SetCursorTheme(val.map(str::to_string));
+            let active = st.config.cursor_theme.as_deref() == *val;
+            self.draw_pill_btn(
+                canvas,
+                text,
+                s,
+                px,
+                py,
+                cur_pw,
+                cur_ph,
+                label,
+                active,
+                st.hovered == Some(&hit),
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                ui_font,
+                hit,
+            );
+        }
+
+        // Card 5: Custom Wallpaper + GTK/Qt/Portal Theme Sync (side by side)
+        let sync_y = cur_y + cur_h + 12.0 * s;
         let sync_h = 80.0 * s;
         let half_gap = 12.0 * s;
         let half_w = (w - half_gap) * 0.5;

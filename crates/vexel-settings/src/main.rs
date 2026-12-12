@@ -311,15 +311,20 @@ impl SettingsApp {
                 self.config.color_scheme = pref;
                 self.save_and_apply();
             }
+            SettingsHit::SetCursorTheme(cur) => {
+                self.config.cursor_theme = cur;
+                self.save_and_apply();
+            }
             SettingsHit::RunThemeSync => {
                 let is_nested = match std::env::var("VEXEL_SESSION_BACKEND").as_deref() {
                     Ok("drm") => false,
                     Ok("winit") => true,
                     _ => std::env::var_os("DISPLAY").is_some(),
                 };
-                match vexel_protocol::sync_theme_with_scheme(
+                match vexel_protocol::sync_theme_with_options(
                     &self.theme,
                     self.config.color_scheme,
+                    self.config.cursor_theme.as_deref(),
                     !is_nested,
                 ) {
                     Ok(rep) => {
