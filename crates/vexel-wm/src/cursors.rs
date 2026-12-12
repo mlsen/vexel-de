@@ -306,8 +306,12 @@ fn parse_xcursor_bytes(bytes: &[u8], preferred_px: u32, logical_size: u32) -> Op
         d[3] = s[3];
     }
 
+    // Use XCursor's `nominal` size (not the padded canvas `w`/`h`) for buffer scale so themes with
+    // larger drop-shadow canvases like Catppuccin (nominal=48 inside a 64x64 image) render at the
+    // exact same visual size as Bibata/Adwaita (nominal=48 inside a 48x48 image).
     let base_logical = logical_size.max(16) as f64;
-    let buf_scale = ((nominal.max(w.max(h)) as f64 / base_logical).round() as i32).clamp(1, 4);
+    let eff_nominal = if nominal > 0 { nominal } else { w.max(h) };
+    let buf_scale = ((eff_nominal as f64 / base_logical).round() as i32).clamp(1, 4);
     let buffer = MemoryRenderBuffer::from_slice(
         &rgba,
         Fourcc::Abgr8888,
@@ -661,5 +665,40 @@ mod tests {
         ] {
             let _ = atlas.get_or_build(CursorShape::from_icon(icon), 2);
         }
+    }
+
+    #[test]
+    fn padded_xcursor_scales_by_nominal_not_canvas_dimensions() {
+        // Construct a minimal XCursor file matching Catppuccin's layout: nominal=48, img=64x64, hot=(4,4)
+        let w = 64u32;
+        let h = 64u32;
+        let nominal = 48u32;
+        let header_len = 16u32;
+        let toc_pos = header_len + 12; // 1 TOC entry (12 bytes)
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"Xcur");
+        bytes.extend_from_slice(&header_len.to_le_bytes());
+        bytes.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // version
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // ntoc
+        // TOC entry
+        bytes.extend_from_slice(&0xfffd_0002u32.to_le_bytes()); // TYPE_IMAGE
+        bytes.extend_from_slice(&nominal.to_le_bytes()); // subtype
+        bytes.extend_from_slice(&toc_pos.to_le_bytes()); // position
+        // Image chunk header (36 bytes)
+        bytes.extend_from_slice(&36u32.to_le_bytes()); // img header len
+        bytes.extend_from_slice(&0xfffd_0002u32.to_le_bytes()); // type
+        bytes.extend_from_slice(&nominal.to_le_bytes()); // subtype / nominal
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // version
+        bytes.extend_from_slice(&w.to_le_bytes());
+        bytes.extend_from_slice(&h.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes()); // xhot
+        bytes.extend_from_slice(&4u32.to_le_bytes()); // yhot
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // delay
+        bytes.resize(bytes.len() + (w * h * 4) as usize, 0xff);
+
+        let cur = parse_xcursor_bytes(&bytes, 48, 24).expect("parsed padded xcursor");
+        // nominal 48 / logical 24 => buf_scale = 2 (NOT 64/24 = 3!), so hotspot = (4/2, 4/2) = (2.0, 2.0)
+        assert!((cur.hotspot.x - 2.0).abs() < 1e-6);
+        assert!((cur.hotspot.y - 2.0).abs() < 1e-6);
     }
 }
