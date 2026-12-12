@@ -287,9 +287,9 @@ pub fn push_wallpaper(
     logical_size: Size<i32, Logical>,
     scale: Scale<f64>,
 ) {
-    let buf_scale: i32 = if scale.x > 1.25 { 2 } else { 1 };
-    let w = (logical_size.w.max(1) * buf_scale).min(4096);
-    let h = (logical_size.h.max(1) * buf_scale).min(2304);
+    let buf_scale: i32 = if scale.x > 1.05 { 2 } else { 1 };
+    let w = (logical_size.w.max(1) * buf_scale).min(5120);
+    let h = (logical_size.h.max(1) * buf_scale).min(2880);
     let wp_path_str = state.config.wallpaper.as_deref().unwrap_or("");
     let theme_id_str = state.theme.meta.id.as_str();
     let need_blur = state.theme.effects.blur_radius > 0;
@@ -523,15 +523,8 @@ pub fn push_window_chrome(
     let win_key = VexelState::window_key(window);
 
     if !state.window_has_ssd(window) {
-        // CSD windows (GTK4/libadwaita, Chromium, Firefox) render their own rounded corners
-        // and drop shadows — only draw a crisp subtle active focus border, skip double WM shadows.
-        if is_focused && !snapped {
-            let r = Rectangle::new(local_client_loc, geo.size);
-            if let Some(key) = win_key {
-                let chrome = state.chrome_cache.entry(key).or_default();
-                push_border_frame(out, &mut chrome.borders, r, bw, border_col, scale);
-            }
-        }
+        // CSD windows (GTK4/libadwaita, Chromium, Firefox) render their own rounded corners,
+        // focus highlights, and drop shadows — do NOT paint a sharp 90° WM border over rounded corners.
         return;
     }
 
@@ -661,16 +654,32 @@ pub fn push_window_chrome(
                     (border_col[2] * 255.0).round() as u8,
                     (border_col[3] * 255.0).round() as u8,
                 );
+                let out_logical = state.output_geometry_or_default(state.output_for_window(window).as_ref());
+                let wp_buf_scale: i32 = if scale.x > 1.05 { 2 } else { 1 };
+                let target_wp_w = (out_logical.size.w.max(1) * wp_buf_scale).min(5120);
+                let target_wp_h = (out_logical.size.h.max(1) * wp_buf_scale).min(2880);
                 let blurred_match = if is_fluent {
                     state
                         .blurred_wallpaper_cache
                         .iter()
-                        .find(|(k, _)| k.theme_id == state.theme.meta.id)
-                        .map(|(k, c)| ((k.width.max(1) as f32, k.height.max(1) as f32), c))
+                        .find(|(k, _)| {
+                            k.theme_id == state.theme.meta.id
+                                && k.width == target_wp_w
+                                && k.height == target_wp_h
+                        })
+                        .or_else(|| {
+                            state
+                                .blurred_wallpaper_cache
+                                .iter()
+                                .find(|(k, _)| k.theme_id == state.theme.meta.id)
+                        })
+                        .map(|(_, c)| c)
                 } else {
                     None
                 };
-                if let Some(((ow, oh), blurred_wp)) = blurred_match {
+                if let Some(blurred_wp) = blurred_match {
+                    let ow = out_logical.size.w.max(1) as f32;
+                    let oh = out_logical.size.h.max(1) as f32;
                     let u0 = (canvas_loc.x as f32 / ow).clamp(0.0, 1.0);
                     let v0 = (canvas_loc.y as f32 / oh).clamp(0.0, 1.0);
                     let u1 = ((canvas_loc.x + canvas_w) as f32 / ow).clamp(0.0, 1.0);
@@ -765,7 +774,7 @@ pub fn push_window_chrome(
                 if title_w > 16 {
                     let ui_family = state.theme.typography.ui_font.clone();
                     let font_size = (state.theme.typography.base_size * 0.94 * s).clamp(16.0, 40.0);
-                    state.text_engine.draw_text(
+                    state.text_engine.draw_text_ellipsized(
                         &mut canvas,
                         &display_title,
                         title_x,
@@ -846,12 +855,13 @@ pub fn push_window_chrome(
                             }
                         }
                         3 => {
-                            // Close crisp X
-                            let half = (4.5 * s).round() as i32;
-                            for d in -half..=half {
-                                canvas.fill_rect_fast(cx + d - t / 2, cy + d - t / 2, t, t, fg);
-                                canvas.fill_rect_fast(cx + d - t / 2, cy - d - t / 2, t, t, fg);
-                            }
+                            // Close crisp anti-aliased X
+                            let half = 4.6 * s;
+                            let cx_f = bx + bw_f * 0.5;
+                            let cy_f = by + bh_f * 0.5;
+                            let stroke_w = (1.6 * s).max(2.0);
+                            canvas.draw_line_aa(cx_f - half, cy_f - half, cx_f + half, cy_f + half, stroke_w, fg);
+                            canvas.draw_line_aa(cx_f - half, cy_f + half, cx_f + half, cy_f - half, stroke_w, fg);
                         }
                         _ => {}
                     }
@@ -881,7 +891,7 @@ pub fn push_window_chrome(
         if let Some(cached) = state.title_cache.get(win_key) {
             if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                canvas_loc.to_f64().to_physical(scale),
+                canvas_loc.to_physical_precise_round::<_, i32>(scale).to_f64(),
                 &cached.buffer,
                 None,
                 None,
@@ -1156,14 +1166,17 @@ pub fn push_alt_tab_overlay(
         let radius = (state.theme.geometry.popover_radius as f32 * s).max(10.0);
 
         canvas.clear(Color::TRANSPARENT);
+        let wp_buf_scale: i32 = if scale.x > 1.05 { 2 } else { 1 };
+        let target_wp_w = (out_geo.size.w.max(1) * wp_buf_scale).min(5120);
+        let target_wp_h = (out_geo.size.h.max(1) * wp_buf_scale).min(2880);
         let blurred_at = if is_fluent {
             state
                 .blurred_wallpaper_cache
                 .iter()
                 .find(|(k, _)| {
                     k.theme_id == state.theme.meta.id
-                        && k.width == out_geo.size.w
-                        && k.height == out_geo.size.h
+                        && k.width == target_wp_w
+                        && k.height == target_wp_h
                 })
                 .or_else(|| {
                     state
@@ -1171,11 +1184,13 @@ pub fn push_alt_tab_overlay(
                         .iter()
                         .find(|(k, _)| k.theme_id == state.theme.meta.id)
                 })
-                .map(|(k, c)| ((k.width.max(1) as f32, k.height.max(1) as f32), c))
+                .map(|(_, c)| c)
         } else {
             None
         };
-        if let Some(((ow, oh), blurred_wp)) = blurred_at {
+        if let Some(blurred_wp) = blurred_at {
+            let ow = out_geo.size.w.max(1) as f32;
+            let oh = out_geo.size.h.max(1) as f32;
             let cx0 = ((out_geo.size.w - panel_w_log) / 2) as f32;
             let cy0 = ((out_geo.size.h - panel_h_log) / 2) as f32;
             canvas.fill_frosted_backdrop(
@@ -1452,7 +1467,7 @@ pub fn push_alt_tab_overlay(
 
         if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
-            draw_loc.to_f64().to_physical(scale),
+            draw_loc.to_physical_precise_round::<_, i32>(scale).to_f64(),
             &cached.buffer,
             None,
             None,
@@ -1461,10 +1476,20 @@ pub fn push_alt_tab_overlay(
         ) {
             out.push(VexelRenderElement::Memory(elem));
         }
+        // Recess shadow slightly inside rounded popover corners so square shadow ears never peek out
+        let r_inset = 5;
+        let shadow_rect = Rectangle::new(
+            (draw_loc.x + r_inset, draw_loc.y + r_inset).into(),
+            (
+                (cached.panel_size.w - r_inset * 2).max(1),
+                (cached.panel_size.h - r_inset * 2).max(1),
+            )
+                .into(),
+        );
         push_window_shadow(
             out,
             &mut cached.shadows,
-            Rectangle::new(draw_loc, cached.panel_size),
+            shadow_rect,
             true,
             is_light,
             shadow_strength,

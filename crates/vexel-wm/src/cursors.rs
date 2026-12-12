@@ -88,7 +88,7 @@ struct CachedCursor {
 
 #[derive(Default)]
 pub struct CursorAtlas {
-    cache: HashMap<CursorShape, CachedCursor>,
+    cache: HashMap<(CursorShape, i32), CachedCursor>,
 }
 
 impl CursorAtlas {
@@ -96,15 +96,17 @@ impl CursorAtlas {
         let mut atlas = Self {
             cache: HashMap::new(),
         };
-        // Pre-warm default arrow so frame 0 has zero rasterization overhead
-        atlas.get_or_build(CursorShape::Default);
+        // Pre-warm default arrow at 1x and 2x so frame 0 has zero rasterization overhead
+        atlas.get_or_build(CursorShape::Default, 1);
+        atlas.get_or_build(CursorShape::Default, 2);
         atlas
     }
 
-    fn get_or_build(&mut self, shape: CursorShape) -> &CachedCursor {
-        self.cache
-            .entry(shape)
-            .or_insert_with(|| load_system_xcursor(shape).unwrap_or_else(|| build_cursor(shape)))
+    fn get_or_build(&mut self, shape: CursorShape, scale_int: i32) -> &CachedCursor {
+        let s = scale_int.clamp(1, 3);
+        self.cache.entry((shape, s)).or_insert_with(|| {
+            load_system_xcursor(shape, s).unwrap_or_else(|| build_cursor(shape))
+        })
     }
 
     /// Pushes the active cursor (WM override, client surface cursor, or named shape)
@@ -125,12 +127,15 @@ impl CursorAtlas {
         } else {
             Kind::Unspecified
         };
+        let scale_int = scale.x.ceil().clamp(1.0, 3.0) as i32;
 
         // 1. WM interaction override (resize edges, snap divider, active window drag, titlebar button)
         if let Some(icon) = wm_override {
             let shape = CursorShape::from_icon(icon);
-            let cached = self.get_or_build(shape);
-            let loc = (local_pointer - cached.hotspot).to_physical(scale);
+            let cached = self.get_or_build(shape, scale_int);
+            let loc = (local_pointer - cached.hotspot)
+                .to_physical_precise_round::<_, i32>(scale)
+                .to_f64();
             if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 loc,
@@ -165,8 +170,10 @@ impl CursorAtlas {
                     return;
                 }
                 // Surface had no committed buffer yet -> fall back to default arrow
-                let cached = self.get_or_build(CursorShape::Default);
-                let loc = (local_pointer - cached.hotspot).to_physical(scale);
+                let cached = self.get_or_build(CursorShape::Default, scale_int);
+                let loc = (local_pointer - cached.hotspot)
+                    .to_physical_precise_round::<_, i32>(scale)
+                    .to_f64();
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     loc,
@@ -181,8 +188,10 @@ impl CursorAtlas {
             }
             CursorImageStatus::Named(icon) => {
                 let shape = CursorShape::from_icon(*icon);
-                let cached = self.get_or_build(shape);
-                let loc = (local_pointer - cached.hotspot).to_physical(scale);
+                let cached = self.get_or_build(shape, scale_int);
+                let loc = (local_pointer - cached.hotspot)
+                    .to_physical_precise_round::<_, i32>(scale)
+                    .to_f64();
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     loc,
@@ -196,8 +205,10 @@ impl CursorAtlas {
                 }
             }
             _ => {
-                let cached = self.get_or_build(CursorShape::Default);
-                let loc = (local_pointer - cached.hotspot).to_physical(scale);
+                let cached = self.get_or_build(CursorShape::Default, scale_int);
+                let loc = (local_pointer - cached.hotspot)
+                    .to_physical_precise_round::<_, i32>(scale)
+                    .to_f64();
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     loc,
@@ -237,7 +248,7 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(slice))
 }
 
-fn parse_xcursor_bytes(bytes: &[u8], preferred_px: u32) -> Option<CachedCursor> {
+fn parse_xcursor_bytes(bytes: &[u8], preferred_px: u32, logical_size: u32) -> Option<CachedCursor> {
     if bytes.len() < 16 || &bytes[0..4] != b"Xcur" {
         return None;
     }
@@ -288,7 +299,8 @@ fn parse_xcursor_bytes(bytes: &[u8], preferred_px: u32) -> Option<CachedCursor> 
         d[3] = s[3];
     }
 
-    let buf_scale = ((nominal.max(w.max(h)) as f64 / 24.0).round() as i32).clamp(1, 3);
+    let base_logical = logical_size.max(16) as f64;
+    let buf_scale = ((nominal.max(w.max(h)) as f64 / base_logical).round() as i32).clamp(1, 4);
     let buffer = MemoryRenderBuffer::from_slice(
         &rgba,
         Fourcc::Abgr8888,
@@ -303,12 +315,13 @@ fn parse_xcursor_bytes(bytes: &[u8], preferred_px: u32) -> Option<CachedCursor> 
     })
 }
 
-fn load_system_xcursor(shape: CursorShape) -> Option<CachedCursor> {
-    let target_px: u32 = env::var("XCURSOR_SIZE")
+fn load_system_xcursor(shape: CursorShape, scale_int: i32) -> Option<CachedCursor> {
+    let logical_size: u32 = env::var("XCURSOR_SIZE")
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .map(|s| (s * 2).clamp(24, 96))
-        .unwrap_or(48);
+        .map(|s| s.clamp(16, 64))
+        .unwrap_or(24);
+    let target_px = (logical_size * (scale_int.clamp(1, 3) as u32)).clamp(16, 128);
 
     let mut themes: Vec<String> = Vec::new();
     if let Ok(t) = env::var("XCURSOR_THEME") {
@@ -352,7 +365,7 @@ fn load_system_xcursor(shape: CursorShape) -> Option<CachedCursor> {
             for &name in names {
                 let p = cur_dir.join(name);
                 if let Ok(bytes) = fs::read(&p) {
-                    if let Some(cur) = parse_xcursor_bytes(&bytes, target_px) {
+                    if let Some(cur) = parse_xcursor_bytes(&bytes, target_px, logical_size) {
                         return Some(cur);
                     }
                 }
@@ -637,7 +650,7 @@ mod tests {
             CursorIcon::Wait,
             CursorIcon::NotAllowed,
         ] {
-            let _ = atlas.get_or_build(CursorShape::from_icon(icon));
+            let _ = atlas.get_or_build(CursorShape::from_icon(icon), 2);
         }
     }
 }
