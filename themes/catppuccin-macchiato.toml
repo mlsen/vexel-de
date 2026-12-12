@@ -2,6 +2,7 @@
 id = "catppuccin-macchiato"
 name = "Catppuccin Macchiato"
 appearance = "dark"
+icon_theme = "Colloid-Purple-Catppuccin-Dark"
 
 [typography]
 ui_font = "Inter"

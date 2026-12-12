@@ -230,15 +230,18 @@ pub fn decode_svg_bytes(
     let data: &[u8] = if let Some(c) = symbolic_tint {
         if let Ok(s) = std::str::from_utf8(bytes) {
             let hex = format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
-            // Replace currentColor AND standard Adwaita/Papirus/Breeze hardcoded symbolic grays
-            // so dark symbolic SVGs remain clearly visible on dark VEXEL themes.
+            // Replace currentColor AND standard Adwaita/Papirus/Breeze/Colloid hardcoded symbolic grays
+            // so dark/light symbolic SVGs remain clearly visible on any VEXEL theme.
             owned_svg = s
                 .replace("currentColor", &hex)
                 .replace("#2e3436", &hex)
                 .replace("#2E3436", &hex)
+                .replace("#363636", &hex)
                 .replace("#474747", &hex)
                 .replace("#bebebe", &hex)
                 .replace("#BEBEBE", &hex)
+                .replace("#dedede", &hex)
+                .replace("#DEDEDE", &hex)
                 .replace("#dfdfdf", &hex)
                 .replace("#DFDFDF", &hex)
                 .replace("#555555", &hex);
@@ -416,6 +419,10 @@ pub fn resolve_icon_path(
     }
     let fallbacks: &[&str] = if prefer_dark {
         &[
+            "Colloid-Purple-Catppuccin-Dark",
+            "Colloid-Catppuccin-Dark",
+            "Colloid-Dark",
+            "Colloid",
             "Papirus-Dark",
             "ePapirus-Dark",
             "Papirus",
@@ -428,6 +435,10 @@ pub fn resolve_icon_path(
         ]
     } else {
         &[
+            "Colloid-Purple-Catppuccin-Light",
+            "Colloid-Catppuccin-Light",
+            "Colloid-Light",
+            "Colloid",
             "Papirus-Light",
             "Papirus",
             "ePapirus",
@@ -484,7 +495,16 @@ fn search_theme_dir(theme_dir: &Path, stem: &str, prefer_panel: bool) -> Option<
     let categories: &[&str] = if prefer_panel {
         &["panel", "status", "apps", "actions", "devices", "categories"]
     } else {
-        &["apps", "categories", "places", "actions", "devices", "status", "panel"]
+        &[
+            "apps",
+            "categories",
+            "places",
+            "mimetypes",
+            "actions",
+            "devices",
+            "status",
+            "panel",
+        ]
     };
     let sizes: &[&str] = &[
         "48x48",
@@ -517,8 +537,14 @@ fn search_theme_dir(theme_dir: &Path, stem: &str, prefer_panel: bool) -> Option<
         }
     }
 
-    // Alternative layout (e.g. Breeze / Mint-Y): <theme>/<category>/<size>/<name>.<ext>
-    let alt_sizes: &[&str] = &["48", "32", "24", "22", "64", "scalable", "16", "symbolic"];
+    // Alternative layout (e.g. Colloid / Breeze / Mint-Y): <theme>/<category>/<size>/<name>.<ext>
+    // Prefer `scalable` before `22` for app icons so Colloid's full-color `apps/scalable/*.svg`
+    // wins over monochrome `apps/22/*.svg`.
+    let alt_sizes: &[&str] = if prefer_panel {
+        &["24", "22", "32", "scalable", "48", "64", "16", "symbolic"]
+    } else {
+        &["scalable", "64", "48", "32", "24", "22", "16", "symbolic"]
+    };
     for &cat in categories {
         let cat_dir = theme_dir.join(cat);
         if !cat_dir.is_dir() {
@@ -542,17 +568,27 @@ fn search_theme_dir(theme_dir: &Path, stem: &str, prefer_panel: bool) -> Option<
 }
 
 fn collect_existing_theme_search_dirs(
+    preferred_theme: Option<&str>,
     gtk_theme: Option<&str>,
     roots: &[PathBuf],
     prefer_dark: bool,
     prefer_panel: bool,
 ) -> Vec<PathBuf> {
     let mut themes: Vec<String> = Vec::new();
+    if let Some(pref) = preferred_theme.map(str::trim).filter(|s| !s.is_empty()) {
+        themes.push(pref.to_string());
+    }
     if let Some(user_theme) = gtk_theme {
-        themes.push(user_theme.to_string());
+        if !themes.iter().any(|x| x.eq_ignore_ascii_case(user_theme)) {
+            themes.push(user_theme.to_string());
+        }
     }
     let fallbacks: &[&str] = if prefer_dark {
         &[
+            "Colloid-Purple-Catppuccin-Dark",
+            "Colloid-Catppuccin-Dark",
+            "Colloid-Dark",
+            "Colloid",
             "Papirus-Dark",
             "ePapirus-Dark",
             "Papirus",
@@ -565,6 +601,10 @@ fn collect_existing_theme_search_dirs(
         ]
     } else {
         &[
+            "Colloid-Purple-Catppuccin-Light",
+            "Colloid-Catppuccin-Light",
+            "Colloid-Light",
+            "Colloid",
             "Papirus-Light",
             "Papirus",
             "ePapirus",
@@ -584,7 +624,16 @@ fn collect_existing_theme_search_dirs(
     let categories: &[&str] = if prefer_panel {
         &["panel", "status", "apps", "actions", "devices", "categories"]
     } else {
-        &["apps", "categories", "places", "actions", "devices", "status", "panel"]
+        &[
+            "apps",
+            "categories",
+            "places",
+            "mimetypes",
+            "actions",
+            "devices",
+            "status",
+            "panel",
+        ]
     };
     let sizes: &[&str] = &[
         "scalable",
@@ -670,6 +719,7 @@ pub struct IconLoader {
     /// Cached pre-filtered existing icon directories per `(prefer_dark, prefer_panel)` so
     /// lookups never re-read GTK settings or `stat()` thousands of non-existent theme paths.
     dir_index: HashMap<(bool, bool), Vec<PathBuf>>,
+    preferred_theme: Option<String>,
     gtk_theme_cached: Option<Option<String>>,
     icon_roots_cached: Option<Vec<PathBuf>>,
 }
@@ -677,6 +727,18 @@ pub struct IconLoader {
 impl IconLoader {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the active VEXEL theme's preferred Freedesktop icon theme (takes precedence over
+    /// host GTK `settings.ini` so theme switches take effect immediately, including in nested mode).
+    pub fn set_preferred_theme(&mut self, theme: Option<String>) {
+        let normalized = theme
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if self.preferred_theme != normalized {
+            self.preferred_theme = normalized;
+            self.clear_cache();
+        }
     }
 
     pub fn clear_cache(&mut self) {
@@ -725,6 +787,7 @@ impl IconLoader {
             }
         }
 
+        let preferred = self.preferred_theme.as_deref();
         let gtk_theme = self
             .gtk_theme_cached
             .get_or_insert_with(read_user_gtk_icon_theme)
@@ -734,7 +797,13 @@ impl IconLoader {
             .dir_index
             .entry((prefer_dark, prefer_panel))
             .or_insert_with(|| {
-                collect_existing_theme_search_dirs(gtk_theme, roots, prefer_dark, prefer_panel)
+                collect_existing_theme_search_dirs(
+                    preferred,
+                    gtk_theme,
+                    roots,
+                    prefer_dark,
+                    prefer_panel,
+                )
             });
 
         let png_name = format!("{stem}.png");
@@ -829,6 +898,15 @@ mod tests {
         assert_eq!((trimmed.width, trimmed.height), (16, 16));
         assert_eq!(&trimmed.rgba[0..4], &[136, 57, 239, 255]);
         assert!((trimmed.opaque_fill_ratio() - 1.0).abs() < 1e-3);
+
+        // Colloid dark/light symbolic colors (#dedede / #363636) also tint cleanly
+        let colloid_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+            <rect x="2" y="2" width="12" height="12" fill="#dedede"/>
+        </svg>"##;
+        let tinted = decode_svg_bytes(colloid_svg, 16, Some(Color::rgba(205, 214, 244, 255)))
+            .expect("colloid svg rasterized")
+            .normalize_bounds();
+        assert_eq!(&tinted.rgba[0..4], &[205, 214, 244, 255]);
     }
 
     #[test]

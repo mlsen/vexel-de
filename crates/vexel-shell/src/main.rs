@@ -1290,7 +1290,10 @@ impl ShellApp {
                 }
                 let is_dark = theme.meta.appearance == Appearance::Dark;
                 let text_col = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
-                self.tray_worker.set_appearance(is_dark, text_col);
+                let icon_theme = Some(theme.effective_icon_theme(theme.meta.appearance));
+                self.tray_worker
+                    .set_appearance(is_dark, text_col, icon_theme.clone());
+                self.icon_loader.set_preferred_theme(icon_theme);
                 self.icon_loader.clear_cache();
                 self.rebuild_pinned_entries();
                 self.refresh_window_icons();
@@ -3819,10 +3822,14 @@ fn main() {
     let notify_daemon = start_notification_daemon();
     let sys_worker = SystemWorker::spawn();
     system::spawn_sleep_lock_watcher();
+    let initial_icon_theme = Some(theme.effective_icon_theme(theme.meta.appearance));
     let tray_worker = TrayWorker::spawn(
         theme.meta.appearance == Appearance::Dark,
         Color::from_hex_or(&theme.colors.text_primary, Color::WHITE),
+        initial_icon_theme.clone(),
     );
+    let mut initial_icon_loader = IconLoader::new();
+    initial_icon_loader.set_preferred_theme(initial_icon_theme);
     let system_status = SystemStatus::default();
 
     let night_light_init = ipc_client::get_night_light();
@@ -3866,7 +3873,7 @@ fn main() {
         apps,
         pinned_execs: Vec::new(),
         pinned_apps: Vec::new(),
-        icon_loader: IconLoader::new(),
+        icon_loader: initial_icon_loader,
         pointer: None,
         keyboard: None,
         modifiers: Modifiers::default(),

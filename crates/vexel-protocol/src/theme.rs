@@ -45,6 +45,9 @@ pub struct ThemeMeta {
     pub id: String,
     pub name: String,
     pub appearance: Appearance,
+    /// Optional Freedesktop icon theme name (e.g. `"Colloid-Purple-Catppuccin-Dark"`).
+    #[serde(default)]
+    pub icon_theme: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +131,43 @@ impl Theme {
 
     pub fn scaled_titlebar_height(&self) -> u32 {
         (self.geometry.titlebar_height as f32 * self.typography.ui_scale).round() as u32
+    }
+
+    /// Returns the preferred Freedesktop icon theme name for this VEXEL theme, adapting
+    /// `-Dark`/`-Light` suffixes when an explicit Light/Dark color-scheme override is active.
+    pub fn effective_icon_theme(&self, effective_appearance: Appearance) -> String {
+        let base = match self.meta.icon_theme.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => name,
+            None => {
+                return match effective_appearance {
+                    Appearance::Dark => "Colloid-Dark".to_string(),
+                    Appearance::Light => "Colloid-Light".to_string(),
+                };
+            }
+        };
+        if effective_appearance == self.meta.appearance {
+            return base.to_string();
+        }
+        match effective_appearance {
+            Appearance::Dark => {
+                if let Some(stem) = base.strip_suffix("-Light") {
+                    format!("{stem}-Dark")
+                } else if let Some(stem) = base.strip_suffix("-light") {
+                    format!("{stem}-dark")
+                } else {
+                    base.to_string()
+                }
+            }
+            Appearance::Light => {
+                if let Some(stem) = base.strip_suffix("-Dark") {
+                    format!("{stem}-Light")
+                } else if let Some(stem) = base.strip_suffix("-dark") {
+                    format!("{stem}-light")
+                } else {
+                    base.to_string()
+                }
+            }
+        }
     }
 }
 

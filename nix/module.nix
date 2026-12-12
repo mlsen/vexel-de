@@ -149,6 +149,11 @@ in
       pkgs.gsettings-desktop-schemas
       pkgs.xdg-utils
       pkgs.zenity
+      pkgs.colloid-icon-theme
+      (pkgs.colloid-icon-theme.override {
+        schemeVariants = [ "catppuccin" ];
+        colorVariants = [ "purple" ];
+      })
       pkgs.adwaita-icon-theme
       pkgs.papirus-icon-theme
       pkgs.hicolor-icon-theme

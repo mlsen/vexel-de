@@ -89,12 +89,23 @@ pub fn merge_gtk_settings_ini(existing: &str, theme: &Theme) -> String {
     merge_gtk_settings_ini_with_appearance(existing, theme, theme.meta.appearance)
 }
 
-/// Merges VEXEL dark-mode & font keys into an existing GTK `settings.ini` using an explicit
-/// resolved `Appearance` (for color-scheme overrides).
+/// Merges VEXEL dark-mode, font & optional icon-theme keys into an existing GTK `settings.ini`
+/// using an explicit resolved `Appearance` (for color-scheme overrides).
 pub fn merge_gtk_settings_ini_with_appearance(
     existing: &str,
     theme: &Theme,
     effective_appearance: Appearance,
+) -> String {
+    merge_gtk_settings_ini_with_icon_theme(existing, theme, effective_appearance, None)
+}
+
+/// Merges VEXEL dark-mode, font, decoration-layout & optional icon-theme keys into an existing
+/// GTK `settings.ini` without clobbering unrelated user settings.
+pub fn merge_gtk_settings_ini_with_icon_theme(
+    existing: &str,
+    theme: &Theme,
+    effective_appearance: Appearance,
+    icon_theme: Option<&str>,
 ) -> String {
     let prefer_dark = if effective_appearance == Appearance::Dark {
         "1"
@@ -109,6 +120,7 @@ pub fn merge_gtk_settings_ini_with_appearance(
     // Windows / Mint style window controls on CSD titlebars (Firefox, GTK3/GTK4) instead of
     // GNOME's default `appmenu:close` which hides Minimize & Maximize buttons.
     const DECORATION_LAYOUT: &str = "menu:minimize,maximize,close";
+    let icon_theme = icon_theme.map(str::trim).filter(|s| !s.is_empty());
 
     let mut out = Vec::new();
     let mut in_settings = false;
@@ -116,6 +128,7 @@ pub fn merge_gtk_settings_ini_with_appearance(
     let mut wrote_dark = false;
     let mut wrote_font = false;
     let mut wrote_deco = false;
+    let mut wrote_icon = false;
 
     for line in existing.lines() {
         let trimmed = line.trim();
@@ -132,6 +145,12 @@ pub fn merge_gtk_settings_ini_with_appearance(
                 if !wrote_deco {
                     out.push(format!("gtk-decoration-layout={DECORATION_LAYOUT}"));
                     wrote_deco = true;
+                }
+                if let Some(icon) = icon_theme {
+                    if !wrote_icon {
+                        out.push(format!("gtk-icon-theme-name={icon}"));
+                        wrote_icon = true;
+                    }
                 }
             }
             in_settings = trimmed.eq_ignore_ascii_case("[Settings]");
@@ -158,6 +177,13 @@ pub fn merge_gtk_settings_ini_with_appearance(
                 wrote_deco = true;
                 continue;
             }
+            if trimmed.starts_with("gtk-icon-theme-name") {
+                if let Some(icon) = icon_theme {
+                    out.push(format!("gtk-icon-theme-name={icon}"));
+                    wrote_icon = true;
+                    continue;
+                }
+            }
         }
         out.push(line.to_string());
     }
@@ -170,6 +196,9 @@ pub fn merge_gtk_settings_ini_with_appearance(
         out.push(format!("gtk-application-prefer-dark-theme={prefer_dark}"));
         out.push(format!("gtk-font-name={font_val}"));
         out.push(format!("gtk-decoration-layout={DECORATION_LAYOUT}"));
+        if let Some(icon) = icon_theme {
+            out.push(format!("gtk-icon-theme-name={icon}"));
+        }
     } else if in_settings {
         if !wrote_dark {
             out.push(format!("gtk-application-prefer-dark-theme={prefer_dark}"));
@@ -179,6 +208,11 @@ pub fn merge_gtk_settings_ini_with_appearance(
         }
         if !wrote_deco {
             out.push(format!("gtk-decoration-layout={DECORATION_LAYOUT}"));
+        }
+        if let Some(icon) = icon_theme {
+            if !wrote_icon {
+                out.push(format!("gtk-icon-theme-name={icon}"));
+            }
         }
     }
 
@@ -452,13 +486,84 @@ fn ensure_gtk_css_import(gtk_dir: &Path, vexel_css: &str, written: &mut Vec<Path
     Ok(())
 }
 
-fn merge_qtct_conf(existing: &str, color_scheme_path: &Path) -> String {
+fn xdg_icon_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(home) = env::var("HOME") {
+        let home_path = PathBuf::from(&home);
+        roots.push(home_path.join(".local/share/icons"));
+        roots.push(home_path.join(".icons"));
+        roots.push(home_path.join(".nix-profile/share/icons"));
+        roots.push(home_path.join(".local/state/nix/profiles/profile/share/icons"));
+    }
+    if let Ok(xdg) = env::var("XDG_DATA_DIRS") {
+        for part in xdg.split(':').filter(|s| !s.is_empty()) {
+            roots.push(PathBuf::from(part).join("icons"));
+        }
+    }
+    roots.push(PathBuf::from("/usr/share/icons"));
+    roots.push(PathBuf::from("/run/current-system/sw/share/icons"));
+    let mut dedup = Vec::new();
+    for r in roots {
+        if r.is_dir() && !dedup.contains(&r) {
+            dedup.push(r);
+        }
+    }
+    dedup
+}
+
+/// Resolves the best installed Freedesktop icon theme matching `preferred` and `effective_appearance`.
+/// Returns `None` if none of the known candidates exist on the system (leaving existing user config untouched).
+pub fn select_installed_icon_theme(
+    preferred: &str,
+    effective_appearance: Appearance,
+) -> Option<String> {
+    let roots = xdg_icon_roots();
+    if roots.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<&str> = Vec::new();
+    let pref = preferred.trim();
+    if !pref.is_empty() {
+        candidates.push(pref);
+    }
+    let fallbacks: &[&str] = match effective_appearance {
+        Appearance::Dark => &[
+            "Colloid-Dark",
+            "Colloid",
+            "Papirus-Dark",
+            "Papirus",
+            "Adwaita",
+        ],
+        Appearance::Light => &[
+            "Colloid-Light",
+            "Colloid",
+            "Papirus-Light",
+            "Papirus",
+            "Adwaita",
+        ],
+    };
+    for &fb in fallbacks {
+        if !candidates.iter().any(|c| c.eq_ignore_ascii_case(fb)) {
+            candidates.push(fb);
+        }
+    }
+    for cand in candidates {
+        if roots.iter().any(|root| root.join(cand).is_dir()) {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn merge_qtct_conf(existing: &str, color_scheme_path: &Path, icon_theme: Option<&str>) -> String {
     let path_str = color_scheme_path.to_string_lossy();
+    let icon_theme = icon_theme.map(str::trim).filter(|s| !s.is_empty());
     let mut out = Vec::new();
     let mut in_appearance = false;
     let mut saw_appearance = false;
     let mut wrote_custom = false;
     let mut wrote_path = false;
+    let mut wrote_icon = false;
 
     for line in existing.lines() {
         let trimmed = line.trim();
@@ -471,6 +576,12 @@ fn merge_qtct_conf(existing: &str, color_scheme_path: &Path) -> String {
                 if !wrote_path {
                     out.push(format!("color_scheme_path={path_str}"));
                     wrote_path = true;
+                }
+                if let Some(icon) = icon_theme {
+                    if !wrote_icon {
+                        out.push(format!("icon_theme={icon}"));
+                        wrote_icon = true;
+                    }
                 }
             }
             in_appearance = trimmed.eq_ignore_ascii_case("[Appearance]");
@@ -491,6 +602,13 @@ fn merge_qtct_conf(existing: &str, color_scheme_path: &Path) -> String {
                 wrote_path = true;
                 continue;
             }
+            if trimmed.starts_with("icon_theme=") {
+                if let Some(icon) = icon_theme {
+                    out.push(format!("icon_theme={icon}"));
+                    wrote_icon = true;
+                    continue;
+                }
+            }
         }
         out.push(line.to_string());
     }
@@ -502,12 +620,20 @@ fn merge_qtct_conf(existing: &str, color_scheme_path: &Path) -> String {
         out.push("[Appearance]".to_string());
         out.push("custom_palette=true".to_string());
         out.push(format!("color_scheme_path={path_str}"));
+        if let Some(icon) = icon_theme {
+            out.push(format!("icon_theme={icon}"));
+        }
     } else if in_appearance {
         if !wrote_custom {
             out.push("custom_palette=true".to_string());
         }
         if !wrote_path {
             out.push(format!("color_scheme_path={path_str}"));
+        }
+        if let Some(icon) = icon_theme {
+            if !wrote_icon {
+                out.push(format!("icon_theme={icon}"));
+            }
         }
     }
 
@@ -601,8 +727,11 @@ pub fn sync_theme_into_dir_with_scheme(
     let fish_theme = render_fish_theme(theme);
     ensure_write(&gen_dir.join("starship.toml"), &starship_toml, &mut written)?;
     ensure_write(&gen_dir.join("theme.fish"), &fish_theme, &mut written)?;
+    let preferred_icon = theme.effective_icon_theme(effective_appearance);
+    let resolved_icon = select_installed_icon_theme(&preferred_icon, effective_appearance);
+    let env_icon = resolved_icon.as_deref().unwrap_or(&preferred_icon);
     let env_content = format!(
-        "VEXEL_THEME={}\nVEXEL_APPEARANCE={}\nVEXEL_COLOR_SCHEME={scheme_name}\nVEXEL_COLOR_SCHEME_MODE={}\nVEXEL_ACCENT={}\n",
+        "VEXEL_THEME={}\nVEXEL_APPEARANCE={}\nVEXEL_COLOR_SCHEME={scheme_name}\nVEXEL_COLOR_SCHEME_MODE={}\nVEXEL_ACCENT={}\nVEXEL_ICON_THEME={env_icon}\n",
         theme.meta.id,
         if effective_appearance == Appearance::Dark { "dark" } else { "light" },
         scheme.as_str(),
@@ -617,22 +746,27 @@ pub fn sync_theme_into_dir_with_scheme(
             let dir = config_home.join(gtk_sub);
             let ini_path = dir.join("settings.ini");
             let existing = fs::read_to_string(&ini_path).unwrap_or_default();
-            let merged = merge_gtk_settings_ini_with_appearance(&existing, theme, effective_appearance);
+            let merged = merge_gtk_settings_ini_with_icon_theme(
+                &existing,
+                theme,
+                effective_appearance,
+                resolved_icon.as_deref(),
+            );
             ensure_write(&ini_path, &merged, &mut written)?;
             ensure_gtk_css_import(&dir, &gtk_css, &mut written)?;
         }
 
-        // Qt5ct & Qt6ct color schemes + activate custom_palette in qt5ct.conf / qt6ct.conf
+        // Qt5ct & Qt6ct color schemes + activate custom_palette & icon_theme in qt5ct.conf / qt6ct.conf
         for qt_dir in ["qt5ct", "qt6ct"] {
             let scheme_path = config_home.join(qt_dir).join("colors/vexel.conf");
             ensure_write(&scheme_path, &qt_conf, &mut written)?;
             let conf_path = config_home.join(qt_dir).join(format!("{qt_dir}.conf"));
             let existing = fs::read_to_string(&conf_path).unwrap_or_default();
-            let merged = merge_qtct_conf(&existing, &scheme_path);
+            let merged = merge_qtct_conf(&existing, &scheme_path, resolved_icon.as_deref());
             ensure_write(&conf_path, &merged, &mut written)?;
         }
 
-        // Live xdg-desktop-portal / GNOME / GTK4 / Zed / Chromium / Firefox dark-light, font & button-layout sync
+        // Live xdg-desktop-portal / GNOME / GTK4 / Zed / Chromium / Firefox dark-light, font, icon & button-layout sync
         let font_pt = ((theme.typography.base_size * 72.0 / 96.0).round() as u32).clamp(8, 20);
         let mono_pt = ((theme.typography.mono_size * 72.0 / 96.0).round() as u32).clamp(8, 20);
         let font_val = format!("{} {}", theme.typography.ui_font, font_pt);
@@ -643,6 +777,14 @@ pub fn sync_theme_into_dir_with_scheme(
             "/org/gnome/desktop/interface/color-scheme",
             scheme_name,
         );
+        if let Some(ref icon_name) = resolved_icon {
+            let _ = set_gnome_setting(
+                "org.gnome.desktop.interface",
+                "icon-theme",
+                "/org/gnome/desktop/interface/icon-theme",
+                icon_name,
+            );
+        }
         let _ = set_gnome_setting(
             "org.gnome.desktop.interface",
             "font-name",
@@ -724,5 +866,37 @@ mod tests {
 
         assert_eq!(format_gvariant_string("prefer-dark"), "'prefer-dark'");
         assert_eq!(format_gvariant_string("Inter 10"), "'Inter 10'");
+    }
+
+    #[test]
+    fn syncs_colloid_icon_theme_in_gtk_and_qtct() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-mocha.toml");
+        let theme = Theme::from_file(&path).expect("load catppuccin-mocha");
+        assert_eq!(
+            theme.effective_icon_theme(Appearance::Dark),
+            "Colloid-Purple-Catppuccin-Dark"
+        );
+        assert_eq!(
+            theme.effective_icon_theme(Appearance::Light),
+            "Colloid-Purple-Catppuccin-Light"
+        );
+
+        let existing_gtk = "[Settings]\ngtk-icon-theme-name=Papirus-Dark\n";
+        let merged_gtk = merge_gtk_settings_ini_with_icon_theme(
+            existing_gtk,
+            &theme,
+            Appearance::Dark,
+            Some("Colloid-Purple-Catppuccin-Dark"),
+        );
+        assert!(merged_gtk.contains("gtk-icon-theme-name=Colloid-Purple-Catppuccin-Dark"));
+        assert!(!merged_gtk.contains("Papirus-Dark"));
+
+        let merged_qt = merge_qtct_conf(
+            "[Appearance]\nicon_theme=Papirus-Dark\n",
+            Path::new("/tmp/vexel.conf"),
+            Some("Colloid-Purple-Catppuccin-Dark"),
+        );
+        assert!(merged_qt.contains("icon_theme=Colloid-Purple-Catppuccin-Dark"));
+        assert!(merged_qt.contains("custom_palette=true"));
     }
 }

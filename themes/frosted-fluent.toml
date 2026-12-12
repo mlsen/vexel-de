@@ -2,6 +2,7 @@
 id = "frosted-fluent"
 name = "Frosted Fluent"
 appearance = "dark"
+icon_theme = "Colloid-Dark"
 
 [typography]
 ui_font = "Inter"

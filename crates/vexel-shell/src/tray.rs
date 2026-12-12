@@ -115,6 +115,7 @@ pub enum TrayCommand {
     SetAppearance {
         prefer_dark: bool,
         text_color: Color,
+        icon_theme: Option<String>,
     },
     Refresh,
 }
@@ -405,7 +406,11 @@ pub struct TrayWorker {
 }
 
 impl TrayWorker {
-    pub fn spawn(initial_dark: bool, initial_text_color: Color) -> Self {
+    pub fn spawn(
+        initial_dark: bool,
+        initial_text_color: Color,
+        initial_icon_theme: Option<String>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<TrayCommand>();
         let (items_tx, items_rx) = mpsc::channel::<Vec<TrayItem>>();
         let (menu_tx, menu_rx) = mpsc::channel::<TrayMenuResponse>();
@@ -448,6 +453,7 @@ impl TrayWorker {
                 };
 
                 let mut icons = IconLoader::new();
+                icons.set_preferred_theme(initial_icon_theme);
                 let mut prefer_dark = initial_dark;
                 let mut text_color = initial_text_color;
                 let mut last_sent: Vec<TrayItem> = Vec::new();
@@ -500,7 +506,9 @@ impl TrayWorker {
                         Ok(TrayCommand::SetAppearance {
                             prefer_dark: next_dark,
                             text_color: next_col,
+                            icon_theme: next_icon_theme,
                         }) => {
+                            icons.set_preferred_theme(next_icon_theme);
                             if prefer_dark != next_dark || text_color != next_col {
                                 prefer_dark = next_dark;
                                 text_color = next_col;
@@ -627,10 +635,16 @@ impl TrayWorker {
         latest
     }
 
-    pub fn set_appearance(&self, prefer_dark: bool, text_color: Color) {
+    pub fn set_appearance(
+        &self,
+        prefer_dark: bool,
+        text_color: Color,
+        icon_theme: Option<String>,
+    ) {
         let _ = self.cmd_tx.send(TrayCommand::SetAppearance {
             prefer_dark,
             text_color,
+            icon_theme,
         });
     }
 
