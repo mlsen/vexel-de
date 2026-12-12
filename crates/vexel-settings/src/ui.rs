@@ -4319,6 +4319,7 @@ fn describe_action(action: &BindAction) -> String {
         BindAction::CloseFocused => vexel_i18n::t("settings.keybinds.desc_close"),
         BindAction::ToggleLauncher => vexel_i18n::t("settings.keybinds.desc_launcher"),
         BindAction::ToggleStartMenu => vexel_i18n::t("settings.keybinds.desc_start"),
+        BindAction::ToggleEmoji => vexel_i18n::t("settings.keybinds.desc_emoji"),
         BindAction::SetTheme(t) => vexel_i18n::tf("settings.keybinds.desc_theme", &[("theme", t)]),
         BindAction::SetScale(sc) => vexel_i18n::tf(
             "settings.keybinds.desc_scale",

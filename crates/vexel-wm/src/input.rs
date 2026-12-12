@@ -525,6 +525,7 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
         }
         BindAction::ToggleLauncher => state.notify_shell("toggle_launcher"),
         BindAction::ToggleStartMenu => state.notify_shell("toggle_start"),
+        BindAction::ToggleEmoji => state.notify_shell("toggle_emoji"),
         BindAction::CloseFocused => state.close_focused(),
         BindAction::SetTheme(name) => {
             if let Err(err) = state.load_theme(&name) {

@@ -37,6 +37,7 @@ pub enum BindAction {
     CloseFocused,
     ToggleLauncher,
     ToggleStartMenu,
+    ToggleEmoji,
     SetTheme(String),
     SetScale(f32),
     SwitchDesktop(u8),
@@ -431,6 +432,11 @@ impl Default for VexelConfig {
                     mods: Modifiers { super_key: true, ..Default::default() },
                     key: "Space".into(),
                     action: BindAction::ToggleLauncher,
+                },
+                Keybind {
+                    mods: Modifiers { super_key: true, ..Default::default() },
+                    key: "period".into(),
+                    action: BindAction::ToggleEmoji,
                 },
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
@@ -1410,6 +1416,7 @@ fn format_action_kdl(action: &BindAction) -> String {
         BindAction::CloseFocused => "close-focused".to_string(),
         BindAction::ToggleLauncher => "toggle-launcher".to_string(),
         BindAction::ToggleStartMenu => "toggle-start-menu".to_string(),
+        BindAction::ToggleEmoji => "toggle-emoji".to_string(),
         BindAction::SetTheme(t) => format!("theme \"{}\"", escape_kdl_str(t)),
         BindAction::SetScale(s) => format!("scale {:.2}", s.clamp(0.5, 3.0)),
         BindAction::SwitchDesktop(d) => format!("desktop {}", (*d).clamp(1, 9)),
@@ -1494,6 +1501,7 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
         "minimize-focused" | "minimize" => Ok(BindAction::MinimizeFocused),
         "toggle-launcher" => Ok(BindAction::ToggleLauncher),
         "toggle-start-menu" => Ok(BindAction::ToggleStartMenu),
+        "toggle-emoji" => Ok(BindAction::ToggleEmoji),
         "close-focused" | "close" => Ok(BindAction::CloseFocused),
         "theme" => {
             let name = arg_str().ok_or_else(|| ConfigError::Invalid("theme requires theme name".into()))?;

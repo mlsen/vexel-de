@@ -61,6 +61,7 @@ let
 
     keybinds {
         bind "Super+Space" { toggle-launcher; }
+        bind "Super+period" { toggle-emoji; }
         bind "Super+d" { toggle-start-menu; }
         bind "Super+Return" { spawn "vexel-term"; }
         bind "Super+e" { spawn "vexel-files"; }

@@ -5,12 +5,14 @@ use vexel_ui::{Canvas, Color, IconLoader, ScrollbarMetrics, TextAlign, TextEngin
 
 use crate::apps::{find_app_for_id, fuzzy_score, DesktopApp};
 use crate::calc::evaluate_math;
+use crate::emoji::search_emojis;
 use crate::ipc_client;
 use crate::taskbar::HitRect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
     Launcher,
+    Emoji,
     StartMenu,
 }
 
@@ -23,6 +25,7 @@ pub enum OverlayAction {
     Reload,
     OpenLauncher,
     CalcResult(String),
+    CopyEmoji(String),
     PowerAction(&'static str),
 }
 
@@ -94,7 +97,7 @@ impl OverlayState {
 
     pub fn visible_rows(&self) -> usize {
         match self.kind {
-            OverlayKind::Launcher => 7,
+            OverlayKind::Launcher | OverlayKind::Emoji => 7,
             OverlayKind::StartMenu => 8,
         }
     }
@@ -144,15 +147,20 @@ impl OverlayState {
 
     pub fn logical_size(&self) -> (u32, u32) {
         let (w, h) = match self.kind {
-            OverlayKind::Launcher => (580, 390),
+            OverlayKind::Launcher | OverlayKind::Emoji => (580, 390),
             OverlayKind::StartMenu => (468, 412),
         };
         (vexel_ui::scale_logical_u32(w), vexel_ui::scale_logical_u32(h))
     }
 
     pub fn mode_label(&self) -> &'static str {
+        if self.kind == OverlayKind::Emoji {
+            return "EMOJI";
+        }
         let q = self.input.text().trim();
-        if q.starts_with('>') {
+        if q.starts_with(':') {
+            "EMOJI"
+        } else if q.starts_with('>') {
             "CMD"
         } else if q.starts_with('@') {
             "WIN"
@@ -223,7 +231,48 @@ impl OverlayState {
             return;
         }
 
+        if self.kind == OverlayKind::Emoji {
+            let sub = q.strip_prefix(':').unwrap_or(q).trim();
+            let copy_hint = vexel_i18n::t("shell.overlay.emoji_subtitle");
+            self.items = search_emojis(sub)
+                .into_iter()
+                .map(|e| OverlayItem {
+                    badge: e.glyph.to_string(),
+                    icon_name: String::new(),
+                    title: e.name.to_string(),
+                    subtitle: format!("{} · {copy_hint}", e.keywords),
+                    tag: "EMOJI",
+                    is_calc: false,
+                    action: OverlayAction::CopyEmoji(e.glyph.to_string()),
+                })
+                .collect();
+            self.selected = self.selected.min(self.items.len().saturating_sub(1));
+            self.scroll_offset = 0;
+            self.ensure_selected_visible();
+            return;
+        }
+
         // Launcher mode:
+        if let Some(sub) = q.strip_prefix(':') {
+            let copy_hint = vexel_i18n::t("shell.overlay.emoji_subtitle");
+            self.items = search_emojis(sub.trim())
+                .into_iter()
+                .map(|e| OverlayItem {
+                    badge: e.glyph.to_string(),
+                    icon_name: String::new(),
+                    title: e.name.to_string(),
+                    subtitle: format!("{} · {copy_hint}", e.keywords),
+                    tag: "EMOJI",
+                    is_calc: false,
+                    action: OverlayAction::CopyEmoji(e.glyph.to_string()),
+                })
+                .collect();
+            self.selected = self.selected.min(self.items.len().saturating_sub(1));
+            self.scroll_offset = 0;
+            self.ensure_selected_visible();
+            return;
+        }
+
         if let Some((expr, formatted)) = evaluate_math(q) {
             results.push((
                 2000,
@@ -394,7 +443,9 @@ impl OverlayState {
 
         let layout_s = vexel_ui::ui_layout_scale(buf_scale);
         match self.kind {
-            OverlayKind::Launcher => self.render_launcher(canvas, text, icons, theme, layout_s),
+            OverlayKind::Launcher | OverlayKind::Emoji => {
+                self.render_launcher(canvas, text, icons, theme, layout_s)
+            }
             OverlayKind::StartMenu => self.render_start_menu(canvas, text, icons, theme, layout_s),
         }
     }
@@ -525,7 +576,11 @@ impl OverlayState {
 
         let input_x = pad + (24.0 * s).round() as i32;
         let input_w = (pill_x - input_x - pad).max(40);
-        let placeholder = vexel_i18n::t("shell.overlay.launcher_placeholder");
+        let placeholder = if self.kind == OverlayKind::Emoji {
+            vexel_i18n::t("shell.overlay.emoji_placeholder")
+        } else {
+            vexel_i18n::t("shell.overlay.launcher_placeholder")
+        };
         let inp_h = (head_h - (10.0 * s).round() as i32).max((26.0 * s).round() as i32);
         let inp_y = (head_h - inp_h) / 2;
         self.input.render(
@@ -543,7 +598,11 @@ impl OverlayState {
         );
 
         // Footer bar content
-        let footer_txt = vexel_i18n::t("shell.overlay.launcher_footer");
+        let footer_txt = if self.kind == OverlayKind::Emoji {
+            vexel_i18n::t("shell.overlay.emoji_footer")
+        } else {
+            vexel_i18n::t("shell.overlay.launcher_footer")
+        };
         text.draw_text(
             canvas,
             &footer_txt,
@@ -658,6 +717,7 @@ impl OverlayState {
                     dh,
                 );
             } else {
+                let is_emoji = item.tag == "EMOJI";
                 let badge_col = if item.is_calc { ok_col } else { accent };
                 canvas.fill_rounded_rect(bx as f32, by as f32, badge_s as f32, badge_s as f32, 4.0 * s, surface);
                 canvas.stroke_rounded_rect(
@@ -677,11 +737,11 @@ impl OverlayState {
                     badge_s,
                     badge_s,
                     TextStyle {
-                        font_family: Some(&mono_font),
-                        monospace: true,
-                        size: 10.5 * s,
-                        bold: true,
-                        color: badge_col,
+                        font_family: if is_emoji { None } else { Some(&mono_font) },
+                        monospace: !is_emoji,
+                        size: if is_emoji { 16.5 * s } else { 10.5 * s },
+                        bold: !is_emoji,
+                        color: if is_emoji { text_pri } else { badge_col },
                         align: TextAlign::Center,
                     },
                 );
@@ -1210,6 +1270,10 @@ pub fn execute_action(action: OverlayAction, current_query: &mut String) -> Opti
         OverlayAction::CalcResult(res) => {
             let _ = vexel_ui::write_clipboard_text(&res);
             *current_query = res;
+            None
+        }
+        OverlayAction::CopyEmoji(emoji) => {
+            let _ = vexel_ui::write_clipboard_text(&emoji);
             None
         }
         OverlayAction::PowerAction(cmd) => {

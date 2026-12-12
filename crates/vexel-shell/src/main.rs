@@ -1,6 +1,7 @@
 mod apps;
 mod calc;
 mod calendar;
+mod emoji;
 mod ipc_client;
 mod notifications;
 mod osd;
@@ -602,6 +603,7 @@ impl ShellApp {
         let surface = self.compositor_state.create_surface(qh);
         let ns = match kind {
             OverlayKind::Launcher => "vexel-launcher",
+            OverlayKind::Emoji => "vexel-emoji",
             OverlayKind::StartMenu => "vexel-start-menu",
         };
         let layer = self.layer_shell.create_layer_surface(
@@ -613,7 +615,7 @@ impl ShellApp {
         );
 
         match kind {
-            OverlayKind::Launcher => {
+            OverlayKind::Launcher | OverlayKind::Emoji => {
                 layer.set_anchor(Anchor::TOP);
                 layer.set_margin(88, 0, 0, 0);
             }
@@ -3668,6 +3670,8 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                     let trimmed = line.trim();
                     if trimmed == "toggle_launcher" {
                         app.open_or_toggle_overlay(OverlayKind::Launcher, None, qh);
+                    } else if trimmed == "toggle_emoji" {
+                        app.open_or_toggle_overlay(OverlayKind::Emoji, None, qh);
                     } else if trimmed == "toggle_start" {
                         app.open_or_toggle_overlay(OverlayKind::StartMenu, None, qh);
                     } else if trimmed == "toggle_quick_settings" {
