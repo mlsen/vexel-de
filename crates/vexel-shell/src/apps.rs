@@ -222,7 +222,7 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
     }
 
     let final_exec = if terminal {
-        format!("foot -f monospace:size=11 -e {raw_exec}")
+        format!("vexel-term -e {raw_exec}")
     } else {
         raw_exec
     };

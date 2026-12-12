@@ -126,7 +126,8 @@ impl QuickSettingsState {
 
         let is_fluent = theme.effects.blur_radius > 0;
         let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 252));
-        let card = Color::from_hex_or(&theme.colors.titlebar, Color::rgba(20, 23, 31, 255));
+        let card_raw = Color::from_hex_or(&theme.colors.titlebar, Color::rgba(20, 23, 31, 255));
+        let card = if is_fluent { card_raw.with_alpha(196) } else { card_raw };
         let border = if is_fluent {
             Color::rgba(158, 184, 236, 62)
         } else {
@@ -168,13 +169,15 @@ impl QuickSettingsState {
 
         // 1. Header
         let hdr_h = (24.0 * s).round() as i32;
+        let settings_w = (82.0 * s).round() as i32;
+        let close_w = (24.0 * s).round() as i32;
         let qs_title = vexel_i18n::t("shell.quick_settings.title");
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &qs_title,
             pad,
             y,
-            w - pad * 2 - (28.0 * s).round() as i32,
+            (w - pad * 2 - close_w - settings_w - (12.0 * s).round() as i32).max(40),
             hdr_h,
             TextStyle {
                 font_family: Some(&ui_font),
@@ -185,8 +188,6 @@ impl QuickSettingsState {
                 align: TextAlign::Left,
             },
         );
-        let settings_w = (82.0 * s).round() as i32;
-        let close_w = (24.0 * s).round() as i32;
         let settings_rect = HitRect {
             x: w - pad - close_w - (6.0 * s).round() as i32 - settings_w,
             y,

@@ -207,6 +207,9 @@ impl PopupMenuState {
         for (idx, entry) in self.entries.iter().enumerate().skip(skip) {
             match entry {
                 PopupMenuEntry::Separator => {
+                    if y + sep_h > h - pad + 2 {
+                        break;
+                    }
                     let sy = y + sep_h / 2;
                     canvas.fill_rect(
                         (pad + (4.0 * s) as i32) as f32,
@@ -357,8 +360,14 @@ pub fn render_tooltip(
     let h = canvas.height() as i32;
     let s = vexel_ui::ui_layout_scale(buf_scale);
 
-    let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 255)).with_alpha(248);
-    let border = Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255));
+    let is_fluent = theme.effects.blur_radius > 0;
+    let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 255))
+        .with_alpha(if is_fluent { 226 } else { 248 });
+    let border = if is_fluent {
+        Color::rgba(158, 184, 236, 72)
+    } else {
+        Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255))
+    };
     let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
     let ui_font = theme.typography.ui_font.clone();
     let radius = (5.0 * s).clamp(4.0, 9.0);
@@ -366,7 +375,7 @@ pub fn render_tooltip(
     canvas.clear(Color::TRANSPARENT);
     canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg);
     canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.0 * s).max(1.0), border);
-    text.draw_text(
+    text.draw_text_ellipsized(
         canvas,
         label,
         (8.0 * s) as i32,

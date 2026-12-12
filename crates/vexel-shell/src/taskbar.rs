@@ -916,7 +916,9 @@ impl TaskbarState {
                 }
                 let bin = pin.exec.split_whitespace().next().unwrap_or(&pin.exec);
                 let is_running = self.windows.iter().any(|w| {
+                    let tail = w.app_id.rsplit('.').next().unwrap_or(&w.app_id);
                     w.app_id.eq_ignore_ascii_case(bin)
+                        || tail.eq_ignore_ascii_case(bin)
                         || w.app_id.eq_ignore_ascii_case(&pin.exec)
                         || w.app_id.eq_ignore_ascii_case(&pin.config_key)
                 });
@@ -946,19 +948,23 @@ impl TaskbarState {
         self.overflow_windows.clear();
         let avail_w = (right_boundary - cursor_x).max(0);
         let count = self.windows.len();
-        if count > 0 && avail_w >= 80 {
+        if count > 0 && avail_w >= (44.0 * s).round() as i32 {
             let max_btn_w = (195.0 * s).round() as i32;
             let min_btn_w = (96.0 * s).round() as i32;
             let overflow_pill_w = (38.0 * s).round() as i32;
             let total_min_needed =
                 (count as i32) * min_btn_w + gap * (count.saturating_sub(1) as i32);
             let task_limit_x = if total_min_needed > avail_w {
-                (right_boundary - overflow_pill_w - gap).max(cursor_x + min_btn_w)
+                (right_boundary - overflow_pill_w - gap).max(cursor_x)
             } else {
                 right_boundary
             };
             let task_avail_w = (task_limit_x - cursor_x).max(0);
-            let max_fit = ((task_avail_w + gap) / (min_btn_w + gap)).max(1) as usize;
+            let max_fit = if task_avail_w < min_btn_w {
+                0
+            } else {
+                ((task_avail_w + gap) / (min_btn_w + gap)) as usize
+            };
             let shown_count = count.min(max_fit);
             let total_gaps = gap * (shown_count.saturating_sub(1) as i32);
             let btn_w = ((task_avail_w - total_gaps) / shown_count.max(1) as i32)

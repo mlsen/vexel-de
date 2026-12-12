@@ -347,15 +347,22 @@ impl NotificationStore {
 
         canvas.clear(Color::TRANSPARENT);
 
+        let is_fluent = theme.effects.blur_radius > 0;
         let bg = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 248));
-        let border = Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255));
+        let border = if is_fluent {
+            Color::rgba(158, 184, 236, 72)
+        } else {
+            Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255))
+        };
         let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let err = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
         let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
         let text_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
         let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
 
-        let card_bg = if theme.meta.appearance == Appearance::Light {
+        let card_bg = if is_fluent {
+            bg.with_alpha(222)
+        } else if theme.meta.appearance == Appearance::Light {
             bg.with_alpha(248)
         } else {
             bg.with_alpha(244)
@@ -426,7 +433,7 @@ impl NotificationStore {
             // Top row: app name + timestamp + dismiss "×"
             let meta_h = (18.0 * s).round() as i32;
             let meta_y = y + (8.0 * s).round() as i32;
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &item.app_name,
                 content_x,
@@ -540,15 +547,27 @@ impl NotificationStore {
 
 fn strip_basic_markup(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            '\n' | '\r' if !in_tag => out.push(' '),
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        // Only strip actual HTML/Pango tags (`<tag>` / `</tag>`), never bare `<` like "CPU < 50%"!
+        if ch == '<' {
+            if let Some(next) = chars.get(i + 1) {
+                if next.is_ascii_alphabetic() || *next == '/' || *next == '!' {
+                    if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '>') {
+                        i += rel_end + 2;
+                        continue;
+                    }
+                }
+            }
         }
+        if ch == '\n' || ch == '\r' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+        i += 1;
     }
     out.replace("&amp;", "&")
         .replace("&lt;", "<")

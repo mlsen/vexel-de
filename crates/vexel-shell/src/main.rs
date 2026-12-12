@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
     delegate_registry, delegate_seat, delegate_shm,
     output::{OutputHandler, OutputState},
@@ -30,7 +30,7 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
-        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
     },
     shell::{
@@ -79,6 +79,7 @@ struct OutputTaskbar {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     frame_pending_since: Option<Instant>,
@@ -91,6 +92,7 @@ struct ActiveOverlay {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     frame_pending_since: Option<Instant>,
@@ -103,6 +105,7 @@ struct ActiveQuickSettings {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     frame_pending_since: Option<Instant>,
@@ -115,6 +118,7 @@ struct ActiveCalendar {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -126,6 +130,7 @@ struct ActiveToastStack {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -136,6 +141,7 @@ struct ActivePopupMenu {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -147,6 +153,7 @@ struct ActiveTooltip {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -158,6 +165,7 @@ struct ActiveOsd {
     pool: SlotPool,
     width: u32,
     height: u32,
+    buf_scale: u32,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -223,6 +231,7 @@ struct ShellApp {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
+    scroll_accum: f64,
     exit: bool,
 
     text_engine: TextEngine,
@@ -233,15 +242,50 @@ struct ShellApp {
 }
 
 impl ShellApp {
+    fn output_buf_scale(&self, target_output: Option<&wl_output::WlOutput>) -> u32 {
+        if let Some(out) = target_output {
+            if let Some(info) = self.output_state.info(out) {
+                return info.scale_factor.clamp(1, 3) as u32;
+            }
+        }
+        self.bars
+            .first()
+            .map(|b| b.buf_scale)
+            .unwrap_or(1)
+            .clamp(1, 3)
+    }
+
+    fn consume_scroll_steps(&mut self, vertical: AxisScroll) -> i32 {
+        if vertical.discrete != 0 {
+            self.scroll_accum = 0.0;
+            return vertical.discrete;
+        }
+        if vertical.stop {
+            self.scroll_accum = 0.0;
+            return 0;
+        }
+        self.scroll_accum += vertical.absolute;
+        const STEP_PX: f64 = 15.0;
+        let steps = (self.scroll_accum / STEP_PX).trunc() as i32;
+        if steps != 0 {
+            self.scroll_accum -= (steps as f64) * STEP_PX;
+        }
+        steps
+    }
+
     fn create_bar_for_output(&mut self, output: wl_output::WlOutput, qh: &QueueHandle<Self>) {
         if self.bars.iter().any(|b| b.wl_output == output) {
             return;
         }
-        let output_name = self
-            .output_state
-            .info(&output)
-            .and_then(|i| i.name)
+        let info = self.output_state.info(&output);
+        let output_name = info
+            .as_ref()
+            .and_then(|i| i.name.clone())
             .unwrap_or_default();
+        let buf_scale = info
+            .as_ref()
+            .map(|i| i.scale_factor.clamp(1, 3) as u32)
+            .unwrap_or(1);
         let is_primary = self.bars.is_empty();
         let bar_h = self.theme.geometry.taskbar_height.max(32);
 
@@ -259,8 +303,11 @@ impl ShellApp {
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.commit();
 
-        let pool = SlotPool::new((1920 * bar_h * 4 * 2) as usize, &self.shm)
-            .expect("failed to create taskbar wl_shm pool");
+        let init_pool_bytes = (1920 * bar_h * 4 * buf_scale * buf_scale * 2) as usize;
+        let Ok(pool) = SlotPool::new(init_pool_bytes, &self.shm) else {
+            warn!(output = %output_name, "failed to create taskbar wl_shm pool");
+            return;
+        };
 
         let mut tb = TaskbarState::new(
             self.theme.clone(),
@@ -282,7 +329,7 @@ impl ShellApp {
         tb.tray_items = self.tray_items.clone();
         tb.pinned_apps = self.pinned_apps.clone();
 
-        info!(output = %output_name, primary = is_primary, height = bar_h, "created per-monitor taskbar");
+        info!(output = %output_name, primary = is_primary, height = bar_h, scale = buf_scale, "created per-monitor taskbar");
 
         self.bars.push(OutputTaskbar {
             wl_output: output,
@@ -291,6 +338,7 @@ impl ShellApp {
             pool,
             width: 1280,
             height: bar_h,
+            buf_scale,
             configured: false,
             dirty: true,
             frame_pending_since: None,
@@ -579,14 +627,19 @@ impl ShellApp {
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.commit();
 
-        let pool = SlotPool::new((w * h * 4 * 4) as usize, &self.shm)
-            .expect("failed to allocate overlay wl_shm pool");
+        let buf_scale = self.output_buf_scale(target_output);
+        let pool_bytes = (w * h * 4 * buf_scale * buf_scale * 2) as usize;
+        let Ok(pool) = SlotPool::new(pool_bytes, &self.shm) else {
+            warn!("failed to allocate overlay wl_shm pool");
+            return;
+        };
 
         self.overlay = Some(ActiveOverlay {
             layer,
             pool,
             width: w,
             height: h,
+            buf_scale,
             configured: false,
             dirty: true,
             frame_pending_since: None,
@@ -644,14 +697,19 @@ impl ShellApp {
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.commit();
 
-        let pool = SlotPool::new((QS_WIDTH * qs_h * 4 * 4) as usize, &self.shm)
-            .expect("failed to allocate quick settings wl_shm pool");
+        let buf_scale = self.output_buf_scale(target_output);
+        let pool_bytes = (QS_WIDTH * qs_h * 4 * buf_scale * buf_scale * 2) as usize;
+        let Ok(pool) = SlotPool::new(pool_bytes, &self.shm) else {
+            warn!("failed to allocate quick settings wl_shm pool");
+            return;
+        };
 
         self.quick_settings = Some(ActiveQuickSettings {
             layer,
             pool,
             width: QS_WIDTH,
             height: qs_h,
+            buf_scale,
             configured: false,
             dirty: true,
             frame_pending_since: None,
@@ -703,14 +761,19 @@ impl ShellApp {
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.commit();
 
-        let pool = SlotPool::new((CAL_WIDTH * CAL_HEIGHT * 4 * 4) as usize, &self.shm)
-            .expect("failed to allocate calendar wl_shm pool");
+        let buf_scale = self.output_buf_scale(target_output);
+        let pool_bytes = (CAL_WIDTH * CAL_HEIGHT * 4 * buf_scale * buf_scale * 2) as usize;
+        let Ok(pool) = SlotPool::new(pool_bytes, &self.shm) else {
+            warn!("failed to allocate calendar wl_shm pool");
+            return;
+        };
 
         self.calendar = Some(ActiveCalendar {
             layer,
             pool,
             width: CAL_WIDTH,
             height: CAL_HEIGHT,
+            buf_scale,
             configured: false,
             dirty: true,
             canvas: None,
@@ -776,14 +839,19 @@ impl ShellApp {
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         layer.commit();
 
-        let pool = SlotPool::new((mw * mh * 4 * 4) as usize, &self.shm)
-            .expect("failed to allocate popup menu wl_shm pool");
+        let buf_scale = self.output_buf_scale(target_output);
+        let pool_bytes = (mw * mh * 4 * buf_scale * buf_scale * 2) as usize;
+        let Ok(pool) = SlotPool::new(pool_bytes, &self.shm) else {
+            warn!("failed to allocate popup menu wl_shm pool");
+            return;
+        };
 
         self.popup_menu = Some(ActivePopupMenu {
             layer,
             pool,
             width: mw,
             height: mh,
+            buf_scale,
             configured: false,
             dirty: true,
             canvas: None,
@@ -838,14 +906,19 @@ impl ShellApp {
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.commit();
 
-        let pool = SlotPool::new((tw * th * 4 * 4) as usize, &self.shm)
-            .expect("failed to allocate tooltip wl_shm pool");
+        let buf_scale = self.output_buf_scale(target_output);
+        let pool_bytes = (tw * th * 4 * buf_scale * buf_scale * 2) as usize;
+        let Ok(pool) = SlotPool::new(pool_bytes, &self.shm) else {
+            warn!("failed to allocate tooltip wl_shm pool");
+            return;
+        };
 
         self.tooltip = Some(ActiveTooltip {
             layer,
             pool,
             width: tw,
             height: th,
+            buf_scale,
             configured: false,
             dirty: true,
             canvas: None,
@@ -963,7 +1036,13 @@ impl ShellApp {
             if next != self.system_status {
                 self.system_status = next;
                 self.sync_taskbar_status_fields();
+                let desired_h = quick_settings_height(&self.system_status);
                 if let Some(qs) = &mut self.quick_settings {
+                    if qs.height != desired_h {
+                        qs.height = desired_h;
+                        qs.layer.set_size(QS_WIDTH, desired_h);
+                        qs.layer.commit();
+                    }
                     qs.dirty = true;
                 }
             }
@@ -1044,14 +1123,19 @@ impl ShellApp {
                     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
                     layer.commit();
 
-                    let pool = SlotPool::new((w * h * 4 * 4) as usize, &self.shm)
-                        .expect("failed to allocate toast wl_shm pool");
+                    let buf_scale = self.output_buf_scale(primary_out.as_ref());
+                    let pool_bytes = (w * h * 4 * buf_scale * buf_scale * 2) as usize;
+                    let Ok(pool) = SlotPool::new(pool_bytes, &self.shm) else {
+                        warn!("failed to allocate toast wl_shm pool");
+                        return;
+                    };
 
                     self.toast_stack = Some(ActiveToastStack {
                         layer,
                         pool,
                         width: w,
                         height: h,
+                        buf_scale,
                         configured: false,
                         dirty: true,
                         canvas: None,
@@ -1243,7 +1327,7 @@ impl ShellApp {
             let wm_pss = ipc_client::get_stats()
                 .map(|s| s.wm_pss_kib)
                 .unwrap_or(self.wm_pss_kib);
-            if sh_pss != self.shell_pss_kib || wm_pss != self.wm_pss_kib {
+            if sh_pss / 1024 != self.shell_pss_kib / 1024 || wm_pss / 1024 != self.wm_pss_kib / 1024 {
                 self.shell_pss_kib = sh_pss;
                 self.wm_pss_kib = wm_pss;
                 for bar in &mut self.bars {
@@ -1265,16 +1349,22 @@ impl ShellApp {
             return;
         }
 
-        let buf_scale: u32 = 2;
+        let is_opaque = self.theme.effects.blur_radius == 0;
+        let buf_scale = bar.buf_scale.clamp(1, 3);
         let phys_w = bar.width * buf_scale;
         let phys_h = bar.height * buf_scale;
         let stride = phys_w as i32 * 4;
+        let format = if is_opaque {
+            wl_shm::Format::Xrgb8888
+        } else {
+            wl_shm::Format::Argb8888
+        };
 
         let Ok((buffer, shm_canvas)) = bar.pool.create_buffer(
             phys_w as i32,
             phys_h as i32,
             stride,
-            wl_shm::Format::Argb8888,
+            format,
         ) else {
             warn!("failed to allocate wl_shm buffer for taskbar");
             return;
@@ -1295,6 +1385,14 @@ impl ShellApp {
         }
 
         let surface = bar.layer.wl_surface();
+        if is_opaque {
+            if let Ok(region) = Region::new(&self.compositor_state) {
+                region.add(0, 0, bar.width as i32, bar.height as i32);
+                surface.set_opaque_region(Some(region.wl_region()));
+            }
+        } else {
+            surface.set_opaque_region(None);
+        }
         surface.set_buffer_scale(buf_scale as i32);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
@@ -1315,7 +1413,7 @@ impl ShellApp {
             return;
         }
 
-        let buf_scale: u32 = 2;
+        let buf_scale = ov.buf_scale.clamp(1, 3);
         let phys_w = ov.width * buf_scale;
         let phys_h = ov.height * buf_scale;
         let stride = phys_w as i32 * 4;
@@ -1365,7 +1463,7 @@ impl ShellApp {
             return;
         }
 
-        let buf_scale: u32 = 2;
+        let buf_scale = qs.buf_scale.clamp(1, 3);
         let phys_w = qs.width * buf_scale;
         let phys_h = qs.height * buf_scale;
         let stride = phys_w as i32 * 4;
@@ -1424,7 +1522,7 @@ impl ShellApp {
             return;
         }
 
-        let buf_scale: u32 = 2;
+        let buf_scale = cal.buf_scale.clamp(1, 3);
         let phys_w = cal.width * buf_scale;
         let phys_h = cal.height * buf_scale;
         let stride = phys_w as i32 * 4;
@@ -1479,7 +1577,7 @@ impl ShellApp {
             return;
         }
 
-        let buf_scale: u32 = 2;
+        let buf_scale = ts.buf_scale.clamp(1, 3);
         let phys_w = ts.width * buf_scale;
         let phys_h = ts.height * buf_scale;
         let stride = phys_w as i32 * 4;
@@ -1531,7 +1629,7 @@ impl ShellApp {
         if !pm.configured || pm.width == 0 || pm.height == 0 {
             return;
         }
-        let buf_scale: u32 = 2;
+        let buf_scale = pm.buf_scale.clamp(1, 3);
         let phys_w = pm.width * buf_scale;
         let phys_h = pm.height * buf_scale;
         let stride = phys_w as i32 * 4;
@@ -1573,7 +1671,7 @@ impl ShellApp {
         if !tt.configured || tt.width == 0 || tt.height == 0 {
             return;
         }
-        let buf_scale: u32 = 2;
+        let buf_scale = tt.buf_scale.clamp(1, 3);
         let phys_w = tt.width * buf_scale;
         let phys_h = tt.height * buf_scale;
         let stride = phys_w as i32 * 4;
@@ -1639,12 +1737,14 @@ impl ShellApp {
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.commit();
 
-        if let Ok(pool) = SlotPool::new((w * h * 4 * 4) as usize, &self.shm) {
+        let buf_scale = self.output_buf_scale(None);
+        if let Ok(pool) = SlotPool::new((w * h * 4 * buf_scale * buf_scale * 2) as usize, &self.shm) {
             self.osd = Some(ActiveOsd {
                 layer,
                 pool,
                 width: w,
                 height: h,
+                buf_scale,
                 configured: false,
                 dirty: true,
                 canvas: None,
@@ -1684,6 +1784,22 @@ impl ShellApp {
                     qh,
                 );
             }
+            "mic_mute" => {
+                self.sys_worker.toggle_mic_mute();
+                self.show_osd(OsdKind::MicToggle, qh);
+            }
+            "media_play_pause" => {
+                self.sys_worker.media_control("play-pause");
+                self.show_osd(OsdKind::Media("Play / Pause"), qh);
+            }
+            "media_next" => {
+                self.sys_worker.media_control("next");
+                self.show_osd(OsdKind::Media("Next Track"), qh);
+            }
+            "media_prev" => {
+                self.sys_worker.media_control("previous");
+                self.show_osd(OsdKind::Media("Previous Track"), qh);
+            }
             "bright_up" => {
                 if let Some(cur) = self.system_status.brightness_pct {
                     let next = cur.saturating_add(5).clamp(5, 100);
@@ -1721,7 +1837,7 @@ impl ShellApp {
         if !osd.configured || osd.width == 0 || osd.height == 0 {
             return;
         }
-        let buf_scale: u32 = 2;
+        let buf_scale = osd.buf_scale.clamp(1, 3);
         let phys_w = osd.width * buf_scale;
         let phys_h = osd.height * buf_scale;
         let stride = phys_w as i32 * 4;
@@ -2066,10 +2182,60 @@ impl CompositorHandler for ShellApp {
     fn scale_factor_changed(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _new_factor: i32,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
     ) {
+        let scale = new_factor.clamp(1, 3) as u32;
+        for bar in &mut self.bars {
+            if bar.layer.wl_surface() == surface && bar.buf_scale != scale {
+                bar.buf_scale = scale;
+                bar.dirty = true;
+            }
+        }
+        if let Some(ov) = &mut self.overlay {
+            if ov.layer.wl_surface() == surface && ov.buf_scale != scale {
+                ov.buf_scale = scale;
+                ov.dirty = true;
+            }
+        }
+        if let Some(qs) = &mut self.quick_settings {
+            if qs.layer.wl_surface() == surface && qs.buf_scale != scale {
+                qs.buf_scale = scale;
+                qs.dirty = true;
+            }
+        }
+        if let Some(cal) = &mut self.calendar {
+            if cal.layer.wl_surface() == surface && cal.buf_scale != scale {
+                cal.buf_scale = scale;
+                cal.dirty = true;
+            }
+        }
+        if let Some(ts) = &mut self.toast_stack {
+            if ts.layer.wl_surface() == surface && ts.buf_scale != scale {
+                ts.buf_scale = scale;
+                ts.dirty = true;
+            }
+        }
+        if let Some(pm) = &mut self.popup_menu {
+            if pm.layer.wl_surface() == surface && pm.buf_scale != scale {
+                pm.buf_scale = scale;
+                pm.dirty = true;
+            }
+        }
+        if let Some(tt) = &mut self.tooltip {
+            if tt.layer.wl_surface() == surface && tt.buf_scale != scale {
+                tt.buf_scale = scale;
+                tt.dirty = true;
+            }
+        }
+        if let Some(osd) = &mut self.osd {
+            if osd.layer.wl_surface() == surface && osd.buf_scale != scale {
+                osd.buf_scale = scale;
+                osd.dirty = true;
+            }
+        }
+        self.draw_dirty(qh);
     }
 
     fn transform_changed(
@@ -2163,9 +2329,11 @@ impl LayerShellHandler for ShellApp {
             .position(|b| b.layer.wl_surface() == layer.wl_surface())
         {
             self.bars.remove(idx);
-            if self.bars.is_empty() {
-                self.exit = true;
+            if let Some(first) = self.bars.first_mut() {
+                first.taskbar.show_telemetry = true;
+                first.dirty = true;
             }
+            self.apply_window_filters();
         } else if self
             .quick_settings
             .as_ref()
@@ -2208,7 +2376,12 @@ impl LayerShellHandler for ShellApp {
             .unwrap_or(false)
         {
             self.osd = None;
-        } else {
+        } else if self
+            .overlay
+            .as_ref()
+            .map(|o| o.layer.wl_surface() == layer.wl_surface())
+            .unwrap_or(false)
+        {
             self.close_overlay();
         }
     }
@@ -2664,13 +2837,15 @@ impl PointerHandler for ShellApp {
                         }
                     }
                     PointerEventKind::Axis { vertical, .. } => {
-                        let dy = vertical.absolute + vertical.discrete as f64 * 15.0;
-                        if dy.abs() > 0.1 {
+                        let steps = self.consume_scroll_steps(vertical);
+                        if steps != 0 {
                             if let Some(cal) = &mut self.calendar {
-                                if dy > 0.0 {
-                                    cal.state.next_month();
-                                } else {
-                                    cal.state.prev_month();
+                                for _ in 0..steps.abs().min(6) {
+                                    if steps > 0 {
+                                        cal.state.next_month();
+                                    } else {
+                                        cal.state.prev_month();
+                                    }
                                 }
                                 cal.dirty = true;
                             }
@@ -2735,6 +2910,8 @@ impl PointerHandler for ShellApp {
                     }
                     PointerEventKind::Leave { .. } => {
                         if let Some(qs) = &mut self.quick_settings {
+                            qs.state.dragging_volume = false;
+                            qs.state.dragging_brightness = false;
                             if qs.state.hovered.is_some() {
                                 qs.state.hovered = None;
                                 qs.dirty = true;
@@ -2844,10 +3021,12 @@ impl PointerHandler for ShellApp {
                             }
                             Some(QuickSettingsHit::SetScale(pct)) => {
                                 ipc_client::set_scale((pct as f32) / 100.0);
+                                self.sync_theme_from_wm();
                                 self.sync_from_wm();
                             }
                             Some(QuickSettingsHit::SetTheme(id)) => {
                                 ipc_client::set_theme(id);
+                                self.sync_theme_from_wm();
                                 self.sync_from_wm();
                             }
                             Some(QuickSettingsHit::ClearNotifications) => {
@@ -2870,9 +3049,9 @@ impl PointerHandler for ShellApp {
                         }
                     }
                     PointerEventKind::Axis { vertical, .. } => {
-                        let dy = vertical.absolute + vertical.discrete as f64 * 15.0;
-                        if dy.abs() > 0.1 {
-                            let step: i32 = if dy > 0.0 { -5 } else { 5 };
+                        let steps = self.consume_scroll_steps(vertical);
+                        if steps != 0 {
+                            let step: i32 = -5 * steps.clamp(-4, 4);
                             let hit = self
                                 .quick_settings
                                 .as_ref()
@@ -2901,7 +3080,7 @@ impl PointerHandler for ShellApp {
                                     }
                                 }
                             } else if over_notifs {
-                                let delta = if dy > 0.0 { 1 } else { -1 };
+                                let delta = steps.clamp(-4, 4) as isize;
                                 let total = self.notifications.items.len();
                                 if let Some(qs) = &mut self.quick_settings {
                                     qs.state.scroll_notifications(delta, total);
@@ -3004,10 +3183,10 @@ impl PointerHandler for ShellApp {
                         self.close_popup_menu();
                     }
                     PointerEventKind::Axis { vertical, .. } => {
-                        let dy = vertical.absolute + vertical.discrete as f64 * 15.0;
-                        if dy.abs() > 0.1 {
+                        let steps = self.consume_scroll_steps(vertical);
+                        if steps != 0 {
                             if let Some(pm) = &mut self.popup_menu {
-                                pm.state.scroll_by(if dy > 0.0 { 2 } else { -2 });
+                                pm.state.scroll_by((steps.clamp(-4, 4) * 2) as isize);
                                 pm.dirty = true;
                             }
                         }
@@ -3063,10 +3242,10 @@ impl PointerHandler for ShellApp {
                         }
                     }
                     PointerEventKind::Axis { vertical, .. } => {
-                        let dy = vertical.absolute + vertical.discrete as f64 * 15.0;
-                        if dy.abs() > 0.1 {
+                        let steps = self.consume_scroll_steps(vertical);
+                        if steps != 0 {
                             if let Some(ov) = &mut self.overlay {
-                                ov.state.scroll_by(if dy > 0.0 { 2 } else { -2 });
+                                ov.state.scroll_by((steps.clamp(-4, 4) * 2) as isize);
                                 ov.dirty = true;
                             }
                         }
@@ -3380,34 +3559,34 @@ impl PointerHandler for ShellApp {
                         }
                     }
                     PointerEventKind::Axis { vertical, .. } => {
-                        let dy = vertical.absolute + vertical.discrete as f64 * 15.0;
-                        if dy.abs() > 0.1 {
+                        let steps = self.consume_scroll_steps(vertical);
+                        if steps != 0 {
                             let hit = self.bars[bar_idx]
                                 .taskbar
                                 .hit_test(event.position.0, event.position.1);
                             match hit {
                                 Some(TaskbarHit::QuickSettingsBtn) => {
-                                    let cmd = if dy < 0.0 { "vol_up" } else { "vol_down" };
+                                    let cmd = if steps < 0 { "vol_up" } else { "vol_down" };
                                     self.handle_osd_command(cmd, qh);
                                 }
                                 Some(TaskbarHit::DesktopBtn(_)) => {
                                     let count = self.desktop_state.count.clamp(1, 9) as i16;
                                     let cur = self.desktop_state.active as i16;
-                                    let delta = if dy > 0.0 { 1 } else { -1 };
+                                    let delta = if steps > 0 { 1 } else { -1 };
                                     let next = ((cur - 1 + delta).rem_euclid(count) + 1) as u8;
                                     ipc_client::switch_desktop(next);
                                     self.sync_windows_from_wm();
                                 }
                                 Some(TaskbarHit::TrayBtn(idx)) => {
                                     if let Some(item) = self.tray_items.get(idx) {
-                                        self.tray_worker.scroll(item, if dy < 0.0 { 15 } else { -15 });
+                                        self.tray_worker.scroll(item, if steps < 0 { 15 } else { -15 });
                                     }
                                 }
                                 Some(TaskbarHit::TaskBtn(id)) => {
                                     let wins = &self.bars[bar_idx].taskbar.windows;
                                     if wins.len() > 1 {
                                         if let Some(pos) = wins.iter().position(|w| w.id == id) {
-                                            let next_idx = if dy > 0.0 {
+                                            let next_idx = if steps > 0 {
                                                 (pos + 1) % wins.len()
                                             } else {
                                                 (pos + wins.len() - 1) % wins.len()
@@ -3457,8 +3636,11 @@ fn load_initial_theme() -> Theme {
     if let Some(theme) = ipc_client::get_theme() {
         return theme;
     }
-    Theme::from_file("themes/slate-carbon.toml").unwrap_or_else(|e| {
-        eprintln!("Failed to load initial theme from IPC or themes/slate-carbon.toml: {e}");
+    if let Ok(theme) = Theme::from_file("themes/slate-carbon.toml") {
+        return theme;
+    }
+    Theme::from_toml_str(include_str!("../../../themes/slate-carbon.toml")).unwrap_or_else(|e| {
+        eprintln!("Failed to load built-in fallback theme: {e}");
         std::process::exit(1);
     })
 }
@@ -3689,6 +3871,7 @@ fn main() {
         keyboard: None,
         modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
+        scroll_accum: 0.0,
         exit: false,
         text_engine: TextEngine::new(),
         last_ipc_poll: Instant::now() - Duration::from_secs(1),
@@ -3777,9 +3960,17 @@ fn main() {
             };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
-            if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-                if guard.read().is_err() {
+            if ret > 0 {
+                if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
                     break;
+                }
+                if (fds[0].revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
                 }
             } else {
                 drop(guard);
@@ -3815,29 +4006,41 @@ pub(crate) fn run_power_action(action: &str) {
     match action {
         "lock" => ipc_client::spawn("vexel-lock"),
         "logout" => {
-            let _ = std::process::Command::new("loginctl")
-                .args(["terminate-session", ""])
-                .spawn()
-                .or_else(|_| {
-                    std::process::Command::new("pkill")
+            std::thread::spawn(|| {
+                let ok = std::process::Command::new("loginctl")
+                    .args(["terminate-session", ""])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    let _ = std::process::Command::new("pkill")
                         .args(["-TERM", "vexel-wm"])
-                        .spawn()
-                });
+                        .status();
+                }
+            });
         }
         "suspend" => {
-            let _ = std::process::Command::new("systemctl")
-                .arg("suspend")
-                .spawn();
+            ipc_client::spawn("vexel-lock");
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = std::process::Command::new("systemctl")
+                    .arg("suspend")
+                    .status();
+            });
         }
         "reboot" => {
-            let _ = std::process::Command::new("systemctl")
-                .arg("reboot")
-                .spawn();
+            std::thread::spawn(|| {
+                let _ = std::process::Command::new("systemctl")
+                    .arg("reboot")
+                    .status();
+            });
         }
         "poweroff" => {
-            let _ = std::process::Command::new("systemctl")
-                .arg("poweroff")
-                .spawn();
+            std::thread::spawn(|| {
+                let _ = std::process::Command::new("systemctl")
+                    .arg("poweroff")
+                    .status();
+            });
         }
         _ => {}
     }

@@ -11,6 +11,8 @@ pub enum OsdKind {
     Brightness { pct: u8 },
     Desktop { current: u8, total: u8 },
     Layout { code: [u8; 4], len: u8 },
+    MicToggle,
+    Media(&'static str),
     Copied,
 }
 
@@ -180,6 +182,20 @@ pub fn render_osd(
                 accent,
             )
         }
+        OsdKind::MicToggle => (
+            "MIC",
+            "Microphone Mute".to_string(),
+            String::new(),
+            None,
+            warn,
+        ),
+        OsdKind::Media(lbl) => (
+            "MED",
+            lbl.to_string(),
+            String::new(),
+            None,
+            accent,
+        ),
         OsdKind::Copied => (
             "OK",
             vexel_i18n::t("ux.copied_toast"),

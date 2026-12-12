@@ -1,8 +1,61 @@
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Runs a subprocess with `LC_ALL=C` and a strict timeout so a stalled `bluetoothd`/NM/PipeWire
+/// daemon can never hang `SystemWorker` (and localized `nmcli` output parses reliably).
+fn run_cmd_output_timeout(prog: &str, args: &[&str], timeout: Duration) -> Option<Output> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out_bytes = rx.recv_timeout(Duration::from_millis(50)).unwrap_or_default();
+                return Some(Output {
+                    status,
+                    stdout: out_bytes,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn run_cmd_status_timeout(prog: &str, args: &[&str], timeout: Duration) -> bool {
+    run_cmd_output_timeout(prog, args, timeout)
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetKind {
@@ -58,6 +111,8 @@ enum SysCmd {
     Refresh,
     SetVolume(u8),
     ToggleMute,
+    ToggleMicMute,
+    MediaControl(&'static str),
     ToggleWifi(bool),
     SetBrightness(u8),
     ToggleBluetooth(bool),
@@ -98,6 +153,8 @@ impl SystemWorker {
                     let mut pending_vol: Option<u8> = None;
                     let mut pending_bright: Option<u8> = None;
                     let mut toggle_mute = false;
+                    let mut toggle_mic = false;
+                    let mut media_ctrl: Option<&'static str> = None;
                     let mut toggle_wifi_arg: Option<bool> = None;
                     let mut toggle_bt_arg: Option<bool> = None;
                     let mut want_refresh = false;
@@ -106,6 +163,8 @@ impl SystemWorker {
                         SysCmd::Refresh => want_refresh = true,
                         SysCmd::SetVolume(v) => pending_vol = Some(v),
                         SysCmd::ToggleMute => toggle_mute = !toggle_mute,
+                        SysCmd::ToggleMicMute => toggle_mic = !toggle_mic,
+                        SysCmd::MediaControl(act) => media_ctrl = Some(act),
                         SysCmd::ToggleWifi(cur) => toggle_wifi_arg = Some(cur),
                         SysCmd::SetBrightness(b) => pending_bright = Some(b),
                         SysCmd::ToggleBluetooth(cur) => toggle_bt_arg = Some(cur),
@@ -131,12 +190,20 @@ impl SystemWorker {
                         toggle_audio_mute_blocking();
                         want_refresh = true;
                     }
+                    if toggle_mic {
+                        toggle_mic_mute_blocking();
+                    }
+                    if let Some(act) = media_ctrl {
+                        let _ = run_cmd_status_timeout("playerctl", &[act], Duration::from_millis(900));
+                    }
                     if let Some(cur) = toggle_wifi_arg {
                         toggle_wifi_blocking(cur);
+                        thread::sleep(Duration::from_millis(350));
                         want_refresh = true;
                     }
                     if let Some(cur) = toggle_bt_arg {
                         toggle_bluetooth_blocking(cur);
+                        thread::sleep(Duration::from_millis(350));
                         want_refresh = true;
                     }
                     if want_refresh {
@@ -165,6 +232,14 @@ impl SystemWorker {
 
     pub fn toggle_mute(&self) {
         let _ = self.cmd_tx.send(SysCmd::ToggleMute);
+    }
+
+    pub fn toggle_mic_mute(&self) {
+        let _ = self.cmd_tx.send(SysCmd::ToggleMicMute);
+    }
+
+    pub fn media_control(&self, action: &'static str) {
+        let _ = self.cmd_tx.send(SysCmd::MediaControl(action));
     }
 
     pub fn toggle_wifi(&self, currently_enabled: bool) {
@@ -215,10 +290,11 @@ pub fn query_system_status() -> SystemStatus {
 }
 
 fn read_audio_wpctl() -> Option<(u8, bool)> {
-    let out = Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-        .ok()?;
+    let out = run_cmd_output_timeout(
+        "wpctl",
+        &["get-volume", "@DEFAULT_AUDIO_SINK@"],
+        Duration::from_millis(900),
+    )?;
     if !out.status.success() {
         return None;
     }
@@ -236,22 +312,24 @@ pub fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
 }
 
 fn read_audio_pactl() -> Option<(u8, bool)> {
-    let vol_out = Command::new("pactl")
-        .args(["get-sink-volume", "@DEFAULT_SINK@"])
-        .output()
-        .ok()?;
+    let vol_out = run_cmd_output_timeout(
+        "pactl",
+        &["get-sink-volume", "@DEFAULT_SINK@"],
+        Duration::from_millis(900),
+    )?;
     if !vol_out.status.success() {
         return None;
     }
     let vol_s = String::from_utf8_lossy(&vol_out.stdout);
     let pct = parse_pactl_volume(&vol_s)?;
 
-    let muted = Command::new("pactl")
-        .args(["get-sink-mute", "@DEFAULT_SINK@"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("yes"))
-        .unwrap_or(false);
+    let muted = run_cmd_output_timeout(
+        "pactl",
+        &["get-sink-mute", "@DEFAULT_SINK@"],
+        Duration::from_millis(900),
+    )
+    .map(|o| String::from_utf8_lossy(&o.stdout).contains("yes"))
+    .unwrap_or(false);
 
     Some((pct, muted))
 }
@@ -270,51 +348,39 @@ pub fn parse_pactl_volume(output: &str) -> Option<u8> {
 fn set_audio_volume_blocking(pct: u8) {
     let clamped = pct.min(100);
     let wp_arg = format!("{:.2}", clamped as f32 / 100.0);
-    if Command::new("wpctl")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &wp_arg])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
-        let _ = Command::new("wpctl")
-            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
-            .status();
+    let t = Duration::from_millis(900);
+    if run_cmd_status_timeout("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &wp_arg], t) {
+        let _ = run_cmd_status_timeout("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "0"], t);
         return;
     }
-    let _ = Command::new("pactl")
-        .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{clamped}%")])
-        .status();
-    let _ = Command::new("pactl")
-        .args(["set-sink-mute", "@DEFAULT_SINK@", "0"])
-        .status();
+    let pct_arg = format!("{clamped}%");
+    let _ = run_cmd_status_timeout("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &pct_arg], t);
+    let _ = run_cmd_status_timeout("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"], t);
 }
 
 fn toggle_audio_mute_blocking() {
-    if Command::new("wpctl")
-        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
+    let t = Duration::from_millis(900);
+    if run_cmd_status_timeout("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], t) {
         return;
     }
-    let _ = Command::new("pactl")
-        .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
-        .status();
+    let _ = run_cmd_status_timeout("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"], t);
+}
+
+fn toggle_mic_mute_blocking() {
+    let t = Duration::from_millis(900);
+    if run_cmd_status_timeout("wpctl", &["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], t) {
+        return;
+    }
+    let _ = run_cmd_status_timeout("pactl", &["set-source-mute", "@DEFAULT_SOURCE@", "toggle"], t);
 }
 
 fn read_network_nmcli() -> Option<(NetKind, String, bool)> {
-    let wifi_on = Command::new("nmcli")
-        .args(["radio", "wifi"])
-        .output()
-        .ok()
+    let t = Duration::from_millis(1200);
+    let wifi_on = run_cmd_output_timeout("nmcli", &["radio", "wifi"], t)
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("enabled"))
         .unwrap_or(false);
 
-    let out = Command::new("nmcli")
-        .args(["-t", "-f", "TYPE,STATE,CONNECTION", "device"])
-        .output()
-        .ok()?;
+    let out = run_cmd_output_timeout("nmcli", &["-t", "-f", "TYPE,STATE,CONNECTION", "device"], t)?;
     if !out.status.success() {
         return None;
     }
@@ -326,8 +392,8 @@ fn read_network_nmcli() -> Option<(NetKind, String, bool)> {
         let mut parts = line.splitn(3, ':');
         let dev_type = parts.next().unwrap_or("");
         let state = parts.next().unwrap_or("");
-        let conn = parts.next().unwrap_or("").trim();
-        if state != "connected" {
+        let conn = parts.next().unwrap_or("").trim().replace("\\:", ":");
+        if state != "connected" && !state.starts_with("connected ") {
             continue;
         }
         match dev_type {
@@ -335,14 +401,14 @@ fn read_network_nmcli() -> Option<(NetKind, String, bool)> {
                 wifi_match = Some(if conn.is_empty() {
                     "Wi-Fi".to_string()
                 } else {
-                    conn.to_string()
+                    conn
                 });
             }
             "ethernet" => {
                 eth_match = Some(if conn.is_empty() {
                     "Ethernet".to_string()
                 } else {
-                    conn.to_string()
+                    conn
                 });
             }
             _ => {}
@@ -362,7 +428,16 @@ fn read_network_sysfs() -> Option<(NetKind, String, bool)> {
     let entries = fs::read_dir("/sys/class/net").ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "lo" || name.starts_with("docker") || name.starts_with("veth") || name.starts_with("virbr") {
+        if name == "lo"
+            || name.starts_with("docker")
+            || name.starts_with("veth")
+            || name.starts_with("virbr")
+            || name.starts_with("br-")
+            || name.starts_with("wg")
+            || name.starts_with("tailscale")
+            || name.starts_with("tun")
+            || name.starts_with("podman")
+        {
             continue;
         }
         let state = fs::read_to_string(entry.path().join("operstate"))
@@ -383,22 +458,39 @@ fn read_network_sysfs() -> Option<(NetKind, String, bool)> {
 
 fn toggle_wifi_blocking(currently_enabled: bool) {
     let target = if currently_enabled { "off" } else { "on" };
-    let _ = Command::new("nmcli").args(["radio", "wifi", target]).status();
+    let _ = run_cmd_status_timeout("nmcli", &["radio", "wifi", target], Duration::from_millis(1500));
 }
 
 fn read_backlight_pct() -> Option<u8> {
-    let entries = fs::read_dir("/sys/class/backlight").ok()?;
-    for entry in entries.flatten() {
-        let cur: u64 = fs::read_to_string(entry.path().join("brightness"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        let max: u64 = fs::read_to_string(entry.path().join("max_brightness"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
+    let mut dirs: Vec<(u8, std::path::PathBuf)> = fs::read_dir("/sys/class/backlight")
+        .ok()?
+        .flatten()
+        .map(|e| {
+            let p = e.path();
+            let kind = fs::read_to_string(p.join("type")).unwrap_or_default();
+            // Prefer raw hardware backlight (matches brightnessctl's default on hybrid laptops)
+            let prio = match kind.trim() {
+                "raw" => 0,
+                "platform" => 1,
+                _ => 2,
+            };
+            (prio, p)
+        })
+        .collect();
+    dirs.sort_by_key(|(prio, _)| *prio);
+    for (_, path) in dirs {
+        let Some(cur) = fs::read_to_string(path.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Some(max) = fs::read_to_string(path.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            continue;
+        };
         if let Some(pct) = (cur * 100 + max / 2).checked_div(max) {
             return Some(pct.min(100) as u8);
         }
@@ -408,12 +500,8 @@ fn read_backlight_pct() -> Option<u8> {
 
 fn set_brightness_blocking(pct: u8) {
     let clamped = pct.clamp(5, 100);
-    if Command::new("brightnessctl")
-        .args(["set", &format!("{clamped}%")])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
+    let arg = format!("{clamped}%");
+    if run_cmd_status_timeout("brightnessctl", &["set", &arg], Duration::from_millis(900)) {
         return;
     }
     if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
@@ -470,22 +558,37 @@ fn read_battery_status() -> Option<BatteryStatus> {
         if !kind.trim().eq_ignore_ascii_case("Battery") {
             continue;
         }
+        if let Ok(present) = fs::read_to_string(path.join("present")) {
+            if present.trim() == "0" {
+                continue;
+            }
+        }
         if let Ok(scope) = fs::read_to_string(path.join("scope")) {
             if scope.trim().eq_ignore_ascii_case("Device") {
                 continue;
             }
         }
-        let Ok(cap_str) = fs::read_to_string(path.join("capacity")) else {
-            continue;
-        };
-        let Ok(cap) = cap_str.trim().parse::<u8>() else {
-            continue;
-        };
         let weight = fs::read_to_string(path.join("energy_full"))
             .or_else(|_| fs::read_to_string(path.join("charge_full")))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
+        let cap_opt = fs::read_to_string(path.join("capacity"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .or_else(|| {
+                if weight == 0 {
+                    return None;
+                }
+                let now = fs::read_to_string(path.join("energy_now"))
+                    .or_else(|_| fs::read_to_string(path.join("charge_now")))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())?;
+                Some(((now * 100 + weight / 2) / weight).min(100) as u8)
+            });
+        let Some(cap) = cap_opt else {
+            continue;
+        };
         let status = fs::read_to_string(path.join("status"))
             .unwrap_or_default()
             .trim()
@@ -530,18 +633,13 @@ fn read_bluetooth_status() -> BluetoothStatus {
     if !has_adapter {
         return BluetoothStatus::default();
     }
-    let powered = Command::new("bluetoothctl")
-        .arg("show")
-        .output()
-        .ok()
+    let t = Duration::from_millis(1200);
+    let powered = run_cmd_output_timeout("bluetoothctl", &["show"], t)
         .filter(|o| o.status.success())
         .map(|o| parse_bluetoothctl_powered(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or(false);
     let connected_name = if powered {
-        Command::new("bluetoothctl")
-            .args(["devices", "Connected"])
-            .output()
-            .ok()
+        run_cmd_output_timeout("bluetoothctl", &["devices", "Connected"], t)
             .filter(|o| o.status.success())
             .and_then(|o| parse_bluetoothctl_connected(&String::from_utf8_lossy(&o.stdout)))
     } else {
@@ -556,9 +654,7 @@ fn read_bluetooth_status() -> BluetoothStatus {
 
 fn toggle_bluetooth_blocking(currently_powered: bool) {
     let target = if currently_powered { "off" } else { "on" };
-    let _ = Command::new("bluetoothctl")
-        .args(["power", target])
-        .status();
+    let _ = run_cmd_status_timeout("bluetoothctl", &["power", target], Duration::from_millis(1500));
 }
 
 #[cfg(test)]

@@ -217,19 +217,38 @@ pub fn sni_argb32_to_rgba(width: i32, height: i32, argb: &[u8]) -> Option<TrayIc
     })
 }
 
+enum SniFetch {
+    Active(TrayItem),
+    Passive,
+    Dead,
+}
+
 fn fetch_sni_item(
     conn: &Connection,
     key: &str,
     icons: &mut IconLoader,
     prefer_dark: bool,
     text_color: Color,
-) -> Option<TrayItem> {
+) -> SniFetch {
     let (service, path) = split_sni_key(key);
-    let proxy = Proxy::new(conn, service, path, "org.kde.StatusNotifierItem").ok()?;
+    let Ok(proxy) = Proxy::new(conn, service, path, "org.kde.StatusNotifierItem") else {
+        return SniFetch::Dead;
+    };
 
-    let status: String = proxy.get_property("Status").unwrap_or_else(|_| "Active".into());
+    let status: String = match proxy.get_property("Status") {
+        Ok(s) => s,
+        Err(_) => {
+            // Check whether the peer is alive at all before assuming active
+            if proxy.get_property::<String>("Id").is_err()
+                && proxy.get_property::<String>("IconName").is_err()
+            {
+                return SniFetch::Dead;
+            }
+            "Active".into()
+        }
+    };
     if status.eq_ignore_ascii_case("Passive") {
-        return None;
+        return SniFetch::Passive;
     }
     let id: String = proxy.get_property("Id").unwrap_or_default();
     let title: String = proxy.get_property("Title").unwrap_or_default();
@@ -274,7 +293,7 @@ fn fetch_sni_item(
         .map(|p| (p.opaque_fill_ratio() * 1000.0).round().clamp(0.0, 1000.0) as u16)
         .unwrap_or(0);
 
-    Some(TrayItem {
+    SniFetch::Active(TrayItem {
         key: key.to_string(),
         service: service.to_string(),
         object_path: path.to_string(),
@@ -440,16 +459,21 @@ impl TrayWorker {
                     let mut resolved = Vec::new();
                     let mut dead_keys = Vec::new();
                     for key in &keys {
-                        if let Some(item) =
-                            fetch_sni_item(&conn, key, &mut icons, prefer_dark, text_color)
-                        {
-                            dead_counts.remove(key);
-                            resolved.push(item);
-                        } else {
-                            let c = dead_counts.entry(key.clone()).or_insert(0);
-                            *c = c.saturating_add(1);
-                            if owns_watcher && *c >= 3 {
-                                dead_keys.push(key.clone());
+                        match fetch_sni_item(&conn, key, &mut icons, prefer_dark, text_color) {
+                            SniFetch::Active(item) => {
+                                dead_counts.remove(key);
+                                resolved.push(item);
+                            }
+                            SniFetch::Passive => {
+                                // Keep Passive items registered so they reappear immediately when Active again!
+                                dead_counts.remove(key);
+                            }
+                            SniFetch::Dead => {
+                                let c = dead_counts.entry(key.clone()).or_insert(0);
+                                *c = c.saturating_add(1);
+                                if owns_watcher && *c >= 3 {
+                                    dead_keys.push(key.clone());
+                                }
                             }
                         }
                     }
@@ -467,7 +491,7 @@ impl TrayWorker {
                         }
                     }
 
-                    match cmd_rx.recv_timeout(Duration::from_secs(3)) {
+                    match cmd_rx.recv_timeout(Duration::from_secs(6)) {
                         Ok(TrayCommand::Refresh) => {}
                         Ok(TrayCommand::SetAppearance {
                             prefer_dark: next_dark,
