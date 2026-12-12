@@ -312,15 +312,17 @@ impl SysControlWorker {
         let _ = thread::Builder::new()
             .name("vexel-settings-sys".into())
             .spawn(move || {
-                let _ = st_tx.send(query_audio_net());
+                let mut last_status = query_audio_net();
+                let _ = st_tx.send(last_status.clone());
                 while let Ok(first) = cmd_rx.recv() {
                     // Coalesce bursty slider commands
                     let mut last_vol: Option<u8> = None;
                     let mut toggle_mute = false;
                     let mut toggle_wifi = false;
+                    let mut want_full = false;
 
                     let mut handle = |c: SysCmd| match c {
-                        SysCmd::Refresh => {}
+                        SysCmd::Refresh => want_full = true,
                         SysCmd::SetVolume(v) => last_vol = Some(v),
                         SysCmd::ToggleMute => toggle_mute = !toggle_mute,
                         SysCmd::ToggleWifi => toggle_wifi = !toggle_wifi,
@@ -338,8 +340,15 @@ impl SysControlWorker {
                     }
                     if toggle_wifi {
                         apply_toggle_wifi();
+                        want_full = true;
                     }
-                    let _ = st_tx.send(query_audio_net());
+                    if want_full {
+                        last_status = query_audio_net();
+                    } else {
+                        // Fast audio-only refresh so dragging volume slider never runs slow nmcli calls!
+                        query_audio_only(&mut last_status);
+                    }
+                    let _ = st_tx.send(last_status.clone());
                 }
             });
 
@@ -374,8 +383,7 @@ impl SysControlWorker {
     }
 }
 
-fn query_audio_net() -> AudioNetStatus {
-    let mut st = AudioNetStatus::default();
+fn query_audio_only(st: &mut AudioNetStatus) {
     if let Ok(out) = Command::new("wpctl")
         .env("LC_ALL", "C")
         .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
@@ -402,7 +410,21 @@ fn query_audio_net() -> AudioNetStatus {
                 st.volume_pct = pct.min(100);
             }
         }
+        if let Ok(mout) = Command::new("pactl")
+            .env("LC_ALL", "C")
+            .args(["get-sink-mute", "@DEFAULT_SINK@"])
+            .output()
+        {
+            if mout.status.success() {
+                st.muted = String::from_utf8_lossy(&mout.stdout).contains("yes");
+            }
+        }
     }
+}
+
+fn query_audio_net() -> AudioNetStatus {
+    let mut st = AudioNetStatus::default();
+    query_audio_only(&mut st);
 
     if let Ok(out) = Command::new("nmcli")
         .env("LC_ALL", "C")
@@ -411,7 +433,8 @@ fn query_audio_net() -> AudioNetStatus {
     {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
-            let mut found = None;
+            let mut eth_found: Option<String> = None;
+            let mut wifi_found: Option<String> = None;
             for line in txt.lines() {
                 let mut fields = Vec::new();
                 let mut cur = String::new();
@@ -429,12 +452,15 @@ fn query_audio_net() -> AudioNetStatus {
                 }
                 fields.push(cur);
                 if fields.len() >= 3 && fields[1].starts_with("connected") {
-                    let kind = if fields[0] == "wifi" { "WLAN" } else { "LAN" };
-                    found = Some(format!("{kind}: {}", fields[2]));
-                    break;
+                    // Only consider real physical network interfaces (skip loopback `lo`, docker0, virbr0, tun)
+                    match fields[0].as_str() {
+                        "ethernet" => eth_found = Some(format!("LAN: {}", fields[2])),
+                        "wifi" => wifi_found = Some(format!("WLAN: {}", fields[2])),
+                        _ => {}
+                    }
                 }
             }
-            if let Some(lbl) = found {
+            if let Some(lbl) = eth_found.or(wifi_found) {
                 st.net_online = true;
                 st.net_label = lbl;
             } else {

@@ -919,16 +919,26 @@ impl KeyboardHandler for TaskMgrApp {
                 self.scroll_row = pids.len().saturating_sub(vis);
                 self.dirty = true;
             }
-            Keysym::Delete => {
+            Keysym::Delete
+                if matches!(self.tab, TaskMgrTab::Processes | TaskMgrTab::VexelDe) =>
+            {
                 if shift {
                     self.request_sigkill();
                 } else {
                     self.apply_signal(libc::SIGTERM, "SIGTERM");
                 }
             }
-            Keysym::k => self.apply_signal(libc::SIGTERM, "SIGTERM"),
-            Keysym::K => self.request_sigkill(),
-            Keysym::p | Keysym::P => self.toggle_pause_resume(),
+            Keysym::k if matches!(self.tab, TaskMgrTab::Processes | TaskMgrTab::VexelDe) => {
+                self.apply_signal(libc::SIGTERM, "SIGTERM");
+            }
+            Keysym::K if matches!(self.tab, TaskMgrTab::Processes | TaskMgrTab::VexelDe) => {
+                self.request_sigkill();
+            }
+            Keysym::p | Keysym::P
+                if matches!(self.tab, TaskMgrTab::Processes | TaskMgrTab::VexelDe) =>
+            {
+                self.toggle_pause_resume();
+            }
             Keysym::r | Keysym::F5 => {
                 self.resample_now();
                 self.set_status(vexel_i18n::t("taskmgr.status_refreshed"));

@@ -1612,11 +1612,13 @@ fn main() {
     } else {
         (String::new(), None)
     };
-    // Sync config theme/scale with active compositor if running (reuse stats to avoid duplicate IPC)
+    // Sync active theme from compositor without clobbering unset/auto global ui_scale on multi-monitor setups!
     let initial_stats = ipc_get_stats();
     if let Some(ref stats) = initial_stats {
         config.theme = stats.active_theme.clone();
-        config.ui_scale = Some(stats.ui_scale);
+        if config.ui_scale.is_some() && config.output_scales.is_empty() {
+            config.ui_scale = Some(stats.ui_scale);
+        }
     }
 
     let text_engine = TextEngine::new();

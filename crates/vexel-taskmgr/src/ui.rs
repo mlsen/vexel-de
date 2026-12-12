@@ -1118,17 +1118,20 @@ impl TaskMgrRenderer {
                 n
             } else if n <= 8 {
                 4
-            } else {
+            } else if n <= 16 {
                 8
+            } else {
+                // Support 20/24/32-thread bare-metal CPUs cleanly without vertical overflow
+                n.div_ceil(4).clamp(8, 12)
             };
             let rows = n.div_ceil(cols);
             let gx0 = pad + 12.0 * s;
             let gy0 = cores_y + 30.0 * s;
             let gw = full_w - 24.0 * s;
             let gh = (cores_h - 40.0 * s).max(24.0 * s);
-            let cell_gap = 6.0 * s;
-            let cw = ((gw - cell_gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(24.0);
-            let ch = ((gh - cell_gap * (rows.saturating_sub(1)) as f32) / rows as f32).max(22.0);
+            let cell_gap = (5.0 * s).min(gh / (rows as f32 * 4.0).max(1.0));
+            let cw = ((gw - cell_gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(18.0);
+            let ch = ((gh - cell_gap * (rows.saturating_sub(1)) as f32) / rows as f32).max(12.0);
 
             for (idx, &pct) in cores.iter().enumerate() {
                 let r = idx / cols;
@@ -1704,7 +1707,7 @@ impl TaskMgrRenderer {
         c_surface: Color,
         c_border: Color,
         c_accent: Color,
-        c_accent_txt: Color,
+        _c_accent_txt: Color,
         c_text: Color,
         c_text_sec: Color,
         c_muted: Color,
@@ -1892,7 +1895,7 @@ impl TaskMgrRenderer {
             canvas.fill_rect_fast(0, ry as i32, w as i32, row_h as i32, bg);
 
             let mut rx = pad;
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &svc.unit,
                 rx as i32,
@@ -1904,7 +1907,8 @@ impl TaskMgrRenderer {
                     monospace: true,
                     size: 11.5 * s,
                     bold: sel,
-                    color: if sel { c_accent_txt } else { c_text },
+                    // Selected row uses a translucent accent tint over c_bg -> keep primary text color for crisp contrast on both dark and light themes!
+                    color: c_text,
                     align: TextAlign::Left,
                 },
             );

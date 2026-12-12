@@ -890,12 +890,42 @@ fn run_nix_nixpkgs_with_repair(
     }
 }
 
+fn is_known_unfree_attr(attr: &str) -> bool {
+    matches!(
+        attr.to_ascii_lowercase().as_str(),
+        "vscode"
+            | "spotify"
+            | "obsidian"
+            | "discord"
+            | "steam"
+            | "slack"
+            | "zoom-us"
+            | "google-chrome"
+            | "brave"
+            | "1password-gui"
+    )
+}
+
 fn run_nix_profile_add(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
     let flake_ref = format!("nixpkgs#{attr}");
-    match run_nix_nixpkgs_with_repair(&["profile", "add", &flake_ref], evt_tx) {
+    let allow_unfree = is_known_unfree_attr(attr);
+    if allow_unfree {
+        std::env::set_var("NIXPKGS_ALLOW_UNFREE", "1");
+    }
+    let add_args: Vec<&str> = if allow_unfree {
+        vec!["profile", "add", "--impure", &flake_ref]
+    } else {
+        vec!["profile", "add", &flake_ref]
+    };
+    let install_args: Vec<&str> = if allow_unfree {
+        vec!["profile", "install", "--impure", &flake_ref]
+    } else {
+        vec!["profile", "install", &flake_ref]
+    };
+    match run_nix_nixpkgs_with_repair(&add_args, evt_tx) {
         Ok(()) => Ok(()),
         Err(err) if is_unknown_subcommand_err(&err) => {
-            run_nix_nixpkgs_with_repair(&["profile", "install", &flake_ref], evt_tx)
+            run_nix_nixpkgs_with_repair(&install_args, evt_tx)
         }
         Err(err) => Err(err),
     }
@@ -1583,6 +1613,23 @@ pub fn detect_system_binaries() -> HashSet<String> {
     bins
 }
 
+fn binary_aliases_for_attr(attr_lower: &str) -> &'static [&'static str] {
+    match attr_lower {
+        "ripgrep" => &["rg"],
+        "neovim" => &["nvim"],
+        "helix" => &["hx"],
+        "zed-editor" => &["zeditor", "zed"],
+        "vscode" => &["code"],
+        "obs-studio" => &["obs"],
+        "libreoffice-fresh" | "libreoffice-qt" => &["libreoffice", "soffice"],
+        "telegram-desktop" => &["telegram-desktop", "telegram"],
+        "nextcloud-client" => &["nextcloud"],
+        "google-chrome" => &["google-chrome-stable", "google-chrome"],
+        "fd" => &["fd", "fdfind"],
+        _ => &[],
+    }
+}
+
 pub fn apply_install_state(
     entries: &mut [PackageEntry],
     installed: &[InstalledProfilePkg],
@@ -1595,7 +1642,10 @@ pub fn apply_install_state(
     for e in entries {
         let key = e.attr.to_ascii_lowercase();
         e.profile_element = by_attr.get(&key).cloned();
-        e.in_system = sys_bins.contains(&key);
+        e.in_system = sys_bins.contains(&key)
+            || binary_aliases_for_attr(&key)
+                .iter()
+                .any(|alias| sys_bins.contains(*alias));
     }
 }
 

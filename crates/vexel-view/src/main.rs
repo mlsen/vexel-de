@@ -164,7 +164,7 @@ impl ViewApp {
         let vp = ViewRenderer::viewport_rect_for(
             (self.width * bs) as i32,
             (self.height * bs) as i32,
-            bs as f32,
+            vexel_ui::ui_layout_scale(bs as f32),
         );
         (vp.w.max(1) as f64, vp.h.max(1) as f64)
     }
@@ -209,7 +209,7 @@ impl ViewApp {
         let vp = ViewRenderer::viewport_rect_for(
             (self.width * bs) as i32,
             (self.height * bs) as i32,
-            bs as f32,
+            vexel_ui::ui_layout_scale(bs as f32),
         );
         let cx = cursor_logical_x * bs as f64 - vp.x as f64;
         let cy = cursor_logical_y * bs as f64 - vp.y as f64;
@@ -382,7 +382,7 @@ impl ViewApp {
         let vp = ViewRenderer::viewport_rect_for(
             (self.width * bs) as i32,
             (self.height * bs) as i32,
-            bs as f32,
+            vexel_ui::ui_layout_scale(bs as f32),
         );
         let px = logical_x * bs as f64;
         let py = logical_y * bs as f64;
@@ -454,7 +454,11 @@ impl ViewApp {
             self.current_img = Some((*cached).clone());
             self.bump_img_gen();
             self.loading = false;
-            self.fit_to_window();
+            if self.app_cfg.auto_fit {
+                self.fit_to_window();
+            } else {
+                self.zoom_to_100();
+            }
             self.prefetch_neighbors();
             return;
         }
@@ -466,7 +470,11 @@ impl ViewApp {
                     self.current_img = Some(img);
                     self.bump_img_gen();
                     self.loading = false;
-                    self.fit_to_window();
+                    if self.app_cfg.auto_fit {
+                        self.fit_to_window();
+                    } else {
+                        self.zoom_to_100();
+                    }
                 }
                 Err(err) => {
                     self.current_img = None;
@@ -536,7 +544,7 @@ impl ViewApp {
         let vp = ViewRenderer::viewport_rect_for(
             (self.width * bs) as i32,
             (self.height * bs) as i32,
-            bs as f32,
+            vexel_ui::ui_layout_scale(bs as f32),
         );
         let px = logical_x * bs as f64 - vp.x as f64;
         let py = logical_y * bs as f64 - vp.y as f64;
@@ -1452,7 +1460,7 @@ impl PointerHandler for ViewApp {
                             let vp = ViewRenderer::viewport_rect_for(
                                 (self.width * bs) as i32,
                                 (self.height * bs) as i32,
-                                bs as f32,
+                                vexel_ui::ui_layout_scale(bs as f32),
                             );
                             if vp.contains(px_f as f64, py_f as f64) {
                                 if let Some((ix, iy)) =
@@ -1736,6 +1744,7 @@ fn main() {
         app.process_key_repeat();
 
         if app.slideshow
+            && !app.modified
             && app.slideshow_last.elapsed() >= Duration::from_secs(app.app_cfg.slideshow_secs.clamp(1, 60))
         {
             app.slideshow_last = Instant::now();

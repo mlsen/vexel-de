@@ -292,13 +292,19 @@ fn main() {
             action: ThemeAction::Sync { host, scheme },
         } => {
             let theme = match send_request(IpcMethod::GetTheme) {
-                Ok(resp) => match resp.result.and_then(|v| serde_json::from_value::<vexel_protocol::Theme>(v).ok()) {
-                    Some(t) => t,
-                    None => {
-                        eprintln!("Error: invalid theme payload from vexel-wm");
+                Ok(resp) => {
+                    if let Some(err) = resp.error {
+                        eprintln!("IPC error ({}): {}", err.code, err.message);
                         std::process::exit(1);
                     }
-                },
+                    match resp.result.and_then(|v| serde_json::from_value::<vexel_protocol::Theme>(v).ok()) {
+                        Some(t) => t,
+                        None => {
+                            eprintln!("Error: invalid theme payload from vexel-wm");
+                            std::process::exit(1);
+                        }
+                    }
+                }
                 Err(msg) => {
                     eprintln!("Error: {msg}");
                     std::process::exit(1);
@@ -307,9 +313,15 @@ fn main() {
             let pref = if let Some(raw) = scheme {
                 vexel_protocol::ColorSchemePreference::from_kdl_str(&raw)
             } else {
-                std::env::var("HOME")
+                std::env::var("XDG_CONFIG_HOME")
                     .ok()
-                    .map(|h| std::path::PathBuf::from(h).join(".config/vexel/vexel.kdl"))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|c| std::path::PathBuf::from(c).join("vexel/vexel.kdl"))
+                    .or_else(|| {
+                        std::env::var("HOME")
+                            .ok()
+                            .map(|h| std::path::PathBuf::from(h).join(".config/vexel/vexel.kdl"))
+                    })
                     .and_then(|p| vexel_protocol::VexelConfig::from_file(p).ok())
                     .map(|c| c.color_scheme)
                     .unwrap_or_default()
@@ -393,9 +405,15 @@ fn main() {
         Command::Shell {
             action: ShellAction::Restart { bin },
         } => IpcMethod::RestartShell { bin },
-        Command::DevBin { dir, clear } => IpcMethod::SetDevBinDir {
-            dir: if clear { None } else { dir },
-        },
+        Command::DevBin { dir, clear } => {
+            if !clear && dir.is_none() {
+                eprintln!("Usage: vexel-ctl dev-bin <DIR>  or  vexel-ctl dev-bin --clear");
+                std::process::exit(2);
+            }
+            IpcMethod::SetDevBinDir {
+                dir: if clear { None } else { dir },
+            }
+        }
         Command::Notify { .. } | Command::QuickSettings => unreachable!(),
     };
 

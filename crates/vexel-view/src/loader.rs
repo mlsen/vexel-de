@@ -235,9 +235,25 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         .map_err(|e| format!("Datei nicht lesbar: {e}"))?
         .with_guessed_format()
         .map_err(|e| format!("Format unbekannt: {e}"))?;
-    let img = reader
+    let mut img = reader
         .decode()
         .map_err(|e| format!("Dekodieren fehlgeschlagen: {e}"))?;
+    // Apply EXIF Orientation (tag 0x0112) so portrait smartphone JPEGs display upright!
+    let orientation = parse_basic_exif(path)
+        .into_iter()
+        .find(|(k, _)| k == "Ausrichtung")
+        .and_then(|(_, v)| v.parse::<u16>().ok())
+        .unwrap_or(1);
+    img = match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    };
     Ok(DecodedImage::from_dynamic(
         path.to_path_buf(),
         file_size,
