@@ -405,6 +405,11 @@ HELP
             RUST_BACKTRACE = "1";
 
             shellHook = ''
+              if [ ! -d /run/opengl-driver/lib/gbm ]; then
+                export GBM_BACKENDS_PATH="''${GBM_BACKENDS_PATH:-${pkgs.mesa}/lib/gbm}"
+                export LIBGL_DRIVERS_PATH="''${LIBGL_DRIVERS_PATH:-${pkgs.mesa}/lib/dri}"
+                export __EGL_VENDOR_LIBRARY_DIRS="''${__EGL_VENDOR_LIBRARY_DIRS:-${pkgs.mesa}/share/glvnd/egl_vendor.d}"
+              fi
               echo ""
               echo "  VEXEL DE Dev-Shell aktiv (Rust $(rustc --version | cut -d' ' -f2))"
               echo "  Befehle:"
@@ -453,6 +458,14 @@ HELP
             # Prevent HiDPI host GTK (e.g. Xft.dpi=192) from double-scaling the QEMU framebuffer!
             export GDK_SCALE=1
             export GDK_DPI_SCALE=1
+            # On non-NixOS hosts (e.g. Mint/Ubuntu/Fedora), /run/opengl-driver does not exist,
+            # causing Nix-built libgbm/libglvnd/virglrenderer to miss dri_gbm.so & Mesa drivers.
+            if [ ! -d /run/opengl-driver/lib/gbm ]; then
+              export GBM_BACKENDS_PATH="''${GBM_BACKENDS_PATH:-${pkgs.mesa}/lib/gbm}"
+              export LIBGL_DRIVERS_PATH="''${LIBGL_DRIVERS_PATH:-${pkgs.mesa}/lib/dri}"
+              export __EGL_VENDOR_LIBRARY_DIRS="''${__EGL_VENDOR_LIBRARY_DIRS:-${pkgs.mesa}/share/glvnd/egl_vendor.d}"
+              export LD_LIBRARY_PATH="${pkgs.mesa}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            fi
             exec ${self.nixosConfigurations.vexel-vm.config.system.build.vm}/bin/run-vexel-vm-vm "$@"
           '';
         in
