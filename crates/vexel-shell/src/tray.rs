@@ -195,7 +195,7 @@ pub fn strip_mnemonic(raw: &str) -> String {
 
 /// Converts Freedesktop SNI `IconPixmap` (big-endian ARGB32 network byte order) into straight RGBA8888.
 pub fn sni_argb32_to_rgba(width: i32, height: i32, argb: &[u8]) -> Option<TrayIconPixmap> {
-    if width <= 0 || height <= 0 || width > 256 || height > 256 {
+    if width <= 0 || height <= 0 || width > 512 || height > 512 {
         return None;
     }
     let expected = (width as usize) * (height as usize) * 4;
@@ -420,9 +420,10 @@ impl TrayWorker {
                     trigger_tx,
                 };
 
-                // Try owning org.kde.StatusNotifierWatcher (real DRM/KMS & NixOS VM);
-                // if nested under a host DE that already owns it, fall back to mirroring host SNI items!
+                // Use a short bounded method timeout (800ms) so one hung Steam/Electron tray app
+                // NEVER freezes all SNI tray icons & context menus for 25–200 seconds!
                 let (conn, owns_watcher) = match zbus::blocking::connection::Builder::session()
+                    .map(|b| b.method_timeout(Duration::from_millis(800)))
                     .and_then(|b| b.name("org.kde.StatusNotifierWatcher"))
                     .and_then(|b| b.serve_at("/StatusNotifierWatcher", svc))
                     .and_then(|b| b.build())
@@ -436,7 +437,10 @@ impl TrayWorker {
                             error = %err,
                             "org.kde.StatusNotifierWatcher already owned (nested mode) — mirroring host SNI tray items"
                         );
-                        match Connection::session() {
+                        match zbus::blocking::connection::Builder::session()
+                            .map(|b| b.method_timeout(Duration::from_millis(800)))
+                            .and_then(|b| b.build())
+                        {
                             Ok(c) => (c, false),
                             Err(_) => return,
                         }

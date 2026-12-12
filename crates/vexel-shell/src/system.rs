@@ -135,12 +135,15 @@ impl SystemWorker {
             .spawn(move || {
                 // Initial async status fetch
                 let mut last_bt = read_bluetooth_status();
+                let mut last_status = query_system_status_with_bt(last_bt.clone());
                 let mut idle_tick: u32 = 0;
-                let _ = status_tx.send(query_system_status_with_bt(last_bt.clone()));
+                let _ = status_tx.send(last_status.clone());
 
                 loop {
                     let mut is_idle_poll = false;
-                    let first = match cmd_rx.recv_timeout(Duration::from_secs(5)) {
+                    // 10s idle interval cuts idle subprocess churn in half on battery;
+                    // explicit user commands still wake immediately (0ms).
+                    let first = match cmd_rx.recv_timeout(Duration::from_secs(10)) {
                         Ok(cmd) => Some(cmd),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             is_idle_poll = true;
@@ -157,10 +160,12 @@ impl SystemWorker {
                     let mut media_ctrl: Option<&'static str> = None;
                     let mut toggle_wifi_arg: Option<bool> = None;
                     let mut toggle_bt_arg: Option<bool> = None;
-                    let mut want_refresh = false;
+                    let mut want_full_refresh = false;
+                    let mut want_audio_refresh = false;
+                    let mut want_bright_refresh = false;
 
                     let mut handle = |c: SysCmd| match c {
-                        SysCmd::Refresh => want_refresh = true,
+                        SysCmd::Refresh => want_full_refresh = true,
                         SysCmd::SetVolume(v) => pending_vol = Some(v),
                         SysCmd::ToggleMute => toggle_mute = !toggle_mute,
                         SysCmd::ToggleMicMute => toggle_mic = !toggle_mic,
@@ -180,15 +185,15 @@ impl SystemWorker {
 
                     if let Some(pct) = pending_vol {
                         set_audio_volume_blocking(pct);
-                        want_refresh = true;
+                        want_audio_refresh = true;
                     }
                     if let Some(pct) = pending_bright {
                         set_brightness_blocking(pct);
-                        want_refresh = true;
+                        want_bright_refresh = true;
                     }
                     if toggle_mute {
                         toggle_audio_mute_blocking();
-                        want_refresh = true;
+                        want_audio_refresh = true;
                     }
                     if toggle_mic {
                         toggle_mic_mute_blocking();
@@ -199,20 +204,38 @@ impl SystemWorker {
                     if let Some(cur) = toggle_wifi_arg {
                         toggle_wifi_blocking(cur);
                         thread::sleep(Duration::from_millis(350));
-                        want_refresh = true;
+                        want_full_refresh = true;
                     }
                     if let Some(cur) = toggle_bt_arg {
                         toggle_bluetooth_blocking(cur);
-                        thread::sleep(Duration::from_millis(350));
-                        want_refresh = true;
+                        // Intel AX/AC Wi-Fi/BT combos (e.g. ThinkPad T590 AC-9560) need ~650ms to power up
+                        thread::sleep(Duration::from_millis(650));
+                        want_full_refresh = true;
                     }
-                    if want_refresh {
+
+                    if want_full_refresh {
                         idle_tick = idle_tick.wrapping_add(1);
-                        // Avoid spawning bluetoothctl every 5s in idle; refresh BT on demand or every 15s
+                        // Refresh BT on explicit toggle/refresh or every 3rd idle tick (~30s)
                         if !is_idle_poll || toggle_bt_arg.is_some() || idle_tick.is_multiple_of(3) {
                             last_bt = read_bluetooth_status();
                         }
-                        if status_tx.send(query_system_status_with_bt(last_bt.clone())).is_err() {
+                        last_status = query_system_status_with_bt(last_bt.clone());
+                        if status_tx.send(last_status.clone()).is_err() {
+                            break;
+                        }
+                    } else if want_audio_refresh || want_bright_refresh {
+                        // Fast targeted update: NEVER run nmcli/bluetoothctl during volume/brightness slider drags!
+                        if want_audio_refresh {
+                            if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl) {
+                                last_status.volume_pct = vol;
+                                last_status.muted = muted;
+                                last_status.audio_available = true;
+                            }
+                        }
+                        if want_bright_refresh {
+                            last_status.brightness_pct = read_backlight_pct();
+                        }
+                        if status_tx.send(last_status.clone()).is_err() {
                             break;
                         }
                     }
@@ -247,7 +270,7 @@ impl SystemWorker {
     }
 
     pub fn set_brightness(&self, pct: u8) {
-        let _ = self.cmd_tx.send(SysCmd::SetBrightness(pct.clamp(5, 100)));
+        let _ = self.cmd_tx.send(SysCmd::SetBrightness(pct.clamp(2, 100)));
     }
 
     pub fn toggle_bluetooth(&self, currently_powered: bool) {
@@ -415,10 +438,11 @@ fn read_network_nmcli() -> Option<(NetKind, String, bool)> {
         }
     }
 
-    if let Some(label) = wifi_match {
-        Some((NetKind::Wifi, label, wifi_on))
-    } else if let Some(label) = eth_match {
+    // Prefer wired Ethernet over Wi-Fi when docked (e.g. ThinkPad USB-C dock)
+    if let Some(label) = eth_match {
         Some((NetKind::Ethernet, label, wifi_on))
+    } else if let Some(label) = wifi_match {
+        Some((NetKind::Wifi, label, wifi_on))
     } else {
         Some((NetKind::Offline, "Offline".to_string(), wifi_on))
     }
@@ -499,14 +523,32 @@ fn read_backlight_pct() -> Option<u8> {
 }
 
 fn set_brightness_blocking(pct: u8) {
-    let clamped = pct.clamp(5, 100);
+    let clamped = pct.clamp(2, 100);
     let arg = format!("{clamped}%");
-    if run_cmd_status_timeout("brightnessctl", &["set", &arg], Duration::from_millis(900)) {
+    if run_cmd_status_timeout(
+        "brightnessctl",
+        &["-c", "backlight", "set", &arg],
+        Duration::from_millis(900),
+    ) {
         return;
     }
     if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
-        for entry in entries.flatten() {
-            let max: u64 = match fs::read_to_string(entry.path().join("max_brightness"))
+        let mut dirs: Vec<(u8, std::path::PathBuf)> = entries
+            .flatten()
+            .map(|e| {
+                let p = e.path();
+                let kind = fs::read_to_string(p.join("type")).unwrap_or_default();
+                let prio = match kind.trim() {
+                    "raw" => 0,
+                    "platform" => 1,
+                    _ => 2,
+                };
+                (prio, p)
+            })
+            .collect();
+        dirs.sort_by_key(|(prio, _)| *prio);
+        for (_, path) in dirs {
+            let max: u64 = match fs::read_to_string(path.join("max_brightness"))
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
             {
@@ -514,11 +556,56 @@ fn set_brightness_blocking(pct: u8) {
                 _ => continue,
             };
             let target = ((max * clamped as u64 + 50) / 100).max(1).min(max);
-            if fs::write(entry.path().join("brightness"), target.to_string()).is_ok() {
+            if fs::write(path.join("brightness"), target.to_string()).is_ok() {
                 return;
             }
         }
     }
+}
+
+/// Spawns a background systemd-logind `PrepareForSleep` watcher holding a `delay` sleep
+/// inhibitor so closing a laptop lid or running `systemctl suspend` ALWAYS locks the
+/// session with `vexel-lock` BEFORE the kernel freezes.
+pub fn spawn_sleep_lock_watcher() {
+    let _ = thread::Builder::new()
+        .name("vexel-sleep-lock".into())
+        .spawn(|| {
+            let Ok(conn) = zbus::blocking::Connection::system() else {
+                return;
+            };
+            let Ok(proxy) = zbus::blocking::Proxy::new(
+                &conn,
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+            ) else {
+                return;
+            };
+            let acquire_delay_lock = |p: &zbus::blocking::Proxy<'_>| -> Option<zbus::zvariant::OwnedFd> {
+                p.call::<_, _, zbus::zvariant::OwnedFd>(
+                    "Inhibit",
+                    &("sleep", "VEXEL DE", "Lock screen before system suspend", "delay"),
+                )
+                .ok()
+            };
+            let mut lock_fd = acquire_delay_lock(&proxy);
+            let Ok(mut signals) = proxy.receive_signal("PrepareForSleep") else {
+                return;
+            };
+            for sig in &mut signals {
+                let going_to_sleep: bool = sig.body().deserialize().unwrap_or(false);
+                if going_to_sleep {
+                    crate::ipc_client::spawn("vexel-lock");
+                    // Give vexel-lock time to acquire ext-session-lock-v1 and render before kernel suspend
+                    thread::sleep(Duration::from_millis(650));
+                    // Dropping the delay FD tells logind it may now proceed with suspend
+                    drop(lock_fd.take());
+                } else if lock_fd.is_none() {
+                    // System resumed — re-acquire delay inhibitor for the next suspend cycle
+                    lock_fd = acquire_delay_lock(&proxy);
+                }
+            }
+        });
 }
 
 /// Aggregates one or more system batteries (e.g. ThinkPad single or dual-battery packs)
@@ -541,7 +628,7 @@ pub fn aggregate_batteries(samples: &[(u8, u64, &str)]) -> Option<BatteryStatus>
         .any(|(_, _, s)| s.eq_ignore_ascii_case("Charging"));
     let all_full = samples
         .iter()
-        .all(|(_, _, s)| s.eq_ignore_ascii_case("Full") || (s.eq_ignore_ascii_case("Not charging") && pct >= 95));
+        .all(|(_, _, s)| s.eq_ignore_ascii_case("Full") || s.eq_ignore_ascii_case("Not charging"));
     Some(BatteryStatus {
         percent: pct,
         charging,

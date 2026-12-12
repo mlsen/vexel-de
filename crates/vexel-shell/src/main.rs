@@ -2944,7 +2944,11 @@ impl PointerHandler for ShellApp {
                                 }
                             }
                             Some(QuickSettingsHit::ToggleWifi) => {
-                                if self.system_status.net_kind == NetKind::Ethernet {
+                                if self.system_status.net_kind == NetKind::Ethernet
+                                    || (self.system_status.net_kind == NetKind::Offline
+                                        && self.system_status.wifi_enabled)
+                                {
+                                    // Ethernet active, or Wi-Fi radio is already ON but disconnected -> open Settings
                                     self.close_quick_settings();
                                     ipc_client::spawn("vexel-settings");
                                 } else {
@@ -3814,6 +3818,7 @@ fn main() {
     let ctrl_socket = bind_shell_control_socket();
     let notify_daemon = start_notification_daemon();
     let sys_worker = SystemWorker::spawn();
+    system::spawn_sleep_lock_watcher();
     let tray_worker = TrayWorker::spawn(
         theme.meta.appearance == Appearance::Dark,
         Color::from_hex_or(&theme.colors.text_primary, Color::WHITE),
@@ -3948,10 +3953,11 @@ fn main() {
                 || app.quick_settings.as_ref().map(|q| q.dirty && q.frame_pending_since.is_some()).unwrap_or(false);
             let idle_ms = if waiting_for_frame {
                 16
-            } else if app.toast_stack.is_some() || app.popup_menu.is_some() || app.osd.is_some() {
+            } else if app.toast_stack.is_some() || app.osd.is_some() {
                 100
             } else {
-                400
+                // Deep idle: all Wayland, control-socket & notification events wake poll() in 0ms
+                1000
             };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
@@ -4017,7 +4023,8 @@ pub(crate) fn run_power_action(action: &str) {
         "suspend" => {
             ipc_client::spawn("vexel-lock");
             std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(250));
+                // Give vexel-lock time to acquire ext-session-lock-v1 (in addition to logind PrepareForSleep delay lock)
+                std::thread::sleep(Duration::from_millis(650));
                 let _ = std::process::Command::new("systemctl")
                     .arg("suspend")
                     .status();

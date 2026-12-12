@@ -3,6 +3,7 @@ use std::ffi::CStr;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum AuthResult {
@@ -58,7 +59,7 @@ pub fn verify_password(username: &str, password: &str, demo_password: Option<&st
     };
 
     let mut child = match Command::new(helper)
-        .args([username, "nullok"])
+        .args([username, "nonull"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -86,13 +87,35 @@ pub fn verify_password(username: &str, password: &str, demo_password: Option<&st
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 
-    match child.wait() {
-        Ok(status) if status.success() => AuthResult::Success,
-        Ok(_) => AuthResult::Failed(vexel_i18n::t("lock.wrong_password")),
-        Err(e) => AuthResult::Failed(vexel_i18n::tf(
-            "lock.auth_error",
-            &[("error", &e.to_string())],
-        )),
+    // Bounded 10s timeout so a stalled auth helper can never permanently freeze the lock screen
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    AuthResult::Success
+                } else {
+                    AuthResult::Failed(vexel_i18n::t("lock.wrong_password"))
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return AuthResult::Failed(vexel_i18n::tf(
+                        "lock.auth_error",
+                        &[("error", "authentication timeout")],
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                return AuthResult::Failed(vexel_i18n::tf(
+                    "lock.auth_error",
+                    &[("error", &e.to_string())],
+                ));
+            }
+        }
     }
 }
 

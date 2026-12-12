@@ -93,6 +93,7 @@ struct LockApp {
     layer_shell: Option<LayerShell>,
 
     surfaces: Vec<LockSurface>,
+    active_surface_idx: usize,
     theme: Theme,
     username: String,
     hostname: String,
@@ -100,6 +101,7 @@ struct LockApp {
 
     password_input: TextInput,
     modifiers: Modifiers,
+    last_layout_group: u32,
     kb_layout_short: String,
     battery_label: Option<String>,
     checking: bool,
@@ -130,7 +132,8 @@ impl LockApp {
     }
 
     fn mark_primary_dirty(&mut self) {
-        if let Some(s) = self.surfaces.first_mut() {
+        let idx = self.active_surface_idx.min(self.surfaces.len().saturating_sub(1));
+        if let Some(s) = self.surfaces.get_mut(idx) {
             s.dirty = true;
         }
     }
@@ -207,7 +210,7 @@ impl LockApp {
         self.mark_primary_dirty();
 
         let user = self.username.clone();
-        let pw = self.password_input.text().to_string();
+        let mut pw = self.password_input.text().to_string();
         self.password_input.clear();
         let demo = self.demo_password.clone();
         let (tx, rx) = mpsc::channel();
@@ -217,12 +220,20 @@ impl LockApp {
             .name("vexel-lock-auth".into())
             .spawn(move || {
                 let res = verify_password(&user, &pw, demo.as_deref());
+                // Zeroize password heap buffer immediately after auth check
+                unsafe {
+                    for b in pw.as_bytes_mut() {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                drop(pw);
                 let _ = tx.send(res);
             });
     }
 
     fn render_surface(&mut self, idx: usize) {
-        let primary = idx == 0;
+        let primary = idx == self.active_surface_idx.min(self.surfaces.len().saturating_sub(1));
         let (w_log, h_log, buf_scale) = {
             let s = &self.surfaces[idx];
             if !s.configured || s.width < 16 || s.height < 16 {
@@ -920,10 +931,17 @@ impl KeyboardHandler for LockApp {
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
         self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
     }
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, layout: u32) {
         let caps_changed = self.modifiers.caps_lock != modifiers.caps_lock;
+        let layout_changed = layout != self.last_layout_group;
         self.modifiers = modifiers;
-        if caps_changed {
+        if layout_changed {
+            self.last_layout_group = layout;
+            if let Some(short) = query_wm_keyboard_layout() {
+                self.kb_layout_short = short;
+            }
+        }
+        if caps_changed || layout_changed {
             self.mark_primary_dirty();
         }
     }
@@ -932,31 +950,44 @@ impl KeyboardHandler for LockApp {
 impl PointerHandler for LockApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for ev in events {
-            let Some(primary) = self.surfaces.first() else {
+            let Some(surf_idx) = self
+                .surfaces
+                .iter()
+                .position(|s| s.kind.wl_surface() == &ev.surface)
+            else {
                 continue;
             };
-            if primary.kind.wl_surface() != &ev.surface {
+            // Multi-monitor UX: move the unlock card to whichever monitor the pointer enters!
+            if surf_idx != self.active_surface_idx
+                && matches!(ev.kind, PointerEventKind::Enter { .. } | PointerEventKind::Press { .. })
+            {
+                let old_idx = self.active_surface_idx;
+                self.active_surface_idx = surf_idx;
+                if let Some(s) = self.surfaces.get_mut(old_idx) {
+                    s.dirty = true;
+                }
+                if let Some(s) = self.surfaces.get_mut(surf_idx) {
+                    s.dirty = true;
+                }
+            }
+            let active_idx = self.active_surface_idx.min(self.surfaces.len().saturating_sub(1));
+            if surf_idx != active_idx {
                 continue;
             }
+            let primary = &self.surfaces[active_idx];
             let buf_scale = primary.buf_scale.clamp(1, 3) as f64;
             let px = (ev.position.0 * buf_scale) as f32;
             let py = (ev.position.1 * buf_scale) as f32;
-            let over_btn = self
-                .surfaces
-                .first()
-                .and_then(|s| s.unlock_btn_rect)
+            let over_btn = primary
+                .unlock_btn_rect
                 .map(|(x, y, w, h)| px >= x && px <= x + w && py >= y && py <= y + h)
                 .unwrap_or(false);
-            let over_eye = self
-                .surfaces
-                .first()
-                .and_then(|s| s.eye_btn_rect)
+            let over_eye = primary
+                .eye_btn_rect
                 .map(|r| r.contains(px, py))
                 .unwrap_or(false);
-            let over_layout = self
-                .surfaces
-                .first()
-                .and_then(|s| s.layout_btn_rect)
+            let over_layout = primary
+                .layout_btn_rect
                 .map(|r| r.contains(px, py))
                 .unwrap_or(false);
 
@@ -1069,6 +1100,7 @@ fn main() {
         layer_shell,
 
         surfaces: Vec::new(),
+        active_surface_idx: 0,
         theme,
         username: current_username(),
         hostname: current_hostname(),
@@ -1076,6 +1108,7 @@ fn main() {
 
         password_input: TextInput::new_password(),
         modifiers: Modifiers::default(),
+        last_layout_group: 0,
         kb_layout_short: query_wm_keyboard_layout().unwrap_or_else(|| "US".into()),
         battery_label: read_battery_label(),
         checking: false,
@@ -1199,7 +1232,7 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle_ms = if app.checking || app.error_shake_start.is_some() { 16 } else { 500 };
+            let idle_ms = if app.checking || app.error_shake_start.is_some() { 16 } else { 1000 };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 {
@@ -1266,14 +1299,23 @@ fn read_battery_label() -> Option<String> {
                 continue;
             }
         }
+        // Skip wireless mouse/keyboard/gamepad device batteries on desktops
+        if let Ok(scope) = std::fs::read_to_string(path.join("scope")) {
+            if scope.trim().eq_ignore_ascii_case("Device") {
+                continue;
+            }
+        }
         let Ok(cap) = std::fs::read_to_string(path.join("capacity"))
             .and_then(|s| s.trim().parse::<u8>().map_err(|_| std::io::Error::other("parse")))
         else {
             continue;
         };
         let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
-        let prefix = if status.trim().eq_ignore_ascii_case("Charging") {
-            "⚡"
+        let st = status.trim();
+        let prefix = if st.eq_ignore_ascii_case("Charging") {
+            "CHG "
+        } else if st.eq_ignore_ascii_case("Full") || st.eq_ignore_ascii_case("Not charging") {
+            "AC "
         } else {
             "BAT "
         };
