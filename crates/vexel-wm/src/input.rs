@@ -3,18 +3,22 @@ use std::time::{Duration, Instant};
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
-        GestureEndEvent, GestureSwipeUpdateEvent as InputSwipeUpdateEvent, InputBackend,
-        InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
-        PointerMotionEvent, Switch, SwitchState, SwitchToggleEvent,
+        GestureEndEvent, GesturePinchUpdateEvent as InputPinchUpdateEvent,
+        GestureSwipeUpdateEvent as InputSwipeUpdateEvent, InputBackend, InputEvent, KeyState,
+        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, Switch,
+        SwitchState, SwitchToggleEvent,
     },
     input::{
         keyboard::{keysyms, FilterResult, ModifiersState},
         pointer::{
-            AxisFrame, ButtonEvent, CursorIcon, Focus, GrabStartData as PointerGrabStartData,
-            MotionEvent, RelativeMotionEvent,
+            AxisFrame, ButtonEvent, CursorIcon, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
+            GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+            GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent,
+            GrabStartData as PointerGrabStartData, MotionEvent, RelativeMotionEvent,
         },
     },
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
+    wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint},
 };
 use tracing::{info, warn};
 use vexel_protocol::{BindAction, Modifiers, SnapZone};
@@ -48,13 +52,33 @@ pub fn process_input_event<I: InputBackend>(state: &mut VexelState, event: Input
             handle_pointer_axis::<I>(state, event);
         }
         InputEvent::GestureSwipeBegin { event, .. } => {
-            state.swipe_gesture = Some((event.fingers(), 0.0, 0.0));
+            let fingers = event.fingers();
+            if fingers == 3 && !state.is_screen_locked() {
+                state.swipe_gesture = Some((fingers, 0.0, 0.0));
+            } else if let Some(pointer) = state.seat.get_pointer() {
+                pointer.gesture_swipe_begin(
+                    state,
+                    &GestureSwipeBeginEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        fingers,
+                    },
+                );
+            }
         }
         InputEvent::GestureSwipeUpdate { event, .. } => {
             if let Some((_, ref mut dx, ref mut dy)) = state.swipe_gesture {
                 let d = event.delta();
                 *dx += d.x;
                 *dy += d.y;
+            } else if let Some(pointer) = state.seat.get_pointer() {
+                pointer.gesture_swipe_update(
+                    state,
+                    &GestureSwipeUpdateEvent {
+                        time: event.time_msec(),
+                        delta: event.delta(),
+                    },
+                );
             }
         }
         InputEvent::GestureSwipeEnd { event, .. } => {
@@ -68,16 +92,80 @@ pub fn process_input_event<I: InputBackend>(state: &mut VexelState, event: Input
                         state.notify_shell("toggle_launcher");
                     }
                 }
+            } else if let Some(pointer) = state.seat.get_pointer() {
+                pointer.gesture_swipe_end(
+                    state,
+                    &GestureSwipeEndEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
             }
         }
-        InputEvent::SwitchToggle { event, .. }
-            if event.switch() == Some(Switch::Lid)
-                && event.state() == SwitchState::On
-                && state.outputs.len() <= 1
-                && !state.is_screen_locked() =>
-        {
-            info!("laptop lid closed — launching vexel-lock");
-            state.spawn_command("vexel-lock");
+        InputEvent::GesturePinchBegin { event, .. } => {
+            if let Some(pointer) = state.seat.get_pointer() {
+                pointer.gesture_pinch_begin(
+                    state,
+                    &GesturePinchBeginEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        fingers: event.fingers(),
+                    },
+                );
+            }
+        }
+        InputEvent::GesturePinchUpdate { event, .. } => {
+            if let Some(pointer) = state.seat.get_pointer() {
+                pointer.gesture_pinch_update(
+                    state,
+                    &GesturePinchUpdateEvent {
+                        time: event.time_msec(),
+                        delta: event.delta(),
+                        scale: event.scale(),
+                        rotation: event.rotation(),
+                    },
+                );
+            }
+        }
+        InputEvent::GesturePinchEnd { event, .. } => {
+            if let Some(pointer) = state.seat.get_pointer() {
+                pointer.gesture_pinch_end(
+                    state,
+                    &GesturePinchEndEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
+            }
+        }
+        InputEvent::GestureHoldBegin { event, .. } => {
+            if let Some(pointer) = state.seat.get_pointer() {
+                pointer.gesture_hold_begin(
+                    state,
+                    &GestureHoldBeginEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        fingers: event.fingers(),
+                    },
+                );
+            }
+        }
+        InputEvent::GestureHoldEnd { event, .. } => {
+            if let Some(pointer) = state.seat.get_pointer() {
+                pointer.gesture_hold_end(
+                    state,
+                    &GestureHoldEndEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
+            }
+        }
+        InputEvent::SwitchToggle { event, .. } if event.switch() == Some(Switch::Lid) => {
+            state.handle_lid_switch(event.state() == SwitchState::On);
         }
         _ => {}
     }
@@ -100,7 +188,37 @@ fn key_name_to_sym(name: &str) -> Option<u32> {
         "space" => Some(keysyms::KEY_space),
         "tab" => Some(keysyms::KEY_Tab),
         "escape" | "esc" => Some(keysyms::KEY_Escape),
+        "backspace" => Some(keysyms::KEY_BackSpace),
+        "delete" | "del" => Some(keysyms::KEY_Delete),
+        "insert" | "ins" => Some(keysyms::KEY_Insert),
+        "home" => Some(keysyms::KEY_Home),
+        "end" => Some(keysyms::KEY_End),
+        "page_up" | "pageup" | "prior" => Some(keysyms::KEY_Page_Up),
+        "page_down" | "pagedown" | "next" => Some(keysyms::KEY_Page_Down),
         "print" | "sys_req" => Some(keysyms::KEY_Print),
+        "pause" => Some(keysyms::KEY_Pause),
+        "minus" | "-" => Some(keysyms::KEY_minus),
+        "equal" | "=" => Some(keysyms::KEY_equal),
+        "plus" | "+" => Some(keysyms::KEY_plus),
+        "slash" | "/" => Some(keysyms::KEY_slash),
+        "backslash" | "\\" => Some(keysyms::KEY_backslash),
+        "comma" | "," => Some(keysyms::KEY_comma),
+        "period" | "." => Some(keysyms::KEY_period),
+        "semicolon" | ";" => Some(keysyms::KEY_semicolon),
+        "apostrophe" | "'" => Some(keysyms::KEY_apostrophe),
+        "grave" | "`" => Some(keysyms::KEY_grave),
+        "bracketleft" | "[" => Some(keysyms::KEY_bracketleft),
+        "bracketright" | "]" => Some(keysyms::KEY_bracketright),
+        "xf86audioraisevolume" => Some(keysyms::KEY_XF86AudioRaiseVolume),
+        "xf86audiolowervolume" => Some(keysyms::KEY_XF86AudioLowerVolume),
+        "xf86audiomute" => Some(keysyms::KEY_XF86AudioMute),
+        "xf86audiomicmute" => Some(keysyms::KEY_XF86AudioMicMute),
+        "xf86audioplay" => Some(keysyms::KEY_XF86AudioPlay),
+        "xf86audiopause" => Some(keysyms::KEY_XF86AudioPause),
+        "xf86audionext" => Some(keysyms::KEY_XF86AudioNext),
+        "xf86audioprev" => Some(keysyms::KEY_XF86AudioPrev),
+        "xf86monbrightnessup" => Some(keysyms::KEY_XF86MonBrightnessUp),
+        "xf86monbrightnessdown" => Some(keysyms::KEY_XF86MonBrightnessDown),
         "f1" => Some(keysyms::KEY_F1),
         "f2" => Some(keysyms::KEY_F2),
         "f3" => Some(keysyms::KEY_F3),
@@ -169,6 +287,11 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
         state.modifiers_alt = modifiers.alt;
 
         let raw_sym = handle.modified_sym().raw();
+        if key_state == KeyState::Pressed && raw_sym == keysyms::KEY_Terminate_Server {
+            info!("Terminate_Server (Ctrl+Alt+Backspace) pressed — exiting compositor");
+            state.loop_signal.stop();
+            return FilterResult::Intercept(());
+        }
         if key_state == KeyState::Pressed
             && (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw_sym)
         {
@@ -208,6 +331,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
             }
 
             // Commit Alt+Tab / Super+Tab as soon as the held modifier key is released!
+            // Forward the modifier release so focused apps never get a stuck Alt/Super key.
             if key_state == KeyState::Released {
                 if let Some(ref at) = state.alt_tab {
                     let mod_released = if at.hold_logo {
@@ -217,7 +341,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
                     };
                     if mod_released {
                         alt_tab_commit = true;
-                        return FilterResult::Intercept(());
+                        return FilterResult::Forward;
                     }
                 }
             }
@@ -550,10 +674,83 @@ fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::Poin
         return;
     }
 
-    let prev_out = state.output_at(state.pointer_location).map(|o| o.name());
     let delta = event.delta();
     let delta_unaccel = event.delta_unaccel();
-    let raw_pos = state.pointer_location + delta;
+    let serial = SERIAL_COUNTER.next_serial();
+
+    // Respect active zwp-pointer-constraints-v1 (FPS games, Blender, VM viewers)
+    let Some(pointer) = state.seat.get_pointer() else {
+        return;
+    };
+    let focused_under = state.surface_under(state.pointer_location);
+    let mut locked = false;
+    let mut confined_bounds: Option<Rectangle<f64, Logical>> = None;
+
+    if let Some((ref surf, surf_loc)) = focused_under {
+        if pointer.current_focus().as_ref() == Some(surf) {
+            with_pointer_constraint(surf, &pointer, |constraint| {
+                if let Some(c) = constraint {
+                    if !c.is_active() {
+                        c.activate();
+                    }
+                    match &*c {
+                        PointerConstraint::Locked(_) => {
+                            locked = true;
+                        }
+                        PointerConstraint::Confined(conf) => {
+                            if let Some(region) = conf.region() {
+                                if let Some((_, first_rect)) = region.rects.first() {
+                                    confined_bounds = Some(Rectangle::new(
+                                        (
+                                            surf_loc.x + first_rect.loc.x as f64,
+                                            surf_loc.y + first_rect.loc.y as f64,
+                                        )
+                                            .into(),
+                                        (first_rect.size.w as f64, first_rect.size.h as f64).into(),
+                                    ));
+                                }
+                            } else if let Some(win) = state
+                                .space
+                                .elements()
+                                .find(|w| w.toplevel().map(|t| t.wl_surface() == surf).unwrap_or(false))
+                            {
+                                let wgeo = win.geometry();
+                                confined_bounds = Some(Rectangle::new(
+                                    surf_loc,
+                                    (wgeo.size.w as f64, wgeo.size.h as f64).into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    if locked {
+        pointer.relative_motion(
+            state,
+            focused_under,
+            &RelativeMotionEvent {
+                delta,
+                delta_unaccel,
+                utime: event.time(),
+            },
+        );
+        pointer.frame(state);
+        return;
+    }
+
+    let prev_out = state.output_at(state.pointer_location).map(|o| o.name());
+    let mut raw_pos = state.pointer_location + delta;
+    if let Some(bounds) = confined_bounds {
+        raw_pos.x = raw_pos
+            .x
+            .clamp(bounds.loc.x, (bounds.loc.x + bounds.size.w - 1.0).max(bounds.loc.x));
+        raw_pos.y = raw_pos
+            .y
+            .clamp(bounds.loc.y, (bounds.loc.y + bounds.size.h - 1.0).max(bounds.loc.y));
+    }
     let pos = state.clamp_pointer_to_outputs(state.pointer_location, raw_pos);
     state.pointer_location = pos;
     let cur_out = state.output_at(pos).map(|o| o.name());
@@ -567,30 +764,38 @@ fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::Poin
         }
     }
 
-    let serial = SERIAL_COUNTER.next_serial();
     update_pointer_hover(state, pos, serial);
     let under = state.surface_under(pos);
 
-    if let Some(pointer) = state.seat.get_pointer() {
-        pointer.motion(
-            state,
-            under.clone(),
-            &MotionEvent {
-                location: pos,
-                serial,
-                time: event.time_msec(),
-            },
-        );
-        pointer.relative_motion(
-            state,
-            under,
-            &RelativeMotionEvent {
-                delta,
-                delta_unaccel,
-                utime: event.time(),
-            },
-        );
-        pointer.frame(state);
+    pointer.motion(
+        state,
+        under.clone(),
+        &MotionEvent {
+            location: pos,
+            serial,
+            time: event.time_msec(),
+        },
+    );
+    pointer.relative_motion(
+        state,
+        under.clone(),
+        &RelativeMotionEvent {
+            delta,
+            delta_unaccel,
+            utime: event.time(),
+        },
+    );
+    pointer.frame(state);
+
+    // Activate any pending pointer constraint when entering a constrained surface
+    if let Some((ref surf, _)) = under {
+        with_pointer_constraint(surf, &pointer, |constraint| {
+            if let Some(c) = constraint {
+                if !c.is_active() {
+                    c.activate();
+                }
+            }
+        });
     }
 }
 
@@ -611,7 +816,8 @@ fn handle_pointer_motion_abs<I: InputBackend>(
     }
 
     let prev_out = state.output_at(state.pointer_location).map(|o| o.name());
-    let pos = event.position_transformed(smithay::utils::Size::from((total_w, total_h)));
+    let raw_pos = event.position_transformed(smithay::utils::Size::from((total_w, total_h)));
+    let pos = state.clamp_pointer_to_outputs(state.pointer_location, raw_pos);
     state.pointer_location = pos;
     let cur_out = state.output_at(pos).map(|o| o.name());
 

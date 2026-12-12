@@ -5,7 +5,10 @@ use smithay::{
     delegate_output, delegate_pointer_constraints, delegate_presentation,
     delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_session_lock,
     delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
-    desktop::{layer_map_for_output, LayerSurface as DesktopLayerSurface, PopupKind},
+    desktop::{
+        find_popup_root_surface, layer_map_for_output, LayerSurface as DesktopLayerSurface,
+        PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
+    },
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
         Seat, SeatHandler, SeatState,
@@ -32,7 +35,7 @@ use smithay::{
         fractional_scale::{with_fractional_scale, FractionalScaleHandler},
         idle_inhibit::IdleInhibitHandler,
         output::OutputHandler,
-        pointer_constraints::PointerConstraintsHandler,
+        pointer_constraints::{with_pointer_constraint, PointerConstraint, PointerConstraintsHandler},
         selection::{
             data_device::{
                 request_data_device_client_selection, set_data_device_focus, ClientDndGrabHandler,
@@ -76,6 +79,7 @@ impl CompositorHandler for VexelState {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        let mut dirty_outputs: Vec<String> = Vec::new();
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
@@ -85,20 +89,33 @@ impl CompositorHandler for VexelState {
                 .space
                 .elements()
                 .find(|w| w.toplevel().map(|t| t.wl_surface() == &root).unwrap_or(false))
+                .cloned()
             {
                 window.on_commit();
+                if let Some(wloc) = self.space.element_location(&window) {
+                    let wgeo = smithay::utils::Rectangle::new(wloc, window.geometry().size);
+                    for out in &self.outputs {
+                        if let Some(og) = self.space.output_geometry(out) {
+                            if og.overlaps(wgeo) {
+                                dirty_outputs.push(out.name());
+                            }
+                        }
+                    }
+                }
             }
         }
 
         // Handle wlr-layer-shell commits, exclusive zones & keyboard interactivity across all outputs
         let mut focus_exclusive_layer: Option<WlSurface> = None;
-        for output in self.outputs.clone() {
+        for out_idx in 0..self.outputs.len() {
+            let output = self.outputs[out_idx].clone();
             let mut map = layer_map_for_output(&output);
             let found = map
                 .layers()
                 .find(|l| l.wl_surface() == surface)
                 .cloned();
             if let Some(layer) = found {
+                dirty_outputs.push(output.name());
                 let initial_configure_sent = with_states(surface, |states| {
                     states
                         .data_map
@@ -133,7 +150,13 @@ impl CompositorHandler for VexelState {
 
         self.popups.commit(surface);
         self.handle_xdg_commit(surface);
-        self.mark_dirty();
+        if dirty_outputs.is_empty() {
+            self.mark_dirty();
+        } else {
+            for name in dirty_outputs {
+                self.mark_output_dirty(&name);
+            }
+        }
     }
 }
 
@@ -293,13 +316,40 @@ impl DataControlHandler for VexelState {
 }
 
 impl PointerConstraintsHandler for VexelState {
-    fn new_constraint(&mut self, _surface: &WlSurface, _pointer: &smithay::input::pointer::PointerHandle<Self>) {}
+    fn new_constraint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &smithay::input::pointer::PointerHandle<Self>,
+    ) {
+        if pointer.current_focus().as_ref() == Some(surface) {
+            with_pointer_constraint(surface, pointer, |constraint| {
+                if let Some(c) = constraint {
+                    c.activate();
+                }
+            });
+        }
+    }
+
     fn cursor_position_hint(
         &mut self,
-        _surface: &WlSurface,
-        _pointer: &smithay::input::pointer::PointerHandle<Self>,
-        _location: smithay::utils::Point<f64, smithay::utils::Logical>,
-    ) {}
+        surface: &WlSurface,
+        pointer: &smithay::input::pointer::PointerHandle<Self>,
+        location: smithay::utils::Point<f64, smithay::utils::Logical>,
+    ) {
+        let is_locked = with_pointer_constraint(surface, pointer, |constraint| {
+            matches!(
+                constraint,
+                Some(ref c) if c.is_active() && matches!(&**c, PointerConstraint::Locked(_))
+            )
+        });
+        if is_locked {
+            if let Some(origin) = self.surface_origin(surface) {
+                let target = origin.to_f64() + location;
+                self.pointer_location = self.clamp_pointer_to_outputs(self.pointer_location, target);
+                self.mark_dirty();
+            }
+        }
+    }
 }
 
 impl ClientDndGrabHandler for VexelState {}
@@ -349,6 +399,10 @@ impl WlrLayerShellHandler for VexelState {
         };
 
         let wl_surface = surface.wl_surface().clone();
+        let out_scale = output.current_scale().fractional_scale();
+        with_states(&wl_surface, |states| {
+            with_fractional_scale(states, |fs| fs.set_preferred_scale(out_scale));
+        });
         let desktop_layer = DesktopLayerSurface::new(surface, namespace.clone());
         let wants_kb_exclusive = matches!(layer, Layer::Overlay | Layer::Top)
             && matches!(
@@ -435,14 +489,51 @@ impl XdgShellHandler for VexelState {
         self.register_new_window(surface);
     }
 
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        surface.with_pending_state(|state| {
+            state.geometry = positioner.get_geometry();
+            state.positioner = positioner;
+        });
+        self.unconstrain_popup(&surface);
         if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
             warn!(error = %err, "failed to track xdg popup");
         }
         let _ = surface.send_configure();
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
+        let kind = PopupKind::Xdg(surface);
+        let Ok(root) = find_popup_root_surface(&kind) else {
+            return;
+        };
+        let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else {
+            return;
+        };
+        if let Some(keyboard) = seat.get_keyboard() {
+            if keyboard.is_grabbed()
+                && !(keyboard.has_grab(serial)
+                    || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
+            {
+                grab.ungrab(PopupUngrabStrategy::All);
+                return;
+            }
+            keyboard.set_focus(self, grab.current_grab(), serial);
+            keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        }
+        if let Some(pointer) = seat.get_pointer() {
+            if pointer.is_grabbed()
+                && !(pointer.has_grab(serial)
+                    || pointer.has_grab(grab.previous_serial().unwrap_or(serial)))
+            {
+                grab.ungrab(PopupUngrabStrategy::All);
+                return;
+            }
+            pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+        }
+    }
 
     fn reposition_request(
         &mut self,
@@ -454,11 +545,15 @@ impl XdgShellHandler for VexelState {
             state.geometry = positioner.get_geometry();
             state.positioner = positioner;
         });
+        self.unconstrain_popup(&surface);
         surface.send_repositioned(token);
+        let _ = surface.send_configure();
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
         let Some(pointer) = seat.get_pointer() else {
             return;
         };
@@ -826,10 +921,27 @@ impl DmabufHandler for VexelState {
     fn dmabuf_imported(
         &mut self,
         _global: &DmabufGlobal,
-        _dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+        dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
         notifier: ImportNotifier,
     ) {
-        let _ = notifier.successful::<VexelState>();
+        use smithay::backend::allocator::Buffer as AllocBuffer;
+        let size = dmabuf.size();
+        let fmt = dmabuf.format();
+        let valid_meta = size.w > 0 && size.h > 0 && dmabuf.num_planes() > 0;
+        let fmt_ok = self.supported_dmabuf_formats.is_empty()
+            || self.supported_dmabuf_formats.contains(&fmt);
+        if valid_meta && fmt_ok {
+            let _ = notifier.successful::<VexelState>();
+        } else {
+            warn!(
+                width = size.w,
+                height = size.h,
+                format = ?fmt,
+                planes = dmabuf.num_planes(),
+                "rejected unsupported client DMA-BUF format"
+            );
+            notifier.failed();
+        }
     }
 }
 

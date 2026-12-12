@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -11,8 +11,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use smithay::{
-    backend::renderer::element::{memory::MemoryRenderBuffer, solid::SolidColorBuffer},
-    desktop::{layer_map_for_output, PopupManager, Space, Window, WindowSurfaceType},
+    backend::{
+        allocator::Format as DrmFormat,
+        renderer::element::{memory::MemoryRenderBuffer, solid::SolidColorBuffer},
+    },
+    desktop::{layer_map_for_output, PopupKind, PopupManager, Space, Window, WindowSurfaceType},
     input::{
         keyboard::XkbConfig,
         pointer::{CursorIcon, CursorImageStatus},
@@ -225,6 +228,7 @@ pub struct VexelState {
     pub dmabuf_state: DmabufState,
     #[allow(dead_code)]
     pub dmabuf_global: Option<DmabufGlobal>,
+    pub supported_dmabuf_formats: HashSet<DrmFormat>,
     #[allow(dead_code)]
     pub output_manager_state: OutputManagerState,
     #[allow(dead_code)]
@@ -266,6 +270,10 @@ pub struct VexelState {
     pub vrr_mode: VrrMode,
     pub vrr_dirty: bool,
     pub last_vrr_active: bool,
+    /// Bare-metal DPMS screen blanking & laptop lid clamshell state
+    pub dpms_off: bool,
+    pub dpms_dirty: bool,
+    pub lid_closed: bool,
 
     /// Active virtual desktop (1..=desktop_count)
     pub active_desktop: u8,
@@ -503,6 +511,7 @@ impl VexelState {
             shm_state,
             dmabuf_state,
             dmabuf_global: None,
+            supported_dmabuf_formats: HashSet::new(),
             output_manager_state,
             cursor_shape_manager_state,
             session_lock_state,
@@ -532,6 +541,9 @@ impl VexelState {
             vrr_mode,
             vrr_dirty: true,
             last_vrr_active: false,
+            dpms_off: false,
+            dpms_dirty: false,
+            lid_closed: false,
             active_desktop: 1,
             desktop_count,
             snap_split_ratio: HashMap::new(),
@@ -1046,25 +1058,23 @@ impl VexelState {
     }
 
     /// Clamps pointer motion so it never enters an invisible void between mixed-height monitors.
+    /// Zero heap allocations per call (called at up to 1000Hz for gaming mice).
     pub fn clamp_pointer_to_outputs(
         &self,
         old_pos: Point<f64, Logical>,
         new_pos: Point<f64, Logical>,
     ) -> Point<f64, Logical> {
-        let rects: Vec<Rectangle<i32, Logical>> = self
-            .outputs
-            .iter()
-            .filter_map(|o| self.space.output_geometry(o))
-            .collect();
-        if rects.is_empty() {
-            return new_pos;
-        }
-        if rects.iter().any(|r| r.to_f64().contains(new_pos)) {
-            return new_pos;
-        }
+        let mut any = false;
         let mut best = new_pos;
         let mut best_dist = f64::INFINITY;
-        for r in &rects {
+        for o in &self.outputs {
+            let Some(r) = self.space.output_geometry(o) else {
+                continue;
+            };
+            any = true;
+            if r.to_f64().contains(new_pos) {
+                return new_pos;
+            }
             let cx = new_pos
                 .x
                 .clamp(r.loc.x as f64, (r.loc.x + r.size.w - 1).max(r.loc.x) as f64);
@@ -1077,11 +1087,125 @@ impl VexelState {
                 best = Point::from((cx, cy));
             }
         }
-        if best_dist.is_finite() {
+        if !any {
+            new_pos
+        } else if best_dist.is_finite() {
             best
         } else {
             old_pos
         }
+    }
+
+    /// Returns whether a DRM connector name refers to a built-in laptop display (`eDP-*`, `LVDS-*`, `DSI-*`).
+    pub fn is_internal_output(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        lower.starts_with("edp") || lower.starts_with("lvds") || lower.starts_with("dsi")
+    }
+
+    /// Returns the logical top-left origin of a toplevel, layer, or popup surface in global space.
+    pub fn surface_origin(&self, surface: &WlSurface) -> Option<Point<i32, Logical>> {
+        let mut root = surface.clone();
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+            root = parent;
+        }
+        for win in self.space.elements() {
+            if win.toplevel().map(|t| t.wl_surface() == &root).unwrap_or(false) {
+                let loc = self.space.element_location(win)?;
+                return Some(loc - win.geometry().loc);
+            }
+        }
+        for out in &self.outputs {
+            let out_geo = self.space.output_geometry(out)?;
+            let map = layer_map_for_output(out);
+            for layer in map.layers() {
+                if layer.wl_surface() == &root {
+                    let geo = map.layer_geometry(layer)?;
+                    return Some(out_geo.loc + geo.loc);
+                }
+            }
+        }
+        None
+    }
+
+    /// Unconstrains an XDG popup against its parent's output geometry so context menus
+    /// and dropdowns near screen edges stay visible instead of clipping off-screen.
+    pub fn unconstrain_popup(&self, popup: &smithay::wayland::shell::xdg::PopupSurface) {
+        let Some(root) = smithay::desktop::find_popup_root_surface(&PopupKind::Xdg(popup.clone())).ok() else {
+            return;
+        };
+        let Some(root_loc) = self.surface_origin(&root) else {
+            return;
+        };
+        let out_geo = self
+            .output_at(root_loc.to_f64())
+            .and_then(|o| self.space.output_geometry(&o))
+            .unwrap_or_else(|| self.output_geometry_or_default(self.primary_output().as_ref()));
+        let mut target = out_geo;
+        target.loc -= root_loc;
+        target.loc -= smithay::desktop::get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
+        popup.with_pending_state(|state| {
+            state.geometry = state.positioner.get_unconstrained_geometry(target);
+        });
+    }
+
+    /// Handles laptop lid open/close:
+    /// - Single display (undocked): lock screen and power off panel via DPMS.
+    /// - Multi-display (docked clamshell): keep session active on external displays,
+    ///   DPMS-off internal `eDP-*` panel, and rescue pointer/windows onto external display.
+    pub fn handle_lid_switch(&mut self, closed: bool) {
+        self.lid_closed = closed;
+        self.dpms_dirty = true;
+        if closed {
+            let external = self
+                .outputs
+                .iter()
+                .find(|o| !Self::is_internal_output(&o.name()))
+                .cloned();
+            if let Some(ext_out) = external {
+                info!(external = %ext_out.name(), "laptop lid closed while docked — entering clamshell mode");
+                if let Some(ext_geo) = self.space.output_geometry(&ext_out) {
+                    let on_internal = self
+                        .output_at(self.pointer_location)
+                        .map(|o| Self::is_internal_output(&o.name()))
+                        .unwrap_or(false);
+                    if on_internal {
+                        self.pointer_location = (
+                            ext_geo.loc.x as f64 + ext_geo.size.w as f64 * 0.5,
+                            ext_geo.loc.y as f64 + ext_geo.size.h as f64 * 0.5,
+                        )
+                            .into();
+                    }
+                    // Rescue windows currently sitting on the closed internal panel
+                    let stranded: Vec<Window> = self
+                        .space
+                        .elements()
+                        .filter(|w| {
+                            self.output_for_window(w)
+                                .map(|o| Self::is_internal_output(&o.name()))
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect();
+                    for win in stranded {
+                        let wgeo = win.geometry();
+                        let nx = ext_geo.loc.x + ((ext_geo.size.w - wgeo.size.w) / 2).max(0);
+                        let ny = ext_geo.loc.y + ((ext_geo.size.h - wgeo.size.h) / 2).max(24);
+                        self.space.map_element(win, (nx, ny), false);
+                    }
+                }
+            } else {
+                info!("laptop lid closed (single display) — locking session and blanking display");
+                if !self.is_screen_locked() {
+                    self.spawn_command("vexel-lock");
+                }
+                self.dpms_off = true;
+            }
+        } else {
+            info!("laptop lid opened — waking display(s)");
+            self.dpms_off = false;
+            self.last_user_activity = Instant::now();
+        }
+        self.mark_dirty();
     }
 
     /// Rescues any windows stranded off-screen after monitor hotplug or resolution change.
@@ -2226,7 +2350,8 @@ impl VexelState {
     fn pick_free_x11_display() -> String {
         for n in 0..16 {
             let sock = PathBuf::from(format!("/tmp/.X11-unix/X{n}"));
-            if !sock.exists() {
+            let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
+            if !sock.exists() && !lock.exists() {
                 return format!(":{n}");
             }
         }
@@ -2237,22 +2362,28 @@ impl VexelState {
         std::env::set_var("XDG_CURRENT_DESKTOP", "VEXEL");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
 
-        // 1. Auto-start xwayland-satellite first so DISPLAY can be exported to D-Bus/systemd & apps
+        // 1. Auto-start xwayland-satellite first and briefly wait for its X11 socket
         let x_disp = Self::pick_free_x11_display();
+        let x_num = x_disp.trim_start_matches(':');
         if let Ok(child) = Command::new("xwayland-satellite")
             .arg(&x_disp)
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .spawn()
         {
+            let x_sock = PathBuf::from(format!("/tmp/.X11-unix/X{x_num}"));
+            for _ in 0..20 {
+                if x_sock.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
             std::env::set_var("DISPLAY", &x_disp);
             self.xwayland_display = Some(x_disp.clone());
             self.xwayland_child = Some(child);
             info!(display = %x_disp, "auto-started xwayland-satellite bridge");
         }
 
-        // 2. Export Wayland (+ XWayland) session variables to systemd/D-Bus for xdg-desktop-portal
-        //    synchronously so portal-backed apps (Zed, Firefox, GTK4) see WAYLAND_DISPLAY,
-        //    XDG_CURRENT_DESKTOP, and XDG_DATA_DIRS immediately at session start.
+        // 2. Export full Wayland (+ XWayland, cursor, Qt/Ozone/Mozilla) session variables to systemd/D-Bus
         let mut dbus_args = vec![
             "--systemd",
             "WAYLAND_DISPLAY",
@@ -2260,6 +2391,12 @@ impl VexelState {
             "XDG_SESSION_TYPE",
             "VEXEL_SESSION_BACKEND",
             "XDG_DATA_DIRS",
+            "XCURSOR_THEME",
+            "XCURSOR_SIZE",
+            "QT_QPA_PLATFORM",
+            "QT_QPA_PLATFORMTHEME",
+            "NIXOS_OZONE_WL",
+            "MOZ_ENABLE_WAYLAND",
         ];
         if self.xwayland_display.is_some() {
             dbus_args.push("DISPLAY");
@@ -2268,6 +2405,18 @@ impl VexelState {
         dbus_cmd.args(&dbus_args);
         self.apply_session_env(&mut dbus_cmd);
         let _ = dbus_cmd.status();
+
+        // Restart already-running portals in the background so hot-reloading WM never leaves
+        // xdg-desktop-portal-wlr/gtk bound to a dead Wayland socket.
+        let _ = Command::new("systemctl")
+            .args([
+                "--user",
+                "try-restart",
+                "xdg-desktop-portal-wlr.service",
+                "xdg-desktop-portal-gtk.service",
+                "xdg-desktop-portal.service",
+            ])
+            .spawn();
 
         // 3. Auto-start native PolicyKit agent (dev_bin_dir -> sibling -> PATH)
         let polkit_bin = self.resolve_first_party_bin("vexel-polkit");
@@ -2587,16 +2736,31 @@ impl VexelState {
 
     pub fn touch_activity(&mut self) {
         self.last_user_activity = Instant::now();
+        if self.dpms_off {
+            self.dpms_off = false;
+            self.dpms_dirty = true;
+            self.mark_dirty();
+        }
     }
 
     pub fn check_idle_lock(&mut self) {
-        let Some(secs) = self.config.idle_lock_secs.filter(|&s| s >= 15) else {
-            return;
-        };
-        if self.is_screen_locked() || self.has_active_idle_inhibitor() {
+        if self.has_active_idle_inhibitor() {
             self.last_user_activity = Instant::now();
             return;
         }
+        // Automatically power off monitors (DPMS) 30s after idle while screen is locked
+        // to save ThinkPad battery and protect OLED panels.
+        if self.is_screen_locked() {
+            if !self.dpms_off && self.last_user_activity.elapsed() >= Duration::from_secs(30) {
+                info!("screen locked and idle for 30s — powering off displays (DPMS)");
+                self.dpms_off = true;
+                self.dpms_dirty = true;
+            }
+            return;
+        }
+        let Some(secs) = self.config.idle_lock_secs.filter(|&s| s >= 15) else {
+            return;
+        };
         if self.last_user_activity.elapsed() >= std::time::Duration::from_secs(secs) {
             info!(idle_secs = secs, "idle timeout reached — launching vexel-lock");
             self.last_user_activity = Instant::now();

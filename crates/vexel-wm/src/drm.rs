@@ -32,15 +32,24 @@ use smithay::{
     reexports::{
         calloop::EventLoop,
         drm::{
-            control::{connector, crtc, Device as ControlDevice, Mode as DrmMode, ModeTypeFlags},
+            control::{
+                connector, crtc, Device as ControlDevice, Mode as DrmMode, ModeFlags, ModeTypeFlags,
+            },
             Device as BasicDrmDevice,
         },
         input::Libinput,
         rustix::fs::OFlags,
+        wayland_protocols::wp::{
+            linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
+            presentation_time::server::wp_presentation_feedback,
+        },
         wayland_server::backend::GlobalId,
     },
-    utils::{DeviceFd, Physical, Rectangle, Scale, Size, Transform},
-    wayland::dmabuf::DmabufFeedbackBuilder,
+    utils::{Clock, DeviceFd, Monotonic, Physical, Rectangle, Scale, Size, Transform},
+    wayland::{
+        dmabuf::DmabufFeedbackBuilder,
+        presentation::Refresh,
+    },
 };
 use tracing::{error, info, warn};
 
@@ -73,8 +82,68 @@ struct DrmOutputSurface {
     last_frame_sent: Instant,
     last_mode_poll: Instant,
     last_vrr_active: bool,
+    vrr_capable: bool,
+    dpms_powered_off: bool,
     waiting_vblank: bool,
     last_queue: Instant,
+    presentation_feedback: Option<smithay::desktop::utils::OutputPresentationFeedback>,
+}
+
+fn connector_is_vrr_capable(drm: &DrmDevice, conn: connector::Handle) -> bool {
+    let Ok(props) = drm.get_properties(conn) else {
+        return false;
+    };
+    for (&prop_handle, &val) in props.iter() {
+        if let Ok(info) = drm.get_property(prop_handle) {
+            if info.name().to_str() == Ok("vrr_capable") {
+                return val != 0;
+            }
+        }
+    }
+    false
+}
+
+fn apply_connector_dpms(drm: &DrmDevice, conn: connector::Handle, power_off: bool) {
+    // DRM_MODE_DPMS_ON = 0, DRM_MODE_DPMS_OFF = 3
+    let target = if power_off { 3u64 } else { 0u64 };
+    let Ok(props) = drm.get_properties(conn) else {
+        return;
+    };
+    for (&prop_handle, _) in props.iter() {
+        if let Ok(info) = drm.get_property(prop_handle) {
+            if info.name().to_str() == Ok("DPMS") {
+                if let Err(err) = drm.set_property(conn, prop_handle, target) {
+                    warn!(connector = ?conn, power_off, error = %err, "failed to set DRM DPMS property");
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn take_output_presentation_feedback(
+    state: &VexelState,
+    output: &Output,
+) -> smithay::desktop::utils::OutputPresentationFeedback {
+    let mut feedback = smithay::desktop::utils::OutputPresentationFeedback::new(output);
+    let out_geo = state.space.output_geometry(output);
+    let multi = state.outputs.len() > 1;
+    state.space.elements().for_each(|window| {
+        if multi {
+            if let (Some(og), Some(wloc)) = (out_geo, state.space.element_location(window)) {
+                let wgeo = Rectangle::new(wloc, window.geometry().size);
+                if !og.overlaps(wgeo) {
+                    return;
+                }
+            }
+        }
+        window.take_presentation_feedback(
+            &mut feedback,
+            |_, _| None,
+            |_, _| wp_presentation_feedback::Kind::Vsync,
+        );
+    });
+    feedback
 }
 
 fn apply_crtc_gamma(drm: &DrmDevice, crtc: crtc::Handle, enabled: bool, temp_k: u32) {
@@ -154,20 +223,27 @@ fn mode_refresh_mhz(mode: &DrmMode) -> i32 {
             return mhz as i32;
         }
     }
-    ((mode.vrefresh() as i32) * 1000).max(60_000)
+    ((mode.vrefresh() as i32) * 1000).max(24_000)
 }
 
 /// Picks the best DRM mode for a connector:
-/// 1. If `VEXEL_DRM_MODE=WxH` matches, picks the highest refresh rate at that resolution.
-/// 2. Otherwise finds the connector's PREFERRED resolution (or first mode) and picks the
+/// 1. Prefers non-interlaced progressive modes over interlaced modes.
+/// 2. If `VEXEL_DRM_MODE=WxH` matches, picks the highest refresh rate at that resolution.
+/// 3. Otherwise finds the connector's PREFERRED resolution (or first mode) and picks the
 ///    highest refresh rate available at that exact native resolution (so 144/165/240Hz
 ///    monitors whose EDID marks 60Hz as PREFERRED still run at full refresh rate!).
 fn pick_best_drm_mode(modes: &[DrmMode], preferred_env: Option<(u16, u16)>) -> Option<DrmMode> {
     if modes.is_empty() {
         return None;
     }
+    let progressive: Vec<DrmMode> = modes
+        .iter()
+        .copied()
+        .filter(|m| !m.flags().contains(ModeFlags::INTERLACE))
+        .collect();
+    let pool: &[DrmMode] = if progressive.is_empty() { modes } else { &progressive };
     if let Some((ew, eh)) = preferred_env {
-        if let Some(&m) = modes
+        if let Some(&m) = pool
             .iter()
             .filter(|m| m.size() == (ew, eh))
             .max_by_key(|m| mode_refresh_mhz(m))
@@ -175,12 +251,12 @@ fn pick_best_drm_mode(modes: &[DrmMode], preferred_env: Option<(u16, u16)>) -> O
             return Some(m);
         }
     }
-    let preferred = modes
+    let preferred = pool
         .iter()
         .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-        .or_else(|| modes.first())?;
+        .or_else(|| pool.first())?;
     let target_size = preferred.size();
-    modes
+    pool
         .iter()
         .filter(|m| m.size() == target_size)
         .max_by_key(|m| mode_refresh_mhz(m))
@@ -355,12 +431,27 @@ pub fn run_drm_backend(
         .map_err(|e| format!("failed to create GlesRenderer: {e}"))?;
 
     // Advertise zwp-linux-dmabuf-v1 for zero-copy hardware-accelerated GPU clients (Firefox, mpv, games, VirGL)
+    // Include a SCANOUT preference tranche so fullscreen games/video allocate direct-scanout-compatible buffers.
     {
         let dmabuf_formats = renderer.dmabuf_formats();
         let format_count = dmabuf_formats.iter().count();
-        let feedback = DrmNode::from_path(&gpu_path)
-            .ok()
-            .and_then(|node| DmabufFeedbackBuilder::new(node.dev_id(), dmabuf_formats.clone()).build().ok());
+        state.supported_dmabuf_formats = dmabuf_formats.iter().copied().collect();
+        let feedback = DrmNode::from_path(&gpu_path).ok().and_then(|node| {
+            let primary_dev = node.dev_id();
+            let render_dev = node
+                .node_with_type(smithay::backend::drm::NodeType::Render)
+                .and_then(|r| r.ok())
+                .map(|n| n.dev_id())
+                .unwrap_or(primary_dev);
+            DmabufFeedbackBuilder::new(render_dev, dmabuf_formats.clone())
+                .add_preference_tranche(
+                    primary_dev,
+                    Some(TrancheFlags::Scanout),
+                    dmabuf_formats.clone(),
+                )
+                .build()
+                .ok()
+        });
         let dmabuf_global = if let Some(fb) = feedback {
             state
                 .dmabuf_state
@@ -371,7 +462,7 @@ pub fn run_drm_backend(
                 .create_global::<VexelState>(&state.display_handle, dmabuf_formats)
         };
         state.dmabuf_global = Some(dmabuf_global);
-        info!(formats = format_count, "advertised zwp-linux-dmabuf-v1 global (DRM/GBM)");
+        info!(formats = format_count, "advertised zwp-linux-dmabuf-v1 global with SCANOUT tranche (DRM/GBM)");
     }
 
     // Set up libinput for keyboard & mouse (both relative & QEMU tablet absolute!)
@@ -435,7 +526,10 @@ pub fn run_drm_backend(
         Ok(udev_backend) => {
             let hp_cb = hotplug_pending.clone();
             if let Err(err) = loop_handle.insert_source(udev_backend, move |event, _, _| {
-                if matches!(event, UdevEvent::Changed { .. } | UdevEvent::Added { .. }) {
+                if matches!(
+                    event,
+                    UdevEvent::Changed { .. } | UdevEvent::Added { .. } | UdevEvent::Removed { .. }
+                ) {
                     hp_cb.set(true);
                 }
             }) {
@@ -521,7 +615,7 @@ pub fn run_drm_backend(
         let global = output.create_global::<VexelState>(&state.display_handle);
         let out_mode = OutputMode {
             size: (w as i32, h as i32).into(),
-            refresh: refresh.max(60_000),
+            refresh: refresh.max(24_000),
         };
         let (out_scale, out_dpi) = recommend_output_scale(
             &conn_name,
@@ -575,6 +669,7 @@ pub fn run_drm_backend(
             "initialized DRM/KMS output"
         );
 
+        let vrr_capable = connector_is_vrr_capable(&drm, conn_handle);
         state.outputs.push(output.clone());
         surfaces.push(DrmOutputSurface {
             connector: conn_handle,
@@ -595,8 +690,11 @@ pub fn run_drm_backend(
             last_frame_sent: Instant::now(),
             last_mode_poll: Instant::now(),
             last_vrr_active: false,
+            vrr_capable,
+            dpms_powered_off: false,
             waiting_vblank: false,
             last_queue: Instant::now(),
+            presentation_feedback: None,
         });
     }
 
@@ -612,9 +710,12 @@ pub fn run_drm_backend(
     )
         .into();
 
-    // Track VBlank completions per CRTC via shared map updated by drm_notifier
+    // Track VBlank completions & DRM errors per CRTC via shared map updated by drm_notifier
     let vblank_done: Rc<RefCell<HashMap<crtc::Handle, bool>>> = Rc::new(RefCell::new(HashMap::new()));
     let vblank_cb = vblank_done.clone();
+    let drm_error_seen = Rc::new(Cell::new(false));
+    let drm_error_cb = drm_error_seen.clone();
+    let mono_clock: Clock<Monotonic> = Clock::new();
     loop_handle
         .insert_source(drm_notifier, move |event, _, _state| match event {
             DrmEvent::VBlank(crtc) => {
@@ -622,6 +723,7 @@ pub fn run_drm_backend(
             }
             DrmEvent::Error(err) => {
                 error!(error = %err, "DRM event error");
+                drm_error_cb.set(true);
             }
         })
         .map_err(|e| format!("failed to register DRM notifier: {e}"))?;
@@ -655,16 +757,37 @@ pub fn run_drm_backend(
 
         // Process VBlank completions right after draining DRM events and pace client frame callbacks to VBlank!
         let elapsed_now = state.start_time.elapsed();
+        let had_drm_err = drm_error_seen.replace(false);
         {
             let mut done = vblank_done.borrow_mut();
             for s in &mut surfaces {
-                if done.remove(&s.crtc).unwrap_or(false) {
+                if done.remove(&s.crtc).unwrap_or(false) || (had_drm_err && s.waiting_vblank) {
                     if let Err(err) = s.compositor.frame_submitted() {
                         warn!(output = %s.output.name(), error = %err, "frame_submitted failed");
                     }
                     s.waiting_vblank = false;
+                    if let Some(mut fb) = s.presentation_feedback.take() {
+                        let refresh_ns = s
+                            .output
+                            .current_mode()
+                            .map(|m| 1_000_000_000_000u64 / (m.refresh.max(1) as u64))
+                            .unwrap_or(16_666_666);
+                        let refresh = if s.last_vrr_active {
+                            Refresh::Variable(Duration::from_nanos(refresh_ns))
+                        } else {
+                            Refresh::Fixed(Duration::from_nanos(refresh_ns))
+                        };
+                        fb.presented::<_, Monotonic>(
+                            mono_clock.now(),
+                            refresh,
+                            0,
+                            wp_presentation_feedback::Kind::Vsync
+                                | wp_presentation_feedback::Kind::HwClock
+                                | wp_presentation_feedback::Kind::HwCompletion,
+                        );
+                    }
                     send_output_frames(state, &s.output, elapsed_now);
-                    s.last_frame_sent_gen = state.damage_generation;
+                    s.last_frame_sent_gen = state.output_damage_generation(&s.output.name());
                     s.last_frame_sent = Instant::now();
                 }
             }
@@ -680,8 +803,10 @@ pub fn run_drm_backend(
         // Pause DRM cleanly when switching away to another VT (or before system suspend)
         if session_paused.replace(false) {
             drm.pause();
+            vblank_done.borrow_mut().clear();
             for s in &mut surfaces {
                 s.waiting_vblank = false;
+                s.presentation_feedback = None;
             }
         }
 
@@ -697,7 +822,11 @@ pub fn run_drm_backend(
                 s.compositor.reset_buffer_ages();
                 s.force_full_frames = 4;
                 s.waiting_vblank = false;
+                s.presentation_feedback = None;
             }
+            // Re-scan connectors after resume in case monitors were plugged/unplugged during suspend or VT switch!
+            hotplug_pending.set(true);
+            state.dpms_dirty = true;
             state.night_light_dirty = true;
             state.vrr_dirty = true;
             state.mark_dirty();
@@ -724,14 +853,36 @@ pub fn run_drm_backend(
             }
         }
 
-        // Apply Variable Refresh Rate (VRR_ENABLED) per-output when mode or fullscreen state changed
+        // Apply DPMS power state (global idle blanking or docked laptop clamshell internal panel off)
+        if state.dpms_dirty {
+            state.dpms_dirty = false;
+            let has_external = surfaces
+                .iter()
+                .any(|s| !VexelState::is_internal_output(&s.output.name()));
+            for s in &mut surfaces {
+                let clamshell_off = state.lid_closed
+                    && has_external
+                    && VexelState::is_internal_output(&s.output.name());
+                let want_off = state.dpms_off || clamshell_off;
+                if want_off != s.dpms_powered_off {
+                    apply_connector_dpms(&drm, s.connector, want_off);
+                    s.dpms_powered_off = want_off;
+                    if !want_off {
+                        s.compositor.reset_buffer_ages();
+                        s.force_full_frames = 3;
+                    }
+                }
+            }
+        }
+
+        // Apply Variable Refresh Rate (VRR_ENABLED) per-output only on vrr_capable panels!
         let vrr_forced = state.vrr_dirty;
         state.vrr_dirty = false;
         let mut any_vrr = false;
         for s in &mut surfaces {
-            let want_vrr = state.desired_vrr_for_output(&s.output.name());
+            let want_vrr = s.vrr_capable && state.desired_vrr_for_output(&s.output.name());
             any_vrr |= want_vrr;
-            if vrr_forced || want_vrr != s.last_vrr_active {
+            if s.vrr_capable && (vrr_forced || want_vrr != s.last_vrr_active) {
                 s.last_vrr_active = want_vrr;
                 apply_crtc_vrr(&drm, s.crtc, want_vrr);
             }
@@ -880,7 +1031,7 @@ pub fn run_drm_backend(
                     let global = output.create_global::<VexelState>(&state.display_handle);
                     let out_mode = OutputMode {
                         size: (w as i32, h as i32).into(),
-                        refresh: refresh.max(60_000),
+                        refresh: refresh.max(24_000),
                     };
                     let (out_scale, out_dpi) = recommend_output_scale(
                         &conn_name,
@@ -933,6 +1084,7 @@ pub fn run_drm_backend(
                         refresh_hz = drm_mode.vrefresh(),
                         "hotplug: added new DRM/KMS monitor"
                     );
+                    let vrr_capable = connector_is_vrr_capable(&drm, conn_handle);
                     state.outputs.push(output.clone());
                     surfaces.push(DrmOutputSurface {
                         connector: conn_handle,
@@ -953,9 +1105,13 @@ pub fn run_drm_backend(
                         last_frame_sent: Instant::now(),
                         last_mode_poll: Instant::now(),
                         last_vrr_active: false,
+                        vrr_capable,
+                        dpms_powered_off: false,
                         waiting_vblank: false,
                         last_queue: Instant::now(),
+                        presentation_feedback: None,
                     });
+                    state.dpms_dirty = true;
                     state.night_light_dirty = true;
                     state.vrr_dirty = true;
                     layout_changed = true;
@@ -998,6 +1154,9 @@ pub fn run_drm_backend(
         let animating = state.prune_finished_animations();
 
         for s in &mut surfaces {
+            if s.dpms_powered_off {
+                continue;
+            }
             if s.waiting_vblank && s.last_queue.elapsed() < Duration::from_millis(250) {
                 continue;
             }
@@ -1005,10 +1164,18 @@ pub fn run_drm_backend(
                 // Safety fallback for virtual GPUs that occasionally drop a VBlank IRQ
                 let _ = s.compositor.frame_submitted();
                 s.waiting_vblank = false;
+                s.presentation_feedback = None;
                 send_output_frames(state, &s.output, elapsed);
-                s.last_frame_sent_gen = state.damage_generation;
+                s.last_frame_sent_gen = state.output_damage_generation(&s.output.name());
                 s.last_frame_sent = Instant::now();
             }
+
+            let refresh_hz = s
+                .output
+                .current_mode()
+                .map(|m| (m.refresh.max(24_000) / 1000) as u64)
+                .unwrap_or(60);
+            let frame_fallback_ms = (1000 / refresh_hz.max(24)).clamp(4, 16);
 
             let cur_scale_f64 = s.output.current_scale().fractional_scale();
             if (cur_scale_f64 - s.last_scale).abs() > 1e-4 {
@@ -1042,7 +1209,7 @@ pub fn run_drm_backend(
                 && !need_full_refresh
             {
                 if out_gen != s.last_frame_sent_gen
-                    && s.last_frame_sent.elapsed() >= Duration::from_millis(16)
+                    && s.last_frame_sent.elapsed() >= Duration::from_millis(frame_fallback_ms)
                 {
                     send_output_frames(state, &s.output, elapsed);
                     s.last_frame_sent_gen = out_gen;
@@ -1158,25 +1325,34 @@ pub fn run_drm_backend(
                             }
                         }
                         if let Err(err) = s.compositor.queue_frame(()) {
-                            warn!(output = %s.output.name(), error = %err, "queue_frame failed");
+                            warn!(output = %s.output.name(), error = %err, "queue_frame failed — resetting KMS surface state");
+                            let _ = s.compositor.reset_state();
+                            s.compositor.reset_buffer_ages();
+                            s.force_full_frames = 2;
                             send_output_frames(state, &s.output, elapsed);
-                            s.last_frame_sent_gen = state.damage_generation;
+                            s.last_frame_sent_gen = render_gen;
                             s.last_frame_sent = Instant::now();
                         } else {
                             s.waiting_vblank = true;
                             s.last_queue = Instant::now();
+                            s.presentation_feedback =
+                                Some(take_output_presentation_feedback(state, &s.output));
                         }
-                    } else if state.damage_generation != s.last_frame_sent_gen
-                        && s.last_frame_sent.elapsed() >= Duration::from_millis(16)
+                    } else if render_gen != s.last_frame_sent_gen
+                        && s.last_frame_sent.elapsed() >= Duration::from_millis(frame_fallback_ms)
                     {
                         // Client committed a bare frame callback without buffer damage
                         send_output_frames(state, &s.output, elapsed);
-                        s.last_frame_sent_gen = state.damage_generation;
+                        s.last_frame_sent_gen = render_gen;
                         s.last_frame_sent = Instant::now();
                     }
                 }
                 Err(err) => {
                     error!(output = %s.output.name(), error = %err, "DRM render_frame failed");
+                    // Advance last_rendered_gen to prevent a 250Hz error spin-loop
+                    s.last_rendered_gen = render_gen;
+                    let _ = s.compositor.reset_state();
+                    s.compositor.reset_buffer_ages();
                 }
             }
         }
@@ -1187,21 +1363,30 @@ pub fn run_drm_backend(
 
         let _ = state.display_handle.flush_clients();
         // All inputs, DRM VBlanks, Wayland clients, IPC & udev wake calloop immediately (0ms).
-        // Use a longer idle sleep when no VBlank or animation is in flight to eliminate idle CPU wakeups.
-        let any_waiting_vblank = surfaces.iter().any(|s| s.waiting_vblank);
+        // `drm_notifier` is an epoll FD, so waiting_vblank does not need 8ms busy-polling!
+        let any_waiting_vblank = surfaces.iter().any(|s| s.waiting_vblank && !s.dpms_powered_off);
         let any_pending_frame = surfaces.iter().any(|s| {
-            state.output_damage_generation(&s.output.name()) != s.last_frame_sent_gen
-                || s.force_full_frames > 0
+            !s.dpms_powered_off
+                && (state.output_damage_generation(&s.output.name()) != s.last_frame_sent_gen
+                    || s.force_full_frames > 0)
         });
         let sleep_ms = if animating {
-            4
-        } else if any_waiting_vblank {
-            8
+            // Pace animations to the fastest active display refresh rate
+            let max_hz = surfaces
+                .iter()
+                .filter(|s| !s.dpms_powered_off)
+                .filter_map(|s| s.output.current_mode().map(|m| (m.refresh.max(24_000) / 1000) as u64))
+                .max()
+                .unwrap_or(60);
+            (1000 / max_hz.max(24)).clamp(4, 16)
         } else if any_pending_frame {
-            12
+            8
+        } else if any_waiting_vblank {
+            // VBlank IRQ wakes calloop in 0ms; 100ms is only the safety watchdog for virtual GPUs
+            100
         } else {
-            // Deep idle sleep: calloop wakes in 0ms on any input/Wayland/DRM/IPC/udev event!
-            500
+            // Deep tickless idle sleep (wakes in 0ms on any input/Wayland/DRM/IPC/udev event)
+            1000
         };
         if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(sleep_ms)), state) {
             error!(error = %err, "calloop dispatch error");

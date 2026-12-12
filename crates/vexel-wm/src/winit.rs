@@ -103,9 +103,6 @@ pub fn collect_output_elements(
         }
     }
 
-    push_layers_at(&mut elements, renderer, output, Layer::Top, (0, 0).into(), scale);
-    push_snap_divider(&mut elements, state, output, out_origin, scale);
-
     let visible_windows: Vec<_> = state
         .space
         .elements()
@@ -114,8 +111,72 @@ pub fn collect_output_elements(
         .filter_map(|w| state.space.element_location(w).map(|loc| (w.clone(), loc)))
         .collect();
 
+    // Direct Scanout & Fullscreen Z-Order:
+    // If the topmost visible window on this output is fullscreen, render it ABOVE Layer::Top
+    // (taskbar) and omit occluded background/wallpaper elements so DRM/KMS can trigger Direct Scanout!
+    let top_fullscreen = visible_windows.iter().find_map(|(w, loc)| {
+        let wgeo = Rectangle::new(*loc, w.geometry().size);
+        if out_geo.overlaps(wgeo) {
+            if state.window_is_fullscreen(w) {
+                Some((w.clone(), *loc))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    });
+    let topmost_on_out_is_fullscreen = visible_windows
+        .iter()
+        .find(|(w, loc)| out_geo.overlaps(Rectangle::new(*loc, w.geometry().size)))
+        .map(|(w, _)| state.window_is_fullscreen(w))
+        .unwrap_or(false);
+
+    if topmost_on_out_is_fullscreen {
+        if let Some((fs_win, global_loc)) = top_fullscreen {
+            let local_loc = global_loc - out_origin;
+            let render_loc = (local_loc - fs_win.geometry().loc).to_physical_precise_round(scale);
+            let win_elems =
+                fs_win.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
+            elements.extend(win_elems);
+            return elements;
+        }
+    }
+
+    let any_fullscreen_on_out = visible_windows.iter().any(|(w, loc)| {
+        state.window_is_fullscreen(w) && out_geo.overlaps(Rectangle::new(*loc, w.geometry().size))
+    });
+    if !any_fullscreen_on_out {
+        push_layers_at(&mut elements, renderer, output, Layer::Top, (0, 0).into(), scale);
+        push_snap_divider(&mut elements, state, output, out_origin, scale);
+    }
+
+    // Expanded output bounds (for shadows/titlebars) so off-monitor windows & desktop-slide animations
+    // never bleed across monitor boundaries or waste GPU draw calls.
+    let out_cull = Rectangle::new(
+        (out_geo.loc.x - 64, out_geo.loc.y - 64).into(),
+        (out_geo.size.w + 128, out_geo.size.h + 128).into(),
+    );
+
     for (window, global_loc) in visible_windows {
+        let win_bounds = Rectangle::new(global_loc, window.geometry().size);
+        if !out_cull.overlaps(win_bounds) {
+            continue;
+        }
         let anim_off = state.animation_offset_for(&window);
+        // Prevent horizontal desktop-switch animation from bleeding onto sibling outputs
+        let anim_off = if state.outputs.len() > 1 && anim_off.x != 0 {
+            let home_match = state
+                .output_for_window(&window)
+                .map(|o| o.name() == output.name())
+                .unwrap_or(true);
+            if !home_match {
+                continue;
+            }
+            anim_off
+        } else {
+            anim_off
+        };
         let local_loc = global_loc - out_origin + anim_off;
         let is_focused = focused_surface
             .as_ref()
@@ -195,17 +256,7 @@ fn collect_nested_canvas_elements(
         }
     }
 
-    // 3. Top layers (each monitor's own bottom taskbar!)
-    for out in &outputs {
-        let origin = state.output_geometry_or_default(Some(out)).loc;
-        push_layers_at(&mut elements, renderer, out, Layer::Top, origin, scale);
-    }
-
-    for out in &outputs {
-        push_snap_divider(&mut elements, state, out, (0, 0).into(), scale);
-    }
-
-    // 4. All visible windows in global Space coords (can glide seamlessly across monitor seam!)
+    // 3. Top layers (each monitor's own bottom taskbar — hidden on outputs showing a fullscreen window!)
     let visible_windows: Vec<_> = state
         .space
         .elements()
@@ -213,6 +264,19 @@ fn collect_nested_canvas_elements(
         .filter(|w| state.window_is_visible(w))
         .filter_map(|w| state.space.element_location(w).map(|loc| (w.clone(), loc)))
         .collect();
+
+    for out in &outputs {
+        let out_geo = state.output_geometry_or_default(Some(out));
+        let has_fs = visible_windows.iter().any(|(w, loc)| {
+            state.window_is_fullscreen(w) && out_geo.overlaps(Rectangle::new(*loc, w.geometry().size))
+        });
+        if !has_fs {
+            push_layers_at(&mut elements, renderer, out, Layer::Top, out_geo.loc, scale);
+            push_snap_divider(&mut elements, state, out, (0, 0).into(), scale);
+        }
+    }
+
+    // 4. All visible windows in global Space coords (can glide seamlessly across monitor seam!)
 
     let pointer = state.pointer_location;
     for (window, global_loc) in visible_windows {
