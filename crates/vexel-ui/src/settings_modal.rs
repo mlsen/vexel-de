@@ -251,8 +251,16 @@ impl SettingsModalState {
         self.max_scroll = (total_body_h - body_h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.max_scroll);
 
-        // Card drop shadow & base fill
-        canvas.fill_rounded_rect(cx, cy + 5.0 * scale, card_w, card_h, radius, Color::rgba(0, 0, 0, 105));
+        // Card drop shadow & base fill (scaled to theme shadow_strength for light/dark themes)
+        let shadow_alpha = (theme.effects.shadow_strength.clamp(0.1, 0.85) * 200.0).round() as u8;
+        canvas.fill_rounded_rect(
+            cx,
+            cy + 5.0 * scale,
+            card_w,
+            card_h,
+            radius,
+            Color::rgba(0, 0, 0, shadow_alpha),
+        );
         canvas.fill_rounded_rect(cx, cy, card_w, card_h, radius, surface);
 
         // 1. Scrollable Body Rows (drawn first so header & footer cleanly mask top/bottom overflow)

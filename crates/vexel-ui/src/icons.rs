@@ -96,7 +96,10 @@ pub fn decode_png_thumbnail(bytes: &[u8], max_dim: u32) -> Option<(IconPixmap, u
         return None;
     }
     let rgba = match info.color_type {
-        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgba => {
+            buf.truncate(info.buffer_size());
+            buf
+        }
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((w * h * 4) as usize);
             for px in raw.as_chunks::<3>().0 {
@@ -143,19 +146,23 @@ pub fn decode_png_thumbnail(bytes: &[u8], max_dim: u32) -> Option<(IconPixmap, u
             for sy in sy0..sy1 {
                 for sx in sx0..sx1 {
                     let off = ((sy * w + sx) * 4) as usize;
-                    r += rgba[off] as u64;
-                    g += rgba[off + 1] as u64;
-                    b += rgba[off + 2] as u64;
-                    a += rgba[off + 3] as u64;
+                    let pa = rgba[off + 3] as u64;
+                    r += rgba[off] as u64 * pa;
+                    g += rgba[off + 1] as u64 * pa;
+                    b += rgba[off + 2] as u64 * pa;
+                    a += pa;
                     count += 1;
                 }
             }
             let dst_off = ((dy * dst_w + dx) * 4) as usize;
             let denom = count.max(1);
-            out[dst_off] = (r / denom) as u8;
-            out[dst_off + 1] = (g / denom) as u8;
-            out[dst_off + 2] = (b / denom) as u8;
-            out[dst_off + 3] = (a / denom) as u8;
+            let out_a = (a / denom) as u8;
+            if a > 0 {
+                out[dst_off] = (r / a).min(255) as u8;
+                out[dst_off + 1] = (g / a).min(255) as u8;
+                out[dst_off + 2] = (b / a).min(255) as u8;
+            }
+            out[dst_off + 3] = out_a;
         }
     }
     Some((IconPixmap { width: dst_w, height: dst_h, rgba: out }, w, h))
@@ -176,7 +183,10 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Option<IconPixmap> {
     }
 
     let rgba = match info.color_type {
-        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgba => {
+            buf.truncate(info.buffer_size());
+            buf
+        }
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((w * h * 4) as usize);
             for px in raw.as_chunks::<3>().0 {
@@ -564,17 +574,17 @@ fn collect_existing_theme_search_dirs(
         &["apps", "categories", "places", "actions", "devices", "status", "panel"]
     };
     let sizes: &[&str] = &[
+        "scalable",
+        "64x64",
         "48x48",
+        "128x128",
         "32x32",
         "24x24",
         "22x22",
-        "64x64",
-        "scalable",
-        "128x128",
         "16x16",
         "symbolic",
     ];
-    let alt_sizes: &[&str] = &["48", "32", "24", "22", "64", "scalable", "16", "symbolic"];
+    let alt_sizes: &[&str] = &["scalable", "64", "48", "32", "24", "22", "16", "symbolic"];
 
     let mut dirs = Vec::new();
     for theme in &themes {
@@ -605,12 +615,31 @@ fn collect_existing_theme_search_dirs(
             }
         }
     }
+    if let Ok(home) = env::var("HOME") {
+        for rel in [
+            ".nix-profile/share/pixmaps",
+            ".local/state/nix/profiles/profile/share/pixmaps",
+        ] {
+            let p = PathBuf::from(&home).join(rel);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Ok(xdg_dirs) = env::var("XDG_DATA_DIRS") {
+        for part in xdg_dirs.split(':').filter(|s| !s.trim().is_empty()) {
+            let p = PathBuf::from(part).join("pixmaps");
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
     for pix_dir in [
         "/usr/share/pixmaps",
         "/run/current-system/sw/share/pixmaps",
     ] {
         let p = PathBuf::from(pix_dir);
-        if p.is_dir() {
+        if p.is_dir() && !dirs.contains(&p) {
             dirs.push(p);
         }
     }
@@ -733,6 +762,9 @@ impl IconLoader {
             tint_key,
         );
         if !self.cache.contains_key(&key) {
+            if self.cache.len() >= 512 {
+                self.cache.clear();
+            }
             let tint = if is_symbolic {
                 Some(symbolic_tint)
             } else {

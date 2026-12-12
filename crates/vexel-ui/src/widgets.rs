@@ -782,14 +782,12 @@ impl TextInput {
                     text_style,
                 );
             } else {
-                // Find first visible char so clipping stays clean on the left as well.
-                let mut start_byte = 0usize;
-                for (b, _) in disp.char_indices() {
-                    if text_engine.measure_width(&disp[..b], text_style) >= self.scroll_x - 4.0 * scale {
-                        start_byte = b;
-                        break;
-                    }
-                }
+                // Single-pass lookup of first visible char without poisoning `label_cache`
+                let start_byte = text_engine.byte_offset_for_x(
+                    &disp,
+                    (self.scroll_x - 4.0 * scale).max(0.0),
+                    text_style,
+                );
                 let prefix_w = text_engine.measure_width(&disp[..start_byte], text_style);
                 let adj_x = (draw_x as f32 + prefix_w).round() as i32;
                 let rem_w = (clip_x + clip_w - adj_x).max(2);
@@ -1003,9 +1001,25 @@ pub fn draw_confirm_modal(
     let cy = (win_h - card_h) * 0.5;
     let radius = (theme.geometry.popover_radius as f32 * scale).max(6.0 * scale);
 
-    canvas.fill_rounded_rect(cx, cy + 4.0 * scale, card_w, card_h, radius, Color::rgba(0, 0, 0, 90));
+    let shadow_alpha = (theme.effects.shadow_strength.clamp(0.1, 0.85) * 185.0).round() as u8;
+    canvas.fill_rounded_rect(
+        cx,
+        cy + 4.0 * scale,
+        card_w,
+        card_h,
+        radius,
+        Color::rgba(0, 0, 0, shadow_alpha),
+    );
     canvas.fill_rounded_rect(cx, cy, card_w, card_h, radius, surface);
-    canvas.stroke_rounded_rect(cx, cy, card_w, card_h, radius, 1.0 * scale, border);
+    canvas.stroke_rounded_rect(
+        cx,
+        cy,
+        card_w,
+        card_h,
+        radius,
+        (theme.geometry.border_width.max(1) as f32) * scale,
+        border,
+    );
 
     // Title
     text_engine.draw_text_ellipsized(
@@ -1099,6 +1113,14 @@ pub fn draw_confirm_modal(
     } else {
         accent
     };
+    let destructive_fg = {
+        let lum = 0.299 * (confirm_bg.r as f32) + 0.587 * (confirm_bg.g as f32) + 0.114 * (confirm_bg.b as f32);
+        if lum >= 145.0 {
+            Color::rgba(17, 19, 25, 255)
+        } else {
+            Color::WHITE
+        }
+    };
     canvas.fill_rounded_rect(confirm_x, btn_y, confirm_w, btn_h, br, confirm_bg);
     text_engine.draw_text(
         canvas,
@@ -1108,7 +1130,7 @@ pub fn draw_confirm_modal(
         confirm_w.round() as i32,
         btn_h.round() as i32,
         TextStyle {
-            color: if destructive { Color::WHITE } else { accent_text },
+            color: if destructive { destructive_fg } else { accent_text },
             ..btn_style
         },
     );
@@ -1193,25 +1215,55 @@ pub fn write_clipboard_text(text: &str) -> bool {
     false
 }
 
-/// Reads plain UTF-8 text from the Wayland clipboard via `wl-paste` (non-blocking timeout safe).
-pub fn read_clipboard_text() -> Option<String> {
-    let out = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
+fn run_wl_paste_with_timeout(args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new("wl-paste")
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
-        .or_else(|_| {
-            Command::new("wl-paste")
-                .arg("--no-newline")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-        })
+        .spawn()
         .ok()?;
-    if !out.status.success() {
-        return None;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let bytes = rx.recv_timeout(Duration::from_millis(50)).ok()?;
+                return String::from_utf8(bytes).ok();
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    String::from_utf8(out.stdout).ok()
+}
+
+/// Reads plain UTF-8 text from the Wayland clipboard via `wl-paste` (timeout-bounded).
+pub fn read_clipboard_text() -> Option<String> {
+    run_wl_paste_with_timeout(
+        &["--no-newline", "--type", "text/plain;charset=utf-8"],
+        Duration::from_millis(450),
+    )
+    .or_else(|| run_wl_paste_with_timeout(&["--no-newline"], Duration::from_millis(450)))
 }
 
 /// Sends a fire-and-forget Freedesktop desktop notification (`notify-send` / `gdbus` fallback)

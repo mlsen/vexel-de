@@ -2,6 +2,12 @@ use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transf
 
 use crate::color::Color;
 
+#[inline(always)]
+fn div255(v: u32) -> u32 {
+    let t = v + 128;
+    (t + (t >> 8)) >> 8
+}
+
 /// CPU-rendered 2D drawing surface backed by `tiny-skia::Pixmap`.
 /// Pixel layout is premultiplied RGBA8888 (matches `Fourcc::Abgr8888` on little-endian).
 pub struct Canvas {
@@ -348,7 +354,7 @@ impl Canvas {
                 let sa = if base_a == 255 {
                     cov
                 } else {
-                    (cov * base_a + 127) / 255
+                    div255(cov * base_a)
                 };
                 if sa == 0 {
                     continue;
@@ -361,16 +367,13 @@ impl Canvas {
                     data[off + 3] = 255;
                 } else {
                     let inv_sa = 255 - sa;
-                    let sr = (cr * sa + 127) / 255;
-                    let sg = (cg * sa + 127) / 255;
-                    let sb = (cb * sa + 127) / 255;
-                    data[off] = (sr + (data[off] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                    data[off + 1] =
-                        (sg + (data[off + 1] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                    data[off + 2] =
-                        (sb + (data[off + 2] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                    data[off + 3] =
-                        (sa + (data[off + 3] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    let sr = div255(cr * sa);
+                    let sg = div255(cg * sa);
+                    let sb = div255(cb * sa);
+                    data[off] = (sr + div255(data[off] as u32 * inv_sa)).min(255) as u8;
+                    data[off + 1] = (sg + div255(data[off + 1] as u32 * inv_sa)).min(255) as u8;
+                    data[off + 2] = (sb + div255(data[off + 2] as u32 * inv_sa)).min(255) as u8;
+                    data[off + 3] = (sa + div255(data[off + 3] as u32 * inv_sa)).min(255) as u8;
                 }
             }
         }
@@ -386,52 +389,9 @@ impl Canvas {
         dst_y: i32,
         color: Color,
     ) {
-        if mw == 0 || mh == 0 || color.a == 0 {
-            return;
-        }
         let cw = self.pixmap.width() as i32;
         let ch = self.pixmap.height() as i32;
-        let data = self.pixmap.data_mut();
-        let base_a = color.a as u32;
-
-        for gy in 0..mh as i32 {
-            let py = dst_y + gy;
-            if py < 0 || py >= ch {
-                continue;
-            }
-            let row_dst = (py * cw) as usize;
-            let row_src = (gy as usize) * (mw as usize);
-            for gx in 0..mw as i32 {
-                let px = dst_x + gx;
-                if px < 0 || px >= cw {
-                    continue;
-                }
-                let cov = mask[row_src + gx as usize] as u32;
-                if cov == 0 {
-                    continue;
-                }
-                let sa = (cov * base_a + 127) / 255;
-                if sa == 0 {
-                    continue;
-                }
-                let off = (row_dst + px as usize) * 4;
-                if sa == 255 {
-                    data[off] = color.r;
-                    data[off + 1] = color.g;
-                    data[off + 2] = color.b;
-                    data[off + 3] = 255;
-                } else {
-                    let inv_sa = 255 - sa;
-                    let sr = (color.r as u32 * sa + 127) / 255;
-                    let sg = (color.g as u32 * sa + 127) / 255;
-                    let sb = (color.b as u32 * sa + 127) / 255;
-                    data[off] = (sr + (data[off] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                    data[off + 1] = (sg + (data[off + 1] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                    data[off + 2] = (sb + (data[off + 2] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                    data[off + 3] = (sa + (data[off + 3] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                }
-            }
-        }
+        self.blit_alpha_mask_clipped(mask, mw, mh, dst_x, dst_y, 0, 0, cw, ch, color);
     }
 
     /// Blits a straight-alpha RGBA image scaled cleanly into `(dst_x, dst_y, dst_w, dst_h)`.
@@ -712,28 +672,57 @@ impl Canvas {
                     let w01 = iwx * wy;
                     let w11 = wx * wy;
 
-                    (
-                        (src_rgba[o00] as u32 * w00
-                            + src_rgba[o10] as u32 * w10
-                            + src_rgba[o01] as u32 * w01
-                            + src_rgba[o11] as u32 * w11)
-                            >> 16,
-                        (src_rgba[o00 + 1] as u32 * w00
-                            + src_rgba[o10 + 1] as u32 * w10
-                            + src_rgba[o01 + 1] as u32 * w01
-                            + src_rgba[o11 + 1] as u32 * w11)
-                            >> 16,
-                        (src_rgba[o00 + 2] as u32 * w00
-                            + src_rgba[o10 + 2] as u32 * w10
-                            + src_rgba[o01 + 2] as u32 * w01
-                            + src_rgba[o11 + 2] as u32 * w11)
-                            >> 16,
-                        (src_rgba[o00 + 3] as u32 * w00
-                            + src_rgba[o10 + 3] as u32 * w10
-                            + src_rgba[o01 + 3] as u32 * w01
-                            + src_rgba[o11 + 3] as u32 * w11)
-                            >> 16,
-                    )
+                    let a00 = src_rgba[o00 + 3] as u32;
+                    let a10 = src_rgba[o10 + 3] as u32;
+                    let a01 = src_rgba[o01 + 3] as u32;
+                    let a11 = src_rgba[o11 + 3] as u32;
+                    if (a00 & a10 & a01 & a11) == 255 {
+                        (
+                            (src_rgba[o00] as u32 * w00
+                                + src_rgba[o10] as u32 * w10
+                                + src_rgba[o01] as u32 * w01
+                                + src_rgba[o11] as u32 * w11)
+                                >> 16,
+                            (src_rgba[o00 + 1] as u32 * w00
+                                + src_rgba[o10 + 1] as u32 * w10
+                                + src_rgba[o01 + 1] as u32 * w01
+                                + src_rgba[o11 + 1] as u32 * w11)
+                                >> 16,
+                            (src_rgba[o00 + 2] as u32 * w00
+                                + src_rgba[o10 + 2] as u32 * w10
+                                + src_rgba[o01 + 2] as u32 * w01
+                                + src_rgba[o11 + 2] as u32 * w11)
+                                >> 16,
+                            255,
+                        )
+                    } else {
+                        // Alpha-weighted interpolation prevents dark halos around transparent edges
+                        let aw00 = a00 * w00;
+                        let aw10 = a10 * w10;
+                        let aw01 = a01 * w01;
+                        let aw11 = a11 * w11;
+                        let sum_aw = aw00 + aw10 + aw01 + aw11;
+                        if sum_aw == 0 {
+                            (0, 0, 0, 0)
+                        } else {
+                            let r = (src_rgba[o00] as u64 * aw00 as u64
+                                + src_rgba[o10] as u64 * aw10 as u64
+                                + src_rgba[o01] as u64 * aw01 as u64
+                                + src_rgba[o11] as u64 * aw11 as u64)
+                                / sum_aw as u64;
+                            let g = (src_rgba[o00 + 1] as u64 * aw00 as u64
+                                + src_rgba[o10 + 1] as u64 * aw10 as u64
+                                + src_rgba[o01 + 1] as u64 * aw01 as u64
+                                + src_rgba[o11 + 1] as u64 * aw11 as u64)
+                                / sum_aw as u64;
+                            let b = (src_rgba[o00 + 2] as u64 * aw00 as u64
+                                + src_rgba[o10 + 2] as u64 * aw10 as u64
+                                + src_rgba[o01 + 2] as u64 * aw01 as u64
+                                + src_rgba[o11 + 2] as u64 * aw11 as u64)
+                                / sum_aw as u64;
+                            (r as u32, g as u32, b as u32, sum_aw >> 16)
+                        }
+                    }
                 };
 
                 let sa = if corner_cov == 255 {
@@ -874,26 +863,56 @@ impl Canvas {
                     let w01 = iwx * wy;
                     let w11 = wx * wy;
 
-                    let r = ((src_rgba[o00] as u32 * w00
-                        + src_rgba[o10] as u32 * w10
-                        + src_rgba[o01] as u32 * w01
-                        + src_rgba[o11] as u32 * w11)
-                        >> 16) as u8;
-                    let g = ((src_rgba[o00 + 1] as u32 * w00
-                        + src_rgba[o10 + 1] as u32 * w10
-                        + src_rgba[o01 + 1] as u32 * w01
-                        + src_rgba[o11 + 1] as u32 * w11)
-                        >> 16) as u8;
-                    let b = ((src_rgba[o00 + 2] as u32 * w00
-                        + src_rgba[o10 + 2] as u32 * w10
-                        + src_rgba[o01 + 2] as u32 * w01
-                        + src_rgba[o11 + 2] as u32 * w11)
-                        >> 16) as u8;
-                    let a = ((src_rgba[o00 + 3] as u32 * w00
-                        + src_rgba[o10 + 3] as u32 * w10
-                        + src_rgba[o01 + 3] as u32 * w01
-                        + src_rgba[o11 + 3] as u32 * w11)
-                        >> 16) as u8;
+                    let a00 = src_rgba[o00 + 3] as u32;
+                    let a10 = src_rgba[o10 + 3] as u32;
+                    let a01 = src_rgba[o01 + 3] as u32;
+                    let a11 = src_rgba[o11 + 3] as u32;
+                    let (r, g, b, a) = if (a00 & a10 & a01 & a11) == 255 {
+                        (
+                            ((src_rgba[o00] as u32 * w00
+                                + src_rgba[o10] as u32 * w10
+                                + src_rgba[o01] as u32 * w01
+                                + src_rgba[o11] as u32 * w11)
+                                >> 16) as u8,
+                            ((src_rgba[o00 + 1] as u32 * w00
+                                + src_rgba[o10 + 1] as u32 * w10
+                                + src_rgba[o01 + 1] as u32 * w01
+                                + src_rgba[o11 + 1] as u32 * w11)
+                                >> 16) as u8,
+                            ((src_rgba[o00 + 2] as u32 * w00
+                                + src_rgba[o10 + 2] as u32 * w10
+                                + src_rgba[o01 + 2] as u32 * w01
+                                + src_rgba[o11 + 2] as u32 * w11)
+                                >> 16) as u8,
+                            255u8,
+                        )
+                    } else {
+                        let aw00 = a00 * w00;
+                        let aw10 = a10 * w10;
+                        let aw01 = a01 * w01;
+                        let aw11 = a11 * w11;
+                        let sum_aw = aw00 + aw10 + aw01 + aw11;
+                        if sum_aw == 0 {
+                            (0, 0, 0, 0)
+                        } else {
+                            let rr = (src_rgba[o00] as u64 * aw00 as u64
+                                + src_rgba[o10] as u64 * aw10 as u64
+                                + src_rgba[o01] as u64 * aw01 as u64
+                                + src_rgba[o11] as u64 * aw11 as u64)
+                                / sum_aw as u64;
+                            let gg = (src_rgba[o00 + 1] as u64 * aw00 as u64
+                                + src_rgba[o10 + 1] as u64 * aw10 as u64
+                                + src_rgba[o01 + 1] as u64 * aw01 as u64
+                                + src_rgba[o11 + 1] as u64 * aw11 as u64)
+                                / sum_aw as u64;
+                            let bb = (src_rgba[o00 + 2] as u64 * aw00 as u64
+                                + src_rgba[o10 + 2] as u64 * aw10 as u64
+                                + src_rgba[o01 + 2] as u64 * aw01 as u64
+                                + src_rgba[o11 + 2] as u64 * aw11 as u64)
+                                / sum_aw as u64;
+                            (rr as u8, gg as u8, bb as u8, (sum_aw >> 16) as u8)
+                        }
+                    };
 
                     let doff = (row_dst + px as usize) * 4;
                     if a == 255 {
@@ -977,8 +996,13 @@ impl Canvas {
         let r = ((radius / 4).clamp(1, 24)) as usize;
         let mut tmp = vec![0u8; dw * dh * 4];
         let win = (2 * r + 1) as u32;
+        // Precomputed 16-bit fixed-point reciprocal avoids per-pixel integer division
+        let inv_win = ((1u64 << 16) + (win as u64 / 2)) / (win as u64);
+        let mut acc_r = vec![0u32; dw];
+        let mut acc_g = vec![0u32; dw];
+        let mut acc_b = vec![0u32; dw];
 
-        // 3 separable passes approximate a true Gaussian kernel cleanly in O(N)
+        // 3 separable passes approximate a true Gaussian kernel cleanly in O(N) (all row-major for L1 locality!)
         for _ in 0..3 {
             let cur = out.as_rgba_bytes();
             // Horizontal pass -> tmp
@@ -996,9 +1020,9 @@ impl Canvas {
                 }
                 for x in 0..dw {
                     let doff = (row + x) * 4;
-                    tmp[doff] = (sr / win) as u8;
-                    tmp[doff + 1] = (sg / win) as u8;
-                    tmp[doff + 2] = (sb / win) as u8;
+                    tmp[doff] = ((sr as u64 * inv_win) >> 16).min(255) as u8;
+                    tmp[doff + 1] = ((sg as u64 * inv_win) >> 16).min(255) as u8;
+                    tmp[doff + 2] = ((sb as u64 * inv_win) >> 16).min(255) as u8;
                     tmp[doff + 3] = 255;
 
                     let sub_x = x.saturating_sub(r);
@@ -1011,33 +1035,37 @@ impl Canvas {
                 }
             }
 
-            // Vertical pass -> out
-            let cur_mut = out.as_rgba_bytes_mut();
-            for x in 0..dw {
-                let mut sr = 0u32;
-                let mut sg = 0u32;
-                let mut sb = 0u32;
-                for dy in -(r as isize)..=(r as isize) {
-                    let sy = dy.clamp(0, (dh - 1) as isize) as usize;
-                    let off = (sy * dw + x) * 4;
-                    sr += tmp[off] as u32;
-                    sg += tmp[off + 1] as u32;
-                    sb += tmp[off + 2] as u32;
+            // Row-major Vertical pass -> out (contiguous memory access, no column-stride L1 thrashing!)
+            acc_r.fill(0);
+            acc_g.fill(0);
+            acc_b.fill(0);
+            for dy in -(r as isize)..=(r as isize) {
+                let sy = dy.clamp(0, (dh - 1) as isize) as usize;
+                let row = sy * dw;
+                for x in 0..dw {
+                    let off = (row + x) * 4;
+                    acc_r[x] += tmp[off] as u32;
+                    acc_g[x] += tmp[off + 1] as u32;
+                    acc_b[x] += tmp[off + 2] as u32;
                 }
-                for y in 0..dh {
-                    let doff = (y * dw + x) * 4;
-                    cur_mut[doff] = (sr / win) as u8;
-                    cur_mut[doff + 1] = (sg / win) as u8;
-                    cur_mut[doff + 2] = (sb / win) as u8;
+            }
+            let cur_mut = out.as_rgba_bytes_mut();
+            for y in 0..dh {
+                let row = y * dw;
+                let sub_row = y.saturating_sub(r) * dw;
+                let add_row = (y + r + 1).min(dh - 1) * dw;
+                for x in 0..dw {
+                    let doff = (row + x) * 4;
+                    cur_mut[doff] = ((acc_r[x] as u64 * inv_win) >> 16).min(255) as u8;
+                    cur_mut[doff + 1] = ((acc_g[x] as u64 * inv_win) >> 16).min(255) as u8;
+                    cur_mut[doff + 2] = ((acc_b[x] as u64 * inv_win) >> 16).min(255) as u8;
                     cur_mut[doff + 3] = 255;
 
-                    let sub_y = y.saturating_sub(r);
-                    let add_y = (y + r + 1).min(dh - 1);
-                    let sub_off = (sub_y * dw + x) * 4;
-                    let add_off = (add_y * dw + x) * 4;
-                    sr = sr + tmp[add_off] as u32 - tmp[sub_off] as u32;
-                    sg = sg + tmp[add_off + 1] as u32 - tmp[sub_off + 1] as u32;
-                    sb = sb + tmp[add_off + 2] as u32 - tmp[sub_off + 2] as u32;
+                    let sub_off = (sub_row + x) * 4;
+                    let add_off = (add_row + x) * 4;
+                    acc_r[x] = acc_r[x] + tmp[add_off] as u32 - tmp[sub_off] as u32;
+                    acc_g[x] = acc_g[x] + tmp[add_off + 1] as u32 - tmp[sub_off + 1] as u32;
+                    acc_b[x] = acc_b[x] + tmp[add_off + 2] as u32 - tmp[sub_off + 2] as u32;
                 }
             }
         }
@@ -1076,36 +1104,49 @@ impl Canvas {
         let tb = tint.b as f32 * ta;
         let r_clamped = radius.max(0.0).min((dw.min(dh) as f32) * 0.5);
 
+        let inv_dw = if dw > 1 { 1.0 / (dw - 1) as f32 } else { 0.0 };
+        let inv_dh = if dh > 1 { 1.0 / (dh - 1) as f32 } else { 0.0 };
+        let sw_max_f = sw.saturating_sub(1) as f32;
+        let sh_max_f = sh.saturating_sub(1) as f32;
+        let dw_f = dw as f32;
+        let dh_f = dh as f32;
+
         for y in 0..dh {
-            let fy = if dh > 1 { y as f32 / (dh - 1) as f32 } else { 0.0 };
-            let sv = (v0 + (v1 - v0) * fy).clamp(0.0, 1.0) * (sh.saturating_sub(1)) as f32;
+            let fy = y as f32 * inv_dh;
+            let sv = (v0 + (v1 - v0) * fy).clamp(0.0, 1.0) * sh_max_f;
             let sy0 = (sv.floor() as usize).min(sh - 1);
             let sy1 = (sy0 + 1).min(sh - 1);
             let wy = sv - sy0 as f32;
             let inv_wy = 1.0 - wy;
+            let py = y as f32 + 0.5;
+            let corner_cy = if r_clamped > 0.5 {
+                if py < r_clamped {
+                    Some(r_clamped)
+                } else if round_bottom && py > dh_f - r_clamped {
+                    Some(dh_f - r_clamped)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             for x in 0..dw {
-                // Fast analytic corner alpha for crisp rounded edges
+                // Fast analytic corner alpha (skipped completely on interior rows)
                 let mut cov = 1.0f32;
-                if r_clamped > 0.5 {
+                if let Some(cy) = corner_cy {
                     let px = x as f32 + 0.5;
-                    let py = y as f32 + 0.5;
                     let cx = if px < r_clamped {
                         Some(r_clamped)
-                    } else if px > dw as f32 - r_clamped {
-                        Some(dw as f32 - r_clamped)
+                    } else if px > dw_f - r_clamped {
+                        Some(dw_f - r_clamped)
                     } else {
                         None
                     };
-                    let cy = if py < r_clamped {
-                        Some(r_clamped)
-                    } else if round_bottom && py > dh as f32 - r_clamped {
-                        Some(dh as f32 - r_clamped)
-                    } else {
-                        None
-                    };
-                    if let (Some(cx), Some(cy)) = (cx, cy) {
-                        let dist = (px - cx).hypot(py - cy);
+                    if let Some(cx) = cx {
+                        let ddx = px - cx;
+                        let ddy = py - cy;
+                        let dist = (ddx * ddx + ddy * ddy).sqrt();
                         if dist >= r_clamped + 0.5 {
                             continue;
                         } else if dist > r_clamped - 0.5 {
@@ -1114,8 +1155,8 @@ impl Canvas {
                     }
                 }
 
-                let fx = if dw > 1 { x as f32 / (dw - 1) as f32 } else { 0.0 };
-                let su = (u0 + (u1 - u0) * fx).clamp(0.0, 1.0) * (sw.saturating_sub(1)) as f32;
+                let fx = x as f32 * inv_dw;
+                let su = (u0 + (u1 - u0) * fx).clamp(0.0, 1.0) * sw_max_f;
                 let sx0 = (su.floor() as usize).min(sw - 1);
                 let sx1 = (sx0 + 1).min(sw - 1);
                 let wx = su - sx0 as f32;

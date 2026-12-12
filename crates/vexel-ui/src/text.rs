@@ -165,6 +165,8 @@ pub struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
     label_cache: HashMap<TextCacheKey, CachedLabel>,
+    /// Shaping-only width cache so `measure_width()` never rasterizes bitmaps or poisons `label_cache`.
+    width_cache: HashMap<TextCacheKey, f32>,
     /// Small cache mapping `(family, desired_weight, italic)` -> resolved `Weight`
     /// so we never linearly scan the entire font database on every uncached label/glyph.
     weight_cache: Vec<(String, u16, bool, Weight)>,
@@ -183,6 +185,7 @@ impl TextEngine {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
             label_cache: HashMap::with_capacity(256),
+            width_cache: HashMap::with_capacity(256),
             weight_cache: Vec::with_capacity(16),
             cache_tick: 0,
         }
@@ -319,6 +322,8 @@ impl TextEngine {
         let (_, median, _) = ticks.select_nth_unstable(mid);
         let cutoff = *median;
         self.label_cache.retain(|_, v| v.last_used > cutoff);
+        // Periodically reset SwashCache on eviction so glyph bitmaps never grow unboundedly.
+        self.swash_cache = SwashCache::new();
     }
 
     fn rasterize_label(&mut self, text: &str, style: &TextStyle<'_>) -> CachedLabel {
@@ -486,14 +491,12 @@ impl TextEngine {
                 cached.last_used = self.cache_tick;
                 return cached.text_w;
             }
-            self.evict_stale_labels();
-            let cached = self.rasterize_label(text, &style);
-            let w = cached.text_w;
-            self.label_cache.insert(Self::cache_key(text, &style), cached);
-            return w;
+            if let Some(&w) = self.width_cache.get(&borrowed as &dyn LabelKey) {
+                return w;
+            }
         }
         let size = style.size.max(8.0);
-        let line_h = (size * 1.35).ceil();
+        let line_h = (size * 1.32).ceil();
         let attrs = self.build_attrs(&style);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
@@ -506,10 +509,51 @@ impl TextEngine {
         );
         buffer.shape_until_scroll(&mut self.font_system, false);
 
-        buffer
+        let w = buffer
             .layout_runs()
             .map(|run| run.line_w)
-            .fold(0.0_f32, f32::max)
+            .fold(0.0_f32, f32::max);
+        if text.len() <= MAX_CACHED_TEXT_BYTES {
+            if self.width_cache.len() >= 4096 {
+                self.width_cache.clear();
+            }
+            self.width_cache.insert(Self::cache_key(text, &style), w);
+        }
+        w
+    }
+
+    /// Finds the largest UTF-8 byte boundary in `text` whose shaped advance fits within `max_x`
+    /// in a single shaping pass (zero bitmap rasterization, zero `label_cache` pollution).
+    pub fn byte_offset_for_x(&mut self, text: &str, max_x: f32, style: TextStyle<'_>) -> usize {
+        if text.is_empty() || max_x <= 0.0 {
+            return 0;
+        }
+        let size = style.size.max(8.0);
+        let line_h = (size * 1.32).ceil();
+        let attrs = self.build_attrs(&style);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
+        buffer.set_wrap(&mut self.font_system, Wrap::None);
+        buffer.set_size(&mut self.font_system, Some(8192.0), Some(line_h * 2.0));
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let mut best_end = 0usize;
+        if let Some(run) = buffer.layout_runs().next() {
+            if run.line_w <= max_x {
+                return text.len();
+            }
+            for glyph in run.glyphs {
+                if glyph.x + glyph.w <= max_x {
+                    best_end = best_end.max(glyph.end.min(text.len()));
+                } else {
+                    break;
+                }
+            }
+        }
+        while best_end > 0 && !text.is_char_boundary(best_end) {
+            best_end -= 1;
+        }
+        best_end
     }
 
     /// Draws single-line text vertically centered inside `(x, y, max_w, max_h)`, clipped cleanly.
@@ -647,28 +691,8 @@ impl TextEngine {
             self.draw_text(canvas, ellipsis, x, y, max_w, max_h, style);
             return;
         }
-        // Binary search longest valid UTF-8 prefix that fits within `budget`.
-        let char_indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-        let mut lo = 0usize;
-        let mut hi = char_indices.len();
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            let byte_end = if mid == char_indices.len() {
-                text.len()
-            } else {
-                char_indices[mid]
-            };
-            if self.measure_width(&text[..byte_end], style) <= budget {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        let byte_end = if lo == char_indices.len() {
-            text.len()
-        } else {
-            char_indices[lo]
-        };
+        // Single-pass glyph-advance cutoff (no O(log N) bitmap rasterization)
+        let byte_end = self.byte_offset_for_x(text, budget, style);
         let mut out = String::with_capacity(byte_end + ellipsis.len());
         out.push_str(text[..byte_end].trim_end());
         out.push_str(ellipsis);

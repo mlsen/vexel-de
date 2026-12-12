@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 pub struct KeyRepeater<T> {
     delay: Duration,
     interval: Duration,
+    disabled: bool,
     held: Option<(T, Instant, Instant)>,
 }
 
@@ -16,6 +17,7 @@ impl<T: Clone> KeyRepeater<T> {
         Self {
             delay: Duration::from_millis(delay_ms.max(50)),
             interval: Duration::from_millis(interval_ms.max(10)),
+            disabled: false,
             held: None,
         }
     }
@@ -25,18 +27,26 @@ impl<T: Clone> KeyRepeater<T> {
     }
 
     /// Updates repeat timing from Wayland `wl_keyboard::repeat_info(rate_cps, delay_ms)`.
-    /// A rate `<= 0` disables repeating (clamped conservatively); positive values update immediately.
+    /// A rate `<= 0` disables repeating per the Wayland protocol; positive values update immediately.
     pub fn set_repeat_info(&mut self, rate_cps: i32, delay_ms: i32) {
         if delay_ms > 0 {
             self.delay = Duration::from_millis((delay_ms as u64).clamp(50, 2000));
         }
-        if rate_cps > 0 {
+        if rate_cps <= 0 {
+            self.disabled = true;
+            self.held = None;
+        } else {
+            self.disabled = false;
             let interval_ms = (1000 / rate_cps.clamp(1, 100) as u64).max(10);
             self.interval = Duration::from_millis(interval_ms);
         }
     }
 
     pub fn on_press(&mut self, key: T) {
+        if self.disabled {
+            self.held = None;
+            return;
+        }
         let now = Instant::now();
         self.held = Some((key, now, now));
     }
@@ -57,13 +67,18 @@ impl<T: Clone> KeyRepeater<T> {
         self.held.is_some()
     }
 
-    /// Suggested `poll()` timeout in ms: crisp 14ms while a key is held, otherwise `idle_ms`.
+    /// Suggested `poll()` timeout in ms: sleeps directly until next repeat step, otherwise `idle_ms`.
     pub fn poll_timeout_ms(&self, idle_ms: i32) -> i32 {
-        if self.held.is_some() {
-            14
+        let Some((_, pressed_at, last_fire)) = self.held.as_ref() else {
+            return idle_ms;
+        };
+        let now = Instant::now();
+        let wait = if now.duration_since(*pressed_at) < self.delay {
+            self.delay.saturating_sub(now.duration_since(*pressed_at))
         } else {
-            idle_ms
-        }
+            self.interval.saturating_sub(now.duration_since(*last_fire))
+        };
+        (wait.as_millis() as i32).clamp(4, idle_ms.max(4))
     }
 
     /// Returns `Some(key)` whenever a repeat step is due.
