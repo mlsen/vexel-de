@@ -569,10 +569,12 @@ fn strip_basic_markup(input: &str) -> String {
         }
         i += 1;
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // Decode &amp; LAST so &amp;lt; becomes &lt; instead of double-unescaping into <
+    out.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
         .trim()
         .to_string()
 }

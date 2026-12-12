@@ -73,8 +73,13 @@ impl ClipEntry {
         match &self.content {
             ClipContent::Text { text } => text.to_ascii_lowercase().contains(&q),
             ClipContent::Image { path, .. } => {
-                "bild image png screenshot".contains(&q)
-                    || path.to_string_lossy().to_ascii_lowercase().contains(&q)
+                // Only match whole image keywords (or prefixes >= 3 chars) so single letters like "a"/"e"
+                // don't pollute normal text searches with every screenshot in history!
+                let kw_match = q.len() >= 3
+                    && ["bild", "image", "png", "screenshot"]
+                        .iter()
+                        .any(|kw| kw.starts_with(&q));
+                kw_match || path.to_string_lossy().to_ascii_lowercase().contains(&q)
             }
         }
     }
@@ -262,6 +267,11 @@ impl ClipStore {
         let path = dir.join(format!("clip-{id}.png"));
         if fs::write(&path, png_bytes).is_err() {
             return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         }
         self.entries.insert(
             0,

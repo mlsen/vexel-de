@@ -714,7 +714,7 @@ impl OverlayState {
             let tx = bx + badge_s + (10.0 * s).round() as i32;
             let tw = (tag_x - tx - (10.0 * s).round() as i32).max(20);
             let top_h = (rect.h as f32 * 0.56).round() as i32;
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &item.title,
                 tx,
@@ -730,7 +730,7 @@ impl OverlayState {
                     align: TextAlign::Left,
                 },
             );
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &item.subtitle,
                 tx,
@@ -1090,7 +1090,7 @@ impl OverlayState {
             }
             let tx = bx + badge_s + (7.0 * s) as i32;
             let tw = (rect.x + rect.w - tx - (6.0 * s) as i32).max(12);
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &item.title,
                 tx,

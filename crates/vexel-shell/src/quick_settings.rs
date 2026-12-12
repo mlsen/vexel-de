@@ -6,17 +6,18 @@ use crate::system::{NetKind, SystemStatus};
 use crate::taskbar::HitRect;
 
 pub const QS_WIDTH: u32 = 424;
-pub const QS_HEIGHT: u32 = 540;
+pub const QS_HEIGHT: u32 = 508;
 
 pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
     let mut h = QS_HEIGHT;
     if sys.bluetooth.available || sys.battery.is_some() {
-        h += scale_logical_u32(60);
+        h += scale_logical_u32(64);
     }
     if sys.brightness_pct.is_some() {
-        h += scale_logical_u32(54);
+        h += scale_logical_u32(56);
     }
-    h
+    // Keep Quick Settings comfortably inside a 1080p@150% (720px logical) screen above taskbar!
+    h.min(648)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -365,7 +366,7 @@ impl QuickSettingsState {
             }
 
             let tpad = (10.0 * s).round() as i32;
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &label,
                 rect.x + tpad,
@@ -381,7 +382,7 @@ impl QuickSettingsState {
                     align: TextAlign::Left,
                 },
             );
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &sub,
                 rect.x + tpad,
@@ -479,7 +480,7 @@ impl QuickSettingsState {
                         if warn_low { err } else { border },
                     );
                 }
-                text.draw_text(
+                text.draw_text_ellipsized(
                     canvas,
                     &label,
                     rect.x + tpad,
@@ -495,7 +496,7 @@ impl QuickSettingsState {
                         align: TextAlign::Left,
                     },
                 );
-                text.draw_text(
+                text.draw_text_ellipsized(
                     canvas,
                     &sub,
                     rect.x + tpad,
@@ -583,16 +584,18 @@ impl QuickSettingsState {
             border,
         );
         let frac = (sys.volume_pct as f32 / 100.0).clamp(0.0, 1.0);
-        let fill_w = (slider_rect.w as f32 * frac).max(track_h);
         let track_col = if sys.muted { text_mut } else { accent };
-        canvas.fill_rounded_rect(
-            slider_rect.x as f32,
-            track_y,
-            fill_w,
-            track_h,
-            track_h * 0.5,
-            track_col,
-        );
+        if frac > 0.005 {
+            let fill_w = (slider_rect.w as f32 * frac).max(track_h);
+            canvas.fill_rounded_rect(
+                slider_rect.x as f32,
+                track_y,
+                fill_w,
+                track_h,
+                track_h * 0.5,
+                track_col,
+            );
+        }
         let knob_d = (14.0 * s).round();
         let knob_x = (slider_rect.x as f32 + slider_rect.w as f32 * frac - knob_d * 0.5)
             .clamp(slider_rect.x as f32, (slider_rect.x + slider_rect.w) as f32 - knob_d);

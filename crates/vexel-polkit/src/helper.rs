@@ -125,7 +125,26 @@ pub fn authenticate_with_helper(username: &str, cookie: &str, password: &str) ->
     }
 
     drop(stdin);
-    let status = child.wait().ok();
+    // Bounded 10s wait so a stalled setuid helper cannot hang the polkit agent indefinitely
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                status = Some(st);
+                break;
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => break,
+        }
+    }
     if succeeded || status.map(|s| s.success()).unwrap_or(false) {
         Ok(())
     } else {

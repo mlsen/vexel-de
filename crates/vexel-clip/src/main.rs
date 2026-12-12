@@ -96,6 +96,7 @@ struct ClipApp {
     error_banner: Option<String>,
     selected: usize,
     scroll: usize,
+    scroll_accum: f64,
     visible_rows: usize,
     hovered: Option<ClipHit>,
     hits: Vec<HitRect>,
@@ -1106,9 +1107,16 @@ impl PointerHandler for ClipApp {
                         continue;
                     }
                     let delta = if vertical.discrete != 0 {
+                        self.scroll_accum = 0.0;
                         vertical.discrete
-                    } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 { 1 } else { -1 }
+                    } else if vertical.absolute.abs() > 0.001 {
+                        // Accumulate fine touchpad pixel deltas (~18px per row) so ThinkPad touchpad scrolling feels smooth
+                        self.scroll_accum += vertical.absolute;
+                        let steps = (self.scroll_accum / 18.0).trunc() as i32;
+                        if steps != 0 {
+                            self.scroll_accum -= (steps as f64) * 18.0;
+                        }
+                        steps
                     } else {
                         0
                     };
@@ -1222,6 +1230,7 @@ fn main() {
         error_banner: None,
         selected: 0,
         scroll: 0,
+        scroll_accum: 0.0,
         visible_rows: 6,
         hovered: None,
         hits: Vec::with_capacity(32),
@@ -1260,7 +1269,7 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle = if app.confirm_clear_at.is_some() { 200 } else { 300 };
+            let idle = if app.confirm_clear_at.is_some() { 200 } else { 1000 };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 {

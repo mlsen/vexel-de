@@ -1129,6 +1129,10 @@ impl PointerHandler for ShotApp {
                     }
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if self.settings_modal.open {
+                        self.settings_modal.on_pointer_release();
+                        continue;
+                    }
                     self.sel_drag = None;
                     if let Some(ann) = self.active_draw.take() {
                         // Ignore accidental degenerate < 2px clicks so Undo isn't polluted
