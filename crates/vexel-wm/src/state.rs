@@ -2401,6 +2401,9 @@ impl VexelState {
         if self.xwayland_display.is_some() {
             dbus_args.push("DISPLAY");
         }
+        if std::env::var_os("SSH_AUTH_SOCK").is_some() {
+            dbus_args.push("SSH_AUTH_SOCK");
+        }
         let mut dbus_cmd = Command::new("dbus-update-activation-environment");
         dbus_cmd.args(&dbus_args);
         self.apply_session_env(&mut dbus_cmd);

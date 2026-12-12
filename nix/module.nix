@@ -10,6 +10,11 @@ let
     ${pkgs.starship}/bin/starship init fish --print-full-init > $out
   '';
 
+  # Lightweight Wayland-native SSH passphrase prompt used when sshAgent = "openssh"
+  zenityAskPass = pkgs.writeShellScript "vexel-ssh-askpass" ''
+    exec ${pkgs.zenity}/bin/zenity --password --title="VEXEL SSH" --text="''${1:-Enter SSH passphrase:}"
+  '';
+
   # Fallback Starship Agnoster Powerline theme (Slate Carbon palette) used before
   # vexel-wm writes ~/.config/vexel/generated/starship.toml for the active theme.
   agnosterStarshipToml = ''
@@ -126,6 +131,19 @@ in
       default = true;
       description = "Enable Fish as the default user shell with a fast Starship Agnoster Powerline prompt.";
     };
+
+    sshAgent = lib.mkOption {
+      type = lib.types.enum [ "gnome-keyring" "openssh" "none" ];
+      default = "gnome-keyring";
+      description = ''
+        SSH agent and desktop keyring backend for VEXEL DE:
+        - "gnome-keyring": GNOME Keyring (Freedesktop Secret Service for VS Code, browsers, etc.)
+          plus GCR SSH agent (wraps OpenSSH ssh-agent with PAM auto-unlock and GUI prompts).
+        - "openssh": Lightweight OpenSSH ssh-agent user service with AddKeysToAgent and a
+          Wayland-native Zenity askpass prompt (no GNOME dependencies).
+        - "none": Do not configure an SSH agent or keyring (for 1Password, KeePassXC, gpg-agent, etc.).
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -240,7 +258,27 @@ in
     hardware.graphics.enable = true;
 
     security.polkit.enable = lib.mkIf cfg.enablePolkit true;
-    security.pam.services.vexel-lock = { };
+    security.pam.services.vexel-lock = lib.optionalAttrs (cfg.sshAgent == "gnome-keyring") {
+      enableGnomeKeyring = true;
+    };
+
+    services.gnome.gnome-keyring.enable = lib.mkIf (cfg.sshAgent == "gnome-keyring") true;
+    services.gnome.gcr-ssh-agent.enable = lib.mkIf (cfg.sshAgent == "gnome-keyring") true;
+
+    # Export GCR SSH agent socket in login shells (TTY1 / display managers) without clobbering
+    # forwarded SSH_AUTH_SOCK connections (e.g. `ssh -A`).
+    environment.extraInit = lib.mkIf (cfg.sshAgent == "gnome-keyring") ''
+      if [ -z "$SSH_AUTH_SOCK" ] && [ -n "$XDG_RUNTIME_DIR" ]; then
+        export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/gcr/ssh"
+      fi
+    '';
+
+    programs.ssh = lib.mkIf (cfg.sshAgent == "openssh") {
+      startAgent = lib.mkDefault true;
+      extraConfig = lib.mkAfter "AddKeysToAgent yes\n";
+      enableAskPassword = lib.mkDefault true;
+      askPassword = lib.mkDefault "${zenityAskPass}";
+    };
 
     fonts = {
       packages = with pkgs; [
@@ -275,6 +313,8 @@ in
           default = [ "gtk" ];
           "org.freedesktop.impl.portal.Screenshot" = [ "wlr" ];
           "org.freedesktop.impl.portal.ScreenCast" = [ "wlr" ];
+        } // lib.optionalAttrs (cfg.sshAgent == "gnome-keyring") {
+          "org.freedesktop.impl.portal.Secret" = [ "gnome-keyring" ];
         };
       };
     };
