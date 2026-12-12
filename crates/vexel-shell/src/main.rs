@@ -3024,11 +3024,6 @@ impl PointerHandler for ShellApp {
                                 self.sync_theme_from_wm();
                                 self.sync_from_wm();
                             }
-                            Some(QuickSettingsHit::SetTheme(id)) => {
-                                ipc_client::set_theme(id);
-                                self.sync_theme_from_wm();
-                                self.sync_from_wm();
-                            }
                             Some(QuickSettingsHit::ClearNotifications) => {
                                 self.notifications.clear_all();
                                 self.sync_taskbar_status_fields();

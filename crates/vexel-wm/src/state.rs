@@ -459,7 +459,7 @@ impl VexelState {
             .name("vexel-theme-sync".into())
             .spawn(move || {
                 while let Ok(mut latest) = theme_sync_rx.recv() {
-                    // Coalesce rapid theme switches (e.g. Super+1..6) so files are never written concurrently
+                    // Coalesce rapid theme switches so theme-sync files are never written concurrently
                     while let Ok(next) = theme_sync_rx.try_recv() {
                         latest = next;
                     }

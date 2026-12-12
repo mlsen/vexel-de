@@ -518,36 +518,6 @@ impl Default for VexelConfig {
                 },
                 Keybind {
                     mods: Modifiers { super_key: true, ..Default::default() },
-                    key: "1".into(),
-                    action: BindAction::SetTheme("slate-carbon".into()),
-                },
-                Keybind {
-                    mods: Modifiers { super_key: true, ..Default::default() },
-                    key: "2".into(),
-                    action: BindAction::SetTheme("frosted-fluent".into()),
-                },
-                Keybind {
-                    mods: Modifiers { super_key: true, ..Default::default() },
-                    key: "3".into(),
-                    action: BindAction::SetTheme("crisp-daylight".into()),
-                },
-                Keybind {
-                    mods: Modifiers { super_key: true, ..Default::default() },
-                    key: "4".into(),
-                    action: BindAction::SetTheme("catppuccin-mocha".into()),
-                },
-                Keybind {
-                    mods: Modifiers { super_key: true, ..Default::default() },
-                    key: "5".into(),
-                    action: BindAction::SetTheme("catppuccin-macchiato".into()),
-                },
-                Keybind {
-                    mods: Modifiers { super_key: true, ..Default::default() },
-                    key: "6".into(),
-                    action: BindAction::SetTheme("catppuccin-frappe".into()),
-                },
-                Keybind {
-                    mods: Modifiers { super_key: true, ..Default::default() },
                     key: "7".into(),
                     action: BindAction::SetScale(1.25),
                 },
@@ -1612,5 +1582,16 @@ mod tests {
         assert!(parsed.window_rules[0].matches("org.pulseaudio.pavucontrol", "Volume"));
         assert!(!parsed.window_rules[0].matches("firefox", "Volume"));
         assert_eq!(parsed.keybinds.len(), cfg.keybinds.len());
+    }
+
+    #[test]
+    fn default_keybinds_do_not_bind_theme_switching() {
+        let cfg = VexelConfig::default();
+        assert!(
+            !cfg.keybinds
+                .iter()
+                .any(|kb| matches!(kb.action, BindAction::SetTheme(_))),
+            "default keybinds should not include theme-switching hotkeys"
+        );
     }
 }

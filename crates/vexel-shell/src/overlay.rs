@@ -18,7 +18,6 @@ pub enum OverlayKind {
 pub enum OverlayAction {
     Spawn(String),
     FocusWindow(u64),
-    SetTheme(String),
     SetScale(f32),
     ShowDesktop,
     Reload,
@@ -58,18 +57,11 @@ pub struct OverlayState {
 impl OverlayState {
     pub fn new(kind: OverlayKind, apps: &[DesktopApp], windows: &[WindowInfo]) -> Self {
         let right_items = vec![
-            ("Slate Carbon".into(), "Dark".into(), OverlayAction::SetTheme("slate-carbon".into())),
-            ("Frosted Fluent".into(), "Blur".into(), OverlayAction::SetTheme("frosted-fluent".into())),
-            ("Crisp Daylight".into(), "Light".into(), OverlayAction::SetTheme("crisp-daylight".into())),
-            ("Catppuccin Latte".into(), "Light".into(), OverlayAction::SetTheme("catppuccin-latte".into())),
-            ("Catppuccin Frappé".into(), "Dark".into(), OverlayAction::SetTheme("catppuccin-frappe".into())),
-            ("Catppuccin Macchiato".into(), "Dark".into(), OverlayAction::SetTheme("catppuccin-macchiato".into())),
-            ("Catppuccin Mocha".into(), "Dark".into(), OverlayAction::SetTheme("catppuccin-mocha".into())),
-            (vexel_i18n::t("shell.overlay.show_desktop"), "WM".into(), OverlayAction::ShowDesktop),
             (vexel_i18n::t("shell.overlay.settings"), "Super+I".into(), OverlayAction::Spawn("vexel-settings".into())),
-            (vexel_i18n::t("shell.overlay.lock_screen"), "Super+L".into(), OverlayAction::Spawn("vexel-lock".into())),
-            (vexel_i18n::t("shell.overlay.reload_config"), "KDL".into(), OverlayAction::Reload),
             (vexel_i18n::t("shell.overlay.quick_launcher"), "Sup+Sp".into(), OverlayAction::OpenLauncher),
+            (vexel_i18n::t("shell.overlay.show_desktop"), "WM".into(), OverlayAction::ShowDesktop),
+            (vexel_i18n::t("shell.overlay.reload_config"), "KDL".into(), OverlayAction::Reload),
+            (vexel_i18n::t("shell.overlay.lock_screen"), "Super+L".into(), OverlayAction::Spawn("vexel-lock".into())),
         ];
 
         let power_items = vec![
@@ -189,13 +181,6 @@ impl OverlayState {
 
         let cmds = || -> Vec<OverlayItem> {
             vec![
-                cmd_item("T1", "> Theme: Slate Carbon", "Dark Precision UI", "CMD", OverlayAction::SetTheme("slate-carbon".into())),
-                cmd_item("T2", "> Theme: Frosted Fluent", "Modern Acrylic Dark", "CMD", OverlayAction::SetTheme("frosted-fluent".into())),
-                cmd_item("T3", "> Theme: Crisp Daylight", "High-Contrast Light", "CMD", OverlayAction::SetTheme("crisp-daylight".into())),
-                cmd_item("CL", "> Theme: Catppuccin Latte", "Soothing Pastel Light", "CMD", OverlayAction::SetTheme("catppuccin-latte".into())),
-                cmd_item("CF", "> Theme: Catppuccin Frappé", "Soothing Pastel Dark (Frappé)", "CMD", OverlayAction::SetTheme("catppuccin-frappe".into())),
-                cmd_item("CM", "> Theme: Catppuccin Macchiato", "Soothing Pastel Dark (Macchiato)", "CMD", OverlayAction::SetTheme("catppuccin-macchiato".into())),
-                cmd_item("MO", "> Theme: Catppuccin Mocha", "Soothing Pastel Dark (Mocha)", "CMD", OverlayAction::SetTheme("catppuccin-mocha".into())),
                 cmd_item("SC", "> Scale: 100% (1.0)", "vexel-ctl ui scale 1.0", "CMD", OverlayAction::SetScale(1.0)),
                 cmd_item("SC", "> Scale: 125% (1.25)", "vexel-ctl ui scale 1.25", "CMD", OverlayAction::SetScale(1.25)),
                 cmd_item("SC", "> Scale: 140% (1.4)", "vexel-ctl ui scale 1.4", "CMD", OverlayAction::SetScale(1.4)),
@@ -1137,8 +1122,8 @@ impl OverlayState {
             sb.render(canvas, false, false, theme);
         }
 
-        // Right column: Quick Theme / System links
-        let link_h = (23.0 * s).round() as i32;
+        // Right column: System links
+        let link_h = (28.0 * s).round() as i32;
         for (idx, (label, tag, _)) in self.right_items.iter().enumerate() {
             let ry = start_y + (idx as i32) * (link_h + (2.0 * s) as i32);
             if ry + link_h > foot_y - 2 {
@@ -1207,10 +1192,6 @@ pub fn execute_action(action: OverlayAction, current_query: &mut String) -> Opti
         }
         OverlayAction::FocusWindow(id) => {
             ipc_client::focus_window(id);
-            None
-        }
-        OverlayAction::SetTheme(name) => {
-            ipc_client::set_theme(&name);
             None
         }
         OverlayAction::SetScale(scale) => {

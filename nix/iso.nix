@@ -85,12 +85,6 @@ let
         bind "Super+Ctrl+Shift+Right" { move-to-desktop-next; }
         bind "Super+q" { close-focused; }
         bind "Alt+F4" { close-focused; }
-        bind "Super+1" { theme "slate-carbon"; }
-        bind "Super+2" { theme "frosted-fluent"; }
-        bind "Super+3" { theme "crisp-daylight"; }
-        bind "Super+4" { theme "catppuccin-mocha"; }
-        bind "Super+5" { theme "catppuccin-macchiato"; }
-        bind "Super+6" { theme "catppuccin-frappe"; }
         bind "Super+7" { scale 1.25; }
         bind "Super+8" { scale 1.5; }
         bind "Super+9" { scale 1.75; }

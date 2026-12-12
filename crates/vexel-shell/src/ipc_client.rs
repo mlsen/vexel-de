@@ -107,12 +107,6 @@ pub fn show_desktop() {
     let _ = call_ipc(IpcMethod::ShowDesktop);
 }
 
-pub fn set_theme(name: &str) {
-    let _ = call_ipc(IpcMethod::SetTheme {
-        name: name.to_string(),
-    });
-}
-
 pub fn set_scale(scale: f32) {
     let _ = call_ipc(IpcMethod::SetScale { scale });
 }
