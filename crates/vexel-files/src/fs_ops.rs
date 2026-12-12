@@ -122,6 +122,18 @@ pub fn discover_sidebar_places() -> Vec<SidebarPlace> {
         path: PathBuf::from("/"),
     });
 
+    // Add Freedesktop Trash folder if present
+    if let Ok(home) = env::var("HOME") {
+        let trash_files = PathBuf::from(&home).join(".local/share/Trash/files");
+        if trash_files.is_dir() {
+            places.push(SidebarPlace {
+                label: "Trash".into(),
+                badge: "TR".into(),
+                path: trash_files,
+            });
+        }
+    }
+
     // Discover mounted removable / external drives from /proc/mounts
     if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
         for line in mounts.lines() {

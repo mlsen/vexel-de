@@ -260,7 +260,7 @@ impl EditRenderer {
             if active {
                 canvas.fill_rect_fast(tx as i32 + 4, (tb_h - (2.0 * s) as i32).max(0), tw as i32 - 8, (2.0 * s).max(2.0) as i32, c_accent);
             }
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &name,
                 (tx + 9.0 * s) as i32,
@@ -643,7 +643,7 @@ impl EditRenderer {
                 let px = code_x0 + (buf.col - buf.scroll_col) as i32 * self.cell_w;
                 if buf.mode == VimMode::Insert {
                     canvas.fill_rect_fast(px, py + 2, (2.0 * s).max(2.0) as i32, self.cell_h - 4, c_ok);
-                } else if buf.col >= chars.len() || chars[buf.col] == ' ' {
+                } else if buf.col >= chars.len() || chars[buf.col] == ' ' || chars[buf.col] == '\t' {
                     canvas.fill_rect_fast(px, py, self.cell_w, self.cell_h, c_accent.with_alpha(210));
                 }
             }

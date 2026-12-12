@@ -589,7 +589,7 @@ impl FilesRenderer {
                 );
             }
 
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 title,
                 rect.x + (9.0 * s).round() as i32,
@@ -1366,7 +1366,7 @@ impl FilesRenderer {
                         align: TextAlign::Center,
                     },
                 );
-                text.draw_text(
+                text.draw_text_ellipsized(
                     canvas,
                     &place.label,
                     bx + badge_s + (8.0 * s).round() as i32,
@@ -1507,7 +1507,7 @@ impl FilesRenderer {
                         ok_col,
                     );
 
-                    text.draw_text(
+                    text.draw_text_ellipsized(
                         canvas,
                         &mnt.label,
                         bx + proto_bw + (6.0 * s).round() as i32,
@@ -1620,7 +1620,7 @@ impl FilesRenderer {
                             align: TextAlign::Center,
                         },
                     );
-                    text.draw_text(
+                    text.draw_text_ellipsized(
                         canvas,
                         &bm.label,
                         bx + proto_bw + (6.0 * s).round() as i32,
@@ -2063,7 +2063,7 @@ impl FilesRenderer {
                         entry.name.clone()
                     };
                     let name_col = if entry.is_hidden { text_sec } else { text_pri };
-                    text.draw_text(
+                    text.draw_text_ellipsized(
                         canvas,
                         &display_name,
                         nx,
@@ -2503,8 +2503,8 @@ impl FilesRenderer {
                 let menu_h = (content_h + pad_y * 2).min(h - (16.0 * s).round() as i32);
 
                 let margin = (8.0 * s).round() as i32;
-                let mut mx = (menu.anchor_x * s as f64).round() as i32;
-                let mut my = (menu.anchor_y * s as f64).round() as i32;
+                let mut mx = (menu.anchor_x * buf_scale as f64).round() as i32;
+                let mut my = (menu.anchor_y * buf_scale as f64).round() as i32;
                 if mx + menu_w > w - margin {
                     mx = (mx - menu_w).max(margin);
                 }
@@ -3264,8 +3264,10 @@ impl FilesRenderer {
             let tw = text.measure_width(&ghost_txt, ghost_style).min(240.0 * s);
             let pill_w = tw + 20.0 * s;
             let pill_h = 26.0 * s;
-            let gx = ((drag.x as f32) * s + 14.0 * s).clamp(6.0 * s, (w as f32 - pill_w - 6.0 * s).max(6.0 * s));
-            let gy = ((drag.y as f32) * s + 14.0 * s).clamp(6.0 * s, (h as f32 - pill_h - 6.0 * s).max(6.0 * s));
+            let gx = ((drag.x as f32) * buf_scale + 14.0 * s)
+                .clamp(6.0 * s, (w as f32 - pill_w - 6.0 * s).max(6.0 * s));
+            let gy = ((drag.y as f32) * buf_scale + 14.0 * s)
+                .clamp(6.0 * s, (h as f32 - pill_h - 6.0 * s).max(6.0 * s));
             canvas.fill_rounded_rect(gx, gy + 2.0 * s, pill_w, pill_h, 6.0 * s, Color::rgba(0, 0, 0, 95));
             canvas.fill_rounded_rect(gx, gy, pill_w, pill_h, 6.0 * s, accent.with_alpha(232));
             text.draw_text_ellipsized(

@@ -311,6 +311,9 @@ impl PaneState {
             if let Some(name) = child_name {
                 if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
                     self.selected = idx;
+                    self.selected_set.clear();
+                    self.selected_set.insert(idx);
+                    self.selection_anchor = Some(idx);
                 }
             }
         }

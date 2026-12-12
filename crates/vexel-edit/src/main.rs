@@ -445,8 +445,11 @@ impl EditApp {
                     Err(e) => self.set_status(e),
                 }
             }
-            "e" | "edit" => {
-                if let Some(p) = arg {
+            "e" | "edit" | "e!" | "edit!" => {
+                let force = cmd.ends_with('!');
+                if !force && self.buf().modified {
+                    self.set_status(vexel_i18n::t("edit.unsaved_warning"));
+                } else if let Some(p) = arg {
                     match EditorBuffer::from_file(PathBuf::from(p)) {
                         Ok(mut b) => {
                             Self::apply_cfg_to_buffer(&mut b, &self.app_cfg);
@@ -620,6 +623,7 @@ impl EditApp {
                 }
                 Keysym::t | Keysym::T => {
                     let mut b = EditorBuffer::new_empty();
+                    Self::apply_cfg_to_buffer(&mut b, &self.app_cfg);
                     if self.cua_mode {
                         b.mode = VimMode::Insert;
                     }
@@ -927,7 +931,8 @@ impl EditApp {
                                     self.buf_mut().yank_or_delete_visual(true);
                                     self.buf_mut().mode = VimMode::Insert;
                                 } else if self.cua_mode {
-                                    self.buf_mut().push_undo();
+                                    let is_break = clean.chars().any(|c| c.is_whitespace());
+                                    self.buf_mut().push_undo_coalesced(is_break);
                                 }
                                 self.buf_mut().insert_str(&clean);
                                 self.sync_visible();

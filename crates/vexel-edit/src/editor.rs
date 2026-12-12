@@ -86,6 +86,7 @@ pub struct EditorBuffer {
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
     saved_undo_depth: Option<usize>,
+    last_cua_undo: Option<(std::time::Instant, usize)>,
 }
 
 impl EditorBuffer {
@@ -113,6 +114,7 @@ impl EditorBuffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             saved_undo_depth: Some(0),
+            last_cua_undo: None,
         }
     }
 
@@ -267,6 +269,22 @@ impl EditorBuffer {
             self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(1));
         }
         self.redo_stack.clear();
+        self.last_cua_undo = None;
+    }
+
+    /// Coalesced undo snapshot for CUA character-by-character typing: groups rapid typing on
+    /// the same row into word/pause chunks instead of cloning the whole buffer on every keystroke!
+    pub fn push_undo_coalesced(&mut self, break_boundary: bool) {
+        let now = std::time::Instant::now();
+        let need_new = break_boundary
+            || match self.last_cua_undo {
+                Some((t, r)) => r != self.row || now.duration_since(t) >= std::time::Duration::from_millis(650),
+                None => true,
+            };
+        if need_new {
+            self.push_undo();
+        }
+        self.last_cua_undo = Some((now, self.row));
     }
 
     pub fn undo(&mut self) -> bool {
@@ -842,6 +860,40 @@ impl EditorBuffer {
             return false;
         }
         let total = self.lines.len();
+        if total == 0 {
+            return false;
+        }
+        // Check remaining matches on the current line first (so `n`/`N` never skips same-line matches!)
+        let cur_lower = self.lines[self.row].to_ascii_lowercase();
+        if forward {
+            let cur_byte = cur_lower
+                .char_indices()
+                .nth(self.col.saturating_add(1))
+                .map(|(i, _)| i)
+                .unwrap_or(cur_lower.len());
+            if cur_byte < cur_lower.len() {
+                if let Some(rel) = cur_lower[cur_byte..].find(&q) {
+                    let char_col = cur_lower[..cur_byte + rel].chars().count();
+                    self.col = char_col;
+                    self.clamp_cursor();
+                    return true;
+                }
+            }
+        } else {
+            let cur_byte = cur_lower
+                .char_indices()
+                .nth(self.col)
+                .map(|(i, _)| i)
+                .unwrap_or(cur_lower.len());
+            if cur_byte > 0 {
+                if let Some(byte_pos) = cur_lower[..cur_byte].rfind(&q) {
+                    let char_col = cur_lower[..byte_pos].chars().count();
+                    self.col = char_col;
+                    self.clamp_cursor();
+                    return true;
+                }
+            }
+        }
         for step in 1..=total {
             let r = if forward {
                 (self.row + step) % total
@@ -849,7 +901,8 @@ impl EditorBuffer {
                 (self.row + total - (step % total)) % total
             };
             let lower = self.lines[r].to_ascii_lowercase();
-            if let Some(byte_pos) = lower.find(&q) {
+            let found = if forward { lower.find(&q) } else { lower.rfind(&q) };
+            if let Some(byte_pos) = found {
                 let char_col = lower[..byte_pos].chars().count();
                 self.row = r;
                 self.col = char_col;
