@@ -276,6 +276,19 @@ impl TextInput {
         true
     }
 
+    pub fn delete_word_forward(&mut self) -> bool {
+        if self.delete_selection_if_any() {
+            return true;
+        }
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        let target = self.next_word_boundary(self.cursor);
+        self.text.replace_range(self.cursor..target, "");
+        self.touch();
+        true
+    }
+
     pub fn delete_to_start(&mut self) -> bool {
         if self.masked {
             if self.text.is_empty() {
@@ -493,7 +506,12 @@ impl TextInput {
                 }
             }
             InputKey::Delete => {
-                if self.delete_forward() {
+                let changed = if ctrl {
+                    self.delete_word_forward()
+                } else {
+                    self.delete_forward()
+                };
+                if changed {
                     TextInputEvent::Changed
                 } else {
                     TextInputEvent::Moved
@@ -789,7 +807,7 @@ impl TextInput {
                     text_style,
                 );
                 let prefix_w = text_engine.measure_width(&disp[..start_byte], text_style);
-                let adj_x = (draw_x as f32 + prefix_w).round() as i32;
+                let adj_x = (draw_x as f32 + prefix_w).round().max(clip_x as f32) as i32;
                 let rem_w = (clip_x + clip_w - adj_x).max(2);
                 text_engine.draw_text(
                     canvas,

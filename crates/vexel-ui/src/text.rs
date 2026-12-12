@@ -167,10 +167,14 @@ pub struct TextEngine {
     label_cache: HashMap<TextCacheKey, CachedLabel>,
     /// Shaping-only width cache so `measure_width()` never rasterizes bitmaps or poisons `label_cache`.
     width_cache: HashMap<TextCacheKey, f32>,
+    /// Cached ellipsis cutoff byte offsets keyed by `(TextCacheKey, budget_px)` so overflowing labels
+    /// never re-shape every frame in `draw_text_ellipsized`.
+    ellipsis_cache: HashMap<(TextCacheKey, i32), usize>,
     /// Small cache mapping `(family, desired_weight, italic)` -> resolved `Weight`
     /// so we never linearly scan the entire font database on every uncached label/glyph.
     weight_cache: Vec<(String, u16, bool, Weight)>,
     cache_tick: u64,
+    eviction_count: u32,
 }
 
 impl Default for TextEngine {
@@ -186,8 +190,10 @@ impl TextEngine {
             swash_cache: SwashCache::new(),
             label_cache: HashMap::with_capacity(256),
             width_cache: HashMap::with_capacity(256),
+            ellipsis_cache: HashMap::with_capacity(128),
             weight_cache: Vec::with_capacity(16),
             cache_tick: 0,
+            eviction_count: 0,
         }
     }
 
@@ -218,7 +224,7 @@ impl TextEngine {
             for suffix in [
                 " extralight", " semilight", " semibold", " light", " thin", " medium",
                 " medm", " extlt", " smbld", " text", " black", " heavy", " hairline",
-                " ultralight", " condensed", " cond", " var", " variable", " nf", " pl", " nl",
+                " ultralight", " condensed", " cond", " var", " variable", " nl",
                 " narrow", " display", " caption", " subhead", " italic", " bold",
             ] {
                 if low.ends_with(suffix) {
@@ -322,8 +328,11 @@ impl TextEngine {
         let (_, median, _) = ticks.select_nth_unstable(mid);
         let cutoff = *median;
         self.label_cache.retain(|_, v| v.last_used > cutoff);
-        // Periodically reset SwashCache on eviction so glyph bitmaps never grow unboundedly.
-        self.swash_cache = SwashCache::new();
+        self.eviction_count = self.eviction_count.wrapping_add(1);
+        // Only reset SwashCache every 8 label evictions to avoid frame hitches while still bounding RAM.
+        if self.eviction_count.is_multiple_of(8) {
+            self.swash_cache = SwashCache::new();
+        }
     }
 
     fn rasterize_label(&mut self, text: &str, style: &TextStyle<'_>) -> CachedLabel {
@@ -691,8 +700,23 @@ impl TextEngine {
             self.draw_text(canvas, ellipsis, x, y, max_w, max_h, style);
             return;
         }
-        // Single-pass glyph-advance cutoff (no O(log N) bitmap rasterization)
-        let byte_end = self.byte_offset_for_x(text, budget, style);
+        // Cached single-pass glyph-advance cutoff (0 shaping allocations on cache hit!)
+        let budget_i = budget.round() as i32;
+        let byte_end = if text.len() <= 180 {
+            let ekey = (Self::cache_key(text, &style), budget_i);
+            if let Some(&cached_end) = self.ellipsis_cache.get(&ekey) {
+                cached_end.min(text.len())
+            } else {
+                let end = self.byte_offset_for_x(text, budget, style);
+                if self.ellipsis_cache.len() >= 1024 {
+                    self.ellipsis_cache.clear();
+                }
+                self.ellipsis_cache.insert(ekey, end);
+                end
+            }
+        } else {
+            self.byte_offset_for_x(text, budget, style)
+        };
         let mut out = String::with_capacity(byte_end + ellipsis.len());
         out.push_str(text[..byte_end].trim_end());
         out.push_str(ellipsis);

@@ -78,7 +78,7 @@ impl<T: Clone> KeyRepeater<T> {
         } else {
             self.interval.saturating_sub(now.duration_since(*last_fire))
         };
-        (wait.as_millis() as i32).clamp(4, idle_ms.max(4))
+        (wait.as_millis() as i32).clamp(1, idle_ms.max(1))
     }
 
     /// Returns `Some(key)` whenever a repeat step is due.
@@ -88,7 +88,13 @@ impl<T: Clone> KeyRepeater<T> {
         if now.duration_since(*pressed_at) >= self.delay
             && now.duration_since(*last_fire) >= self.interval
         {
-            *last_fire = now;
+            // Advance by interval (clamped so sleep gaps don't burst) to avoid repeat-rate drift
+            let next = *last_fire + self.interval;
+            *last_fire = if now.duration_since(next) > self.interval * 2 {
+                now
+            } else {
+                next
+            };
             return Some(key.clone());
         }
         None

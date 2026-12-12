@@ -230,7 +230,18 @@ pub fn decode_svg_bytes(
     let data: &[u8] = if let Some(c) = symbolic_tint {
         if let Ok(s) = std::str::from_utf8(bytes) {
             let hex = format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
-            owned_svg = s.replace("currentColor", &hex);
+            // Replace currentColor AND standard Adwaita/Papirus/Breeze hardcoded symbolic grays
+            // so dark symbolic SVGs remain clearly visible on dark VEXEL themes.
+            owned_svg = s
+                .replace("currentColor", &hex)
+                .replace("#2e3436", &hex)
+                .replace("#2E3436", &hex)
+                .replace("#474747", &hex)
+                .replace("#bebebe", &hex)
+                .replace("#BEBEBE", &hex)
+                .replace("#dfdfdf", &hex)
+                .replace("#DFDFDF", &hex)
+                .replace("#555555", &hex);
             owned_svg.as_bytes()
         } else {
             bytes
@@ -483,6 +494,8 @@ fn search_theme_dir(theme_dir: &Path, stem: &str, prefer_panel: bool) -> Option<
         "64x64",
         "scalable",
         "128x128",
+        "256x256",
+        "512x512",
         "16x16",
         "symbolic",
     ];
@@ -578,13 +591,15 @@ fn collect_existing_theme_search_dirs(
         "64x64",
         "48x48",
         "128x128",
+        "256x256",
+        "512x512",
         "32x32",
         "24x24",
         "22x22",
         "16x16",
         "symbolic",
     ];
-    let alt_sizes: &[&str] = &["scalable", "64", "48", "32", "24", "22", "16", "symbolic"];
+    let alt_sizes: &[&str] = &["scalable", "64", "48", "128", "256", "32", "24", "22", "16", "symbolic"];
 
     let mut dirs = Vec::new();
     for theme in &themes {

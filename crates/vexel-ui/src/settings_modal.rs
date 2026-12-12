@@ -53,6 +53,7 @@ pub struct SettingsModalState {
     pub scroll: f32,
     pub max_scroll: f32,
     pub hovered: Option<SettingsModalHit>,
+    hovered_idx: Option<usize>,
     pub card_rect: UiRect,
     hits: Vec<(UiRect, SettingsModalHit)>,
     scrollbar: Option<ScrollbarMetrics>,
@@ -69,12 +70,14 @@ impl SettingsModalState {
         self.open = true;
         self.scroll = 0.0;
         self.hovered = None;
+        self.hovered_idx = None;
         self.dragging_scrollbar = None;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.hovered = None;
+        self.hovered_idx = None;
         self.hovered_scrollbar = false;
         self.dragging_scrollbar = None;
     }
@@ -116,10 +119,17 @@ impl SettingsModalState {
         let sb_hov = self
             .scrollbar
             .is_some_and(|sb| sb.hit_test(px, py, 5.0 * scale) != ScrollbarHit::None);
-        let next_hov = if sb_hov { None } else { self.hit_test(px, py) };
-        let changed = sb_hov != self.hovered_scrollbar || next_hov != self.hovered;
+        let (next_idx, next_hov) = if sb_hov {
+            (None, None)
+        } else {
+            self.hit_test_indexed(px, py)
+        };
+        let changed = sb_hov != self.hovered_scrollbar
+            || next_hov != self.hovered
+            || next_idx != self.hovered_idx;
         self.hovered_scrollbar = sb_hov;
         self.hovered = next_hov;
+        self.hovered_idx = next_idx;
         changed
     }
 
@@ -160,19 +170,24 @@ impl SettingsModalState {
     }
 
     pub fn clear_hover(&mut self) -> bool {
-        let changed = self.hovered.is_some() || self.hovered_scrollbar;
+        let changed = self.hovered.is_some() || self.hovered_idx.is_some() || self.hovered_scrollbar;
         self.hovered = None;
+        self.hovered_idx = None;
         self.hovered_scrollbar = false;
         changed
     }
 
-    fn hit_test(&self, px: f32, py: f32) -> Option<SettingsModalHit> {
-        for (rect, hit) in self.hits.iter().rev() {
+    fn hit_test_indexed(&self, px: f32, py: f32) -> (Option<usize>, Option<SettingsModalHit>) {
+        for (idx, (rect, hit)) in self.hits.iter().enumerate().rev() {
             if rect.contains(px, py) {
-                return Some(hit.clone());
+                return (Some(idx), Some(hit.clone()));
             }
         }
-        None
+        (None, None)
+    }
+
+    fn hit_test(&self, px: f32, py: f32) -> Option<SettingsModalHit> {
+        self.hit_test_indexed(px, py).1
     }
 
     /// Renders the centered settings modal card and populates hit targets for the next pointer event.
@@ -338,7 +353,8 @@ impl SettingsModalState {
             close_sz,
             close_sz,
         );
-        let close_hov = self.hovered == Some(SettingsModalHit::Close);
+        let close_hov = self.hovered == Some(SettingsModalHit::Close)
+            && self.hovered_idx == Some(self.hits.len());
         if close_hov {
             canvas.fill_rounded_rect(
                 close_rect.x,
@@ -470,7 +486,8 @@ impl SettingsModalState {
         let done_w = (text_engine.measure_width(done_label, btn_style) + 28.0 * scale)
             .clamp(82.0 * scale, card_w * 0.35);
         let done_rect = UiRect::new(cx + card_w - pad - done_w, btn_y, done_w, btn_h);
-        let done_hov = self.hovered == Some(SettingsModalHit::Close);
+        let done_hov = self.hovered == Some(SettingsModalHit::Close)
+            && self.hovered_idx == Some(self.hits.len());
         canvas.fill_rounded_rect(
             done_rect.x,
             done_rect.y,
