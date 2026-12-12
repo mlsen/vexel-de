@@ -70,15 +70,14 @@ pub fn process_input_event<I: InputBackend>(state: &mut VexelState, event: Input
                 }
             }
         }
-        InputEvent::SwitchToggle { event, .. } => {
+        InputEvent::SwitchToggle { event, .. }
             if event.switch() == Some(Switch::Lid)
                 && event.state() == SwitchState::On
                 && state.outputs.len() <= 1
-                && !state.is_screen_locked()
-            {
-                info!("laptop lid closed — launching vexel-lock");
-                state.spawn_command("vexel-lock");
-            }
+                && !state.is_screen_locked() =>
+        {
+            info!("laptop lid closed — launching vexel-lock");
+            state.spawn_command("vexel-lock");
         }
         _ => {}
     }

@@ -2506,6 +2506,7 @@ impl VexelState {
         }
     }
 
+    #[cfg(test)]
     pub fn desired_vrr_enabled(&self) -> bool {
         match self.vrr_mode {
             VrrMode::Off => false,

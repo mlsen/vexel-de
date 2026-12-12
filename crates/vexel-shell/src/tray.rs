@@ -218,7 +218,7 @@ pub fn sni_argb32_to_rgba(width: i32, height: i32, argb: &[u8]) -> Option<TrayIc
 }
 
 enum SniFetch {
-    Active(TrayItem),
+    Active(Box<TrayItem>),
     Passive,
     Dead,
 }
@@ -293,7 +293,7 @@ fn fetch_sni_item(
         .map(|p| (p.opaque_fill_ratio() * 1000.0).round().clamp(0.0, 1000.0) as u16)
         .unwrap_or(0);
 
-    SniFetch::Active(TrayItem {
+    SniFetch::Active(Box::new(TrayItem {
         key: key.to_string(),
         service: service.to_string(),
         object_path: path.to_string(),
@@ -306,7 +306,7 @@ fn fetch_sni_item(
         needs_attention: status.eq_ignore_ascii_case("NeedsAttention"),
         pixmap,
         fill_ratio_milli,
-    })
+    }))
 }
 
 fn fetch_dbusmenu_entries(conn: &Connection, service: &str, menu_path: &str) -> Vec<TrayMenuEntry> {
@@ -462,7 +462,7 @@ impl TrayWorker {
                         match fetch_sni_item(&conn, key, &mut icons, prefer_dark, text_color) {
                             SniFetch::Active(item) => {
                                 dead_counts.remove(key);
-                                resolved.push(item);
+                                resolved.push(*item);
                             }
                             SniFetch::Passive => {
                                 // Keep Passive items registered so they reappear immediately when Active again!

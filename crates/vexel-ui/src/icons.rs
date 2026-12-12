@@ -157,8 +157,8 @@ pub fn decode_png_thumbnail(bytes: &[u8], max_dim: u32) -> Option<(IconPixmap, u
             let dst_off = ((dy * dst_w + dx) * 4) as usize;
             let denom = count.max(1);
             let out_a = (a / denom) as u8;
-            if a > 0 {
-                out[dst_off] = (r / a).min(255) as u8;
+            if let Some(rv) = r.checked_div(a) {
+                out[dst_off] = rv.min(255) as u8;
                 out[dst_off + 1] = (g / a).min(255) as u8;
                 out[dst_off + 2] = (b / a).min(255) as u8;
             }
