@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use vexel_protocol::{
-    Appearance, BindAction, ColorSchemePreference, CursorStyle, OutputInfo, SnapZone, SystemStats,
-    Theme, VexelConfig, VrrMode, WindowRule,
+    Appearance, BindAction, ColorSchemePreference, CursorStyle, KeyboardLayoutVisibility,
+    OutputInfo, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowRule,
 };
 use vexel_ui::{
     draw_confirm_modal, render_theme_wallpaper, Canvas, Color, ScrollbarHit, ScrollbarMetrics,
@@ -122,9 +122,15 @@ pub enum SettingsHit {
     ToggleNaturalScroll,
     ToggleFlatAccel,
     StepAccelSpeed(i32), // hundredths (-100..=100)
-    // Desktop & Window Rules
+    // Desktop, Taskbar & Window Rules
     ToggleFocusFollowsMouse,
     SetDesktopCount(u8),
+    ToggleTaskbarTelemetry,
+    ToggleTaskbarDesktops,
+    SetTaskbarKbLayout(KeyboardLayoutVisibility),
+    ToggleTaskbarSearch,
+    ToggleTaskbarDate,
+    ToggleTaskbarSliver,
     AddPresetRule(u8),
     DeleteWindowRule(usize),
     // Keybinds
@@ -483,7 +489,7 @@ impl SettingsRenderer {
             (SettingsPage::Terminal, "TM", vexel_i18n::t("settings.nav_terminal"), "terminal shell cursor opacity padding"),
             (SettingsPage::Displays, "DP", vexel_i18n::t("settings.nav_displays"), "display monitor screen vrr night light scale"),
             (SettingsPage::Input, "IN", vexel_i18n::t("settings.nav_input"), "keyboard mouse touchpad layout repeat accel"),
-            (SettingsPage::Desktop, "WM", vexel_i18n::t("settings.nav_desktop"), "desktop workspaces window rules focus mouse"),
+            (SettingsPage::Desktop, "WM", vexel_i18n::t("settings.nav_desktop"), "desktop taskbar panel workspaces window rules focus mouse telemetry"),
             (SettingsPage::Keybinds, "KB", vexel_i18n::t("settings.nav_keybinds"), "keybinds shortcuts hotkeys bindings tasten"),
             (SettingsPage::AudioNet, "AN", vexel_i18n::t("settings.nav_audionet"), "audio volume mute wifi network sound"),
             (SettingsPage::System, "SY", vexel_i18n::t("settings.nav_system"), "system language locale lock reload defaults sprache"),
@@ -3122,7 +3128,7 @@ impl SettingsRenderer {
             },
         );
         let mut dx = x + 190.0 * s;
-        for &cnt in &[2u8, 4, 6, 8, 9] {
+        for &cnt in &[1u8, 2, 4, 6, 8, 9] {
             let hit = SettingsHit::SetDesktopCount(cnt);
             let lbl = cnt.to_string();
             self.draw_pill_btn(
@@ -3133,8 +3139,134 @@ impl SettingsRenderer {
             dx += 44.0 * s;
         }
 
+        // Card 1b: Taskbar Configuration
+        let tb_y = c1_y + c1_h + 14.0 * s;
+        let tb_h = 166.0 * s;
+        canvas.fill_rounded_rect(x, tb_y, w, tb_h, 8.0 * s, c_surface);
+        canvas.stroke_rounded_rect(x, tb_y, w, tb_h, 8.0 * s, 1.0, c_border);
+
+        let tb_hdr = vexel_i18n::t("settings.desktop.taskbar_hdr");
+        text.draw_text(
+            canvas,
+            &tb_hdr,
+            (x + 14.0 * s) as i32,
+            (tb_y + 12.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 13.0 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        let tb = &st.config.taskbar;
+        let half_w = ((w - 38.0 * s) * 0.5).max(160.0 * s);
+        let row1_y = tb_y + 40.0 * s;
+        let row2_y = tb_y + 76.0 * s;
+        let row3_y = tb_y + 114.0 * s;
+
+        let desk_btn_lbl = if tb.show_desktops {
+            vexel_i18n::t("settings.desktop.tb_desktops_on")
+        } else {
+            vexel_i18n::t("settings.desktop.tb_desktops_off")
+        };
+        let hit_tb_desk = SettingsHit::ToggleTaskbarDesktops;
+        self.draw_pill_btn(
+            canvas, text, s, x + 14.0 * s, row1_y, half_w, 28.0 * s, &desk_btn_lbl,
+            tb.show_desktops, st.hovered == Some(&hit_tb_desk),
+            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit_tb_desk,
+        );
+
+        let tele_btn_lbl = if tb.show_telemetry {
+            vexel_i18n::t("settings.desktop.tb_telemetry_on")
+        } else {
+            vexel_i18n::t("settings.desktop.tb_telemetry_off")
+        };
+        let hit_tb_tele = SettingsHit::ToggleTaskbarTelemetry;
+        self.draw_pill_btn(
+            canvas, text, s, x + 24.0 * s + half_w, row1_y, half_w, 28.0 * s, &tele_btn_lbl,
+            tb.show_telemetry, st.hovered == Some(&hit_tb_tele),
+            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit_tb_tele,
+        );
+
+        let third_w = ((w - 48.0 * s) / 3.0).max(110.0 * s);
+        let search_lbl = if tb.show_search {
+            vexel_i18n::t("settings.desktop.tb_search_on")
+        } else {
+            vexel_i18n::t("settings.desktop.tb_search_off")
+        };
+        let hit_tb_search = SettingsHit::ToggleTaskbarSearch;
+        self.draw_pill_btn(
+            canvas, text, s, x + 14.0 * s, row2_y, third_w, 28.0 * s, &search_lbl,
+            tb.show_search, st.hovered == Some(&hit_tb_search),
+            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit_tb_search,
+        );
+
+        let date_lbl = if tb.show_date {
+            vexel_i18n::t("settings.desktop.tb_date_on")
+        } else {
+            vexel_i18n::t("settings.desktop.tb_date_off")
+        };
+        let hit_tb_date = SettingsHit::ToggleTaskbarDate;
+        self.draw_pill_btn(
+            canvas, text, s, x + 24.0 * s + third_w, row2_y, third_w, 28.0 * s, &date_lbl,
+            tb.show_date, st.hovered == Some(&hit_tb_date),
+            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit_tb_date,
+        );
+
+        let sliver_lbl = if tb.show_desktop_sliver {
+            vexel_i18n::t("settings.desktop.tb_sliver_on")
+        } else {
+            vexel_i18n::t("settings.desktop.tb_sliver_off")
+        };
+        let hit_tb_sliver = SettingsHit::ToggleTaskbarSliver;
+        self.draw_pill_btn(
+            canvas, text, s, x + 34.0 * s + third_w * 2.0, row2_y, third_w, 28.0 * s, &sliver_lbl,
+            tb.show_desktop_sliver, st.hovered == Some(&hit_tb_sliver),
+            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit_tb_sliver,
+        );
+
+        let kb_lbl = vexel_i18n::t("settings.desktop.tb_kb_layout");
+        text.draw_text(
+            canvas,
+            &kb_lbl,
+            (x + 14.0 * s) as i32,
+            row3_y as i32,
+            (190.0 * s) as i32,
+            (28.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 12.0 * s,
+                bold: true,
+                color: c_text_sec,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let kb_modes = [
+            (KeyboardLayoutVisibility::Auto, vexel_i18n::t("settings.desktop.tb_kb_auto")),
+            (KeyboardLayoutVisibility::Always, vexel_i18n::t("settings.desktop.tb_kb_always")),
+            (KeyboardLayoutVisibility::Never, vexel_i18n::t("settings.desktop.tb_kb_never")),
+        ];
+        let mut kx = x + 210.0 * s;
+        for (mode, lbl) in kb_modes {
+            let hit = SettingsHit::SetTaskbarKbLayout(mode);
+            let kw = 96.0 * s;
+            self.draw_pill_btn(
+                canvas, text, s, kx, row3_y, kw, 28.0 * s, &lbl,
+                tb.show_keyboard_layout == mode, st.hovered == Some(&hit),
+                c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
+            );
+            kx += kw + 8.0 * s;
+        }
+        self.content_raw_bottom = self.content_raw_bottom.max(tb_y + tb_h);
+
         // Card 2: Window Rules (dynamically sized, scrollable via page scroll)
-        let c2_y = c1_y + c1_h + 14.0 * s;
+        let c2_y = tb_y + tb_h + 14.0 * s;
         let rules_rows = st.config.window_rules.len().max(1);
         let c2_h = (88.0 + rules_rows as f32 * 30.0).max(160.0) * s;
         canvas.fill_rounded_rect(x, c2_y, w, c2_h, 8.0 * s, c_surface);

@@ -360,6 +360,72 @@ impl ColorSchemePreference {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyboardLayoutVisibility {
+    /// Show keyboard layout pill only when more than one XKB layout is configured.
+    #[default]
+    Auto,
+    /// Always show keyboard layout pill in the taskbar.
+    Always,
+    /// Never show keyboard layout pill in the taskbar.
+    Never,
+}
+
+impl KeyboardLayoutVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    pub fn from_kdl_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "always" | "on" | "true" => Self::Always,
+            "never" | "off" | "false" => Self::Never,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskbarConfig {
+    /// Show live DE/WM/SH memory telemetry pill (clicking opens vexel-taskmgr).
+    #[serde(default)]
+    pub show_telemetry: bool,
+    /// Show virtual desktop switcher pills (1..N) in the taskbar.
+    /// Virtual desktop shortcuts and compositor support remain enabled regardless.
+    #[serde(default)]
+    pub show_desktops: bool,
+    /// Keyboard layout indicator visibility in the taskbar ("auto" = only if >1 layouts).
+    #[serde(default)]
+    pub show_keyboard_layout: KeyboardLayoutVisibility,
+    /// Show the Quick Launcher search bar pill next to the Start button.
+    #[serde(default = "default_true")]
+    pub show_search: bool,
+    /// Show the date next to the clock in the taskbar.
+    #[serde(default = "default_true")]
+    pub show_date: bool,
+    /// Show the thin "Show Desktop" sliver at the far right edge of the taskbar.
+    #[serde(default = "default_true")]
+    pub show_desktop_sliver: bool,
+}
+
+impl Default for TaskbarConfig {
+    fn default() -> Self {
+        Self {
+            show_telemetry: false,
+            show_desktops: false,
+            show_keyboard_layout: KeyboardLayoutVisibility::Auto,
+            show_search: true,
+            show_date: true,
+            show_desktop_sliver: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VexelConfig {
     pub theme: String,
@@ -372,6 +438,8 @@ pub struct VexelConfig {
     pub ui_scale: Option<f32>,
     #[serde(default)]
     pub output_scales: HashMap<String, f32>,
+    #[serde(default)]
+    pub taskbar: TaskbarConfig,
     #[serde(default)]
     pub pinned_apps: Vec<String>,
     #[serde(default)]
@@ -410,6 +478,7 @@ impl Default for VexelConfig {
             locale: None,
             ui_scale: Some(1.15),
             output_scales: HashMap::new(),
+            taskbar: TaskbarConfig::default(),
             pinned_apps: vec![
                 "vexel-term".to_string(),
                 "vexel-files".to_string(),
@@ -677,6 +746,60 @@ impl VexelConfig {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     cfg.wallpaper = Some(trimmed.to_string());
+                }
+            }
+        }
+
+        if let Some(tb_node) = doc.get("taskbar") {
+            if let Some(children) = tb_node.children() {
+                if let Some(b) = children
+                    .get("show-telemetry")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_bool())
+                {
+                    cfg.taskbar.show_telemetry = b;
+                }
+                if let Some(b) = children
+                    .get("show-desktops")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_bool())
+                {
+                    cfg.taskbar.show_desktops = b;
+                }
+                if let Some(entry) = children
+                    .get("show-keyboard-layout")
+                    .and_then(|n| n.entries().first())
+                {
+                    if let Some(s) = entry.value().as_string() {
+                        cfg.taskbar.show_keyboard_layout = KeyboardLayoutVisibility::from_kdl_str(s);
+                    } else if let Some(b) = entry.value().as_bool() {
+                        cfg.taskbar.show_keyboard_layout = if b {
+                            KeyboardLayoutVisibility::Always
+                        } else {
+                            KeyboardLayoutVisibility::Never
+                        };
+                    }
+                }
+                if let Some(b) = children
+                    .get("show-search")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_bool())
+                {
+                    cfg.taskbar.show_search = b;
+                }
+                if let Some(b) = children
+                    .get("show-date")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_bool())
+                {
+                    cfg.taskbar.show_date = b;
+                }
+                if let Some(b) = children
+                    .get("show-desktop-sliver")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_bool())
+                {
+                    cfg.taskbar.show_desktop_sliver = b;
                 }
             }
         }
@@ -1183,6 +1306,32 @@ impl VexelConfig {
             out.push_str("}\n\n");
         }
 
+        if self.taskbar != TaskbarConfig::default() {
+            out.push_str("taskbar {\n");
+            if self.taskbar.show_telemetry {
+                out.push_str("    show-telemetry true\n");
+            }
+            if self.taskbar.show_desktops {
+                out.push_str("    show-desktops true\n");
+            }
+            if self.taskbar.show_keyboard_layout != KeyboardLayoutVisibility::Auto {
+                out.push_str(&format!(
+                    "    show-keyboard-layout \"{}\"\n",
+                    self.taskbar.show_keyboard_layout.as_str()
+                ));
+            }
+            if !self.taskbar.show_search {
+                out.push_str("    show-search false\n");
+            }
+            if !self.taskbar.show_date {
+                out.push_str("    show-date false\n");
+            }
+            if !self.taskbar.show_desktop_sliver {
+                out.push_str("    show-desktop-sliver false\n");
+            }
+            out.push_str("}\n\n");
+        }
+
         out.push_str("pinned {\n");
         for app in &self.pinned_apps {
             out.push_str(&format!("    app \"{}\"\n", escape_kdl_str(app)));
@@ -1634,6 +1783,12 @@ mod tests {
         cfg.night_light_enabled = true;
         cfg.night_light_temp_k = 3600;
         cfg.vrr = VrrMode::OnDemand;
+        cfg.taskbar.show_telemetry = true;
+        cfg.taskbar.show_desktops = true;
+        cfg.taskbar.show_keyboard_layout = KeyboardLayoutVisibility::Always;
+        cfg.taskbar.show_search = false;
+        cfg.taskbar.show_date = false;
+        cfg.taskbar.show_desktop_sliver = false;
 
         let kdl = cfg.to_kdl_string();
         let parsed = VexelConfig::from_kdl_str(&kdl).expect("serialized KDL must re-parse");
@@ -1669,6 +1824,7 @@ mod tests {
         assert!(parsed.night_light_enabled);
         assert_eq!(parsed.night_light_temp_k, 3600);
         assert_eq!(parsed.vrr, VrrMode::OnDemand);
+        assert_eq!(parsed.taskbar, cfg.taskbar);
         assert!(parsed.window_rules[0].matches("org.pulseaudio.pavucontrol", "Volume"));
         assert!(!parsed.window_rules[0].matches("firefox", "Volume"));
         assert_eq!(parsed.keybinds.len(), cfg.keybinds.len());

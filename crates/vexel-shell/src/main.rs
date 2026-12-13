@@ -46,7 +46,7 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_shell_socket_path;
-use vexel_protocol::{Appearance, Theme, VexelConfig, WindowInfo};
+use vexel_protocol::{Appearance, TaskbarConfig, Theme, VexelConfig, WindowInfo};
 use vexel_ui::{Canvas, Color, IconLoader, KeyRepeater, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
@@ -199,6 +199,8 @@ struct ShellApp {
     clock_time: String,
     clock_date: String,
     kb_layout_short: String,
+    kb_layout_count: usize,
+    taskbar_config: TaskbarConfig,
     night_light_enabled: bool,
     night_light_temp_k: u32,
 
@@ -319,6 +321,8 @@ impl ShellApp {
         tb.wm_pss_kib = self.wm_pss_kib;
         tb.shell_pss_kib = self.shell_pss_kib;
         tb.kb_layout_short = self.kb_layout_short.clone();
+        tb.kb_layout_count = self.kb_layout_count;
+        tb.config = self.taskbar_config.clone();
         tb.volume_pct = self.system_status.volume_pct;
         tb.muted = self.system_status.muted;
         tb.net_online = self.system_status.net_kind != NetKind::Offline;
@@ -372,9 +376,16 @@ impl ShellApp {
         self.refresh_window_icons();
     }
 
-    fn reload_pinned_apps(&mut self) {
+    fn reload_shell_config(&mut self) {
         let cfg = load_shell_config();
         self.pinned_execs = cfg.pinned_apps;
+        if self.taskbar_config != cfg.taskbar {
+            self.taskbar_config = cfg.taskbar.clone();
+            for bar in &mut self.bars {
+                bar.taskbar.config = cfg.taskbar.clone();
+                bar.dirty = true;
+            }
+        }
         self.rebuild_pinned_entries();
     }
 
@@ -1054,7 +1065,7 @@ impl ShellApp {
                 self.tray_items = items.clone();
                 for bar in &mut self.bars {
                     bar.taskbar.tray_items = items.clone();
-                    if bar.taskbar.show_telemetry {
+                    if bar.taskbar.is_primary {
                         bar.dirty = true;
                     }
                 }
@@ -1236,10 +1247,13 @@ impl ShellApp {
 
     fn sync_kb_layout_from_wm(&mut self) {
         if let Some(info) = ipc_client::get_keyboard_layout() {
-            if info.active_short != self.kb_layout_short {
+            let count = info.layouts.len().max(1);
+            if info.active_short != self.kb_layout_short || count != self.kb_layout_count {
                 self.kb_layout_short = info.active_short.clone();
+                self.kb_layout_count = count;
                 for bar in &mut self.bars {
                     bar.taskbar.kb_layout_short = info.active_short.clone();
+                    bar.taskbar.kb_layout_count = count;
                     bar.dirty = true;
                 }
             }
@@ -1326,7 +1340,9 @@ impl ShellApp {
             }
         }
 
-        if self.last_stats_poll.elapsed() >= Duration::from_secs(3) {
+        if self.taskbar_config.show_telemetry
+            && self.last_stats_poll.elapsed() >= Duration::from_secs(3)
+        {
             self.last_stats_poll = Instant::now();
             let sh_pss = ipc_client::read_self_pss_kib();
             let wm_pss = ipc_client::get_stats()
@@ -1338,7 +1354,7 @@ impl ShellApp {
                 for bar in &mut self.bars {
                     bar.taskbar.shell_pss_kib = sh_pss;
                     bar.taskbar.wm_pss_kib = wm_pss;
-                    if bar.taskbar.show_telemetry {
+                    if bar.taskbar.is_primary {
                         bar.dirty = true;
                     }
                 }
@@ -2319,7 +2335,7 @@ impl OutputHandler for ShellApp {
     fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.bars.retain(|b| b.wl_output != output);
         if let Some(first) = self.bars.first_mut() {
-            first.taskbar.show_telemetry = true;
+            first.taskbar.is_primary = true;
             first.dirty = true;
         }
         self.apply_window_filters();
@@ -2335,7 +2351,7 @@ impl LayerShellHandler for ShellApp {
         {
             self.bars.remove(idx);
             if let Some(first) = self.bars.first_mut() {
-                first.taskbar.show_telemetry = true;
+                first.taskbar.is_primary = true;
                 first.dirty = true;
             }
             self.apply_window_filters();
@@ -3549,9 +3565,12 @@ impl PointerHandler for ShellApp {
                             (Some(TaskbarHit::LayoutBtn), BTN_LEFT) => {
                                 self.close_all_popups();
                                 if let Some(info) = ipc_client::switch_keyboard_layout() {
+                                    let count = info.layouts.len().max(1);
                                     self.kb_layout_short = info.active_short.clone();
+                                    self.kb_layout_count = count;
                                     for bar in &mut self.bars {
                                         bar.taskbar.kb_layout_short = info.active_short.clone();
+                                        bar.taskbar.kb_layout_count = count;
                                         bar.dirty = true;
                                     }
                                 }
@@ -3713,7 +3732,7 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                         vexel_i18n::reload();
                         app.apps = scan_desktop_apps();
                         app.icon_loader.clear_cache();
-                        app.reload_pinned_apps();
+                        app.reload_shell_config();
                         app.refresh_window_icons();
                         let (ct, cd) = local_clock_strings();
                         app.clock_time = ct;
@@ -3852,6 +3871,8 @@ fn main() {
     let system_status = SystemStatus::default();
 
     let night_light_init = ipc_client::get_night_light();
+    let kb_init = ipc_client::get_keyboard_layout();
+    let initial_cfg = load_shell_config();
     let mut app = ShellApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -3871,9 +3892,12 @@ fn main() {
         shell_pss_kib: 0,
         clock_time,
         clock_date,
-        kb_layout_short: ipc_client::get_keyboard_layout()
-            .map(|l| l.active_short)
+        kb_layout_short: kb_init
+            .as_ref()
+            .map(|l| l.active_short.clone())
             .unwrap_or_else(|| "US".to_string()),
+        kb_layout_count: kb_init.as_ref().map(|l| l.layouts.len().max(1)).unwrap_or(1),
+        taskbar_config: initial_cfg.taskbar,
         night_light_enabled: night_light_init.as_ref().map(|n| n.enabled).unwrap_or(false),
         night_light_temp_k: night_light_init.as_ref().map(|n| n.temp_k).unwrap_or(4200),
         overlay: None,
@@ -3907,7 +3931,7 @@ fn main() {
     };
 
     // Initial roundtrip discovers all connected wl_outputs and creates one taskbar per monitor
-    app.reload_pinned_apps();
+    app.reload_shell_config();
     if let Err(err) = event_queue.roundtrip(&mut app) {
         error!(error = %err, "initial Wayland roundtrip failed");
         std::process::exit(1);

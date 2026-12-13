@@ -23,6 +23,16 @@ input {
 // Optionales eigenes Bild-Wallpaper (PNG/JPG/WebP; leer = prozedurales Theme-Wallpaper):
 // wallpaper "/home/ml/Bilder/wallpaper.png"
 
+// Optionale Taskleisten-Konfiguration (Standard: Stats & Desktop-Switcher aus, Layout nur bei >1 Layout):
+// taskbar {
+//     show-telemetry false
+//     show-desktops false
+//     show-keyboard-layout "auto"   // "auto" | "always" | "never"
+//     show-search true
+//     show-date true
+//     show-desktop-sliver true
+// }
+
 // Angepinnte Apps in der Taskleiste (links neben den offenen Fenstern):
 pinned {
     app "vexel-term"

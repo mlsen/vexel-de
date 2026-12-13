@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use vexel_protocol::{Appearance, DesktopStateInfo, Theme, WindowInfo};
+use vexel_protocol::{
+    Appearance, DesktopStateInfo, KeyboardLayoutVisibility, TaskbarConfig, Theme, WindowInfo,
+};
 use vexel_ui::{ui_layout_scale, Canvas, Color, IconPixmap, TextAlign, TextEngine, TextStyle};
 
 use crate::system::BatteryStatus;
@@ -71,14 +73,16 @@ pub struct TaskbarState {
     pub dnd: bool,
     pub notification_count: usize,
     pub kb_layout_short: String,
-    pub show_telemetry: bool,
+    pub kb_layout_count: usize,
+    pub is_primary: bool,
+    pub config: TaskbarConfig,
     pub hit_zones: Vec<(HitRect, TaskbarHit)>,
     pub overflow_windows: Vec<WindowInfo>,
     pub render_scale: f32,
 }
 
 impl TaskbarState {
-    pub fn new(theme: Theme, clock_time: String, clock_date: String, show_telemetry: bool) -> Self {
+    pub fn new(theme: Theme, clock_time: String, clock_date: String, is_primary: bool) -> Self {
         Self {
             theme,
             windows: Vec::new(),
@@ -106,7 +110,9 @@ impl TaskbarState {
             dnd: false,
             notification_count: 0,
             kb_layout_short: "US".to_string(),
-            show_telemetry,
+            kb_layout_count: 1,
+            is_primary,
+            config: TaskbarConfig::default(),
             hit_zones: Vec::new(),
             overflow_windows: Vec::new(),
             render_scale: 2.0,
@@ -174,24 +180,29 @@ impl TaskbarState {
         // -----------------------------------------------------------------
         // RIGHT SIDE (computed first so we know exact space left for tasks!)
         // -----------------------------------------------------------------
-        let sliver_w = (10.0 * s).round() as i32;
-        let sliver_rect = HitRect {
-            x: w - sliver_w,
-            y: 1,
-            w: sliver_w,
-            h: h - 1,
+        let mut right_cursor_x = if self.config.show_desktop_sliver {
+            let sliver_w = (10.0 * s).round() as i32;
+            let sliver_rect = HitRect {
+                x: w - sliver_w,
+                y: 1,
+                w: sliver_w,
+                h: h - 1,
+            };
+            if self.hovered == Some(TaskbarHit::ShowDesktop) {
+                canvas.fill_rect(
+                    sliver_rect.x as f32,
+                    sliver_rect.y as f32,
+                    sliver_rect.w as f32,
+                    sliver_rect.h as f32,
+                    accent_soft,
+                );
+            }
+            canvas.fill_rect(sliver_rect.x as f32, 4.0, 1.0, (h - 8).max(4) as f32, border);
+            self.hit_zones.push((sliver_rect, TaskbarHit::ShowDesktop));
+            sliver_rect.x - gap
+        } else {
+            w - pad_x
         };
-        if self.hovered == Some(TaskbarHit::ShowDesktop) {
-            canvas.fill_rect(
-                sliver_rect.x as f32,
-                sliver_rect.y as f32,
-                sliver_rect.w as f32,
-                sliver_rect.h as f32,
-                accent_soft,
-            );
-        }
-        canvas.fill_rect(sliver_rect.x as f32, 4.0, 1.0, (h - 8).max(4) as f32, border);
-        self.hit_zones.push((sliver_rect, TaskbarHit::ShowDesktop));
 
         // Clock (single-line "YYYY-MM-DD · HH:MM") — clickable pill opening the Calendar Popup!
         let clock_size = (mono_size * 0.96).max(10.0);
@@ -224,7 +235,7 @@ impl TaskbarState {
             align: TextAlign::Left,
         };
         let clock_sep = " · ";
-        let has_date = !self.clock_date.is_empty();
+        let has_date = self.config.show_date && !self.clock_date.is_empty();
         let date_wf = if has_date {
             text.measure_width(&self.clock_date, date_style)
         } else {
@@ -239,7 +250,7 @@ impl TaskbarState {
         let clock_content_w = (date_wf + sep_wf + time_wf).ceil() as i32;
         let clock_pad = (9.0 * s).round() as i32;
         let clock_w = clock_content_w + clock_pad * 2;
-        let clock_x = sliver_rect.x - gap - clock_w;
+        let clock_x = right_cursor_x - clock_w;
         let clock_rect = HitRect {
             x: clock_x,
             y: item_y,
@@ -308,42 +319,51 @@ impl TaskbarState {
 
         let sep_r_x = clock_x - gap;
         canvas.fill_rect(sep_r_x as f32, (item_y + 4) as f32, 1.0, (item_h - 8).max(6) as f32, border);
+        right_cursor_x = sep_r_x - gap;
 
         // Keyboard layout pill (DE / US — click cycles XKB layout live!)
-        let kb_w = (32.0 * s).round() as i32;
-        let kb_rect = HitRect {
-            x: sep_r_x - gap - kb_w,
-            y: item_y,
-            w: kb_w,
-            h: item_h,
+        let show_kb_layout = match self.config.show_keyboard_layout {
+            KeyboardLayoutVisibility::Auto => self.kb_layout_count > 1,
+            KeyboardLayoutVisibility::Always => true,
+            KeyboardLayoutVisibility::Never => false,
         };
-        if self.hovered == Some(TaskbarHit::LayoutBtn) {
-            canvas.fill_rounded_rect(
-                kb_rect.x as f32,
-                kb_rect.y as f32,
-                kb_rect.w as f32,
-                kb_rect.h as f32,
-                radius,
-                hover_col,
+        if show_kb_layout {
+            let kb_w = (32.0 * s).round() as i32;
+            let kb_rect = HitRect {
+                x: right_cursor_x - kb_w,
+                y: item_y,
+                w: kb_w,
+                h: item_h,
+            };
+            if self.hovered == Some(TaskbarHit::LayoutBtn) {
+                canvas.fill_rounded_rect(
+                    kb_rect.x as f32,
+                    kb_rect.y as f32,
+                    kb_rect.w as f32,
+                    kb_rect.h as f32,
+                    radius,
+                    hover_col,
+                );
+            }
+            text.draw_text(
+                canvas,
+                &self.kb_layout_short,
+                kb_rect.x,
+                kb_rect.y,
+                kb_rect.w,
+                kb_rect.h,
+                TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: (small_size * 0.94).max(9.5),
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Center,
+                },
             );
+            self.hit_zones.push((kb_rect, TaskbarHit::LayoutBtn));
+            right_cursor_x = kb_rect.x - gap;
         }
-        text.draw_text(
-            canvas,
-            &self.kb_layout_short,
-            kb_rect.x,
-            kb_rect.y,
-            kb_rect.w,
-            kb_rect.h,
-            TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: (small_size * 0.94).max(9.5),
-                bold: true,
-                color: text_pri,
-                align: TextAlign::Center,
-            },
-        );
-        self.hit_zones.push((kb_rect, TaskbarHit::LayoutBtn));
 
         // Quick Settings Cluster Pill (Audio · Network · [Battery] · [DND] / Notification Badge)
         let vol_lbl = if self.muted {
@@ -392,7 +412,7 @@ impl TaskbarState {
         let qs_txt_w = text.measure_width(&qs_txt, qs_style).ceil() as i32;
         let qs_w = (qs_txt_w + (18.0 * s).round() as i32 + badge_extra).max((88.0 * s).round() as i32);
         let qs_rect = HitRect {
-            x: kb_rect.x - gap - qs_w,
+            x: right_cursor_x - qs_w,
             y: item_y,
             w: qs_w,
             h: item_h,
@@ -473,7 +493,7 @@ impl TaskbarState {
 
         // SNI System Tray icons (just left of Quick Settings on primary bar)
         let mut next_right_x = qs_rect.x - gap;
-        if self.show_telemetry && !self.tray_items.is_empty() {
+        if self.is_primary && !self.tray_items.is_empty() {
             let tray_btn_s = ((24.0 * s).round() as i32).clamp(20, item_h);
             let tray_icon_target = ((16.0 * s).round() as i32).clamp(12, (tray_btn_s - 4).max(12));
             let tray_badge_s = ((18.0 * s).round() as i32).clamp(14, (tray_btn_s - 2).max(14));
@@ -564,8 +584,8 @@ impl TaskbarState {
             next_right_x -= (2.0 * s).round() as i32;
         }
 
-        // Live PSS Telemetry pill ("DE 36M  WM 26M  SH 10M") — only format/measure when visible!
-        let right_boundary = if self.show_telemetry && w > (760.0 * s) as i32 {
+        // Live PSS Telemetry pill ("DE 36M  WM 26M  SH 10M") — only format/measure when enabled!
+        let right_boundary = if self.is_primary && self.config.show_telemetry && w > (760.0 * s) as i32 {
             let wm_mib = (self.wm_pss_kib + 512) / 1024;
             let sh_mib = (self.shell_pss_kib + 512) / 1024;
             let total_mib = wm_mib + sh_mib;
@@ -688,7 +708,7 @@ impl TaskbarState {
 
         // 2. Launcher Trigger Pill ("Suchen..." + kbd chip like Mockup `.tb-search-btn`)
         let search_w = (146.0 * s).round() as i32;
-        if cursor_x + search_w + 120 < right_boundary {
+        if self.config.show_search && cursor_x + search_w + 120 < right_boundary {
             let search_rect = HitRect {
                 x: cursor_x,
                 y: item_y + 1,
@@ -784,7 +804,7 @@ impl TaskbarState {
 
         // 2a. Virtual Desktop Switcher Pills (1..=desktop_count)
         let desk_count = self.desktop_state.count.clamp(1, 9);
-        if desk_count > 1 {
+        if self.config.show_desktops && desk_count > 1 {
             let pill_w = (22.0 * s).round() as i32;
             let pill_gap = (3.0 * s).round() as i32;
             let total_desk_w = (desk_count as i32) * pill_w + ((desk_count as i32) - 1) * pill_gap;
@@ -1338,5 +1358,33 @@ mod tests {
         assert!(clock_full.x > 0 && clock_full.x + clock_full.w < 1920);
         assert_eq!(clock_full.y, clock_short.y);
         assert_eq!(clock_full.h, clock_short.h);
+    }
+
+    #[test]
+    fn taskbar_config_hides_telemetry_desktops_and_single_kb_layout_by_default() {
+        let theme_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/catppuccin-mocha.toml");
+        let theme = Theme::from_file(theme_path).expect("load test theme");
+        let mut text = TextEngine::new();
+        let mut canvas = Canvas::new(1920, 80).expect("alloc canvas");
+
+        let mut tb = TaskbarState::new(theme, "17:46".into(), "2026-12-12".into(), true);
+        tb.kb_layout_count = 1;
+        tb.render(&mut canvas, &mut text, 2.0);
+        assert!(!tb.hit_zones.iter().any(|(_, h)| *h == TaskbarHit::TelemetryBtn));
+        assert!(!tb.hit_zones.iter().any(|(_, h)| matches!(h, TaskbarHit::DesktopBtn(_))));
+        assert!(!tb.hit_zones.iter().any(|(_, h)| *h == TaskbarHit::LayoutBtn));
+
+        // Multiple keyboard layouts -> Auto shows layout pill
+        tb.kb_layout_count = 2;
+        tb.render(&mut canvas, &mut text, 2.0);
+        assert!(tb.hit_zones.iter().any(|(_, h)| *h == TaskbarHit::LayoutBtn));
+
+        // Explicit toggles enable telemetry & desktops
+        tb.config.show_telemetry = true;
+        tb.config.show_desktops = true;
+        tb.render(&mut canvas, &mut text, 2.0);
+        assert!(tb.hit_zones.iter().any(|(_, h)| *h == TaskbarHit::TelemetryBtn));
+        assert!(tb.hit_zones.iter().any(|(_, h)| matches!(h, TaskbarHit::DesktopBtn(_))));
     }
 }

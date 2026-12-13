@@ -739,6 +739,30 @@ impl SettingsApp {
                 self.config.desktops = cnt.clamp(1, 9);
                 self.save_and_apply();
             }
+            SettingsHit::ToggleTaskbarTelemetry => {
+                self.config.taskbar.show_telemetry = !self.config.taskbar.show_telemetry;
+                self.save_and_apply();
+            }
+            SettingsHit::ToggleTaskbarDesktops => {
+                self.config.taskbar.show_desktops = !self.config.taskbar.show_desktops;
+                self.save_and_apply();
+            }
+            SettingsHit::SetTaskbarKbLayout(mode) => {
+                self.config.taskbar.show_keyboard_layout = mode;
+                self.save_and_apply();
+            }
+            SettingsHit::ToggleTaskbarSearch => {
+                self.config.taskbar.show_search = !self.config.taskbar.show_search;
+                self.save_and_apply();
+            }
+            SettingsHit::ToggleTaskbarDate => {
+                self.config.taskbar.show_date = !self.config.taskbar.show_date;
+                self.save_and_apply();
+            }
+            SettingsHit::ToggleTaskbarSliver => {
+                self.config.taskbar.show_desktop_sliver = !self.config.taskbar.show_desktop_sliver;
+                self.save_and_apply();
+            }
             SettingsHit::AddPresetRule(pid) => {
                 let rule = match pid {
                     0 => WindowRule {
