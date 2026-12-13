@@ -337,38 +337,121 @@ fn find_drm_gpu(seat_name: &str) -> Result<PathBuf, String> {
     Err("no DRM GPU device found under /dev/dri".to_string())
 }
 
+fn parse_virtual_host_dpi_hint() -> Option<f64> {
+    if let Ok(raw) = std::env::var("VEXEL_HOST_DPI") {
+        if let Ok(v) = raw.trim().parse::<f64>() {
+            if (72.0..=384.0).contains(&v) {
+                return Some(v);
+            }
+        }
+    }
+    let sku = std::fs::read_to_string("/sys/class/dmi/id/product_sku").ok()?;
+    parse_dpi_from_dmi_sku(&sku)
+}
+
+fn parse_dpi_from_dmi_sku(sku: &str) -> Option<f64> {
+    for token in sku.split_whitespace() {
+        if let Some(val) = token.strip_prefix("vexel-dpi:") {
+            if let Ok(v) = val.trim().parse::<f64>() {
+                if (72.0..=384.0).contains(&v) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn compute_physical_dpi(width_px: u16, height_px: u16, phys_w_mm: u32, phys_h_mm: u32) -> Option<f64> {
+    if phys_w_mm == 0 {
+        return None;
+    }
+    // Reject common bogus aspect-ratio-only EDID stubs (e.g. 160x90mm / 160x100mm for 16:9 / 16:10 TVs)
+    if width_px >= 1920 && phys_w_mm <= 160 && phys_h_mm <= 100 {
+        return None;
+    }
+    let dpi_x = (width_px as f64) / (phys_w_mm as f64 / 25.4);
+    let dpi = if phys_h_mm > 0 {
+        let dpi_y = (height_px as f64) / (phys_h_mm as f64 / 25.4);
+        if (dpi_x - dpi_y).abs() / dpi_x.max(1.0) < 0.15 {
+            (dpi_x + dpi_y) * 0.5
+        } else {
+            dpi_x
+        }
+    } else {
+        dpi_x
+    };
+    (70.0..=400.0).contains(&dpi).then_some(dpi)
+}
+
+fn dpi_to_recommended_scale(dpi: f64, width_px: u16, height_px: u16) -> f64 {
+    // Standard desktop panels (< 120 DPI: 24" 1080p = 92 DPI, 27" 1440p = 109 DPI) stay sharp 1.0x
+    if dpi < 120.0 {
+        return 1.0;
+    }
+    // Target standard 96 DPI (Windows/GNOME/KDE/CSS baseline) while keeping >= 1152x720 logical pixels
+    let raw = dpi / 96.0;
+    let max_by_viewport = (width_px as f64 / 1152.0)
+        .min(height_px as f64 / 720.0)
+        .max(1.0);
+    let capped = raw.min(max_by_viewport);
+    let snapped = (capped * 4.0).round() / 4.0;
+    snapped.clamp(1.25, 2.75)
+}
+
+fn resolution_fallback_scale(width_px: u16, height_px: u16, fallback_scale: f64) -> f64 {
+    if width_px >= 4400 || height_px >= 2600 {
+        2.25
+    } else if width_px >= 3200 || height_px >= 1900 {
+        1.75
+    } else if width_px >= 2500 && height_px >= 1500 {
+        1.5
+    } else {
+        fallback_scale.clamp(0.5, 3.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn recommend_output_scale(
     conn_name: &str,
     width_px: u16,
+    height_px: u16,
     phys_w_mm: u32,
+    phys_h_mm: u32,
+    is_virtual_drm: bool,
+    virtual_host_dpi: Option<f64>,
     output_scales: &HashMap<String, f32>,
+    config_ui_scale: Option<f32>,
     fallback_scale: f64,
     cli_override: bool,
 ) -> (f64, Option<f64>) {
-    let dpi = if phys_w_mm > 0 {
-        Some((width_px as f64) / (phys_w_mm as f64 / 25.4))
+    let measured_dpi = if is_virtual_drm {
+        virtual_host_dpi
     } else {
-        None
+        compute_physical_dpi(width_px, height_px, phys_w_mm, phys_h_mm)
     };
 
     if cli_override {
-        return (fallback_scale.clamp(0.5, 3.0), dpi);
+        return (fallback_scale.clamp(0.5, 3.0), measured_dpi);
     }
 
     if let Some(&configured) = output_scales.get(conn_name) {
-        return ((configured as f64).clamp(0.5, 3.0), dpi);
+        return ((configured as f64).clamp(0.5, 3.0), measured_dpi);
     }
 
-    // Auto-DPI scaling for real physical monitors with EDID dimensions:
-    // e.g. 28" 3840x2560 (164 DPI) -> 1.5x, 27" 2560x1440 (109 DPI) -> 1.0x, 14" 2880x1800 -> 2.25x
-    if let Some(d) = dpi {
-        if (70.0..=400.0).contains(&d) {
-            let snapped = ((d / 108.0) * 4.0).round() / 4.0;
-            return (snapped.clamp(1.0, 2.5), Some(d));
-        }
+    if let Some(global_cfg) = config_ui_scale {
+        return ((global_cfg as f64).clamp(0.5, 3.0), measured_dpi);
     }
 
-    (fallback_scale.clamp(0.5, 3.0), dpi)
+    // Auto-DPI scaling:
+    // - Physical monitors: real EDID dimensions against standard 96 DPI baseline
+    // - Virtual GPUs (QEMU/KVM): ignore QEMU's synthetic 100-DPI EDID; prefer host DPI hint
+    //   (`-smbios type=1,sku=vexel-dpi:<DPI>`) or fall back to resolution-based HiDPI heuristic.
+    if let Some(d) = measured_dpi {
+        return (dpi_to_recommended_scale(d, width_px, height_px), Some(d));
+    }
+
+    (resolution_fallback_scale(width_px, height_px, fallback_scale), None)
 }
 
 pub fn run_drm_backend(
@@ -401,6 +484,11 @@ pub fn run_drm_backend(
         .map(|d| d.name().to_string_lossy().into_owned())
         .unwrap_or_else(|_| "unknown".to_string());
     let is_virtual_drm = is_virtual_drm_driver(&driver_name);
+    let virtual_host_dpi = if is_virtual_drm {
+        parse_virtual_host_dpi_hint()
+    } else {
+        None
+    };
     let force_hw_cursors = std::env::var("VEXEL_HW_CURSORS").as_deref() == Ok("1");
     let no_hw_cursors = (!force_hw_cursors && is_virtual_drm)
         || std::env::var("WLR_NO_HARDWARE_CURSORS").as_deref() == Ok("1")
@@ -620,11 +708,19 @@ pub fn run_drm_backend(
         let (out_scale, out_dpi) = recommend_output_scale(
             &conn_name,
             w,
+            h,
             phys_w,
+            phys_h,
+            is_virtual_drm,
+            virtual_host_dpi,
             &state.config.output_scales,
+            state.config.ui_scale,
             initial_scale,
             cli_scale_override,
         );
+        if surfaces.is_empty() && state.config.ui_scale.is_none() && !cli_scale_override {
+            state.theme.typography.ui_scale = out_scale as f32;
+        }
         output.change_current_state(
             Some(out_mode),
             Some(Transform::Normal),
@@ -942,14 +1038,65 @@ pub fn run_drm_backend(
                             match s.compositor.use_mode(pref_mode) {
                                 Ok(()) => {
                                     let refresh = mode_refresh_mhz(&pref_mode);
+                                    let (phys_w, phys_h) = conn_info.size().unwrap_or((0, 0));
                                     let out_mode = OutputMode {
                                         size: (nw as i32, nh as i32).into(),
                                         refresh,
                                     };
+                                    let (new_scale, new_dpi) = recommend_output_scale(
+                                        &s.output.name(),
+                                        nw,
+                                        nh,
+                                        phys_w,
+                                        phys_h,
+                                        is_virtual_drm,
+                                        virtual_host_dpi,
+                                        &state.config.output_scales,
+                                        state.config.ui_scale,
+                                        state.output_scale_f64(),
+                                        cli_scale_override,
+                                    );
+                                    let prev_scale = s.output.current_scale().fractional_scale();
+                                    let scale_changed = (new_scale - prev_scale).abs() > 1e-4;
                                     s.current_drm_mode = pref_mode;
                                     s.phys_size = (nw as i32, nh as i32).into();
-                                    s.output.change_current_state(Some(out_mode), None, None, None);
+                                    s.output.change_current_state(
+                                        Some(out_mode),
+                                        None,
+                                        scale_changed.then_some(smithay::output::Scale::Fractional(new_scale)),
+                                        None,
+                                    );
                                     s.output.set_preferred(out_mode);
+                                    if scale_changed {
+                                        if state.primary_output().as_ref() == Some(&s.output)
+                                            && state.config.ui_scale.is_none()
+                                            && !cli_scale_override
+                                        {
+                                            state.theme.typography.ui_scale = new_scale as f32;
+                                        }
+                                        let mut map = layer_map_for_output(&s.output);
+                                        map.arrange();
+                                        for layer in map.layers() {
+                                            VexelState::set_surface_tree_preferred_scale(
+                                                layer.wl_surface(),
+                                                new_scale,
+                                            );
+                                            layer.layer_surface().send_pending_configure();
+                                        }
+                                        let out_name = s.output.name();
+                                        for window in state.space.elements() {
+                                            if state.output_for_window(window).as_ref().map(|o| o.name())
+                                                == Some(out_name.clone())
+                                            {
+                                                VexelState::set_window_preferred_scale(window, new_scale);
+                                            }
+                                        }
+                                        state.title_cache.clear();
+                                        state.wallpaper_cache.clear();
+                                        state.blurred_wallpaper_cache.clear();
+                                        state.alt_tab_cache = None;
+                                        state.notify_shell("theme_changed");
+                                    }
                                     s.compositor.reset_buffer_ages();
                                     s.force_full_frames = 4;
                                     s.waiting_vblank = false;
@@ -958,6 +1105,8 @@ pub fn run_drm_backend(
                                         output = %s.output.name(),
                                         width = nw,
                                         height = nh,
+                                        dpi = ?new_dpi.map(|d| d.round() as u32),
+                                        scale = new_scale,
                                         "live-resized DRM output mode"
                                     );
                                 }
@@ -1039,8 +1188,13 @@ pub fn run_drm_backend(
                     let (out_scale, out_dpi) = recommend_output_scale(
                         &conn_name,
                         w,
+                        h,
                         phys_w,
+                        phys_h,
+                        is_virtual_drm,
+                        virtual_host_dpi,
                         &state.config.output_scales,
+                        state.config.ui_scale,
                         fallback_scale,
                         cli_scale_override,
                     );
@@ -1402,4 +1556,66 @@ pub fn run_drm_backend(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_monitors_auto_scale_from_96_dpi_baseline() {
+        let empty = HashMap::new();
+        // 24" 1080p (92 DPI) -> 1.0
+        let (s, _) = recommend_output_scale("DP-1", 1920, 1080, 527, 296, false, None, &empty, None, 1.0, false);
+        assert_eq!(s, 1.0);
+        // 27" 1440p (109 DPI) -> 1.0
+        let (s, _) = recommend_output_scale("DP-1", 2560, 1440, 597, 336, false, None, &empty, None, 1.0, false);
+        assert_eq!(s, 1.0);
+        // 32" 4K (138 DPI) -> 1.5
+        let (s, _) = recommend_output_scale("DP-1", 3840, 2160, 708, 398, false, None, &empty, None, 1.0, false);
+        assert_eq!(s, 1.5);
+        // 28" 3840x2560 (164 DPI) -> 1.75
+        let (s, _) = recommend_output_scale("DP-1", 3840, 2560, 594, 396, false, None, &empty, None, 1.0, false);
+        assert_eq!(s, 1.75);
+        // 24" 4K (185 DPI) -> 2.0
+        let (s, _) = recommend_output_scale("DP-1", 3840, 2160, 527, 296, false, None, &empty, None, 1.0, false);
+        assert_eq!(s, 2.0);
+        // 14" 1080p laptop (158 DPI) capped by 720p logical floor -> 1.5
+        let (s, _) = recommend_output_scale("eDP-1", 1920, 1080, 309, 174, false, None, &empty, None, 1.0, false);
+        assert_eq!(s, 1.5);
+    }
+
+    #[test]
+    fn virtual_drm_ignores_synthetic_100dpi_edid_and_uses_host_hint_or_resolution() {
+        let empty = HashMap::new();
+        // QEMU synthetic 100-DPI EDID on 2560x1440 with host DPI 164 -> 1.75
+        let (s, dpi) = recommend_output_scale("Virtual-1", 2560, 1440, 650, 366, true, Some(164.0), &empty, None, 1.0, false);
+        assert_eq!(s, 1.75);
+        assert_eq!(dpi, Some(164.0));
+
+        // QEMU synthetic 100-DPI EDID on 1920x1080 with host DPI 192 -> 1.5 (logical 1280x720)
+        let (s, _) = recommend_output_scale("Virtual-1", 1920, 1080, 488, 274, true, Some(192.0), &empty, None, 1.0, false);
+        assert_eq!(s, 1.5);
+
+        // Generic VM without host DPI hint maximized to 4K -> 1.75 resolution fallback
+        let (s, dpi) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, None, &empty, None, 1.0, false);
+        assert_eq!(s, 1.75);
+        assert_eq!(dpi, None);
+    }
+
+    #[test]
+    fn explicit_overrides_always_win_and_dmi_sku_parses() {
+        let mut per_out = HashMap::new();
+        per_out.insert("Virtual-1".to_string(), 1.25);
+
+        let (s, _) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, Some(192.0), &per_out, None, 1.0, false);
+        assert_eq!(s, 1.25);
+
+        let (s, _) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, Some(192.0), &per_out, None, 2.0, true);
+        assert_eq!(s, 2.0);
+
+        assert_eq!(parse_dpi_from_dmi_sku("vexel-dpi:168"), Some(168.0));
+        assert_eq!(parse_dpi_from_dmi_sku("foo vexel-dpi:192.5 bar"), Some(192.5));
+        assert_eq!(parse_dpi_from_dmi_sku("not-a-dpi"), None);
+    }
 }
