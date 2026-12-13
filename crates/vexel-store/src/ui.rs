@@ -677,7 +677,7 @@ impl StoreRenderer {
                     } else {
                         format!("{}  ({})", pkg.name, pkg.attr)
                     };
-                    text.draw_text(
+                    text.draw_text_ellipsized(
                         canvas,
                         &title_line,
                         rect.x + (12.0 * s).round() as i32,
@@ -693,7 +693,7 @@ impl StoreRenderer {
                             align: TextAlign::Left,
                         },
                     );
-                    text.draw_text(
+                    text.draw_text_ellipsized(
                         canvas,
                         &pkg.description,
                         rect.x + (12.0 * s).round() as i32,
@@ -729,7 +729,7 @@ impl StoreRenderer {
             let mut dy = body_y + pad;
 
             if let Some(pkg) = view.selected.and_then(|i| view.packages.get(i)) {
-                text.draw_text(
+                text.draw_text_ellipsized(
                     canvas,
                     &pkg.name,
                     dx,
@@ -752,7 +752,7 @@ impl StoreRenderer {
                 } else {
                     format!("{}  ·  {}", pkg.flake_ref(), pkg.version)
                 };
-                text.draw_text(
+                text.draw_text_ellipsized(
                     canvas,
                     &meta_line,
                     dx,
@@ -770,30 +770,38 @@ impl StoreRenderer {
                 );
                 dy += (26.0 * s).round() as i32;
 
-                // Description card
-                let desc_h = (64.0 * s).round() as i32;
-                canvas.fill_rounded_rect(dx as f32, dy as f32, dw as f32, desc_h as f32, rad, surface);
-                canvas.stroke_rounded_rect(dx as f32, dy as f32, dw as f32, desc_h as f32, rad, 1.0, border);
+                // Description card (multi-line word-wrapped with dynamic height)
                 let desc_txt = if pkg.description.is_empty() {
                     vexel_i18n::t("store.detail.no_description")
                 } else {
                     pkg.description.clone()
                 };
-                text.draw_text(
+                let desc_style = TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: sub_sz,
+                    bold: false,
+                    color: text_sec,
+                    align: TextAlign::Left,
+                };
+                let desc_pad_x = (10.0 * s).round() as i32;
+                let desc_pad_y = (9.0 * s).round() as i32;
+                let desc_inner_w = (dw - desc_pad_x * 2).max(40);
+                let measured_h = text.measure_wrapped_height(&desc_txt, desc_inner_w, 1.32, desc_style);
+                let min_desc_h = (52.0 * s).round() as i32;
+                let max_desc_h = ((156.0 * s).round() as i32).min((body_h / 3).max((84.0 * s).round() as i32));
+                let desc_h = (measured_h + desc_pad_y * 2).clamp(min_desc_h, max_desc_h.max(min_desc_h));
+                canvas.fill_rounded_rect(dx as f32, dy as f32, dw as f32, desc_h as f32, rad, surface);
+                canvas.stroke_rounded_rect(dx as f32, dy as f32, dw as f32, desc_h as f32, rad, 1.0, border);
+                text.draw_text_wrapped(
                     canvas,
                     &desc_txt,
-                    dx + (10.0 * s).round() as i32,
-                    dy + (8.0 * s).round() as i32,
-                    dw - (20.0 * s).round() as i32,
-                    desc_h - (16.0 * s).round() as i32,
-                    TextStyle {
-                        font_family: Some(&ui_font),
-                        monospace: false,
-                        size: sub_sz,
-                        bold: false,
-                        color: text_sec,
-                        align: TextAlign::Left,
-                    },
+                    dx + desc_pad_x,
+                    dy + desc_pad_y,
+                    desc_inner_w,
+                    (desc_h - desc_pad_y * 2).max(16),
+                    1.32,
+                    desc_style,
                 );
                 dy += desc_h + (12.0 * s).round() as i32;
 
@@ -822,7 +830,7 @@ impl StoreRenderer {
                 let snip_hov = view.hovered == Some(&StoreHit::CopySnippet);
                 canvas.fill_rounded_rect(snip_rect.x as f32, snip_rect.y as f32, snip_rect.w as f32, snip_rect.h as f32, rad, if snip_hov { hover_bg } else { bg });
                 canvas.stroke_rounded_rect(snip_rect.x as f32, snip_rect.y as f32, snip_rect.w as f32, snip_rect.h as f32, rad, 1.0, if snip_hov { accent } else { border });
-                text.draw_text(
+                text.draw_text_ellipsized(
                     canvas,
                     &pkg.nix_snippet(),
                     snip_rect.x + (10.0 * s).round() as i32,

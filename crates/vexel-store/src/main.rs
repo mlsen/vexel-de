@@ -306,6 +306,10 @@ impl StoreApp {
             PendingConfirm::RemovePkg {
                 element_key, attr, ..
             } => {
+                self.busy_label = Some(vexel_i18n::tf("store.status.removing", &[("pkg", &attr)]));
+                self.busy_started = Some(Instant::now());
+                self.last_spinner_tick = Instant::now();
+                self.hovered = None;
                 self.worker.send(WorkerCmd::Remove { element_key, attr });
             }
             PendingConfirm::GarbageCollect => {
@@ -393,7 +397,13 @@ impl StoreApp {
                     let attr = pkg.attr.clone();
                     self.clear_status();
                     self.clear_logs();
+                    self.busy_label =
+                        Some(vexel_i18n::tf("store.status.installing", &[("pkg", &attr)]));
+                    self.busy_started = Some(Instant::now());
+                    self.last_spinner_tick = Instant::now();
+                    self.hovered = None;
                     self.worker.send(WorkerCmd::Install(attr));
+                    self.dirty = true;
                 }
             }
             StoreHit::RemovePkg => {
@@ -498,6 +508,9 @@ impl StoreApp {
             match ev {
                 WorkerEvent::InstalledLoaded(list) => {
                     self.installed_profile = list;
+                    self.sys_info.profile_pkg_count = self.installed_profile.len();
+                    self.sys_bins = detect_system_binaries();
+                    self.hovered = None;
                     self.rebuild_visible_packages();
                 }
                 WorkerEvent::SystemInfoLoaded(info) => {
@@ -1377,18 +1390,27 @@ fn main() {
         let timeout_ms = app.key_repeater.poll_timeout_ms(base_timeout);
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            let wake_fd = app.worker.wake_fd();
+            let mut pfds = [
+                libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_fd.unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds = if wake_fd.is_some() { 2 } else { 1 };
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
             if ret > 0 {
-                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     drop(guard);
                     break;
                 }
-                if (pfd.revents & libc::POLLIN) != 0 {
+                if (pfds[0].revents & libc::POLLIN) != 0 {
                     if guard.read().is_err() {
                         break;
                     }

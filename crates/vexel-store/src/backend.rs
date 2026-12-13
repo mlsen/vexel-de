@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -164,216 +165,308 @@ pub enum WorkerEvent {
 pub struct StoreWorker {
     cmd_tx: Sender<WorkerCmd>,
     evt_rx: Receiver<WorkerEvent>,
+    wake_rx: Option<UnixStream>,
+}
+
+fn wake_ui(wake_tx: &Option<UnixStream>) {
+    if let Some(mut s) = wake_tx.as_ref().and_then(|w| w.try_clone().ok()) {
+        let _ = s.write_all(b"!");
+    }
+}
+
+fn send_evt(evt_tx: &Sender<WorkerEvent>, wake_tx: &Option<UnixStream>, ev: WorkerEvent) {
+    let _ = evt_tx.send(ev);
+    wake_ui(wake_tx);
 }
 
 impl StoreWorker {
     pub fn spawn() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let (wake_rx, wake_tx) = match UnixStream::pair() {
+            Ok((r, w)) => {
+                let _ = r.set_nonblocking(true);
+                let _ = w.set_nonblocking(true);
+                (Some(r), Some(w))
+            }
+            Err(_) => (None, None),
+        };
 
         let _ = thread::Builder::new()
             .name("vexel-store-worker".into())
             .spawn(move || {
                 // Initial async load of installed profile packages + Nix system info
                 let installed = query_profile_list();
-                let _ = evt_tx.send(WorkerEvent::InstalledLoaded(installed.clone()));
+                send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(installed.clone()));
                 let sys = query_nix_system_info(installed.len());
-                let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(sys));
+                send_evt(&evt_tx, &wake_tx, WorkerEvent::SystemInfoLoaded(sys));
 
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         WorkerCmd::RefreshInstalled => {
                             let list = query_profile_list();
                             let count = list.len();
-                            let _ = evt_tx.send(WorkerEvent::InstalledLoaded(list));
-                            let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
-                                query_nix_system_info(count),
-                            ));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SystemInfoLoaded(query_nix_system_info(count)),
+                            );
                         }
                         WorkerCmd::RefreshSystemInfo => {
                             let list = query_profile_list();
-                            let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
-                                query_nix_system_info(list.len()),
-                            ));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SystemInfoLoaded(query_nix_system_info(list.len())),
+                            );
                         }
                         WorkerCmd::Search(query) => {
                             let trimmed = query.trim().to_string();
-                            let _ = evt_tx.send(WorkerEvent::TaskStarted(vexel_i18n::tf(
-                                "store.status.searching",
-                                &[("query", &trimmed)],
-                            )));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::TaskStarted(vexel_i18n::tf(
+                                    "store.status.searching",
+                                    &[("query", &trimmed)],
+                                )),
+                            );
                             match search_nixpkgs(&trimmed) {
                                 Ok(results) => {
-                                    let _ = evt_tx.send(WorkerEvent::SearchResults {
-                                        results,
-                                        used_fallback: false,
-                                    });
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: true,
-                                        message: String::new(),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::SearchResults {
+                                            results,
+                                            used_fallback: false,
+                                        },
+                                    );
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: true,
+                                            message: String::new(),
+                                        },
+                                    );
                                 }
                                 Err(err) => {
                                     let fallback = search_curated(&trimmed);
-                                    let _ = evt_tx.send(WorkerEvent::TaskLog(err));
-                                    let _ = evt_tx.send(WorkerEvent::SearchResults {
-                                        results: fallback,
-                                        used_fallback: true,
-                                    });
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: true,
-                                        message: vexel_i18n::t("store.status.search_fallback"),
-                                    });
+                                    send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskLog(err));
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::SearchResults {
+                                            results: fallback,
+                                            used_fallback: true,
+                                        },
+                                    );
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: true,
+                                            message: vexel_i18n::t("store.status.search_fallback"),
+                                        },
+                                    );
                                 }
                             }
                         }
                         WorkerCmd::Install(attr) => {
                             let label = vexel_i18n::tf("store.status.installing", &[("pkg", &attr)]);
-                            let _ = evt_tx.send(WorkerEvent::TaskStarted(label));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
                             let res = run_nix_profile_add(&attr, &evt_tx);
                             let list = query_profile_list();
                             let count = list.len();
-                            let _ = evt_tx.send(WorkerEvent::InstalledLoaded(list));
-                            let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
-                                query_nix_system_info(count),
-                            ));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
                             match res {
                                 Ok(()) => {
                                     notify_shell_apps_changed();
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: true,
-                                        message: vexel_i18n::tf(
-                                            "store.status.install_ok",
-                                            &[("pkg", &attr)],
-                                        ),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: true,
+                                            message: vexel_i18n::tf(
+                                                "store.status.install_ok",
+                                                &[("pkg", &attr)],
+                                            ),
+                                        },
+                                    );
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: false,
-                                        message: vexel_i18n::tf(
-                                            "store.status.action_err",
-                                            &[("error", &err)],
-                                        ),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: false,
+                                            message: vexel_i18n::tf(
+                                                "store.status.action_err",
+                                                &[("error", &err)],
+                                            ),
+                                        },
+                                    );
                                 }
                             }
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SystemInfoLoaded(query_nix_system_info(count)),
+                            );
                         }
                         WorkerCmd::Remove { element_key, attr } => {
                             let label = vexel_i18n::tf("store.status.removing", &[("pkg", &attr)]);
-                            let _ = evt_tx.send(WorkerEvent::TaskStarted(label));
-                            let res = run_nix_streaming(
-                                &["profile", "remove", &element_key],
-                                &evt_tx,
-                            );
-                            let list = query_profile_list();
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
+                            let (res, list) = run_nix_profile_remove(&element_key, &attr, &evt_tx);
                             let count = list.len();
-                            let _ = evt_tx.send(WorkerEvent::InstalledLoaded(list));
-                            let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
-                                query_nix_system_info(count),
-                            ));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
                             match res {
                                 Ok(()) => {
                                     notify_shell_apps_changed();
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: true,
-                                        message: vexel_i18n::tf(
-                                            "store.status.remove_ok",
-                                            &[("pkg", &attr)],
-                                        ),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: true,
+                                            message: vexel_i18n::tf(
+                                                "store.status.remove_ok",
+                                                &[("pkg", &attr)],
+                                            ),
+                                        },
+                                    );
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: false,
-                                        message: vexel_i18n::tf(
-                                            "store.status.action_err",
-                                            &[("error", &err)],
-                                        ),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: false,
+                                            message: vexel_i18n::tf(
+                                                "store.status.action_err",
+                                                &[("error", &err)],
+                                            ),
+                                        },
+                                    );
                                 }
                             }
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SystemInfoLoaded(query_nix_system_info(count)),
+                            );
                         }
                         WorkerCmd::RunOnce(attr) => {
                             let label = vexel_i18n::tf("store.status.running", &[("pkg", &attr)]);
-                            let _ = evt_tx.send(WorkerEvent::TaskStarted(label));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
                             let flake_ref = format!("nixpkgs#{attr}");
                             match spawn_nix_run(&flake_ref) {
                                 Ok(()) => {
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: true,
-                                        message: vexel_i18n::tf(
-                                            "store.status.run_started",
-                                            &[("pkg", &attr)],
-                                        ),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: true,
+                                            message: vexel_i18n::tf(
+                                                "store.status.run_started",
+                                                &[("pkg", &attr)],
+                                            ),
+                                        },
+                                    );
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: false,
-                                        message: vexel_i18n::tf(
-                                            "store.status.action_err",
-                                            &[("error", &err)],
-                                        ),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: false,
+                                            message: vexel_i18n::tf(
+                                                "store.status.action_err",
+                                                &[("error", &err)],
+                                            ),
+                                        },
+                                    );
                                 }
                             }
                         }
                         WorkerCmd::UpgradeAll => {
-                            let _ = evt_tx.send(WorkerEvent::TaskStarted(vexel_i18n::t(
-                                "store.status.upgrading",
-                            )));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::TaskStarted(vexel_i18n::t("store.status.upgrading")),
+                            );
                             let res = run_nix_profile_upgrade_all(&evt_tx);
                             let list = query_profile_list();
                             let count = list.len();
-                            let _ = evt_tx.send(WorkerEvent::InstalledLoaded(list));
-                            let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
-                                query_nix_system_info(count),
-                            ));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
                             match res {
                                 Ok(()) => {
                                     notify_shell_apps_changed();
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: true,
-                                        message: vexel_i18n::t("store.status.upgrade_ok"),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: true,
+                                            message: vexel_i18n::t("store.status.upgrade_ok"),
+                                        },
+                                    );
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: false,
-                                        message: vexel_i18n::tf(
-                                            "store.status.action_err",
-                                            &[("error", &err)],
-                                        ),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: false,
+                                            message: vexel_i18n::tf(
+                                                "store.status.action_err",
+                                                &[("error", &err)],
+                                            ),
+                                        },
+                                    );
                                 }
                             }
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SystemInfoLoaded(query_nix_system_info(count)),
+                            );
                         }
                         WorkerCmd::GarbageCollect => {
-                            let _ = evt_tx.send(WorkerEvent::TaskStarted(vexel_i18n::t(
-                                "store.status.gc_running",
-                            )));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::TaskStarted(vexel_i18n::t("store.status.gc_running")),
+                            );
                             let sys_before = query_nix_system_info(0);
                             let res = run_garbage_collect(&sys_before, &evt_tx);
                             let list = query_profile_list();
-                            let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
-                                query_nix_system_info(list.len()),
-                            ));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SystemInfoLoaded(query_nix_system_info(list.len())),
+                            );
                             match res {
                                 Ok(()) => {
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: true,
-                                        message: vexel_i18n::t("store.status.gc_ok"),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: true,
+                                            message: vexel_i18n::t("store.status.gc_ok"),
+                                        },
+                                    );
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: false,
-                                        message: vexel_i18n::tf(
-                                            "store.status.action_err",
-                                            &[("error", &err)],
-                                        ),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: false,
+                                            message: vexel_i18n::tf(
+                                                "store.status.action_err",
+                                                &[("error", &err)],
+                                            ),
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -383,13 +476,11 @@ impl StoreWorker {
                             } else {
                                 vexel_i18n::t("store.status.sys_updating_switch")
                             };
-                            let _ = evt_tx.send(WorkerEvent::TaskStarted(label));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
                             let sys_before = query_nix_system_info(0);
                             let res = run_nixos_system_update(&sys_before, boot_only, &evt_tx);
                             let list = query_profile_list();
-                            let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
-                                query_nix_system_info(list.len()),
-                            ));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list.clone()));
                             match res {
                                 Ok(()) => {
                                     notify_shell_apps_changed();
@@ -398,56 +489,92 @@ impl StoreWorker {
                                     } else {
                                         vexel_i18n::t("store.status.sys_update_switch_ok")
                                     };
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: true,
-                                        message: msg,
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: true,
+                                            message: msg,
+                                        },
+                                    );
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: false,
-                                        message: vexel_i18n::tf(
-                                            "store.status.action_err",
-                                            &[("error", &err)],
-                                        ),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: false,
+                                            message: vexel_i18n::tf(
+                                                "store.status.action_err",
+                                                &[("error", &err)],
+                                            ),
+                                        },
+                                    );
                                 }
                             }
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SystemInfoLoaded(query_nix_system_info(list.len())),
+                            );
                         }
                         WorkerCmd::SystemRollback => {
-                            let _ = evt_tx.send(WorkerEvent::TaskStarted(vexel_i18n::t(
-                                "store.status.sys_rolling_back",
-                            )));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::TaskStarted(vexel_i18n::t(
+                                    "store.status.sys_rolling_back",
+                                )),
+                            );
                             let sys_before = query_nix_system_info(0);
                             let res = run_nixos_system_rollback(&sys_before, &evt_tx);
                             let list = query_profile_list();
-                            let _ = evt_tx.send(WorkerEvent::SystemInfoLoaded(
-                                query_nix_system_info(list.len()),
-                            ));
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list.clone()));
                             match res {
                                 Ok(()) => {
                                     notify_shell_apps_changed();
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: true,
-                                        message: vexel_i18n::t("store.status.sys_rollback_ok"),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: true,
+                                            message: vexel_i18n::t("store.status.sys_rollback_ok"),
+                                        },
+                                    );
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::TaskFinished {
-                                        ok: false,
-                                        message: vexel_i18n::tf(
-                                            "store.status.action_err",
-                                            &[("error", &err)],
-                                        ),
-                                    });
+                                    send_evt(
+                                        &evt_tx,
+                                        &wake_tx,
+                                        WorkerEvent::TaskFinished {
+                                            ok: false,
+                                            message: vexel_i18n::tf(
+                                                "store.status.action_err",
+                                                &[("error", &err)],
+                                            ),
+                                        },
+                                    );
                                 }
                             }
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SystemInfoLoaded(query_nix_system_info(list.len())),
+                            );
                         }
                     }
                 }
             });
 
-        Self { cmd_tx, evt_rx }
+        Self {
+            cmd_tx,
+            evt_rx,
+            wake_rx,
+        }
+    }
+
+    pub fn wake_fd(&self) -> Option<RawFd> {
+        self.wake_rx.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     pub fn send(&self, cmd: WorkerCmd) {
@@ -455,6 +582,10 @@ impl StoreWorker {
     }
 
     pub fn drain_events(&self) -> Vec<WorkerEvent> {
+        if let Some(mut s) = self.wake_rx.as_ref().and_then(|r| r.try_clone().ok()) {
+            let mut buf = [0u8; 64];
+            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+        }
         let mut out = Vec::new();
         while let Ok(ev) = self.evt_rx.try_recv() {
             out.push(ev);
@@ -929,6 +1060,34 @@ fn run_nix_profile_add(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), S
         }
         Err(err) => Err(err),
     }
+}
+
+/// Removes a package from the user's Nix profile and verifies against a fresh
+/// `nix profile list --json`. If Nix exited 0 without removing the element (e.g. legacy
+/// index/selector mismatch warning), retries with the freshly resolved key or attr.
+fn run_nix_profile_remove(
+    element_key: &str,
+    attr: &str,
+    evt_tx: &Sender<WorkerEvent>,
+) -> (Result<(), String>, Vec<InstalledProfilePkg>) {
+    let mut res = run_nix_streaming(&["profile", "remove", element_key], evt_tx);
+    let mut list = query_profile_list();
+    let still_present = list.iter().find(|p| {
+        p.element_key.eq_ignore_ascii_case(element_key)
+            || p.attr.eq_ignore_ascii_case(attr)
+    });
+    if let Some(rem) = still_present.cloned() {
+        let fallback_key = if !rem.element_key.eq_ignore_ascii_case(element_key) {
+            rem.element_key.as_str()
+        } else {
+            attr
+        };
+        if !fallback_key.is_empty() && fallback_key != element_key {
+            res = run_nix_streaming(&["profile", "remove", fallback_key], evt_tx);
+            list = query_profile_list();
+        }
+    }
+    (res, list)
 }
 
 fn run_nix_profile_upgrade_all(evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
@@ -1638,6 +1797,9 @@ pub fn apply_install_state(
     let mut by_attr: HashMap<String, String> = HashMap::new();
     for p in installed {
         by_attr.insert(p.attr.to_ascii_lowercase(), p.element_key.clone());
+        by_attr
+            .entry(p.element_key.to_ascii_lowercase())
+            .or_insert_with(|| p.element_key.clone());
     }
     for e in entries {
         let key = e.attr.to_ascii_lowercase();
@@ -1810,6 +1972,11 @@ mod tests {
         apply_install_state(&mut list, &installed, &HashSet::new());
         assert!(list[0].is_installed());
         assert_eq!(list[0].profile_element.as_deref(), Some("firefox"));
+
+        // Removing from installed profile immediately clears profile_element
+        apply_install_state(&mut list, &[], &HashSet::new());
+        assert!(!list[0].is_installed());
+        assert!(list[0].profile_element.is_none());
     }
 
     #[test]
