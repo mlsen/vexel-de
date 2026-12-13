@@ -2,6 +2,8 @@ mod backend;
 mod pages_audio;
 mod pages_bt;
 mod pages_net;
+mod pages_power;
+mod pages_time;
 mod ui;
 
 use std::io::{BufRead, BufReader, Write};
@@ -53,11 +55,14 @@ use crate::backend::{
     ipc_list_outputs, ipc_reload, ipc_set_locale, ipc_set_output_config, ipc_set_output_scale,
     ipc_set_scale, ipc_set_theme, ipc_spawn, load_active_config, read_host_info,
     settings_socket_path, try_forward_to_running_instance, AudioNetStatus, AudioWorker,
-    BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, SysControlWorker, ThemeChoice,
+    BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, PowerEvent, PowerWorker,
+    SysControlWorker, ThemeChoice, TimeEvent, TimeWorker,
 };
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_net::{NetPageState, NetTextField};
+use crate::pages_power::PowerPageState;
+use crate::pages_time::{TimePageState, TimeTextField};
 use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState, SIDEBAR_W};
 
 const BTN_LEFT: u32 = 0x110;
@@ -122,6 +127,10 @@ struct SettingsApp {
     bt_worker: BluetoothWorker,
     audio_state: AudioPageState,
     audio_worker: AudioWorker,
+    power_state: PowerPageState,
+    power_worker: PowerWorker,
+    time_state: TimePageState,
+    time_worker: TimeWorker,
 
     // Discovered installed fonts & pagination (loaded lazily on Fonts/Terminal pages)
     fonts_loaded: bool,
@@ -257,6 +266,7 @@ impl SettingsApp {
         self.page = p;
         self.page_scroll = 0.0;
         self.net_state.focused_field = None;
+        self.time_state.focused_field = None;
         if matches!(p, SettingsPage::Fonts | SettingsPage::Terminal) {
             self.ensure_fonts_loaded();
         } else if p == SettingsPage::Displays {
@@ -271,6 +281,12 @@ impl SettingsApp {
         } else if p == SettingsPage::Bluetooth {
             self.bt_state.loading = true;
             self.bt_worker.refresh();
+        } else if p == SettingsPage::Power {
+            self.power_state.loading = true;
+            self.power_worker.refresh();
+        } else if p == SettingsPage::DateTime {
+            self.time_state.loading = true;
+            self.time_worker.refresh(true);
         }
         self.dirty = true;
     }
@@ -292,6 +308,9 @@ impl SettingsApp {
         }
         if !matches!(hit, SettingsHit::NetFocusField(_)) {
             self.net_state.focused_field = None;
+        }
+        if !matches!(hit, SettingsHit::TimeFocusField(_)) {
+            self.time_state.focused_field = None;
         }
         self.search_input.focused = false;
 
@@ -961,6 +980,56 @@ impl SettingsApp {
                 self.bt_worker.remove(mac);
                 self.dirty = true;
             }
+            SettingsHit::PowerRefresh => {
+                self.power_state.loading = true;
+                self.power_worker.refresh();
+                self.dirty = true;
+            }
+            SettingsHit::PowerSetProfile(prof) => {
+                self.power_state.snapshot.active_profile = Some(prof);
+                self.power_worker.set_profile(prof);
+                self.dirty = true;
+            }
+            SettingsHit::PowerSetChargeLimit(bat, pct) => {
+                self.power_state.loading = true;
+                self.power_worker.set_charge_limit(bat, pct);
+                self.dirty = true;
+            }
+            SettingsHit::PowerSuspendNow => {
+                self.power_worker.suspend_now();
+            }
+            SettingsHit::SetIdleSuspend(secs) => {
+                self.config.idle_suspend_secs = if secs > 0 { Some(secs) } else { None };
+                self.save_and_apply();
+            }
+            SettingsHit::TimeRefresh => {
+                self.time_state.loading = true;
+                self.time_worker.refresh(false);
+                self.dirty = true;
+            }
+            SettingsHit::TimeToggleNtp => {
+                let next = !self.time_state.snapshot.ntp_enabled;
+                self.time_state.loading = true;
+                self.time_worker.set_ntp(next);
+                self.dirty = true;
+            }
+            SettingsHit::TimeSetTimezone(tz) => {
+                self.time_state.loading = true;
+                self.time_worker.set_timezone(tz);
+                self.dirty = true;
+            }
+            SettingsHit::TimeFocusField(field) => {
+                self.time_state.focused_field = Some(field);
+                self.dirty = true;
+            }
+            SettingsHit::TimeSetManual => {
+                let val = self.time_state.manual_input.trim().to_string();
+                if !val.is_empty() {
+                    self.time_state.loading = true;
+                    self.time_worker.set_manual_time(val);
+                    self.dirty = true;
+                }
+            }
             SettingsHit::RefreshAudioNet => {
                 self.sys_worker.refresh();
                 self.set_status(vexel_i18n::t("settings.status.audio_net_refreshed"));
@@ -1254,6 +1323,8 @@ impl SettingsApp {
             net: &self.net_state,
             bt: &self.bt_state,
             audio: &self.audio_state,
+            power: &self.power_state,
+            time: &self.time_state,
             ui_fonts: &self.ui_fonts,
             mono_fonts: &self.mono_fonts,
             ui_font_page: self.ui_font_page,
@@ -1664,6 +1735,47 @@ impl KeyboardHandler for SettingsApp {
                         };
                         for ch in utf8.chars() {
                             if !ch.is_control() && target.len() < 128 {
+                                target.push(ch);
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2c. Inline Date/Time text input (Manual time / Timezone filter)
+        if let Some(field) = self.time_state.focused_field {
+            match sym {
+                Keysym::Escape => {
+                    self.time_state.focused_field = None;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    if field == TimeTextField::ManualTime {
+                        self.handle_click(SettingsHit::TimeSetManual, 0.0);
+                    } else {
+                        self.time_state.focused_field = None;
+                        self.dirty = true;
+                    }
+                }
+                Keysym::BackSpace => {
+                    let target = match field {
+                        TimeTextField::ManualTime => &mut self.time_state.manual_input,
+                        TimeTextField::TzFilter => &mut self.time_state.tz_filter,
+                    };
+                    target.pop();
+                    self.dirty = true;
+                }
+                _ => {
+                    if let Some(ref utf8) = event.utf8 {
+                        let target = match field {
+                            TimeTextField::ManualTime => &mut self.time_state.manual_input,
+                            TimeTextField::TzFilter => &mut self.time_state.tz_filter,
+                        };
+                        for ch in utf8.chars() {
+                            if !ch.is_control() && target.len() < 64 {
                                 target.push(ch);
                                 self.dirty = true;
                             }
@@ -2138,6 +2250,10 @@ fn main() {
         bt_worker: BluetoothWorker::spawn(),
         audio_state: AudioPageState::default(),
         audio_worker: AudioWorker::spawn(),
+        power_state: PowerPageState::default(),
+        power_worker: PowerWorker::spawn(),
+        time_state: TimePageState::default(),
+        time_worker: TimeWorker::spawn(),
 
         fonts_loaded: needs_fonts_now,
         ui_fonts,
@@ -2190,6 +2306,12 @@ fn main() {
     } else if app.page == SettingsPage::Audio {
         app.audio_state.loading = true;
         app.audio_worker.refresh();
+    } else if app.page == SettingsPage::Power {
+        app.power_state.loading = true;
+        app.power_worker.refresh();
+    } else if app.page == SettingsPage::DateTime {
+        app.time_state.loading = true;
+        app.time_worker.refresh(true);
     }
 
     info!("vexel-settings started (page={:?})", app.page);
@@ -2324,6 +2446,41 @@ fn main() {
             app.audio_state.snapshot = snap;
             app.audio_state.loading = false;
             app.dirty = true;
+        }
+        while let Some(ev) = app.power_worker.poll_event() {
+            match ev {
+                PowerEvent::Snapshot(snap, msg) => {
+                    app.power_state.snapshot = snap;
+                    app.power_state.loading = false;
+                    if let Some(m) = msg {
+                        app.set_status(m);
+                    }
+                    app.dirty = true;
+                }
+                PowerEvent::Error(err) => {
+                    app.power_state.loading = false;
+                    app.set_status(err);
+                }
+            }
+        }
+        while let Some(ev) = app.time_worker.poll_event() {
+            match ev {
+                TimeEvent::Snapshot(snap, msg) => {
+                    if app.time_state.manual_input.is_empty() && snap.local_time_str.len() >= 16 {
+                        app.time_state.manual_input = snap.local_time_str[..16].to_string();
+                    }
+                    app.time_state.snapshot = snap;
+                    app.time_state.loading = false;
+                    if let Some(m) = msg {
+                        app.set_status(m);
+                    }
+                    app.dirty = true;
+                }
+                TimeEvent::Error(err) => {
+                    app.time_state.loading = false;
+                    app.set_status(err);
+                }
+            }
         }
 
         if app.last_poll.elapsed() >= Duration::from_millis(5000) {

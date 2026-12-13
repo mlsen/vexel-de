@@ -466,6 +466,8 @@ pub struct VexelConfig {
     pub wallpaper: Option<String>,
     #[serde(default)]
     pub idle_lock_secs: Option<u64>,
+    #[serde(default)]
+    pub idle_suspend_secs: Option<u64>,
     #[serde(default = "default_desktop_count")]
     pub desktops: u8,
     #[serde(default)]
@@ -506,6 +508,7 @@ impl Default for VexelConfig {
             autostart: Vec::new(),
             wallpaper: None,
             idle_lock_secs: None,
+            idle_suspend_secs: None,
             desktops: default_desktop_count(),
             focus_follows_mouse: false,
             window_rules: Vec::new(),
@@ -862,6 +865,11 @@ impl VexelConfig {
                 if let Some(lock_node) = children.get("lock-seconds") {
                     if let Some(secs) = lock_node.entries().first().and_then(|e| e.value().as_i64()) {
                         cfg.idle_lock_secs = if secs > 0 { Some(secs as u64) } else { None };
+                    }
+                }
+                if let Some(susp_node) = children.get("suspend-seconds") {
+                    if let Some(secs) = susp_node.entries().first().and_then(|e| e.value().as_i64()) {
+                        cfg.idle_suspend_secs = if secs > 0 { Some(secs as u64) } else { None };
                     }
                 }
             }
@@ -1400,9 +1408,16 @@ impl VexelConfig {
             out.push_str("}\n\n");
         }
 
-        if let Some(secs) = self.idle_lock_secs.filter(|&s| s > 0) {
+        if self.idle_lock_secs.filter(|&s| s > 0).is_some()
+            || self.idle_suspend_secs.filter(|&s| s > 0).is_some()
+        {
             out.push_str("idle {\n");
-            out.push_str(&format!("    lock-seconds {secs}\n"));
+            if let Some(secs) = self.idle_lock_secs.filter(|&s| s > 0) {
+                out.push_str(&format!("    lock-seconds {secs}\n"));
+            }
+            if let Some(secs) = self.idle_suspend_secs.filter(|&s| s > 0) {
+                out.push_str(&format!("    suspend-seconds {secs}\n"));
+            }
             out.push_str("}\n\n");
         }
 

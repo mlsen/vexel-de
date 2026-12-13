@@ -4,13 +4,14 @@ use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 use crate::taskbar::HitRect;
 
 pub const CAL_WIDTH: u32 = 364;
-pub const CAL_HEIGHT: u32 = 382;
+pub const CAL_HEIGHT: u32 = 418;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalendarHit {
     PrevMonth,
     NextMonth,
     Today,
+    OpenDateTimeSettings,
     Close,
 }
 
@@ -549,6 +550,68 @@ impl CalendarState {
                 );
             }
         }
+
+        // Footer link button: Date & Time Settings
+        let foot_h = (30.0 * s).round() as i32;
+        let foot_y = h - pad - foot_h;
+        let foot_rect = HitRect {
+            x: pad,
+            y: foot_y,
+            w: w - pad * 2,
+            h: foot_h,
+        };
+        let foot_hov = self.hovered == Some(CalendarHit::OpenDateTimeSettings);
+        canvas.fill_rounded_rect(
+            foot_rect.x as f32,
+            foot_rect.y as f32,
+            foot_rect.w as f32,
+            foot_rect.h as f32,
+            btn_r,
+            if foot_hov { accent.with_alpha(52) } else { card },
+        );
+        canvas.stroke_rounded_rect(
+            foot_rect.x as f32,
+            foot_rect.y as f32,
+            foot_rect.w as f32,
+            foot_rect.h as f32,
+            btn_r,
+            (1.0 * s).max(1.0),
+            if foot_hov { accent } else { border },
+        );
+        let foot_lbl = vexel_i18n::t("shell.calendar.open_time_settings");
+        text.draw_text(
+            canvas,
+            &foot_lbl,
+            foot_rect.x + (10.0 * s).round() as i32,
+            foot_rect.y,
+            foot_rect.w - (28.0 * s).round() as i32,
+            foot_rect.h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: (11.5 * s).clamp(9.5, 28.0),
+                bold: true,
+                color: if foot_hov { text_pri } else { text_sec },
+                align: TextAlign::Left,
+            },
+        );
+        text.draw_text(
+            canvas,
+            "↗",
+            foot_rect.x + foot_rect.w - (24.0 * s).round() as i32,
+            foot_rect.y,
+            (18.0 * s).round() as i32,
+            foot_rect.h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: (12.0 * s).clamp(10.0, 28.0),
+                bold: true,
+                color: if foot_hov { accent } else { text_sec },
+                align: TextAlign::Center,
+            },
+        );
+        self.hit_zones.push((foot_rect, CalendarHit::OpenDateTimeSettings));
     }
 }
 

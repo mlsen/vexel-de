@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use vexel_protocol::sys::power::PowerProfile;
 use vexel_protocol::{
     Appearance, BindAction, ColorSchemePreference, CursorStyle, KeyboardLayoutVisibility,
     OutputInfo, OutputTransform, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowRule,
@@ -14,6 +15,8 @@ use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_net::{NetPageState, NetTextField};
+use crate::pages_power::PowerPageState;
+use crate::pages_time::{TimePageState, TimeTextField};
 
 pub const SIDEBAR_W: f32 = 204.0;
 pub const FOOTER_H: f32 = 44.0;
@@ -30,6 +33,8 @@ pub enum SettingsPage {
     Network,
     Bluetooth,
     Audio,
+    Power,
+    DateTime,
     System,
 }
 
@@ -45,9 +50,9 @@ impl SettingsPage {
             "network" | "wifi" | "vpn" | "net" | "ethernet" => Self::Network,
             "bluetooth" | "bt" => Self::Bluetooth,
             "audio" | "sound" | "volume" => Self::Audio,
-            "system" | "about" | "language" | "locale" | "region" | "power" | "battery" => {
-                Self::System
-            }
+            "power" | "battery" | "energy" | "idle" => Self::Power,
+            "time" | "date" | "datetime" | "clock" | "timezone" | "ntp" => Self::DateTime,
+            "system" | "about" | "language" | "locale" | "region" => Self::System,
             _ => Self::Appearance,
         }
     }
@@ -207,6 +212,17 @@ pub enum SettingsHit {
     BtPair(String),
     BtTrust(String, bool),
     BtRemove(String),
+    // Power & Date/Time
+    PowerRefresh,
+    PowerSetProfile(PowerProfile),
+    PowerSetChargeLimit(String, u8),
+    PowerSuspendNow,
+    SetIdleSuspend(u64),
+    TimeRefresh,
+    TimeToggleNtp,
+    TimeSetTimezone(String),
+    TimeFocusField(TimeTextField),
+    TimeSetManual,
     // System & Language
     SetLocale(String),
     SetIdleLock(u64), // 0 = off, else seconds
@@ -241,6 +257,8 @@ pub struct UiState<'a> {
     pub net: &'a NetPageState,
     pub bt: &'a BtPageState,
     pub audio: &'a AudioPageState,
+    pub power: &'a PowerPageState,
+    pub time: &'a TimePageState,
     // Installed system fonts & paging
     pub ui_fonts: &'a [String],
     pub mono_fonts: &'a [String],
@@ -472,6 +490,14 @@ impl SettingsRenderer {
                 canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
                 c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn,
             ),
+            SettingsPage::Power => self.render_power(
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn,
+            ),
+            SettingsPage::DateTime => self.render_datetime(
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok,
+            ),
             SettingsPage::System => self.render_system(
                 canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
                 c_text, c_text_sec, c_muted, c_ok, c_err,
@@ -562,17 +588,19 @@ impl SettingsRenderer {
             None,
         ));
 
-        let nav_items: [(SettingsPage, &str, String, &str); 11] = [
+        let nav_items: [(SettingsPage, &str, String, &str); 13] = [
             (SettingsPage::Appearance, "TH", vexel_i18n::t("settings.nav_appearance"), "theme wallpaper scale color dark light design"),
             (SettingsPage::Fonts, "FN", vexel_i18n::t("settings.nav_fonts"), "font typography sans mono schrift"),
             (SettingsPage::Terminal, "TM", vexel_i18n::t("settings.nav_terminal"), "terminal shell cursor opacity padding"),
-            (SettingsPage::Displays, "DP", vexel_i18n::t("settings.nav_displays"), "display monitor screen vrr night light scale"),
+            (SettingsPage::Displays, "DP", vexel_i18n::t("settings.nav_displays"), "display monitor screen vrr night light scale resolution rotation"),
             (SettingsPage::Input, "IN", vexel_i18n::t("settings.nav_input"), "keyboard mouse touchpad layout repeat accel"),
             (SettingsPage::Desktop, "WM", vexel_i18n::t("settings.nav_desktop"), "desktop taskbar panel workspaces window rules focus mouse telemetry"),
             (SettingsPage::Keybinds, "KB", vexel_i18n::t("settings.nav_keybinds"), "keybinds shortcuts hotkeys bindings tasten"),
             (SettingsPage::Network, "NW", vexel_i18n::t("settings.nav_network"), "network wifi wlan vpn ethernet ip dns hotspot"),
             (SettingsPage::Bluetooth, "BT", vexel_i18n::t("settings.nav_bluetooth"), "bluetooth headphones mouse keyboard pair device"),
             (SettingsPage::Audio, "AU", vexel_i18n::t("settings.nav_audio"), "audio volume mute sound speaker mic pipewire"),
+            (SettingsPage::Power, "PW", vexel_i18n::t("settings.nav_power"), "power battery energie akku suspend lock profile"),
+            (SettingsPage::DateTime, "DT", vexel_i18n::t("settings.nav_time"), "date time clock uhrzeit datum zeitzone timezone ntp"),
             (SettingsPage::System, "SY", vexel_i18n::t("settings.nav_system"), "system language locale lock reload defaults sprache"),
         ];
 

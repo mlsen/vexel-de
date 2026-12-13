@@ -1,6 +1,7 @@
 use vexel_protocol::sys::audio::AudioSnapshot;
 use vexel_protocol::sys::bluetooth::BluetoothSnapshot;
 use vexel_protocol::sys::network::NetworkSnapshot;
+use vexel_protocol::sys::power::PowerProfile;
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{scale_logical_u32, ui_layout_scale, Canvas, Color, TextAlign, TextEngine, TextStyle};
 
@@ -30,8 +31,11 @@ pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
     if sys.media.is_some() {
         h += scale_logical_u32(60);
     }
+    if sys.power_profile.is_some() {
+        h += scale_logical_u32(46);
+    }
     // Keep Quick Settings comfortably inside a 1080p@150% (720px logical) screen above taskbar!
-    h.min(648)
+    h.min(668)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +56,7 @@ pub enum QuickSettingsHit {
     VolumeSlider,
     BrightnessSlider,
     SetScale(u32), // scale * 100 (e.g. 125 -> 1.25)
+    SetPowerProfile(PowerProfile),
     ClearNotifications,
     DismissNotification(u32),
     // Network sub-view
@@ -1047,6 +1052,58 @@ impl QuickSettingsState {
             }
 
             y += media_h + (10.0 * s).round() as i32;
+        }
+
+        // 3d. Optional Power Profile Strip (Power Saver / Balanced / Performance)
+        if let Some(cur_prof) = sys.power_profile {
+            let pp_lbl = vexel_i18n::t("shell.quick_settings.power_profile");
+            text.draw_text(
+                canvas, &pp_lbl, pad, y, inner_w - (80.0 * s).round() as i32, vol_lbl_h,
+                TextStyle { font_family: Some(&ui_font), monospace: false, size: small_sz, bold: true, color: text_sec, align: TextAlign::Left },
+            );
+            let p_link_rect = HitRect {
+                x: pad + inner_w - (78.0 * s).round() as i32,
+                y: y - (1.0 * s).round() as i32,
+                w: (78.0 * s).round() as i32,
+                h: vol_lbl_h + (2.0 * s).round() as i32,
+            };
+            let p_link_hit = QuickSettingsHit::OpenSettingsPage("power");
+            text.draw_text(
+                canvas,
+                &vexel_i18n::t("shell.quick_settings.power_more"),
+                p_link_rect.x, p_link_rect.y, p_link_rect.w, p_link_rect.h,
+                TextStyle { font_family: Some(&ui_font), monospace: false, size: small_sz, bold: false, color: accent, align: TextAlign::Right },
+            );
+            self.hit_zones.push((p_link_rect, p_link_hit));
+            y += vol_lbl_h + (4.0 * s).round() as i32;
+
+            let profs = [
+                (PowerProfile::PowerSaver, vexel_i18n::t("shell.quick_settings.pp_saver")),
+                (PowerProfile::Balanced, vexel_i18n::t("shell.quick_settings.pp_balanced")),
+                (PowerProfile::Performance, vexel_i18n::t("shell.quick_settings.pp_perf")),
+            ];
+            let pgap = (5.0 * s).round() as i32;
+            let pw = (inner_w - pgap * 2) / 3;
+            let ph = (24.0 * s).round() as i32;
+            for (i, (prof, lbl)) in profs.into_iter().enumerate() {
+                let rect = HitRect { x: pad + (i as i32) * (pw + pgap), y, w: pw, h: ph };
+                let hit = QuickSettingsHit::SetPowerProfile(prof);
+                let active = cur_prof == prof;
+                let hov = self.hovered.as_ref() == Some(&hit);
+                canvas.fill_rounded_rect(
+                    rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r,
+                    if active { accent } else if hov { hover_bg } else { card },
+                );
+                if !active {
+                    canvas.stroke_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r, (1.0 * s).max(1.0), border);
+                }
+                text.draw_text(
+                    canvas, &lbl, rect.x, rect.y, rect.w, rect.h,
+                    TextStyle { font_family: Some(&ui_font), monospace: false, size: (small_sz * 0.94).max(9.0), bold: active, color: if active { accent_txt } else { text_pri }, align: TextAlign::Center },
+                );
+                self.hit_zones.push((rect, hit));
+            }
+            y += ph + (10.0 * s).round() as i32;
         }
 
         // 4. Live UI Scale Pills

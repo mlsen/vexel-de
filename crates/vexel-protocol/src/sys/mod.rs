@@ -1,6 +1,8 @@
 pub mod audio;
 pub mod bluetooth;
+pub mod datetime;
 pub mod network;
+pub mod power;
 
 use std::io::Read;
 use std::process::{Command, Output, Stdio};

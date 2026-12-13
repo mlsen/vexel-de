@@ -11,7 +11,9 @@ use std::time::Duration;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::sys::audio::{self, AudioSnapshot};
 use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
+use vexel_protocol::sys::datetime::{self, DateTimeSnapshot};
 use vexel_protocol::sys::network::{self, NetworkSnapshot};
+use vexel_protocol::sys::power::{self, PowerProfile, PowerSnapshot};
 use vexel_protocol::{
     IpcMethod, IpcRequest, IpcResponse, OutputInfo, OutputTransform, SystemStats, Theme,
     VexelConfig, WindowInfo,
@@ -878,6 +880,160 @@ impl AudioWorker {
             latest = Some(s);
         }
         latest
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PowerEvent {
+    Snapshot(PowerSnapshot, Option<String>),
+    Error(String),
+}
+
+enum PowerCmd {
+    Refresh,
+    SetProfile(PowerProfile),
+    SetChargeLimit(String, u8),
+    SuspendNow,
+}
+
+pub struct PowerWorker {
+    tx: Sender<PowerCmd>,
+    rx: Receiver<PowerEvent>,
+}
+
+impl PowerWorker {
+    pub fn spawn() -> Self {
+        let (tx, cmd_rx) = mpsc::channel::<PowerCmd>();
+        let (ev_tx, rx) = mpsc::channel::<PowerEvent>();
+        let _ = thread::Builder::new()
+            .name("vexel-settings-power".into())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        PowerCmd::Refresh => {
+                            let _ = ev_tx.send(PowerEvent::Snapshot(power::query_power_snapshot(), None));
+                        }
+                        PowerCmd::SetProfile(p) => match power::set_power_profile(p) {
+                            Ok(m) => {
+                                let _ = ev_tx.send(PowerEvent::Snapshot(power::query_power_snapshot(), Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(PowerEvent::Error(e));
+                            }
+                        },
+                        PowerCmd::SetChargeLimit(bat, pct) => match power::set_charge_limit(&bat, pct) {
+                            Ok(m) => {
+                                let _ = ev_tx.send(PowerEvent::Snapshot(power::query_power_snapshot(), Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(PowerEvent::Error(e));
+                            }
+                        },
+                        PowerCmd::SuspendNow => {
+                            if let Err(e) = power::suspend_system() {
+                                let _ = ev_tx.send(PowerEvent::Error(e));
+                            }
+                        }
+                    }
+                }
+            });
+        Self { tx, rx }
+    }
+
+    pub fn refresh(&self) {
+        let _ = self.tx.send(PowerCmd::Refresh);
+    }
+    pub fn set_profile(&self, p: PowerProfile) {
+        let _ = self.tx.send(PowerCmd::SetProfile(p));
+    }
+    pub fn set_charge_limit(&self, bat: String, pct: u8) {
+        let _ = self.tx.send(PowerCmd::SetChargeLimit(bat, pct));
+    }
+    pub fn suspend_now(&self) {
+        let _ = self.tx.send(PowerCmd::SuspendNow);
+    }
+    pub fn poll_event(&self) -> Option<PowerEvent> {
+        self.rx.try_recv().ok()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TimeEvent {
+    Snapshot(DateTimeSnapshot, Option<String>),
+    Error(String),
+}
+
+enum TimeCmd {
+    Refresh { include_zones: bool },
+    SetNtp(bool),
+    SetTimezone(String),
+    SetManualTime(String),
+}
+
+pub struct TimeWorker {
+    tx: Sender<TimeCmd>,
+    rx: Receiver<TimeEvent>,
+}
+
+impl TimeWorker {
+    pub fn spawn() -> Self {
+        let (tx, cmd_rx) = mpsc::channel::<TimeCmd>();
+        let (ev_tx, rx) = mpsc::channel::<TimeEvent>();
+        let _ = thread::Builder::new()
+            .name("vexel-settings-time".into())
+            .spawn(move || {
+                let mut cached_zones: Vec<String> = Vec::new();
+                while let Ok(cmd) = cmd_rx.recv() {
+                    let mut handle_res = |res: Result<String, String>| {
+                        match res {
+                            Ok(m) => {
+                                let mut snap = datetime::query_datetime_snapshot(cached_zones.is_empty());
+                                if snap.timezones.is_empty() {
+                                    snap.timezones = cached_zones.clone();
+                                } else {
+                                    cached_zones = snap.timezones.clone();
+                                }
+                                let _ = ev_tx.send(TimeEvent::Snapshot(snap, Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(TimeEvent::Error(e));
+                            }
+                        }
+                    };
+                    match cmd {
+                        TimeCmd::Refresh { include_zones } => {
+                            let need_z = include_zones && cached_zones.is_empty();
+                            let mut snap = datetime::query_datetime_snapshot(need_z);
+                            if snap.timezones.is_empty() {
+                                snap.timezones = cached_zones.clone();
+                            } else {
+                                cached_zones = snap.timezones.clone();
+                            }
+                            let _ = ev_tx.send(TimeEvent::Snapshot(snap, None));
+                        }
+                        TimeCmd::SetNtp(en) => handle_res(datetime::set_ntp(en)),
+                        TimeCmd::SetTimezone(tz) => handle_res(datetime::set_timezone(&tz)),
+                        TimeCmd::SetManualTime(dt) => handle_res(datetime::set_manual_time(&dt)),
+                    }
+                }
+            });
+        Self { tx, rx }
+    }
+
+    pub fn refresh(&self, include_zones: bool) {
+        let _ = self.tx.send(TimeCmd::Refresh { include_zones });
+    }
+    pub fn set_ntp(&self, enabled: bool) {
+        let _ = self.tx.send(TimeCmd::SetNtp(enabled));
+    }
+    pub fn set_timezone(&self, tz: String) {
+        let _ = self.tx.send(TimeCmd::SetTimezone(tz));
+    }
+    pub fn set_manual_time(&self, dt: String) {
+        let _ = self.tx.send(TimeCmd::SetManualTime(dt));
+    }
+    pub fn poll_event(&self) -> Option<TimeEvent> {
+        self.rx.try_recv().ok()
     }
 }
 

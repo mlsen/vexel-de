@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use vexel_protocol::sys::audio::{self, AudioSnapshot};
 use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
 use vexel_protocol::sys::network::{self, NetworkSnapshot};
+use vexel_protocol::sys::power::{self, PowerProfile};
 
 /// Runs a subprocess with `LC_ALL=C` and a strict timeout so a stalled `bluetoothd`/NM/PipeWire
 /// daemon can never hang `SystemWorker` (and localized `nmcli` output parses reliably).
@@ -102,6 +103,7 @@ pub struct SystemStatus {
     pub battery: Option<BatteryStatus>,
     pub bluetooth: BluetoothStatus,
     pub media: Option<MediaStatus>,
+    pub power_profile: Option<PowerProfile>,
 }
 
 impl Default for SystemStatus {
@@ -117,6 +119,7 @@ impl Default for SystemStatus {
             battery: None,
             bluetooth: BluetoothStatus::default(),
             media: None,
+            power_profile: None,
         }
     }
 }
@@ -153,6 +156,7 @@ enum SysCmd {
     RefreshAudio,
     SetDefaultSink(String),
     SetDefaultSource(String),
+    SetPowerProfile(PowerProfile),
 }
 
 /// Non-blocking background worker so `wpctl` / `pactl` / `nmcli` subprocesses NEVER stall
@@ -218,6 +222,7 @@ impl SystemWorker {
                     let mut want_audio_snap = false;
                     let mut set_sink: Option<String> = None;
                     let mut set_source: Option<String> = None;
+                    let mut set_power_prof: Option<PowerProfile> = None;
 
                     let mut handle = |c: SysCmd| match c {
                         SysCmd::Refresh => want_full_refresh = true,
@@ -249,6 +254,7 @@ impl SystemWorker {
                         SysCmd::RefreshAudio => want_audio_snap = true,
                         SysCmd::SetDefaultSink(name) => set_sink = Some(name),
                         SysCmd::SetDefaultSource(name) => set_source = Some(name),
+                        SysCmd::SetPowerProfile(p) => set_power_prof = Some(p),
                     };
 
                     if let Some(c) = first {
@@ -378,6 +384,10 @@ impl SystemWorker {
                     if want_audio_snap {
                         let _ = audio_tx.send(audio::query_audio_snapshot());
                     }
+                    if let Some(p) = set_power_prof {
+                        let _ = power::set_power_profile(p);
+                        want_full_refresh = true;
+                    }
 
                     if want_full_refresh {
                         idle_tick = idle_tick.wrapping_add(1);
@@ -499,6 +509,10 @@ impl SystemWorker {
         let _ = self.cmd_tx.send(SysCmd::SetDefaultSource(name));
     }
 
+    pub fn set_power_profile(&self, profile: PowerProfile) {
+        let _ = self.cmd_tx.send(SysCmd::SetPowerProfile(profile));
+    }
+
     pub fn poll_latest(&self) -> Option<SystemStatus> {
         let mut latest = None;
         while let Ok(st) = self.status_rx.try_recv() {
@@ -551,7 +565,16 @@ fn query_system_status_with_bt(bluetooth: BluetoothStatus) -> SystemStatus {
     st.battery = read_battery_status();
     st.bluetooth = bluetooth;
     st.media = read_mpris_media();
+    st.power_profile = read_power_profile();
     st
+}
+
+fn read_power_profile() -> Option<PowerProfile> {
+    let out = run_cmd_output_timeout("powerprofilesctl", &["get"], Duration::from_millis(450))?;
+    if !out.status.success() {
+        return None;
+    }
+    PowerProfile::from_str_opt(&String::from_utf8_lossy(&out.stdout))
 }
 
 fn parse_playerctl_metadata(raw: &str) -> Option<MediaStatus> {

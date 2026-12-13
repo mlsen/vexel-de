@@ -2925,6 +2925,10 @@ impl PointerHandler for ShellApp {
                                     cal.dirty = true;
                                 }
                             }
+                            Some(CalendarHit::OpenDateTimeSettings) => {
+                                self.close_calendar();
+                                ipc_client::spawn("vexel-settings --page time");
+                            }
                             Some(CalendarHit::Close) => self.close_calendar(),
                             None => {}
                         }
@@ -3337,6 +3341,13 @@ impl PointerHandler for ShellApp {
                                 ipc_client::set_scale((pct as f32) / 100.0);
                                 self.sync_theme_from_wm();
                                 self.sync_from_wm();
+                            }
+                            Some(QuickSettingsHit::SetPowerProfile(prof)) => {
+                                self.system_status.power_profile = Some(prof);
+                                self.sys_worker.set_power_profile(prof);
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
+                                }
                             }
                             Some(QuickSettingsHit::ClearNotifications) => {
                                 self.notifications.clear_all();
