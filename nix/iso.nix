@@ -125,7 +125,11 @@ in
   console.useXkbConfig = true;
 
   # Enable VEXEL DE via our NixOS module
-  programs.vexel.enable = true;
+  programs.vexel = {
+    enable = true;
+    enableUpdateChecks = false;
+  };
+  fonts.fontconfig.enable = lib.mkForce true;
 
   # Broad Bare-Metal & Laptop (ThinkPad T590 Intel + Desktop Radeon RX 6800 amdgpu) support
   boot.zfs.forceImportRoot = false;
@@ -202,10 +206,12 @@ in
   # Live user permissions for DRM, libinput, backlight, audio, NetworkManager & SSH key
   # Password "vexel" enables vexel-lock & vexel-polkit out of the box (TTY1 still autologins!)
   users.users.nixos = {
+    initialHashedPassword = lib.mkForce null;
     password = "vexel";
     extraGroups = [
       "wheel"
       "video"
+      "render"
       "input"
       "audio"
       "networkmanager"
@@ -263,6 +269,9 @@ in
         set RUNTIME_DIR /tmp
       end
       echo $fish_pid > "$RUNTIME_DIR/vexel-supervisor.pid"
+      function __vexel_cleanup_supervisor --on-signal TERM --on-signal HUP --on-event fish_exit
+        rm -f "$RUNTIME_DIR/vexel-supervisor.pid"
+      end
       while true
         rm -f "$RUNTIME_DIR/vexel-restart-wm" /tmp/vexel-restart-wm
         set -l WM_BIN vexel-wm
@@ -366,5 +375,5 @@ in
     usbutils
   ];
 
-  system.stateVersion = "25.05";
+  system.stateVersion = "26.11";
 }

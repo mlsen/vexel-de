@@ -52,14 +52,14 @@
   programs.bash.loginShellInit = ''
     if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
       echo "Starting VEXEL DE (DRM/KMS)..."
-      VEXEL_DRM_MODE=2560x1440 vexel-wm --scale 1.75 2>&1 | tee /tmp/vexel-wm.log
+      VEXEL_DRM_MODE=2560x1440 vexel-wm --scale 1.75 >/tmp/vexel-wm.log 2>&1
     fi
   '';
 
   programs.fish.loginShellInit = ''
     if test -z "$WAYLAND_DISPLAY"; and test (tty 2>/dev/null; or echo none) = "/dev/tty1"
       echo "Starting VEXEL DE (DRM/KMS)..."
-      env VEXEL_DRM_MODE=2560x1440 vexel-wm --scale 1.75 2>&1 | tee /tmp/vexel-wm.log
+      env VEXEL_DRM_MODE=2560x1440 vexel-wm --scale 1.75 >/tmp/vexel-wm.log 2>&1
     end
   '';
 
@@ -114,5 +114,5 @@
     WLR_NO_HARDWARE_CURSORS = "1";
   };
 
-  system.stateVersion = "25.05";
+  system.stateVersion = "26.11";
 }

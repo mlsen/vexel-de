@@ -11,7 +11,7 @@ let
       ''
         outputs {
         ${lib.concatStringsSep "\n" (
-          lib.mapAttrsToList (name: scale: ''    output "${name}" { scale ${toString scale}; }'') cfg.outputScales
+          lib.mapAttrsToList (name: scale: ''    output ${builtins.toJSON name} { scale ${toString scale}; }'') cfg.outputScales
         )}
         }
       '';
@@ -27,7 +27,7 @@ let
     if cfg.locale == "auto" then
       ""
     else
-      ''locale "${cfg.locale}"
+      ''locale ${builtins.toJSON cfg.locale}
 '';
 
   uiScaleBlock =
@@ -42,7 +42,7 @@ let
 
   generatedKdl = ''
     // Managed by VEXEL DE Home-Manager module
-    theme "${cfg.theme}"
+    theme ${builtins.toJSON cfg.theme}
     ${colorSchemeLine}${localeLine}${uiScaleBlock}${outputsBlock}
     ${cfg.extraConfig}
   '';

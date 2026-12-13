@@ -15,10 +15,10 @@ let
     exec ${pkgs.zenity}/bin/zenity --password --title="VEXEL SSH" --text="''${1:-Enter SSH passphrase:}"
   '';
 
-  # Fallback Starship Agnoster Powerline theme (Slate Carbon palette) used before
+  # Fallback Starship Agnoster Powerline theme (Catppuccin Frappé palette) used before
   # vexel-wm writes ~/.config/vexel/generated/starship.toml for the active theme.
   agnosterStarshipToml = ''
-    # VEXEL DE — Agnoster Powerline Prompt (Slate Carbon fallback)
+    # VEXEL DE — Agnoster Powerline Prompt (Catppuccin Frappé fallback)
     # Override anytime by creating ~/.config/starship.toml or setting STARSHIP_CONFIG.
     add_newline = false
     scan_timeout = 10
@@ -39,45 +39,45 @@ let
     [status]
     disabled = false
     symbol = "✘"
-    format = "[ $symbol](bold fg:#e55b69 bg:#282d3b)"
+    format = "[ $symbol](bold fg:#e78284 bg:#414559)"
 
     [username]
     show_always = true
-    style_user = "fg:#e8ecf4 bg:#282d3b"
-    style_root = "bold fg:#e5a043 bg:#282d3b"
+    style_user = "fg:#c6d0f5 bg:#414559"
+    style_root = "bold fg:#e5c890 bg:#414559"
     format = "[ $user]($style)"
 
     [hostname]
     ssh_only = false
-    style = "fg:#9aa3b5 bg:#282d3b"
+    style = "fg:#a5adce bg:#414559"
     format = "[@$hostname ]($style)"
 
     [directory]
-    style = "bold fg:#ffffff bg:#4c8bf5"
+    style = "bold fg:#232634 bg:#8caaee"
     read_only = "  "
-    read_only_style = "fg:#e5a043 bg:#4c8bf5"
+    read_only_style = "fg:#e5c890 bg:#8caaee"
     truncation_length = 3
     truncation_symbol = "…/"
-    format = "[](fg:prev_bg bg:#4c8bf5)[ $path ]($style)[$read_only]($read_only_style)"
+    format = "[](fg:prev_bg bg:#8caaee)[ $path ]($style)[$read_only]($read_only_style)"
 
     [git_branch]
     symbol = " "
-    style = "fg:#14171f bg:#3fcf8e"
-    format = "[](fg:prev_bg bg:#3fcf8e)[ $symbol$branch ]($style)"
+    style = "fg:#232634 bg:#a6d189"
+    format = "[](fg:prev_bg bg:#a6d189)[ $symbol$branch ]($style)"
 
     [git_status]
-    style = "bold fg:#14171f bg:#3fcf8e"
+    style = "bold fg:#232634 bg:#a6d189"
     format = "([$all_status$ahead_behind ]($style))"
 
     [nix_shell]
     symbol = "❄ "
-    style = "fg:#14171f bg:#5ca8f6"
-    format = "[](fg:prev_bg bg:#5ca8f6)[ $symbol$state ]($style)"
+    style = "fg:#232634 bg:#85c1dc"
+    format = "[](fg:prev_bg bg:#85c1dc)[ $symbol$state ]($style)"
 
     [cmd_duration]
     min_time = 2000
-    style = "fg:#14171f bg:#e5a043"
-    format = "[](fg:prev_bg bg:#e5a043)[ ⏱ $duration ]($style)"
+    style = "fg:#232634 bg:#e5c890"
+    format = "[](fg:prev_bg bg:#e5c890)[ ⏱ $duration ]($style)"
   '';
 in
 {
@@ -203,6 +203,11 @@ in
 
     programs.fish = lib.mkIf cfg.enableFishShell {
       enable = true;
+      loginShellInit = lib.mkIf (cfg.sshAgent == "gnome-keyring") (lib.mkAfter ''
+        if test -z "$SSH_AUTH_SOCK"; and test -n "$XDG_RUNTIME_DIR"
+          set -gx SSH_AUTH_SOCK "$XDG_RUNTIME_DIR/gcr/ssh"
+        end
+      '');
       interactiveShellInit = ''
         set -g fish_greeting
 
@@ -283,7 +288,8 @@ in
     # Periodic lightweight update checker (0 MiB idle RAM; respects updates {} in vexel.kdl)
     systemd.user.services.vexel-update-check = lib.mkIf cfg.enableUpdateChecks {
       description = "VEXEL DE background update notification check";
-      after = [ "graphical-session.target" "network-online.target" ];
+      after = [ "dbus.service" ];
+      unitConfig.ConditionPathExists = "/etc/nixos/flake.nix";
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${cfg.package}/bin/vexel-store --check-updates --notify";
@@ -337,9 +343,9 @@ in
     hardware.graphics.enable = true;
 
     security.polkit.enable = lib.mkIf cfg.enablePolkit true;
-    # NixOS 26.11 (polkit-128) defaults security.wrappers.pkexec.enable to false; enable the SUID
-    # wrapper so vexel-store / PolicyKit elevation works out of the box alongside vexel-polkit.
-    security.wrappers.pkexec.enable = lib.mkIf cfg.enablePolkit (lib.mkForce true);
+    # NixOS 26.11 (polkit-128) defaults security.wrappers.pkexec.enable to false; override that
+    # default while still allowing downstream NixOS configs to opt out explicitly.
+    security.wrappers.pkexec.enable = lib.mkIf cfg.enablePolkit (lib.mkOverride 900 true);
     security.pam.services.vexel-lock = lib.optionalAttrs (cfg.sshAgent == "gnome-keyring") {
       enableGnomeKeyring = true;
     };
@@ -347,7 +353,7 @@ in
     services.gnome.gnome-keyring.enable = lib.mkIf (cfg.sshAgent == "gnome-keyring") true;
     services.gnome.gcr-ssh-agent.enable = lib.mkIf (cfg.sshAgent == "gnome-keyring") true;
 
-    # Export GCR SSH agent socket in login shells (TTY1 / display managers) without clobbering
+    # Export GCR SSH agent socket in both POSIX and Fish login shells without clobbering
     # forwarded SSH_AUTH_SOCK connections (e.g. `ssh -A`).
     environment.extraInit = lib.mkIf (cfg.sshAgent == "gnome-keyring") ''
       if [ -z "$SSH_AUTH_SOCK" ] && [ -n "$XDG_RUNTIME_DIR" ]; then
@@ -363,6 +369,7 @@ in
     };
 
     fonts = {
+      fontconfig.enable = lib.mkDefault true;
       packages = with pkgs; [
         inter
         roboto
@@ -407,7 +414,7 @@ in
       NIXOS_OZONE_WL = "1";
       MOZ_ENABLE_WAYLAND = "1";
       QT_QPA_PLATFORM = "wayland;xcb";
-      XCURSOR_THEME = lib.mkDefault "Bibata-Modern-Classic";
+      XCURSOR_THEME = lib.mkDefault "catppuccin-mocha-mauve-cursors";
       XCURSOR_SIZE = lib.mkDefault "24";
     } // lib.optionalAttrs cfg.enableThemeSyncTools {
       QT_QPA_PLATFORMTHEME = lib.mkDefault "qt6ct";
