@@ -324,9 +324,11 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
         kw_parts.push(loc_kw.replace(';', " "));
     }
     for (k, v) in &localized_fields {
-        if k == "Name" || k == "Name[en]" || k.starts_with("Name[en_") || k.starts_with("Name[en-") {
-            push_unique_term(&mut alt_names, &name, v);
-        } else if k == "GenericName"
+        if k == "Name"
+            || k == "Name[en]"
+            || k.starts_with("Name[en_")
+            || k.starts_with("Name[en-")
+            || k == "GenericName"
             || k == "GenericName[en]"
             || k.starts_with("GenericName[en_")
             || k.starts_with("GenericName[en-")

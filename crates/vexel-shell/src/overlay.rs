@@ -54,6 +54,7 @@ pub struct OverlayState {
     pub hit_power: Vec<(HitRect, usize)>,
     pub hovered_right: Option<usize>,
     pub hovered_power: Option<usize>,
+    pub dragging_item: Option<usize>,
     pub render_scale: f32,
 }
 
@@ -89,6 +90,7 @@ impl OverlayState {
             hit_power: Vec::new(),
             hovered_right: None,
             hovered_power: None,
+            dragging_item: None,
             render_scale: 2.0,
         };
         st.rebuild_items(apps, windows);
@@ -1097,7 +1099,25 @@ impl OverlayState {
                 w: split_x - (12.0 * s) as i32 - sb_pad,
                 h: row_h,
             };
-            if idx == self.selected {
+            if self.dragging_item == Some(idx) {
+                canvas.fill_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    4.0 * s,
+                    accent.with_alpha(64),
+                );
+                canvas.stroke_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    4.0 * s,
+                    (1.5 * s).max(1.0),
+                    accent,
+                );
+            } else if idx == self.selected {
                 canvas.fill_rounded_rect(
                     rect.x as f32,
                     rect.y as f32,

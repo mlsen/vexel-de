@@ -67,7 +67,7 @@ use crate::quick_settings::{
     quick_settings_height, QuickSettingsHit, QuickSettingsState, QuickSettingsView, QS_WIDTH,
 };
 use crate::system::{NetKind, SystemStatus, SystemWorker};
-use crate::taskbar::{PinnedAppEntry, TaskbarHit, TaskbarState};
+use crate::taskbar::{PinnedAppEntry, TaskbarDragVisual, TaskbarHit, TaskbarState};
 use crate::time::local_clock_strings;
 use crate::tray::{TrayItem, TrayMenuEntry, TrayWorker};
 
@@ -92,6 +92,7 @@ struct OutputTaskbar {
 
 struct ActiveOverlay {
     layer: LayerSurface,
+    target_output: Option<wl_output::WlOutput>,
     pool: SlotPool,
     width: u32,
     height: u32,
@@ -102,6 +103,32 @@ struct ActiveOverlay {
     canvas: Option<Canvas>,
     state: OverlayState,
 }
+
+enum TaskbarDrag {
+    Task {
+        bar_idx: usize,
+        win_id: u64,
+        start_x: f64,
+        active: bool,
+    },
+    Pinned {
+        bar_idx: usize,
+        idx: usize,
+        start_x: f64,
+        active: bool,
+    },
+}
+
+struct StartMenuDrag {
+    item_idx: usize,
+    name: String,
+    exec: String,
+    start_pos: (f64, f64),
+    active: bool,
+    drop_target: Option<(usize, usize)>,
+}
+
+const DRAG_THRESHOLD_PX: f64 = 6.0;
 
 struct ActiveQuickSettings {
     layer: LayerSurface,
@@ -195,6 +222,9 @@ struct ShellApp {
     bars: Vec<OutputTaskbar>,
     theme: Theme,
     all_windows: Vec<WindowInfo>,
+    window_order: Vec<u64>,
+    taskbar_drag: Option<TaskbarDrag>,
+    start_menu_drag: Option<StartMenuDrag>,
     desktop_state: vexel_protocol::DesktopStateInfo,
     wm_pss_kib: u64,
     shell_pss_kib: u64,
@@ -651,6 +681,7 @@ impl ShellApp {
 
         self.overlay = Some(ActiveOverlay {
             layer,
+            target_output: target_output.cloned(),
             pool,
             width: w,
             height: h,
@@ -668,8 +699,35 @@ impl ShellApp {
         }
     }
 
+    fn clear_bar_drag_visuals(&mut self) {
+        for bar in &mut self.bars {
+            if bar.taskbar.drag_visual.is_some() {
+                bar.taskbar.drag_visual = None;
+                bar.dirty = true;
+            }
+        }
+    }
+
+    fn overlay_target_bar_index(&self) -> Option<usize> {
+        if let Some(ref ov) = self.overlay {
+            if let Some(ref out) = ov.target_output {
+                if let Some(idx) = self.bars.iter().position(|b| &b.wl_output == out) {
+                    return Some(idx);
+                }
+            }
+        }
+        if self.bars.is_empty() {
+            None
+        } else {
+            Some(0)
+        }
+    }
+
     fn close_overlay(&mut self) {
         self.key_repeater.clear();
+        if self.start_menu_drag.take().is_some() {
+            self.clear_bar_drag_visuals();
+        }
         if self.overlay.take().is_some() {
             for bar in &mut self.bars {
                 bar.taskbar.start_open = false;
@@ -1263,7 +1321,8 @@ impl ShellApp {
                 changed = true;
             }
         }
-        if let Some(windows) = ipc_client::list_windows() {
+        if let Some(mut windows) = ipc_client::list_windows() {
+            sync_window_order(&mut self.window_order, &mut windows);
             if windows != self.all_windows {
                 self.all_windows = windows;
                 changed = true;
@@ -2055,15 +2114,15 @@ impl ShellApp {
         }
     }
 
-    fn is_exec_pinned(&self, exec: &str) -> bool {
+    fn find_pinned_index(&self, exec: &str) -> Option<usize> {
         if exec.is_empty() {
-            return false;
+            return None;
         }
         let target_bin = exec.split_whitespace().next().unwrap_or(exec);
         let resolved_exec = find_app_for_id(&self.apps, exec)
             .map(|a| a.exec.clone())
             .unwrap_or_default();
-        self.pinned_execs.iter().any(|e| {
+        self.pinned_execs.iter().position(|e| {
             let e_bin = e.split_whitespace().next().unwrap_or(e);
             let e_resolved = find_app_for_id(&self.apps, e)
                 .map(|a| a.exec.clone())
@@ -2072,6 +2131,10 @@ impl ShellApp {
                 || e_bin.eq_ignore_ascii_case(target_bin)
                 || (!resolved_exec.is_empty() && e_resolved.eq_ignore_ascii_case(&resolved_exec))
         })
+    }
+
+    fn is_exec_pinned(&self, exec: &str) -> bool {
+        self.find_pinned_index(exec).is_some()
     }
 
     fn open_window_context_menu(
@@ -3538,7 +3601,43 @@ impl PointerHandler for ShellApp {
             if is_overlay {
                 match event.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        if let Some(ov) = &mut self.overlay {
+                        if let Some(mut drag) = self.start_menu_drag.take() {
+                            let dx = event.position.0 - drag.start_pos.0;
+                            let dy = event.position.1 - drag.start_pos.1;
+                            if !drag.active && (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_PX {
+                                drag.active = true;
+                                if let Some(ov) = &mut self.overlay {
+                                    ov.state.dragging_item = Some(drag.item_idx);
+                                    ov.dirty = true;
+                                }
+                            }
+                            if drag.active {
+                                let ov_h = self.overlay.as_ref().map(|o| o.height).unwrap_or(0);
+                                let bar_x = event.position.0 + 6.0;
+                                let bar_y = event.position.1 - (ov_h as f64 + 6.0);
+                                let mut next_target = None;
+                                if let Some(b_idx) = self.overlay_target_bar_index() {
+                                    let bar_h = self.bars[b_idx].height;
+                                    let insert_idx = self.bars[b_idx]
+                                        .taskbar
+                                        .hit_pinned_drop_zone(bar_x, bar_y, bar_h);
+                                    next_target = insert_idx.map(|ins| (b_idx, ins));
+                                    let next_vis = Some(TaskbarDragVisual::ExternalPin {
+                                        label: drag.name.clone(),
+                                        insert_idx,
+                                    });
+                                    for (i, bar) in self.bars.iter_mut().enumerate() {
+                                        let want = if i == b_idx { next_vis.clone() } else { None };
+                                        if bar.taskbar.drag_visual != want {
+                                            bar.taskbar.drag_visual = want;
+                                            bar.dirty = true;
+                                        }
+                                    }
+                                }
+                                drag.drop_target = next_target;
+                            }
+                            self.start_menu_drag = Some(drag);
+                        } else if let Some(ov) = &mut self.overlay {
                             if let Some(idx) = ov.state.hit_test_item(event.position.0, event.position.1) {
                                 if ov.state.selected != idx
                                     || ov.state.hovered_right.is_some()
@@ -3634,13 +3733,25 @@ impl PointerHandler for ShellApp {
                             self.trigger_overlay_action(act, qh);
                             continue;
                         }
-                        let left_act = self.overlay.as_ref().and_then(|ov| {
-                            ov.state
-                                .hit_test_item(event.position.0, event.position.1)
-                                .and_then(|idx| ov.state.items.get(idx))
-                                .map(|i| i.action.clone())
+                        let left_hit = self.overlay.as_ref().and_then(|ov| {
+                            let idx = ov.state.hit_test_item(event.position.0, event.position.1)?;
+                            let item = ov.state.items.get(idx)?;
+                            Some((ov.state.kind, idx, item.title.clone(), item.action.clone()))
                         });
-                        if let Some(act) = left_act {
+                        if let Some((kind, idx, title, act)) = left_hit {
+                            if kind == OverlayKind::StartMenu {
+                                if let crate::overlay::OverlayAction::Spawn(exec) = act {
+                                    self.start_menu_drag = Some(StartMenuDrag {
+                                        item_idx: idx,
+                                        name: title,
+                                        exec,
+                                        start_pos: event.position,
+                                        active: false,
+                                        drop_target: None,
+                                    });
+                                    continue;
+                                }
+                            }
                             self.trigger_overlay_action(act, qh);
                             continue;
                         }
@@ -3655,6 +3766,32 @@ impl PointerHandler for ShellApp {
                             continue;
                         }
                     }
+                    PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                        if let Some(drag) = self.start_menu_drag.take() {
+                            if let Some(ov) = &mut self.overlay {
+                                if ov.state.dragging_item.take().is_some() {
+                                    ov.dirty = true;
+                                }
+                            }
+                            self.clear_bar_drag_visuals();
+                            if !drag.active {
+                                self.trigger_overlay_action(
+                                    crate::overlay::OverlayAction::Spawn(drag.exec),
+                                    qh,
+                                );
+                            } else if let Some((_, insert_idx)) = drag.drop_target {
+                                let existing = self.find_pinned_index(&drag.exec);
+                                if insert_or_move_pinned(
+                                    &mut self.pinned_execs,
+                                    existing,
+                                    drag.exec,
+                                    insert_idx,
+                                ) {
+                                    self.save_pinned_execs();
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 continue;
@@ -3667,41 +3804,127 @@ impl PointerHandler for ShellApp {
             {
                 match event.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        let next = self.bars[bar_idx]
-                            .taskbar
-                            .hit_test(event.position.0, event.position.1);
-                        let bar_out = self.bars[bar_idx].wl_output.clone();
-                        if next != self.bars[bar_idx].taskbar.hovered {
-                            self.bars[bar_idx].taskbar.hovered = next;
-                            self.bars[bar_idx].dirty = true;
-                            match next {
-                                Some(TaskbarHit::TrayBtn(idx)) => {
-                                    if let Some(item) = self.tray_items.get(idx) {
-                                        let lbl = item.display_title();
-                                        let ax = event.position.0.round() as i32;
-                                        self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                        if let Some(mut drag) = self.taskbar_drag.take() {
+                            match &mut drag {
+                                TaskbarDrag::Task {
+                                    bar_idx: drag_bar,
+                                    win_id,
+                                    start_x,
+                                    active,
+                                } if *drag_bar == bar_idx => {
+                                    if !*active
+                                        && (event.position.0 - *start_x).abs() >= DRAG_THRESHOLD_PX
+                                    {
+                                        *active = true;
+                                        self.hide_tooltip();
+                                        self.close_all_popups();
+                                        self.bars[bar_idx].taskbar.drag_visual =
+                                            Some(TaskbarDragVisual::Task(*win_id));
+                                        self.bars[bar_idx].dirty = true;
+                                    }
+                                    if *active {
+                                        if let Some(target_vis_idx) = self.bars[bar_idx]
+                                            .taskbar
+                                            .task_drop_index(event.position.0)
+                                        {
+                                            let vis_ids: Vec<u64> = self.bars[bar_idx]
+                                                .taskbar
+                                                .task_rects
+                                                .iter()
+                                                .map(|(id, _)| *id)
+                                                .collect();
+                                            if reorder_visible_window(
+                                                &mut self.window_order,
+                                                &vis_ids,
+                                                *win_id,
+                                                target_vis_idx,
+                                            ) {
+                                                sync_window_order(
+                                                    &mut self.window_order,
+                                                    &mut self.all_windows,
+                                                );
+                                                self.apply_window_filters();
+                                                self.bars[bar_idx].dirty = true;
+                                            }
+                                        }
                                     }
                                 }
-                                Some(TaskbarHit::PinnedBtn(idx)) => {
-                                    if let Some(pin) = self.pinned_apps.get(idx) {
-                                        let lbl = pin.name.clone();
-                                        let ax = event.position.0.round() as i32;
-                                        self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                                TaskbarDrag::Pinned {
+                                    bar_idx: drag_bar,
+                                    idx,
+                                    start_x,
+                                    active,
+                                } if *drag_bar == bar_idx => {
+                                    if !*active
+                                        && (event.position.0 - *start_x).abs() >= DRAG_THRESHOLD_PX
+                                    {
+                                        *active = true;
+                                        self.hide_tooltip();
+                                        self.close_all_popups();
+                                        self.bars[bar_idx].taskbar.drag_visual =
+                                            Some(TaskbarDragVisual::Pinned(*idx));
+                                        self.bars[bar_idx].dirty = true;
+                                    }
+                                    if *active {
+                                        if let Some(target_idx) = self.bars[bar_idx]
+                                            .taskbar
+                                            .pinned_reorder_index(event.position.0)
+                                        {
+                                            if target_idx != *idx
+                                                && *idx < self.pinned_execs.len()
+                                                && target_idx < self.pinned_execs.len()
+                                            {
+                                                let moved = self.pinned_execs.remove(*idx);
+                                                self.pinned_execs.insert(target_idx, moved);
+                                                *idx = target_idx;
+                                                self.rebuild_pinned_entries();
+                                                self.bars[bar_idx].taskbar.drag_visual =
+                                                    Some(TaskbarDragVisual::Pinned(target_idx));
+                                                self.bars[bar_idx].dirty = true;
+                                            }
+                                        }
                                     }
                                 }
-                                Some(TaskbarHit::TaskBtn(id)) => {
-                                    if let Some(win) = self.all_windows.iter().find(|w| w.id == id) {
-                                        let lbl = if !win.title.is_empty() {
-                                            win.title.clone()
-                                        } else {
-                                            win.app_id.clone()
-                                        };
-                                        let ax = event.position.0.round() as i32;
-                                        self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                                _ => {}
+                            }
+                            self.taskbar_drag = Some(drag);
+                        } else {
+                            let next = self.bars[bar_idx]
+                                .taskbar
+                                .hit_test(event.position.0, event.position.1);
+                            let bar_out = self.bars[bar_idx].wl_output.clone();
+                            if next != self.bars[bar_idx].taskbar.hovered {
+                                self.bars[bar_idx].taskbar.hovered = next;
+                                self.bars[bar_idx].dirty = true;
+                                match next {
+                                    Some(TaskbarHit::TrayBtn(idx)) => {
+                                        if let Some(item) = self.tray_items.get(idx) {
+                                            let lbl = item.display_title();
+                                            let ax = event.position.0.round() as i32;
+                                            self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                                        }
                                     }
-                                }
-                                _ => {
-                                    self.hide_tooltip();
+                                    Some(TaskbarHit::PinnedBtn(idx)) => {
+                                        if let Some(pin) = self.pinned_apps.get(idx) {
+                                            let lbl = pin.name.clone();
+                                            let ax = event.position.0.round() as i32;
+                                            self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                                        }
+                                    }
+                                    Some(TaskbarHit::TaskBtn(id)) => {
+                                        if let Some(win) = self.all_windows.iter().find(|w| w.id == id) {
+                                            let lbl = if !win.title.is_empty() {
+                                                win.title.clone()
+                                            } else {
+                                                win.app_id.clone()
+                                            };
+                                            let ax = event.position.0.round() as i32;
+                                            self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                                        }
+                                    }
+                                    _ => {
+                                        self.hide_tooltip();
+                                    }
                                 }
                             }
                         }
@@ -3722,9 +3945,12 @@ impl PointerHandler for ShellApp {
                         let click_x = event.position.0.round() as i32;
                         match (hit, button) {
                             (Some(TaskbarHit::TaskBtn(id)), BTN_LEFT) => {
-                                self.close_all_popups();
-                                ipc_client::toggle_window(id);
-                                self.sync_from_wm();
+                                self.taskbar_drag = Some(TaskbarDrag::Task {
+                                    bar_idx,
+                                    win_id: id,
+                                    start_x: event.position.0,
+                                    active: false,
+                                });
                             }
                             (Some(TaskbarHit::TaskBtn(id)), BTN_MIDDLE) => {
                                 self.close_popup_menu();
@@ -3756,20 +3982,12 @@ impl PointerHandler for ShellApp {
                                 }
                             }
                             (Some(TaskbarHit::PinnedBtn(idx)), BTN_LEFT) => {
-                                self.close_all_popups();
-                                if let Some(pin) = self.pinned_apps.get(idx).cloned() {
-                                    let bin = pin.exec.split_whitespace().next().unwrap_or(&pin.exec);
-                                    if let Some(win) = self.all_windows.iter().find(|w| {
-                                        w.app_id.eq_ignore_ascii_case(bin)
-                                            || w.app_id.eq_ignore_ascii_case(&pin.exec)
-                                            || w.app_id.eq_ignore_ascii_case(&pin.config_key)
-                                    }) {
-                                        ipc_client::toggle_window(win.id);
-                                    } else {
-                                        ipc_client::spawn(&pin.exec);
-                                    }
-                                    self.sync_from_wm();
-                                }
+                                self.taskbar_drag = Some(TaskbarDrag::Pinned {
+                                    bar_idx,
+                                    idx,
+                                    start_x: event.position.0,
+                                    active: false,
+                                });
                             }
                             (Some(TaskbarHit::PinnedBtn(idx)), BTN_MIDDLE) => {
                                 self.close_all_popups();
@@ -3891,6 +4109,41 @@ impl PointerHandler for ShellApp {
                             }
                             _ => {
                                 self.close_all_popups();
+                            }
+                        }
+                    }
+                    PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                        if let Some(drag) = self.taskbar_drag.take() {
+                            self.clear_bar_drag_visuals();
+                            match drag {
+                                TaskbarDrag::Task { win_id, active, .. } => {
+                                    if !active {
+                                        self.close_all_popups();
+                                        ipc_client::toggle_window(win_id);
+                                        self.sync_from_wm();
+                                    }
+                                }
+                                TaskbarDrag::Pinned { idx, active, .. } => {
+                                    if active {
+                                        self.save_pinned_execs();
+                                    } else {
+                                        self.close_all_popups();
+                                        if let Some(pin) = self.pinned_apps.get(idx).cloned() {
+                                            let bin =
+                                                pin.exec.split_whitespace().next().unwrap_or(&pin.exec);
+                                            if let Some(win) = self.all_windows.iter().find(|w| {
+                                                w.app_id.eq_ignore_ascii_case(bin)
+                                                    || w.app_id.eq_ignore_ascii_case(&pin.exec)
+                                                    || w.app_id.eq_ignore_ascii_case(&pin.config_key)
+                                            }) {
+                                                ipc_client::toggle_window(win.id);
+                                            } else {
+                                                ipc_client::spawn(&pin.exec);
+                                            }
+                                            self.sync_from_wm();
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -4181,6 +4434,9 @@ fn main() {
         bars: Vec::new(),
         theme,
         all_windows: Vec::new(),
+        window_order: Vec::new(),
+        taskbar_drag: None,
+        start_menu_drag: None,
         desktop_state: vexel_protocol::DesktopStateInfo {
             active: 1,
             count: 4,
@@ -4393,5 +4649,138 @@ pub(crate) fn run_power_action(action: &str) {
             });
         }
         _ => {}
+    }
+}
+
+/// Synchronizes the shell's custom `window_order` with the live WM window list and
+/// sorts `windows` according to the user's taskbar order.
+fn sync_window_order(order: &mut Vec<u64>, windows: &mut [WindowInfo]) {
+    order.retain(|id| windows.iter().any(|w| w.id == *id));
+    for w in windows.iter() {
+        if !order.contains(&w.id) {
+            order.push(w.id);
+        }
+    }
+    windows.sort_by_key(|w| {
+        order
+            .iter()
+            .position(|id| *id == w.id)
+            .unwrap_or(usize::MAX)
+    });
+}
+
+/// Moves `dragged_id` to `target_vis_idx` within the currently visible `visible_ids` slice
+/// while preserving the relative slots of windows on other desktops/monitors.
+fn reorder_visible_window(
+    order: &mut [u64],
+    visible_ids: &[u64],
+    dragged_id: u64,
+    target_vis_idx: usize,
+) -> bool {
+    if visible_ids.len() < 2 || target_vis_idx >= visible_ids.len() {
+        return false;
+    }
+    let Some(cur_vis_idx) = visible_ids.iter().position(|id| *id == dragged_id) else {
+        return false;
+    };
+    if cur_vis_idx == target_vis_idx {
+        return false;
+    }
+    let mut new_visible = visible_ids.to_vec();
+    let moved = new_visible.remove(cur_vis_idx);
+    new_visible.insert(target_vis_idx, moved);
+
+    let mut vis_iter = new_visible.into_iter();
+    for slot in order.iter_mut() {
+        if visible_ids.contains(slot) {
+            if let Some(next_id) = vis_iter.next() {
+                *slot = next_id;
+            }
+        }
+    }
+    true
+}
+
+/// Inserts a newly dragged app into `pinned` at `insert_idx`, or moves an already-pinned app
+/// from `existing_idx` to `insert_idx`. Returns `true` if `pinned` changed.
+fn insert_or_move_pinned(
+    pinned: &mut Vec<String>,
+    existing_idx: Option<usize>,
+    exec: String,
+    insert_idx: usize,
+) -> bool {
+    if exec.is_empty() {
+        return false;
+    }
+    match existing_idx {
+        Some(old_idx) if old_idx < pinned.len() => {
+            let mut dest = insert_idx.min(pinned.len());
+            if old_idx < dest {
+                dest = dest.saturating_sub(1);
+            }
+            if dest == old_idx {
+                return false;
+            }
+            let item = pinned.remove(old_idx);
+            pinned.insert(dest.min(pinned.len()), item);
+            true
+        }
+        _ => {
+            let dest = insert_idx.min(pinned.len());
+            pinned.insert(dest, exec);
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_win(id: u64) -> WindowInfo {
+        WindowInfo {
+            id,
+            app_id: format!("app-{id}"),
+            title: format!("Win {id}"),
+            output: "eDP-1".into(),
+            desktop: 1,
+            focused: false,
+            minimized: false,
+            sticky: false,
+            snap: None,
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }
+    }
+
+    #[test]
+    fn sync_and_reorder_windows_preserves_custom_and_hidden_slots() {
+        let mut order = vec![1, 2, 3, 4];
+        // Suppose windows 1, 3, 4 are visible on desktop 1 and window 2 is on desktop 2.
+        assert!(reorder_visible_window(&mut order, &[1, 3, 4], 4, 0));
+        assert_eq!(order, vec![4, 2, 1, 3]);
+
+        // Closing window 2 and opening window 5 retains custom order [4, 1, 3] and appends 5.
+        let mut wins = vec![dummy_win(1), dummy_win(3), dummy_win(4), dummy_win(5)];
+        sync_window_order(&mut order, &mut wins);
+        let ids: Vec<u64> = wins.iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![4, 1, 3, 5]);
+    }
+
+    #[test]
+    fn insert_or_move_pinned_handles_new_and_existing_entries() {
+        let mut pinned = vec!["vexel-term".to_string(), "vexel-files".to_string()];
+        // Insert new app in the middle
+        assert!(insert_or_move_pinned(&mut pinned, None, "vexel-store".into(), 1));
+        assert_eq!(pinned, vec!["vexel-term", "vexel-store", "vexel-files"]);
+
+        // Move existing app (index 0) after last element (insert_idx 3 -> final index 2)
+        assert!(insert_or_move_pinned(&mut pinned, Some(0), "vexel-term".into(), 3));
+        assert_eq!(pinned, vec!["vexel-store", "vexel-files", "vexel-term"]);
+
+        // No-op move onto own slot
+        assert!(!insert_or_move_pinned(&mut pinned, Some(1), "vexel-files".into(), 1));
     }
 }

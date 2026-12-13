@@ -50,6 +50,16 @@ pub enum TaskbarHit {
     ShowDesktop,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskbarDragVisual {
+    Task(u64),
+    Pinned(usize),
+    ExternalPin {
+        label: String,
+        insert_idx: Option<usize>,
+    },
+}
+
 pub struct TaskbarState {
     pub theme: Theme,
     pub windows: Vec<WindowInfo>,
@@ -62,6 +72,7 @@ pub struct TaskbarState {
     pub clock_time: String,
     pub clock_date: String,
     pub hovered: Option<TaskbarHit>,
+    pub drag_visual: Option<TaskbarDragVisual>,
     pub start_open: bool,
     pub launcher_open: bool,
     pub quick_settings_open: bool,
@@ -77,6 +88,9 @@ pub struct TaskbarState {
     pub is_primary: bool,
     pub config: TaskbarConfig,
     pub hit_zones: Vec<(HitRect, TaskbarHit)>,
+    pub pinned_rects: Vec<HitRect>,
+    pub pinned_zone: Option<HitRect>,
+    pub task_rects: Vec<(u64, HitRect)>,
     pub overflow_windows: Vec<WindowInfo>,
     pub render_scale: f32,
 }
@@ -99,6 +113,7 @@ impl TaskbarState {
             clock_time,
             clock_date,
             hovered: None,
+            drag_visual: None,
             start_open: false,
             launcher_open: false,
             quick_settings_open: false,
@@ -114,6 +129,9 @@ impl TaskbarState {
             is_primary,
             config: TaskbarConfig::default(),
             hit_zones: Vec::new(),
+            pinned_rects: Vec::new(),
+            pinned_zone: None,
+            task_rects: Vec::new(),
             overflow_windows: Vec::new(),
             render_scale: 2.0,
         }
@@ -129,8 +147,79 @@ impl TaskbarState {
         None
     }
 
+    /// Computes target visible index (`0..self.task_rects.len()`) while dragging a task button.
+    pub fn task_drop_index(&self, logical_x: f64) -> Option<usize> {
+        if self.task_rects.is_empty() {
+            return None;
+        }
+        let px = logical_x * self.render_scale as f64;
+        for (idx, (_, rect)) in self.task_rects.iter().enumerate() {
+            let mid = rect.x as f64 + rect.w as f64 * 0.5;
+            if px < mid {
+                return Some(idx);
+            }
+        }
+        Some(self.task_rects.len() - 1)
+    }
+
+    /// Computes insertion slot (`0..=self.pinned_rects.len()`) for pinned apps at `logical_x`.
+    pub fn pinned_insert_index(&self, logical_x: f64) -> usize {
+        if self.pinned_rects.is_empty() {
+            return 0;
+        }
+        let px = logical_x * self.render_scale as f64;
+        for (idx, rect) in self.pinned_rects.iter().enumerate() {
+            let mid = rect.x as f64 + rect.w as f64 * 0.5;
+            if px < mid {
+                return idx;
+            }
+        }
+        self.pinned_rects.len()
+    }
+
+    /// Computes target reorder index (`0..self.pinned_rects.len()`) while dragging an existing pinned icon.
+    pub fn pinned_reorder_index(&self, logical_x: f64) -> Option<usize> {
+        if self.pinned_rects.is_empty() {
+            return None;
+        }
+        let px = logical_x * self.render_scale as f64;
+        for (idx, rect) in self.pinned_rects.iter().enumerate() {
+            let mid = rect.x as f64 + rect.w as f64 * 0.5;
+            if px < mid {
+                return Some(idx);
+            }
+        }
+        Some(self.pinned_rects.len() - 1)
+    }
+
+    /// Tests whether a Start Menu drag pointer `(logical_x, logical_y)` in taskbar-local coordinates
+    /// is hovering the pinned apps drop zone and returns the insertion index (`0..=pinned_apps.len()`).
+    pub fn hit_pinned_drop_zone(
+        &self,
+        logical_x: f64,
+        logical_y: f64,
+        bar_h_logical: u32,
+    ) -> Option<usize> {
+        if logical_y < -12.0 || logical_y > bar_h_logical as f64 + 16.0 {
+            return None;
+        }
+        let zone = self.pinned_zone?;
+        let s = self.render_scale as f64;
+        let px = logical_x * s;
+        let left = zone.x as f64 - 24.0 * s;
+        let right = (zone.x + zone.w) as f64 + 72.0 * s;
+        if px >= left && px <= right {
+            Some(self.pinned_insert_index(logical_x))
+        } else {
+            None
+        }
+    }
+
     pub fn render(&mut self, canvas: &mut Canvas, text: &mut TextEngine, buf_scale: f32) {
         self.hit_zones.clear();
+        self.pinned_rects.clear();
+        self.pinned_zone = None;
+        self.task_rects.clear();
         self.render_scale = buf_scale;
 
         let w = canvas.width() as i32;
@@ -902,12 +991,19 @@ impl TaskbarState {
         }
 
         // 2b. Pinned Quick-Launch Apps (configurable via vexel.kdl `pinned { app "..."; }`)
-        if !self.pinned_apps.is_empty() && cursor_x + ((36.0 * s) as i32) < right_boundary {
-            let pin_btn_s = ((28.0 * s).round() as i32).clamp(22, item_h);
-            let pin_y = item_y + (item_h - pin_btn_s) / 2;
-            let pin_icon_target = ((18.0 * s).round() as i32).clamp(14, (pin_btn_s - 4).max(14));
-            let pin_gap = (3.0 * s).round() as i32;
+        let ext_pin_preview = match &self.drag_visual {
+            Some(TaskbarDragVisual::ExternalPin { label, insert_idx }) => {
+                Some((label.clone(), *insert_idx))
+            }
+            _ => None,
+        };
+        let pin_btn_s = ((28.0 * s).round() as i32).clamp(22, item_h);
+        let pin_y = item_y + (item_h - pin_btn_s) / 2;
+        let pin_icon_target = ((18.0 * s).round() as i32).clamp(14, (pin_btn_s - 4).max(14));
+        let pin_gap = (3.0 * s).round() as i32;
+        let pinned_start_x = cursor_x;
 
+        if !self.pinned_apps.is_empty() && cursor_x + ((36.0 * s) as i32) < right_boundary {
             for (p_idx, pin) in self.pinned_apps.iter().enumerate() {
                 if cursor_x + pin_btn_s + 80 > right_boundary {
                     break;
@@ -918,8 +1014,28 @@ impl TaskbarState {
                     w: pin_btn_s,
                     h: pin_btn_s,
                 };
+                let is_dragged_pin =
+                    matches!(self.drag_visual, Some(TaskbarDragVisual::Pinned(idx)) if idx == p_idx);
                 let is_hov = self.hovered == Some(TaskbarHit::PinnedBtn(p_idx));
-                if is_hov {
+                if is_dragged_pin {
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        radius,
+                        accent_soft,
+                    );
+                    canvas.stroke_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        radius,
+                        (1.5 * s).max(1.0),
+                        accent,
+                    );
+                } else if is_hov {
                     canvas.fill_rounded_rect(
                         rect.x as f32,
                         rect.y as f32,
@@ -995,10 +1111,130 @@ impl TaskbarState {
                         accent,
                     );
                 }
+                self.pinned_rects.push(rect);
                 self.hit_zones.push((rect, TaskbarHit::PinnedBtn(p_idx)));
                 cursor_x += pin_btn_s + pin_gap;
             }
             cursor_x += (2.0 * s).round() as i32;
+        }
+
+        // External Start-Menu → Taskbar pin drop zone & insertion indicator
+        if let Some((ref drag_lbl, insert_idx)) = ext_pin_preview {
+            let zone_rect = if self.pinned_rects.is_empty() {
+                let pill_w = (68.0 * s).round() as i32;
+                let pill = HitRect {
+                    x: pinned_start_x,
+                    y: pin_y,
+                    w: pill_w.min((right_boundary - pinned_start_x - 24).max(32)),
+                    h: pin_btn_s,
+                };
+                cursor_x = pill.x + pill.w + (4.0 * s).round() as i32;
+                pill
+            } else {
+                let first_x = self.pinned_rects.first().map(|r| r.x).unwrap_or(pinned_start_x);
+                let last_r = self
+                    .pinned_rects
+                    .last()
+                    .map(|r| r.x + r.w)
+                    .unwrap_or(pinned_start_x + pin_btn_s);
+                HitRect {
+                    x: (first_x - (3.0 * s).round() as i32).max(0),
+                    y: pin_y,
+                    w: (last_r - first_x + (6.0 * s).round() as i32).max(pin_btn_s),
+                    h: pin_btn_s,
+                }
+            };
+            self.pinned_zone = Some(zone_rect);
+
+            let is_armed = insert_idx.is_some();
+            canvas.fill_rounded_rect(
+                zone_rect.x as f32,
+                zone_rect.y as f32,
+                zone_rect.w as f32,
+                zone_rect.h as f32,
+                radius,
+                if is_armed {
+                    accent.with_alpha(52)
+                } else {
+                    accent.with_alpha(24)
+                },
+            );
+            canvas.stroke_rounded_rect(
+                zone_rect.x as f32,
+                zone_rect.y as f32,
+                zone_rect.w as f32,
+                zone_rect.h as f32,
+                radius,
+                (1.5 * s).max(1.0),
+                if is_armed {
+                    accent
+                } else {
+                    accent.with_alpha(150)
+                },
+            );
+
+            if self.pinned_rects.is_empty() {
+                let hint = if is_armed {
+                    format!("+ {}", drag_lbl)
+                } else {
+                    "+ Pin".to_string()
+                };
+                text.draw_text_ellipsized(
+                    canvas,
+                    &hint,
+                    zone_rect.x + (4.0 * s).round() as i32,
+                    zone_rect.y,
+                    (zone_rect.w - (8.0 * s).round() as i32).max(12),
+                    zone_rect.h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: (small_size * 0.90).max(9.0),
+                        bold: true,
+                        color: accent,
+                        align: TextAlign::Center,
+                    },
+                );
+            } else if let Some(ins) = insert_idx {
+                let bar_w = (3.0 * s).round().max(2.0);
+                let line_x = if ins == 0 {
+                    self.pinned_rects[0].x as f32 - bar_w * 0.5 - (1.5 * s)
+                } else if ins >= self.pinned_rects.len() {
+                    let last = self.pinned_rects[self.pinned_rects.len() - 1];
+                    (last.x + last.w) as f32 + (1.5 * s) - bar_w * 0.5
+                } else {
+                    let prev = self.pinned_rects[ins - 1];
+                    let next = self.pinned_rects[ins];
+                    ((prev.x + prev.w + next.x) as f32) * 0.5 - bar_w * 0.5
+                };
+                canvas.fill_rounded_rect(
+                    line_x,
+                    (pin_y + (2.0 * s).round() as i32) as f32,
+                    bar_w,
+                    (pin_btn_s - (4.0 * s).round() as i32).max(8) as f32,
+                    bar_w * 0.5,
+                    accent,
+                );
+            }
+        } else {
+            self.pinned_zone = Some(if self.pinned_rects.is_empty() {
+                HitRect {
+                    x: pinned_start_x,
+                    y: pin_y,
+                    w: pin_btn_s,
+                    h: pin_btn_s,
+                }
+            } else {
+                let first_x = self.pinned_rects[0].x;
+                let last_r = self.pinned_rects[self.pinned_rects.len() - 1].x
+                    + self.pinned_rects[self.pinned_rects.len() - 1].w;
+                HitRect {
+                    x: first_x,
+                    y: pin_y,
+                    w: (last_r - first_x).max(pin_btn_s),
+                    h: pin_btn_s,
+                }
+            });
         }
 
         // Separator before task list
@@ -1047,8 +1283,28 @@ impl TaskbarState {
                     h: item_h,
                 };
                 let is_hover = self.hovered == Some(TaskbarHit::TaskBtn(win.id));
+                let is_dragged_task =
+                    matches!(self.drag_visual, Some(TaskbarDragVisual::Task(id)) if id == win.id);
 
-                if win.focused && !win.minimized {
+                if is_dragged_task {
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        radius,
+                        accent_soft,
+                    );
+                    canvas.stroke_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        radius,
+                        (1.5 * s).max(1.0),
+                        accent,
+                    );
+                } else if win.focused && !win.minimized {
                     canvas.fill_rounded_rect(
                         rect.x as f32,
                         rect.y as f32,
@@ -1181,6 +1437,7 @@ impl TaskbarState {
                     },
                 );
 
+                self.task_rects.push((win.id, rect));
                 self.hit_zones.push((rect, TaskbarHit::TaskBtn(win.id)));
                 cursor_x += actual_w + gap;
             }
@@ -1386,5 +1643,92 @@ mod tests {
         tb.render(&mut canvas, &mut text, 2.0);
         assert!(tb.hit_zones.iter().any(|(_, h)| *h == TaskbarHit::TelemetryBtn));
         assert!(tb.hit_zones.iter().any(|(_, h)| matches!(h, TaskbarHit::DesktopBtn(_))));
+    }
+
+    #[test]
+    fn taskbar_drag_drop_index_and_external_pin_zone_work() {
+        let theme_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/catppuccin-mocha.toml");
+        let theme = Theme::from_file(theme_path).expect("load test theme");
+        let mut text = TextEngine::new();
+        let mut canvas = Canvas::new(1920, 80).expect("alloc canvas");
+
+        let mut tb = TaskbarState::new(theme, "18:45".into(), "2026-12-13".into(), true);
+        tb.pinned_apps = vec![
+            PinnedAppEntry {
+                config_key: "vexel-term".into(),
+                name: "Terminal".into(),
+                exec: "vexel-term".into(),
+                badge: ">_".into(),
+                icon: None,
+                fill_ratio_milli: 0,
+            },
+            PinnedAppEntry {
+                config_key: "vexel-files".into(),
+                name: "Files".into(),
+                exec: "vexel-files".into(),
+                badge: "FS".into(),
+                icon: None,
+                fill_ratio_milli: 0,
+            },
+        ];
+        tb.windows = vec![
+            WindowInfo {
+                id: 1,
+                app_id: "vexel-term".into(),
+                title: "Terminal".into(),
+                output: "eDP-1".into(),
+                desktop: 1,
+                focused: true,
+                minimized: false,
+                sticky: false,
+                snap: None,
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            WindowInfo {
+                id: 2,
+                app_id: "vexel-files".into(),
+                title: "Files".into(),
+                output: "eDP-1".into(),
+                desktop: 1,
+                focused: false,
+                minimized: false,
+                sticky: false,
+                snap: None,
+                x: 100,
+                y: 100,
+                width: 800,
+                height: 600,
+            },
+        ];
+        tb.drag_visual = Some(TaskbarDragVisual::ExternalPin {
+            label: "Store".into(),
+            insert_idx: Some(1),
+        });
+        tb.render(&mut canvas, &mut text, 2.0);
+
+        assert_eq!(tb.pinned_rects.len(), 2);
+        assert_eq!(tb.task_rects.len(), 2);
+        let zone = tb.pinned_zone.expect("pinned zone recorded");
+
+        // Drop before first pinned icon -> index 0
+        let first_left_logical = (tb.pinned_rects[0].x as f64) / 2.0;
+        assert_eq!(tb.hit_pinned_drop_zone(first_left_logical, 16.0, 40), Some(0));
+
+        // Drop after last pinned icon -> index 2
+        let last_right_logical = ((tb.pinned_rects[1].x + tb.pinned_rects[1].w) as f64 + 6.0) / 2.0;
+        assert_eq!(tb.hit_pinned_drop_zone(last_right_logical, 16.0, 40), Some(2));
+
+        // Outside vertical band -> None
+        assert_eq!(tb.hit_pinned_drop_zone((zone.x as f64) / 2.0, -40.0, 40), None);
+
+        // Task button drop indices
+        let task0_left = (tb.task_rects[0].1.x as f64 + 4.0) / 2.0;
+        let task1_right = ((tb.task_rects[1].1.x + tb.task_rects[1].1.w) as f64 - 4.0) / 2.0;
+        assert_eq!(tb.task_drop_index(task0_left), Some(0));
+        assert_eq!(tb.task_drop_index(task1_right), Some(1));
     }
 }
