@@ -9,6 +9,9 @@ use crate::color::Color;
 
 const MAX_LABEL_CACHE_ENTRIES: usize = 2048;
 const MAX_CACHED_TEXT_BYTES: usize = 180;
+const MAX_WRAPPED_CACHE_ENTRIES: usize = 256;
+const MAX_CACHED_WRAPPED_BYTES: usize = 1024;
+const SWASH_RESET_INTERVAL: u32 = 16_384;
 
 trait LabelKey {
     fn text(&self) -> &str;
@@ -109,6 +112,243 @@ impl LabelKey for BorrowedLabelKey<'_> {
     }
 }
 
+trait EllipsisLookup {
+    fn text(&self) -> &str;
+    fn family(&self) -> &str;
+    fn monospace(&self) -> bool;
+    fn size_tenths(&self) -> u32;
+    fn bold(&self) -> bool;
+    fn budget_px(&self) -> i32;
+}
+
+impl PartialEq for dyn EllipsisLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.budget_px() == other.budget_px()
+            && self.size_tenths() == other.size_tenths()
+            && self.bold() == other.bold()
+            && self.monospace() == other.monospace()
+            && self.text() == other.text()
+            && self.family() == other.family()
+    }
+}
+
+impl Eq for dyn EllipsisLookup + '_ {}
+
+impl Hash for dyn EllipsisLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text().hash(state);
+        self.family().hash(state);
+        self.monospace().hash(state);
+        self.size_tenths().hash(state);
+        self.bold().hash(state);
+        self.budget_px().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EllipsisCacheKey {
+    label: TextCacheKey,
+    budget_px: i32,
+}
+
+impl EllipsisLookup for EllipsisCacheKey {
+    fn text(&self) -> &str {
+        &self.label.text
+    }
+    fn family(&self) -> &str {
+        &self.label.family
+    }
+    fn monospace(&self) -> bool {
+        self.label.monospace
+    }
+    fn size_tenths(&self) -> u32 {
+        self.label.size_tenths
+    }
+    fn bold(&self) -> bool {
+        self.label.bold
+    }
+    fn budget_px(&self) -> i32 {
+        self.budget_px
+    }
+}
+
+impl Hash for EllipsisCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.label.text.as_str().hash(state);
+        self.label.family.as_str().hash(state);
+        self.label.monospace.hash(state);
+        self.label.size_tenths.hash(state);
+        self.label.bold.hash(state);
+        self.budget_px.hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn EllipsisLookup + 'a> for EllipsisCacheKey {
+    fn borrow(&self) -> &(dyn EllipsisLookup + 'a) {
+        self
+    }
+}
+
+struct BorrowedEllipsisKey<'a> {
+    text: &'a str,
+    family: &'a str,
+    monospace: bool,
+    size_tenths: u32,
+    bold: bool,
+    budget_px: i32,
+}
+
+impl EllipsisLookup for BorrowedEllipsisKey<'_> {
+    fn text(&self) -> &str {
+        self.text
+    }
+    fn family(&self) -> &str {
+        self.family
+    }
+    fn monospace(&self) -> bool {
+        self.monospace
+    }
+    fn size_tenths(&self) -> u32 {
+        self.size_tenths
+    }
+    fn bold(&self) -> bool {
+        self.bold
+    }
+    fn budget_px(&self) -> i32 {
+        self.budget_px
+    }
+}
+
+trait WrappedLookup {
+    fn text(&self) -> &str;
+    fn family(&self) -> &str;
+    fn monospace(&self) -> bool;
+    fn size_tenths(&self) -> u32;
+    fn bold(&self) -> bool;
+    fn max_w(&self) -> i32;
+    fn spacing_hundredths(&self) -> u32;
+}
+
+impl PartialEq for dyn WrappedLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.max_w() == other.max_w()
+            && self.spacing_hundredths() == other.spacing_hundredths()
+            && self.size_tenths() == other.size_tenths()
+            && self.bold() == other.bold()
+            && self.monospace() == other.monospace()
+            && self.text() == other.text()
+            && self.family() == other.family()
+    }
+}
+
+impl Eq for dyn WrappedLookup + '_ {}
+
+impl Hash for dyn WrappedLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text().hash(state);
+        self.family().hash(state);
+        self.monospace().hash(state);
+        self.size_tenths().hash(state);
+        self.bold().hash(state);
+        self.max_w().hash(state);
+        self.spacing_hundredths().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrappedCacheKey {
+    label: TextCacheKey,
+    max_w: i32,
+    spacing_hundredths: u32,
+}
+
+impl WrappedLookup for WrappedCacheKey {
+    fn text(&self) -> &str {
+        &self.label.text
+    }
+    fn family(&self) -> &str {
+        &self.label.family
+    }
+    fn monospace(&self) -> bool {
+        self.label.monospace
+    }
+    fn size_tenths(&self) -> u32 {
+        self.label.size_tenths
+    }
+    fn bold(&self) -> bool {
+        self.label.bold
+    }
+    fn max_w(&self) -> i32 {
+        self.max_w
+    }
+    fn spacing_hundredths(&self) -> u32 {
+        self.spacing_hundredths
+    }
+}
+
+impl Hash for WrappedCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.label.text.as_str().hash(state);
+        self.label.family.as_str().hash(state);
+        self.label.monospace.hash(state);
+        self.label.size_tenths.hash(state);
+        self.label.bold.hash(state);
+        self.max_w.hash(state);
+        self.spacing_hundredths.hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn WrappedLookup + 'a> for WrappedCacheKey {
+    fn borrow(&self) -> &(dyn WrappedLookup + 'a) {
+        self
+    }
+}
+
+struct BorrowedWrappedKey<'a> {
+    text: &'a str,
+    family: &'a str,
+    monospace: bool,
+    size_tenths: u32,
+    bold: bool,
+    max_w: i32,
+    spacing_hundredths: u32,
+}
+
+impl WrappedLookup for BorrowedWrappedKey<'_> {
+    fn text(&self) -> &str {
+        self.text
+    }
+    fn family(&self) -> &str {
+        self.family
+    }
+    fn monospace(&self) -> bool {
+        self.monospace
+    }
+    fn size_tenths(&self) -> u32 {
+        self.size_tenths
+    }
+    fn bold(&self) -> bool {
+        self.bold
+    }
+    fn max_w(&self) -> i32 {
+        self.max_w
+    }
+    fn spacing_hundredths(&self) -> u32 {
+        self.spacing_hundredths
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedWrapped {
+    total_h: i32,
+    offset_x: i32,
+    offset_y: i32,
+    width: u32,
+    height: u32,
+    mask: Vec<u8>,
+    last_used: u64,
+}
+
 #[derive(Debug, Clone)]
 struct CachedLabel {
     text_w: f32,
@@ -168,13 +408,18 @@ pub struct TextEngine {
     /// Shaping-only width cache so `measure_width()` never rasterizes bitmaps or poisons `label_cache`.
     width_cache: HashMap<TextCacheKey, f32>,
     /// Cached ellipsis cutoff byte offsets keyed by `(TextCacheKey, budget_px)` so overflowing labels
-    /// never re-shape every frame in `draw_text_ellipsized`.
-    ellipsis_cache: HashMap<(TextCacheKey, i32), usize>,
+    /// never re-shape or allocate keys on cache hit in `draw_text_ellipsized`.
+    ellipsis_cache: HashMap<EllipsisCacheKey, usize>,
+    /// Bounded cache for word-wrapped paragraphs (descriptions, toasts, cards).
+    wrapped_cache: HashMap<WrappedCacheKey, CachedWrapped>,
     /// Small cache mapping `(family, desired_weight, italic)` -> resolved `Weight`
     /// so we never linearly scan the entire font database on every uncached label/glyph.
     weight_cache: Vec<(String, u16, bool, Weight)>,
+    /// Reusable pixel-sample scratch buffer for glyph/label rasterization.
+    samples_scratch: Vec<(i32, i32, u8)>,
     cache_tick: u64,
     eviction_count: u32,
+    raster_ops: u32,
 }
 
 impl Default for TextEngine {
@@ -191,9 +436,12 @@ impl TextEngine {
             label_cache: HashMap::with_capacity(256),
             width_cache: HashMap::with_capacity(256),
             ellipsis_cache: HashMap::with_capacity(128),
+            wrapped_cache: HashMap::with_capacity(64),
             weight_cache: Vec::with_capacity(16),
+            samples_scratch: Vec::with_capacity(512),
             cache_tick: 0,
             eviction_count: 0,
+            raster_ops: 0,
         }
     }
 
@@ -335,7 +583,26 @@ impl TextEngine {
         }
     }
 
+    fn bump_raster_ops(&mut self) {
+        self.raster_ops = self.raster_ops.wrapping_add(1);
+        if self.raster_ops.is_multiple_of(SWASH_RESET_INTERVAL) {
+            self.swash_cache = SwashCache::new();
+        }
+    }
+
+    fn evict_stale_wrapped(&mut self) {
+        if self.wrapped_cache.len() < MAX_WRAPPED_CACHE_ENTRIES {
+            return;
+        }
+        let mut ticks: Vec<u64> = self.wrapped_cache.values().map(|v| v.last_used).collect();
+        let mid = ticks.len() / 2;
+        let (_, median, _) = ticks.select_nth_unstable(mid);
+        let cutoff = *median;
+        self.wrapped_cache.retain(|_, v| v.last_used > cutoff);
+    }
+
     fn rasterize_label(&mut self, text: &str, style: &TextStyle<'_>) -> CachedLabel {
+        self.bump_raster_ops();
         let size = style.size.max(8.0);
         let line_h = (size * 1.32).ceil();
         let attrs = self.build_attrs(style);
@@ -360,7 +627,8 @@ impl TextEngine {
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
-        let mut samples: Vec<(i32, i32, u8)> = Vec::with_capacity(256);
+        let mut samples = std::mem::take(&mut self.samples_scratch);
+        samples.clear();
 
         buffer.draw(
             &mut self.font_system,
@@ -389,6 +657,7 @@ impl TextEngine {
         let tick = self.cache_tick;
 
         if samples.is_empty() {
+            self.samples_scratch = samples;
             return CachedLabel {
                 text_w,
                 line_h,
@@ -404,12 +673,16 @@ impl TextEngine {
         let width = (max_x - min_x + 1) as u32;
         let height = (max_y - min_y + 1) as u32;
         let mut mask = vec![0u8; (width * height) as usize];
-        for (px, py, a) in samples {
+        for &(px, py, a) in &samples {
             let idx = ((py - min_y) as u32 * width + (px - min_x) as u32) as usize;
             if a > mask[idx] {
                 mask[idx] = a;
             }
         }
+        if samples.capacity() > 65_536 {
+            samples = Vec::with_capacity(512);
+        }
+        self.samples_scratch = samples;
 
         CachedLabel {
             text_w,
@@ -583,11 +856,6 @@ impl TextEngine {
 
         if text.len() <= MAX_CACHED_TEXT_BYTES {
             let borrowed = Self::borrowed_key(text, style.font_family.unwrap_or(""), &style);
-            if !self.label_cache.contains_key(&borrowed as &dyn LabelKey) {
-                self.evict_stale_labels();
-                let cached = self.rasterize_label(text, &style);
-                self.label_cache.insert(Self::cache_key(text, &style), cached);
-            }
             if let Some(cached) = self.label_cache.get_mut(&borrowed as &dyn LabelKey) {
                 self.cache_tick = self.cache_tick.wrapping_add(1);
                 cached.last_used = self.cache_tick;
@@ -611,6 +879,28 @@ impl TextEngine {
                 );
                 return;
             }
+            self.evict_stale_labels();
+            let cached = self.rasterize_label(text, &style);
+            let offset_x = match style.align {
+                TextAlign::Left => x,
+                TextAlign::Center => x + ((max_w as f32 - cached.text_w) * 0.5).round() as i32,
+                TextAlign::Right => x + (max_w as f32 - cached.text_w).round() as i32,
+            };
+            let offset_y = y + ((max_h as f32 - cached.line_h) * 0.5).round() as i32;
+            canvas.blit_alpha_mask_clipped(
+                &cached.mask,
+                cached.width,
+                cached.height,
+                offset_x + cached.offset_x,
+                offset_y + cached.offset_y,
+                x,
+                y,
+                x + max_w,
+                y + max_h,
+                style.color,
+            );
+            self.label_cache.insert(Self::cache_key(text, &style), cached);
+            return;
         }
 
         let size = style.size.max(8.0);
@@ -700,18 +990,31 @@ impl TextEngine {
             self.draw_text(canvas, ellipsis, x, y, max_w, max_h, style);
             return;
         }
-        // Cached single-pass glyph-advance cutoff (0 shaping allocations on cache hit!)
+        // Cached single-pass glyph-advance cutoff (zero allocations on cache hit!)
         let budget_i = budget.round() as i32;
-        let byte_end = if text.len() <= 180 {
-            let ekey = (Self::cache_key(text, &style), budget_i);
-            if let Some(&cached_end) = self.ellipsis_cache.get(&ekey) {
+        let byte_end = if text.len() <= MAX_CACHED_TEXT_BYTES {
+            let borrowed = BorrowedEllipsisKey {
+                text,
+                family: style.font_family.unwrap_or(""),
+                monospace: style.monospace,
+                size_tenths: (style.size.max(8.0) * 10.0).round() as u32,
+                bold: style.bold,
+                budget_px: budget_i,
+            };
+            if let Some(&cached_end) = self.ellipsis_cache.get(&borrowed as &dyn EllipsisLookup) {
                 cached_end.min(text.len())
             } else {
                 let end = self.byte_offset_for_x(text, budget, style);
                 if self.ellipsis_cache.len() >= 1024 {
                     self.ellipsis_cache.clear();
                 }
-                self.ellipsis_cache.insert(ekey, end);
+                self.ellipsis_cache.insert(
+                    EllipsisCacheKey {
+                        label: Self::cache_key(text, &style),
+                        budget_px: budget_i,
+                    },
+                    end,
+                );
                 end
             }
         } else {
@@ -721,6 +1024,97 @@ impl TextEngine {
         out.push_str(text[..byte_end].trim_end());
         out.push_str(ellipsis);
         self.draw_text(canvas, &out, x, y, max_w, max_h, style);
+    }
+
+    fn rasterize_wrapped(
+        &mut self,
+        text: &str,
+        max_w: i32,
+        line_spacing: f32,
+        style: &TextStyle<'_>,
+    ) -> CachedWrapped {
+        self.bump_raster_ops();
+        let size = style.size.max(8.0);
+        let line_h = (size * line_spacing.max(1.1)).ceil();
+        let attrs = self.build_attrs(style);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
+        buffer.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
+        buffer.set_size(&mut self.font_system, Some(max_w as f32), None);
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let lines = buffer.layout_runs().count().max(1);
+        let total_h = (lines as f32 * line_h).ceil() as i32;
+
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        let mut samples = std::mem::take(&mut self.samples_scratch);
+        samples.clear();
+
+        buffer.draw(
+            &mut self.font_system,
+            &mut self.swash_cache,
+            Color::WHITE.to_cosmic(),
+            |gx, gy, w, h, color| {
+                let a = color.a();
+                if a == 0 {
+                    return;
+                }
+                for dy in 0..h as i32 {
+                    let py = gy + dy;
+                    for dx in 0..w as i32 {
+                        let px = gx + dx;
+                        min_x = min_x.min(px);
+                        min_y = min_y.min(py);
+                        max_x = max_x.max(px);
+                        max_y = max_y.max(py);
+                        samples.push((px, py, a));
+                    }
+                }
+            },
+        );
+
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        let tick = self.cache_tick;
+
+        if samples.is_empty() {
+            self.samples_scratch = samples;
+            return CachedWrapped {
+                total_h,
+                offset_x: 0,
+                offset_y: 0,
+                width: 0,
+                height: 0,
+                mask: Vec::new(),
+                last_used: tick,
+            };
+        }
+
+        let width = (max_x - min_x + 1) as u32;
+        let height = (max_y - min_y + 1) as u32;
+        let mut mask = vec![0u8; (width * height) as usize];
+        for &(px, py, a) in &samples {
+            let idx = ((py - min_y) as u32 * width + (px - min_x) as u32) as usize;
+            if a > mask[idx] {
+                mask[idx] = a;
+            }
+        }
+        if samples.capacity() > 65_536 {
+            samples = Vec::with_capacity(512);
+        }
+        self.samples_scratch = samples;
+
+        CachedWrapped {
+            total_h,
+            offset_x: min_x,
+            offset_y: min_y,
+            width,
+            height,
+            mask,
+            last_used: tick,
+        }
     }
 
     /// Measures the pixel height of word-wrapped text constrained to `max_w`.
@@ -733,6 +1127,23 @@ impl TextEngine {
     ) -> i32 {
         if text.is_empty() || max_w <= 4 {
             return 0;
+        }
+        let spacing_hundredths = (line_spacing.max(1.1) * 100.0).round() as u32;
+        if text.len() <= MAX_CACHED_WRAPPED_BYTES {
+            let borrowed = BorrowedWrappedKey {
+                text,
+                family: style.font_family.unwrap_or(""),
+                monospace: style.monospace,
+                size_tenths: (style.size.max(8.0) * 10.0).round() as u32,
+                bold: style.bold,
+                max_w,
+                spacing_hundredths,
+            };
+            if let Some(cached) = self.wrapped_cache.get_mut(&borrowed as &dyn WrappedLookup) {
+                self.cache_tick = self.cache_tick.wrapping_add(1);
+                cached.last_used = self.cache_tick;
+                return cached.total_h;
+            }
         }
         let size = style.size.max(8.0);
         let line_h = (size * line_spacing.max(1.1)).ceil();
@@ -763,6 +1174,61 @@ impl TextEngine {
         if text.is_empty() || max_w <= 4 || max_h <= 4 || style.color.a == 0 {
             return 0;
         }
+        let spacing_hundredths = (line_spacing.max(1.1) * 100.0).round() as u32;
+        if text.len() <= MAX_CACHED_WRAPPED_BYTES {
+            let borrowed = BorrowedWrappedKey {
+                text,
+                family: style.font_family.unwrap_or(""),
+                monospace: style.monospace,
+                size_tenths: (style.size.max(8.0) * 10.0).round() as u32,
+                bold: style.bold,
+                max_w,
+                spacing_hundredths,
+            };
+            if let Some(cached) = self.wrapped_cache.get_mut(&borrowed as &dyn WrappedLookup) {
+                self.cache_tick = self.cache_tick.wrapping_add(1);
+                cached.last_used = self.cache_tick;
+                canvas.blit_alpha_mask_clipped(
+                    &cached.mask,
+                    cached.width,
+                    cached.height,
+                    x + cached.offset_x,
+                    y + cached.offset_y,
+                    x,
+                    y,
+                    x + max_w,
+                    y + max_h,
+                    style.color,
+                );
+                return cached.total_h.min(max_h);
+            }
+            self.evict_stale_wrapped();
+            let cached = self.rasterize_wrapped(text, max_w, line_spacing, &style);
+            let total_h = cached.total_h.min(max_h);
+            canvas.blit_alpha_mask_clipped(
+                &cached.mask,
+                cached.width,
+                cached.height,
+                x + cached.offset_x,
+                y + cached.offset_y,
+                x,
+                y,
+                x + max_w,
+                y + max_h,
+                style.color,
+            );
+            self.wrapped_cache.insert(
+                WrappedCacheKey {
+                    label: Self::cache_key(text, &style),
+                    max_w,
+                    spacing_hundredths,
+                },
+                cached,
+            );
+            return total_h;
+        }
+
+        self.bump_raster_ops();
         let size = style.size.max(8.0);
         let line_h = (size * line_spacing.max(1.1)).ceil();
         let attrs = self.build_attrs(&style);
@@ -835,6 +1301,7 @@ impl TextEngine {
         bold: bool,
         italic: bool,
     ) -> RasterizedGlyph {
+        self.bump_raster_ops();
         let size = size_px.max(8.0);
         let line_h = (size * 1.28).ceil();
         let mut s = [0u8; 4];
@@ -934,6 +1401,40 @@ mod tests {
         let mut shm = vec![0u8; canvas.as_rgba_bytes().len()];
         canvas.write_wl_shm_argb8888(&mut shm);
         assert!(shm.iter().any(|&b| b != 0));
+
+        // Non-ASCII hex strings must never panic on UTF-8 char boundaries
+        assert_eq!(Color::from_hex("#ééé"), None);
+        assert_eq!(Color::from_hex("#ü1234"), None);
+
+        // Wrapped text cache renders cleanly and matches measured height
+        let mut wrap_canvas = Canvas::new(160, 120).unwrap();
+        let h_meas = text.measure_wrapped_height(
+            "VEXEL DE wrapped text cache verification across multiple words",
+            140,
+            1.35,
+            TextStyle::default(),
+        );
+        let h_draw1 = text.draw_text_wrapped(
+            &mut wrap_canvas,
+            "VEXEL DE wrapped text cache verification across multiple words",
+            8,
+            8,
+            140,
+            100,
+            1.35,
+            TextStyle::default(),
+        );
+        let h_draw2 = text.draw_text_wrapped(
+            &mut wrap_canvas,
+            "VEXEL DE wrapped text cache verification across multiple words",
+            8,
+            8,
+            140,
+            100,
+            1.35,
+            TextStyle::default(),
+        );
+        assert!(h_meas > 0 && h_draw1 == h_draw2 && h_draw1 == h_meas.min(100));
     }
 
     #[test]

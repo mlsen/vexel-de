@@ -17,6 +17,9 @@ impl Color {
 
     pub fn from_hex(hex: &str) -> Option<Self> {
         let h = hex.strip_prefix('#').unwrap_or(hex);
+        if !h.is_ascii() {
+            return None;
+        }
         match h.len() {
             6 => Some(Self {
                 r: u8::from_str_radix(&h[0..2], 16).ok()?,

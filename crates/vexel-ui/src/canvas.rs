@@ -396,6 +396,12 @@ impl Canvas {
         if mw == 0 || mh == 0 || color.a == 0 {
             return;
         }
+        let Some(expected_mask) = (mw as usize).checked_mul(mh as usize) else {
+            return;
+        };
+        if mask.len() < expected_mask {
+            return;
+        }
         let cw = self.pixmap.width() as i32;
         let ch = self.pixmap.height() as i32;
         let cx0 = clip_x0.max(0).min(cw);
@@ -489,12 +495,27 @@ impl Canvas {
         if src_w == 0 || src_h == 0 || dst_w <= 0 || dst_h <= 0 {
             return;
         }
-        if src_rgba.len() < (src_w as usize * src_h as usize * 4) {
+        let Some(expected) = (src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return;
+        };
+        if src_rgba.len() < expected {
             return;
         }
-        for dy in 0..dst_h {
+        let cw = self.pixmap.width() as i32;
+        let ch = self.pixmap.height() as i32;
+        let dx_start = (-dst_x).max(0).min(dst_w);
+        let dy_start = (-dst_y).max(0).min(dst_h);
+        let dx_end = (cw - dst_x).clamp(0, dst_w);
+        let dy_end = (ch - dst_y).clamp(0, dst_h);
+        if dx_start >= dx_end || dy_start >= dy_end {
+            return;
+        }
+        for dy in dy_start..dy_end {
             let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
-            for dx in 0..dst_w {
+            for dx in dx_start..dx_end {
                 let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize;
                 let off = (sy * src_w as usize + sx) * 4;
                 let a = src_rgba[off + 3];
@@ -527,7 +548,19 @@ impl Canvas {
         }
         let sw = src_w as usize;
         let sh = src_h as usize;
-        if src_rgba.len() < sw * sh * 4 {
+        let Some(expected) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if src_rgba.len() < expected {
+            return;
+        }
+        let cw = self.pixmap.width() as i32;
+        let ch = self.pixmap.height() as i32;
+        let dx_start = (-dst_x).max(0).min(dst_w);
+        let dy_start = (-dst_y).max(0).min(dst_h);
+        let dx_end = (cw - dst_x).clamp(0, dst_w);
+        let dy_end = (ch - dst_y).clamp(0, dst_h);
+        if dx_start >= dx_end || dy_start >= dy_end {
             return;
         }
 
@@ -538,13 +571,13 @@ impl Canvas {
         let dh_f = dst_h as f32;
 
         if downscale {
-            for dy in 0..dst_h {
+            for dy in dy_start..dy_end {
                 let fy0 = (dy as f32) * sh_f / dh_f;
                 let fy1 = ((dy + 1) as f32) * sh_f / dh_f;
                 let y_start = (fy0.floor() as usize).min(sh - 1);
                 let y_end = (fy1.ceil() as usize).clamp(y_start + 1, sh);
 
-                for dx in 0..dst_w {
+                for dx in dx_start..dx_end {
                     let fx0 = (dx as f32) * sw_f / dw_f;
                     let fx1 = ((dx + 1) as f32) * sw_f / dw_f;
                     let x_start = (fx0.floor() as usize).min(sw - 1);
@@ -595,14 +628,14 @@ impl Canvas {
                 }
             }
         } else {
-            for dy in 0..dst_h {
+            for dy in dy_start..dy_end {
                 let fy = ((dy as f32 + 0.5) * sh_f / dh_f - 0.5).clamp(0.0, (sh - 1) as f32);
                 let y0 = fy.floor() as usize;
                 let y1 = (y0 + 1).min(sh - 1);
                 let ty = fy - y0 as f32;
                 let ity = 1.0 - ty;
 
-                for dx in 0..dst_w {
+                for dx in dx_start..dx_end {
                     let fx = ((dx as f32 + 0.5) * sw_f / dw_f - 0.5).clamp(0.0, (sw - 1) as f32);
                     let x0 = fx.floor() as usize;
                     let x1 = (x0 + 1).min(sw - 1);
@@ -664,7 +697,10 @@ impl Canvas {
         }
         let sw = src_w as usize;
         let sh = src_h as usize;
-        if src_rgba.len() < sw * sh * 4 {
+        let Some(expected) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if src_rgba.len() < expected {
             return;
         }
         let cw = self.pixmap.width() as i32;
@@ -857,7 +893,13 @@ impl Canvas {
         if src_w == 0 || src_h == 0 || vp_w <= 0 || vp_h <= 0 || zoom <= 0.001 {
             return;
         }
-        if src_rgba.len() < (src_w as usize * src_h as usize * 4) {
+        let Some(expected) = (src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return;
+        };
+        if src_rgba.len() < expected {
             return;
         }
         let cw = self.pixmap.width() as i32;

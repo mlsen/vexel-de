@@ -87,7 +87,15 @@ pub fn decode_png_thumbnail(bytes: &[u8], max_dim: u32) -> Option<(IconPixmap, u
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let hdr = reader.info();
+    if hdr.width == 0 || hdr.height == 0 || hdr.width > 8192 || hdr.height > 8192 {
+        return None;
+    }
+    let out_len = reader.output_buffer_size();
+    if out_len == 0 || out_len > 8192 * 8192 * 4 {
+        return None;
+    }
+    let mut buf = vec![0u8; out_len];
     let info = reader.next_frame(&mut buf).ok()?;
     let raw = &buf[..info.buffer_size()];
     let w = info.width;
@@ -173,7 +181,15 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Option<IconPixmap> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let hdr = reader.info();
+    if hdr.width == 0 || hdr.height == 0 || hdr.width > 1024 || hdr.height > 1024 {
+        return None;
+    }
+    let out_len = reader.output_buffer_size();
+    if out_len == 0 || out_len > 1024 * 1024 * 4 {
+        return None;
+    }
+    let mut buf = vec![0u8; out_len];
     let info = reader.next_frame(&mut buf).ok()?;
     let raw = &buf[..info.buffer_size()];
     let w = info.width;
@@ -710,7 +726,116 @@ fn collect_existing_theme_search_dirs(
     dirs
 }
 
-type IconCacheKey = (String, String, bool, bool, u32, Option<[u8; 4]>);
+trait IconCacheLookup {
+    fn icon_name(&self) -> &str;
+    fn extra_theme_path(&self) -> &str;
+    fn prefer_dark(&self) -> bool;
+    fn prefer_panel(&self) -> bool;
+    fn target_px(&self) -> u32;
+    fn tint_key(&self) -> Option<[u8; 4]>;
+}
+
+impl PartialEq for dyn IconCacheLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.target_px() == other.target_px()
+            && self.prefer_dark() == other.prefer_dark()
+            && self.prefer_panel() == other.prefer_panel()
+            && self.tint_key() == other.tint_key()
+            && self.icon_name() == other.icon_name()
+            && self.extra_theme_path() == other.extra_theme_path()
+    }
+}
+
+impl Eq for dyn IconCacheLookup + '_ {}
+
+impl std::hash::Hash for dyn IconCacheLookup + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.icon_name().hash(state);
+        self.extra_theme_path().hash(state);
+        self.prefer_dark().hash(state);
+        self.prefer_panel().hash(state);
+        self.target_px().hash(state);
+        self.tint_key().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IconCacheKey {
+    icon_name: String,
+    extra_theme_path: String,
+    prefer_dark: bool,
+    prefer_panel: bool,
+    target_px: u32,
+    tint_key: Option<[u8; 4]>,
+}
+
+impl IconCacheLookup for IconCacheKey {
+    fn icon_name(&self) -> &str {
+        &self.icon_name
+    }
+    fn extra_theme_path(&self) -> &str {
+        &self.extra_theme_path
+    }
+    fn prefer_dark(&self) -> bool {
+        self.prefer_dark
+    }
+    fn prefer_panel(&self) -> bool {
+        self.prefer_panel
+    }
+    fn target_px(&self) -> u32 {
+        self.target_px
+    }
+    fn tint_key(&self) -> Option<[u8; 4]> {
+        self.tint_key
+    }
+}
+
+impl std::hash::Hash for IconCacheKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.icon_name.as_str().hash(state);
+        self.extra_theme_path.as_str().hash(state);
+        self.prefer_dark.hash(state);
+        self.prefer_panel.hash(state);
+        self.target_px.hash(state);
+        self.tint_key.hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn IconCacheLookup + 'a> for IconCacheKey {
+    fn borrow(&self) -> &(dyn IconCacheLookup + 'a) {
+        self
+    }
+}
+
+struct BorrowedIconKey<'a> {
+    icon_name: &'a str,
+    extra_theme_path: &'a str,
+    prefer_dark: bool,
+    prefer_panel: bool,
+    target_px: u32,
+    tint_key: Option<[u8; 4]>,
+}
+
+impl IconCacheLookup for BorrowedIconKey<'_> {
+    fn icon_name(&self) -> &str {
+        self.icon_name
+    }
+    fn extra_theme_path(&self) -> &str {
+        self.extra_theme_path
+    }
+    fn prefer_dark(&self) -> bool {
+        self.prefer_dark
+    }
+    fn prefer_panel(&self) -> bool {
+        self.prefer_panel
+    }
+    fn target_px(&self) -> u32 {
+        self.target_px
+    }
+    fn tint_key(&self) -> Option<[u8; 4]> {
+        self.tint_key
+    }
+}
 
 /// Caching Freedesktop icon resolver + rasterizer shared across taskbar, tray, start menu & launcher.
 #[derive(Default)]
@@ -837,15 +962,16 @@ impl IconLoader {
         } else {
             None
         };
-        let key = (
-            icon_name.to_string(),
-            extra_theme_path.unwrap_or_default().to_string(),
+        let extra = extra_theme_path.unwrap_or_default();
+        let borrowed = BorrowedIconKey {
+            icon_name,
+            extra_theme_path: extra,
             prefer_dark,
             prefer_panel,
             target_px,
             tint_key,
-        );
-        if !self.cache.contains_key(&key) {
+        };
+        if !self.cache.contains_key(&borrowed as &dyn IconCacheLookup) {
             if self.cache.len() >= 512 {
                 self.cache.clear();
             }
@@ -857,9 +983,19 @@ impl IconLoader {
             let loaded = self
                 .resolve_cached_path(icon_name, extra_theme_path, prefer_dark, prefer_panel)
                 .and_then(|p| load_icon_file(&p, target_px, tint));
-            self.cache.insert(key.clone(), loaded);
+            let key = IconCacheKey {
+                icon_name: icon_name.to_string(),
+                extra_theme_path: extra.to_string(),
+                prefer_dark,
+                prefer_panel,
+                target_px,
+                tint_key,
+            };
+            self.cache.insert(key, loaded);
         }
-        self.cache.get(&key).and_then(|opt| opt.as_ref())
+        self.cache
+            .get(&borrowed as &dyn IconCacheLookup)
+            .and_then(|opt| opt.as_ref())
     }
 
     pub fn load(
