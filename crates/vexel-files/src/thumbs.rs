@@ -120,23 +120,23 @@ pub fn decode_thumbnail(path: &Path, size: u64, is_remote: bool) -> Option<Thumb
     }
 
     let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    if let Ok((w, h)) = reader.into_dimensions() {
-        if w == 0
-            || h == 0
-            || w > MAX_IMAGE_DIM
-            || h > MAX_IMAGE_DIM
-            || (w as u64) * (h as u64) > MAX_IMAGE_PIXELS
-        {
-            return None;
-        }
+    let (w, h) = reader.into_dimensions().ok()?;
+    if w == 0
+        || h == 0
+        || w > MAX_IMAGE_DIM
+        || h > MAX_IMAGE_DIM
+        || (w as u64) * (h as u64) > MAX_IMAGE_PIXELS
+    {
+        return None;
     }
 
-    let img = ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .decode()
-        .ok()?;
+    let mut decode_reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    decode_reader.limits(limits);
+    let img = decode_reader.decode().ok()?;
 
     let (orig_w, orig_h) = (img.width(), img.height());
     if orig_w == 0 || orig_h == 0 {

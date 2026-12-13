@@ -349,7 +349,7 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
 
 pub fn unique_dest_path(dest_dir: &Path, name: &str) -> PathBuf {
     let candidate = dest_dir.join(name);
-    if !candidate.exists() {
+    if fs::symlink_metadata(&candidate).is_err() {
         return candidate;
     }
     let stem = Path::new(name)
@@ -361,16 +361,25 @@ pub fn unique_dest_path(dest_dir: &Path, name: &str) -> PathBuf {
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
 
-    for i in 1..1000 {
+    for i in 1..10_000 {
         let next = dest_dir.join(format!("{stem} ({i}){ext}"));
-        if !next.exists() {
+        if fs::symlink_metadata(&next).is_err() {
             return next;
         }
     }
-    dest_dir.join(format!("{stem}_copy{ext}"))
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dest_dir.join(format!("{stem}_{ts}{ext}"))
 }
 
-pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+const MAX_COPY_DEPTH: usize = 128;
+
+fn copy_recursive_inner(src: &Path, dst: &Path, depth: usize) -> io::Result<()> {
+    if depth >= MAX_COPY_DEPTH {
+        return Err(io::Error::other("maximum directory copy depth exceeded"));
+    }
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         let target = fs::read_link(src)?;
@@ -384,12 +393,37 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+            copy_recursive_inner(&entry.path(), &dst.join(entry.file_name()), depth + 1)?;
         }
     } else {
         fs::copy(src, dst)?;
     }
     Ok(())
+}
+
+pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        if let Ok(canon_src) = fs::canonicalize(src) {
+            let dst_parent_canon = dst
+                .parent()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .map(|p| match dst.file_name() {
+                    Some(name) => p.join(name),
+                    None => p,
+                });
+            let dst_canon = fs::canonicalize(dst).ok().or(dst_parent_canon);
+            if let Some(d) = dst_canon {
+                if d == canon_src || d.starts_with(&canon_src) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cannot copy a directory into itself",
+                    ));
+                }
+            }
+        }
+    }
+    copy_recursive_inner(src, dst, 0)
 }
 
 pub fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
@@ -773,12 +807,18 @@ fn build_extract_commands(archive: &Path, staging_dir: &Path) -> Vec<Command> {
 
     let mk_tar = || {
         let mut c = Command::new("tar");
-        c.arg("-xf").arg(archive).arg("-C").arg(staging_dir);
+        c.args(["--force-local", "--no-same-owner", "--no-same-permissions", "-xf"])
+            .arg(archive)
+            .arg("-C")
+            .arg(staging_dir);
         c
     };
     let mk_bsdtar = || {
         let mut c = Command::new("bsdtar");
-        c.arg("-xf").arg(archive).arg("-C").arg(staging_dir);
+        c.args(["--no-same-owner", "--no-same-permissions", "-xf"])
+            .arg(archive)
+            .arg("-C")
+            .arg(staging_dir);
         c
     };
     let mk_7z = |bin: &str| {
@@ -788,17 +828,21 @@ fn build_extract_commands(archive: &Path, staging_dir: &Path) -> Vec<Command> {
             .arg("-bd")
             .arg("-p")
             .arg(format!("-o{}", staging_dir.display()))
+            .arg("--")
             .arg(archive);
         c
     };
     let mk_unzip = || {
         let mut c = Command::new("unzip");
-        c.args(["-q", "-o"]).arg(archive).arg("-d").arg(staging_dir);
+        c.args(["-q", "-o", "--"])
+            .arg(archive)
+            .arg("-d")
+            .arg(staging_dir);
         c
     };
     let mk_unrar = || {
         let mut c = Command::new("unrar");
-        c.args(["x", "-o+", "-inul", "-p-"])
+        c.args(["x", "-o+", "-inul", "-p-", "--"])
             .arg(archive)
             .arg(format!("{}/", staging_dir.display()));
         c
@@ -926,10 +970,11 @@ pub fn compress_to_tar_gz(src: &Path, dest_dir: &Path) -> Result<PathBuf, String
     let out_file = unique_dest_path(dest_dir, &format!("{name}.tar.gz"));
 
     let status = Command::new("tar")
-        .arg("-czf")
+        .args(["--force-local", "-czf"])
         .arg(&out_file)
         .arg("-C")
         .arg(parent)
+        .arg("--")
         .arg(name)
         .status()
         .map_err(|e| format!("tar konnte nicht gestartet werden: {e}"))?;

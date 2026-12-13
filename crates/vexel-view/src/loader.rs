@@ -231,10 +231,27 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_uppercase())
         .unwrap_or_else(|| "IMG".into());
-    let reader = image::ImageReader::open(path)
+    const MAX_VIEW_DIM: u32 = 32_768;
+    const MAX_VIEW_PIXELS: u64 = 200_000_000;
+    let dim_reader = image::ImageReader::open(path)
         .map_err(|e| format!("Datei nicht lesbar: {e}"))?
         .with_guessed_format()
         .map_err(|e| format!("Format unbekannt: {e}"))?;
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| format!("Bilddimensionen ungültig: {e}"))?;
+    if w == 0 || h == 0 || w > MAX_VIEW_DIM || h > MAX_VIEW_DIM || (w as u64) * (h as u64) > MAX_VIEW_PIXELS {
+        return Err(format!("Bild zu groß ({w}x{h})"));
+    }
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|e| format!("Datei nicht lesbar: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("Format unbekannt: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_VIEW_DIM);
+    limits.max_image_height = Some(MAX_VIEW_DIM);
+    limits.max_alloc = Some(1024 * 1024 * 1024);
+    reader.limits(limits);
     let mut img = reader
         .decode()
         .map_err(|e| format!("Dekodieren fehlgeschlagen: {e}"))?;

@@ -540,6 +540,12 @@ struct TempCredFile {
 
 impl TempCredFile {
     fn create(username: &str, password: &str, domain: &str) -> Result<Self, String> {
+        if username.contains(['\r', '\n', '\0'])
+            || password.contains(['\r', '\n', '\0'])
+            || domain.contains(['\r', '\n', '\0'])
+        {
+            return Err("Credentials enthalten ungültige Steuerzeichen".into());
+        }
         let dir = env::var("XDG_RUNTIME_DIR")
             .ok()
             .filter(|s| !s.is_empty())
@@ -557,7 +563,7 @@ impl TempCredFile {
             .mode(0o600)
             .open(&path)
             .map_err(|e| format!("Credentials-Datei fehlgeschlagen: {e}"))?;
-        writeln!(f, "username={username}")
+        let write_res = writeln!(f, "username={username}")
             .and_then(|_| writeln!(f, "password={password}"))
             .and_then(|_| {
                 if !domain.is_empty() {
@@ -565,10 +571,54 @@ impl TempCredFile {
                 } else {
                     Ok(())
                 }
-            })
-            .map_err(|e| format!("Credentials schreiben fehlgeschlagen: {e}"))?;
+            });
+        if let Err(e) = write_res {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            return Err(format!("Credentials schreiben fehlgeschlagen: {e}"));
+        }
         Ok(Self { path })
     }
+}
+
+fn find_bin_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    env::split_paths(&path_var)
+        .map(|d| d.join(bin))
+        .find(|p| p.is_file())
+}
+
+fn is_setuid_root(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.mode() & 0o4000) != 0 && m.uid() == 0)
+        .unwrap_or(false)
+}
+
+fn privileged_command(program: &str) -> Option<Command> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Some(Command::new(program));
+    }
+    if let Some(pkexec) = [
+        Path::new("/run/wrappers/bin/pkexec"),
+        Path::new("/usr/bin/pkexec"),
+        Path::new("/bin/pkexec"),
+    ]
+    .into_iter()
+    .find(|p| is_setuid_root(p))
+    .map(Path::to_path_buf)
+    .or_else(|| find_bin_in_path("pkexec").filter(|p| is_setuid_root(p)))
+    {
+        let mut c = Command::new(pkexec);
+        c.arg(program);
+        return Some(c);
+    }
+    if let Some(run0) = find_bin_in_path("run0") {
+        let mut c = Command::new(run0);
+        c.args(["--background=", "--", program]);
+        return Some(c);
+    }
+    None
 }
 
 impl Drop for TempCredFile {
@@ -702,9 +752,9 @@ fn mount_smb(
     }
 
     // Kernel CIFS mount via Polkit (`pkexec mount -t cifs`)
-    if !has_command("pkexec") {
+    let Some(mut cmd) = privileged_command("mount") else {
         return Err(vexel_i18n::t("files.err.smb_tools_missing"));
-    }
+    };
 
     let mp = managed_mount_point(NetworkProtocol::Smb, host, share);
     fs::create_dir_all(&mp).map_err(|e| format!("Mountpoint-Fehler: {e}"))?;
@@ -727,13 +777,13 @@ fn mount_smb(
         format!("guest,uid={uid},gid={gid},iocharset=utf8,file_mode=0644,dir_mode=0755")
     };
 
-    let out = Command::new("pkexec")
-        .args(["mount", "-t", "cifs", &unc])
+    let out = cmd
+        .args(["-t", "cifs", &unc])
         .arg(&mp)
         .args(["-o", &opts])
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("pkexec mount fehlgeschlagen: {e}"))?;
+        .map_err(|e| format!("mount fehlgeschlagen: {e}"))?;
 
     if out.status.success() {
         Ok(mp)
@@ -751,13 +801,12 @@ fn mount_smb(
 fn mount_nfs(host: &str, export: &str) -> Result<PathBuf, String> {
     let source = format!("{host}:{export}");
 
-    if has_command("pkexec") {
+    if let Some(mut cmd) = privileged_command("mount") {
         let mp = managed_mount_point(NetworkProtocol::Nfs, host, export);
         fs::create_dir_all(&mp).map_err(|e| format!("Mountpoint-Fehler: {e}"))?;
 
-        let out = Command::new("pkexec")
+        let out = cmd
             .args([
-                "mount",
                 "-t",
                 "nfs",
                 "-o",
@@ -767,7 +816,7 @@ fn mount_nfs(host: &str, export: &str) -> Result<PathBuf, String> {
             .arg(&mp)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("pkexec mount fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("mount fehlgeschlagen: {e}"))?;
 
         if out.status.success() {
             return Ok(mp);
@@ -830,12 +879,14 @@ pub fn unmount_network_share(mount: &NetworkMount) -> Result<(), String> {
                 }
             }
 
-            let out = Command::new("pkexec")
-                .arg("umount")
+            let mut cmd = privileged_command("umount")
+                .ok_or_else(|| "Weder pkexec noch run0 verfügbar".to_string())?;
+            let out = cmd
+                .arg("--")
                 .arg(&mount.mount_point)
                 .stdin(Stdio::null())
                 .output()
-                .map_err(|e| format!("pkexec umount fehlgeschlagen: {e}"))?;
+                .map_err(|e| format!("umount fehlgeschlagen: {e}"))?;
             if out.status.success() {
                 cleanup_managed_mount_dir(&mount.mount_point);
                 Ok(())
@@ -862,8 +913,8 @@ pub fn discover_remote_shares(
     password: &str,
 ) -> Result<Vec<String>, String> {
     let host = host.trim();
-    if host.is_empty() {
-        return Err("Bitte zuerst einen Server / Hostnamen eingeben.".into());
+    if host.is_empty() || host.starts_with('-') || host.chars().any(char::is_whitespace) {
+        return Err("Bitte einen gültigen Server / Hostnamen eingeben.".into());
     }
 
     match protocol {

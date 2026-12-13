@@ -2,11 +2,13 @@ use std::env;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Native Linux PTY (`openpty` + `fork` + `setsid` + `TIOCSCTTY`) with zero external crate bloat.
 pub struct Pty {
     master: OwnedFd,
     child_pid: libc::pid_t,
+    exited: AtomicBool,
 }
 
 impl Pty {
@@ -50,8 +52,37 @@ impl Pty {
             }
         }
 
+        // Pre-build argv and envp BEFORE fork() so the child executes strictly async-signal-safe syscalls.
         let (prog, argv) = build_exec_args(command);
         let cwd_c = cwd.and_then(|s| CString::new(s).ok());
+        let mut c_ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
+        c_ptrs.push(std::ptr::null());
+
+        let strip_display = env::var("VEXEL_SESSION_BACKEND").as_deref() == Ok("winit");
+        let mut env_cstrings: Vec<CString> = Vec::new();
+        for (k, v) in env::vars() {
+            if matches!(k.as_str(), "TERM" | "COLORTERM" | "TERM_PROGRAM") {
+                continue;
+            }
+            if strip_display && k == "DISPLAY" {
+                continue;
+            }
+            if let Ok(entry) = CString::new(format!("{k}={v}")) {
+                env_cstrings.push(entry);
+            }
+        }
+        for pair in [
+            "TERM=xterm-256color",
+            "COLORTERM=truecolor",
+            "TERM_PROGRAM=vexel-term",
+        ] {
+            if let Ok(entry) = CString::new(pair) {
+                env_cstrings.push(entry);
+            }
+        }
+        let mut env_ptrs: Vec<*const libc::c_char> =
+            env_cstrings.iter().map(|s| s.as_ptr()).collect();
+        env_ptrs.push(std::ptr::null());
 
         let pid = unsafe { libc::fork() };
         if pid < 0 {
@@ -63,7 +94,7 @@ impl Pty {
         }
 
         if pid == 0 {
-            // Child process
+            // Child process — strictly async-signal-safe libc calls only!
             unsafe {
                 libc::close(master_fd);
                 libc::setsid();
@@ -86,22 +117,8 @@ impl Pty {
                 if let Some(ref dir) = cwd_c {
                     libc::chdir(dir.as_ptr());
                 }
-            }
 
-            env::set_var("TERM", "xterm-256color");
-            env::set_var("COLORTERM", "truecolor");
-            env::set_var("TERM_PROGRAM", "vexel-term");
-            // Only strip DISPLAY when running nested (winit) so host X11 doesn't leak;
-            // on bare-metal DRM keep DISPLAY for xwayland-satellite X11 apps.
-            if env::var("VEXEL_SESSION_BACKEND").as_deref() == Ok("winit") {
-                env::remove_var("DISPLAY");
-            }
-
-            let mut c_ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
-            c_ptrs.push(std::ptr::null());
-
-            unsafe {
-                libc::execvp(prog.as_ptr(), c_ptrs.as_ptr());
+                libc::execvpe(prog.as_ptr(), c_ptrs.as_ptr(), env_ptrs.as_ptr());
                 libc::_exit(127);
             }
         }
@@ -114,6 +131,7 @@ impl Pty {
         Ok(Self {
             master: unsafe { OwnedFd::from_raw_fd(master_fd) },
             child_pid: pid,
+            exited: AtomicBool::new(false),
         })
     }
 
@@ -191,9 +209,17 @@ impl Pty {
     }
 
     pub fn try_wait_exited(&self) -> bool {
+        if self.exited.load(Ordering::Acquire) {
+            return true;
+        }
         let mut status: libc::c_int = 0;
         let res = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
-        res > 0
+        if res > 0 || (res < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)) {
+            self.exited.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns `true` if a foreground process other than the initial shell is currently active on this PTY.
@@ -220,11 +246,34 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        unsafe {
-            libc::kill(self.child_pid, libc::SIGHUP);
-            let mut status: libc::c_int = 0;
-            libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+        if self.exited.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let pid = self.child_pid;
+        unsafe {
+            libc::kill(pid, libc::SIGHUP);
+            let mut status: libc::c_int = 0;
+            if libc::waitpid(pid, &mut status, libc::WNOHANG) > 0 {
+                return;
+            }
+        }
+        // Reap cleanly off the UI thread so closing a tab never blocks or leaves a <defunct> zombie.
+        let _ = std::thread::Builder::new()
+            .name("vexel-pty-reap".into())
+            .spawn(move || {
+                let mut status: libc::c_int = 0;
+                for _ in 0..20 {
+                    let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                    if rc != 0 {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut status, 0);
+                }
+            });
     }
 }
 

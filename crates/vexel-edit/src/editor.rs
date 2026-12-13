@@ -122,6 +122,15 @@ impl EditorBuffer {
         let mut buf = Self::new_empty();
         buf.lang = Language::from_path(Some(&path));
         if path.exists() {
+            const MAX_EDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.len() > MAX_EDIT_FILE_BYTES {
+                    return Err(format!(
+                        "{}: file exceeds 64 MiB limit",
+                        vexel_i18n::t("ux.edit_read_error")
+                    ));
+                }
+            }
             let raw = fs::read_to_string(&path)
                 .map_err(|e| format!("{}: {e}", vexel_i18n::t("ux.edit_read_error")))?;
             let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
@@ -264,8 +273,16 @@ impl EditorBuffer {
             row: self.row,
             col: self.col,
         });
-        if self.undo_stack.len() > 200 {
-            self.undo_stack.remove(0);
+        const MAX_UNDO_BYTES: usize = 32 * 1024 * 1024;
+        let snapshot_bytes = |s: &UndoSnapshot| -> usize {
+            s.lines.iter().map(|l| l.len() + 24).sum::<usize>() + 48
+        };
+        let mut total_bytes: usize = self.undo_stack.iter().map(snapshot_bytes).sum();
+        while self.undo_stack.len() > 200
+            || (self.undo_stack.len() > 8 && total_bytes > MAX_UNDO_BYTES)
+        {
+            let removed = self.undo_stack.remove(0);
+            total_bytes = total_bytes.saturating_sub(snapshot_bytes(&removed));
             self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(1));
         }
         self.redo_stack.clear();
@@ -1020,7 +1037,10 @@ pub fn scan_project_files(root: &Path, max_entries: usize) -> Vec<ProjectEntry> 
                     return None;
                 }
                 let path = e.path();
-                let is_dir = path.is_dir();
+                // Do not follow symlinks while walking project trees (prevents infinite symlink cycles)
+                let is_dir = fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_dir())
+                    .unwrap_or(false);
                 if is_dir && SKIP_DIRS.contains(&name.as_str()) {
                     return None;
                 }

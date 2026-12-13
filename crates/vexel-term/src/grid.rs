@@ -739,12 +739,22 @@ impl Perform for TerminalGrid {
             'A' => {
                 self.wrap_pending = false;
                 let n = param_or(params, 0, 1);
-                self.cursor_row = self.cursor_row.saturating_sub(n).max(self.scroll_top);
+                let top_bound = if self.cursor_row >= self.scroll_top {
+                    self.scroll_top
+                } else {
+                    0
+                };
+                self.cursor_row = self.cursor_row.saturating_sub(n).max(top_bound);
             }
             'B' | 'e' => {
                 self.wrap_pending = false;
                 let n = param_or(params, 0, 1);
-                self.cursor_row = (self.cursor_row + n).min(self.scroll_bottom);
+                let bot_bound = if self.cursor_row <= self.scroll_bottom {
+                    self.scroll_bottom
+                } else {
+                    self.rows.saturating_sub(1)
+                };
+                self.cursor_row = (self.cursor_row + n).min(bot_bound);
             }
             'C' | 'a' => {
                 self.wrap_pending = false;
@@ -914,15 +924,19 @@ impl Perform for TerminalGrid {
             'm' => self.apply_sgr(params),
             'n' => {
                 let mode = param_raw(params, 0, 0);
-                if mode == 6 {
-                    let resp = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
-                    self.outgoing_responses.push(resp.into_bytes());
-                } else if mode == 5 {
-                    self.outgoing_responses.push(b"\x1b[0n".to_vec());
+                if self.outgoing_responses.len() < 64 {
+                    if mode == 6 {
+                        let resp = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
+                        self.outgoing_responses.push(resp.into_bytes());
+                    } else if mode == 5 {
+                        self.outgoing_responses.push(b"\x1b[0n".to_vec());
+                    }
                 }
             }
             'c' if intermediates.is_empty() => {
-                self.outgoing_responses.push(b"\x1b[?62;c".to_vec());
+                if self.outgoing_responses.len() < 64 {
+                    self.outgoing_responses.push(b"\x1b[?62;c".to_vec());
+                }
             }
             'q' if intermediates == *b" " => {
                 // DECSCUSR: CSI Ps SP q (0=default, 1/2=block, 3/4=underline, 5/6=beam)
@@ -961,8 +975,9 @@ impl Perform for TerminalGrid {
             }
             b'M' => self.reverse_index(),
             b'c' => {
-                let (c, r) = (self.cols, self.rows);
+                let (c, r, sb) = (self.cols, self.rows, self.max_scrollback);
                 *self = TerminalGrid::new(c, r);
+                self.max_scrollback = sb;
             }
             _ => {}
         }
