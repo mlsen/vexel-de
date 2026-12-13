@@ -1502,6 +1502,9 @@ fn app_badge(app_id: &str, title: &str) -> String {
     if lower.contains("task") || lower.contains("btop") {
         return "TM".to_string();
     }
+    if lower.contains("disk") || lower.contains("baobab") {
+        return "DK".to_string();
+    }
     if lower.contains("firefox") || lower.contains("chrom") {
         return "WB".to_string();
     }

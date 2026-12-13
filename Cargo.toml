@@ -19,6 +19,7 @@ members = [
   "crates/vexel-clip",
   "crates/vexel-edit",
   "crates/vexel-store",
+  "crates/vexel-disk",
 ]
 
 [workspace.package]

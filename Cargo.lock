@@ -2960,6 +2960,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vexel-disk"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "smithay-client-toolkit",
+ "tracing",
+ "tracing-subscriber",
+ "vexel-i18n",
+ "vexel-protocol",
+ "vexel-ui",
+ "wayland-client",
+]
+
+[[package]]
 name = "vexel-edit"
 version = "0.1.0"
 dependencies = [

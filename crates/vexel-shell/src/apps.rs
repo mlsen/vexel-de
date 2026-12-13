@@ -176,6 +176,15 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
             "install apps packages updates",
         ),
         builtin_vexel_app(
+            "disk",
+            "vexel-disk",
+            "DK",
+            "drive-harddisk",
+            "vexel-disk",
+            &["Disk Usage", "Storage Analyzer", "Baobab", "Speicherplatz", "Aufräumen"],
+            "disk space storage cleanup treemap sunburst cache nix gc",
+        ),
+        builtin_vexel_app(
             "foot",
             "foot -f monospace:size=11",
             "FT",

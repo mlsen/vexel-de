@@ -1,0 +1,1253 @@
+mod scanner;
+mod ui;
+mod viz;
+
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    output::{OutputHandler, OutputState},
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        xdg::{
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+            XdgShell,
+        },
+        WaylandSurface,
+    },
+    shm::{slot::SlotPool, Shm, ShmHandler},
+};
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+use vexel_protocol::Theme;
+use vexel_ui::{
+    query_wm_locale, query_wm_theme, Canvas, KeyRepeater, ScrollbarHit, TextEngine,
+};
+use wayland_client::{
+    globals::registry_queue_init,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    Connection, QueueHandle,
+};
+
+use crate::scanner::{
+    delete_permanently, format_bytes, move_to_trash, open_in_files, open_in_terminal, CleanupEntry,
+    CleanupKind, DiskTree, DiskWorker, VolumeInfo, WorkerCmd, WorkerEvent,
+};
+use crate::ui::{DiskHit, DiskRenderer, DiskTab, ModalInfo, RenderView, ScanProgressView};
+use crate::viz::VizMode;
+
+const BTN_LEFT: u32 = 0x110;
+const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
+
+#[derive(Debug, Clone)]
+enum PendingConfirm {
+    TrashNode { node_id: usize, name: String, size: u64 },
+    DeleteNode { node_id: usize, name: String, size: u64 },
+    RunCleanup { kind: CleanupKind, size: u64 },
+}
+
+struct ScanProgress {
+    path: PathBuf,
+    bytes: u64,
+    files: u64,
+    dirs: u64,
+    started: Instant,
+}
+
+struct DiskApp {
+    registry_state: RegistryState,
+    #[allow(dead_code)]
+    compositor_state: CompositorState,
+    output_state: OutputState,
+    seat_state: SeatState,
+    shm: Shm,
+    #[allow(dead_code)]
+    xdg_shell: XdgShell,
+
+    window: Window,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    buf_scale: u32,
+    configured: bool,
+    dirty: bool,
+    exit: bool,
+
+    theme: Theme,
+    tab: DiskTab,
+    viz_mode: VizMode,
+    home_path: Option<PathBuf>,
+    volumes: Vec<VolumeInfo>,
+    active_scan_root: PathBuf,
+    tree: Option<DiskTree>,
+    current_node: usize,
+    selected_node: Option<usize>,
+    hovered_node: Option<usize>,
+    scroll_row: usize,
+    hovered: Option<DiskHit>,
+    last_click: Option<(usize, Instant)>,
+
+    list_sb_hovered: bool,
+    list_sb_drag_offset: Option<f32>,
+
+    worker: DiskWorker,
+    scanning: Option<ScanProgress>,
+    cleanup_entries: Vec<CleanupEntry>,
+    cleanup_loaded: bool,
+    cleanup_busy: Option<(String, Instant)>,
+    last_spinner_tick: Instant,
+
+    status_msg: String,
+    status_is_err: bool,
+    status_until: Option<Instant>,
+    pending_confirm: Option<PendingConfirm>,
+    last_theme_poll: Instant,
+    frame_pending_since: Option<Instant>,
+
+    text_engine: TextEngine,
+    renderer: DiskRenderer,
+    canvas: Option<Canvas>,
+
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    modifiers: Modifiers,
+    pointer_pos: (f64, f64),
+    key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
+}
+
+impl DiskApp {
+    fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.status_msg = msg.into();
+        self.status_is_err = is_err;
+        self.status_until = if is_err {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_secs(6))
+        };
+        self.dirty = true;
+    }
+
+    fn start_scan(&mut self, path: PathBuf) {
+        self.tab = DiskTab::Analyze;
+        self.active_scan_root = path.clone();
+        self.tree = None;
+        self.current_node = 0;
+        self.selected_node = None;
+        self.hovered_node = None;
+        self.scroll_row = 0;
+        self.scanning = Some(ScanProgress {
+            path: path.clone(),
+            bytes: 0,
+            files: 0,
+            dirs: 0,
+            started: Instant::now(),
+        });
+        self.worker.scan_path(path);
+        self.dirty = true;
+    }
+
+    fn navigate_to_node(&mut self, node_id: usize) {
+        let Some(ref tree) = self.tree else { return };
+        let Some(node) = tree.node(node_id) else {
+            return;
+        };
+        if node.is_dir {
+            self.current_node = node_id;
+            self.selected_node = node.children.first().copied();
+            self.hovered_node = None;
+            self.scroll_row = 0;
+            self.dirty = true;
+        }
+    }
+
+    fn navigate_up(&mut self) {
+        let parent = self
+            .tree
+            .as_ref()
+            .and_then(|t| t.node(self.current_node))
+            .and_then(|n| n.parent);
+        if let Some(pid) = parent {
+            let prev = self.current_node;
+            self.current_node = pid;
+            self.selected_node = Some(prev);
+            self.hovered_node = None;
+            self.ensure_selected_visible();
+            self.dirty = true;
+        }
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        let Some(sel) = self.selected_node else {
+            return;
+        };
+        let Some(cur) = self.tree.as_ref().and_then(|t| t.node(self.current_node)) else {
+            return;
+        };
+        let Some(pos) = cur.children.iter().position(|&c| c == sel) else {
+            return;
+        };
+        let vis = self.renderer.visible_rows.max(1);
+        if pos < self.scroll_row {
+            self.scroll_row = pos;
+        } else if pos >= self.scroll_row + vis {
+            self.scroll_row = pos + 1 - vis;
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let Some(cur) = self.tree.as_ref().and_then(|t| t.node(self.current_node)) else {
+            return;
+        };
+        if cur.children.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .selected_node
+            .and_then(|sel| cur.children.iter().position(|&c| c == sel))
+            .unwrap_or(0);
+        let next_idx =
+            (cur_idx as isize + delta).clamp(0, (cur.children.len() - 1) as isize) as usize;
+        self.selected_node = Some(cur.children[next_idx]);
+        self.ensure_selected_visible();
+        self.dirty = true;
+    }
+
+    fn request_trash_selected(&mut self) {
+        let Some(nid) = self.selected_node else {
+            return;
+        };
+        let Some(node) = self.tree.as_ref().and_then(|t| t.node(nid)) else {
+            return;
+        };
+        self.pending_confirm = Some(PendingConfirm::TrashNode {
+            node_id: nid,
+            name: node.name.clone(),
+            size: node.size_bytes,
+        });
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn request_delete_selected(&mut self) {
+        let Some(nid) = self.selected_node else {
+            return;
+        };
+        let Some(node) = self.tree.as_ref().and_then(|t| t.node(nid)) else {
+            return;
+        };
+        self.pending_confirm = Some(PendingConfirm::DeleteNode {
+            node_id: nid,
+            name: node.name.clone(),
+            size: node.size_bytes,
+        });
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    fn execute_confirmed(&mut self) {
+        let Some(action) = self.pending_confirm.take() else {
+            return;
+        };
+        match action {
+            PendingConfirm::TrashNode { node_id, name, .. } => {
+                let path = self.tree.as_ref().map(|t| t.full_path(node_id));
+                if let Some(p) = path {
+                    match move_to_trash(&p) {
+                        Ok(()) => {
+                            if let Some(tree) = &mut self.tree {
+                                tree.remove_node(node_id);
+                                self.selected_node = tree
+                                    .node(self.current_node)
+                                    .and_then(|n| n.children.first().copied());
+                            }
+                            self.worker.send(WorkerCmd::RefreshVolumes);
+                            self.set_status(
+                                vexel_i18n::tf("disk.status.trashed", &[("name", &name)]),
+                                false,
+                            );
+                        }
+                        Err(err) => self.set_status(err, true),
+                    }
+                }
+            }
+            PendingConfirm::DeleteNode { node_id, name, .. } => {
+                let path = self.tree.as_ref().map(|t| t.full_path(node_id));
+                if let Some(p) = path {
+                    match delete_permanently(&p) {
+                        Ok(()) => {
+                            if let Some(tree) = &mut self.tree {
+                                tree.remove_node(node_id);
+                                self.selected_node = tree
+                                    .node(self.current_node)
+                                    .and_then(|n| n.children.first().copied());
+                            }
+                            self.worker.send(WorkerCmd::RefreshVolumes);
+                            self.set_status(
+                                vexel_i18n::tf("disk.status.deleted", &[("name", &name)]),
+                                false,
+                            );
+                        }
+                        Err(err) => self.set_status(err, true),
+                    }
+                }
+            }
+            PendingConfirm::RunCleanup { kind, .. } => {
+                let lbl = vexel_i18n::tf(
+                    "disk.clean.running",
+                    &[("name", &vexel_i18n::t(kind.title_key()))],
+                );
+                self.cleanup_busy = Some((lbl, Instant::now()));
+                self.worker.send(WorkerCmd::RunCleanup(kind));
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn handle_click(&mut self, hit: DiskHit) {
+        match hit {
+            DiskHit::ModalCancel => {
+                self.pending_confirm = None;
+                self.dirty = true;
+            }
+            DiskHit::ModalConfirm => {
+                self.execute_confirmed();
+            }
+            DiskHit::SelectTab(tab) => {
+                if self.tab != tab {
+                    self.tab = tab;
+                    if tab == DiskTab::Cleanup && !self.cleanup_loaded {
+                        self.cleanup_busy =
+                            Some((vexel_i18n::t("disk.clean.scanning"), Instant::now()));
+                        self.worker.send(WorkerCmd::ScanCleanup);
+                    }
+                    self.dirty = true;
+                }
+            }
+            DiskHit::ScanPath(path) => {
+                self.start_scan(path);
+            }
+            DiskHit::GoUp | DiskHit::VizHub => {
+                self.navigate_up();
+            }
+            DiskHit::Rescan => {
+                let p = self.active_scan_root.clone();
+                self.start_scan(p);
+            }
+            DiskHit::Breadcrumb(nid) => {
+                self.navigate_to_node(nid);
+            }
+            DiskHit::SetVizMode(mode) => {
+                if self.viz_mode != mode {
+                    self.viz_mode = mode;
+                    self.dirty = true;
+                }
+            }
+            DiskHit::VizNode(nid) => {
+                let is_dir = self
+                    .tree
+                    .as_ref()
+                    .and_then(|t| t.node(nid))
+                    .map(|n| n.is_dir)
+                    .unwrap_or(false);
+                if is_dir && self.selected_node == Some(nid) {
+                    self.navigate_to_node(nid);
+                } else {
+                    self.selected_node = Some(nid);
+                    self.ensure_selected_visible();
+                    self.dirty = true;
+                }
+            }
+            DiskHit::TableRow(nid) => {
+                let now = Instant::now();
+                let is_double = self
+                    .last_click
+                    .map(|(prev_id, at)| prev_id == nid && now.duration_since(at) <= Duration::from_millis(380))
+                    .unwrap_or(false);
+                self.last_click = Some((nid, now));
+                if is_double {
+                    self.navigate_to_node(nid);
+                } else {
+                    self.selected_node = Some(nid);
+                    self.dirty = true;
+                }
+            }
+            DiskHit::OpenFiles => {
+                if let Some(nid) = self.selected_node {
+                    if let Some(ref tree) = self.tree {
+                        open_in_files(&tree.full_path(nid));
+                    }
+                }
+            }
+            DiskHit::OpenTerm => {
+                if let Some(nid) = self.selected_node {
+                    if let Some(ref tree) = self.tree {
+                        open_in_terminal(&tree.full_path(nid));
+                    }
+                }
+            }
+            DiskHit::MoveToTrash => self.request_trash_selected(),
+            DiskHit::DeletePerm => self.request_delete_selected(),
+            DiskHit::RefreshCleanup => {
+                self.cleanup_busy = Some((vexel_i18n::t("disk.clean.scanning"), Instant::now()));
+                self.worker.send(WorkerCmd::ScanCleanup);
+                self.dirty = true;
+            }
+            DiskHit::RunCleanup(kind) => {
+                let sz = self
+                    .cleanup_entries
+                    .iter()
+                    .find(|e| e.kind == kind)
+                    .map(|e| e.size_bytes)
+                    .unwrap_or(0);
+                self.pending_confirm = Some(PendingConfirm::RunCleanup { kind, size: sz });
+                self.hovered = None;
+                self.dirty = true;
+            }
+            DiskHit::DismissStatus => {
+                self.status_msg.clear();
+                self.status_is_err = false;
+                self.status_until = None;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn poll_worker(&mut self) {
+        for ev in self.worker.drain_events() {
+            match ev {
+                WorkerEvent::VolumesLoaded(vols) => {
+                    self.volumes = vols;
+                    self.dirty = true;
+                }
+                WorkerEvent::ScanProgress {
+                    path,
+                    bytes,
+                    files,
+                    dirs,
+                } => {
+                    if let Some(ref mut prog) = self.scanning {
+                        if prog.path == path {
+                            prog.bytes = bytes;
+                            prog.files = files;
+                            prog.dirs = dirs;
+                            self.dirty = true;
+                        }
+                    }
+                }
+                WorkerEvent::ScanFinished(tree) => {
+                    if tree.root_path == self.active_scan_root {
+                        self.scanning = None;
+                        self.current_node = 0;
+                        self.selected_node = tree
+                            .node(0)
+                            .and_then(|n| n.children.first().copied());
+                        self.hovered_node = None;
+                        self.scroll_row = 0;
+                        self.tree = Some(tree);
+                        self.dirty = true;
+                    }
+                }
+                WorkerEvent::CleanupLoaded(entries) => {
+                    self.cleanup_entries = entries;
+                    self.cleanup_loaded = true;
+                    self.cleanup_busy = None;
+                    self.dirty = true;
+                }
+                WorkerEvent::CleanupFinished { ok, message } => {
+                    self.cleanup_busy = None;
+                    self.set_status(message, !ok);
+                }
+            }
+        }
+    }
+
+    fn poll_theme(&mut self) {
+        if self.last_theme_poll.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_theme_poll = Instant::now();
+        if let Some(theme) = query_wm_theme() {
+            if theme.meta.name != self.theme.meta.name
+                || theme.colors.bg != self.theme.colors.bg
+                || theme.colors.accent != self.theme.colors.accent
+                || theme.typography.ui_font != self.theme.typography.ui_font
+            {
+                self.theme = theme;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn can_draw_now(&self) -> bool {
+        match self.frame_pending_since {
+            None => true,
+            Some(since) => since.elapsed() >= Duration::from_millis(33),
+        }
+    }
+
+    fn render(&mut self, qh: &QueueHandle<Self>) {
+        let scale = self.buf_scale.clamp(1, 3);
+        let pw = (self.width * scale).max(1);
+        let ph = (self.height * scale).max(1);
+
+        let stride = (pw * 4) as i32;
+        let Ok((buffer, shm_slice)) = self.pool.create_buffer(
+            pw as i32,
+            ph as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) else {
+            return;
+        };
+
+        let need_new = self
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != pw || c.height() != ph)
+            .unwrap_or(true);
+        if need_new {
+            self.canvas = Canvas::new(pw, ph);
+        }
+        let Some(ref mut canvas) = self.canvas else {
+            return;
+        };
+
+        let modal_strings = self.pending_confirm.as_ref().map(|p| match p {
+            PendingConfirm::TrashNode { name, size, .. } => (
+                vexel_i18n::t("disk.modal.trash_title"),
+                vexel_i18n::tf(
+                    "disk.modal.trash_msg",
+                    &[("name", name), ("size", &format_bytes(*size))],
+                ),
+                vexel_i18n::t("disk.action.trash"),
+                vexel_i18n::t("common.cancel"),
+                false,
+            ),
+            PendingConfirm::DeleteNode { name, size, .. } => (
+                vexel_i18n::t("disk.modal.delete_title"),
+                vexel_i18n::tf(
+                    "disk.modal.delete_msg",
+                    &[("name", name), ("size", &format_bytes(*size))],
+                ),
+                vexel_i18n::t("disk.action.delete"),
+                vexel_i18n::t("common.cancel"),
+                true,
+            ),
+            PendingConfirm::RunCleanup { kind, size } => (
+                vexel_i18n::t(kind.title_key()),
+                vexel_i18n::tf(
+                    "disk.modal.clean_msg",
+                    &[
+                        ("name", &vexel_i18n::t(kind.title_key())),
+                        ("size", &format_bytes(*size)),
+                    ],
+                ),
+                vexel_i18n::t("disk.clean.btn_clean"),
+                vexel_i18n::t("common.cancel"),
+                *kind == CleanupKind::Trash || *kind == CleanupKind::UserCache,
+            ),
+        });
+        let modal = modal_strings
+            .as_ref()
+            .map(|(title, message, confirm, cancel, destructive)| ModalInfo {
+                title,
+                message,
+                confirm_label: confirm,
+                cancel_label: cancel,
+                destructive: *destructive,
+            });
+
+        let scanning = self.scanning.as_ref().map(|p| ScanProgressView {
+            bytes: p.bytes,
+            files: p.files,
+            dirs: p.dirs,
+            elapsed_secs: p.started.elapsed().as_secs_f32(),
+        });
+        let (cleanup_busy, cleanup_elapsed_secs) = match &self.cleanup_busy {
+            Some((lbl, st)) => (Some(lbl.as_str()), st.elapsed().as_secs_f32()),
+            None => (None, 0.0),
+        };
+
+        let view = RenderView {
+            theme: &self.theme,
+            tab: self.tab,
+            viz_mode: self.viz_mode,
+            volumes: &self.volumes,
+            home_path: self.home_path.as_ref(),
+            active_scan_root: &self.active_scan_root,
+            tree: self.tree.as_ref(),
+            current_node: self.current_node,
+            selected_node: self.selected_node,
+            hovered_node: self.hovered_node,
+            scroll_row: self.scroll_row,
+            hovered: self.hovered.as_ref(),
+            scanning,
+            cleanup_entries: &self.cleanup_entries,
+            cleanup_busy,
+            cleanup_elapsed_secs,
+            status_msg: &self.status_msg,
+            status_is_err: self.status_is_err,
+            list_sb_hovered: self.list_sb_hovered,
+            list_sb_dragging: self.list_sb_drag_offset.is_some(),
+            modal,
+        };
+
+        self.renderer
+            .render(canvas, &mut self.text_engine, &view, scale as f32);
+        canvas.write_wl_shm_argb8888(shm_slice);
+
+        let surf = self.window.wl_surface();
+        surf.set_buffer_scale(scale as i32);
+        surf.attach(Some(buffer.wl_buffer()), 0, 0);
+        surf.damage_buffer(0, 0, pw as i32, ph as i32);
+        surf.frame(qh, surf.clone());
+        surf.commit();
+        self.dirty = false;
+        self.frame_pending_since = Some(Instant::now());
+    }
+
+    fn handle_key_action(&mut self, keysym: Keysym) {
+        if self.pending_confirm.is_some() {
+            match keysym {
+                Keysym::Escape => {
+                    self.pending_confirm = None;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.execute_confirmed();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match keysym {
+            Keysym::q | Keysym::Q if self.modifiers.ctrl => self.exit = true,
+            Keysym::Escape => {
+                if self.tab == DiskTab::Analyze {
+                    self.navigate_up();
+                }
+            }
+            Keysym::_1 => self.handle_click(DiskHit::SelectTab(DiskTab::Analyze)),
+            Keysym::_2 => self.handle_click(DiskHit::SelectTab(DiskTab::Cleanup)),
+            Keysym::v | Keysym::V => {
+                self.viz_mode = match self.viz_mode {
+                    VizMode::Treemap => VizMode::Sunburst,
+                    VizMode::Sunburst => VizMode::Treemap,
+                };
+                self.dirty = true;
+            }
+            Keysym::r | Keysym::R | Keysym::F5 => {
+                if self.tab == DiskTab::Analyze {
+                    let p = self.active_scan_root.clone();
+                    self.start_scan(p);
+                } else {
+                    self.handle_click(DiskHit::RefreshCleanup);
+                }
+            }
+            Keysym::BackSpace => {
+                if self.tab == DiskTab::Analyze {
+                    self.navigate_up();
+                }
+            }
+            Keysym::Return | Keysym::KP_Enter => {
+                if self.tab == DiskTab::Analyze {
+                    if let Some(nid) = self.selected_node {
+                        self.navigate_to_node(nid);
+                    }
+                }
+            }
+            Keysym::Up => self.move_selection(-1),
+            Keysym::Down => self.move_selection(1),
+            Keysym::Page_Up => self.move_selection(-(self.renderer.visible_rows.max(1) as isize)),
+            Keysym::Page_Down => self.move_selection(self.renderer.visible_rows.max(1) as isize),
+            Keysym::Delete if self.tab == DiskTab::Analyze => {
+                if self.modifiers.shift {
+                    self.request_delete_selected();
+                } else {
+                    self.request_trash_selected();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl CompositorHandler for DiskApp {
+    fn scale_factor_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
+        let s = new_factor.clamp(1, 3) as u32;
+        if s != self.buf_scale {
+            self.buf_scale = s;
+            self.dirty = true;
+        }
+    }
+
+    fn transform_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _time: u32,
+    ) {
+        self.frame_pending_since = None;
+    }
+
+    fn surface_enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
+    ) {
+        if let Some(info) = self.output_state.info(output) {
+            let s = info.scale_factor.clamp(1, 3) as u32;
+            if s != self.buf_scale {
+                self.buf_scale = s;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn surface_leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for DiskApp {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl WindowHandler for DiskApp {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _window: &Window,
+        configure: WindowConfigure,
+        _serial: u32,
+    ) {
+        let (nw, nh) = configure.new_size;
+        if let Some(w) = nw {
+            self.width = w.get().max(680);
+        }
+        if let Some(h) = nh {
+            self.height = h.get().max(460);
+        }
+        self.configured = true;
+        self.dirty = true;
+    }
+}
+
+impl SeatHandler for DiskApp {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+        }
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            if let Some(p) = self.pointer.take() {
+                p.release();
+            }
+        }
+        if capability == Capability::Keyboard {
+            if let Some(k) = self.keyboard.take() {
+                k.release();
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for DiskApp {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        self.key_repeater.clear();
+    }
+
+    fn press_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        self.key_repeater
+            .on_press((event.raw_code, event.keysym, event.utf8.clone()));
+        self.handle_key_action(event.keysym);
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key_repeater
+            .on_release_if(|k| k.0 == event.raw_code);
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
+        self.modifiers = modifiers;
+    }
+}
+
+impl PointerHandler for DiskApp {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for ev in events {
+            match ev.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.pointer_pos = ev.position;
+                    let s = self.renderer.render_scale;
+                    let px = ev.position.0 as f32 * s;
+                    let py = ev.position.1 as f32 * s;
+
+                    if let Some(grab_off) = self.list_sb_drag_offset {
+                        if let Some(sb) = self.renderer.list_scrollbar {
+                            let next = sb.offset_for_pointer(py, grab_off);
+                            if next != self.scroll_row {
+                                self.scroll_row = next;
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+
+                    let sb_hov = self
+                        .renderer
+                        .list_scrollbar
+                        .map(|sb| sb.hit_test(px, py, 4.0 * s) != ScrollbarHit::None)
+                        .unwrap_or(false);
+                    if sb_hov != self.list_sb_hovered {
+                        self.list_sb_hovered = sb_hov;
+                        self.dirty = true;
+                    }
+
+                    let next_hit = self.renderer.hit_test(ev.position.0, ev.position.1);
+                    let next_hov_node = match &next_hit {
+                        Some(DiskHit::VizNode(id)) | Some(DiskHit::TableRow(id)) => Some(*id),
+                        _ => None,
+                    };
+                    if next_hit != self.hovered || next_hov_node != self.hovered_node {
+                        self.hovered = next_hit;
+                        self.hovered_node = next_hov_node;
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    if self.hovered.is_some()
+                        || self.hovered_node.is_some()
+                        || self.list_sb_hovered
+                    {
+                        self.hovered = None;
+                        self.hovered_node = None;
+                        self.list_sb_hovered = false;
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Press {
+                    button: BTN_LEFT, ..
+                } => {
+                    let s = self.renderer.render_scale;
+                    let px = ev.position.0 as f32 * s;
+                    let py = ev.position.1 as f32 * s;
+                    if let Some(sb) = self.renderer.list_scrollbar {
+                        match sb.hit_test(px, py, 4.0 * s) {
+                            ScrollbarHit::Thumb => {
+                                self.list_sb_drag_offset = Some(py - sb.thumb.y);
+                                self.dirty = true;
+                                continue;
+                            }
+                            ScrollbarHit::TrackAbove => {
+                                self.scroll_row = self
+                                    .scroll_row
+                                    .saturating_sub(self.renderer.visible_rows.max(1));
+                                self.dirty = true;
+                                continue;
+                            }
+                            ScrollbarHit::TrackBelow => {
+                                let total = self
+                                    .tree
+                                    .as_ref()
+                                    .and_then(|t| t.node(self.current_node))
+                                    .map(|n| n.children.len())
+                                    .unwrap_or(0);
+                                let max_sc = total.saturating_sub(self.renderer.visible_rows.max(1));
+                                self.scroll_row =
+                                    (self.scroll_row + self.renderer.visible_rows.max(1)).min(max_sc);
+                                self.dirty = true;
+                                continue;
+                            }
+                            ScrollbarHit::None => {}
+                        }
+                    }
+
+                    if let Some(hit) = self.renderer.hit_test(ev.position.0, ev.position.1) {
+                        self.handle_click(hit);
+                    }
+                }
+                PointerEventKind::Release {
+                    button: BTN_LEFT, ..
+                } => {
+                    if self.list_sb_drag_offset.take().is_some() {
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    let delta = if vertical.discrete != 0 {
+                        vertical.discrete * 3
+                    } else if vertical.absolute.abs() > 0.1 {
+                        if vertical.absolute > 0.0 {
+                            3
+                        } else {
+                            -3
+                        }
+                    } else {
+                        0
+                    };
+                    if delta != 0 && self.renderer.is_over_table(self.pointer_pos.0, self.pointer_pos.1) {
+                        let total = self
+                            .tree
+                            .as_ref()
+                            .and_then(|t| t.node(self.current_node))
+                            .map(|n| n.children.len())
+                            .unwrap_or(0);
+                        let max_sc = total.saturating_sub(self.renderer.visible_rows.max(1));
+                        let next = (self.scroll_row as isize + delta as isize)
+                            .clamp(0, max_sc as isize) as usize;
+                        if next != self.scroll_row {
+                            self.scroll_row = next;
+                            self.dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ShmHandler for DiskApp {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+delegate_compositor!(DiskApp);
+delegate_output!(DiskApp);
+delegate_shm!(DiskApp);
+delegate_seat!(DiskApp);
+delegate_keyboard!(DiskApp);
+delegate_pointer!(DiskApp);
+delegate_xdg_shell!(DiskApp);
+delegate_xdg_window!(DiskApp);
+delegate_registry!(DiskApp);
+
+impl ProvidesRegistryState for DiskApp {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    vexel_i18n::init();
+    if let Some(loc) = query_wm_locale() {
+        vexel_i18n::set_locale(&loc.active);
+    }
+
+    let home_path = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from);
+    let initial_path = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| home_path.clone())
+        .unwrap_or_else(|| PathBuf::from("/"));
+
+    let conn = match Connection::connect_to_env() {
+        Ok(c) => c,
+        Err(e) => {
+            error!("Failed to connect to Wayland display: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let (globals, mut event_queue) =
+        registry_queue_init(&conn).expect("failed to init wayland registry");
+    let qh = event_queue.handle();
+
+    let compositor_state =
+        CompositorState::bind(&globals, &qh).expect("wl_compositor not available");
+    let xdg_shell = XdgShell::bind(&globals, &qh).expect("xdg_shell not available");
+    let shm = Shm::bind(&globals, &qh).expect("wl_shm not available");
+    let pool = SlotPool::new(1120 * 740 * 4 * 4, &shm).expect("failed to create shm pool");
+
+    let surface = compositor_state.create_surface(&qh);
+    let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
+    window.set_title(vexel_i18n::t("disk.window_title"));
+    window.set_app_id("vexel-disk");
+    window.set_min_size(Some((720, 480)));
+    window.commit();
+
+    let theme = query_wm_theme().unwrap_or_else(|| {
+        Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
+    });
+
+    let worker = DiskWorker::spawn(initial_path.clone());
+
+    let mut app = DiskApp {
+        registry_state: RegistryState::new(&globals),
+        compositor_state,
+        output_state: OutputState::new(&globals, &qh),
+        seat_state: SeatState::new(&globals, &qh),
+        shm,
+        xdg_shell,
+
+        window,
+        pool,
+        width: 1060,
+        height: 680,
+        buf_scale: 1,
+        configured: false,
+        dirty: true,
+        exit: false,
+
+        theme,
+        tab: DiskTab::Analyze,
+        viz_mode: VizMode::Treemap,
+        home_path,
+        volumes: Vec::new(),
+        active_scan_root: initial_path.clone(),
+        tree: None,
+        current_node: 0,
+        selected_node: None,
+        hovered_node: None,
+        scroll_row: 0,
+        hovered: None,
+        last_click: None,
+
+        list_sb_hovered: false,
+        list_sb_drag_offset: None,
+
+        worker,
+        scanning: Some(ScanProgress {
+            path: initial_path,
+            bytes: 0,
+            files: 0,
+            dirs: 0,
+            started: Instant::now(),
+        }),
+        cleanup_entries: Vec::new(),
+        cleanup_loaded: false,
+        cleanup_busy: None,
+        last_spinner_tick: Instant::now(),
+
+        status_msg: String::new(),
+        status_is_err: false,
+        status_until: None,
+        pending_confirm: None,
+        last_theme_poll: Instant::now(),
+        frame_pending_since: None,
+
+        text_engine: TextEngine::new(),
+        renderer: DiskRenderer::new(),
+        canvas: None,
+
+        pointer: None,
+        keyboard: None,
+        modifiers: Modifiers::default(),
+        pointer_pos: (0.0, 0.0),
+        key_repeater: KeyRepeater::desktop_default(),
+    };
+
+    info!("vexel-disk started");
+
+    while !app.exit {
+        if let Err(e) = event_queue.dispatch_pending(&mut app) {
+            error!("Wayland dispatch error: {e}");
+            break;
+        }
+        if app.exit {
+            break;
+        }
+
+        if let Some((_, sym, _)) = app.key_repeater.poll() {
+            app.handle_key_action(sym);
+        }
+
+        app.poll_worker();
+
+        if (app.scanning.is_some() || app.cleanup_busy.is_some())
+            && app.last_spinner_tick.elapsed() >= Duration::from_millis(33)
+        {
+            app.last_spinner_tick = Instant::now();
+            app.dirty = true;
+        }
+
+        if let Some(until) = app.status_until {
+            if Instant::now() >= until {
+                app.status_until = None;
+                app.status_msg.clear();
+                app.dirty = true;
+            }
+        }
+
+        app.poll_theme();
+
+        if app.dirty && app.configured && app.can_draw_now() {
+            app.render(&qh);
+        }
+
+        let _ = conn.flush();
+        if app.exit {
+            break;
+        }
+
+        let base_timeout = if app.dirty && app.frame_pending_since.is_some() {
+            16
+        } else if app.scanning.is_some() || app.cleanup_busy.is_some() {
+            33
+        } else {
+            300
+        };
+        let timeout_ms = app.key_repeater.poll_timeout_ms(base_timeout);
+
+        if let Some(guard) = event_queue.prepare_read() {
+            let wake_fd = app.worker.wake_fd();
+            let mut pfds = [
+                libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_fd.unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds = if wake_fd.is_some() { 2 } else { 1 };
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+            if ret > 0 {
+                if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if (pfds[0].revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+}

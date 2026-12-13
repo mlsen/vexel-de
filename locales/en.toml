@@ -91,6 +91,8 @@ edit_name = "VEXEL Edit (Vim)"
 edit_comment = "Fast code editor with Vim mode & syntax highlighting"
 store_name = "VEXEL Store"
 store_comment = "Native NixOS & nixpkgs software manager"
+disk_name = "VEXEL Disk"
+disk_comment = "Disk space analyzer (Treemap & Sunburst) & system cleanup"
 foot_name = "Terminal (foot)"
 foot_comment = "Fallback Wayland terminal"
 
@@ -1198,3 +1200,77 @@ clip_set_persist_desc = "When disabled, clipboard history is not saved to disk"
 shot_set_title = "VEXEL Shot — Settings"
 shot_set_delay = "Default Delay Timer"
 shot_set_copy_after_save = "Also copy to clipboard when saving"
+
+[disk]
+window_title = "VEXEL Disk — Space Analyzer"
+title = "VEXEL Disk"
+subtitle = "Disk Usage & Cleanup"
+vol_home = "Home (~)"
+vol_root = "System (/)"
+empty = "No directory scanned yet."
+
+[disk.tab]
+analyze = "Analyze"
+cleanup = "Cleanup"
+
+[disk.sidebar]
+locations = "QUICK SCAN"
+volumes = "VOLUMES"
+
+[disk.viz]
+treemap = "Treemap"
+sunburst = "Sunburst"
+hint = "Click to select · Click again / double-click folder to drill down · V switches view"
+
+[disk.col]
+name = "Name"
+share = "Share"
+size = "Size"
+items = "Items"
+
+[disk.action]
+files = "Files"
+terminal = "Terminal"
+trash = "Trash"
+delete = "Delete"
+
+[disk.status]
+scanning_initial = "Scanning directory..."
+scanning = "Scanning: {bytes} · {files} files · {dirs} folders"
+ready = "{size} · {items} items · scanned in {ms} ms"
+trashed = "Moved \"{name}\" to Trash"
+deleted = "Permanently deleted \"{name}\""
+
+[disk.err]
+protected_path = "Refused: protected system or home root directory"
+
+[disk.modal]
+trash_title = "Move to Trash?"
+trash_msg = "Move \"{name}\" ({size}) to the Trash?"
+delete_title = "Delete Permanently?"
+delete_msg = "Permanently delete \"{name}\" ({size})? This cannot be undone."
+clean_msg = "Clean \"{name}\" (currently {size})?"
+
+[disk.clean]
+title = "System & Cache Cleanup"
+subtitle = "Safely reclaim space from Trash, caches, logs, and old NixOS generations"
+refresh = "Rescan Caches"
+scanning = "Measuring cleanup targets..."
+running = "Cleaning {name}..."
+done_ok = "Cleanup completed"
+btn_clean = "Clean"
+btn_gc = "Collect GC"
+trash_title = "Trash"
+trash_desc = "Files previously moved to the user Trash"
+cache_title = "User Cache"
+cache_desc = "Application caches in ~/.cache (keeps active VEXEL & font caches)"
+thumbs_title = "Thumbnails"
+thumbs_desc = "Cached image & video preview thumbnails"
+browser_title = "Browser Caches"
+browser_desc = "HTTP & shader caches of Firefox, Chromium, Brave, and Zen"
+cargo_title = "Cargo / Rust Cache"
+cargo_desc = "Downloaded crate archives and Git checkouts in ~/.cargo"
+nix_title = "Nix Store & Generations"
+nix_desc = "Removes old generations (>7 days, keeps last 5) and unreferenced store paths"
+journal_title = "Systemd Journal Logs"
+journal_desc = "Vacuums old system journal logs older than 7 days"

@@ -217,6 +217,86 @@ impl Canvas {
             .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 
+    /// Fills an anti-aliased annular sector (sunburst / donut wedge).
+    /// Angles are in radians (`0` = right, increasing clockwise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_annular_sector(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        inner_radius: f32,
+        outer_radius: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+        color: Color,
+    ) {
+        if outer_radius <= inner_radius + 0.5 || sweep_angle.abs() < 1e-4 || color.a == 0 {
+            return;
+        }
+        let Some(path) = annular_sector_path(
+            cx,
+            cy,
+            inner_radius.max(0.0),
+            outer_radius,
+            start_angle,
+            sweep_angle,
+        ) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(color.to_tiny_skia());
+        paint.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    /// Strokes the outline of an anti-aliased annular sector (sunburst / donut wedge).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_annular_sector(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        inner_radius: f32,
+        outer_radius: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+        stroke_width: f32,
+        color: Color,
+    ) {
+        if outer_radius <= inner_radius + 0.5
+            || sweep_angle.abs() < 1e-4
+            || stroke_width <= 0.0
+            || color.a == 0
+        {
+            return;
+        }
+        let Some(path) = annular_sector_path(
+            cx,
+            cy,
+            inner_radius.max(0.0),
+            outer_radius,
+            start_angle,
+            sweep_angle,
+        ) else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(color.to_tiny_skia());
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: stroke_width,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Stroke::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
     /// Alpha-blends a single straight-alpha pixel onto the premultiplied RGBA pixmap.
     #[inline]
     pub fn blend_pixel(&mut self, x: i32, y: i32, color: Color) {
@@ -1344,6 +1424,41 @@ fn rounded_rect_corners_path(
     if tl > 0.0 {
         let k = KAPPA * tl;
         pb.cubic_to(x, y + tl - k, x + tl - k, y, x + tl, y);
+    }
+    pb.close();
+    pb.finish()
+}
+
+fn annular_sector_path(
+    cx: f32,
+    cy: f32,
+    inner_r: f32,
+    outer_r: f32,
+    start_angle: f32,
+    sweep_angle: f32,
+) -> Option<Path> {
+    let sweep = sweep_angle.clamp(-std::f32::consts::TAU, std::f32::consts::TAU);
+    let steps = ((sweep.abs() * outer_r * 0.35).ceil() as usize).clamp(8, 128);
+    let mut pb = PathBuilder::new();
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = start_angle + sweep * t;
+        let px = cx + outer_r * a.cos();
+        let py = cy + outer_r * a.sin();
+        if i == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    if inner_r > 0.5 {
+        for i in (0..=steps).rev() {
+            let t = i as f32 / steps as f32;
+            let a = start_angle + sweep * t;
+            pb.line_to(cx + inner_r * a.cos(), cy + inner_r * a.sin());
+        }
+    } else {
+        pb.line_to(cx, cy);
     }
     pb.close();
     pb.finish()

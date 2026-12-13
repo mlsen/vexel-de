@@ -107,7 +107,7 @@ Fast live UI & app reload inside a running VEXEL DE session (Bare-Metal or Live-
 Targets (default: shell):
   shell       Build vexel-shell and hot-swap taskbar/overlays without closing windows
   wm          Build vexel-wm (use --restart-wm to trigger Live-ISO supervisor restart)
-  files|term|edit|view|settings|taskmgr|store|shot|clip|lock|ctl|mcp
+  files|term|edit|view|settings|taskmgr|store|disk|shot|clip|lock|ctl|mcp
               Build crate(s) and point running vexel-wm at target/<profile>
   all         Build the entire workspace and hot-swap vexel-shell
 
@@ -350,6 +350,16 @@ HELP
             Categories=System;PackageManager;
             EOF
 
+            cat > $out/share/applications/vexel-disk.desktop <<EOF
+            [Desktop Entry]
+            Name=VEXEL Disk
+            Comment=Disk space analyzer (Treemap & Sunburst) & system cleanup
+            Exec=$out/bin/vexel-disk
+            Icon=drive-harddisk
+            Type=Application
+            Categories=System;Utility;
+            EOF
+
             cat > $out/share/applications/vexel-clip.desktop <<EOF
             [Desktop Entry]
             Name=VEXEL Clipboard
@@ -361,7 +371,7 @@ HELP
             EOF
 
             rpath="${pkgs.lib.makeLibraryPath runtimeLibs}"
-            for bin in vexel-wm vexel-shell vexel-ctl vexel-mcp vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip vexel-edit vexel-store; do
+            for bin in vexel-wm vexel-shell vexel-ctl vexel-mcp vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip vexel-edit vexel-store vexel-disk; do
               patchelf --add-rpath "$rpath" "$out/bin/$bin"
               addDriverRunpath "$out/bin/$bin"
 

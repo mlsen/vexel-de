@@ -91,6 +91,8 @@ edit_name = "VEXEL Edit (Vim)"
 edit_comment = "Schneller Code-Editor mit Vim-Modus & Syntax-Highlighting"
 store_name = "VEXEL Store"
 store_comment = "Nativer NixOS- & nixpkgs-Software-Manager"
+disk_name = "VEXEL Disk"
+disk_comment = "Speicherplatz-Analyse (Treemap & Sunburst) & System-Aufräumen"
 foot_name = "Terminal (foot)"
 foot_comment = "Fallback Wayland Terminal"
 
@@ -1198,3 +1200,77 @@ clip_set_persist_desc = "Wenn deaktiviert, wird kein Verlauf auf der Festplatte 
 shot_set_title = "VEXEL Shot — Einstellungen"
 shot_set_delay = "Standard-Verzögerung (Timer)"
 shot_set_copy_after_save = "Beim Speichern auch in Zwischenablage kopieren"
+
+[disk]
+window_title = "VEXEL Disk — Speicherplatz-Analyse"
+title = "VEXEL Disk"
+subtitle = "Speicheranalyse & Aufräumen"
+vol_home = "Persönlich (~)"
+vol_root = "System (/)"
+empty = "Noch kein Verzeichnis gescannt."
+
+[disk.tab]
+analyze = "Analyse"
+cleanup = "Aufräumen"
+
+[disk.sidebar]
+locations = "SCHNELLSCAN"
+volumes = "LAUFWERKE"
+
+[disk.viz]
+treemap = "Treemap"
+sunburst = "Sunburst"
+hint = "Klick zum Auswählen · Erneuter Klick / Doppelklick öffnet Ordner · V wechselt Ansicht"
+
+[disk.col]
+name = "Name"
+share = "Anteil"
+size = "Größe"
+items = "Objekte"
+
+[disk.action]
+files = "Dateien"
+terminal = "Terminal"
+trash = "Papierkorb"
+delete = "Löschen"
+
+[disk.status]
+scanning_initial = "Scanne Verzeichnis..."
+scanning = "Scanne: {bytes} · {files} Dateien · {dirs} Ordner"
+ready = "{size} · {items} Objekte · gescannt in {ms} ms"
+trashed = "\"{name}\" in den Papierkorb verschoben"
+deleted = "\"{name}\" endgültig gelöscht"
+
+[disk.err]
+protected_path = "Abgelehnt: geschütztes System- oder Home-Stammverzeichnis"
+
+[disk.modal]
+trash_title = "In den Papierkorb verschieben?"
+trash_msg = "\"{name}\" ({size}) in den Papierkorb verschieben?"
+delete_title = "Endgültig löschen?"
+delete_msg = "\"{name}\" ({size}) wirklich endgültig löschen? Dies kann nicht rückgängig gemacht werden."
+clean_msg = "\"{name}\" bereinigen (aktuell {size})?"
+
+[disk.clean]
+title = "System & Caches aufräumen"
+subtitle = "Speicherplatz sicher aus Papierkorb, Caches, Logs und alten NixOS-Generationen freigeben"
+refresh = "Neu messen"
+scanning = "Messe Aufräum-Ziele..."
+running = "Bereinige {name}..."
+done_ok = "Bereinigung abgeschlossen"
+btn_clean = "Bereinigen"
+btn_gc = "Nix GC"
+trash_title = "Papierkorb"
+trash_desc = "Zuvor in den Papierkorb verschobene Dateien"
+cache_title = "Benutzer-Cache"
+cache_desc = "App-Caches in ~/.cache (behält aktive VEXEL- & Font-Caches)"
+thumbs_title = "Vorschaubilder"
+thumbs_desc = "Zwischengespeicherte Bild- und Video-Thumbnails"
+browser_title = "Browser-Caches"
+browser_desc = "HTTP- & Shader-Caches von Firefox, Chromium, Brave und Zen"
+cargo_title = "Cargo / Rust-Cache"
+cargo_desc = "Heruntergeladene Crate-Archive und Git-Checkouts in ~/.cargo"
+nix_title = "Nix-Store & Generationen"
+nix_desc = "Entfernt alte Generationen (>7 Tage, behält letzte 5) und ungenutzte Store-Pfade"
+journal_title = "Systemd-Journal-Logs"
+journal_desc = "Kürzt alte System-Journal-Logs älter als 7 Tage"
