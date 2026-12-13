@@ -1,6 +1,8 @@
 mod backend;
+mod design_b;
 mod pages_audio;
 mod pages_bt;
+mod pages_core;
 mod pages_net;
 mod pages_power;
 mod pages_time;
@@ -59,13 +61,17 @@ use crate::backend::{
     BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, PowerEvent, PowerWorker,
     SysControlWorker, ThemeChoice, TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
 };
+use crate::design_b::DropdownId;
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_net::{NetPageState, NetTextField};
 use crate::pages_power::PowerPageState;
 use crate::pages_time::{TimePageState, TimeTextField};
 use crate::pages_tools::ToolsPageState;
-use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState, SIDEBAR_W};
+use crate::ui::{
+    filtered_nav_pages, NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState,
+    SIDEBAR_W,
+};
 
 const BTN_LEFT: u32 = 0x110;
 
@@ -152,8 +158,11 @@ struct SettingsApp {
     new_cmd_input: TextInput,
     new_cmd_focused: bool,
 
-    // Search, page scrolling, modals & async wallpaper picker
+    // Search, page scrolling, dropdowns, modals & async wallpaper picker
     search_input: TextInput,
+    open_dropdown: Option<DropdownId>,
+    dropdown_filter: TextInput,
+    dropdown_scroll: f32,
     page_scroll: f32,
     sidebar_scroll: f32,
     confirm_discard: bool,
@@ -167,6 +176,9 @@ struct SettingsApp {
     /// SHM uploads when gliding the cursor across dense buttons (eliminates hover lag!).
     hover_damage_only: Option<(i32, i32, i32, i32)>,
     dragging_volume: bool,
+    dragging_scale_slider: bool,
+    dragging_night_slider: bool,
+    dragging_accel_slider: bool,
     status_msg: String,
     status_until: Option<Instant>,
     last_poll: Instant,
@@ -287,6 +299,10 @@ impl SettingsApp {
     fn select_page(&mut self, p: SettingsPage) {
         self.page = p;
         self.page_scroll = 0.0;
+        self.open_dropdown = None;
+        self.dropdown_filter.clear();
+        self.dropdown_filter.focused = false;
+        self.dropdown_scroll = 0.0;
         self.net_state.focused_field = None;
         self.time_state.focused_field = None;
         self.tools_state.autostart_focused = false;
@@ -322,6 +338,66 @@ impl SettingsApp {
         self.mark_dirty();
     }
 
+    fn ensure_sidebar_index_visible(&mut self, idx: usize) {
+        let step = self.renderer.sidebar_nav_step_logical.max(24.0);
+        let avail = self.renderer.sidebar_nav_avail_logical.max(step);
+        let item_top = idx as f32 * step;
+        let item_bot = item_top + step;
+        if item_top < self.sidebar_scroll {
+            self.sidebar_scroll = item_top;
+        } else if item_bot > self.sidebar_scroll + avail {
+            self.sidebar_scroll = (item_bot - avail).max(0.0);
+        }
+        self.sidebar_scroll = self
+            .sidebar_scroll
+            .clamp(0.0, self.renderer.sidebar_max_scroll);
+    }
+
+    fn step_sidebar_page(&mut self, delta: isize, wrap: bool) {
+        let pages = filtered_nav_pages(self.search_input.text());
+        if pages.is_empty() {
+            return;
+        }
+        let next_idx = match pages.iter().position(|&p| p == self.page) {
+            Some(cur) => {
+                if wrap {
+                    ((cur as isize + delta).rem_euclid(pages.len() as isize)) as usize
+                } else {
+                    (cur as isize + delta).clamp(0, pages.len() as isize - 1) as usize
+                }
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    pages.len() - 1
+                }
+            }
+        };
+        let target = pages[next_idx];
+        self.ensure_sidebar_index_visible(next_idx);
+        if target != self.page {
+            self.select_page(target);
+        } else {
+            self.mark_dirty();
+        }
+    }
+
+    fn select_sidebar_edge(&mut self, end: bool) {
+        let pages = filtered_nav_pages(self.search_input.text());
+        if pages.is_empty() {
+            return;
+        }
+        let idx = if end { pages.len() - 1 } else { 0 };
+        let target = pages[idx];
+        self.ensure_sidebar_index_visible(idx);
+        if target != self.page {
+            self.select_page(target);
+        } else {
+            self.mark_dirty();
+        }
+    }
+
     fn request_exit(&mut self) {
         if self.unsaved {
             self.confirm_discard = true;
@@ -347,6 +423,15 @@ impl SettingsApp {
             self.tools_state.autostart_focused = false;
         }
         self.search_input.focused = false;
+        if !matches!(
+            hit,
+            SettingsHit::ToggleDropdown(_) | SettingsHit::FocusDropdownFilter
+        ) {
+            self.open_dropdown = None;
+            self.dropdown_filter.clear();
+            self.dropdown_filter.focused = false;
+            self.dropdown_scroll = 0.0;
+        }
 
         match hit {
             SettingsHit::Nav(p) => {
@@ -501,8 +586,7 @@ impl SettingsApp {
                             .ui_scale
                             .unwrap_or(self.theme.typography.ui_scale);
                         let _ = ipc_set_output_scale(&out.name, global);
-                        self.unsaved = true;
-                        self.refresh_wm_state();
+                        self.save_and_apply();
                         self.set_status(vexel_i18n::tf(
                             "settings.status.output_auto",
                             &[("name", &out.name)],
@@ -511,10 +595,9 @@ impl SettingsApp {
                         let sc = (pct as f32 / 100.0).clamp(0.5, 3.0);
                         self.config.output_scales.insert(out.name.clone(), sc);
                         self.config.outputs.entry(out.name.clone()).or_default().scale = Some(sc);
-                        self.unsaved = true;
                         match ipc_set_output_scale(&out.name, sc) {
                             Ok(()) => {
-                                self.refresh_wm_state();
+                                self.save_and_apply();
                                 self.set_status(vexel_i18n::tf(
                                     "settings.status.output_scale_live",
                                     &[("name", &out.name), ("pct", &pct.to_string())],
@@ -999,6 +1082,13 @@ impl SettingsApp {
                 self.time_worker.set_ntp(next);
                 self.mark_dirty();
             }
+            SettingsHit::TimeSetNtpServer => {
+                let val = self.time_state.ntp_server_input.trim().to_string();
+                self.time_state.focused_field = None;
+                self.time_state.loading = true;
+                self.time_worker.set_ntp_servers(val);
+                self.mark_dirty();
+            }
             SettingsHit::TimeSetTimezone(tz) => {
                 self.time_state.loading = true;
                 self.time_worker.set_timezone(tz);
@@ -1310,6 +1400,57 @@ impl SettingsApp {
             SettingsHit::SaveAndApply => {
                 self.save_and_apply();
             }
+            SettingsHit::ToggleDropdown(id) => {
+                if self.open_dropdown == Some(id) {
+                    self.open_dropdown = None;
+                    self.dropdown_filter.clear();
+                    self.dropdown_filter.focused = false;
+                } else {
+                    self.open_dropdown = Some(id);
+                    self.dropdown_filter.clear();
+                    self.dropdown_filter.focused = true;
+                    self.dropdown_scroll = 0.0;
+                }
+                self.mark_dirty();
+            }
+            SettingsHit::CloseDropdown => {
+                self.open_dropdown = None;
+                self.dropdown_filter.clear();
+                self.dropdown_filter.focused = false;
+                self.dropdown_scroll = 0.0;
+                self.mark_dirty();
+            }
+            SettingsHit::FocusDropdownFilter => {
+                self.dropdown_filter.focused = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ScaleSlider => {
+                self.dragging_scale_slider = true;
+                if let Some(pct) = self.renderer.scale_pct_from_px(px) {
+                    self.apply_global_scale(pct as f32 / 100.0);
+                }
+            }
+            SettingsHit::NightLightSlider => {
+                self.dragging_night_slider = true;
+                if let Some(k) = self.renderer.night_temp_from_px(px) {
+                    self.config.night_light_temp_k = k;
+                    self.config.night_light_enabled = k < 6500;
+                    self.unsaved = true;
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::AccelSlider => {
+                self.dragging_accel_slider = true;
+                if let Some(val) = self.renderer.accel_from_px(px) {
+                    self.config.input.pointer.accel_speed = val as f64 / 100.0;
+                    self.unsaved = true;
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::SetNewActionKind(kind) => {
+                self.new_action_kind = kind;
+                self.mark_dirty();
+            }
         }
     }
 
@@ -1397,6 +1538,8 @@ impl SettingsApp {
             new_cmd_focused: self.new_cmd_focused,
             page_scroll: self.page_scroll,
             sidebar_scroll: self.sidebar_scroll,
+            open_dropdown: self.open_dropdown,
+            dropdown_scroll: self.dropdown_scroll,
             confirm_discard: self.confirm_discard,
             dragging_scrollbar: self.dragging_scrollbar.is_some(),
             search_query: &search_query,
@@ -1411,6 +1554,7 @@ impl SettingsApp {
             &ui_state,
             &mut self.search_input,
             &mut self.new_cmd_input,
+            &mut self.dropdown_filter,
         );
 
         let stride = (phys_w * 4) as i32;
@@ -1688,6 +1832,48 @@ impl KeyboardHandler for SettingsApp {
             return;
         }
 
+        // 0b. Open Dropdown Filter / Escape dismissal
+        if self.open_dropdown.is_some() {
+            if sym == Keysym::Escape {
+                self.open_dropdown = None;
+                self.dropdown_filter.clear();
+                self.dropdown_filter.focused = false;
+                self.dropdown_scroll = 0.0;
+                self.mark_dirty();
+                return;
+            }
+            if self.dropdown_filter.focused {
+                let key = keysym_to_input_key(sym, event.utf8.as_deref());
+                match self.dropdown_filter.handle_key(
+                    key,
+                    event.utf8.as_deref(),
+                    self.modifiers.ctrl,
+                    self.modifiers.shift,
+                    self.modifiers.alt,
+                ) {
+                    TextInputEvent::Changed => {
+                        self.dropdown_scroll = 0.0;
+                        self.mark_dirty();
+                        if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
+                            self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                        }
+                    }
+                    TextInputEvent::Moved => {
+                        self.mark_dirty();
+                    }
+                    TextInputEvent::Cancelled | TextInputEvent::Submitted => {
+                        self.open_dropdown = None;
+                        self.dropdown_filter.clear();
+                        self.dropdown_filter.focused = false;
+                        self.dropdown_scroll = 0.0;
+                        self.mark_dirty();
+                    }
+                    TextInputEvent::Ignored => {}
+                }
+                return;
+            }
+        }
+
         // 1. Live shortcut capture mode
         if let Some(target) = self.capturing_row {
             if sym == Keysym::Escape
@@ -1753,6 +1939,15 @@ impl KeyboardHandler for SettingsApp {
             self.search_input.focused = true;
             self.new_cmd_focused = false;
             self.mark_dirty();
+            return;
+        }
+        if self.modifiers.ctrl && matches!(sym, Keysym::Tab | Keysym::ISO_Left_Tab) {
+            let delta = if self.modifiers.shift || sym == Keysym::ISO_Left_Tab {
+                -1
+            } else {
+                1
+            };
+            self.step_sidebar_page(delta, true);
             return;
         }
 
@@ -1827,6 +2022,8 @@ impl KeyboardHandler for SettingsApp {
                 Keysym::Return | Keysym::KP_Enter => {
                     if field == TimeTextField::ManualTime {
                         self.handle_click(SettingsHit::TimeSetManual, 0.0);
+                    } else if field == TimeTextField::NtpServer {
+                        self.handle_click(SettingsHit::TimeSetNtpServer, 0.0);
                     } else {
                         self.time_state.focused_field = None;
                         self.mark_dirty();
@@ -1835,6 +2032,7 @@ impl KeyboardHandler for SettingsApp {
                 Keysym::BackSpace => {
                     let target = match field {
                         TimeTextField::ManualTime => &mut self.time_state.manual_input,
+                        TimeTextField::NtpServer => &mut self.time_state.ntp_server_input,
                         TimeTextField::TzFilter => &mut self.time_state.tz_filter,
                     };
                     target.pop();
@@ -1844,11 +2042,12 @@ impl KeyboardHandler for SettingsApp {
                     if let Some(ref utf8) = event.utf8 {
                         let target = match field {
                             TimeTextField::ManualTime => &mut self.time_state.manual_input,
+                            TimeTextField::NtpServer => &mut self.time_state.ntp_server_input,
                             TimeTextField::TzFilter => &mut self.time_state.tz_filter,
                         };
                         let mut changed = false;
                         for ch in utf8.chars() {
-                            if !ch.is_control() && target.len() < 64 {
+                            if !ch.is_control() && target.len() < 128 {
                                 target.push(ch);
                                 changed = true;
                             }
@@ -1892,6 +2091,12 @@ impl KeyboardHandler for SettingsApp {
 
         // 2a. Sidebar Search Input
         if self.search_input.focused {
+            if matches!(sym, Keysym::Down | Keysym::Up) {
+                let delta = if sym == Keysym::Down { 1 } else { -1 };
+                self.step_sidebar_page(delta, false);
+                self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                return;
+            }
             let key = keysym_to_input_key(sym, event.utf8.as_deref());
             match self.search_input.handle_key(
                 key,
@@ -1901,6 +2106,7 @@ impl KeyboardHandler for SettingsApp {
                 self.modifiers.alt,
             ) {
                 TextInputEvent::Changed | TextInputEvent::Moved => {
+                    self.sidebar_scroll = 0.0;
                     self.mark_dirty();
                     if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
                         self.key_repeater.on_press((event.raw_code, sym, event.utf8));
@@ -1909,12 +2115,20 @@ impl KeyboardHandler for SettingsApp {
                 TextInputEvent::Cancelled => {
                     if !self.search_input.is_empty() {
                         self.search_input.clear();
+                        self.sidebar_scroll = 0.0;
                     } else {
                         self.search_input.focused = false;
                     }
                     self.mark_dirty();
                 }
                 TextInputEvent::Submitted => {
+                    let pages = filtered_nav_pages(self.search_input.text());
+                    if let Some(&first) = pages.first() {
+                        if !pages.contains(&self.page) {
+                            self.ensure_sidebar_index_visible(0);
+                            self.select_page(first);
+                        }
+                    }
                     self.search_input.focused = false;
                     self.mark_dirty();
                 }
@@ -1955,8 +2169,34 @@ impl KeyboardHandler for SettingsApp {
             return;
         }
 
-        // 3. Page shortcuts 1..9 (never exit on bare Escape!)
+        // 3. Sidebar keyboard navigation & page shortcuts (never exit on bare Escape!)
         match sym {
+            Keysym::Down | Keysym::j => {
+                self.step_sidebar_page(1, false);
+                if sym == Keysym::Down {
+                    self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                }
+            }
+            Keysym::Up | Keysym::k => {
+                self.step_sidebar_page(-1, false);
+                if sym == Keysym::Up {
+                    self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                }
+            }
+            Keysym::Home => self.select_sidebar_edge(false),
+            Keysym::End => self.select_sidebar_edge(true),
+            Keysym::Page_Down => {
+                self.page_scroll = (self.page_scroll + 240.0).clamp(0.0, self.renderer.content_max_scroll);
+                self.mark_dirty();
+            }
+            Keysym::Page_Up => {
+                self.page_scroll = (self.page_scroll - 240.0).clamp(0.0, self.renderer.content_max_scroll);
+                self.mark_dirty();
+            }
+            Keysym::slash => {
+                self.search_input.focused = true;
+                self.mark_dirty();
+            }
             Keysym::_1 => self.select_page(SettingsPage::Appearance),
             Keysym::_2 => self.select_page(SettingsPage::Fonts),
             Keysym::_3 => self.select_page(SettingsPage::Displays),
@@ -2060,6 +2300,37 @@ impl PointerHandler for SettingsApp {
                         }
                         continue;
                     }
+                    if self.dragging_scale_slider {
+                        if let Some(pct) = self.renderer.scale_pct_from_px(px) {
+                            let cur = (self.config.ui_scale.unwrap_or(self.theme.typography.ui_scale) * 100.0).round() as u32;
+                            if pct != cur {
+                                self.apply_global_scale(pct as f32 / 100.0);
+                            }
+                        }
+                        continue;
+                    }
+                    if self.dragging_night_slider {
+                        if let Some(k) = self.renderer.night_temp_from_px(px) {
+                            if k != self.config.night_light_temp_k {
+                                self.config.night_light_temp_k = k;
+                                self.config.night_light_enabled = k < 6500;
+                                self.unsaved = true;
+                                self.mark_dirty();
+                            }
+                        }
+                        continue;
+                    }
+                    if self.dragging_accel_slider {
+                        if let Some(val) = self.renderer.accel_from_px(px) {
+                            let cur = (self.config.input.pointer.accel_speed * 100.0).round() as i32;
+                            if val != cur {
+                                self.config.input.pointer.accel_speed = val as f64 / 100.0;
+                                self.unsaved = true;
+                                self.mark_dirty();
+                            }
+                        }
+                        continue;
+                    }
                     let sb_hov = self
                         .renderer
                         .hit_test_scrollbar(px, py, bs as f32)
@@ -2104,6 +2375,29 @@ impl PointerHandler for SettingsApp {
                                 self.confirm_discard = false;
                                 self.mark_dirty();
                             }
+                        }
+                        continue;
+                    }
+
+                    // Active dropdown overlay captures clicks first (filter clear, item pick, or dismiss)
+                    if self.open_dropdown.is_some() {
+                        if let Some(draw_res) = self.renderer.dropdown_filter_draw {
+                            if draw_res.action_rect.is_some_and(|r| r.contains(px, py)) {
+                                self.dropdown_filter.clear();
+                                self.dropdown_filter.focused = true;
+                                self.dropdown_scroll = 0.0;
+                                self.mark_dirty();
+                                continue;
+                            }
+                        }
+                        if let Some(hit) = self.renderer.hit_test(px, py) {
+                            self.hover_damage_only = None;
+                            self.handle_click(hit, px);
+                        } else {
+                            self.open_dropdown = None;
+                            self.dropdown_filter.clear();
+                            self.dropdown_filter.focused = false;
+                            self.mark_dirty();
                         }
                         continue;
                     }
@@ -2183,6 +2477,18 @@ impl PointerHandler for SettingsApp {
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     self.dragging_volume = false;
+                    if self.dragging_scale_slider {
+                        self.dragging_scale_slider = false;
+                        self.save_and_apply();
+                    }
+                    if self.dragging_night_slider {
+                        self.dragging_night_slider = false;
+                        self.save_and_apply();
+                    }
+                    if self.dragging_accel_slider {
+                        self.dragging_accel_slider = false;
+                        self.save_and_apply();
+                    }
                     if self.dragging_scrollbar.take().is_some() {
                         self.mark_dirty();
                     }
@@ -2199,7 +2505,16 @@ impl PointerHandler for SettingsApp {
                         0
                     };
                     if step != 0 {
-                        if ev.position.0 < SIDEBAR_W as f64 && self.renderer.sidebar_max_scroll > 0.5 {
+                        if self.open_dropdown.is_some() {
+                            if self.renderer.dropdown_max_scroll > 0.5 {
+                                let next = (self.dropdown_scroll + step as f32 * 36.0)
+                                    .clamp(0.0, self.renderer.dropdown_max_scroll);
+                                if (next - self.dropdown_scroll).abs() > 0.1 {
+                                    self.dropdown_scroll = next;
+                                    self.mark_dirty();
+                                }
+                            }
+                        } else if ev.position.0 < SIDEBAR_W as f64 && self.renderer.sidebar_max_scroll > 0.5 {
                             let next = (self.sidebar_scroll + step as f32 * 36.0)
                                 .clamp(0.0, self.renderer.sidebar_max_scroll);
                             if (next - self.sidebar_scroll).abs() > 0.1 {
@@ -2386,6 +2701,9 @@ fn main() {
         new_cmd_focused: false,
 
         search_input,
+        open_dropdown: None,
+        dropdown_filter: TextInput::new(),
+        dropdown_scroll: 0.0,
         page_scroll: 0.0,
         sidebar_scroll: 0.0,
         confirm_discard: false,
@@ -2397,6 +2715,9 @@ fn main() {
         hovered: None,
         hover_damage_only: None,
         dragging_volume: false,
+        dragging_scale_slider: false,
+        dragging_night_slider: false,
+        dragging_accel_slider: false,
         status_msg: initial_status_msg,
         status_until: initial_status_until,
         last_poll: Instant::now(),
@@ -2413,13 +2734,15 @@ fn main() {
         key_repeater: KeyRepeater::desktop_default(),
     };
 
-    if app.page == SettingsPage::Network {
-        app.net_state.loading = true;
-        app.net_worker.refresh(false);
-    } else if app.page == SettingsPage::Bluetooth {
-        app.bt_state.loading = true;
-        app.bt_worker.refresh();
-    } else if app.page == SettingsPage::Audio {
+    // Pre-warm async hardware probes off-thread so Network/Bluetooth/Printers open without a flash
+    app.net_state.loading = true;
+    app.net_worker.refresh(false);
+    app.bt_state.loading = true;
+    app.bt_worker.refresh();
+    app.tools_state.printers_loading = true;
+    app.tools_worker.refresh_printers(false);
+
+    if app.page == SettingsPage::Audio {
         app.audio_state.loading = true;
         app.audio_worker.refresh();
     } else if app.page == SettingsPage::Power {
@@ -2430,9 +2753,6 @@ fn main() {
         app.time_worker.refresh(true);
     } else if app.page == SettingsPage::Apps {
         app.tools_worker.refresh_apps();
-    } else if app.page == SettingsPage::Printers {
-        app.tools_state.printers_loading = true;
-        app.tools_worker.refresh_printers(false);
     } else if app.page == SettingsPage::Disks {
         app.tools_state.disks_loading = true;
         app.tools_worker.refresh_disks();
@@ -2450,33 +2770,45 @@ fn main() {
         }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
-            let key = keysym_to_input_key(sym, utf8.as_deref());
-            if app.search_input.focused {
-                if matches!(
-                    app.search_input.handle_key(
-                        key,
-                        utf8.as_deref(),
-                        app.modifiers.ctrl,
-                        app.modifiers.shift,
-                        app.modifiers.alt,
-                    ),
-                    TextInputEvent::Changed | TextInputEvent::Moved
-                ) {
+            if matches!(sym, Keysym::Up | Keysym::Down)
+                && !app.new_cmd_focused
+                && app.open_dropdown.is_none()
+                && app.net_state.focused_field.is_none()
+                && app.time_state.focused_field.is_none()
+                && !app.tools_state.autostart_focused
+            {
+                let delta = if sym == Keysym::Down { 1 } else { -1 };
+                app.step_sidebar_page(delta, false);
+            } else {
+                let key = keysym_to_input_key(sym, utf8.as_deref());
+                if app.search_input.focused {
+                    if matches!(
+                        app.search_input.handle_key(
+                            key,
+                            utf8.as_deref(),
+                            app.modifiers.ctrl,
+                            app.modifiers.shift,
+                            app.modifiers.alt,
+                        ),
+                        TextInputEvent::Changed | TextInputEvent::Moved
+                    ) {
+                        app.sidebar_scroll = 0.0;
+                        app.mark_dirty();
+                    }
+                } else if app.new_cmd_focused
+                    && matches!(
+                        app.new_cmd_input.handle_key(
+                            key,
+                            utf8.as_deref(),
+                            app.modifiers.ctrl,
+                            app.modifiers.shift,
+                            app.modifiers.alt,
+                        ),
+                        TextInputEvent::Changed | TextInputEvent::Moved
+                    )
+                {
                     app.mark_dirty();
                 }
-            } else if app.new_cmd_focused
-                && matches!(
-                    app.new_cmd_input.handle_key(
-                        key,
-                        utf8.as_deref(),
-                        app.modifiers.ctrl,
-                        app.modifiers.shift,
-                        app.modifiers.alt,
-                    ),
-                    TextInputEvent::Changed | TextInputEvent::Moved
-                )
-            {
-                app.mark_dirty();
             }
         }
 
@@ -2520,6 +2852,7 @@ fn main() {
                     app.audio_net.wifi_enabled = snap.wifi_enabled;
                     app.net_state.snapshot = snap;
                     app.net_state.loading = false;
+                    app.net_state.loaded_once = true;
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
@@ -2542,6 +2875,7 @@ fn main() {
                 }
                 NetEvent::Error(err) => {
                     app.net_state.loading = false;
+                    app.net_state.loaded_once = true;
                     app.set_status(err);
                 }
             }
@@ -2551,6 +2885,7 @@ fn main() {
                 BtEvent::Snapshot(snap, msg) => {
                     app.bt_state.snapshot = snap;
                     app.bt_state.loading = false;
+                    app.bt_state.loaded_once = true;
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
@@ -2558,6 +2893,7 @@ fn main() {
                 }
                 BtEvent::Error(err) => {
                     app.bt_state.loading = false;
+                    app.bt_state.loaded_once = true;
                     app.set_status(err);
                 }
             }
@@ -2593,6 +2929,10 @@ fn main() {
                     if app.time_state.manual_input.is_empty() && snap.local_time_str.len() >= 16 {
                         app.time_state.manual_input = snap.local_time_str[..16].to_string();
                     }
+                    if !app.time_state.ntp_input_synced && !snap.custom_ntp_servers.is_empty() {
+                        app.time_state.ntp_server_input = snap.custom_ntp_servers.clone();
+                        app.time_state.ntp_input_synced = true;
+                    }
                     app.time_state.snapshot = snap;
                     app.time_state.loading = false;
                     if let Some(m) = msg {
@@ -2618,6 +2958,7 @@ fn main() {
                 ToolsEvent::Printers(snap, msg) => {
                     app.tools_state.printers = snap;
                     app.tools_state.printers_loading = false;
+                    app.tools_state.printers_loaded_once = true;
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
@@ -2633,6 +2974,7 @@ fn main() {
                 }
                 ToolsEvent::Error(err) => {
                     app.tools_state.printers_loading = false;
+                    app.tools_state.printers_loaded_once = true;
                     app.tools_state.disks_loading = false;
                     app.set_status(err);
                 }
@@ -2659,6 +3001,9 @@ fn main() {
                     || t.typography.mono_font != app.theme.typography.mono_font
                     || (t.typography.ui_scale - app.theme.typography.ui_scale).abs() > 0.01
                 {
+                    if !app.unsaved && app.config.output_scales.is_empty() {
+                        app.config.ui_scale = Some(t.typography.ui_scale);
+                    }
                     app.theme = t;
                     app.mark_dirty();
                 }

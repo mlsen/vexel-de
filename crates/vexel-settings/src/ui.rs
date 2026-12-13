@@ -3,15 +3,16 @@ use std::path::Path;
 
 use vexel_protocol::sys::power::PowerProfile;
 use vexel_protocol::{
-    Appearance, BindAction, ColorSchemePreference, KeyboardLayoutVisibility, OutputInfo,
-    OutputTransform, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowRule,
+    BindAction, ColorSchemePreference, KeyboardLayoutVisibility, OutputInfo, OutputTransform,
+    SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowRule,
 };
 use vexel_ui::{
-    draw_confirm_modal, render_theme_wallpaper, Canvas, Color, ScrollbarHit, ScrollbarMetrics,
-    TextAlign, TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
+    draw_confirm_modal, Canvas, Color, ScrollbarHit, ScrollbarMetrics, TextAlign, TextEngine,
+    TextInput, TextInputDrawResult, TextStyle, UiRect,
 };
 
 use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
+use crate::design_b::{draw_sidebar_icon, DropdownId, PendingDropdown};
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_net::{NetPageState, NetTextField};
@@ -114,8 +115,10 @@ pub enum SettingsHit {
     Nav(SettingsPage),
     // Appearance
     SelectTheme(usize),
+    #[allow(dead_code)]
     SetGlobalScale(u32), // scale * 100
-    ScaleStep(i32),      // -5 or +5
+    #[allow(dead_code)]
+    ScaleStep(i32), // -5 or +5
     SetColorScheme(ColorSchemePreference),
     SetCursorTheme(Option<String>),
     PickWallpaper,
@@ -126,7 +129,9 @@ pub enum SettingsHit {
     SetGlobalMonoFont(Option<String>),
     StepGlobalUiSize(i32),   // tenths of pt (-5 / +5), 0 = reset to theme default
     StepGlobalMonoSize(i32), // tenths of pt (-5 / +5), 0 = reset to theme default
+    #[allow(dead_code)]
     PageUiFonts(i32),
+    #[allow(dead_code)]
     PageMonoFonts(i32),
     ResetFonts,
     // Displays
@@ -138,6 +143,7 @@ pub enum SettingsHit {
     PlaceOutput(i8, i8),          // (-1,0)=left, (1,0)=right, (0,-1)=above, (0,1)=below, (0,0)=reset
     RefreshOutputs,
     ToggleNightLight,
+    #[allow(dead_code)]
     SetNightLightTemp(u32),
     SetVrrMode(VrrMode),
     // Input (XKB & libinput)
@@ -162,6 +168,7 @@ pub enum SettingsHit {
     DeleteWindowRule(usize),
     // Keybinds
     StartCaptureNew,
+    #[allow(dead_code)]
     CycleNewActionKind,
     FocusNewCmd,
     AddKeybind,
@@ -213,6 +220,7 @@ pub enum SettingsHit {
     SetIdleSuspend(u64),
     TimeRefresh,
     TimeToggleNtp,
+    TimeSetNtpServer,
     TimeSetTimezone(String),
     TimeFocusField(TimeTextField),
     TimeSetManual,
@@ -237,8 +245,15 @@ pub enum SettingsHit {
     ReloadWm,
     ResetDefaults,
     OpenConfigDir,
-    // Footer
+    // Footer & Design B Overlays / Sliders
     SaveAndApply,
+    ToggleDropdown(DropdownId),
+    CloseDropdown,
+    FocusDropdownFilter,
+    ScaleSlider,
+    NightLightSlider,
+    AccelSlider,
+    SetNewActionKind(NewActionKind),
 }
 
 #[derive(Debug, Clone)]
@@ -268,10 +283,12 @@ pub struct UiState<'a> {
     pub power: &'a PowerPageState,
     pub time: &'a TimePageState,
     pub tools: &'a ToolsPageState,
-    // Installed system fonts & paging
+    // Installed system fonts
     pub ui_fonts: &'a [String],
     pub mono_fonts: &'a [String],
+    #[allow(dead_code)]
     pub ui_font_page: usize,
+    #[allow(dead_code)]
     pub mono_font_page: usize,
     // Keybinds editor state
     pub kb_scroll: usize,
@@ -279,9 +296,11 @@ pub struct UiState<'a> {
     pub new_combo_label: &'a str,
     pub new_action_kind: NewActionKind,
     pub new_cmd_focused: bool,
-    // Page scroll & modals
+    // Page scroll, dropdowns & modals
     pub page_scroll: f32,
     pub sidebar_scroll: f32,
+    pub open_dropdown: Option<DropdownId>,
+    pub dropdown_scroll: f32,
     pub confirm_discard: bool,
     pub dragging_scrollbar: bool,
     pub search_query: &'a str,
@@ -292,11 +311,19 @@ pub struct UiState<'a> {
 
 pub struct SettingsRenderer {
     hits: Vec<HitRect>,
-    wallpaper_thumbs: HashMap<String, Canvas>,
+    pub(crate) wallpaper_thumbs: HashMap<String, Canvas>,
     pub volume_slider_rect: Option<(f32, f32, f32, f32)>,
+    pub scale_slider_rect: Option<UiRect>,
+    pub night_slider_rect: Option<UiRect>,
+    pub accel_slider_rect: Option<UiRect>,
+    pub(crate) pending_dropdown: Option<PendingDropdown>,
+    pub dropdown_max_scroll: f32,
+    pub dropdown_filter_draw: Option<TextInputDrawResult>,
     pub kb_visible_rows: usize,
     pub content_max_scroll: f32,
     pub sidebar_max_scroll: f32,
+    pub sidebar_nav_step_logical: f32,
+    pub sidebar_nav_avail_logical: f32,
     pub content_scrollbar: Option<ScrollbarMetrics>,
     pub kb_scrollbar: Option<ScrollbarMetrics>,
     pub hovered_scrollbar: bool,
@@ -315,9 +342,17 @@ impl SettingsRenderer {
             hits: Vec::with_capacity(96),
             wallpaper_thumbs: HashMap::with_capacity(8),
             volume_slider_rect: None,
+            scale_slider_rect: None,
+            night_slider_rect: None,
+            accel_slider_rect: None,
+            pending_dropdown: None,
+            dropdown_max_scroll: 0.0,
+            dropdown_filter_draw: None,
             kb_visible_rows: 10,
             content_max_scroll: 0.0,
             sidebar_max_scroll: 0.0,
+            sidebar_nav_step_logical: 31.0,
+            sidebar_nav_avail_logical: 400.0,
             content_scrollbar: None,
             kb_scrollbar: None,
             hovered_scrollbar: false,
@@ -391,6 +426,34 @@ impl SettingsRenderer {
         Some((frac * 100.0).round() as u8)
     }
 
+    pub fn scale_pct_from_px(&self, px: f32) -> Option<u32> {
+        let r = self.scale_slider_rect?;
+        let frac = ((px - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+        let pct = 100.0 + frac * 100.0;
+        let snapped = ((pct / 5.0).round() as u32 * 5).clamp(100, 200);
+        Some(snapped)
+    }
+
+    pub fn night_temp_from_px(&self, px: f32) -> Option<u32> {
+        let r = self.night_slider_rect?;
+        let frac = ((px - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+        let k = 2500.0 + frac * 4000.0;
+        let snapped = ((k / 250.0).round() as u32 * 250).clamp(2500, 6500);
+        Some(snapped)
+    }
+
+    pub fn accel_from_px(&self, px: f32) -> Option<i32> {
+        let r = self.accel_slider_rect?;
+        let frac = ((px - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+        let val = -100.0 + frac * 200.0;
+        let snapped = ((val / 10.0).round() as i32 * 10).clamp(-100, 100);
+        Some(snapped)
+    }
+
+    pub(crate) fn push_overlay_hit(&mut self, x: f32, y: f32, w: f32, h: f32, hit: SettingsHit) {
+        self.hits.push(HitRect { x, y, w, h, hit });
+    }
+
     pub(crate) fn track_bottom(&mut self, bottom_y: f32) {
         self.content_raw_bottom = self.content_raw_bottom.max(bottom_y);
     }
@@ -426,9 +489,16 @@ impl SettingsRenderer {
         st: &UiState<'_>,
         search_input: &mut TextInput,
         new_cmd_input: &mut TextInput,
+        dropdown_filter: &mut TextInput,
     ) {
         self.hits.clear();
         self.volume_slider_rect = None;
+        self.scale_slider_rect = None;
+        self.night_slider_rect = None;
+        self.accel_slider_rect = None;
+        self.pending_dropdown = None;
+        self.dropdown_max_scroll = 0.0;
+        self.dropdown_filter_draw = None;
         self.content_scrollbar = None;
         self.kb_scrollbar = None;
         self.confirm_rects = None;
@@ -487,28 +557,28 @@ impl SettingsRenderer {
 
         match st.page {
             SettingsPage::Appearance => self.render_appearance(
-                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
-                c_text, c_text_sec, c_muted, c_ok,
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
             ),
             SettingsPage::Fonts => self.render_fonts(
-                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
-                c_text, c_text_sec, c_muted,
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
             ),
             SettingsPage::Displays => self.render_displays(
-                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
-                c_text, c_text_sec, c_muted, c_ok,
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
             ),
             SettingsPage::Input => self.render_input(
-                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
-                c_text, c_text_sec, c_muted,
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
             ),
             SettingsPage::Desktop => self.render_desktop(
-                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
-                c_text, c_text_sec, c_muted, c_err,
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
             ),
             SettingsPage::Keybinds => self.render_keybinds(
-                canvas, text, s, cx, cy, cw, ch, st, new_cmd_input, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_warn, c_err,
+                canvas, text, s, cx, cy, cw, ch, st, new_cmd_input, c_bg, c_surface, c_border,
+                c_accent, c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn, c_err,
             ),
             SettingsPage::Network => self.render_network(
                 canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
@@ -543,8 +613,8 @@ impl SettingsRenderer {
                 c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn,
             ),
             SettingsPage::System => self.render_system(
-                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
-                c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
             ),
         }
 
@@ -632,33 +702,7 @@ impl SettingsRenderer {
             None,
         ));
 
-        let nav_items: [(SettingsPage, &str, String, &str); 15] = [
-            (SettingsPage::Appearance, "TH", vexel_i18n::t("settings.nav_appearance"), "theme wallpaper scale color dark light design"),
-            (SettingsPage::Fonts, "FN", vexel_i18n::t("settings.nav_fonts"), "font typography sans mono schrift"),
-            (SettingsPage::Displays, "DP", vexel_i18n::t("settings.nav_displays"), "display monitor screen vrr night light scale resolution rotation"),
-            (SettingsPage::Input, "IN", vexel_i18n::t("settings.nav_input"), "keyboard mouse touchpad layout repeat accel"),
-            (SettingsPage::Desktop, "WM", vexel_i18n::t("settings.nav_desktop"), "desktop taskbar panel workspaces window rules focus mouse telemetry"),
-            (SettingsPage::Keybinds, "KB", vexel_i18n::t("settings.nav_keybinds"), "keybinds shortcuts hotkeys bindings tasten"),
-            (SettingsPage::Network, "NW", vexel_i18n::t("settings.nav_network"), "network wifi wlan vpn ethernet ip dns hotspot"),
-            (SettingsPage::Bluetooth, "BT", vexel_i18n::t("settings.nav_bluetooth"), "bluetooth headphones mouse keyboard pair device"),
-            (SettingsPage::Audio, "AU", vexel_i18n::t("settings.nav_audio"), "audio volume mute sound speaker mic pipewire"),
-            (SettingsPage::Power, "PW", vexel_i18n::t("settings.nav_power"), "power battery energie akku suspend lock profile"),
-            (SettingsPage::DateTime, "DT", vexel_i18n::t("settings.nav_time"), "date time clock uhrzeit datum zeitzone timezone ntp"),
-            (SettingsPage::Apps, "AP", vexel_i18n::t("settings.nav_apps"), "apps autostart default browser editor mime standard"),
-            (SettingsPage::Printers, "PR", vexel_i18n::t("settings.nav_printers"), "printer drucker cups print queue scan"),
-            (SettingsPage::Disks, "DK", vexel_i18n::t("settings.nav_disks"), "disks storage laufwerke datenträger usb mount eject"),
-            (SettingsPage::System, "SY", vexel_i18n::t("settings.nav_system"), "system language locale lock reload defaults sprache"),
-        ];
-
-        let q_lower = st.search_query.trim().to_ascii_lowercase();
-        let filtered_nav: Vec<_> = nav_items
-            .into_iter()
-            .filter(|(_, _, lbl, kw)| {
-                q_lower.is_empty()
-                    || lbl.to_ascii_lowercase().contains(&q_lower)
-                    || kw.contains(&q_lower)
-            })
-            .collect();
+        let filtered_nav = filtered_nav_entries(st.search_query);
 
         let nav_top = search_y + search_h + 8.0 * s;
         let stats_reserve = if st.stats.is_some() { 58.0 * s } else { 10.0 * s };
@@ -669,6 +713,8 @@ impl SettingsRenderer {
         let nav_h = ((avail_nav_h - nav_gap * (nav_count - 1.0)) / nav_count).clamp(26.0 * s, 32.0 * s);
         let total_nav_h = nav_count * nav_h + (nav_count - 1.0).max(0.0) * nav_gap;
         self.sidebar_max_scroll = ((total_nav_h - avail_nav_h).max(0.0)) / s;
+        self.sidebar_nav_step_logical = (nav_h + nav_gap) / s;
+        self.sidebar_nav_avail_logical = avail_nav_h / s;
         let sb_scroll_px = (st.sidebar_scroll * s).clamp(0.0, (total_nav_h - avail_nav_h).max(0.0));
         let mut ny = nav_top - sb_scroll_px;
 
@@ -705,42 +751,32 @@ impl SettingsRenderer {
                 );
             }
 
-            // Mini badge chip
-            let bx = nx + 8.0 * s;
-            let bh = (20.0 * s).min(nav_h - 4.0 * s);
-            let by = ny + (nav_h - bh) * 0.5;
-            let bw = 24.0 * s;
-            canvas.fill_rounded_rect(
-                bx,
-                by,
-                bw,
-                bh,
-                5.0 * s,
-                if active { c_accent } else { c_surface },
-            );
-            text.draw_text(
+            // Minimalist Design B sidebar icon (replaces old 2-letter mono pill badge)
+            let icon_sz = 14.0 * s;
+            let ix = nx + 10.0 * s;
+            let iy = ny + (nav_h - icon_sz) * 0.5;
+            let _ = badge;
+            draw_sidebar_icon(
                 canvas,
-                badge,
-                bx as i32,
-                by as i32,
-                bw as i32,
-                bh as i32,
-                TextStyle {
-                    font_family: mono_font,
-                    monospace: true,
-                    size: 9.5 * s,
-                    bold: true,
-                    color: if active { c_accent_txt } else { c_text_sec },
-                    align: TextAlign::Center,
+                page,
+                ix,
+                iy,
+                icon_sz,
+                if active {
+                    c_accent
+                } else if hovered {
+                    c_text
+                } else {
+                    c_muted
                 },
             );
 
             text.draw_text_ellipsized(
                 canvas,
                 &label,
-                (bx + bw + 8.0 * s) as i32,
+                (ix + icon_sz + 10.0 * s) as i32,
                 ny as i32,
-                (nw - bw - 22.0 * s) as i32,
+                (nw - icon_sz - 26.0 * s) as i32,
                 nav_h as i32,
                 TextStyle {
                     font_family: ui_font,
@@ -922,6 +958,28 @@ impl SettingsRenderer {
             },
         );
 
+        // 3b. Floating Searchable Dropdown Overlay (rendered on top of sidebar, content & footer)
+        if let Some(dd) = self.pending_dropdown.clone() {
+            self.render_dropdown_overlay(
+                canvas,
+                text,
+                s,
+                w,
+                h,
+                st,
+                &dd,
+                dropdown_filter,
+                c_bg,
+                c_title,
+                c_surface,
+                c_border,
+                c_accent,
+                c_text,
+                c_text_sec,
+                c_muted,
+            );
+        }
+
         // 4. Unsaved Changes Confirmation Modal
         if st.confirm_discard {
             let title = vexel_i18n::t("ux.confirm_unsaved_title");
@@ -946,3270 +1004,9 @@ impl SettingsRenderer {
             self.confirm_rects = Some(rects);
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_appearance(
-        &mut self,
-        canvas: &mut Canvas,
-        text: &mut TextEngine,
-        s: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        _h: f32,
-        st: &UiState<'_>,
-        c_surface: Color,
-        c_border: Color,
-        c_accent: Color,
-        c_accent_txt: Color,
-        c_text: Color,
-        c_text_sec: Color,
-        c_muted: Color,
-        c_ok: Color,
-    ) {
-        let ui_font = Some(st.theme.typography.ui_font.as_str());
-        let mono_font = Some(st.theme.typography.mono_font.as_str());
-
-        let app_title = vexel_i18n::t("settings.appearance.title");
-        text.draw_text(
-            canvas,
-            &app_title,
-            x as i32,
-            y as i32,
-            w as i32,
-            (26.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 18.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let app_sub = vexel_i18n::t("settings.appearance.subtitle");
-        text.draw_text(
-            canvas,
-            &app_sub,
-            x as i32,
-            (y + 26.0 * s) as i32,
-            w as i32,
-            (18.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 11.5 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        // Theme Visual Preview Cards (responsive multi-row grid: 4 columns)
-        let cards_y = y + 50.0 * s;
-        let gap = 10.0 * s;
-        let cols: usize = if st.themes.len() > 3 { 4 } else { st.themes.len().max(1) };
-        let card_w = ((w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(116.0);
-        let card_h = 118.0 * s;
-        let rows = st.themes.len().div_ceil(cols).max(1);
-
-        for (i, choice) in st.themes.iter().enumerate() {
-            let col = i % cols;
-            let row = i / cols;
-            let cx = x + col as f32 * (card_w + gap);
-            let cy = cards_y + row as f32 * (card_h + gap);
-            let active = st.config.theme == choice.id || st.theme.meta.id == choice.id;
-            let hit = SettingsHit::SelectTheme(i);
-            let hovered = st.hovered == Some(&hit);
-
-            canvas.fill_rounded_rect(cx, cy, card_w, card_h, 9.0 * s, c_surface);
-            canvas.stroke_rounded_rect(
-                cx,
-                cy,
-                card_w,
-                card_h,
-                9.0 * s,
-                if active { 2.0 * s } else { 1.0 },
-                if active {
-                    c_accent
-                } else if hovered {
-                    c_text_sec
-                } else {
-                    c_border
-                },
-            );
-
-            // Mini desktop mockup inside card
-            let px = cx + 8.0 * s;
-            let py = cy + 8.0 * s;
-            let pw = card_w - 16.0 * s;
-            let ph = 62.0 * s;
-            let t_bg = Color::from_hex_or(&choice.theme.colors.bg, Color::rgba(20, 22, 28, 255));
-            let t_surf =
-                Color::from_hex_or(&choice.theme.colors.surface, Color::rgba(30, 34, 44, 255));
-            let t_tb =
-                Color::from_hex_or(&choice.theme.colors.titlebar, Color::rgba(24, 28, 36, 255));
-            let t_bar =
-                Color::from_hex_or(&choice.theme.colors.taskbar, Color::rgba(16, 18, 24, 255));
-            let t_acc =
-                Color::from_hex_or(&choice.theme.colors.accent, Color::rgba(76, 139, 245, 255));
-            let t_txt =
-                Color::from_hex_or(&choice.theme.colors.text_primary, Color::WHITE);
-
-            if !self.wallpaper_thumbs.contains_key(choice.id) {
-                if let Some(wp) = render_theme_wallpaper(120, 68, choice.id, t_bg, t_acc, 0.5) {
-                    self.wallpaper_thumbs.insert(choice.id.to_string(), wp);
-                }
-            }
-            if let Some(wp) = self.wallpaper_thumbs.get(choice.id) {
-                canvas.draw_rgba_scaled(
-                    wp.as_rgba_bytes(),
-                    wp.width(),
-                    wp.height(),
-                    px as i32,
-                    py as i32,
-                    pw as i32,
-                    ph as i32,
-                );
-            } else {
-                canvas.fill_rounded_rect(px, py, pw, ph, 6.0 * s, t_bg);
-            }
-            // Mini window
-            let wx = px + 10.0 * s;
-            let wy = py + 8.0 * s;
-            let ww = pw - 20.0 * s;
-            let wh = ph - 22.0 * s;
-            canvas.fill_rounded_rect(wx, wy, ww, wh, 4.0 * s, t_surf);
-            canvas.fill_rounded_rect(wx, wy, ww, 10.0 * s, 3.0 * s, t_tb);
-            canvas.fill_rounded_rect(wx + 5.0 * s, wy + 15.0 * s, ww * 0.45, 4.0 * s, 2.0 * s, t_acc);
-            canvas.fill_rounded_rect(
-                wx + 5.0 * s,
-                wy + 23.0 * s,
-                ww * 0.72,
-                3.5 * s,
-                2.0 * s,
-                t_txt.with_alpha(120),
-            );
-            // Mini bottom taskbar
-            canvas.fill_rect_fast(
-                px as i32,
-                (py + ph - 10.0 * s) as i32,
-                pw as i32,
-                (10.0 * s) as i32,
-                t_bar,
-            );
-            canvas.fill_rounded_rect(
-                px + 4.0 * s,
-                py + ph - 7.5 * s,
-                14.0 * s,
-                5.0 * s,
-                2.0 * s,
-                t_acc,
-            );
-
-            // Theme title + subtitle
-            text.draw_text(
-                canvas,
-                choice.name,
-                (cx + 8.0 * s) as i32,
-                (cy + 75.0 * s) as i32,
-                (card_w - 16.0 * s) as i32,
-                (18.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 11.8 * s,
-                    bold: true,
-                    color: if active { c_accent } else { c_text },
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            let sub_txt = vexel_i18n::t(choice.subtitle_key);
-            text.draw_text(
-                canvas,
-                &sub_txt,
-                (cx + 8.0 * s) as i32,
-                (cy + 94.0 * s) as i32,
-                (card_w - 16.0 * s) as i32,
-                (16.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 9.8 * s,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-
-            self.push_hit(cx, cy, card_w, card_h, hit);
-        }
-
-        // Card 2: Global UI Scaling
-        let cards_total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
-        let scale_y = cards_y + cards_total_h + 14.0 * s;
-        let scale_h = 104.0 * s;
-        canvas.fill_rounded_rect(x, scale_y, w, scale_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, scale_y, w, scale_h, 9.0 * s, 1.0, c_border);
-
-        let cur_scale = st.config.ui_scale.unwrap_or(st.theme.typography.ui_scale);
-        text.draw_text(
-            canvas,
-            &vexel_i18n::tf(
-                "settings.appearance.global_scale",
-                &[("pct", &format!("{:.0}", cur_scale * 100.0))],
-            ),
-            (x + 14.0 * s) as i32,
-            (scale_y + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let scale_sub = vexel_i18n::t("settings.appearance.global_scale_sub");
-        text.draw_text(
-            canvas,
-            &scale_sub,
-            (x + 14.0 * s) as i32,
-            (scale_y + 32.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (16.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 11.0 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let presets: [u32; 6] = [100, 115, 125, 150, 175, 200];
-        let mut px = x + 14.0 * s;
-        let py = scale_y + 58.0 * s;
-        let ph = 30.0 * s;
-        let cur_pct = (cur_scale * 100.0).round() as u32;
-
-        // Minus button
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            px,
-            py,
-            34.0 * s,
-            ph,
-            "−",
-            false,
-            st.hovered == Some(&SettingsHit::ScaleStep(-5)),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            mono_font,
-            SettingsHit::ScaleStep(-5),
-        );
-        px += 40.0 * s;
-
-        for pct in presets {
-            let active = cur_pct.abs_diff(pct) <= 2;
-            let hit = SettingsHit::SetGlobalScale(pct);
-            let pw = 58.0 * s;
-            self.draw_pill_btn(
-                canvas,
-                text,
-                s,
-                px,
-                py,
-                pw,
-                ph,
-                &format!("{pct}%"),
-                active,
-                st.hovered == Some(&hit),
-                c_surface,
-                c_border,
-                c_accent,
-                c_accent_txt,
-                c_text,
-                mono_font,
-                hit,
-            );
-            px += pw + 6.0 * s;
-        }
-
-        // Plus button
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            px,
-            py,
-            34.0 * s,
-            ph,
-            "+",
-            false,
-            st.hovered == Some(&SettingsHit::ScaleStep(5)),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            mono_font,
-            SettingsHit::ScaleStep(5),
-        );
-
-        // Card 3: System / App Color Scheme Override (xdg-desktop-portal: Zed, Firefox, GTK4)
-        let cs_y = scale_y + scale_h + 12.0 * s;
-        let cs_h = 94.0 * s;
-        canvas.fill_rounded_rect(x, cs_y, w, cs_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cs_y, w, cs_h, 9.0 * s, 1.0, c_border);
-
-        let effective_app = st.config.color_scheme.resolve(st.theme.meta.appearance);
-        let eff_lbl = match effective_app {
-            Appearance::Dark => vexel_i18n::t("settings.appearance.color_scheme_eff_dark"),
-            Appearance::Light => vexel_i18n::t("settings.appearance.color_scheme_eff_light"),
-        };
-        let cs_title = vexel_i18n::t("settings.appearance.color_scheme_title");
-        text.draw_text(
-            canvas,
-            &cs_title,
-            (x + 14.0 * s) as i32,
-            (cs_y + 11.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (19.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let cs_sub = vexel_i18n::tf(
-            "settings.appearance.color_scheme_sub",
-            &[("effective", &eff_lbl)],
-        );
-        text.draw_text(
-            canvas,
-            &cs_sub,
-            (x + 14.0 * s) as i32,
-            (cs_y + 30.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (16.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 10.8 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let cs_opts = [
-            (
-                ColorSchemePreference::Auto,
-                vexel_i18n::t("settings.appearance.color_scheme_auto"),
-            ),
-            (
-                ColorSchemePreference::Dark,
-                vexel_i18n::t("settings.appearance.color_scheme_dark"),
-            ),
-            (
-                ColorSchemePreference::Light,
-                vexel_i18n::t("settings.appearance.color_scheme_light"),
-            ),
-        ];
-        let mut cs_px = x + 14.0 * s;
-        let cs_py = cs_y + 54.0 * s;
-        let cs_ph = 28.0 * s;
-        let cs_pw = ((w - 28.0 * s - 16.0 * s) / 3.0).clamp(112.0 * s, 168.0 * s);
-        for (pref, label) in cs_opts {
-            let hit = SettingsHit::SetColorScheme(pref);
-            let active = st.config.color_scheme == pref;
-            self.draw_pill_btn(
-                canvas,
-                text,
-                s,
-                cs_px,
-                cs_py,
-                cs_pw,
-                cs_ph,
-                &label,
-                active,
-                st.hovered == Some(&hit),
-                c_surface,
-                c_border,
-                c_accent,
-                c_accent_txt,
-                c_text,
-                ui_font,
-                hit,
-            );
-            cs_px += cs_pw + 8.0 * s;
-        }
-
-        // Card 4: Cursor Theme Selector (Bibata / Catppuccin / Adwaita)
-        let cur_y = cs_y + cs_h + 12.0 * s;
-        let cur_h = 124.0 * s;
-        canvas.fill_rounded_rect(x, cur_y, w, cur_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cur_y, w, cur_h, 9.0 * s, 1.0, c_border);
-
-        let eff_cursor = st
-            .theme
-            .effective_cursor_theme(st.config.cursor_theme.as_deref());
-        let cur_title = vexel_i18n::t("settings.appearance.cursor_theme_title");
-        text.draw_text(
-            canvas,
-            &cur_title,
-            (x + 14.0 * s) as i32,
-            (cur_y + 11.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (19.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let cur_sub = vexel_i18n::tf(
-            "settings.appearance.cursor_theme_sub",
-            &[("effective", &eff_cursor)],
-        );
-        text.draw_text(
-            canvas,
-            &cur_sub,
-            (x + 14.0 * s) as i32,
-            (cur_y + 30.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (16.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 10.8 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let cur_opts: [(Option<&str>, String); 7] = [
-            (None, vexel_i18n::t("settings.appearance.cursor_theme_auto")),
-            (Some("Bibata-Modern-Classic"), "Bibata Classic".to_string()),
-            (Some("Bibata-Modern-Ice"), "Bibata Ice".to_string()),
-            (
-                Some("catppuccin-mocha-mauve-cursors"),
-                "Catppuccin Mauve".to_string(),
-            ),
-            (
-                Some("catppuccin-mocha-dark-cursors"),
-                "Catppuccin Mocha".to_string(),
-            ),
-            (
-                Some("catppuccin-latte-dark-cursors"),
-                "Catppuccin Latte".to_string(),
-            ),
-            (Some("Adwaita"), "Adwaita".to_string()),
-        ];
-        let cur_cols = 4usize;
-        let cur_gap = 8.0 * s;
-        let cur_pw = ((w - 28.0 * s - cur_gap * (cur_cols as f32 - 1.0)) / cur_cols as f32)
-            .clamp(98.0 * s, 160.0 * s);
-        let cur_ph = 26.0 * s;
-        for (idx, (val, label)) in cur_opts.iter().enumerate() {
-            let col = idx % cur_cols;
-            let row = idx / cur_cols;
-            let px = x + 14.0 * s + (col as f32) * (cur_pw + cur_gap);
-            let py = cur_y + 54.0 * s + (row as f32) * (cur_ph + 6.0 * s);
-            let hit = SettingsHit::SetCursorTheme(val.map(str::to_string));
-            let active = st.config.cursor_theme.as_deref() == *val;
-            self.draw_pill_btn(
-                canvas,
-                text,
-                s,
-                px,
-                py,
-                cur_pw,
-                cur_ph,
-                label,
-                active,
-                st.hovered == Some(&hit),
-                c_surface,
-                c_border,
-                c_accent,
-                c_accent_txt,
-                c_text,
-                ui_font,
-                hit,
-            );
-        }
-
-        // Card 5: Custom Wallpaper + GTK/Qt/Portal Theme Sync (side by side)
-        let sync_y = cur_y + cur_h + 12.0 * s;
-        let sync_h = 80.0 * s;
-        let half_gap = 12.0 * s;
-        let half_w = (w - half_gap) * 0.5;
-
-        // Left: Custom Wallpaper
-        canvas.fill_rounded_rect(x, sync_y, half_w, sync_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, sync_y, half_w, sync_h, 9.0 * s, 1.0, c_border);
-        let default_wp = vexel_i18n::t("settings.appearance.default_wallpaper");
-        let wp_label = st
-            .config
-            .wallpaper
-            .as_deref()
-            .and_then(|p| Path::new(p).file_name().and_then(|f| f.to_str()))
-            .unwrap_or(&default_wp);
-        let wp_hdr = vexel_i18n::t("settings.appearance.custom_wallpaper");
-        text.draw_text(
-            canvas,
-            &wp_hdr,
-            (x + 12.0 * s) as i32,
-            (sync_y + 10.0 * s) as i32,
-            (half_w - 24.0 * s) as i32,
-            (18.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        text.draw_text(
-            canvas,
-            wp_label,
-            (x + 12.0 * s) as i32,
-            (sync_y + 28.0 * s) as i32,
-            (half_w - 24.0 * s) as i32,
-            (15.0 * s) as i32,
-            TextStyle {
-                font_family: mono_font,
-                monospace: true,
-                size: 10.0 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let pick_hit = SettingsHit::PickWallpaper;
-        let pick_lbl = vexel_i18n::t("settings.appearance.choose_image");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            x + 12.0 * s,
-            sync_y + 47.0 * s,
-            106.0 * s,
-            24.0 * s,
-            &pick_lbl,
-            false,
-            st.hovered == Some(&pick_hit),
-            c_accent.with_alpha(38),
-            c_accent,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            pick_hit,
-        );
-        let clr_hit = SettingsHit::ClearWallpaper;
-        let def_lbl = vexel_i18n::t("settings.appearance.default_btn");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            x + 126.0 * s,
-            sync_y + 47.0 * s,
-            104.0 * s,
-            24.0 * s,
-            &def_lbl,
-            st.config.wallpaper.is_none(),
-            st.hovered == Some(&clr_hit),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text_sec,
-            ui_font,
-            clr_hit,
-        );
-
-        // Right: GTK/Qt/Portal Theme Sync
-        let rx = x + half_w + half_gap;
-        canvas.fill_rounded_rect(rx, sync_y, half_w, sync_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(rx, sync_y, half_w, sync_h, 9.0 * s, 1.0, c_border);
-        let sync_title = vexel_i18n::t("settings.appearance.theme_sync_title");
-        text.draw_text(
-            canvas,
-            &sync_title,
-            (rx + 12.0 * s) as i32,
-            (sync_y + 10.0 * s) as i32,
-            (half_w - 24.0 * s) as i32,
-            (18.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let sync_sub = vexel_i18n::t("settings.appearance.theme_sync_sub");
-        text.draw_text(
-            canvas,
-            &sync_sub,
-            (rx + 12.0 * s) as i32,
-            (sync_y + 28.0 * s) as i32,
-            (half_w - 24.0 * s) as i32,
-            (15.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 10.2 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let hit = SettingsHit::RunThemeSync;
-        let sync_btn = vexel_i18n::t("settings.appearance.theme_sync_btn");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            rx + 12.0 * s,
-            sync_y + 47.0 * s,
-            162.0 * s,
-            24.0 * s,
-            &sync_btn,
-            false,
-            st.hovered == Some(&hit),
-            c_ok.with_alpha(45),
-            c_ok,
-            c_ok,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            hit,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_displays(
-        &mut self,
-        canvas: &mut Canvas,
-        text: &mut TextEngine,
-        s: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        _h: f32,
-        st: &UiState<'_>,
-        c_surface: Color,
-        c_border: Color,
-        c_accent: Color,
-        c_accent_txt: Color,
-        c_text: Color,
-        c_text_sec: Color,
-        c_muted: Color,
-        c_ok: Color,
-    ) {
-        let ui_font = Some(st.theme.typography.ui_font.as_str());
-        let mono_font = Some(st.theme.typography.mono_font.as_str());
-
-        let disp_title = vexel_i18n::t("settings.displays.title");
-        text.draw_text(
-            canvas,
-            &disp_title,
-            x as i32,
-            y as i32,
-            (w - 150.0 * s) as i32,
-            (26.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 18.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let ref_hit = SettingsHit::RefreshOutputs;
-        let ref_lbl = vexel_i18n::t("settings.displays.refresh");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            x + w - 134.0 * s,
-            y,
-            134.0 * s,
-            28.0 * s,
-            &ref_lbl,
-            false,
-            st.hovered == Some(&ref_hit),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            ref_hit,
-        );
-
-        // Visual Multi-Monitor Arrangement Canvas
-        let map_y = y + 38.0 * s;
-        let map_h = 148.0 * s;
-        canvas.fill_rounded_rect(x, map_y, w, map_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, map_y, w, map_h, 9.0 * s, 1.0, c_border);
-
-        if st.outputs.is_empty() {
-            let no_out = vexel_i18n::t("settings.displays.no_outputs");
-            text.draw_text(
-                canvas,
-                &no_out,
-                x as i32,
-                map_y as i32,
-                w as i32,
-                map_h as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 12.5 * s,
-                    color: c_muted,
-                    align: TextAlign::Center,
-                    ..Default::default()
-                },
-            );
-        } else {
-            // Compute bounding box of logical monitor rects
-            let mut min_x = i32::MAX;
-            let mut min_y = i32::MAX;
-            let mut max_x = i32::MIN;
-            let mut max_y = i32::MIN;
-            for o in st.outputs {
-                min_x = min_x.min(o.x);
-                min_y = min_y.min(o.y);
-                max_x = max_x.max(o.x + o.logical_width.max(320));
-                max_y = max_y.max(o.y + o.logical_height.max(200));
-            }
-            let span_w = (max_x - min_x).max(1) as f32;
-            let span_h = (max_y - min_y).max(1) as f32;
-            let pad = 26.0 * s;
-            let fit = ((w - pad * 2.0) / span_w).min((map_h - pad * 2.0) / span_h);
-            let total_px_w = span_w * fit;
-            let total_px_h = span_h * fit;
-            let ox = x + (w - total_px_w) * 0.5;
-            let oy = map_y + (map_h - total_px_h) * 0.5;
-
-            for (idx, o) in st.outputs.iter().enumerate() {
-                let rx = ox + (o.x - min_x) as f32 * fit + 4.0 * s;
-                let ry = oy + (o.y - min_y) as f32 * fit + 4.0 * s;
-                let rw = (o.logical_width.max(320) as f32 * fit - 8.0 * s).max(80.0 * s);
-                let rh = (o.logical_height.max(200) as f32 * fit - 8.0 * s).max(58.0 * s);
-                let sel = idx == st.selected_output;
-                let hit = SettingsHit::SelectOutput(idx);
-                let hov = st.hovered == Some(&hit);
-
-                canvas.fill_rounded_rect(
-                    rx,
-                    ry,
-                    rw,
-                    rh,
-                    7.0 * s,
-                    if sel {
-                        c_accent.with_alpha(58)
-                    } else if hov {
-                        c_accent.with_alpha(28)
-                    } else {
-                        Color::rgba(0, 0, 0, 75)
-                    },
-                );
-                canvas.stroke_rounded_rect(
-                    rx,
-                    ry,
-                    rw,
-                    rh,
-                    7.0 * s,
-                    if sel { 2.0 * s } else { 1.0 },
-                    if sel { c_accent } else { c_border },
-                );
-
-                // Monitor badge number + name + primary star + resolution + scale
-                let mon_hdr = if o.primary {
-                    format!("★ {} ({})", o.name, idx + 1)
-                } else {
-                    format!("{} ({})", o.name, idx + 1)
-                };
-                text.draw_text(
-                    canvas,
-                    &mon_hdr,
-                    (rx + 8.0 * s) as i32,
-                    (ry + rh * 0.24) as i32,
-                    (rw - 16.0 * s) as i32,
-                    (20.0 * s) as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 13.0 * s,
-                        bold: true,
-                        color: if sel { c_accent } else { c_text },
-                        align: TextAlign::Center,
-                        ..Default::default()
-                    },
-                );
-                text.draw_text(
-                    canvas,
-                    &format!("{}×{} @ {:.0}%", o.width, o.height, o.scale * 100.0),
-                    (rx + 8.0 * s) as i32,
-                    (ry + rh * 0.54) as i32,
-                    (rw - 16.0 * s) as i32,
-                    (18.0 * s) as i32,
-                    TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 11.0 * s,
-                        color: c_text_sec,
-                        align: TextAlign::Center,
-                        ..Default::default()
-                    },
-                );
-                self.push_hit(rx, ry, rw, rh, hit);
-            }
-        }
-
-        // Selected Monitor Detail, Scale, Rotation, Arrangement & Modes Card
-        let det_y = map_y + map_h + 12.0 * s;
-        let has_modes = st
-            .outputs
-            .get(st.selected_output)
-            .map(|o| !o.available_modes.is_empty())
-            .unwrap_or(false);
-        let has_multi = st.outputs.len() > 1;
-        let mut det_h = 184.0 * s;
-        if has_multi {
-            det_h += 42.0 * s;
-        }
-        if has_modes {
-            det_h += 58.0 * s;
-        }
-        canvas.fill_rounded_rect(x, det_y, w, det_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, det_y, w, det_h, 9.0 * s, 1.0, c_border);
-
-        if let Some(out) = st.outputs.get(st.selected_output) {
-            let hz = out.refresh_mhz as f32 / 1000.0;
-            let override_scale = st.config.output_scales.get(&out.name).copied();
-            text.draw_text(
-                canvas,
-                &vexel_i18n::tf("settings.displays.selected_monitor", &[("name", &out.name)]),
-                (x + 14.0 * s) as i32,
-                (det_y + 12.0 * s) as i32,
-                (w - 190.0 * s).max(120.0 * s) as i32,
-                (22.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 14.0 * s,
-                    bold: true,
-                    color: c_text,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            let prim_hit = SettingsHit::SetOutputPrimary;
-            let prim_lbl = if out.primary {
-                vexel_i18n::t("settings.displays.primary_active")
-            } else {
-                vexel_i18n::t("settings.displays.set_primary")
-            };
-            self.draw_pill_btn(
-                canvas, text, s, x + w - 166.0 * s, det_y + 10.0 * s, 152.0 * s, 26.0 * s, &prim_lbl,
-                out.primary, st.hovered == Some(&prim_hit), c_surface, c_border, c_ok,
-                Color::rgba(15, 18, 24, 255), c_text, ui_font, prim_hit,
-            );
-            text.draw_text(
-                canvas,
-                &vexel_i18n::tf(
-                    "settings.displays.monitor_metrics",
-                    &[
-                        ("pw", &out.width.to_string()),
-                        ("ph", &out.height.to_string()),
-                        ("hz", &vexel_i18n::format_decimal(hz as f64, 1)),
-                        ("lw", &out.logical_width.to_string()),
-                        ("lh", &out.logical_height.to_string()),
-                        ("x", &out.x.to_string()),
-                        ("y", &out.y.to_string()),
-                    ],
-                ),
-                (x + 14.0 * s) as i32,
-                (det_y + 38.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (18.0 * s) as i32,
-                TextStyle {
-                    font_family: mono_font,
-                    monospace: true,
-                    size: 11.0 * s,
-                    color: c_text_sec,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            let mode_txt = if let Some(sc) = override_scale {
-                vexel_i18n::tf(
-                    "settings.displays.override_active",
-                    &[("pct", &format!("{:.0}", sc * 100.0))],
-                )
-            } else {
-                vexel_i18n::tf(
-                    "settings.displays.scale_global",
-                    &[("pct", &format!("{:.0}", out.scale * 100.0))],
-                )
-            };
-            text.draw_text(
-                canvas,
-                &mode_txt,
-                (x + 14.0 * s) as i32,
-                (det_y + 62.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (18.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 11.5 * s,
-                    color: if override_scale.is_some() { c_ok } else { c_muted },
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-
-            let auto_lbl = vexel_i18n::t("settings.displays.auto");
-            let opts: [(u32, &str); 7] = [
-                (0, &auto_lbl),
-                (100, "100%"),
-                (115, "115%"),
-                (125, "125%"),
-                (150, "150%"),
-                (175, "175%"),
-                (200, "200%"),
-            ];
-            let mut px = x + 14.0 * s;
-            let mut py = det_y + 90.0 * s;
-            let ph = 30.0 * s;
-            for (val, lbl) in opts {
-                let active = match (val, override_scale) {
-                    (0, None) => true,
-                    (v, Some(sc)) if v > 0 => ((sc * 100.0).round() as u32).abs_diff(v) <= 2,
-                    _ => false,
-                };
-                let hit = SettingsHit::SetOutputScale(val);
-                let pw = if val == 0 { 66.0 * s } else { 58.0 * s };
-                self.draw_pill_btn(
-                    canvas, text, s, px, py, pw, ph, lbl, active, st.hovered == Some(&hit),
-                    c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, hit,
-                );
-                px += pw + 6.0 * s;
-            }
-
-            // Rotation / Transform row
-            py += 42.0 * s;
-            let rot_lbl = vexel_i18n::t("settings.displays.rotation");
-            text.draw_text(
-                canvas,
-                &rot_lbl,
-                (x + 14.0 * s) as i32,
-                py as i32,
-                (116.0 * s) as i32,
-                (28.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 12.0 * s,
-                    bold: true,
-                    color: c_text_sec,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            let mut rx = x + 134.0 * s;
-            for (tr, lbl) in [
-                (OutputTransform::Normal, "0°"),
-                (OutputTransform::Rotate90, "90°"),
-                (OutputTransform::Rotate180, "180°"),
-                (OutputTransform::Rotate270, "270°"),
-            ] {
-                let hit = SettingsHit::SetOutputTransform(tr);
-                self.draw_pill_btn(
-                    canvas, text, s, rx, py, 56.0 * s, 28.0 * s, lbl, out.transform == tr,
-                    st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt, c_text,
-                    mono_font, hit,
-                );
-                rx += 62.0 * s;
-            }
-
-            // Multi-monitor relative positioning row
-            if has_multi {
-                py += 40.0 * s;
-                let arr_lbl = vexel_i18n::t("settings.displays.position");
-                text.draw_text(
-                    canvas,
-                    &arr_lbl,
-                    (x + 14.0 * s) as i32,
-                    py as i32,
-                    (116.0 * s) as i32,
-                    (28.0 * s) as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.0 * s,
-                        bold: true,
-                        color: c_text_sec,
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
-                let mut ax = x + 134.0 * s;
-                let places = [
-                    ((-1, 0), vexel_i18n::t("settings.displays.pos_left")),
-                    ((1, 0), vexel_i18n::t("settings.displays.pos_right")),
-                    ((0, -1), vexel_i18n::t("settings.displays.pos_above")),
-                    ((0, 1), vexel_i18n::t("settings.displays.pos_below")),
-                    ((0, 0), vexel_i18n::t("settings.displays.pos_reset")),
-                ];
-                for ((dx, dy), lbl) in places {
-                    let hit = SettingsHit::PlaceOutput(dx, dy);
-                    let bw = 72.0 * s;
-                    self.draw_pill_btn(
-                        canvas, text, s, ax, py, bw, 28.0 * s, &lbl, false,
-                        st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt,
-                        c_text, ui_font, hit,
-                    );
-                    ax += bw + 6.0 * s;
-                }
-            }
-
-            // Available resolutions & refresh rates
-            if has_modes {
-                py += 40.0 * s;
-                let m_lbl = vexel_i18n::t("settings.displays.resolution");
-                text.draw_text(
-                    canvas,
-                    &m_lbl,
-                    (x + 14.0 * s) as i32,
-                    py as i32,
-                    (w - 28.0 * s) as i32,
-                    (18.0 * s) as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.0 * s,
-                        bold: true,
-                        color: c_text_sec,
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
-                py += 22.0 * s;
-                let mut mx = x + 14.0 * s;
-                for m in out.available_modes.iter().take(5) {
-                    let mw = 114.0 * s;
-                    if mx + mw > x + w - 10.0 * s {
-                        break;
-                    }
-                    let is_cur = m.width == out.width
-                        && m.height == out.height
-                        && (m.refresh_mhz - out.refresh_mhz).abs() <= 1000;
-                    let lbl = format!("{}×{} {:.0}Hz", m.width, m.height, m.refresh_mhz as f32 / 1000.0);
-                    let hit = SettingsHit::SetOutputMode(m.width, m.height, m.refresh_mhz);
-                    self.draw_pill_btn(
-                        canvas, text, s, mx, py, mw, 26.0 * s, &lbl, is_cur,
-                        st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt,
-                        c_text, mono_font, hit,
-                    );
-                    mx += mw + 6.0 * s;
-                }
-            }
-        }
-        self.track_bottom(det_y + det_h);
-
-        // Card 3: Night-Light (DRM Gamma-LUT) & Variable Refresh Rate (VRR)
-        let nl_y = det_y + det_h + 12.0 * s;
-        let nl_h = 156.0 * s;
-        canvas.fill_rounded_rect(x, nl_y, w, nl_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, nl_y, w, nl_h, 9.0 * s, 1.0, c_border);
-
-        text.draw_text(
-            canvas,
-            &vexel_i18n::tf(
-                "settings.displays.night_light_hdr",
-                &[("temp", &st.config.night_light_temp_k.to_string())],
-            ),
-            (x + 14.0 * s) as i32,
-            (nl_y + 10.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        text.draw_text_ellipsized(
-            canvas,
-            &vexel_i18n::t("settings.displays.night_light_desc"),
-            (x + 14.0 * s) as i32,
-            (nl_y + 30.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (16.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 10.8 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let nl_toggle = SettingsHit::ToggleNightLight;
-        let mut nx = x + 14.0 * s;
-        let ny1 = nl_y + 52.0 * s;
-        let nl_lbl = if st.config.night_light_enabled {
-            vexel_i18n::t("settings.displays.night_light_on")
-        } else {
-            vexel_i18n::t("settings.displays.night_light_off")
-        };
-        self.draw_pill_btn(
-            canvas, text, s, nx, ny1, 134.0 * s, 26.0 * s,
-            &nl_lbl,
-            st.config.night_light_enabled, st.hovered == Some(&nl_toggle),
-            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, nl_toggle,
-        );
-        nx += 142.0 * s;
-        for &temp in &[3400u32, 4200, 5000, 6500] {
-            let hit = SettingsHit::SetNightLightTemp(temp);
-            let lbl = format!("{temp}K");
-            self.draw_pill_btn(
-                canvas, text, s, nx, ny1, 62.0 * s, 26.0 * s, &lbl,
-                st.config.night_light_temp_k == temp, st.hovered == Some(&hit),
-                c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, hit,
-            );
-            nx += 68.0 * s;
-        }
-
-        let ny2 = nl_y + 92.0 * s;
-        let vrr_lbl = vexel_i18n::t("settings.displays.vrr_label");
-        text.draw_text(
-            canvas,
-            &vrr_lbl,
-            (x + 14.0 * s) as i32,
-            ny2 as i32,
-            (150.0 * s) as i32,
-            (26.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 11.5 * s,
-                bold: true,
-                color: c_text_sec,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let mut vx = x + 168.0 * s;
-        for (mode, lbl) in [
-            (VrrMode::Off, vexel_i18n::t("settings.displays.vrr_off")),
-            (VrrMode::OnDemand, vexel_i18n::t("settings.displays.vrr_on_demand")),
-            (VrrMode::Always, vexel_i18n::t("settings.displays.vrr_always")),
-        ] {
-            let hit = SettingsHit::SetVrrMode(mode);
-            let pw = 92.0 * s;
-            self.draw_pill_btn(
-                canvas, text, s, vx, ny2, pw, 26.0 * s, &lbl,
-                st.config.vrr == mode, st.hovered == Some(&hit),
-                c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
-            );
-            vx += pw + 8.0 * s;
-        }
-        text.draw_text_ellipsized(
-            canvas,
-            &vexel_i18n::t("settings.displays.vrr_desc"),
-            (x + 14.0 * s) as i32,
-            (nl_y + 124.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (18.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 10.8 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        self.track_bottom(nl_y + nl_h);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_keybinds(
-        &mut self,
-        canvas: &mut Canvas,
-        text: &mut TextEngine,
-        s: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        st: &UiState<'_>,
-        new_cmd_input: &mut TextInput,
-        c_surface: Color,
-        c_border: Color,
-        c_accent: Color,
-        c_accent_txt: Color,
-        c_text: Color,
-        c_text_sec: Color,
-        c_muted: Color,
-        c_warn: Color,
-        c_err: Color,
-    ) {
-        let ui_font = Some(st.theme.typography.ui_font.as_str());
-        let mono_font = Some(st.theme.typography.mono_font.as_str());
-
-        let kb_title = vexel_i18n::t("settings.keybinds.title");
-        text.draw_text(
-            canvas,
-            &kb_title,
-            x as i32,
-            y as i32,
-            w as i32,
-            (24.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 18.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        // Quick Add-Keybind Composer Card
-        let add_y = y + 34.0 * s;
-        let add_h = 74.0 * s;
-        canvas.fill_rounded_rect(x, add_y, w, add_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, add_y, w, add_h, 8.0 * s, 1.0, c_border);
-
-        let add_hint = vexel_i18n::t("settings.keybinds.add_hint");
-        text.draw_text(
-            canvas,
-            &add_hint,
-            (x + 12.0 * s) as i32,
-            (add_y + 8.0 * s) as i32,
-            (w - 24.0 * s) as i32,
-            (16.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 11.0 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let ry = add_y + 32.0 * s;
-        let rh = 30.0 * s;
-        let cap_new = st.capturing_row == Some(None);
-
-        // 1. Combo capture button
-        let combo_w = 148.0 * s;
-        let combo_lbl = if cap_new {
-            vexel_i18n::t("settings.keybinds.press_key")
-        } else if st.new_combo_label.is_empty() {
-            vexel_i18n::t("settings.keybinds.choose_combo")
-        } else {
-            st.new_combo_label.to_string()
-        };
-        let cap_hit = SettingsHit::StartCaptureNew;
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            x + 12.0 * s,
-            ry,
-            combo_w,
-            rh,
-            &combo_lbl,
-            cap_new,
-            st.hovered == Some(&cap_hit),
-            c_surface,
-            if cap_new { c_warn } else { c_border },
-            c_warn,
-            Color::rgba(15, 18, 24, 255),
-            c_text,
-            mono_font,
-            cap_hit,
-        );
-
-        // 2. Action kind cycler
-        let kind_x = x + 12.0 * s + combo_w + 8.0 * s;
-        let kind_w = 132.0 * s;
-        let kind_hit = SettingsHit::CycleNewActionKind;
-        let kind_lbl = st.new_action_kind.label();
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            kind_x,
-            ry,
-            kind_w,
-            rh,
-            &kind_lbl,
-            false,
-            st.hovered == Some(&kind_hit),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            kind_hit,
-        );
-
-        // 3. Command input (if Spawn) + Add button
-        let add_btn_w = 96.0 * s;
-        let add_btn_x = x + w - add_btn_w - 12.0 * s;
-        if st.new_action_kind == NewActionKind::Spawn {
-            let cmd_x = kind_x + kind_w + 8.0 * s;
-            let cmd_w = (add_btn_x - cmd_x - 8.0 * s).max(80.0);
-            new_cmd_input.focused = st.new_cmd_focused;
-            let ph = vexel_i18n::t("settings.keybinds.cmd_placeholder");
-            let draw_res = new_cmd_input.render(
-                canvas,
-                text,
-                cmd_x,
-                ry,
-                cmd_w,
-                rh,
-                s,
-                st.theme,
-                &ph,
-                11.5 * s,
-                None,
-            );
-            self.cmd_input_draw = Some(draw_res);
-            self.push_hit(cmd_x, ry, cmd_w, rh, SettingsHit::FocusNewCmd);
-        }
-
-        let add_hit = SettingsHit::AddKeybind;
-        let add_lbl = vexel_i18n::t("settings.keybinds.add_btn");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            add_btn_x,
-            ry,
-            add_btn_w,
-            rh,
-            &add_lbl,
-            true,
-            st.hovered == Some(&add_hit),
-            c_accent,
-            c_accent,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            add_hit,
-        );
-
-        // Scrollable Keybinds Table
-        let tbl_y = add_y + add_h + 12.0 * s;
-        let tbl_h = (y + h - tbl_y).max(80.0);
-        canvas.fill_rounded_rect(x, tbl_y, w, tbl_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, tbl_y, w, tbl_h, 8.0 * s, 1.0, c_border);
-
-        let row_h = 32.0 * s;
-        let vis = (((tbl_h - 8.0 * s) / row_h).floor() as usize).max(1);
-        self.kb_visible_rows = vis;
-
-        let total = st.config.keybinds.len();
-        let start = st.kb_scroll.min(total.saturating_sub(vis));
-        let end = (start + vis).min(total);
-
-        for (slot, idx) in (start..end).enumerate() {
-            let bind = &st.config.keybinds[idx];
-            let by = tbl_y + 4.0 * s + slot as f32 * row_h;
-            if slot % 2 == 1 {
-                canvas.fill_rect_fast(
-                    (x + 2.0 * s) as i32,
-                    by as i32,
-                    (w - 4.0 * s) as i32,
-                    row_h as i32,
-                    Color::rgba(255, 255, 255, 8),
-                );
-            }
-
-            let is_capturing = st.capturing_row == Some(Some(idx));
-            let combo_txt = if is_capturing {
-                vexel_i18n::t("settings.keybinds.press_key")
-            } else {
-                bind.combo_string()
-            };
-            let chip_w = 166.0 * s;
-            let chip_h = 24.0 * s;
-            let chip_y = by + (row_h - chip_h) * 0.5;
-            let rec_hit = SettingsHit::RecaptureRow(idx);
-            self.draw_pill_btn(
-                canvas,
-                text,
-                s,
-                x + 10.0 * s,
-                chip_y,
-                chip_w,
-                chip_h,
-                &combo_txt,
-                is_capturing,
-                st.hovered == Some(&rec_hit),
-                Color::rgba(0, 0, 0, 55),
-                if is_capturing { c_warn } else { c_border },
-                c_warn,
-                Color::rgba(15, 18, 24, 255),
-                c_text,
-                mono_font,
-                rec_hit,
-            );
-
-            // Action description
-            let del_w = 64.0 * s;
-            let del_x = x + w - del_w - 18.0 * s;
-            let act_x = x + 10.0 * s + chip_w + 14.0 * s;
-            let act_w = (del_x - act_x - 10.0 * s).max(60.0);
-            let act_desc = describe_action(&bind.action);
-            text.draw_text_ellipsized(
-                canvas,
-                &act_desc,
-                act_x as i32,
-                by as i32,
-                act_w as i32,
-                row_h as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 12.0 * s,
-                    color: c_text_sec,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-
-            // Delete button
-            let del_hit = SettingsHit::DeleteRow(idx);
-            let del_hov = st.hovered == Some(&del_hit);
-            let del_lbl = vexel_i18n::t("settings.keybinds.delete_short");
-            self.draw_pill_btn(
-                canvas,
-                text,
-                s,
-                del_x,
-                chip_y,
-                del_w,
-                chip_h,
-                &del_lbl,
-                false,
-                del_hov,
-                if del_hov { c_err.with_alpha(180) } else { Color::rgba(0, 0, 0, 35) },
-                if del_hov { c_err } else { c_border },
-                c_err,
-                Color::WHITE,
-                if del_hov { Color::WHITE } else { c_muted },
-                ui_font,
-                del_hit,
-            );
-        }
-
-        if total > vis {
-            let sw = 5.0 * s;
-            let sx = x + w - sw - 4.0 * s;
-            if let Some(sb) = ScrollbarMetrics::compute(
-                sx,
-                tbl_y + 4.0 * s,
-                sw,
-                (tbl_h - 8.0 * s).max(20.0),
-                total,
-                vis,
-                start,
-                24.0 * s,
-            ) {
-                sb.render(canvas, self.hovered_scrollbar, st.dragging_scrollbar, st.theme);
-                self.kb_scrollbar = Some(sb);
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code, clippy::too_many_arguments)]
-    fn render_audio_net(
-        &mut self,
-        canvas: &mut Canvas,
-        text: &mut TextEngine,
-        s: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        _h: f32,
-        st: &UiState<'_>,
-        c_surface: Color,
-        c_border: Color,
-        c_accent: Color,
-        c_accent_txt: Color,
-        c_text: Color,
-        c_text_sec: Color,
-        c_muted: Color,
-        c_ok: Color,
-        c_warn: Color,
-    ) {
-        let ui_font = Some(st.theme.typography.ui_font.as_str());
-        let mono_font = Some(st.theme.typography.mono_font.as_str());
-
-        let an_title = vexel_i18n::t("settings.audionet.title");
-        text.draw_text(
-            canvas,
-            &an_title,
-            x as i32,
-            y as i32,
-            (w - 150.0 * s) as i32,
-            (26.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 18.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let ref_hit = SettingsHit::RefreshAudioNet;
-        let ref_lbl = vexel_i18n::t("settings.displays.refresh");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            x + w - 134.0 * s,
-            y,
-            134.0 * s,
-            28.0 * s,
-            &ref_lbl,
-            false,
-            st.hovered == Some(&ref_hit),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            ref_hit,
-        );
-
-        // Audio Card
-        let ay = y + 44.0 * s;
-        let ah = 112.0 * s;
-        canvas.fill_rounded_rect(x, ay, w, ah, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, ay, w, ah, 9.0 * s, 1.0, c_border);
-
-        let vol_lbl = if st.audio_net.muted {
-            vexel_i18n::tf(
-                "settings.audionet.volume_muted",
-                &[("pct", &st.audio_net.volume_pct.to_string())],
-            )
-        } else {
-            vexel_i18n::tf(
-                "settings.audionet.volume",
-                &[("pct", &st.audio_net.volume_pct.to_string())],
-            )
-        };
-        text.draw_text(
-            canvas,
-            &vol_lbl,
-            (x + 14.0 * s) as i32,
-            (ay + 14.0 * s) as i32,
-            (w - 160.0 * s) as i32,
-            (22.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 14.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let mute_hit = SettingsHit::ToggleMute;
-        let mute_lbl = if st.audio_net.muted {
-            vexel_i18n::t("settings.audionet.unmute")
-        } else {
-            vexel_i18n::t("settings.audionet.mute")
-        };
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            x + w - 136.0 * s,
-            ay + 14.0 * s,
-            122.0 * s,
-            28.0 * s,
-            &mute_lbl,
-            st.audio_net.muted,
-            st.hovered == Some(&mute_hit),
-            c_surface,
-            c_border,
-            c_warn,
-            Color::rgba(15, 18, 24, 255),
-            c_text,
-            ui_font,
-            mute_hit,
-        );
-
-        // Interactive Volume Slider
-        let sl_x = x + 14.0 * s;
-        let sl_y = ay + 62.0 * s;
-        let sl_w = w - 28.0 * s;
-        let sl_h = 24.0 * s;
-        let track_h = 8.0 * s;
-        let track_y = sl_y + (sl_h - track_h) * 0.5;
-        let frac = (st.audio_net.volume_pct as f32 / 100.0).clamp(0.0, 1.0);
-
-        canvas.fill_rounded_rect(sl_x, track_y, sl_w, track_h, 4.0 * s, c_border.with_alpha(120));
-        if frac > 0.005 {
-            canvas.fill_rounded_rect(
-                sl_x,
-                track_y,
-                (sl_w * frac).max(8.0 * s),
-                track_h,
-                4.0 * s,
-                if st.audio_net.muted { c_muted } else { c_accent },
-            );
-        }
-        let knob_r = 9.0 * s;
-        let knob_x = sl_x + sl_w * frac - knob_r;
-        let knob_y = track_y + track_h * 0.5 - knob_r;
-        canvas.fill_rounded_rect(knob_x, knob_y, knob_r * 2.0, knob_r * 2.0, knob_r, c_text);
-        self.volume_slider_rect = Some((sl_x, sl_y, sl_w, sl_h));
-        self.push_hit(sl_x, sl_y, sl_w, sl_h, SettingsHit::VolumeSlider);
-
-        // Network Card
-        let ny = ay + ah + 16.0 * s;
-        let nh = 92.0 * s;
-        canvas.fill_rounded_rect(x, ny, w, nh, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, ny, w, nh, 9.0 * s, 1.0, c_border);
-
-        let net_hdr = vexel_i18n::t("settings.audionet.network_title");
-        text.draw_text(
-            canvas,
-            &net_hdr,
-            (x + 14.0 * s) as i32,
-            (ny + 14.0 * s) as i32,
-            (w - 180.0 * s) as i32,
-            (22.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 14.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        text.draw_text(
-            canvas,
-            &st.audio_net.net_label,
-            (x + 14.0 * s) as i32,
-            (ny + 44.0 * s) as i32,
-            (w - 180.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: mono_font,
-                monospace: true,
-                size: 12.0 * s,
-                bold: true,
-                color: if st.audio_net.net_online { c_ok } else { c_warn },
-                align: TextAlign::Left,
-            },
-        );
-        let wifi_hit = SettingsHit::ToggleWifi;
-        let wifi_lbl = if st.audio_net.wifi_enabled {
-            vexel_i18n::t("settings.audionet.wifi_on")
-        } else {
-            vexel_i18n::t("settings.audionet.wifi_off")
-        };
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            x + w - 136.0 * s,
-            ny + 30.0 * s,
-            122.0 * s,
-            32.0 * s,
-            &wifi_lbl,
-            st.audio_net.wifi_enabled,
-            st.hovered == Some(&wifi_hit),
-            c_surface,
-            c_border,
-            c_ok,
-            Color::rgba(15, 18, 24, 255),
-            c_text,
-            ui_font,
-            wifi_hit,
-        );
-
-        // Quick link to Task Manager
-        let ty = ny + nh + 16.0 * s;
-        let th = 68.0 * s;
-        canvas.fill_rounded_rect(x, ty, w, th, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, ty, w, th, 9.0 * s, 1.0, c_border);
-        let res_hint = vexel_i18n::t("settings.audionet.resources_hint");
-        text.draw_text(
-            canvas,
-            &res_hint,
-            (x + 14.0 * s) as i32,
-            ty as i32,
-            (w - 210.0 * s) as i32,
-            th as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                color: c_text_sec,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let tm_hit = SettingsHit::OpenTaskMgr;
-        let tm_lbl = vexel_i18n::t("settings.audionet.open_taskmgr");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            x + w - 184.0 * s,
-            ty + (th - 32.0 * s) * 0.5,
-            170.0 * s,
-            32.0 * s,
-            &tm_lbl,
-            false,
-            st.hovered == Some(&tm_hit),
-            c_accent.with_alpha(48),
-            c_accent,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            tm_hit,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_system(
-        &mut self,
-        canvas: &mut Canvas,
-        text: &mut TextEngine,
-        s: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        _h: f32,
-        st: &UiState<'_>,
-        c_surface: Color,
-        c_border: Color,
-        c_accent: Color,
-        c_accent_txt: Color,
-        c_text: Color,
-        c_text_sec: Color,
-        c_muted: Color,
-        c_ok: Color,
-        c_err: Color,
-    ) {
-        let ui_font = Some(st.theme.typography.ui_font.as_str());
-        let mono_font = Some(st.theme.typography.mono_font.as_str());
-
-        let sys_title = vexel_i18n::t("settings.system.title");
-        text.draw_text(
-            canvas,
-            &sys_title,
-            x as i32,
-            y as i32,
-            w as i32,
-            (26.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 18.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        // Card 1: Language & Region (live i18n/l10n selector)
-        let lang_y = y + 34.0 * s;
-        let lang_h = 98.0 * s;
-        canvas.fill_rounded_rect(x, lang_y, w, lang_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, lang_y, w, lang_h, 9.0 * s, 1.0, c_border);
-
-        let cur_meta = vexel_i18n::current_meta();
-        let lang_hdr = vexel_i18n::tf(
-            "settings.system.language_hdr",
-            &[("name", &cur_meta.name), ("code", &cur_meta.code)],
-        );
-        text.draw_text(
-            canvas,
-            &lang_hdr,
-            (x + 14.0 * s) as i32,
-            (lang_y + 10.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let preview_txt = vexel_i18n::tf(
-            "settings.system.language_preview",
-            &[
-                ("date", &vexel_i18n::format_date(2026, 12, 12)),
-                ("time", &vexel_i18n::format_time(14, 30)),
-                ("number", &vexel_i18n::format_decimal(12.5, 1)),
-            ],
-        );
-        text.draw_text(
-            canvas,
-            &preview_txt,
-            (x + 14.0 * s) as i32,
-            (lang_y + 30.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (16.0 * s) as i32,
-            TextStyle {
-                font_family: mono_font,
-                monospace: true,
-                size: 10.5 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let mut lx = x + 14.0 * s;
-        let ly = lang_y + 54.0 * s;
-        let configured_loc = st.config.locale.as_deref().unwrap_or("auto");
-        let auto_hit = SettingsHit::SetLocale("auto".to_string());
-        let auto_lbl = vexel_i18n::t("settings.system.language_auto");
-        let auto_w = 82.0 * s;
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            lx,
-            ly,
-            auto_w,
-            28.0 * s,
-            &auto_lbl,
-            configured_loc.eq_ignore_ascii_case("auto") || configured_loc.is_empty(),
-            st.hovered == Some(&auto_hit),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            auto_hit,
-        );
-        lx += auto_w + 8.0 * s;
-
-        for loc in vexel_i18n::available_locales() {
-            let hit = SettingsHit::SetLocale(loc.code.clone());
-            let lbl = format!("{} ({})", loc.name, loc.code);
-            let pw = 122.0 * s;
-            let active = configured_loc.eq_ignore_ascii_case(&loc.code);
-            self.draw_pill_btn(
-                canvas,
-                text,
-                s,
-                lx,
-                ly,
-                pw,
-                28.0 * s,
-                &lbl,
-                active,
-                st.hovered == Some(&hit),
-                c_surface,
-                c_border,
-                c_accent,
-                c_accent_txt,
-                c_text,
-                ui_font,
-                hit,
-            );
-            lx += pw + 8.0 * s;
-            if lx + pw > x + w - 10.0 * s {
-                break;
-            }
-        }
-
-        // Card 2: Host / About VEXEL DE
-        let card_y = lang_y + lang_h + 12.0 * s;
-        let rows: Vec<(String, String)> = vec![
-            (
-                vexel_i18n::t("settings.system.row_desktop"),
-                "VEXEL DE 0.1.0 (Rust + Smithay 0.7 Wayland)".into(),
-            ),
-            (vexel_i18n::t("settings.system.row_os"), st.host.os_name.clone()),
-            (vexel_i18n::t("settings.system.row_hostname"), st.host.hostname.clone()),
-            (vexel_i18n::t("settings.system.row_kernel"), st.host.kernel.clone()),
-            (
-                vexel_i18n::t("settings.system.row_cpu"),
-                vexel_i18n::tf(
-                    "settings.system.cpu_cores",
-                    &[
-                        ("model", &st.host.cpu_model),
-                        ("cores", &st.host.cpu_cores.to_string()),
-                    ],
-                ),
-            ),
-            (
-                vexel_i18n::t("settings.system.row_ram"),
-                format!("{} GiB RAM", vexel_i18n::format_decimal(st.host.ram_total_gib, 1)),
-            ),
-            (
-                vexel_i18n::t("settings.system.row_display"),
-                st.host.wayland_display.clone(),
-            ),
-            (
-                vexel_i18n::t("settings.system.row_config"),
-                st.config_path.display().to_string(),
-            ),
-        ];
-
-        let row_h = 24.0 * s;
-        let card_h = rows.len() as f32 * row_h + 14.0 * s;
-        canvas.fill_rounded_rect(x, card_y, w, card_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, card_y, w, card_h, 9.0 * s, 1.0, c_border);
-
-        for (i, (k, v)) in rows.iter().enumerate() {
-            let ry = card_y + 7.0 * s + i as f32 * row_h;
-            text.draw_text(
-                canvas,
-                k,
-                (x + 14.0 * s) as i32,
-                ry as i32,
-                (150.0 * s) as i32,
-                row_h as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 11.5 * s,
-                    bold: true,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            text.draw_text(
-                canvas,
-                v,
-                (x + 170.0 * s) as i32,
-                ry as i32,
-                (w - 184.0 * s) as i32,
-                row_h as i32,
-                TextStyle {
-                    font_family: mono_font,
-                    monospace: true,
-                    size: 11.0 * s,
-                    color: if i == 0 { c_ok } else { c_text },
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-        }
-
-        // Action buttons row
-        let act_y = card_y + card_h + 12.0 * s;
-        let bh = 32.0 * s;
-        let mut bx = x;
-
-        let rel_hit = SettingsHit::ReloadWm;
-        let rel_lbl = vexel_i18n::t("settings.system.reload_wm");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            bx,
-            act_y,
-            162.0 * s,
-            bh,
-            &rel_lbl,
-            false,
-            st.hovered == Some(&rel_hit),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            rel_hit,
-        );
-        bx += 172.0 * s;
-
-        let dir_hit = SettingsHit::OpenConfigDir;
-        let dir_lbl = vexel_i18n::t("settings.system.open_config_dir");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            bx,
-            act_y,
-            162.0 * s,
-            bh,
-            &dir_lbl,
-            false,
-            st.hovered == Some(&dir_hit),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            dir_hit,
-        );
-        bx += 172.0 * s;
-
-        let rst_hit = SettingsHit::ResetDefaults;
-        let rst_hov = st.hovered == Some(&rst_hit);
-        let rst_lbl = vexel_i18n::t("settings.system.reset_defaults");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            bx,
-            act_y,
-            156.0 * s,
-            bh,
-            &rst_lbl,
-            false,
-            rst_hov,
-            if rst_hov { c_err.with_alpha(150) } else { c_surface },
-            if rst_hov { c_err } else { c_border },
-            c_err,
-            Color::WHITE,
-            if rst_hov { Color::WHITE } else { c_text_sec },
-            ui_font,
-            rst_hit,
-        );
-
-        // Idle Auto-Lock Card
-        let idle_y = act_y + bh + 12.0 * s;
-        let idle_h = 80.0 * s;
-        canvas.fill_rounded_rect(x, idle_y, w, idle_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, idle_y, w, idle_h, 9.0 * s, 1.0, c_border);
-        let cur_idle = st.config.idle_lock_secs.unwrap_or(0);
-        let idle_hdr = if cur_idle == 0 {
-            vexel_i18n::t("settings.system.idle_lock_off")
-        } else {
-            vexel_i18n::tf(
-                "settings.system.idle_lock_min",
-                &[("mins", &(cur_idle / 60).to_string())],
-            )
-        };
-        text.draw_text(
-            canvas,
-            &idle_hdr,
-            (x + 14.0 * s) as i32,
-            (idle_y + 10.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let idle_presets: [u64; 6] = [0, 120, 300, 600, 900, 1800];
-        let mut ix = x + 14.0 * s;
-        let iy = idle_y + 40.0 * s;
-        for secs in idle_presets {
-            let hit = SettingsHit::SetIdleLock(secs);
-            let lbl = if secs == 0 {
-                vexel_i18n::t("settings.system.idle_off")
-            } else {
-                vexel_i18n::tf(
-                    "settings.system.idle_min_fmt",
-                    &[("mins", &(secs / 60).to_string())],
-                )
-            };
-            let pw = 74.0 * s;
-            self.draw_pill_btn(
-                canvas,
-                text,
-                s,
-                ix,
-                iy,
-                pw,
-                28.0 * s,
-                &lbl,
-                cur_idle == secs,
-                st.hovered == Some(&hit),
-                c_surface,
-                c_border,
-                c_accent,
-                c_accent_txt,
-                c_text,
-                mono_font,
-                hit,
-            );
-            ix += pw + 8.0 * s;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_input(
-        &mut self,
-        canvas: &mut Canvas,
-        text: &mut TextEngine,
-        s: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        _h: f32,
-        st: &UiState<'_>,
-        c_surface: Color,
-        c_border: Color,
-        c_accent: Color,
-        c_accent_txt: Color,
-        c_text: Color,
-        c_text_sec: Color,
-        c_muted: Color,
-    ) {
-        let ui_font = Some(st.theme.typography.ui_font.as_str());
-        let mono_font = Some(st.theme.typography.mono_font.as_str());
-
-        let in_title = vexel_i18n::t("settings.input.title");
-        text.draw_text(
-            canvas,
-            &in_title,
-            x as i32,
-            y as i32,
-            w as i32,
-            (26.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 18.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let in_sub = vexel_i18n::t("settings.input.subtitle");
-        text.draw_text(
-            canvas,
-            &in_sub,
-            x as i32,
-            (y + 26.0 * s) as i32,
-            w as i32,
-            (18.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 11.5 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        // Card 1: Keyboard XKB
-        let kb_y = y + 54.0 * s;
-        let kb_h = 188.0 * s;
-        canvas.fill_rounded_rect(x, kb_y, w, kb_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, kb_y, w, kb_h, 8.0 * s, 1.0, c_border);
-
-        let kb = &st.config.input.keyboard;
-        let active_lbl = if kb.variant.is_empty() {
-            kb.layout.clone()
-        } else {
-            format!("{} ({})", kb.layout, kb.variant)
-        };
-        text.draw_text(
-            canvas,
-            &vexel_i18n::tf("settings.input.keyboard_hdr", &[("active", &active_lbl)]),
-            (x + 14.0 * s) as i32,
-            (kb_y + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        text.draw_text_ellipsized(
-            canvas,
-            &vexel_i18n::t("settings.input.keyboard_desc"),
-            (x + 14.0 * s) as i32,
-            (kb_y + 32.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (16.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 10.8 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let layouts: &[(&str, &str, &str)] = &[
-            ("us", "altgr-intl", "US AltGr-Intl"),
-            ("de,us", "", "DE + US"),
-            ("de", "", "Deutsch (DE)"),
-            ("us", "", "English (US)"),
-        ];
-        let mut lx = x + 14.0 * s;
-        let ly = kb_y + 56.0 * s;
-        for &(lay, var, lbl) in layouts {
-            let hit = SettingsHit::SetKbLayout(lay, var);
-            let pw = 108.0 * s;
-            let active = kb.layout == lay && kb.variant == var;
-            self.draw_pill_btn(
-                canvas, text, s, lx, ly, pw, 28.0 * s, lbl,
-                active, st.hovered == Some(&hit),
-                c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
-            );
-            lx += pw + 8.0 * s;
-        }
-
-        // Repeat delay & rate steppers + Caps Lock -> Escape option
-        let row2_y = kb_y + 102.0 * s;
-        text.draw_text(
-            canvas,
-            &vexel_i18n::tf(
-                "settings.input.repeat_delay",
-                &[("ms", &kb.repeat_delay.to_string())],
-            ),
-            (x + 14.0 * s) as i32,
-            row2_y as i32,
-            (230.0 * s) as i32,
-            (26.0 * s) as i32,
-            TextStyle {
-                font_family: mono_font,
-                monospace: true,
-                size: 11.5 * s,
-                color: c_text_sec,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let d_minus = SettingsHit::StepRepeatDelay(-50);
-        let d_plus = SettingsHit::StepRepeatDelay(50);
-        self.draw_pill_btn(
-            canvas, text, s, x + 252.0 * s, row2_y, 34.0 * s, 26.0 * s, "-",
-            false, st.hovered == Some(&d_minus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, d_minus,
-        );
-        self.draw_pill_btn(
-            canvas, text, s, x + 292.0 * s, row2_y, 34.0 * s, 26.0 * s, "+",
-            false, st.hovered == Some(&d_plus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, d_plus,
-        );
-
-        let caps_esc_on = kb.options.split(',').any(|o| o.trim() == "caps:escape");
-        let caps_hit = SettingsHit::ToggleCapsEscape;
-        let caps_lbl = if caps_esc_on {
-            vexel_i18n::t("settings.input.caps_esc_on")
-        } else {
-            vexel_i18n::t("settings.input.caps_esc_off")
-        };
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            x + 340.0 * s,
-            row2_y,
-            156.0 * s,
-            26.0 * s,
-            &caps_lbl,
-            caps_esc_on,
-            st.hovered == Some(&caps_hit),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            ui_font,
-            caps_hit,
-        );
-
-        let row3_y = kb_y + 140.0 * s;
-        text.draw_text(
-            canvas,
-            &vexel_i18n::tf(
-                "settings.input.repeat_rate",
-                &[("rate", &kb.repeat_rate.to_string())],
-            ),
-            (x + 14.0 * s) as i32,
-            row3_y as i32,
-            (230.0 * s) as i32,
-            (26.0 * s) as i32,
-            TextStyle {
-                font_family: mono_font,
-                monospace: true,
-                size: 11.5 * s,
-                color: c_text_sec,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let r_minus = SettingsHit::StepRepeatRate(-5);
-        let r_plus = SettingsHit::StepRepeatRate(5);
-        self.draw_pill_btn(
-            canvas, text, s, x + 252.0 * s, row3_y, 34.0 * s, 26.0 * s, "-",
-            false, st.hovered == Some(&r_minus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, r_minus,
-        );
-        self.draw_pill_btn(
-            canvas, text, s, x + 292.0 * s, row3_y, 34.0 * s, 26.0 * s, "+",
-            false, st.hovered == Some(&r_plus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, r_plus,
-        );
-
-        // Card 2: Pointer / Touchpad (libinput)
-        let ptr_y = kb_y + kb_h + 14.0 * s;
-        let ptr_h = 174.0 * s;
-        canvas.fill_rounded_rect(x, ptr_y, w, ptr_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, ptr_y, w, ptr_h, 8.0 * s, 1.0, c_border);
-
-        let ptr = &st.config.input.pointer;
-        let ptr_hdr = vexel_i18n::t("settings.input.pointer_hdr");
-        text.draw_text(
-            canvas,
-            &ptr_hdr,
-            (x + 14.0 * s) as i32,
-            (ptr_y + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        text.draw_text_ellipsized(
-            canvas,
-            &vexel_i18n::t("settings.input.pointer_desc"),
-            (x + 14.0 * s) as i32,
-            (ptr_y + 32.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (16.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 10.8 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let toggles: [(SettingsHit, String, bool); 3] = [
-            (
-                SettingsHit::ToggleTapToClick,
-                if ptr.tap_to_click {
-                    vexel_i18n::t("settings.input.tap_on")
-                } else {
-                    vexel_i18n::t("settings.input.tap_off")
-                },
-                ptr.tap_to_click,
-            ),
-            (
-                SettingsHit::ToggleNaturalScroll,
-                if ptr.natural_scroll {
-                    vexel_i18n::t("settings.input.natural_on")
-                } else {
-                    vexel_i18n::t("settings.input.natural_off")
-                },
-                ptr.natural_scroll,
-            ),
-            (
-                SettingsHit::ToggleFlatAccel,
-                if ptr.flat_accel {
-                    vexel_i18n::t("settings.input.profile_flat")
-                } else {
-                    vexel_i18n::t("settings.input.profile_adaptive")
-                },
-                ptr.flat_accel,
-            ),
-        ];
-        let mut tx = x + 14.0 * s;
-        let ty = ptr_y + 56.0 * s;
-        for (hit, lbl, active) in toggles {
-            let pw = 148.0 * s;
-            self.draw_pill_btn(
-                canvas, text, s, tx, ty, pw, 30.0 * s, &lbl,
-                active, st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
-            );
-            tx += pw + 8.0 * s;
-        }
-
-        let sp_y = ptr_y + 108.0 * s;
-        text.draw_text(
-            canvas,
-            &vexel_i18n::tf(
-                "settings.input.pointer_speed",
-                &[("speed", &format!("{:+.2}", ptr.accel_speed))],
-            ),
-            (x + 14.0 * s) as i32,
-            sp_y as i32,
-            (230.0 * s) as i32,
-            (28.0 * s) as i32,
-            TextStyle {
-                font_family: mono_font,
-                monospace: true,
-                size: 11.5 * s,
-                color: c_text_sec,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let sp_minus = SettingsHit::StepAccelSpeed(-10);
-        let sp_zero = SettingsHit::StepAccelSpeed(0);
-        let sp_plus = SettingsHit::StepAccelSpeed(10);
-        self.draw_pill_btn(
-            canvas, text, s, x + 252.0 * s, sp_y, 36.0 * s, 28.0 * s, "-",
-            false, st.hovered == Some(&sp_minus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, sp_minus,
-        );
-        self.draw_pill_btn(
-            canvas, text, s, x + 294.0 * s, sp_y, 56.0 * s, 28.0 * s, "0.0",
-            ptr.accel_speed.abs() < 0.01, st.hovered == Some(&sp_zero), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, sp_zero,
-        );
-        self.draw_pill_btn(
-            canvas, text, s, x + 356.0 * s, sp_y, 36.0 * s, 28.0 * s, "+",
-            false, st.hovered == Some(&sp_plus), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, sp_plus,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_desktop(
-        &mut self,
-        canvas: &mut Canvas,
-        text: &mut TextEngine,
-        s: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        _h: f32,
-        st: &UiState<'_>,
-        c_surface: Color,
-        c_border: Color,
-        c_accent: Color,
-        c_accent_txt: Color,
-        c_text: Color,
-        c_text_sec: Color,
-        c_muted: Color,
-        c_err: Color,
-    ) {
-        let ui_font = Some(st.theme.typography.ui_font.as_str());
-        let mono_font = Some(st.theme.typography.mono_font.as_str());
-
-        let desk_title = vexel_i18n::t("settings.desktop.title");
-        text.draw_text(
-            canvas,
-            &desk_title,
-            x as i32,
-            y as i32,
-            w as i32,
-            (26.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 18.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let desk_sub = vexel_i18n::t("settings.desktop.subtitle");
-        text.draw_text(
-            canvas,
-            &desk_sub,
-            x as i32,
-            (y + 26.0 * s) as i32,
-            w as i32,
-            (18.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 11.5 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        // Card 1: Focus & Virtual Desktops
-        let c1_y = y + 54.0 * s;
-        let c1_h = 152.0 * s;
-        canvas.fill_rounded_rect(x, c1_y, w, c1_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, c1_y, w, c1_h, 8.0 * s, 1.0, c_border);
-
-        let ffm_hit = SettingsHit::ToggleFocusFollowsMouse;
-        let ffm_lbl = if st.config.focus_follows_mouse {
-            vexel_i18n::t("settings.desktop.ffm_on")
-        } else {
-            vexel_i18n::t("settings.desktop.ffm_off")
-        };
-        self.draw_pill_btn(
-            canvas, text, s, x + 14.0 * s, c1_y + 14.0 * s, 270.0 * s, 30.0 * s, &ffm_lbl,
-            st.config.focus_follows_mouse, st.hovered == Some(&ffm_hit),
-            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, ffm_hit,
-        );
-        text.draw_text_ellipsized(
-            canvas,
-            &vexel_i18n::t("settings.desktop.ffm_desc"),
-            (x + 14.0 * s) as i32,
-            (c1_y + 48.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (16.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 10.8 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        text.draw_text(
-            canvas,
-            &vexel_i18n::tf(
-                "settings.desktop.virtual_desktops",
-                &[("count", &st.config.desktops.to_string())],
-            ),
-            (x + 14.0 * s) as i32,
-            (c1_y + 78.0 * s) as i32,
-            (170.0 * s) as i32,
-            (28.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 12.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let mut dx = x + 190.0 * s;
-        for &cnt in &[1u8, 2, 4, 6, 8, 9] {
-            let hit = SettingsHit::SetDesktopCount(cnt);
-            let lbl = cnt.to_string();
-            self.draw_pill_btn(
-                canvas, text, s, dx, c1_y + 78.0 * s, 38.0 * s, 28.0 * s, &lbl,
-                st.config.desktops == cnt, st.hovered == Some(&hit),
-                c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, hit,
-            );
-            dx += 44.0 * s;
-        }
-        text.draw_text_ellipsized(
-            canvas,
-            &vexel_i18n::t("settings.desktop.desktops_desc"),
-            (x + 14.0 * s) as i32,
-            (c1_y + 114.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (18.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 10.8 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        // Card 1b: Taskbar Configuration
-        let tb_y = c1_y + c1_h + 14.0 * s;
-        let tb_h = 166.0 * s;
-        canvas.fill_rounded_rect(x, tb_y, w, tb_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, tb_y, w, tb_h, 8.0 * s, 1.0, c_border);
-
-        let tb_hdr = vexel_i18n::t("settings.desktop.taskbar_hdr");
-        text.draw_text(
-            canvas,
-            &tb_hdr,
-            (x + 14.0 * s) as i32,
-            (tb_y + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let tb = &st.config.taskbar;
-        let half_w = ((w - 38.0 * s) * 0.5).max(160.0 * s);
-        let row1_y = tb_y + 40.0 * s;
-        let row2_y = tb_y + 76.0 * s;
-        let row3_y = tb_y + 114.0 * s;
-
-        let desk_btn_lbl = if tb.show_desktops {
-            vexel_i18n::t("settings.desktop.tb_desktops_on")
-        } else {
-            vexel_i18n::t("settings.desktop.tb_desktops_off")
-        };
-        let hit_tb_desk = SettingsHit::ToggleTaskbarDesktops;
-        self.draw_pill_btn(
-            canvas, text, s, x + 14.0 * s, row1_y, half_w, 28.0 * s, &desk_btn_lbl,
-            tb.show_desktops, st.hovered == Some(&hit_tb_desk),
-            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit_tb_desk,
-        );
-
-        let tele_btn_lbl = if tb.show_telemetry {
-            vexel_i18n::t("settings.desktop.tb_telemetry_on")
-        } else {
-            vexel_i18n::t("settings.desktop.tb_telemetry_off")
-        };
-        let hit_tb_tele = SettingsHit::ToggleTaskbarTelemetry;
-        self.draw_pill_btn(
-            canvas, text, s, x + 24.0 * s + half_w, row1_y, half_w, 28.0 * s, &tele_btn_lbl,
-            tb.show_telemetry, st.hovered == Some(&hit_tb_tele),
-            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit_tb_tele,
-        );
-
-        let third_w = ((w - 48.0 * s) / 3.0).max(110.0 * s);
-        let search_lbl = if tb.show_search {
-            vexel_i18n::t("settings.desktop.tb_search_on")
-        } else {
-            vexel_i18n::t("settings.desktop.tb_search_off")
-        };
-        let hit_tb_search = SettingsHit::ToggleTaskbarSearch;
-        self.draw_pill_btn(
-            canvas, text, s, x + 14.0 * s, row2_y, third_w, 28.0 * s, &search_lbl,
-            tb.show_search, st.hovered == Some(&hit_tb_search),
-            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit_tb_search,
-        );
-
-        let date_lbl = if tb.show_date {
-            vexel_i18n::t("settings.desktop.tb_date_on")
-        } else {
-            vexel_i18n::t("settings.desktop.tb_date_off")
-        };
-        let hit_tb_date = SettingsHit::ToggleTaskbarDate;
-        self.draw_pill_btn(
-            canvas, text, s, x + 24.0 * s + third_w, row2_y, third_w, 28.0 * s, &date_lbl,
-            tb.show_date, st.hovered == Some(&hit_tb_date),
-            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit_tb_date,
-        );
-
-        let sliver_lbl = if tb.show_desktop_sliver {
-            vexel_i18n::t("settings.desktop.tb_sliver_on")
-        } else {
-            vexel_i18n::t("settings.desktop.tb_sliver_off")
-        };
-        let hit_tb_sliver = SettingsHit::ToggleTaskbarSliver;
-        self.draw_pill_btn(
-            canvas, text, s, x + 34.0 * s + third_w * 2.0, row2_y, third_w, 28.0 * s, &sliver_lbl,
-            tb.show_desktop_sliver, st.hovered == Some(&hit_tb_sliver),
-            c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit_tb_sliver,
-        );
-
-        let kb_lbl = vexel_i18n::t("settings.desktop.tb_kb_layout");
-        text.draw_text(
-            canvas,
-            &kb_lbl,
-            (x + 14.0 * s) as i32,
-            row3_y as i32,
-            (190.0 * s) as i32,
-            (28.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 12.0 * s,
-                bold: true,
-                color: c_text_sec,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let kb_modes = [
-            (KeyboardLayoutVisibility::Auto, vexel_i18n::t("settings.desktop.tb_kb_auto")),
-            (KeyboardLayoutVisibility::Always, vexel_i18n::t("settings.desktop.tb_kb_always")),
-            (KeyboardLayoutVisibility::Never, vexel_i18n::t("settings.desktop.tb_kb_never")),
-        ];
-        let mut kx = x + 210.0 * s;
-        for (mode, lbl) in kb_modes {
-            let hit = SettingsHit::SetTaskbarKbLayout(mode);
-            let kw = 96.0 * s;
-            self.draw_pill_btn(
-                canvas, text, s, kx, row3_y, kw, 28.0 * s, &lbl,
-                tb.show_keyboard_layout == mode, st.hovered == Some(&hit),
-                c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, hit,
-            );
-            kx += kw + 8.0 * s;
-        }
-        self.content_raw_bottom = self.content_raw_bottom.max(tb_y + tb_h);
-
-        // Card 2: Window Rules (dynamically sized, scrollable via page scroll)
-        let c2_y = tb_y + tb_h + 14.0 * s;
-        let rules_rows = st.config.window_rules.len().max(1);
-        let c2_h = (88.0 + rules_rows as f32 * 30.0).max(160.0) * s;
-        canvas.fill_rounded_rect(x, c2_y, w, c2_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, c2_y, w, c2_h, 8.0 * s, 1.0, c_border);
-
-        text.draw_text(
-            canvas,
-            &vexel_i18n::tf(
-                "settings.desktop.window_rules",
-                &[("count", &st.config.window_rules.len().to_string())],
-            ),
-            (x + 14.0 * s) as i32,
-            (c2_y + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let presets: [(u8, &str); 3] = [
-            (0, "+ pavucontrol (Center)"),
-            (1, "+ vexel-taskmgr (Desk 2)"),
-            (2, "+ vexel-clip (Sticky)"),
-        ];
-        let mut px = x + 14.0 * s;
-        let py = c2_y + 40.0 * s;
-        for (pid, lbl) in presets {
-            let hit = SettingsHit::AddPresetRule(pid);
-            let pw = 152.0 * s;
-            self.draw_pill_btn(
-                canvas, text, s, px, py, pw, 26.0 * s, lbl,
-                false, st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, hit,
-            );
-            px += pw + 8.0 * s;
-        }
-
-        let mut ry = c2_y + 78.0 * s;
-        if st.config.window_rules.is_empty() {
-            let no_rules = vexel_i18n::t("settings.desktop.no_rules");
-            text.draw_text(
-                canvas,
-                &no_rules,
-                (x + 14.0 * s) as i32,
-                ry as i32,
-                (w - 28.0 * s) as i32,
-                (24.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 11.5 * s,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-        } else {
-            for (idx, rule) in st.config.window_rules.iter().enumerate() {
-                let summary = describe_window_rule(rule);
-                text.draw_text(
-                    canvas,
-                    &summary,
-                    (x + 16.0 * s) as i32,
-                    ry as i32,
-                    (w - 64.0 * s) as i32,
-                    (26.0 * s) as i32,
-                    TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 11.0 * s,
-                        color: c_text_sec,
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
-                let del_hit = SettingsHit::DeleteWindowRule(idx);
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 42.0 * s, ry, 28.0 * s, 24.0 * s, "×",
-                    false, st.hovered == Some(&del_hit), c_surface, c_border, c_err, c_accent_txt, c_err, mono_font, del_hit,
-                );
-                ry += 30.0 * s;
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_fonts(
-        &mut self,
-        canvas: &mut Canvas,
-        text: &mut TextEngine,
-        s: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        _h: f32,
-        st: &UiState<'_>,
-        c_surface: Color,
-        c_border: Color,
-        c_accent: Color,
-        c_accent_txt: Color,
-        c_text: Color,
-        c_text_sec: Color,
-        c_muted: Color,
-    ) {
-        let ui_font = Some(st.theme.typography.ui_font.as_str());
-        let mono_font = Some(st.theme.typography.mono_font.as_str());
-
-        let title = vexel_i18n::t("settings.fonts.title");
-        text.draw_text(
-            canvas,
-            &title,
-            x as i32,
-            y as i32,
-            w as i32,
-            (26.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 18.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let sub = vexel_i18n::t("settings.fonts.subtitle");
-        text.draw_text(
-            canvas,
-            &sub,
-            x as i32,
-            (y + 25.0 * s) as i32,
-            w as i32,
-            (18.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 11.2 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        let cur_ui_font = st
-            .config
-            .fonts
-            .ui_font
-            .as_deref()
-            .unwrap_or(&st.theme.typography.ui_font);
-        let cur_mono_font = st
-            .config
-            .fonts
-            .mono_font
-            .as_deref()
-            .unwrap_or(&st.theme.typography.mono_font);
-
-        // Card 1: Global UI Font (Sans-Serif)
-        let c1_y = y + 48.0 * s;
-        let card_h = 166.0 * s;
-        self.render_font_picker_card(
-            canvas,
-            text,
-            s,
-            x,
-            c1_y,
-            w,
-            card_h,
-            &vexel_i18n::t("settings.fonts.ui_font_hdr"),
-            &vexel_i18n::t("settings.fonts.theme_default"),
-            &vexel_i18n::t("settings.fonts.ui_preview"),
-            st.config.fonts.ui_font.as_deref(),
-            cur_ui_font,
-            st.config.fonts.ui_size,
-            st.theme.typography.base_size,
-            st.ui_fonts,
-            st.ui_font_page,
-            false,
-            st,
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            c_text_sec,
-            c_muted,
-        );
-
-        // Card 2: Global Monospace Font (Terminal & Code)
-        let c2_y = c1_y + card_h + 12.0 * s;
-        self.render_font_picker_card(
-            canvas,
-            text,
-            s,
-            x,
-            c2_y,
-            w,
-            card_h,
-            &vexel_i18n::t("settings.fonts.mono_font_hdr"),
-            &vexel_i18n::t("settings.fonts.theme_default"),
-            &vexel_i18n::t("settings.fonts.mono_preview"),
-            st.config.fonts.mono_font.as_deref(),
-            cur_mono_font,
-            st.config.fonts.mono_size,
-            st.theme.typography.mono_size,
-            st.mono_fonts,
-            st.mono_font_page,
-            true,
-            st,
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            c_text_sec,
-            c_muted,
-        );
-
-        // Card 3: Info + Reset to Theme defaults
-        let c3_y = c2_y + card_h + 12.0 * s;
-        let c3_h = 56.0 * s;
-        canvas.fill_rounded_rect(x, c3_y, w, c3_h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, c3_y, w, c3_h, 9.0 * s, 1.0, c_border);
-
-        let rst_w = 156.0 * s;
-        let rst_h = 28.0 * s;
-        let rst_x = x + w - rst_w - 14.0 * s;
-        let rst_y = c3_y + (c3_h - rst_h) * 0.5;
-        let hint = vexel_i18n::t("settings.fonts.reset_hint");
-        text.draw_text(
-            canvas,
-            &hint,
-            (x + 14.0 * s) as i32,
-            c3_y as i32,
-            (w - rst_w - 38.0 * s) as i32,
-            c3_h as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 11.2 * s,
-                color: c_text_sec,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let rst_hit = SettingsHit::ResetFonts;
-        let rst_lbl = vexel_i18n::t("settings.fonts.reset_btn");
-        self.draw_pill_btn(
-            canvas,
-            text,
-            s,
-            rst_x,
-            rst_y,
-            rst_w,
-            rst_h,
-            &rst_lbl,
-            false,
-            st.hovered == Some(&rst_hit),
-            c_surface,
-            c_border,
-            c_accent,
-            c_accent_txt,
-            c_text,
-            mono_font,
-            rst_hit,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_font_picker_card(
-        &mut self,
-        canvas: &mut Canvas,
-        text: &mut TextEngine,
-        s: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        header: &str,
-        default_lbl: &str,
-        preview_txt: &str,
-        configured: Option<&str>,
-        effective: &str,
-        configured_size: Option<f32>,
-        effective_size: f32,
-        fonts: &[String],
-        page: usize,
-        is_mono: bool,
-        st: &UiState<'_>,
-        c_surface: Color,
-        c_border: Color,
-        c_accent: Color,
-        c_accent_txt: Color,
-        c_text: Color,
-        c_text_sec: Color,
-        c_muted: Color,
-    ) {
-        let ui_font = Some(st.theme.typography.ui_font.as_str());
-        let mono_font = Some(st.theme.typography.mono_font.as_str());
-        canvas.fill_rounded_rect(x, y, w, h, 9.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, y, w, h, 9.0 * s, 1.0, c_border);
-
-        let hdr_text = format!("{header}  ·  {effective}");
-        text.draw_text(
-            canvas,
-            &hdr_text,
-            (x + 14.0 * s) as i32,
-            (y + 10.0 * s) as i32,
-            (w - 260.0 * s).max(120.0) as i32,
-            (22.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        // Right-aligned size controls (Auto / - / 13.0pt / +) + pagination
-        let mut rx = x + w - 12.0 * s;
-        let ctrl_y = y + 9.0 * s;
-        let ctrl_h = 24.0 * s;
-
-        let per_page = 7usize;
-        let total_pages = fonts.len().div_ceil(per_page).max(1);
-        let cur_page = page.min(total_pages.saturating_sub(1));
-
-        if total_pages > 1 {
-            rx -= 24.0 * s;
-            let next_hit = if is_mono {
-                SettingsHit::PageMonoFonts(1)
-            } else {
-                SettingsHit::PageUiFonts(1)
-            };
-            self.draw_pill_btn(
-                canvas, text, s, rx, ctrl_y, 24.0 * s, ctrl_h, "›", false,
-                st.hovered == Some(&next_hit), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, next_hit,
-            );
-            rx -= 36.0 * s;
-            let pg_lbl = format!("{}/{}", cur_page + 1, total_pages);
-            text.draw_text(
-                canvas,
-                &pg_lbl,
-                rx as i32,
-                ctrl_y as i32,
-                (34.0 * s) as i32,
-                ctrl_h as i32,
-                TextStyle {
-                    font_family: mono_font,
-                    monospace: true,
-                    size: 10.0 * s,
-                    color: c_muted,
-                    align: TextAlign::Center,
-                    ..Default::default()
-                },
-            );
-            rx -= 26.0 * s;
-            let prev_hit = if is_mono {
-                SettingsHit::PageMonoFonts(-1)
-            } else {
-                SettingsHit::PageUiFonts(-1)
-            };
-            self.draw_pill_btn(
-                canvas, text, s, rx, ctrl_y, 24.0 * s, ctrl_h, "‹", false,
-                st.hovered == Some(&prev_hit), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, prev_hit,
-            );
-            rx -= 10.0 * s;
-        }
-
-        // Size + / readout / - / Auto
-        rx -= 24.0 * s;
-        let plus_hit = if is_mono {
-            SettingsHit::StepGlobalMonoSize(5)
-        } else {
-            SettingsHit::StepGlobalUiSize(5)
-        };
-        self.draw_pill_btn(
-            canvas, text, s, rx, ctrl_y, 24.0 * s, ctrl_h, "+", false,
-            st.hovered == Some(&plus_hit), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, plus_hit,
-        );
-        rx -= 52.0 * s;
-        let sz_val = configured_size.unwrap_or(effective_size);
-        let sz_lbl = format!("{sz_val:.1}pt");
-        text.draw_text(
-            canvas,
-            &sz_lbl,
-            rx as i32,
-            ctrl_y as i32,
-            (50.0 * s) as i32,
-            ctrl_h as i32,
-            TextStyle {
-                font_family: mono_font,
-                monospace: true,
-                size: 10.8 * s,
-                bold: configured_size.is_some(),
-                color: if configured_size.is_some() { c_accent } else { c_text_sec },
-                align: TextAlign::Center,
-            },
-        );
-        rx -= 26.0 * s;
-        let minus_hit = if is_mono {
-            SettingsHit::StepGlobalMonoSize(-5)
-        } else {
-            SettingsHit::StepGlobalUiSize(-5)
-        };
-        self.draw_pill_btn(
-            canvas, text, s, rx, ctrl_y, 24.0 * s, ctrl_h, "−", false,
-            st.hovered == Some(&minus_hit), c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, minus_hit,
-        );
-        rx -= 46.0 * s;
-        let auto_hit = if is_mono {
-            SettingsHit::StepGlobalMonoSize(0)
-        } else {
-            SettingsHit::StepGlobalUiSize(0)
-        };
-        let auto_lbl = vexel_i18n::t("settings.fonts.size_auto");
-        self.draw_pill_btn(
-            canvas, text, s, rx, ctrl_y, 42.0 * s, ctrl_h, &auto_lbl, configured_size.is_none(),
-            st.hovered == Some(&auto_hit), c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, auto_hit,
-        );
-
-        // 2x4 grid of clickable font pills (slot 0 = Theme Default, slots 1..=7 = page slice)
-        let grid_y = y + 42.0 * s;
-        let cols = 4usize;
-        let gap = 7.0 * s;
-        let pill_w = (w - 28.0 * s - gap * (cols as f32 - 1.0)) / cols as f32;
-        let pill_h = 28.0 * s;
-
-        let start = cur_page * per_page;
-        let slice = &fonts[start.min(fonts.len())..(start + per_page).min(fonts.len())];
-
-        let mut items: Vec<(Option<String>, String)> = Vec::with_capacity(8);
-        items.push((None, default_lbl.to_string()));
-        for f in slice {
-            items.push((Some(f.clone()), f.clone()));
-        }
-
-        for (idx, (val, lbl)) in items.into_iter().enumerate() {
-            let col = idx % cols;
-            let row = idx / cols;
-            let bx = x + 14.0 * s + col as f32 * (pill_w + gap);
-            let by = grid_y + row as f32 * (pill_h + 6.0 * s);
-            let active = configured == val.as_deref();
-            let hit = if is_mono {
-                SettingsHit::SetGlobalMonoFont(val.clone())
-            } else {
-                SettingsHit::SetGlobalUiFont(val.clone())
-            };
-            self.draw_pill_btn(
-                canvas,
-                text,
-                s,
-                bx,
-                by,
-                pill_w,
-                pill_h,
-                &lbl,
-                active,
-                st.hovered == Some(&hit),
-                c_surface,
-                c_border,
-                c_accent,
-                c_accent_txt,
-                c_text,
-                ui_font,
-                hit,
-            );
-        }
-
-        // Live preview strip rendered in the selected font & size
-        let prev_y = y + 114.0 * s;
-        let prev_h = 40.0 * s;
-        let bg_box = Color::from_hex_or(&st.theme.colors.bg, Color::rgba(18, 21, 29, 255));
-        canvas.fill_rounded_rect(x + 14.0 * s, prev_y, w - 28.0 * s, prev_h, 6.0 * s, bg_box);
-        canvas.stroke_rounded_rect(x + 14.0 * s, prev_y, w - 28.0 * s, prev_h, 6.0 * s, 1.0, c_border);
-        text.draw_text(
-            canvas,
-            preview_txt,
-            (x + 24.0 * s) as i32,
-            prev_y as i32,
-            (w - 48.0 * s) as i32,
-            prev_h as i32,
-            TextStyle {
-                font_family: Some(effective),
-                monospace: is_mono,
-                size: (sz_val.clamp(9.0, 20.0) * s),
-                bold: false,
-                color: c_text,
-                align: TextAlign::Left,
-            },
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_pill_btn(
-        &mut self,
-        canvas: &mut Canvas,
-        text: &mut TextEngine,
-        s: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        label: &str,
-        active: bool,
-        hovered: bool,
-        base_bg: Color,
-        border: Color,
-        accent: Color,
-        accent_txt: Color,
-        fg: Color,
-        font: Option<&str>,
-        hit: SettingsHit,
-    ) {
-        let bg = if active {
-            accent
-        } else if hovered {
-            accent.with_alpha(55)
-        } else {
-            base_bg
-        };
-        let bcol = if active || hovered { accent } else { border };
-        canvas.fill_rounded_rect(x, y, w, h, 6.0 * s, bg);
-        canvas.stroke_rounded_rect(x, y, w, h, 6.0 * s, 1.0, bcol);
-        text.draw_text(
-            canvas,
-            label,
-            (x + 4.0 * s) as i32,
-            y as i32,
-            (w - 8.0 * s) as i32,
-            h as i32,
-            TextStyle {
-                font_family: font,
-                monospace: false,
-                size: 11.5 * s,
-                bold: active,
-                color: if active { accent_txt } else { fg },
-                align: TextAlign::Center,
-            },
-        );
-        self.push_hit(x, y, w, h, hit);
-    }
 }
 
-fn describe_action(action: &BindAction) -> String {
+pub(crate) fn describe_action(action: &BindAction) -> String {
     match action {
         BindAction::Spawn(cmd) => vexel_i18n::tf("settings.keybinds.desc_spawn", &[("cmd", cmd)]),
         BindAction::Snap(z) => match z {
@@ -4272,7 +1069,7 @@ fn describe_action(action: &BindAction) -> String {
     }
 }
 
-fn describe_window_rule(rule: &WindowRule) -> String {
+pub(crate) fn describe_window_rule(rule: &WindowRule) -> String {
     let target = rule
         .app_id
         .as_deref()
@@ -4295,4 +1092,149 @@ fn describe_window_rule(rule: &WindowRule) -> String {
         attrs.push(format!("{w}x{h}"));
     }
     format!("{target} -> {}", attrs.join(", "))
+}
+
+pub(crate) fn filtered_nav_entries(
+    search_query: &str,
+) -> Vec<(SettingsPage, &'static str, String, &'static str)> {
+    let nav_items: [(SettingsPage, &str, String, &str); 15] = [
+        (SettingsPage::Appearance, "TH", vexel_i18n::t("settings.nav_appearance"), "appearance theme wallpaper scale color dark light design"),
+        (SettingsPage::Fonts, "FN", vexel_i18n::t("settings.nav_fonts"), "fonts font typography sans mono schrift"),
+        (SettingsPage::Displays, "DP", vexel_i18n::t("settings.nav_displays"), "displays display monitor screen vrr night light scale resolution rotation"),
+        (SettingsPage::Input, "IN", vexel_i18n::t("settings.nav_input"), "input keyboard mouse touchpad layout repeat accel"),
+        (SettingsPage::Desktop, "WM", vexel_i18n::t("settings.nav_desktop"), "desktop taskbar panel workspaces window rules focus mouse telemetry"),
+        (SettingsPage::Keybinds, "KB", vexel_i18n::t("settings.nav_keybinds"), "keybinds shortcuts hotkeys bindings tasten"),
+        (SettingsPage::Network, "NW", vexel_i18n::t("settings.nav_network"), "network wifi wlan vpn ethernet ip dns hotspot"),
+        (SettingsPage::Bluetooth, "BT", vexel_i18n::t("settings.nav_bluetooth"), "bluetooth headphones mouse keyboard pair device"),
+        (SettingsPage::Audio, "AU", vexel_i18n::t("settings.nav_audio"), "audio volume mute sound speaker mic pipewire"),
+        (SettingsPage::Power, "PW", vexel_i18n::t("settings.nav_power"), "power battery energie akku suspend lock profile"),
+        (SettingsPage::DateTime, "DT", vexel_i18n::t("settings.nav_time"), "date time clock uhrzeit datum zeitzone timezone ntp"),
+        (SettingsPage::Apps, "AP", vexel_i18n::t("settings.nav_apps"), "apps autostart default browser editor mime standard"),
+        (SettingsPage::Printers, "PR", vexel_i18n::t("settings.nav_printers"), "printers printer drucker cups print queue scan"),
+        (SettingsPage::Disks, "DK", vexel_i18n::t("settings.nav_disks"), "disks storage laufwerke datenträger usb mount eject"),
+        (SettingsPage::System, "SY", vexel_i18n::t("settings.nav_system"), "system language locale lock reload defaults sprache"),
+    ];
+    let q_lower = search_query.trim().to_ascii_lowercase();
+    nav_items
+        .into_iter()
+        .filter(|(_, _, lbl, kw)| {
+            q_lower.is_empty()
+                || lbl.to_ascii_lowercase().contains(&q_lower)
+                || kw.contains(&q_lower)
+        })
+        .collect()
+}
+
+pub fn filtered_nav_pages(search_query: &str) -> Vec<SettingsPage> {
+    filtered_nav_entries(search_query)
+        .into_iter()
+        .map(|(page, _, _, _)| page)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{bundled_theme_choices, read_host_info};
+
+    #[test]
+    fn renders_all_design_b_pages_and_dropdown_without_panic() {
+        let themes = bundled_theme_choices();
+        let theme = &themes[0].theme;
+        let config = VexelConfig::default();
+        let host = read_host_info();
+        let audio_net = AudioNetStatus::default();
+        let net = NetPageState::default();
+        let bt = BtPageState::default();
+        let audio = AudioPageState::default();
+        let power = PowerPageState::default();
+        let time = TimePageState::default();
+        let tools = ToolsPageState::default();
+        let ui_fonts = vec!["Inter".to_string(), "Noto Sans".to_string()];
+        let mono_fonts = vec!["JetBrains Mono".to_string(), "Fira Code".to_string()];
+        let cfg_path = Path::new("/tmp/vexel.kdl");
+
+        let mut canvas = Canvas::new(1040, 740).expect("canvas");
+        let mut text = TextEngine::new();
+        let mut renderer = SettingsRenderer::new();
+        let mut search_in = TextInput::new();
+        let mut cmd_in = TextInput::new();
+        let mut dd_filter = TextInput::new();
+
+        let all_pages = [
+            SettingsPage::Appearance,
+            SettingsPage::Fonts,
+            SettingsPage::Displays,
+            SettingsPage::Input,
+            SettingsPage::Desktop,
+            SettingsPage::Keybinds,
+            SettingsPage::Network,
+            SettingsPage::Bluetooth,
+            SettingsPage::Audio,
+            SettingsPage::Power,
+            SettingsPage::DateTime,
+            SettingsPage::Apps,
+            SettingsPage::Printers,
+            SettingsPage::Disks,
+            SettingsPage::System,
+        ];
+
+        for page in all_pages {
+            let st = UiState {
+                theme,
+                themes: &themes,
+                config: &config,
+                config_path: cfg_path,
+                unsaved: false,
+                page,
+                outputs: &[],
+                selected_output: 0,
+                stats: None,
+                host: &host,
+                audio_net: &audio_net,
+                net: &net,
+                bt: &bt,
+                audio: &audio,
+                power: &power,
+                time: &time,
+                tools: &tools,
+                ui_fonts: &ui_fonts,
+                mono_fonts: &mono_fonts,
+                ui_font_page: 0,
+                mono_font_page: 0,
+                kb_scroll: 0,
+                capturing_row: None,
+                new_combo_label: "",
+                new_action_kind: NewActionKind::Spawn,
+                new_cmd_focused: false,
+                page_scroll: 0.0,
+                sidebar_scroll: 0.0,
+                open_dropdown: if page == SettingsPage::Appearance {
+                    Some(DropdownId::CursorTheme)
+                } else {
+                    None
+                },
+                dropdown_scroll: 0.0,
+                confirm_discard: false,
+                dragging_scrollbar: false,
+                search_query: "",
+                hovered: None,
+                status_msg: "",
+            };
+            renderer.render(
+                &mut canvas,
+                &mut text,
+                1.0,
+                &st,
+                &mut search_in,
+                &mut cmd_in,
+                &mut dd_filter,
+            );
+
+            if page == SettingsPage::Appearance {
+                assert!(renderer.scale_slider_rect.is_some());
+                assert!(renderer.pending_dropdown.is_some());
+            }
+        }
+    }
 }

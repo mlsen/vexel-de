@@ -1578,8 +1578,23 @@ impl KeyboardHandler for TermApp {
             return;
         }
         if self.settings_modal.open {
-            if event.keysym == Keysym::Escape {
-                self.settings_modal.close();
+            let redraw = match event.keysym {
+                Keysym::Escape => self.settings_modal.dismiss_or_close(),
+                Keysym::Down | Keysym::j => self.settings_modal.step_section(1),
+                Keysym::Up | Keysym::k => self.settings_modal.step_section(-1),
+                Keysym::Home => self.settings_modal.select_section(0),
+                Keysym::End => self.settings_modal.select_section(usize::MAX),
+                Keysym::Tab | Keysym::ISO_Left_Tab => {
+                    let delta = if shift || event.keysym == Keysym::ISO_Left_Tab {
+                        -1
+                    } else {
+                        1
+                    };
+                    self.settings_modal.step_section(delta)
+                }
+                _ => false,
+            };
+            if redraw {
                 self.dirty = true;
                 self.draw(qh);
             }

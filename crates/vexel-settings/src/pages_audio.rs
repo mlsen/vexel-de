@@ -1,6 +1,7 @@
 use vexel_protocol::sys::audio::AudioSnapshot;
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
+use crate::design_b::ActionBtnStyle;
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
 
 #[derive(Debug, Clone, Default)]
@@ -40,13 +41,13 @@ impl SettingsRenderer {
         text.draw_text(
             canvas,
             &title,
-            x as i32,
-            y as i32,
-            (w - 150.0 * s).max(120.0 * s) as i32,
-            (26.0 * s) as i32,
+            x.round() as i32,
+            y.round() as i32,
+            (w - 140.0 * s).max(120.0 * s).round() as i32,
+            (26.0 * s).round() as i32,
             TextStyle {
                 font_family: ui_font,
-                size: 18.0 * s,
+                size: 18.5 * s,
                 bold: true,
                 color: c_text,
                 align: TextAlign::Left,
@@ -54,165 +55,212 @@ impl SettingsRenderer {
             },
         );
         let ref_hit = SettingsHit::AudioRefresh;
-        let ref_lbl = vexel_i18n::t("settings.displays.refresh");
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 134.0 * s, y, 134.0 * s, 28.0 * s, &ref_lbl,
-            false, st.hovered == Some(&ref_hit), c_surface, c_border, c_accent, c_accent_txt,
-            c_text, ui_font, ref_hit,
+        self.draw_action_btn(
+            canvas,
+            text,
+            s,
+            x + w - 128.0 * s,
+            y,
+            128.0 * s,
+            28.0 * s,
+            &vexel_i18n::t("settings.displays.refresh"),
+            ActionBtnStyle::Secondary,
+            st.hovered == Some(&ref_hit),
+            ref_hit,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_text_sec,
+            c_muted,
+            c_ok,
+            c_warn,
+            ui_font,
         );
 
-        let mut cy = y + 40.0 * s;
+        let mut cy = y + 42.0 * s;
 
-        // Card 1: Master Output Volume + Output Devices (Sinks)
-        let sink_rows = snap.sinks.len().max(1);
-        let c1_h = (118.0 + sink_rows as f32 * 38.0) * s;
-        canvas.fill_rounded_rect(x, cy, w, c1_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cy, w, c1_h, 8.0 * s, 1.0, c_border);
+        // Section 1: Output Volume & Sinks
+        cy = self.draw_section_header(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            &vexel_i18n::t("settings.audio.outputs_hdr"),
+            ui_font,
+            c_accent,
+            c_border,
+        );
 
         let vol_pct = snap
             .default_sink()
             .map(|d| d.volume_pct)
             .unwrap_or(st.audio_net.volume_pct);
-        let muted = snap.default_sink().map(|d| d.muted).unwrap_or(st.audio_net.muted);
+        let muted = snap
+            .default_sink()
+            .map(|d| d.muted)
+            .unwrap_or(st.audio_net.muted);
 
-        let vol_lbl = if muted {
-            vexel_i18n::tf("settings.audionet.volume_muted", &[("pct", &vol_pct.to_string())])
-        } else {
-            vexel_i18n::tf("settings.audionet.volume", &[("pct", &vol_pct.to_string())])
-        };
-        text.draw_text(
-            canvas,
-            &vol_lbl,
-            (x + 14.0 * s) as i32,
-            (cy + 14.0 * s) as i32,
-            (w - 160.0 * s) as i32,
-            (22.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 14.0 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
+        // Master Volume Row (Design B rectangular slider + flat mute button)
+        let row_h = 54.0 * s;
+        let mute_w = 104.0 * s;
         let mute_hit = SettingsHit::ToggleMute;
         let mute_lbl = if muted {
             vexel_i18n::t("settings.audionet.unmute")
         } else {
             vexel_i18n::t("settings.audionet.mute")
         };
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 136.0 * s, cy + 12.0 * s, 122.0 * s, 28.0 * s, &mute_lbl,
-            muted, st.hovered == Some(&mute_hit), c_surface, c_border, c_warn,
-            Color::rgba(15, 18, 24, 255), c_text, ui_font, mute_hit,
-        );
-
-        // Master output slider
-        let sl_x = x + 14.0 * s;
-        let sl_y = cy + 52.0 * s;
-        let sl_w = w - 28.0 * s;
-        let sl_h = 24.0 * s;
-        let track_h = 8.0 * s;
-        let track_y = sl_y + (sl_h - track_h) * 0.5;
-        let frac = (vol_pct as f32 / 100.0).clamp(0.0, 1.0);
-        canvas.fill_rounded_rect(sl_x, track_y, sl_w, track_h, 4.0 * s, c_border.with_alpha(120));
-        if frac > 0.005 {
-            canvas.fill_rounded_rect(
-                sl_x,
-                track_y,
-                (sl_w * frac).max(8.0 * s),
-                track_h,
-                4.0 * s,
-                if muted { c_muted } else { c_accent },
-            );
-        }
-        let knob_r = 9.0 * s;
-        canvas.fill_rounded_rect(
-            sl_x + sl_w * frac - knob_r,
-            track_y + track_h * 0.5 - knob_r,
-            knob_r * 2.0,
-            knob_r * 2.0,
-            knob_r,
-            c_text,
-        );
-        self.volume_slider_rect = Some((sl_x, sl_y, sl_w, sl_h));
-        self.push_hit(sl_x, sl_y, sl_w, sl_h, SettingsHit::VolumeSlider);
-
-        let out_hdr = vexel_i18n::t("settings.audio.outputs_hdr");
-        text.draw_text(
+        self.draw_action_btn(
             canvas,
-            &out_hdr,
-            (x + 14.0 * s) as i32,
-            (cy + 86.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (18.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 12.0 * s,
-                bold: true,
-                color: c_text_sec,
-                align: TextAlign::Left,
-                ..Default::default()
+            text,
+            s,
+            x + w - mute_w,
+            cy + (row_h - 28.0 * s) * 0.5,
+            mute_w,
+            28.0 * s,
+            &mute_lbl,
+            if muted {
+                ActionBtnStyle::Danger
+            } else {
+                ActionBtnStyle::Secondary
             },
+            st.hovered == Some(&mute_hit),
+            mute_hit,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_text_sec,
+            c_muted,
+            c_ok,
+            c_warn,
+            ui_font,
         );
-        let mut sy = cy + 110.0 * s;
+
+        let slider_right = x + w - mute_w - 14.0 * s;
+        let track_w = (w * 0.36).clamp(160.0 * s, 260.0 * s);
+        let frac = (vol_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let (sl_left, tr) = self.draw_slider(
+            canvas,
+            text,
+            s,
+            slider_right,
+            cy,
+            row_h,
+            track_w,
+            frac,
+            &format!("{vol_pct}%"),
+            &[],
+            SettingsHit::VolumeSlider,
+            st.hovered == Some(&SettingsHit::VolumeSlider),
+            c_bg,
+            c_border,
+            if muted { c_muted } else { c_accent },
+            c_muted,
+            mono_font,
+        );
+        self.volume_slider_rect = Some((tr.x, tr.y - 8.0 * s, tr.w, tr.h + 16.0 * s));
+
+        let vol_lbl = if muted {
+            vexel_i18n::tf(
+                "settings.audionet.volume_muted",
+                &[("pct", &vol_pct.to_string())],
+            )
+        } else {
+            vexel_i18n::tf(
+                "settings.audionet.volume",
+                &[("pct", &vol_pct.to_string())],
+            )
+        };
+        self.draw_row_info(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            (sl_left - x - 14.0 * s).max(90.0 * s),
+            row_h,
+            vol_lbl.split(':').next().unwrap_or(&vol_lbl).trim(),
+            None,
+            ui_font,
+            c_text,
+            c_muted,
+        );
+        cy += row_h;
+        self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
+
+        // Output devices list (clean radio rows)
         if snap.sinks.is_empty() {
-            let msg = vexel_i18n::t("settings.audio.no_devices");
+            let rh = 38.0 * s;
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (sy + 4.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (22.0 * s) as i32,
+                &vexel_i18n::t("settings.audio.no_devices"),
+                x as i32,
+                cy as i32,
+                w as i32,
+                rh as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.0 * s,
+                    size: 11.8 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
+            cy += rh;
+            self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
         } else {
             for sink in &snap.sinks {
-                let rh = 32.0 * s;
+                let rh = 40.0 * s;
                 let hit = SettingsHit::AudioSelectSink(sink.name.clone());
                 let hov = st.hovered == Some(&hit);
-                canvas.fill_rounded_rect(
-                    x + 12.0 * s,
-                    sy,
-                    w - 24.0 * s,
-                    rh,
-                    6.0 * s,
-                    if sink.is_default {
-                        c_accent.with_alpha(38)
-                    } else if hov {
-                        c_bg
-                    } else {
-                        c_bg.with_alpha(120)
-                    },
-                );
+                if sink.is_default {
+                    canvas.fill_rounded_rect(x, cy + 2.0 * s, w, rh - 4.0 * s, 5.0 * s, c_accent.with_alpha(20));
+                } else if hov {
+                    canvas.fill_rounded_rect(x, cy + 2.0 * s, w, rh - 4.0 * s, 5.0 * s, c_surface.with_alpha(120));
+                }
+
+                // Crisp radio circle
+                let rad = 13.0 * s;
+                let rx = x + 6.0 * s;
+                let ry = cy + (rh - rad) * 0.5;
                 canvas.stroke_rounded_rect(
-                    x + 12.0 * s,
-                    sy,
-                    w - 24.0 * s,
-                    rh,
-                    6.0 * s,
-                    1.0,
+                    rx,
+                    ry,
+                    rad,
+                    rad,
+                    rad * 0.5,
+                    1.3 * s,
                     if sink.is_default { c_accent } else { c_border },
                 );
+                if sink.is_default {
+                    let dot = 6.0 * s;
+                    canvas.fill_rounded_rect(
+                        rx + (rad - dot) * 0.5,
+                        ry + (rad - dot) * 0.5,
+                        dot,
+                        dot,
+                        dot * 0.5,
+                        c_accent,
+                    );
+                }
+
                 text.draw_text_ellipsized(
                     canvas,
                     &sink.description,
-                    (x + 22.0 * s) as i32,
-                    sy as i32,
-                    (w - 130.0 * s) as i32,
+                    (rx + rad + 10.0 * s) as i32,
+                    cy as i32,
+                    (w - 120.0 * s) as i32,
                     rh as i32,
                     TextStyle {
                         font_family: ui_font,
-                        size: 12.0 * s,
+                        size: 12.2 * s,
                         bold: sink.is_default,
                         color: if sink.is_default { c_text } else { c_text_sec },
                         align: TextAlign::Left,
@@ -227,9 +275,9 @@ impl SettingsRenderer {
                 text.draw_text(
                     canvas,
                     &tag,
-                    (x + w - 104.0 * s) as i32,
-                    sy as i32,
-                    (82.0 * s) as i32,
+                    (x + w - 92.0 * s) as i32,
+                    cy as i32,
+                    (86.0 * s) as i32,
                     rh as i32,
                     TextStyle {
                         font_family: mono_font,
@@ -240,137 +288,168 @@ impl SettingsRenderer {
                         align: TextAlign::Right,
                     },
                 );
-                self.push_hit(x + 12.0 * s, sy, w - 24.0 * s, rh, hit);
-                sy += 38.0 * s;
+                self.push_hit(x, cy, w, rh, hit);
+                cy += rh;
+                self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
         }
-        self.track_bottom(cy + c1_h);
-        cy += c1_h + 14.0 * s;
 
-        // Card 2: Input / Microphone Devices
-        let src_rows = snap.sources.len().max(1);
-        let c2_h = (82.0 + src_rows as f32 * 38.0) * s;
-        canvas.fill_rounded_rect(x, cy, w, c2_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cy, w, c2_h, 8.0 * s, 1.0, c_border);
-
+        // Section 2: Input / Microphone
+        cy += 20.0 * s;
         let mic_pct = snap.default_source().map(|d| d.volume_pct).unwrap_or(100);
         let mic_muted = snap.default_source().map(|d| d.muted).unwrap_or(false);
         let mic_hdr = vexel_i18n::tf(
             "settings.audio.inputs_hdr",
             &[("pct", &mic_pct.to_string())],
         );
-        text.draw_text(
+        cy = self.draw_section_header(
             canvas,
-            &mic_hdr,
-            (x + 14.0 * s) as i32,
-            (cy + 14.0 * s) as i32,
-            (w - 280.0 * s).max(120.0 * s) as i32,
-            (22.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
+            text,
+            s,
+            x,
+            cy,
+            w,
+            mic_hdr.split('(').next().unwrap_or(&mic_hdr).trim(),
+            ui_font,
+            c_accent,
+            c_border,
         );
-        let m_minus = SettingsHit::AudioStepMic(-10);
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 244.0 * s, cy + 12.0 * s, 44.0 * s, 26.0 * s, "-10%",
-            false, st.hovered == Some(&m_minus), c_surface, c_border, c_accent, c_accent_txt,
-            c_text, mono_font, m_minus,
-        );
-        let m_plus = SettingsHit::AudioStepMic(10);
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 194.0 * s, cy + 12.0 * s, 44.0 * s, 26.0 * s, "+10%",
-            false, st.hovered == Some(&m_plus), c_surface, c_border, c_accent, c_accent_txt,
-            c_text, mono_font, m_plus,
-        );
+
+        let row_h = 50.0 * s;
         let mm_hit = SettingsHit::AudioToggleMicMute;
         let mm_lbl = if mic_muted {
             vexel_i18n::t("settings.audionet.unmute")
         } else {
             vexel_i18n::t("settings.audionet.mute")
         };
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 142.0 * s, cy + 12.0 * s, 128.0 * s, 26.0 * s, &mm_lbl,
-            mic_muted, st.hovered == Some(&mm_hit), c_surface, c_border, c_warn,
-            Color::rgba(15, 18, 24, 255), c_text, ui_font, mm_hit,
+        let mm_w = 104.0 * s;
+        self.draw_action_btn(
+            canvas,
+            text,
+            s,
+            x + w - mm_w,
+            cy + (row_h - 28.0 * s) * 0.5,
+            mm_w,
+            28.0 * s,
+            &mm_lbl,
+            if mic_muted {
+                ActionBtnStyle::Danger
+            } else {
+                ActionBtnStyle::Secondary
+            },
+            st.hovered == Some(&mm_hit),
+            mm_hit,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_text_sec,
+            c_muted,
+            c_ok,
+            c_warn,
+            ui_font,
         );
+        let st_left = self.draw_stepper(
+            canvas,
+            text,
+            s,
+            x + w - mm_w - 10.0 * s,
+            cy,
+            row_h,
+            &format!("{mic_pct}%"),
+            mic_pct > 0,
+            mic_pct < 150,
+            SettingsHit::AudioStepMic(-10),
+            SettingsHit::AudioStepMic(10),
+            st.hovered,
+            c_bg,
+            c_surface,
+            c_border,
+            if mic_muted { c_muted } else { c_text },
+            c_muted,
+            mono_font,
+        );
+        self.draw_row_info(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            (st_left - x - 14.0 * s).max(90.0 * s),
+            row_h,
+            &mic_hdr,
+            None,
+            ui_font,
+            c_text,
+            c_muted,
+        );
+        cy += row_h;
+        self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
 
-        // Visual mic level bar
-        let mb_y = cy + 48.0 * s;
-        let mb_w = w - 28.0 * s;
-        canvas.fill_rounded_rect(x + 14.0 * s, mb_y, mb_w, 6.0 * s, 3.0 * s, c_border.with_alpha(120));
-        let mfrac = (mic_pct as f32 / 100.0).clamp(0.0, 1.0);
-        if mfrac > 0.01 {
-            canvas.fill_rounded_rect(
-                x + 14.0 * s,
-                mb_y,
-                (mb_w * mfrac).max(6.0 * s),
-                6.0 * s,
-                3.0 * s,
-                if mic_muted { c_muted } else { c_accent },
-            );
-        }
-
-        let mut iy = cy + 68.0 * s;
         if snap.sources.is_empty() {
-            let msg = vexel_i18n::t("settings.audio.no_devices");
+            let rh = 38.0 * s;
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (iy + 4.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (22.0 * s) as i32,
+                &vexel_i18n::t("settings.audio.no_devices"),
+                x as i32,
+                cy as i32,
+                w as i32,
+                rh as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.0 * s,
+                    size: 11.8 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
+            cy += rh;
+            self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
         } else {
             for src in &snap.sources {
-                let rh = 32.0 * s;
+                let rh = 40.0 * s;
                 let hit = SettingsHit::AudioSelectSource(src.name.clone());
                 let hov = st.hovered == Some(&hit);
-                canvas.fill_rounded_rect(
-                    x + 12.0 * s,
-                    iy,
-                    w - 24.0 * s,
-                    rh,
-                    6.0 * s,
-                    if src.is_default {
-                        c_accent.with_alpha(38)
-                    } else if hov {
-                        c_bg
-                    } else {
-                        c_bg.with_alpha(120)
-                    },
-                );
+                if src.is_default {
+                    canvas.fill_rounded_rect(x, cy + 2.0 * s, w, rh - 4.0 * s, 5.0 * s, c_accent.with_alpha(20));
+                } else if hov {
+                    canvas.fill_rounded_rect(x, cy + 2.0 * s, w, rh - 4.0 * s, 5.0 * s, c_surface.with_alpha(120));
+                }
+                let rad = 13.0 * s;
+                let rx = x + 6.0 * s;
+                let ry = cy + (rh - rad) * 0.5;
                 canvas.stroke_rounded_rect(
-                    x + 12.0 * s,
-                    iy,
-                    w - 24.0 * s,
-                    rh,
-                    6.0 * s,
-                    1.0,
+                    rx,
+                    ry,
+                    rad,
+                    rad,
+                    rad * 0.5,
+                    1.3 * s,
                     if src.is_default { c_accent } else { c_border },
                 );
+                if src.is_default {
+                    let dot = 6.0 * s;
+                    canvas.fill_rounded_rect(
+                        rx + (rad - dot) * 0.5,
+                        ry + (rad - dot) * 0.5,
+                        dot,
+                        dot,
+                        dot * 0.5,
+                        c_accent,
+                    );
+                }
                 text.draw_text_ellipsized(
                     canvas,
                     &src.description,
-                    (x + 22.0 * s) as i32,
-                    iy as i32,
-                    (w - 130.0 * s) as i32,
+                    (rx + rad + 10.0 * s) as i32,
+                    cy as i32,
+                    (w - 120.0 * s) as i32,
                     rh as i32,
                     TextStyle {
                         font_family: ui_font,
-                        size: 12.0 * s,
+                        size: 12.2 * s,
                         bold: src.is_default,
                         color: if src.is_default { c_text } else { c_text_sec },
                         align: TextAlign::Left,
@@ -385,9 +464,9 @@ impl SettingsRenderer {
                 text.draw_text(
                     canvas,
                     &tag,
-                    (x + w - 104.0 * s) as i32,
-                    iy as i32,
-                    (82.0 * s) as i32,
+                    (x + w - 92.0 * s) as i32,
+                    cy as i32,
+                    (86.0 * s) as i32,
                     rh as i32,
                     TextStyle {
                         font_family: mono_font,
@@ -398,142 +477,119 @@ impl SettingsRenderer {
                         align: TextAlign::Right,
                     },
                 );
-                self.push_hit(x + 12.0 * s, iy, w - 24.0 * s, rh, hit);
-                iy += 38.0 * s;
+                self.push_hit(x, cy, w, rh, hit);
+                cy += rh;
+                self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
         }
-        self.track_bottom(cy + c2_h);
-        cy += c2_h + 14.0 * s;
 
-        // Card 3: Per-Application Volume Mixer (Sink Inputs)
-        let app_rows = snap.streams.len().max(1);
-        let c3_h = (44.0 + app_rows as f32 * 48.0) * s;
-        canvas.fill_rounded_rect(x, cy, w, c3_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cy, w, c3_h, 8.0 * s, 1.0, c_border);
-
+        // Section 3: Per-Application Mixer
+        cy += 20.0 * s;
         let app_hdr = vexel_i18n::tf(
             "settings.audio.apps_hdr",
             &[("count", &snap.streams.len().to_string())],
         );
-        text.draw_text(
-            canvas,
-            &app_hdr,
-            (x + 14.0 * s) as i32,
-            (cy + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
+        cy = self.draw_section_header(
+            canvas, text, s, x, cy, w, &app_hdr, ui_font, c_accent, c_border,
         );
-        let mut ay = cy + 38.0 * s;
         if snap.streams.is_empty() {
-            let msg = vexel_i18n::t("settings.audio.no_streams");
+            let rh = 38.0 * s;
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (ay + 8.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (22.0 * s) as i32,
+                &vexel_i18n::t("settings.audio.no_streams"),
+                x as i32,
+                cy as i32,
+                w as i32,
+                rh as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.0 * s,
+                    size: 11.8 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
+            self.track_bottom(cy + rh);
         } else {
             for stream in &snap.streams {
-                let rh = 40.0 * s;
-                canvas.fill_rounded_rect(x + 12.0 * s, ay, w - 24.0 * s, rh, 6.0 * s, c_bg.with_alpha(130));
-                canvas.stroke_rounded_rect(x + 12.0 * s, ay, w - 24.0 * s, rh, 6.0 * s, 1.0, c_border);
-                let title_str = if stream.media_name.is_empty() || stream.media_name == stream.app_name {
-                    stream.app_name.clone()
-                } else {
-                    format!("{}  ·  {}", stream.app_name, stream.media_name)
-                };
-                text.draw_text_ellipsized(
-                    canvas,
-                    &title_str,
-                    (x + 22.0 * s) as i32,
-                    (ay + 4.0 * s) as i32,
-                    (w - 270.0 * s).max(100.0 * s) as i32,
-                    (18.0 * s) as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.0 * s,
-                        bold: true,
-                        color: c_text,
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
-                // Stream progress bar
-                let bar_x = x + 22.0 * s;
-                let bar_y = ay + 26.0 * s;
-                let bar_w = (w - 280.0 * s).max(90.0 * s);
-                canvas.fill_rounded_rect(bar_x, bar_y, bar_w, 6.0 * s, 3.0 * s, c_border.with_alpha(120));
-                let sfrac = (stream.volume_pct as f32 / 100.0).clamp(0.0, 1.0);
-                if sfrac > 0.01 {
-                    canvas.fill_rounded_rect(
-                        bar_x,
-                        bar_y,
-                        (bar_w * sfrac).max(6.0 * s),
-                        6.0 * s,
-                        3.0 * s,
-                        if stream.muted { c_muted } else { c_accent },
-                    );
-                }
-                let minus_hit = SettingsHit::AudioStepStream(stream.index, -10);
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 238.0 * s, ay + 7.0 * s, 36.0 * s, 26.0 * s, "-",
-                    false, st.hovered == Some(&minus_hit), c_surface, c_border, c_accent,
-                    c_accent_txt, c_text, mono_font, minus_hit,
-                );
-                text.draw_text(
-                    canvas,
-                    &format!("{}%", stream.volume_pct),
-                    (x + w - 198.0 * s) as i32,
-                    (ay + 7.0 * s) as i32,
-                    (42.0 * s) as i32,
-                    (26.0 * s) as i32,
-                    TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 11.0 * s,
-                        bold: true,
-                        color: if stream.muted { c_muted } else { c_text },
-                        align: TextAlign::Center,
-                    },
-                );
-                let plus_hit = SettingsHit::AudioStepStream(stream.index, 10);
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 152.0 * s, ay + 7.0 * s, 36.0 * s, 26.0 * s, "+",
-                    false, st.hovered == Some(&plus_hit), c_surface, c_border, c_accent,
-                    c_accent_txt, c_text, mono_font, plus_hit,
-                );
+                let rh = 50.0 * s;
+                let sm_w = 88.0 * s;
                 let sm_hit = SettingsHit::AudioMuteStream(stream.index, !stream.muted);
                 let sm_lbl = if stream.muted {
                     vexel_i18n::t("settings.audionet.unmute")
                 } else {
                     vexel_i18n::t("settings.audionet.mute")
                 };
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 108.0 * s, ay + 7.0 * s, 86.0 * s, 26.0 * s,
+                self.draw_action_btn(
+                    canvas,
+                    text,
+                    s,
+                    x + w - sm_w,
+                    cy + (rh - 26.0 * s) * 0.5,
+                    sm_w,
+                    26.0 * s,
                     &sm_lbl,
-                    stream.muted, st.hovered == Some(&sm_hit), c_surface, c_border, c_warn,
-                    Color::rgba(15, 18, 24, 255), c_text, ui_font, sm_hit,
+                    if stream.muted {
+                        ActionBtnStyle::Danger
+                    } else {
+                        ActionBtnStyle::Secondary
+                    },
+                    st.hovered == Some(&sm_hit),
+                    sm_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_warn,
+                    ui_font,
                 );
-                ay += 48.0 * s;
+                let st_left = self.draw_stepper(
+                    canvas,
+                    text,
+                    s,
+                    x + w - sm_w - 8.0 * s,
+                    cy,
+                    rh,
+                    &format!("{}%", stream.volume_pct),
+                    stream.volume_pct > 0,
+                    stream.volume_pct < 150,
+                    SettingsHit::AudioStepStream(stream.index, -10),
+                    SettingsHit::AudioStepStream(stream.index, 10),
+                    st.hovered,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    if stream.muted { c_muted } else { c_text },
+                    c_muted,
+                    mono_font,
+                );
+                let sub = if stream.media_name.is_empty() || stream.media_name == stream.app_name {
+                    None
+                } else {
+                    Some(stream.media_name.as_str())
+                };
+                self.draw_row_info(
+                    canvas,
+                    text,
+                    s,
+                    x,
+                    cy,
+                    (st_left - x - 14.0 * s).max(80.0 * s),
+                    rh,
+                    &stream.app_name,
+                    sub,
+                    ui_font,
+                    c_text,
+                    c_muted,
+                );
+                cy += rh;
+                self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
         }
-        self.track_bottom(cy + c3_h);
     }
 }

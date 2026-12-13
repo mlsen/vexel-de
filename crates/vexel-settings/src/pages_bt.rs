@@ -1,12 +1,14 @@
 use vexel_protocol::sys::bluetooth::BluetoothSnapshot;
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
+use crate::design_b::ActionBtnStyle;
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
 
 #[derive(Debug, Clone, Default)]
 pub struct BtPageState {
     pub snapshot: BluetoothSnapshot,
     pub loading: bool,
+    pub loaded_once: bool,
 }
 
 impl SettingsRenderer {
@@ -41,13 +43,13 @@ impl SettingsRenderer {
         text.draw_text(
             canvas,
             &title,
-            x as i32,
-            y as i32,
-            (w - 340.0 * s).max(120.0 * s) as i32,
-            (26.0 * s) as i32,
+            x.round() as i32,
+            y.round() as i32,
+            (w - 140.0 * s).max(120.0 * s).round() as i32,
+            (26.0 * s).round() as i32,
             TextStyle {
                 font_family: ui_font,
-                size: 18.0 * s,
+                size: 18.5 * s,
                 bold: true,
                 color: c_text,
                 align: TextAlign::Left,
@@ -61,145 +63,137 @@ impl SettingsRenderer {
         } else {
             vexel_i18n::t("settings.bluetooth.scan")
         };
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 98.0 * s, y, 98.0 * s, 28.0 * s, &scan_lbl,
-            false, st.hovered == Some(&scan_hit), c_surface, c_border, c_accent, c_accent_txt,
-            c_text, ui_font, scan_hit,
+        self.draw_action_btn(
+            canvas,
+            text,
+            s,
+            x + w - 120.0 * s,
+            y,
+            120.0 * s,
+            28.0 * s,
+            &scan_lbl,
+            ActionBtnStyle::Secondary,
+            st.hovered == Some(&scan_hit),
+            scan_hit,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_text_sec,
+            c_muted,
+            c_ok,
+            c_err,
+            ui_font,
         );
 
-        let disc_hit = SettingsHit::BtToggleDiscoverable;
-        let disc_lbl = if snap.discoverable {
-            vexel_i18n::t("settings.bluetooth.disc_on")
-        } else {
-            vexel_i18n::t("settings.bluetooth.disc_off")
-        };
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 218.0 * s, y, 112.0 * s, 28.0 * s, &disc_lbl,
-            snap.discoverable, st.hovered == Some(&disc_hit), c_surface, c_border, c_accent,
-            c_accent_txt, c_text, ui_font, disc_hit,
-        );
+        let mut cy = y + 42.0 * s;
 
-        let pow_hit = SettingsHit::BtTogglePower;
-        let pow_lbl = if snap.powered {
-            vexel_i18n::t("settings.bluetooth.power_on")
-        } else {
-            vexel_i18n::t("settings.bluetooth.power_off")
-        };
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 332.0 * s, y, 106.0 * s, 28.0 * s, &pow_lbl,
-            snap.powered, st.hovered == Some(&pow_hit), c_surface, c_border, c_accent,
-            c_accent_txt, c_text, ui_font, pow_hit,
-        );
-
-        let mut cy = y + 40.0 * s;
-
-        if !snap.available && !bt.loading {
-            let nh = 74.0 * s;
-            canvas.fill_rounded_rect(x, cy, w, nh, 8.0 * s, c_surface);
-            canvas.stroke_rounded_rect(x, cy, w, nh, 8.0 * s, 1.0, c_border);
-            let msg = vexel_i18n::t("settings.bluetooth.unavailable");
+        if bt.loading && !bt.loaded_once {
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (cy + 24.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (24.0 * s) as i32,
+                &vexel_i18n::t("settings.bluetooth.scanning"),
+                x as i32,
+                (cy + 8.0 * s) as i32,
+                w as i32,
+                (26.0 * s) as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.5 * s,
+                    size: 12.2 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
-            self.track_bottom(cy + nh);
+            self.track_bottom(cy + 40.0 * s);
             return;
         }
 
-        if !snap.adapter_name.is_empty() {
-            let sub = vexel_i18n::tf("settings.bluetooth.adapter", &[("name", &snap.adapter_name)]);
+        if !snap.available {
             text.draw_text(
                 canvas,
-                &sub,
+                &vexel_i18n::t("settings.bluetooth.unavailable"),
                 x as i32,
-                (cy - 6.0 * s) as i32,
+                (cy + 8.0 * s) as i32,
                 w as i32,
-                (18.0 * s) as i32,
+                (26.0 * s) as i32,
                 TextStyle {
-                    font_family: mono_font,
-                    monospace: true,
-                    size: 11.0 * s,
+                    font_family: ui_font,
+                    size: 12.2 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
-            cy += 18.0 * s;
+            self.track_bottom(cy + 40.0 * s);
+            return;
         }
+
+        // Section 1: Adapter Switches (replaces header pills!)
+        let adapter_hdr = if snap.adapter_name.is_empty() {
+            vexel_i18n::t("settings.bluetooth.title")
+        } else {
+            vexel_i18n::tf("settings.bluetooth.adapter", &[("name", &snap.adapter_name)])
+        };
+        cy = self.draw_section_header(
+            canvas, text, s, x, cy, w, &adapter_hdr, ui_font, c_accent, c_border,
+        );
+
+        let pow_raw = vexel_i18n::t("settings.bluetooth.power_on");
+        cy = self.draw_switch_row(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            pow_raw.split(':').next().unwrap_or(&pow_raw).trim(),
+            None,
+            snap.powered,
+            SettingsHit::BtTogglePower,
+            st.hovered,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_muted,
+            ui_font,
+        );
+
+        let disc_raw = vexel_i18n::t("settings.bluetooth.disc_on");
+        cy = self.draw_switch_row(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            disc_raw.split(':').next().unwrap_or(&disc_raw).trim(),
+            None,
+            snap.discoverable,
+            SettingsHit::BtToggleDiscoverable,
+            st.hovered,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_muted,
+            ui_font,
+        );
 
         if !snap.powered {
-            let nh = 74.0 * s;
-            canvas.fill_rounded_rect(x, cy, w, nh, 8.0 * s, c_surface);
-            canvas.stroke_rounded_rect(x, cy, w, nh, 8.0 * s, 1.0, c_border);
-            let msg = vexel_i18n::t("settings.bluetooth.disabled_hint");
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (cy + 24.0 * s) as i32,
-                (w - 28.0 * s) as i32,
+                &vexel_i18n::t("settings.bluetooth.disabled_hint"),
+                x as i32,
+                (cy + 12.0 * s) as i32,
+                w as i32,
                 (24.0 * s) as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 12.5 * s,
-                    color: c_muted,
-                    align: TextAlign::Left,
-                    ..Default::default()
-                },
-            );
-            self.track_bottom(cy + nh);
-            return;
-        }
-
-        let paired: Vec<_> = snap.devices.iter().filter(|d| d.paired || d.connected).collect();
-        let nearby: Vec<_> = snap.devices.iter().filter(|d| !d.paired && !d.connected).collect();
-
-        // Card 1: Paired Devices
-        let p_rows = paired.len().max(1);
-        let c1_h = (44.0 + p_rows as f32 * 48.0) * s;
-        canvas.fill_rounded_rect(x, cy, w, c1_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cy, w, c1_h, 8.0 * s, 1.0, c_border);
-        let p_hdr = vexel_i18n::tf(
-            "settings.bluetooth.paired_hdr",
-            &[("count", &paired.len().to_string())],
-        );
-        text.draw_text(
-            canvas,
-            &p_hdr,
-            (x + 14.0 * s) as i32,
-            (cy + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let mut dy = cy + 38.0 * s;
-        if paired.is_empty() {
-            let msg = vexel_i18n::t("settings.bluetooth.no_paired");
-            text.draw_text(
-                canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (dy + 8.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (22.0 * s) as i32,
                 TextStyle {
                     font_family: ui_font,
                     size: 12.0 * s,
@@ -208,95 +202,78 @@ impl SettingsRenderer {
                     ..Default::default()
                 },
             );
+            self.track_bottom(cy + 44.0 * s);
+            return;
+        }
+
+        let paired: Vec<_> = snap
+            .devices
+            .iter()
+            .filter(|d| d.paired || d.connected)
+            .collect();
+        let nearby: Vec<_> = snap
+            .devices
+            .iter()
+            .filter(|d| !d.paired && !d.connected)
+            .collect();
+
+        // Section 2: Paired Devices
+        cy += 18.0 * s;
+        let p_hdr = vexel_i18n::tf(
+            "settings.bluetooth.paired_hdr",
+            &[("count", &paired.len().to_string())],
+        );
+        cy = self.draw_section_header(
+            canvas, text, s, x, cy, w, &p_hdr, ui_font, c_accent, c_border,
+        );
+
+        if paired.is_empty() {
+            let rh = 38.0 * s;
+            text.draw_text(
+                canvas,
+                &vexel_i18n::t("settings.bluetooth.no_paired"),
+                x as i32,
+                cy as i32,
+                w as i32,
+                rh as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.8 * s,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            cy += rh;
+            self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
         } else {
             for dev in paired {
-                let rh = 40.0 * s;
-                canvas.fill_rounded_rect(
-                    x + 12.0 * s,
-                    dy,
-                    w - 24.0 * s,
-                    rh,
-                    6.0 * s,
-                    if dev.connected { c_accent.with_alpha(30) } else { c_bg.with_alpha(130) },
-                );
-                canvas.stroke_rounded_rect(
-                    x + 12.0 * s,
-                    dy,
-                    w - 24.0 * s,
-                    rh,
-                    6.0 * s,
-                    1.0,
-                    if dev.connected { c_ok.with_alpha(140) } else { c_border },
-                );
-                // Type badge
-                canvas.fill_rounded_rect(
-                    x + 20.0 * s,
-                    dy + 9.0 * s,
-                    48.0 * s,
-                    22.0 * s,
-                    4.0 * s,
-                    if dev.connected { c_ok.with_alpha(45) } else { c_surface },
-                );
-                text.draw_text(
+                let rh = 52.0 * s;
+                let btn_y = cy + (rh - 26.0 * s) * 0.5;
+                let rm_hit = SettingsHit::BtRemove(dev.mac.clone());
+                self.draw_action_btn(
                     canvas,
-                    dev.kind_badge(),
-                    (x + 20.0 * s) as i32,
-                    (dy + 9.0 * s) as i32,
-                    (48.0 * s) as i32,
-                    (22.0 * s) as i32,
-                    TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 9.5 * s,
-                        bold: true,
-                        color: if dev.connected { c_ok } else { c_text_sec },
-                        align: TextAlign::Center,
-                    },
-                );
-                text.draw_text_ellipsized(
-                    canvas,
-                    &dev.name,
-                    (x + 76.0 * s) as i32,
-                    (dy + 3.0 * s) as i32,
-                    (w - 310.0 * s).max(80.0 * s) as i32,
-                    (18.0 * s) as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.5 * s,
-                        bold: dev.connected,
-                        color: c_text,
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
-                let meta = if let Some(bat) = dev.battery_pct {
-                    format!("{}  ·  BAT {}%", dev.mac, bat)
-                } else {
-                    dev.mac.clone()
-                };
-                text.draw_text_ellipsized(
-                    canvas,
-                    &meta,
-                    (x + 76.0 * s) as i32,
-                    (dy + 20.0 * s) as i32,
-                    (w - 310.0 * s).max(80.0 * s) as i32,
-                    (16.0 * s) as i32,
-                    TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 10.0 * s,
-                        color: if dev.connected { c_ok } else { c_muted },
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
-
-                let trust_hit = SettingsHit::BtTrust(dev.mac.clone(), !dev.trusted);
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 224.0 * s, dy + 7.0 * s, 68.0 * s, 26.0 * s,
-                    &vexel_i18n::t("settings.bluetooth.trust"),
-                    dev.trusted, st.hovered == Some(&trust_hit), c_surface, c_border, c_accent,
-                    c_accent_txt, c_text_sec, ui_font, trust_hit,
+                    text,
+                    s,
+                    x + w - 28.0 * s,
+                    btn_y,
+                    28.0 * s,
+                    26.0 * s,
+                    "×",
+                    ActionBtnStyle::Danger,
+                    st.hovered == Some(&rm_hit),
+                    rm_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    mono_font,
                 );
                 let tog_hit = SettingsHit::BtToggleConnect(dev.mac.clone(), dev.connected);
                 let tog_lbl = if dev.connected {
@@ -304,96 +281,159 @@ impl SettingsRenderer {
                 } else {
                     vexel_i18n::t("settings.network.connect")
                 };
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 148.0 * s, dy + 7.0 * s, 96.0 * s, 26.0 * s, &tog_lbl,
-                    dev.connected, st.hovered == Some(&tog_hit), c_surface, c_border,
-                    if dev.connected { c_ok } else { c_accent },
-                    if dev.connected { Color::rgba(15, 18, 24, 255) } else { c_accent_txt },
-                    c_text, ui_font, tog_hit,
+                self.draw_action_btn(
+                    canvas,
+                    text,
+                    s,
+                    x + w - 130.0 * s,
+                    btn_y,
+                    94.0 * s,
+                    26.0 * s,
+                    &tog_lbl,
+                    if dev.connected {
+                        ActionBtnStyle::Success
+                    } else {
+                        ActionBtnStyle::Secondary
+                    },
+                    st.hovered == Some(&tog_hit),
+                    tog_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    ui_font,
                 );
-                let rm_hit = SettingsHit::BtRemove(dev.mac.clone());
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 44.0 * s, dy + 7.0 * s, 28.0 * s, 26.0 * s, "×",
-                    false, st.hovered == Some(&rm_hit), c_surface, c_border, c_err, c_accent_txt,
-                    c_err, mono_font, rm_hit,
+                let trust_hit = SettingsHit::BtTrust(dev.mac.clone(), !dev.trusted);
+                self.draw_action_btn(
+                    canvas,
+                    text,
+                    s,
+                    x + w - 206.0 * s,
+                    btn_y,
+                    68.0 * s,
+                    26.0 * s,
+                    &vexel_i18n::t("settings.bluetooth.trust"),
+                    if dev.trusted {
+                        ActionBtnStyle::Secondary
+                    } else {
+                        ActionBtnStyle::Ghost
+                    },
+                    st.hovered == Some(&trust_hit),
+                    trust_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    ui_font,
                 );
-                dy += 48.0 * s;
+
+                let mut meta = format!("{}  ·  {}", dev.kind_badge(), dev.mac);
+                if let Some(bat) = dev.battery_pct {
+                    meta.push_str(&format!("  ·  BAT {bat}%"));
+                }
+                self.draw_row_info(
+                    canvas,
+                    text,
+                    s,
+                    x,
+                    cy,
+                    (w - 220.0 * s).max(80.0 * s),
+                    rh,
+                    &dev.name,
+                    Some(&meta),
+                    ui_font,
+                    if dev.connected { c_ok } else { c_text },
+                    c_muted,
+                );
+                cy += rh;
+                self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
         }
-        self.track_bottom(cy + c1_h);
-        cy += c1_h + 14.0 * s;
 
-        // Card 2: Nearby / Discovered Devices
-        let n_rows = nearby.len().clamp(1, 14);
-        let c2_h = (44.0 + n_rows as f32 * 40.0) * s;
-        canvas.fill_rounded_rect(x, cy, w, c2_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cy, w, c2_h, 8.0 * s, 1.0, c_border);
+        // Section 3: Nearby / Discovered Devices
+        cy += 18.0 * s;
         let n_hdr = vexel_i18n::tf(
             "settings.bluetooth.nearby_hdr",
             &[("count", &nearby.len().to_string())],
         );
-        text.draw_text(
-            canvas,
-            &n_hdr,
-            (x + 14.0 * s) as i32,
-            (cy + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
+        cy = self.draw_section_header(
+            canvas, text, s, x, cy, w, &n_hdr, ui_font, c_accent, c_border,
         );
-        let mut ny = cy + 38.0 * s;
         if nearby.is_empty() {
-            let msg = vexel_i18n::t("settings.bluetooth.no_nearby");
+            let rh = 38.0 * s;
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (ny + 6.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (22.0 * s) as i32,
+                &vexel_i18n::t("settings.bluetooth.no_nearby"),
+                x as i32,
+                cy as i32,
+                w as i32,
+                rh as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.0 * s,
+                    size: 11.8 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
+            self.track_bottom(cy + rh);
         } else {
             for dev in nearby.into_iter().take(14) {
-                let lbl = format!("{}  ({})", dev.name, dev.mac);
-                text.draw_text_ellipsized(
-                    canvas,
-                    &lbl,
-                    (x + 16.0 * s) as i32,
-                    (ny + 4.0 * s) as i32,
-                    (w - 160.0 * s) as i32,
-                    (26.0 * s) as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.0 * s,
-                        color: c_text,
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
+                let rh = 46.0 * s;
                 let pair_hit = SettingsHit::BtPair(dev.mac.clone());
-                let pair_lbl = vexel_i18n::t("settings.bluetooth.pair");
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 134.0 * s, ny + 4.0 * s, 112.0 * s, 26.0 * s,
-                    &pair_lbl, false, st.hovered == Some(&pair_hit), c_surface, c_border,
-                    c_accent, c_accent_txt, c_text, ui_font, pair_hit,
+                self.draw_action_btn(
+                    canvas,
+                    text,
+                    s,
+                    x + w - 108.0 * s,
+                    cy + (rh - 26.0 * s) * 0.5,
+                    108.0 * s,
+                    26.0 * s,
+                    &vexel_i18n::t("settings.bluetooth.pair"),
+                    ActionBtnStyle::Secondary,
+                    st.hovered == Some(&pair_hit),
+                    pair_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    ui_font,
                 );
-                ny += 40.0 * s;
+                self.draw_row_info(
+                    canvas,
+                    text,
+                    s,
+                    x,
+                    cy,
+                    (w - 122.0 * s).max(80.0 * s),
+                    rh,
+                    &dev.name,
+                    Some(&dev.mac),
+                    ui_font,
+                    c_text,
+                    c_muted,
+                );
+                cy += rh;
+                self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
         }
-        self.track_bottom(cy + c2_h);
     }
 }

@@ -1,6 +1,7 @@
 use vexel_protocol::sys::network::NetworkSnapshot;
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
+use crate::design_b::ActionBtnStyle;
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +16,7 @@ pub enum NetTextField {
 pub struct NetPageState {
     pub snapshot: NetworkSnapshot,
     pub loading: bool,
+    pub loaded_once: bool,
     pub pw_ssid: Option<String>,
     pub pw_text: String,
     pub pw_reveal: bool,
@@ -55,18 +57,17 @@ impl SettingsRenderer {
         let net = st.net;
         let snap = &net.snapshot;
 
-        // Header + Action buttons
         let title = vexel_i18n::t("settings.network.title");
         text.draw_text(
             canvas,
             &title,
-            x as i32,
-            y as i32,
-            (w - 310.0 * s).max(120.0 * s) as i32,
-            (26.0 * s) as i32,
+            x.round() as i32,
+            y.round() as i32,
+            (w - 140.0 * s).max(120.0 * s).round() as i32,
+            (26.0 * s).round() as i32,
             TextStyle {
                 font_family: ui_font,
-                size: 18.0 * s,
+                size: 18.5 * s,
                 bold: true,
                 color: c_text,
                 align: TextAlign::Left,
@@ -80,138 +81,175 @@ impl SettingsRenderer {
         } else {
             vexel_i18n::t("settings.network.rescan")
         };
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 98.0 * s, y, 98.0 * s, 28.0 * s, &scan_lbl,
-            false, st.hovered == Some(&scan_hit), c_surface, c_border, c_accent, c_accent_txt,
-            c_text, ui_font, scan_hit,
+        self.draw_action_btn(
+            canvas,
+            text,
+            s,
+            x + w - 122.0 * s,
+            y,
+            122.0 * s,
+            28.0 * s,
+            &scan_lbl,
+            ActionBtnStyle::Secondary,
+            st.hovered == Some(&scan_hit),
+            scan_hit,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_text_sec,
+            c_muted,
+            c_ok,
+            c_err,
+            ui_font,
         );
 
-        let wifi_hit = SettingsHit::ToggleWifi;
-        let wifi_lbl = if snap.wifi_enabled {
-            vexel_i18n::t("settings.network.wifi_on")
-        } else {
-            vexel_i18n::t("settings.network.wifi_off")
-        };
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 208.0 * s, y, 102.0 * s, 28.0 * s, &wifi_lbl,
-            snap.wifi_enabled, st.hovered == Some(&wifi_hit), c_surface, c_border, c_accent,
-            c_accent_txt, c_text, ui_font, wifi_hit,
-        );
+        let mut cy = y + 42.0 * s;
 
-        let hs_hit = SettingsHit::NetToggleHotspot;
-        let hs_lbl = if snap.hotspot_active {
-            vexel_i18n::t("settings.network.hotspot_on")
-        } else {
-            vexel_i18n::t("settings.network.hotspot_off")
-        };
-        self.draw_pill_btn(
-            canvas, text, s, x + w - 314.0 * s, y, 98.0 * s, 28.0 * s, &hs_lbl,
-            snap.hotspot_active, st.hovered == Some(&hs_hit), c_surface, c_border, c_ok,
-            Color::rgba(15, 18, 24, 255), c_text, ui_font, hs_hit,
-        );
-
-        let mut cy = y + 40.0 * s;
-
-        if !snap.available && !net.loading {
-            let nh = 74.0 * s;
-            canvas.fill_rounded_rect(x, cy, w, nh, 8.0 * s, c_surface);
-            canvas.stroke_rounded_rect(x, cy, w, nh, 8.0 * s, 1.0, c_border);
-            let msg = vexel_i18n::t("settings.network.nm_unavailable");
+        if net.loading && !net.loaded_once {
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (cy + 24.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (24.0 * s) as i32,
+                &vexel_i18n::t("settings.network.scanning"),
+                x as i32,
+                (cy + 8.0 * s) as i32,
+                w as i32,
+                (26.0 * s) as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.5 * s,
+                    size: 12.2 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
-            self.track_bottom(cy + nh);
+            self.track_bottom(cy + 40.0 * s);
             return;
         }
 
-        // Card 1: Active Network Interfaces
-        let dev_count = snap.devices.len().max(1);
-        let c1_h = (44.0 + dev_count as f32 * 52.0) * s;
-        canvas.fill_rounded_rect(x, cy, w, c1_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cy, w, c1_h, 8.0 * s, 1.0, c_border);
-
-        let c1_hdr = vexel_i18n::t("settings.network.interfaces_hdr");
-        text.draw_text(
-            canvas,
-            &c1_hdr,
-            (x + 14.0 * s) as i32,
-            (cy + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let mut dy = cy + 38.0 * s;
-        if snap.devices.is_empty() {
-            let none = vexel_i18n::t("settings.network.no_interfaces");
+        if !snap.available {
             text.draw_text(
                 canvas,
-                &none,
-                (x + 14.0 * s) as i32,
-                (dy + 8.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (20.0 * s) as i32,
+                &vexel_i18n::t("settings.network.nm_unavailable"),
+                x as i32,
+                (cy + 8.0 * s) as i32,
+                w as i32,
+                (26.0 * s) as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.0 * s,
+                    size: 12.2 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
+            self.track_bottom(cy + 40.0 * s);
+            return;
+        }
+
+        // Section 1: Wireless Switches (replaces header pills!)
+        cy = self.draw_section_header(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            &vexel_i18n::t("settings.network.title"),
+            ui_font,
+            c_accent,
+            c_border,
+        );
+
+        let wifi_raw = vexel_i18n::t("settings.network.wifi_on");
+        cy = self.draw_switch_row(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            wifi_raw.split(':').next().unwrap_or(&wifi_raw).trim(),
+            None,
+            snap.wifi_enabled,
+            SettingsHit::ToggleWifi,
+            st.hovered,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_muted,
+            ui_font,
+        );
+
+        let hs_raw = vexel_i18n::t("settings.network.hotspot_on");
+        cy = self.draw_switch_row(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            hs_raw.split(':').next().unwrap_or(&hs_raw).trim(),
+            None,
+            snap.hotspot_active,
+            SettingsHit::NetToggleHotspot,
+            st.hovered,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_muted,
+            ui_font,
+        );
+
+        // Section 2: Active Network Interfaces
+        cy += 18.0 * s;
+        cy = self.draw_section_header(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            &vexel_i18n::t("settings.network.interfaces_hdr"),
+            ui_font,
+            c_accent,
+            c_border,
+        );
+        if snap.devices.is_empty() {
+            let rh = 38.0 * s;
+            text.draw_text(
+                canvas,
+                &vexel_i18n::t("settings.network.no_interfaces"),
+                x as i32,
+                cy as i32,
+                w as i32,
+                rh as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.8 * s,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            cy += rh;
+            self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
         } else {
             for dev in &snap.devices {
                 let connected = dev.state.starts_with("connected");
-                let row_h = 44.0 * s;
-                canvas.fill_rounded_rect(x + 12.0 * s, dy, w - 24.0 * s, row_h, 6.0 * s, c_bg.with_alpha(150));
-                canvas.stroke_rounded_rect(
-                    x + 12.0 * s,
-                    dy,
-                    w - 24.0 * s,
-                    row_h,
-                    6.0 * s,
-                    1.0,
-                    if connected { c_ok.with_alpha(130) } else { c_border },
-                );
+                let rh = 52.0 * s;
                 let title_str = if dev.connection.is_empty() {
                     format!("{} ({})", dev.device, dev.kind)
                 } else {
                     format!("{}  ·  {} ({})", dev.connection, dev.device, dev.kind)
                 };
-                text.draw_text_ellipsized(
-                    canvas,
-                    &title_str,
-                    (x + 22.0 * s) as i32,
-                    (dy + 4.0 * s) as i32,
-                    (w - 150.0 * s) as i32,
-                    (18.0 * s) as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.5 * s,
-                        bold: true,
-                        color: c_text,
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
                 let mut meta_parts = Vec::new();
                 if !dev.ip4.is_empty() {
                     meta_parts.push(format!("IP {}", dev.ip4));
@@ -230,81 +268,79 @@ impl SettingsRenderer {
                 } else {
                     meta_parts.join("  ·  ")
                 };
-                text.draw_text_ellipsized(
-                    canvas,
-                    &meta,
-                    (x + 22.0 * s) as i32,
-                    (dy + 22.0 * s) as i32,
-                    (w - 150.0 * s) as i32,
-                    (18.0 * s) as i32,
-                    TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 10.5 * s,
-                        color: if connected { c_ok } else { c_muted },
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
-                if connected {
+
+                let right_reserve = if connected {
                     let hit = SettingsHit::NetDisconnectDevice(dev.device.clone());
-                    let lbl = vexel_i18n::t("settings.network.disconnect");
-                    self.draw_pill_btn(
-                        canvas, text, s, x + w - 114.0 * s, dy + 9.0 * s, 92.0 * s, 26.0 * s, &lbl,
-                        false, st.hovered == Some(&hit), c_surface, c_border, c_err, c_accent_txt,
-                        c_err, ui_font, hit,
+                    self.draw_action_btn(
+                        canvas,
+                        text,
+                        s,
+                        x + w - 98.0 * s,
+                        cy + (rh - 26.0 * s) * 0.5,
+                        98.0 * s,
+                        26.0 * s,
+                        &vexel_i18n::t("settings.network.disconnect"),
+                        ActionBtnStyle::Danger,
+                        st.hovered == Some(&hit),
+                        hit,
+                        c_bg,
+                        c_surface,
+                        c_border,
+                        c_accent,
+                        c_accent_txt,
+                        c_text,
+                        c_text_sec,
+                        c_muted,
+                        c_ok,
+                        c_err,
+                        ui_font,
                     );
-                }
-                dy += 52.0 * s;
+                    112.0 * s
+                } else {
+                    0.0
+                };
+                self.draw_row_info(
+                    canvas,
+                    text,
+                    s,
+                    x,
+                    cy,
+                    (w - right_reserve).max(100.0 * s),
+                    rh,
+                    &title_str,
+                    Some(&meta),
+                    ui_font,
+                    if connected { c_ok } else { c_text },
+                    c_muted,
+                );
+                cy += rh;
+                self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
         }
-        self.track_bottom(cy + c1_h);
-        cy += c1_h + 14.0 * s;
 
-        // Card 2: Wi-Fi Networks (+ inline password box when connecting to new secured SSID)
-        let pw_extra = if net.pw_ssid.is_some() { 94.0 * s } else { 0.0 };
-        let wifi_rows = if snap.wifi_enabled {
-            snap.wifi_networks.len().clamp(1, 14)
-        } else {
-            1
-        };
-        let c2_h = (46.0 + wifi_rows as f32 * 40.0) * s + pw_extra;
-        canvas.fill_rounded_rect(x, cy, w, c2_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cy, w, c2_h, 8.0 * s, 1.0, c_border);
-
+        // Section 3: Wi-Fi Networks
+        cy += 18.0 * s;
         let wifi_hdr = vexel_i18n::tf(
             "settings.network.wifi_list_hdr",
             &[("count", &snap.wifi_networks.len().to_string())],
         );
-        text.draw_text(
-            canvas,
-            &wifi_hdr,
-            (x + 14.0 * s) as i32,
-            (cy + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
+        cy = self.draw_section_header(
+            canvas, text, s, x, cy, w, &wifi_hdr, ui_font, c_accent, c_border,
         );
-        let mut wy = cy + 40.0 * s;
 
+        // Inline password prompt when connecting to new secured SSID
         if let Some(ref target_ssid) = net.pw_ssid {
-            let ph = 84.0 * s;
-            canvas.fill_rounded_rect(x + 12.0 * s, wy, w - 24.0 * s, ph, 6.0 * s, c_bg);
-            canvas.stroke_rounded_rect(x + 12.0 * s, wy, w - 24.0 * s, ph, 6.0 * s, 1.5, c_accent);
+            let ph = 80.0 * s;
+            let py = cy + 8.0 * s;
+            canvas.fill_rounded_rect(x, py, w, ph, 6.0 * s, c_surface.with_alpha(110));
+            canvas.stroke_rounded_rect(x, py, w, ph, 6.0 * s, 1.3 * s, c_accent);
             let plbl = vexel_i18n::tf("settings.network.pw_prompt", &[("ssid", target_ssid)]);
             text.draw_text(
                 canvas,
                 &plbl,
-                (x + 22.0 * s) as i32,
-                (wy + 8.0 * s) as i32,
-                (w - 44.0 * s) as i32,
+                (x + 12.0 * s) as i32,
+                (py + 8.0 * s) as i32,
+                (w - 24.0 * s) as i32,
                 (18.0 * s) as i32,
                 TextStyle {
                     font_family: ui_font,
@@ -315,7 +351,7 @@ impl SettingsRenderer {
                     ..Default::default()
                 },
             );
-            let field_w = (w - 286.0 * s).max(160.0 * s);
+            let field_w = (w - 266.0 * s).max(150.0 * s);
             let field_focused = net.focused_field == Some(NetTextField::WifiPassword);
             let shown = if net.pw_text.is_empty() {
                 vexel_i18n::t("settings.network.pw_placeholder")
@@ -327,82 +363,165 @@ impl SettingsRenderer {
                 }
             } else {
                 let dots = "•".repeat(net.pw_text.chars().count());
-                if field_focused { format!("{dots}|") } else { dots }
+                if field_focused {
+                    format!("{dots}|")
+                } else {
+                    dots
+                }
             };
             self.draw_inline_field(
-                canvas, text, s, x + 22.0 * s, wy + 36.0 * s, field_w, 32.0 * s, &shown,
-                net.pw_text.is_empty(), field_focused, c_surface, c_border, c_accent, c_text,
-                c_muted, mono_font, SettingsHit::NetFocusField(NetTextField::WifiPassword),
+                canvas,
+                text,
+                s,
+                x + 12.0 * s,
+                py + 36.0 * s,
+                field_w,
+                30.0 * s,
+                &shown,
+                net.pw_text.is_empty(),
+                field_focused,
+                c_bg,
+                c_border,
+                c_accent,
+                c_text,
+                c_muted,
+                mono_font,
+                SettingsHit::NetFocusField(NetTextField::WifiPassword),
             );
-            let rev_x = x + 30.0 * s + field_w;
+            let rev_x = x + 20.0 * s + field_w;
             let rev_hit = SettingsHit::NetTogglePwReveal;
-            self.draw_pill_btn(
-                canvas, text, s, rev_x, wy + 36.0 * s, 56.0 * s, 32.0 * s,
+            self.draw_action_btn(
+                canvas,
+                text,
+                s,
+                rev_x,
+                py + 36.0 * s,
+                56.0 * s,
+                30.0 * s,
                 if net.pw_reveal { "Hide" } else { "Show" },
-                false, st.hovered == Some(&rev_hit), c_surface, c_border, c_accent, c_accent_txt,
-                c_text_sec, ui_font, rev_hit,
+                ActionBtnStyle::Ghost,
+                st.hovered == Some(&rev_hit),
+                rev_hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                ui_font,
             );
             let conn_hit = SettingsHit::NetPwSubmit;
-            let conn_lbl = vexel_i18n::t("settings.network.connect");
-            self.draw_pill_btn(
-                canvas, text, s, rev_x + 64.0 * s, wy + 36.0 * s, 96.0 * s, 32.0 * s, &conn_lbl,
-                true, st.hovered == Some(&conn_hit), c_surface, c_border, c_accent, c_accent_txt,
-                c_text, ui_font, conn_hit,
+            self.draw_action_btn(
+                canvas,
+                text,
+                s,
+                rev_x + 62.0 * s,
+                py + 36.0 * s,
+                96.0 * s,
+                30.0 * s,
+                &vexel_i18n::t("settings.network.connect"),
+                ActionBtnStyle::Primary,
+                st.hovered == Some(&conn_hit),
+                conn_hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                ui_font,
             );
             let can_hit = SettingsHit::NetPwCancel;
-            self.draw_pill_btn(
-                canvas, text, s, rev_x + 168.0 * s, wy + 36.0 * s, 72.0 * s, 32.0 * s,
+            self.draw_action_btn(
+                canvas,
+                text,
+                s,
+                rev_x + 164.0 * s,
+                py + 36.0 * s,
+                72.0 * s,
+                30.0 * s,
                 &vexel_i18n::t("common.cancel"),
-                false, st.hovered == Some(&can_hit), c_surface, c_border, c_border, c_accent_txt,
-                c_text_sec, ui_font, can_hit,
+                ActionBtnStyle::Ghost,
+                st.hovered == Some(&can_hit),
+                can_hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                ui_font,
             );
-            wy += ph + 10.0 * s;
+            cy = py + ph + 10.0 * s;
         }
 
         if !snap.wifi_enabled {
-            let msg = vexel_i18n::t("settings.network.wifi_disabled");
+            let rh = 38.0 * s;
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (wy + 6.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (22.0 * s) as i32,
+                &vexel_i18n::t("settings.network.wifi_disabled"),
+                x as i32,
+                cy as i32,
+                w as i32,
+                rh as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.0 * s,
+                    size: 11.8 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
+            cy += rh;
+            self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
         } else if snap.wifi_networks.is_empty() {
-            let msg = vexel_i18n::t("settings.network.no_wifi");
+            let rh = 38.0 * s;
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (wy + 6.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (22.0 * s) as i32,
+                &vexel_i18n::t("settings.network.no_wifi"),
+                x as i32,
+                cy as i32,
+                w as i32,
+                rh as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.0 * s,
+                    size: 11.8 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
+            cy += rh;
+            self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
         } else {
             for (idx, ap) in snap.wifi_networks.iter().take(14).enumerate() {
-                let rh = 34.0 * s;
+                let rh = 46.0 * s;
                 if ap.in_use {
-                    canvas.fill_rounded_rect(x + 12.0 * s, wy, w - 24.0 * s, rh, 6.0 * s, c_accent.with_alpha(32));
+                    canvas.fill_rounded_rect(
+                        x,
+                        cy + 2.0 * s,
+                        w,
+                        rh - 4.0 * s,
+                        5.0 * s,
+                        c_accent.with_alpha(18),
+                    );
                 }
                 draw_signal_bars(
                     canvas,
-                    x + 20.0 * s,
-                    wy + 9.0 * s,
+                    x + 4.0 * s,
+                    cy + (rh - 15.0 * s) * 0.5,
                     s,
                     ap.signal,
                     if ap.in_use { c_ok } else { c_accent },
@@ -424,119 +543,116 @@ impl SettingsRenderer {
                 } else {
                     format!("Open · {}%", ap.signal)
                 };
-                text.draw_text_ellipsized(
-                    canvas,
-                    &ap.ssid,
-                    (x + 44.0 * s) as i32,
-                    (wy + 1.0 * s) as i32,
-                    (w - 190.0 * s) as i32,
-                    (17.0 * s) as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.5 * s,
-                        bold: ap.in_use,
-                        color: c_text,
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
-                text.draw_text_ellipsized(
-                    canvas,
-                    &sub,
-                    (x + 44.0 * s) as i32,
-                    (wy + 17.0 * s) as i32,
-                    (w - 190.0 * s) as i32,
-                    (15.0 * s) as i32,
-                    TextStyle {
-                        font_family: mono_font,
-                        monospace: true,
-                        size: 10.0 * s,
-                        color: if ap.in_use { c_ok } else { c_muted },
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
+
                 let hit = SettingsHit::NetWifiAction(idx);
                 let btn_lbl = if ap.in_use {
                     vexel_i18n::t("settings.network.disconnect")
                 } else {
                     vexel_i18n::t("settings.network.connect")
                 };
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 122.0 * s, wy + 4.0 * s, 100.0 * s, 26.0 * s, &btn_lbl,
-                    ap.in_use, st.hovered == Some(&hit), c_surface, c_border,
-                    if ap.in_use { c_ok } else { c_accent },
-                    if ap.in_use { Color::rgba(15, 18, 24, 255) } else { c_accent_txt },
-                    c_text, ui_font, hit,
+                self.draw_action_btn(
+                    canvas,
+                    text,
+                    s,
+                    x + w - 102.0 * s,
+                    cy + (rh - 26.0 * s) * 0.5,
+                    102.0 * s,
+                    26.0 * s,
+                    &btn_lbl,
+                    if ap.in_use {
+                        ActionBtnStyle::Success
+                    } else {
+                        ActionBtnStyle::Secondary
+                    },
+                    st.hovered == Some(&hit),
+                    hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    ui_font,
                 );
-                wy += 40.0 * s;
+                self.draw_row_info(
+                    canvas,
+                    text,
+                    s,
+                    x + 28.0 * s,
+                    cy,
+                    (w - 142.0 * s).max(80.0 * s),
+                    rh,
+                    &ap.ssid,
+                    Some(&sub),
+                    ui_font,
+                    if ap.in_use { c_ok } else { c_text },
+                    c_muted,
+                );
+                cy += rh;
+                self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
         }
-        self.track_bottom(cy + c2_h);
-        cy += c2_h + 14.0 * s;
 
-        // Card 3: VPN Profiles
-        let vpn_rows = snap.vpn_connections.len().max(1);
-        let c3_h = (44.0 + vpn_rows as f32 * 38.0) * s;
-        canvas.fill_rounded_rect(x, cy, w, c3_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cy, w, c3_h, 8.0 * s, 1.0, c_border);
-
+        // Section 4: VPN Profiles
+        cy += 18.0 * s;
         let vpn_hdr = vexel_i18n::tf(
             "settings.network.vpn_hdr",
             &[("count", &snap.vpn_connections.len().to_string())],
         );
-        text.draw_text(
-            canvas,
-            &vpn_hdr,
-            (x + 14.0 * s) as i32,
-            (cy + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
+        cy = self.draw_section_header(
+            canvas, text, s, x, cy, w, &vpn_hdr, ui_font, c_accent, c_border,
         );
-        let mut vy = cy + 38.0 * s;
         if snap.vpn_connections.is_empty() {
-            let msg = vexel_i18n::t("settings.network.no_vpn");
+            let rh = 38.0 * s;
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (vy + 6.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (22.0 * s) as i32,
+                &vexel_i18n::t("settings.network.no_vpn"),
+                x as i32,
+                cy as i32,
+                w as i32,
+                rh as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.0 * s,
+                    size: 11.8 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
+            cy += rh;
+            self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
         } else {
             for vpn in &snap.vpn_connections {
-                let lbl = format!("{}  ({})", vpn.name, vpn.kind);
-                text.draw_text_ellipsized(
+                let rh = 44.0 * s;
+                let by = cy + (rh - 26.0 * s) * 0.5;
+                let del_hit = SettingsHit::NetDeleteConn(vpn.uuid.clone());
+                self.draw_action_btn(
                     canvas,
-                    &lbl,
-                    (x + 16.0 * s) as i32,
-                    (vy + 4.0 * s) as i32,
-                    (w - 180.0 * s) as i32,
-                    (26.0 * s) as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.5 * s,
-                        bold: vpn.active,
-                        color: if vpn.active { c_ok } else { c_text },
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
+                    text,
+                    s,
+                    x + w - 28.0 * s,
+                    by,
+                    28.0 * s,
+                    26.0 * s,
+                    "×",
+                    ActionBtnStyle::Danger,
+                    st.hovered == Some(&del_hit),
+                    del_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    mono_font,
                 );
                 let tog_hit = SettingsHit::NetToggleConn(vpn.uuid.clone(), vpn.active);
                 let tog_lbl = if vpn.active {
@@ -544,67 +660,97 @@ impl SettingsRenderer {
                 } else {
                     vexel_i18n::t("settings.network.connect")
                 };
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 154.0 * s, vy + 4.0 * s, 102.0 * s, 26.0 * s, &tog_lbl,
-                    vpn.active, st.hovered == Some(&tog_hit), c_surface, c_border,
-                    if vpn.active { c_ok } else { c_accent },
-                    if vpn.active { Color::rgba(15, 18, 24, 255) } else { c_accent_txt },
-                    c_text, ui_font, tog_hit,
+                self.draw_action_btn(
+                    canvas,
+                    text,
+                    s,
+                    x + w - 134.0 * s,
+                    by,
+                    98.0 * s,
+                    26.0 * s,
+                    &tog_lbl,
+                    if vpn.active {
+                        ActionBtnStyle::Success
+                    } else {
+                        ActionBtnStyle::Secondary
+                    },
+                    st.hovered == Some(&tog_hit),
+                    tog_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    ui_font,
                 );
-                let del_hit = SettingsHit::NetDeleteConn(vpn.uuid.clone());
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 44.0 * s, vy + 4.0 * s, 28.0 * s, 26.0 * s, "×",
-                    false, st.hovered == Some(&del_hit), c_surface, c_border, c_err, c_accent_txt,
-                    c_err, mono_font, del_hit,
+                self.draw_row_info(
+                    canvas,
+                    text,
+                    s,
+                    x,
+                    cy,
+                    (w - 148.0 * s).max(80.0 * s),
+                    rh,
+                    &format!("{}  ({})", vpn.name, vpn.kind),
+                    None,
+                    ui_font,
+                    if vpn.active { c_ok } else { c_text },
+                    c_muted,
                 );
-                vy += 38.0 * s;
+                cy += rh;
+                self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
         }
-        self.track_bottom(cy + c3_h);
-        cy += c3_h + 14.0 * s;
 
-        // Card 4: Saved Connections & Static IPv4/DNS Editor
-        let edit_extra = if net.edit_uuid.is_some() { 154.0 * s } else { 0.0 };
-        let saved_rows = snap.saved_connections.len().clamp(1, 16);
-        let c4_h = (44.0 + saved_rows as f32 * 38.0) * s + edit_extra;
-        canvas.fill_rounded_rect(x, cy, w, c4_h, 8.0 * s, c_surface);
-        canvas.stroke_rounded_rect(x, cy, w, c4_h, 8.0 * s, 1.0, c_border);
-
+        // Section 5: Saved Connections & Static IPv4/DNS Editor
+        cy += 18.0 * s;
         let saved_hdr = vexel_i18n::tf(
             "settings.network.saved_hdr",
             &[("count", &snap.saved_connections.len().to_string())],
         );
-        text.draw_text(
-            canvas,
-            &saved_hdr,
-            (x + 14.0 * s) as i32,
-            (cy + 12.0 * s) as i32,
-            (w - 28.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 13.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
+        cy = self.draw_section_header(
+            canvas, text, s, x, cy, w, &saved_hdr, ui_font, c_accent, c_border,
         );
-        let mut sy = cy + 38.0 * s;
 
-        // Inline IPv4 / DNS editor when a saved connection is selected
         if net.edit_uuid.is_some() {
-            let eh = 142.0 * s;
-            canvas.fill_rounded_rect(x + 12.0 * s, sy, w - 24.0 * s, eh, 6.0 * s, c_bg);
-            canvas.stroke_rounded_rect(x + 12.0 * s, sy, w - 24.0 * s, eh, 6.0 * s, 1.5, c_accent);
+            let eh = 144.0 * s;
+            let ey = cy + 8.0 * s;
+            canvas.fill_rounded_rect(x, ey, w, eh, 6.0 * s, c_surface.with_alpha(110));
+            canvas.stroke_rounded_rect(x, ey, w, eh, 6.0 * s, 1.3 * s, c_accent);
 
             let ehdr = vexel_i18n::tf("settings.network.ip4_editor_hdr", &[("name", &net.edit_name)]);
+            let man_lbl = vexel_i18n::t("settings.network.ip4_manual");
+            let ip_tabs = [
+                ("DHCP (Auto)", !net.edit_manual, SettingsHit::NetEditSetManual(false)),
+                (man_lbl.as_str(), net.edit_manual, SettingsHit::NetEditSetManual(true)),
+            ];
+            let tabs_left = self.draw_underline_tabs(
+                canvas,
+                text,
+                s,
+                x + w - 12.0 * s,
+                ey + 4.0 * s,
+                28.0 * s,
+                &ip_tabs,
+                st.hovered,
+                c_border,
+                c_accent,
+                c_text,
+                c_text_sec,
+                c_muted,
+                ui_font,
+            );
             text.draw_text_ellipsized(
                 canvas,
                 &ehdr,
-                (x + 22.0 * s) as i32,
-                (sy + 8.0 * s) as i32,
-                (w - 260.0 * s).max(120.0 * s) as i32,
+                (x + 12.0 * s) as i32,
+                (ey + 8.0 * s) as i32,
+                (tabs_left - x - 24.0 * s).max(100.0 * s) as i32,
                 (22.0 * s) as i32,
                 TextStyle {
                     font_family: ui_font,
@@ -615,49 +761,26 @@ impl SettingsRenderer {
                     ..Default::default()
                 },
             );
-            let dhcp_hit = SettingsHit::NetEditSetManual(false);
-            self.draw_pill_btn(
-                canvas, text, s, x + w - 226.0 * s, sy + 6.0 * s, 94.0 * s, 24.0 * s, "DHCP (Auto)",
-                !net.edit_manual, st.hovered == Some(&dhcp_hit), c_surface, c_border, c_accent,
-                c_accent_txt, c_text, ui_font, dhcp_hit,
-            );
-            let stat_hit = SettingsHit::NetEditSetManual(true);
-            self.draw_pill_btn(
-                canvas, text, s, x + w - 124.0 * s, sy + 6.0 * s, 98.0 * s, 24.0 * s,
-                &vexel_i18n::t("settings.network.ip4_manual"),
-                net.edit_manual, st.hovered == Some(&stat_hit), c_surface, c_border, c_accent,
-                c_accent_txt, c_text, ui_font, stat_hit,
-            );
 
-            let col_w = ((w - 60.0 * s) / 3.0).max(110.0 * s);
+            let col_w = ((w - 40.0 * s) / 3.0).max(110.0 * s);
             let fields = [
-                (
-                    "IPv4 / CIDR",
-                    &net.edit_addr,
-                    "192.168.1.50/24",
-                    NetTextField::Ip4Addr,
-                ),
-                (
-                    "Gateway",
-                    &net.edit_gateway,
-                    "192.168.1.1",
-                    NetTextField::Ip4Gateway,
-                ),
+                ("IPv4 / CIDR", &net.edit_addr, "192.168.1.50/24", NetTextField::Ip4Addr),
+                ("Gateway", &net.edit_gateway, "192.168.1.1", NetTextField::Ip4Gateway),
                 ("DNS", &net.edit_dns, "1.1.1.1,9.9.9.9", NetTextField::Ip4Dns),
             ];
             for (i, (flbl, val, ph, kind)) in fields.into_iter().enumerate() {
-                let fx = x + 22.0 * s + (i as f32) * (col_w + 8.0 * s);
+                let fx = x + 12.0 * s + (i as f32) * (col_w + 8.0 * s);
                 text.draw_text(
                     canvas,
                     flbl,
                     fx as i32,
-                    (sy + 38.0 * s) as i32,
+                    (ey + 40.0 * s) as i32,
                     col_w as i32,
                     (16.0 * s) as i32,
                     TextStyle {
                         font_family: ui_font,
                         size: 10.5 * s,
-                        color: c_text_sec,
+                        color: c_muted,
                         align: TextAlign::Left,
                         ..Default::default()
                     },
@@ -671,82 +794,131 @@ impl SettingsRenderer {
                     val.clone()
                 };
                 self.draw_inline_field(
-                    canvas, text, s, fx, sy + 56.0 * s, col_w, 30.0 * s, &shown,
-                    val.is_empty(), focused, c_surface, c_border, c_accent, c_text, c_muted,
-                    mono_font, SettingsHit::NetFocusField(kind),
+                    canvas,
+                    text,
+                    s,
+                    fx,
+                    ey + 58.0 * s,
+                    col_w,
+                    28.0 * s,
+                    &shown,
+                    val.is_empty(),
+                    focused,
+                    c_bg,
+                    c_border,
+                    c_accent,
+                    c_text,
+                    c_muted,
+                    mono_font,
+                    SettingsHit::NetFocusField(kind),
                 );
             }
 
             let save_hit = SettingsHit::NetEditSave;
-            self.draw_pill_btn(
-                canvas, text, s, x + w - 210.0 * s, sy + 100.0 * s, 104.0 * s, 28.0 * s,
+            self.draw_action_btn(
+                canvas,
+                text,
+                s,
+                x + w - 196.0 * s,
+                ey + 102.0 * s,
+                104.0 * s,
+                28.0 * s,
                 &vexel_i18n::t("common.save"),
-                true, st.hovered == Some(&save_hit), c_surface, c_border, c_accent, c_accent_txt,
-                c_text, ui_font, save_hit,
+                ActionBtnStyle::Primary,
+                st.hovered == Some(&save_hit),
+                save_hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                ui_font,
             );
             let close_hit = SettingsHit::NetEditClose;
-            self.draw_pill_btn(
-                canvas, text, s, x + w - 98.0 * s, sy + 100.0 * s, 72.0 * s, 28.0 * s,
+            self.draw_action_btn(
+                canvas,
+                text,
+                s,
+                x + w - 84.0 * s,
+                ey + 102.0 * s,
+                72.0 * s,
+                28.0 * s,
                 &vexel_i18n::t("common.close"),
-                false, st.hovered == Some(&close_hit), c_surface, c_border, c_border, c_accent_txt,
-                c_text_sec, ui_font, close_hit,
+                ActionBtnStyle::Ghost,
+                st.hovered == Some(&close_hit),
+                close_hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                ui_font,
             );
-            sy += eh + 10.0 * s;
+            cy = ey + eh + 10.0 * s;
         }
 
         if snap.saved_connections.is_empty() {
-            let msg = vexel_i18n::t("settings.network.no_saved");
+            let rh = 38.0 * s;
             text.draw_text(
                 canvas,
-                &msg,
-                (x + 14.0 * s) as i32,
-                (sy + 6.0 * s) as i32,
-                (w - 28.0 * s) as i32,
-                (22.0 * s) as i32,
+                &vexel_i18n::t("settings.network.no_saved"),
+                x as i32,
+                cy as i32,
+                w as i32,
+                rh as i32,
                 TextStyle {
                     font_family: ui_font,
-                    size: 12.0 * s,
+                    size: 11.8 * s,
                     color: c_muted,
                     align: TextAlign::Left,
                     ..Default::default()
                 },
             );
+            self.track_bottom(cy + rh);
         } else {
             for conn in snap.saved_connections.iter().take(16) {
+                let rh = 44.0 * s;
+                let by = cy + (rh - 26.0 * s) * 0.5;
                 let kind_short = match conn.kind.as_str() {
                     "802-11-wireless" => "Wi-Fi",
                     "802-3-ethernet" => "LAN",
                     other => other,
                 };
-                let lbl = format!("{}  ·  {}", conn.name, kind_short);
-                text.draw_text_ellipsized(
+
+                let del_hit = SettingsHit::NetDeleteConn(conn.uuid.clone());
+                self.draw_action_btn(
                     canvas,
-                    &lbl,
-                    (x + 16.0 * s) as i32,
-                    (sy + 4.0 * s) as i32,
-                    (w - 310.0 * s).max(100.0 * s) as i32,
-                    (26.0 * s) as i32,
-                    TextStyle {
-                        font_family: ui_font,
-                        size: 12.0 * s,
-                        bold: conn.active,
-                        color: if conn.active { c_ok } else { c_text },
-                        align: TextAlign::Left,
-                        ..Default::default()
-                    },
-                );
-                let auto_hit = SettingsHit::NetToggleAutoconnect(conn.uuid.clone(), !conn.autoconnect);
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 294.0 * s, sy + 4.0 * s, 74.0 * s, 26.0 * s, "Auto",
-                    conn.autoconnect, st.hovered == Some(&auto_hit), c_surface, c_border, c_accent,
-                    c_accent_txt, c_text_sec, ui_font, auto_hit,
-                );
-                let ip_hit = SettingsHit::NetEditConn(conn.uuid.clone(), conn.name.clone());
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 212.0 * s, sy + 4.0 * s, 68.0 * s, 26.0 * s, "IP / DNS",
-                    net.edit_uuid.as_deref() == Some(conn.uuid.as_str()),
-                    st.hovered == Some(&ip_hit), c_surface, c_border, c_accent, c_accent_txt,
-                    c_text_sec, mono_font, ip_hit,
+                    text,
+                    s,
+                    x + w - 28.0 * s,
+                    by,
+                    28.0 * s,
+                    26.0 * s,
+                    "×",
+                    ActionBtnStyle::Danger,
+                    st.hovered == Some(&del_hit),
+                    del_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    mono_font,
                 );
                 let tog_hit = SettingsHit::NetToggleConn(conn.uuid.clone(), conn.active);
                 let tog_lbl = if conn.active {
@@ -754,23 +926,112 @@ impl SettingsRenderer {
                 } else {
                     vexel_i18n::t("settings.network.connect")
                 };
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 136.0 * s, sy + 4.0 * s, 84.0 * s, 26.0 * s, &tog_lbl,
-                    conn.active, st.hovered == Some(&tog_hit), c_surface, c_border,
-                    if conn.active { c_ok } else { c_accent },
-                    if conn.active { Color::rgba(15, 18, 24, 255) } else { c_accent_txt },
-                    c_text, ui_font, tog_hit,
+                self.draw_action_btn(
+                    canvas,
+                    text,
+                    s,
+                    x + w - 122.0 * s,
+                    by,
+                    86.0 * s,
+                    26.0 * s,
+                    &tog_lbl,
+                    if conn.active {
+                        ActionBtnStyle::Success
+                    } else {
+                        ActionBtnStyle::Secondary
+                    },
+                    st.hovered == Some(&tog_hit),
+                    tog_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    ui_font,
                 );
-                let del_hit = SettingsHit::NetDeleteConn(conn.uuid.clone());
-                self.draw_pill_btn(
-                    canvas, text, s, x + w - 44.0 * s, sy + 4.0 * s, 28.0 * s, 26.0 * s, "×",
-                    false, st.hovered == Some(&del_hit), c_surface, c_border, c_err, c_accent_txt,
-                    c_err, mono_font, del_hit,
+                let ip_hit = SettingsHit::NetEditConn(conn.uuid.clone(), conn.name.clone());
+                self.draw_action_btn(
+                    canvas,
+                    text,
+                    s,
+                    x + w - 198.0 * s,
+                    by,
+                    68.0 * s,
+                    26.0 * s,
+                    "IP / DNS",
+                    if net.edit_uuid.as_deref() == Some(conn.uuid.as_str()) {
+                        ActionBtnStyle::Primary
+                    } else {
+                        ActionBtnStyle::Secondary
+                    },
+                    st.hovered == Some(&ip_hit),
+                    ip_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    mono_font,
                 );
-                sy += 38.0 * s;
+                let auto_hit =
+                    SettingsHit::NetToggleAutoconnect(conn.uuid.clone(), !conn.autoconnect);
+                self.draw_action_btn(
+                    canvas,
+                    text,
+                    s,
+                    x + w - 266.0 * s,
+                    by,
+                    60.0 * s,
+                    26.0 * s,
+                    if conn.autoconnect { "Auto ✓" } else { "Auto" },
+                    if conn.autoconnect {
+                        ActionBtnStyle::Secondary
+                    } else {
+                        ActionBtnStyle::Ghost
+                    },
+                    st.hovered == Some(&auto_hit),
+                    auto_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    ui_font,
+                );
+
+                self.draw_row_info(
+                    canvas,
+                    text,
+                    s,
+                    x,
+                    cy,
+                    (w - 280.0 * s).max(80.0 * s),
+                    rh,
+                    &format!("{}  ·  {}", conn.name, kind_short),
+                    None,
+                    ui_font,
+                    if conn.active { c_ok } else { c_text },
+                    c_muted,
+                );
+                cy += rh;
+                self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
         }
-        self.track_bottom(cy + c4_h);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -794,14 +1055,14 @@ impl SettingsRenderer {
         font: Option<&str>,
         hit: SettingsHit,
     ) {
-        canvas.fill_rounded_rect(x, y, w, h, 6.0 * s, bg);
+        canvas.fill_rounded_rect(x, y, w, h, 5.0 * s, bg);
         canvas.stroke_rounded_rect(
             x,
             y,
             w,
             h,
-            6.0 * s,
-            if focused { 1.5 } else { 1.0 },
+            5.0 * s,
+            if focused { 1.4 * s } else { 1.0 },
             if focused { accent } else { border },
         );
         text.draw_text_ellipsized(

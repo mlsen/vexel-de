@@ -967,6 +967,7 @@ pub enum TimeEvent {
 enum TimeCmd {
     Refresh { include_zones: bool },
     SetNtp(bool),
+    SetNtpServers(String),
     SetTimezone(String),
     SetManualTime(String),
 }
@@ -1013,6 +1014,7 @@ impl TimeWorker {
                             let _ = ev_tx.send(TimeEvent::Snapshot(snap, None));
                         }
                         TimeCmd::SetNtp(en) => handle_res(datetime::set_ntp(en)),
+                        TimeCmd::SetNtpServers(srvs) => handle_res(datetime::set_ntp_servers(&srvs)),
                         TimeCmd::SetTimezone(tz) => handle_res(datetime::set_timezone(&tz)),
                         TimeCmd::SetManualTime(dt) => handle_res(datetime::set_manual_time(&dt)),
                     }
@@ -1026,6 +1028,9 @@ impl TimeWorker {
     }
     pub fn set_ntp(&self, enabled: bool) {
         let _ = self.tx.send(TimeCmd::SetNtp(enabled));
+    }
+    pub fn set_ntp_servers(&self, servers: String) {
+        let _ = self.tx.send(TimeCmd::SetNtpServers(servers));
     }
     pub fn set_timezone(&self, tz: String) {
         let _ = self.tx.send(TimeCmd::SetTimezone(tz));

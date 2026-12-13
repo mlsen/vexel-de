@@ -14,6 +14,12 @@ pub struct DateTimeSnapshot {
     pub local_time_str: String,
     pub timedatectl_available: bool,
     pub timezones: Vec<String>,
+    /// Currently active NTP server reported by systemd-timesyncd (e.g. `ptbtime1.ptb.de`).
+    #[serde(default)]
+    pub ntp_server: String,
+    /// Configured custom NTP server list (space-separated, from drop-in or timesyncd).
+    #[serde(default)]
+    pub custom_ntp_servers: String,
 }
 
 pub const POPULAR_TIMEZONES: &[&str] = &[
@@ -74,6 +80,40 @@ fn current_local_time_str() -> String {
         .unwrap_or_default()
 }
 
+const TIMESYNCD_DROPIN_DIR: &str = "/etc/systemd/timesyncd.conf.d";
+const TIMESYNCD_DROPIN_PATH: &str = "/etc/systemd/timesyncd.conf.d/90-vexel-ntp.conf";
+
+pub fn parse_timesync_show(output: &str) -> (String, String) {
+    let mut server = String::new();
+    let mut sys_servers = String::new();
+    for line in output.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "ServerName" => server = v.to_string(),
+            "SystemNTPServers" => sys_servers = v.to_string(),
+            _ => {}
+        }
+    }
+    (server, sys_servers)
+}
+
+fn read_custom_ntp_dropin() -> Option<String> {
+    let content = fs::read_to_string(TIMESYNCD_DROPIN_PATH).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("NTP=") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn query_datetime_snapshot(include_zones: bool) -> DateTimeSnapshot {
     let mut snap = DateTimeSnapshot {
         local_time_str: current_local_time_str(),
@@ -89,6 +129,18 @@ pub fn query_datetime_snapshot(include_zones: bool) -> DateTimeSnapshot {
             snap.ntp_enabled = ntp;
             snap.ntp_synced = synced;
             snap.local_rtc = rtc;
+        }
+    }
+    if let Some(custom) = read_custom_ntp_dropin() {
+        snap.custom_ntp_servers = custom;
+    }
+    if let Some(out) = run_cmd_timeout("timedatectl", &["show-timesync"], Duration::from_millis(800)) {
+        if out.status.success() {
+            let (srv, sys_srvs) = parse_timesync_show(&String::from_utf8_lossy(&out.stdout));
+            snap.ntp_server = srv;
+            if snap.custom_ntp_servers.is_empty() && !sys_srvs.is_empty() {
+                snap.custom_ntp_servers = sys_srvs;
+            }
         }
     }
     if snap.timezone.is_empty() {
@@ -172,6 +224,54 @@ pub fn set_manual_time(datetime_str: &str) -> Result<String, String> {
     run_timedatectl_priv(&["set-time", &normalized], &format!("Time set to {normalized}"))
 }
 
+/// Validates and normalizes a whitespace- or comma-separated list of NTP server hostnames/IPs.
+pub fn normalize_ntp_servers(raw: &str) -> Result<String, String> {
+    let tokens: Vec<&str> = raw
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for tok in &tokens {
+        if tok.len() > 253
+            || !tok
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))
+        {
+            return Err(format!("Invalid NTP server: {tok}"));
+        }
+    }
+    Ok(tokens.join(" "))
+}
+
+/// Configures custom NTP server(s) via `/etc/systemd/timesyncd.conf.d/90-vexel-ntp.conf`
+/// and restarts `systemd-timesyncd`. Passing an empty string resets to system defaults.
+pub fn set_ntp_servers(raw: &str) -> Result<String, String> {
+    let normalized = normalize_ntp_servers(raw)?;
+    let (script, ok_msg) = if normalized.is_empty() {
+        (
+            format!("rm -f {TIMESYNCD_DROPIN_PATH} && systemctl restart systemd-timesyncd.service"),
+            "NTP server reset to system default".to_string(),
+        )
+    } else {
+        (
+            format!(
+                "mkdir -p {TIMESYNCD_DROPIN_DIR} && printf '[Time]\\nNTP=%s\\n' '{normalized}' > {TIMESYNCD_DROPIN_PATH} && systemctl restart systemd-timesyncd.service"
+            ),
+            format!("NTP server set to {normalized}"),
+        )
+    };
+    let direct = run_cmd_timeout("sh", &["-c", &script], Duration::from_secs(6));
+    if let Some(ref out) = direct {
+        if out.status.success() {
+            return Ok(ok_msg);
+        }
+    }
+    cmd_result_msg(
+        run_cmd_timeout("pkexec", &["sh", "-c", &script], Duration::from_secs(20)),
+        &ok_msg,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +297,19 @@ TimeUSec=Sun 2026-12-13 11:20:00 CET
     fn validates_manual_time_format() {
         assert!(set_manual_time("bad").is_err());
         assert!(set_manual_time("2026/12/13 10:00").is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_ntp_servers() {
+        let (srv, sys) =
+            parse_timesync_show("ServerName=ptbtime1.ptb.de\nSystemNTPServers=0.de.pool.ntp.org 1.de.pool.ntp.org\n");
+        assert_eq!(srv, "ptbtime1.ptb.de");
+        assert_eq!(sys, "0.de.pool.ntp.org 1.de.pool.ntp.org");
+        assert_eq!(
+            normalize_ntp_servers("ptbtime1.ptb.de, 1.pool.ntp.org").unwrap(),
+            "ptbtime1.ptb.de 1.pool.ntp.org"
+        );
+        assert_eq!(normalize_ntp_servers("   ").unwrap(), "");
+        assert!(normalize_ntp_servers("pool.ntp.org; rm -rf /").is_err());
     }
 }
