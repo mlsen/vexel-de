@@ -80,6 +80,10 @@ struct Cli {
     #[arg(long)]
     font_size: Option<f32>,
 
+    /// Terminal appearance profile to activate (e.g. Default, Compact, Presentation)
+    #[arg(long)]
+    profile: Option<String>,
+
     /// Working directory for the shell
     #[arg(long)]
     cwd: Option<String>,
@@ -278,6 +282,7 @@ struct TermApp {
     context_menu: Option<TermContextMenu>,
     pending_close: Option<CloseTarget>,
     settings_modal: SettingsModalState,
+    mono_fonts: Option<Vec<String>>,
     dragging_scrollbar: Option<(PaneId, f32)>,
 
     text_engine: TextEngine,
@@ -666,13 +671,67 @@ impl TermApp {
         self.dirty = true;
     }
 
+    fn ensure_mono_fonts(&mut self) {
+        if self.mono_fonts.is_some() {
+            return;
+        }
+        let mut found: Vec<String> = Vec::new();
+        if let Ok(out) = std::process::Command::new("fc-list")
+            .args([":spacing=100", "family"])
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                for line in raw.lines() {
+                    let first = line.split(',').next().unwrap_or("").trim();
+                    if !first.is_empty()
+                        && !found.iter().any(|f| f.eq_ignore_ascii_case(first))
+                    {
+                        found.push(first.to_string());
+                    }
+                }
+            }
+        }
+        // Prefer popular coding fonts first, then alphabetically, capped to keep modal crisp
+        let preferred = [
+            "JetBrains Mono",
+            "JetBrainsMono Nerd Font",
+            "Fira Code",
+            "Cascadia Code",
+            "Iosevka",
+            "Hack",
+            "Source Code Pro",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Noto Sans Mono",
+        ];
+        found.sort_by(|a, b| {
+            let pa = preferred
+                .iter()
+                .position(|p| p.eq_ignore_ascii_case(a))
+                .unwrap_or(usize::MAX);
+            let pb = preferred
+                .iter()
+                .position(|p| p.eq_ignore_ascii_case(b))
+                .unwrap_or(usize::MAX);
+            pa.cmp(&pb).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+        });
+        found.truncate(8);
+        self.mono_fonts = Some(found);
+    }
+
     fn build_settings_rows(
         app_cfg: &TermAppConfig,
         term_cfg: &TerminalConfig,
         font_pt: f32,
+        mono_fonts: &[String],
     ) -> Vec<SettingRow> {
         let cur_theme = term_cfg
             .theme
+            .clone()
+            .unwrap_or_else(|| "system".to_string());
+        let cur_font = term_cfg
+            .font_family
             .clone()
             .unwrap_or_else(|| "system".to_string());
         let eff_pt = font_pt;
@@ -680,30 +739,44 @@ impl TermApp {
         let eff_pad = term_cfg.padding;
         let eff_op = (term_cfg.opacity * 100.0).round() as i32;
 
+        let profile_opts: Vec<(String, String)> = app_cfg
+            .profiles
+            .iter()
+            .map(|p| (p.name.clone(), p.name.clone()))
+            .collect();
+        let mut profile_actions = vec![
+            ("new".into(), vexel_i18n::t("ux.term_set_profile_new")),
+            ("dup".into(), vexel_i18n::t("ux.term_set_profile_dup")),
+        ];
+        if app_cfg.can_delete_active_profile() {
+            profile_actions.push(("del".into(), vexel_i18n::t("ux.term_set_profile_del")));
+        }
+
+        let mut font_opts = vec![("system".into(), vexel_i18n::t("ux.app_set_follow_system"))];
+        for f in mono_fonts {
+            font_opts.push((f.clone(), f.clone()));
+        }
+        if cur_font != "system" && !font_opts.iter().any(|(v, _)| v == &cur_font) {
+            font_opts.push((cur_font.clone(), cur_font.clone()));
+        }
+
         vec![
             SettingRow::Section {
-                title: vexel_i18n::t("ux.app_set_sec_shortcuts"),
+                title: vexel_i18n::t("ux.term_set_sec_profiles"),
             },
             SettingRow::Choice {
-                id: 1,
-                label: vexel_i18n::t("ux.term_set_pane_focus"),
-                desc: Some(vexel_i18n::t("ux.term_set_pane_focus_desc")),
-                options: vec![
-                    ("both".into(), vexel_i18n::t("ux.term_set_focus_both")),
-                    ("alt-arrows".into(), vexel_i18n::t("ux.term_set_focus_alt")),
-                    ("ctrl-shift-arrows".into(), vexel_i18n::t("ux.term_set_focus_ctrl_shift")),
-                ],
-                selected: app_cfg.pane_focus_keys.as_kdl_str().to_string(),
+                id: 20,
+                label: vexel_i18n::t("ux.term_set_profile_active"),
+                desc: Some(vexel_i18n::t("ux.term_set_profile_desc")),
+                options: profile_opts,
+                selected: app_cfg.active_profile.clone(),
             },
             SettingRow::Choice {
-                id: 2,
-                label: vexel_i18n::t("ux.term_set_pane_resize"),
+                id: 21,
+                label: vexel_i18n::t("ux.term_set_profile_actions"),
                 desc: None,
-                options: vec![
-                    ("ctrl-alt-arrows".into(), vexel_i18n::t("ux.term_set_resize_ctrl_alt")),
-                    ("alt-shift-arrows".into(), vexel_i18n::t("ux.term_set_resize_alt_shift")),
-                ],
-                selected: app_cfg.pane_resize_keys.as_kdl_str().to_string(),
+                options: profile_actions,
+                selected: String::new(),
             },
             SettingRow::Section {
                 title: vexel_i18n::t("ux.app_set_sec_appearance"),
@@ -727,6 +800,13 @@ impl TermApp {
                     ("crisp-daylight".into(), "Daylight".into()),
                 ],
                 selected: cur_theme,
+            },
+            SettingRow::Choice {
+                id: 22,
+                label: vexel_i18n::t("ux.term_set_font"),
+                desc: None,
+                options: font_opts,
+                selected: cur_font,
             },
             SettingRow::Stepper {
                 id: 4,
@@ -778,6 +858,30 @@ impl TermApp {
                 value: term_cfg.bold_is_bright,
             },
             SettingRow::Section {
+                title: vexel_i18n::t("ux.app_set_sec_shortcuts"),
+            },
+            SettingRow::Choice {
+                id: 1,
+                label: vexel_i18n::t("ux.term_set_pane_focus"),
+                desc: Some(vexel_i18n::t("ux.term_set_pane_focus_desc")),
+                options: vec![
+                    ("both".into(), vexel_i18n::t("ux.term_set_focus_both")),
+                    ("alt-arrows".into(), vexel_i18n::t("ux.term_set_focus_alt")),
+                    ("ctrl-shift-arrows".into(), vexel_i18n::t("ux.term_set_focus_ctrl_shift")),
+                ],
+                selected: app_cfg.pane_focus_keys.as_kdl_str().to_string(),
+            },
+            SettingRow::Choice {
+                id: 2,
+                label: vexel_i18n::t("ux.term_set_pane_resize"),
+                desc: None,
+                options: vec![
+                    ("ctrl-alt-arrows".into(), vexel_i18n::t("ux.term_set_resize_ctrl_alt")),
+                    ("alt-shift-arrows".into(), vexel_i18n::t("ux.term_set_resize_alt_shift")),
+                ],
+                selected: app_cfg.pane_resize_keys.as_kdl_str().to_string(),
+            },
+            SettingRow::Section {
                 title: vexel_i18n::t("ux.app_set_sec_behavior"),
             },
             SettingRow::Choice {
@@ -809,8 +913,38 @@ impl TermApp {
                 self.dirty = true;
             }
             SettingsModalHit::Reset => {
-                self.app_cfg = TermAppConfig::default();
+                self.app_cfg.reset_active_profile();
                 self.font_pt_manual = false;
+                self.apply_effective_term_cfg(true);
+            }
+            SettingsModalHit::Choice(20, name) => {
+                if self.app_cfg.select_profile(&name) {
+                    self.font_pt_manual = false;
+                    self.apply_effective_term_cfg(true);
+                }
+            }
+            SettingsModalHit::Choice(21, act) => {
+                match act.as_str() {
+                    "new" => {
+                        self.app_cfg.create_profile(false);
+                        self.font_pt_manual = false;
+                        self.apply_effective_term_cfg(true);
+                    }
+                    "dup" => {
+                        self.app_cfg.create_profile(true);
+                        self.font_pt_manual = false;
+                        self.apply_effective_term_cfg(true);
+                    }
+                    "del" if self.app_cfg.delete_active_profile() => {
+                        self.font_pt_manual = false;
+                        self.apply_effective_term_cfg(true);
+                    }
+                    _ => {}
+                }
+            }
+            SettingsModalHit::Choice(22, val) => {
+                self.app_cfg.font_family = if val == "system" { None } else { Some(val) };
+                self.app_cfg.sync_to_active_profile();
                 self.apply_effective_term_cfg(true);
             }
             SettingsModalHit::Choice(1, val) => {
@@ -823,36 +957,43 @@ impl TermApp {
             }
             SettingsModalHit::Choice(3, val) => {
                 self.app_cfg.theme = if val == "system" { None } else { Some(val) };
+                self.app_cfg.sync_to_active_profile();
                 self.apply_effective_term_cfg(true);
             }
             SettingsModalHit::Step(4, dir) => {
                 let next = (self.font_pt + (dir as f32) * 0.5).clamp(8.0, 24.0);
                 self.app_cfg.font_size = Some((next * 2.0).round() / 2.0);
+                self.app_cfg.sync_to_active_profile();
                 self.font_pt_manual = false;
                 self.apply_effective_term_cfg(true);
             }
             SettingsModalHit::Step(5, dir) => {
                 let next = (self.term_cfg.line_height + (dir as f32) * 0.05).clamp(0.85, 1.60);
                 self.app_cfg.line_height = Some((next * 20.0).round() / 20.0);
+                self.app_cfg.sync_to_active_profile();
                 self.apply_effective_term_cfg(true);
             }
             SettingsModalHit::Step(6, dir) => {
                 let next = (self.term_cfg.padding + dir * 2).clamp(0, 32);
                 self.app_cfg.padding = Some(next);
+                self.app_cfg.sync_to_active_profile();
                 self.apply_effective_term_cfg(true);
             }
             SettingsModalHit::Choice(7, val) => {
                 self.app_cfg.cursor_style = Some(CursorStyle::from_kdl_str(&val));
+                self.app_cfg.sync_to_active_profile();
                 self.apply_effective_term_cfg(true);
             }
             SettingsModalHit::Step(8, dir) => {
                 let cur_pct = (self.term_cfg.opacity * 100.0).round() as i32;
                 let next_pct = (cur_pct + dir * 5).clamp(50, 100);
                 self.app_cfg.opacity = Some(next_pct as f32 / 100.0);
+                self.app_cfg.sync_to_active_profile();
                 self.apply_effective_term_cfg(true);
             }
             SettingsModalHit::Toggle(9) => {
                 self.app_cfg.bold_is_bright = Some(!self.term_cfg.bold_is_bright);
+                self.app_cfg.sync_to_active_profile();
                 self.apply_effective_term_cfg(true);
             }
             SettingsModalHit::Choice(10, val) => {
@@ -1137,6 +1278,9 @@ impl TermApp {
             wl_shm::Format::Xrgb8888
         };
 
+        if self.settings_modal.open {
+            self.ensure_mono_fonts();
+        }
         let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
             phys_w as i32,
             phys_h as i32,
@@ -1179,7 +1323,8 @@ impl TermApp {
         }
 
         let modal_rows = if self.settings_modal.open {
-            Self::build_settings_rows(&self.app_cfg, &self.term_cfg, self.font_pt)
+            let fonts = self.mono_fonts.as_deref().unwrap_or(&[]);
+            Self::build_settings_rows(&self.app_cfg, &self.term_cfg, self.font_pt, fonts)
         } else {
             Vec::new()
         };
@@ -1214,6 +1359,7 @@ impl TermApp {
                     self.context_menu,
                     self.pending_close.is_some(),
                     self.font_pt,
+                    &self.app_cfg.active_profile,
                     self.focused,
                     buf_scale as f32,
                 );
@@ -2537,7 +2683,10 @@ fn main() {
 
     let mut theme = load_initial_theme();
     let (base_term_cfg, fonts_cfg, config_mtime) = load_initial_user_config();
-    let (app_cfg, app_cfg_mtime) = TermAppConfig::load();
+    let (mut app_cfg, app_cfg_mtime) = TermAppConfig::load();
+    if let Some(ref prof_name) = cli.profile {
+        app_cfg.select_profile(prof_name);
+    }
     let term_cfg = app_cfg.resolve_terminal_config(&base_term_cfg);
     apply_fonts_override(&mut theme, &fonts_cfg);
     let palette = TerminalPalette::from_preset_or_theme(
@@ -2602,6 +2751,7 @@ fn main() {
         context_menu: None,
         pending_close: None,
         settings_modal: SettingsModalState::new(),
+        mono_fonts: None,
         dragging_scrollbar: None,
         text_engine: TextEngine::new(),
         renderer: TermRenderer::new(),

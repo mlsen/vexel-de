@@ -9,7 +9,7 @@ pub mod theme_sync;
 pub use apps::{
     app_config_dir, app_config_display_path, app_config_path, file_mtime, ClipAppConfig,
     EditAppConfig, FilesAppConfig, PaneFocusKeys, PaneResizeKeys, ShotAppConfig, TermAppConfig,
-    ViewAppConfig,
+    TermProfile, ViewAppConfig,
 };
 pub use config::{
     BindAction, ColorSchemePreference, ConfigError, CursorStyle, FontConfig, InputConfig, Keybind,

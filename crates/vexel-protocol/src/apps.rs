@@ -146,8 +146,70 @@ impl PaneResizeKeys {
     }
 }
 
+/// A named appearance profile for `vexel-term` (persisted in `~/.config/vexel/apps/term.kdl`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TermProfile {
+    pub name: String,
+    pub theme: Option<String>,
+    pub font_family: Option<String>,
+    pub font_size: Option<f32>,
+    pub line_height: Option<f32>,
+    pub padding: Option<i32>,
+    pub cursor_style: Option<CursorStyle>,
+    pub opacity: Option<f32>,
+    pub bold_is_bright: Option<bool>,
+}
+
+impl TermProfile {
+    pub fn empty(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            theme: None,
+            font_family: None,
+            font_size: None,
+            line_height: None,
+            padding: None,
+            cursor_style: None,
+            opacity: None,
+            bold_is_bright: None,
+        }
+    }
+
+    pub fn builtin_presets() -> Vec<Self> {
+        vec![
+            Self::empty("Default"),
+            Self {
+                name: "Compact".into(),
+                theme: None,
+                font_family: None,
+                font_size: Some(11.0),
+                line_height: Some(1.05),
+                padding: Some(4),
+                cursor_style: None,
+                opacity: None,
+                bold_is_bright: None,
+            },
+            Self {
+                name: "Presentation".into(),
+                theme: None,
+                font_family: None,
+                font_size: Some(16.0),
+                line_height: Some(1.25),
+                padding: Some(16),
+                cursor_style: Some(CursorStyle::Block),
+                opacity: Some(1.0),
+                bold_is_bright: Some(true),
+            },
+        ]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TermAppConfig {
+    /// Name of the active profile in `profiles` (defaults to `"Default"`).
+    pub active_profile: String,
+    /// Named terminal appearance profiles (`Default`, `Compact`, `Presentation`, or custom).
+    pub profiles: Vec<TermProfile>,
     /// Optional color preset override (`None` = inherit `vexel.kdl` / active system theme).
     pub theme: Option<String>,
     /// Optional font family override (`None` = inherit `vexel.kdl` / global mono font).
@@ -177,6 +239,8 @@ pub struct TermAppConfig {
 impl Default for TermAppConfig {
     fn default() -> Self {
         Self {
+            active_profile: "Default".into(),
+            profiles: TermProfile::builtin_presets(),
             theme: None,
             font_family: None,
             font_size: None,
@@ -272,35 +336,101 @@ impl TermAppConfig {
         if let Some(s) = read_str(&doc, "pane-resize-keys") {
             cfg.pane_resize_keys = PaneResizeKeys::from_kdl_str(s);
         }
+        if let Some(ap) = read_str(&doc, "active-profile") {
+            let trimmed = ap.trim();
+            if !trimmed.is_empty() {
+                cfg.active_profile = trimmed.to_string();
+            }
+        }
+
+        // Parse named `profile "<name>" { ... }` blocks if present.
+        let mut parsed_profiles = Vec::new();
+        for node in doc.nodes() {
+            if node.name().value() != "profile" {
+                continue;
+            }
+            let Some(name) = node
+                .entries()
+                .first()
+                .and_then(|e| e.value().as_string())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let mut p = TermProfile::empty(name);
+            if let Some(children) = node.children() {
+                if let Some(v) = read_str(children, "theme") {
+                    let t = v.trim();
+                    p.theme = if t.is_empty() || t.eq_ignore_ascii_case("system") {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
+                }
+                if let Some(v) = read_str(children, "font") {
+                    let t = v.trim();
+                    p.font_family = if t.is_empty() || t.eq_ignore_ascii_case("system") {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
+                }
+                if let Some(sz) = read_f32(children, "font-size") {
+                    p.font_size = Some(sz.clamp(8.0, 24.0));
+                }
+                if let Some(lh) = read_f32(children, "line-height") {
+                    p.line_height = Some(lh.clamp(0.85, 1.60));
+                }
+                if let Some(pad) = read_i64(children, "padding") {
+                    p.padding = Some((pad as i32).clamp(0, 32));
+                }
+                if let Some(cs) = read_str(children, "cursor-style") {
+                    let t = cs.trim();
+                    if !t.is_empty() && !t.eq_ignore_ascii_case("system") {
+                        p.cursor_style = Some(CursorStyle::from_kdl_str(t));
+                    }
+                }
+                if let Some(op) = read_f32(children, "opacity") {
+                    p.opacity = Some(op.clamp(0.50, 1.00));
+                }
+                if let Some(b) = read_bool(children, "bold-is-bright") {
+                    p.bold_is_bright = Some(b);
+                }
+            }
+            if !parsed_profiles
+                .iter()
+                .any(|x: &TermProfile| x.name.eq_ignore_ascii_case(&p.name))
+            {
+                parsed_profiles.push(p);
+            }
+        }
+
+        if !parsed_profiles.is_empty() {
+            cfg.profiles = parsed_profiles;
+            if let Some(found) = cfg
+                .profiles
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&cfg.active_profile))
+            {
+                cfg.active_profile = found.name.clone();
+            } else {
+                cfg.active_profile = cfg.profiles[0].name.clone();
+            }
+            cfg.sync_from_active_profile();
+        } else {
+            // Backwards-compatible migration from legacy flat `term.kdl`: seed Default profile.
+            cfg.sync_to_active_profile();
+        }
         Ok(cfg)
     }
 
     pub fn to_kdl_string(&self) -> String {
-        let mut out = String::from("// VEXEL Terminal — App-Einstellungen (~/.config/vexel/apps/term.kdl)\n\n");
-        if let Some(ref theme) = self.theme {
-            out.push_str(&format!("theme \"{}\"\n", kdl_escape(theme)));
-        }
-        if let Some(ref font) = self.font_family {
-            out.push_str(&format!("font \"{}\"\n", kdl_escape(font)));
-        }
-        if let Some(sz) = self.font_size {
-            out.push_str(&format!("font-size {:.1}\n", sz.clamp(8.0, 24.0)));
-        }
-        if let Some(lh) = self.line_height {
-            out.push_str(&format!("line-height {:.2}\n", lh.clamp(0.85, 1.60)));
-        }
-        if let Some(p) = self.padding {
-            out.push_str(&format!("padding {}\n", p.clamp(0, 32)));
-        }
-        if let Some(cs) = self.cursor_style {
-            out.push_str(&format!("cursor-style \"{}\"\n", cs.as_str()));
-        }
-        if let Some(op) = self.opacity {
-            out.push_str(&format!("opacity {:.2}\n", op.clamp(0.50, 1.00)));
-        }
-        if let Some(b) = self.bold_is_bright {
-            out.push_str(&format!("bold-is-bright {}\n", if b { "true" } else { "false" }));
-        }
+        let mut out = String::from("// VEXEL Terminal — App-Einstellungen & Profile (~/.config/vexel/apps/term.kdl)\n\n");
+        out.push_str(&format!(
+            "active-profile \"{}\"\n",
+            kdl_escape(&self.active_profile)
+        ));
         out.push_str(&format!(
             "scrollback-lines {}\n",
             self.scrollback_lines.clamp(500, 50_000)
@@ -317,7 +447,169 @@ impl TermAppConfig {
             "pane-resize-keys \"{}\"\n",
             self.pane_resize_keys.as_kdl_str()
         ));
+
+        for prof in &self.profiles {
+            out.push_str(&format!("\nprofile \"{}\" {{\n", kdl_escape(&prof.name)));
+            if let Some(ref theme) = prof.theme {
+                out.push_str(&format!("    theme \"{}\"\n", kdl_escape(theme)));
+            }
+            if let Some(ref font) = prof.font_family {
+                out.push_str(&format!("    font \"{}\"\n", kdl_escape(font)));
+            }
+            if let Some(sz) = prof.font_size {
+                out.push_str(&format!("    font-size {:.1}\n", sz.clamp(8.0, 24.0)));
+            }
+            if let Some(lh) = prof.line_height {
+                out.push_str(&format!("    line-height {:.2}\n", lh.clamp(0.85, 1.60)));
+            }
+            if let Some(p) = prof.padding {
+                out.push_str(&format!("    padding {}\n", p.clamp(0, 32)));
+            }
+            if let Some(cs) = prof.cursor_style {
+                out.push_str(&format!("    cursor-style \"{}\"\n", cs.as_str()));
+            }
+            if let Some(op) = prof.opacity {
+                out.push_str(&format!("    opacity {:.2}\n", op.clamp(0.50, 1.00)));
+            }
+            if let Some(b) = prof.bold_is_bright {
+                out.push_str(&format!(
+                    "    bold-is-bright {}\n",
+                    if b { "true" } else { "false" }
+                ));
+            }
+            out.push_str("}\n");
+        }
         out
+    }
+
+    pub fn active_profile(&self) -> Option<&TermProfile> {
+        self.profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&self.active_profile))
+            .or_else(|| self.profiles.first())
+    }
+
+    pub fn sync_from_active_profile(&mut self) {
+        if let Some(p) = self.active_profile().cloned() {
+            self.active_profile = p.name;
+            self.theme = p.theme;
+            self.font_family = p.font_family;
+            self.font_size = p.font_size;
+            self.line_height = p.line_height;
+            self.padding = p.padding;
+            self.cursor_style = p.cursor_style;
+            self.opacity = p.opacity;
+            self.bold_is_bright = p.bold_is_bright;
+        }
+    }
+
+    pub fn sync_to_active_profile(&mut self) {
+        if self.profiles.is_empty() {
+            self.profiles = TermProfile::builtin_presets();
+        }
+        let idx = self
+            .profiles
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(&self.active_profile))
+            .unwrap_or(0);
+        self.active_profile = self.profiles[idx].name.clone();
+        let p = &mut self.profiles[idx];
+        p.theme = self.theme.clone();
+        p.font_family = self.font_family.clone();
+        p.font_size = self.font_size;
+        p.line_height = self.line_height;
+        p.padding = self.padding;
+        p.cursor_style = self.cursor_style;
+        p.opacity = self.opacity;
+        p.bold_is_bright = self.bold_is_bright;
+    }
+
+    pub fn select_profile(&mut self, name: &str) -> bool {
+        if let Some(found) = self
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+            .cloned()
+        {
+            self.active_profile = found.name;
+            self.sync_from_active_profile();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn create_profile(&mut self, clone_active: bool) -> String {
+        self.sync_to_active_profile();
+        let mut n = 1usize;
+        let name = loop {
+            let candidate = format!("Profile {n}");
+            if !self
+                .profiles
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            n += 1;
+        };
+        let mut prof = if clone_active {
+            self.active_profile()
+                .cloned()
+                .unwrap_or_else(|| TermProfile::empty(&name))
+        } else {
+            TermProfile::empty(&name)
+        };
+        prof.name = name.clone();
+        self.profiles.push(prof);
+        self.active_profile = name.clone();
+        self.sync_from_active_profile();
+        name
+    }
+
+    pub fn can_delete_active_profile(&self) -> bool {
+        self.profiles.len() > 1 && !self.active_profile.eq_ignore_ascii_case("Default")
+    }
+
+    pub fn delete_active_profile(&mut self) -> bool {
+        if !self.can_delete_active_profile() {
+            return false;
+        }
+        let Some(pos) = self
+            .profiles
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(&self.active_profile))
+        else {
+            return false;
+        };
+        self.profiles.remove(pos);
+        if let Some(def) = self
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case("Default"))
+        {
+            self.active_profile = def.name.clone();
+        } else if let Some(first) = self.profiles.first() {
+            self.active_profile = first.name.clone();
+        }
+        self.sync_from_active_profile();
+        true
+    }
+
+    pub fn reset_active_profile(&mut self) {
+        let presets = TermProfile::builtin_presets();
+        let replacement = presets
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&self.active_profile))
+            .unwrap_or_else(|| TermProfile::empty(&self.active_profile));
+        if let Some(cur) = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&self.active_profile))
+        {
+            *cur = replacement;
+        }
+        self.sync_from_active_profile();
     }
 
     pub fn save(&self) -> Result<Option<SystemTime>, ConfigError> {
@@ -761,7 +1053,7 @@ mod tests {
 
     #[test]
     fn term_app_config_roundtrip_and_merge() {
-        let cfg = TermAppConfig {
+        let mut cfg = TermAppConfig {
             theme: Some("tokyo-night".into()),
             font_family: Some("JetBrains Mono".into()),
             font_size: Some(14.0),
@@ -774,7 +1066,9 @@ mod tests {
             confirm_close_busy: false,
             pane_focus_keys: PaneFocusKeys::AltArrows,
             pane_resize_keys: PaneResizeKeys::AltShiftArrows,
+            ..Default::default()
         };
+        cfg.sync_to_active_profile();
         let kdl = cfg.to_kdl_string();
         let parsed = TermAppConfig::from_kdl_str(&kdl).expect("term.kdl roundtrip");
         assert_eq!(parsed, cfg);
@@ -785,6 +1079,42 @@ mod tests {
         assert_eq!(merged.font_size, 14.0);
         assert_eq!(merged.cursor_style, CursorStyle::Beam);
         assert!(!merged.bold_is_bright);
+    }
+
+    #[test]
+    fn term_profiles_switch_create_delete_and_legacy_migration() {
+        // Legacy flat KDL without profile blocks migrates into Default profile
+        let legacy = r#"
+theme "nord"
+font-size 13.5
+scrollback-lines 8000
+"#;
+        let mut cfg = TermAppConfig::from_kdl_str(legacy).expect("legacy parse");
+        assert_eq!(cfg.active_profile, "Default");
+        assert_eq!(cfg.theme.as_deref(), Some("nord"));
+        assert_eq!(cfg.font_size, Some(13.5));
+        assert!(cfg.profiles.len() >= 3);
+
+        // Switching to Presentation profile updates resolved terminal config
+        assert!(cfg.select_profile("presentation"));
+        assert_eq!(cfg.active_profile, "Presentation");
+        assert_eq!(cfg.font_size, Some(16.0));
+        assert_eq!(cfg.cursor_style, Some(CursorStyle::Block));
+
+        // Create & delete custom profile
+        let created = cfg.create_profile(true);
+        assert_eq!(created, "Profile 1");
+        assert!(cfg.can_delete_active_profile());
+        cfg.theme = Some("dracula".into());
+        cfg.sync_to_active_profile();
+
+        let reparsed = TermAppConfig::from_kdl_str(&cfg.to_kdl_string()).expect("roundtrip");
+        assert_eq!(reparsed.active_profile, "Profile 1");
+        assert_eq!(reparsed.theme.as_deref(), Some("dracula"));
+
+        assert!(cfg.delete_active_profile());
+        assert_eq!(cfg.active_profile, "Default");
+        assert!(!cfg.can_delete_active_profile());
     }
 
     #[test]

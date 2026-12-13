@@ -39,7 +39,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::{
     BindAction, FontConfig, Keybind, Modifiers as VexelMods, OutputInfo, SnapZone, SystemStats,
-    TerminalConfig, Theme, VexelConfig, WindowRule,
+    Theme, VexelConfig, WindowRule,
 };
 use vexel_ui::{
     query_wm_locale, Canvas, InputKey, KeyRepeater, ScrollbarHit, TextEngine, TextInput,
@@ -136,13 +136,12 @@ struct SettingsApp {
     tools_state: ToolsPageState,
     tools_worker: ToolsWorker,
 
-    // Discovered installed fonts & pagination (loaded lazily on Fonts/Terminal pages)
+    // Discovered installed fonts & pagination (loaded lazily on Fonts page)
     fonts_loaded: bool,
     ui_fonts: Vec<String>,
     mono_fonts: Vec<String>,
     ui_font_page: usize,
     mono_font_page: usize,
-    term_font_page: usize,
 
     // Keybinds editor state
     kb_scroll: usize,
@@ -291,7 +290,7 @@ impl SettingsApp {
         self.net_state.focused_field = None;
         self.time_state.focused_field = None;
         self.tools_state.autostart_focused = false;
-        if matches!(p, SettingsPage::Fonts | SettingsPage::Terminal) {
+        if p == SettingsPage::Fonts {
             self.ensure_fonts_loaded();
         } else if p == SettingsPage::Displays {
             self.refresh_wm_state();
@@ -482,54 +481,6 @@ impl SettingsApp {
             }
             SettingsHit::ResetFonts => {
                 self.config.fonts = FontConfig::default();
-                self.save_and_apply();
-            }
-            SettingsHit::SetTermTheme(preset) => {
-                self.config.terminal.theme = preset;
-                self.save_and_apply();
-            }
-            SettingsHit::SetTermFont(font) => {
-                self.config.terminal.font_family = font;
-                self.save_and_apply();
-            }
-            SettingsHit::PageTermFonts(delta) => {
-                let pages = self.mono_fonts.len().div_ceil(7).max(1);
-                let cur = self.term_font_page as i32;
-                self.term_font_page = (cur + delta).rem_euclid(pages as i32) as usize;
-                self.mark_dirty();
-            }
-            SettingsHit::SetTermFontSize(tenths) => {
-                self.config.terminal.font_size = (tenths as f32 / 10.0).clamp(8.0, 24.0);
-                self.save_and_apply();
-            }
-            SettingsHit::StepTermFontSize(delta_tenths) => {
-                let cur = (self.config.terminal.font_size * 10.0).round() as i32;
-                self.config.terminal.font_size =
-                    ((cur + delta_tenths).clamp(80, 240) as f32) / 10.0;
-                self.save_and_apply();
-            }
-            SettingsHit::SetTermLineHeight(hundredths) => {
-                self.config.terminal.line_height = (hundredths as f32 / 100.0).clamp(0.85, 1.60);
-                self.save_and_apply();
-            }
-            SettingsHit::SetTermCursorStyle(style) => {
-                self.config.terminal.cursor_style = style;
-                self.save_and_apply();
-            }
-            SettingsHit::SetTermPadding(pad) => {
-                self.config.terminal.padding = pad.clamp(0, 32);
-                self.save_and_apply();
-            }
-            SettingsHit::SetTermOpacity(pct) => {
-                self.config.terminal.opacity = (pct as f32 / 100.0).clamp(0.50, 1.00);
-                self.save_and_apply();
-            }
-            SettingsHit::ToggleTermBoldBright => {
-                self.config.terminal.bold_is_bright = !self.config.terminal.bold_is_bright;
-                self.save_and_apply();
-            }
-            SettingsHit::ResetTerminal => {
-                self.config.terminal = TerminalConfig::default();
                 self.save_and_apply();
             }
             SettingsHit::SelectOutput(idx) => {
@@ -1439,7 +1390,6 @@ impl SettingsApp {
             mono_fonts: &self.mono_fonts,
             ui_font_page: self.ui_font_page,
             mono_font_page: self.mono_font_page,
-            term_font_page: self.term_font_page,
             kb_scroll: self.kb_scroll,
             capturing_row: self.capturing_row,
             new_combo_label: &new_combo,
@@ -2009,12 +1959,12 @@ impl KeyboardHandler for SettingsApp {
         match sym {
             Keysym::_1 => self.select_page(SettingsPage::Appearance),
             Keysym::_2 => self.select_page(SettingsPage::Fonts),
-            Keysym::_3 => self.select_page(SettingsPage::Terminal),
-            Keysym::_4 => self.select_page(SettingsPage::Displays),
-            Keysym::_5 => self.select_page(SettingsPage::Input),
-            Keysym::_6 => self.select_page(SettingsPage::Desktop),
-            Keysym::_7 => self.select_page(SettingsPage::Keybinds),
-            Keysym::_8 => self.select_page(SettingsPage::Network),
+            Keysym::_3 => self.select_page(SettingsPage::Displays),
+            Keysym::_4 => self.select_page(SettingsPage::Input),
+            Keysym::_5 => self.select_page(SettingsPage::Desktop),
+            Keysym::_6 => self.select_page(SettingsPage::Keybinds),
+            Keysym::_7 => self.select_page(SettingsPage::Network),
+            Keysym::_8 => self.select_page(SettingsPage::Bluetooth),
             Keysym::_9 => self.select_page(SettingsPage::Audio),
             Keysym::_0 => self.select_page(SettingsPage::System),
             _ => {}
@@ -2364,7 +2314,7 @@ fn main() {
     }
 
     let text_engine = TextEngine::new();
-    let needs_fonts_now = matches!(initial_page, SettingsPage::Fonts | SettingsPage::Terminal);
+    let needs_fonts_now = initial_page == SettingsPage::Fonts;
     let (ui_fonts, mono_fonts) = if needs_fonts_now {
         text_engine.list_installed_fonts()
     } else {
@@ -2426,7 +2376,6 @@ fn main() {
         mono_fonts,
         ui_font_page: 0,
         mono_font_page: 0,
-        term_font_page: 0,
 
         kb_scroll: 0,
         capturing_row: None,

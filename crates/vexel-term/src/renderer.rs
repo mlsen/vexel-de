@@ -361,6 +361,7 @@ impl TermRenderer {
         context_menu: Option<TermContextMenu>,
         show_close_confirm: bool,
         font_pt: f32,
+        active_profile: &str,
         window_focused: bool,
         buf_scale: f32,
     ) {
@@ -451,10 +452,15 @@ impl TermRenderer {
         );
         self.tab_hits.push((gear_rect, TabBarHit::Settings));
 
-        let meta_txt = if grid.scroll_offset > 0 {
-            format!("↑ {}  ·  {}×{}  ·  {:.0}pt", grid.scroll_offset, grid.cols, grid.rows, font_pt)
+        let prof_prefix = if !active_profile.is_empty() && !active_profile.eq_ignore_ascii_case("Default") {
+            format!("{active_profile}  ·  ")
         } else {
-            format!("{}×{}  ·  {:.0}pt", grid.cols, grid.rows, font_pt)
+            String::new()
+        };
+        let meta_txt = if grid.scroll_offset > 0 {
+            format!("{prof_prefix}↑ {}  ·  {}×{}  ·  {:.0}pt", grid.scroll_offset, grid.cols, grid.rows, font_pt)
+        } else {
+            format!("{prof_prefix}{}×{}  ·  {:.0}pt", grid.cols, grid.rows, font_pt)
         };
         let meta_style = TextStyle {
             font_family: Some(&mono_font),
