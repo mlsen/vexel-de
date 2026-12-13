@@ -1,6 +1,13 @@
 {
   description = "VEXEL DE — Lightweight Windows-Style Wayland Desktop Environment in Rust";
 
+  nixConfig = {
+    extra-substituters = [ "https://vexel-os.cachix.org" ];
+    extra-trusted-public-keys = [
+      "vexel-os.cachix.org-1:Et6TY9vEobjXzOBvtvHmf5Xa8fxtjCssyjZy+Khfmts="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
   };
