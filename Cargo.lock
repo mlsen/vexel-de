@@ -2953,6 +2953,7 @@ name = "vexel-ctl"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "png 0.17.16",
  "serde_json",
  "vexel-i18n",
  "vexel-protocol",
@@ -3015,6 +3016,16 @@ dependencies = [
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
+]
+
+[[package]]
+name = "vexel-mcp"
+version = "0.1.0"
+dependencies = [
+ "png 0.17.16",
+ "serde",
+ "serde_json",
+ "vexel-protocol",
 ]
 
 [[package]]

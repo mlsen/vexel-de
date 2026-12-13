@@ -7,6 +7,7 @@ members = [
   "crates/vexel-wm",
   "crates/vexel-shell",
   "crates/vexel-ctl",
+  "crates/vexel-mcp",
   "crates/vexel-term",
   "crates/vexel-files",
   "crates/vexel-view",

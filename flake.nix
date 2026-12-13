@@ -100,7 +100,7 @@ Fast live UI & app reload inside a running VEXEL DE session (Bare-Metal or Live-
 Targets (default: shell):
   shell       Build vexel-shell and hot-swap taskbar/overlays without closing windows
   wm          Build vexel-wm (use --restart-wm to trigger Live-ISO supervisor restart)
-  files|term|edit|view|settings|taskmgr|store|shot|clip|lock|ctl
+  files|term|edit|view|settings|taskmgr|store|shot|clip|lock|ctl|mcp
               Build crate(s) and point running vexel-wm at target/<profile>
   all         Build the entire workspace and hot-swap vexel-shell
 
@@ -354,7 +354,7 @@ HELP
             EOF
 
             rpath="${pkgs.lib.makeLibraryPath runtimeLibs}"
-            for bin in vexel-wm vexel-shell vexel-ctl vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip vexel-edit vexel-store; do
+            for bin in vexel-wm vexel-shell vexel-ctl vexel-mcp vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip vexel-edit vexel-store; do
               patchelf --add-rpath "$rpath" "$out/bin/$bin"
               addDriverRunpath "$out/bin/$bin"
 
@@ -497,7 +497,17 @@ HELP
               export __EGL_VENDOR_LIBRARY_DIRS="''${__EGL_VENDOR_LIBRARY_DIRS:-${pkgs.mesa}/share/glvnd/egl_vendor.d}"
               export LD_LIBRARY_PATH="${pkgs.mesa}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             fi
-            exec ${self.nixosConfigurations.vexel-vm.config.system.build.vm}/bin/run-vexel-vm-vm "$@"
+            # Expose a QMP Unix socket + serial log for automated debugging (vexel-ctl vm / vexel-mcp)
+            VM_STATE_DIR="''${VEXEL_VM_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/vexel-de/vm}"
+            mkdir -p "$VM_STATE_DIR"
+            QMP_SOCK="''${VEXEL_VM_QMP_SOCKET:-$VM_STATE_DIR/qmp.sock}"
+            SERIAL_LOG="$VM_STATE_DIR/serial.log"
+            rm -f "$QMP_SOCK"
+            echo "Debug bridge: QMP=$QMP_SOCK  Serial=$SERIAL_LOG"
+            exec ${self.nixosConfigurations.vexel-vm.config.system.build.vm}/bin/run-vexel-vm-vm \
+              -qmp "unix:$QMP_SOCK,server=on,wait=off" \
+              -serial "file:$SERIAL_LOG" \
+              "$@"
           '';
         in
         {
