@@ -79,7 +79,7 @@ pub fn compute_squarified_treemap(
     }
 
     let total_area = (w as f64) * (h as f64);
-    let mut scaled: Vec<(usize, f64, usize)> = items
+    let scaled: Vec<(usize, f64, usize)> = items
         .into_iter()
         .map(|(id, sz, ci)| (id, (sz / total) * total_area, ci))
         .collect();
@@ -155,9 +155,6 @@ pub fn compute_squarified_treemap(
             ry += strip_h;
             rh = (rh - strip_h).max(0.0);
         }
-
-        // Prevent unused_mut lint while keeping clear ownership
-        let _ = &mut scaled;
     }
 
     out

@@ -108,7 +108,11 @@ impl DiskTree {
             return false;
         };
         let freed_bytes = self.nodes[node_id].size_bytes;
-        let freed_items = self.nodes[node_id].item_count.max(1);
+        let freed_items = if self.nodes[node_id].is_dir {
+            self.nodes[node_id].item_count.saturating_add(1)
+        } else {
+            self.nodes[node_id].item_count.max(1)
+        };
 
         if let Some(parent) = self.nodes.get_mut(parent_id) {
             parent.children.retain(|&c| c != node_id);
@@ -230,6 +234,7 @@ pub struct DiskWorker {
     cmd_tx: Sender<WorkerCmd>,
     evt_rx: Receiver<WorkerEvent>,
     cancel_flag: Arc<AtomicBool>,
+    scan_gen: Arc<AtomicU64>,
     wake_rx: Option<UnixStream>,
 }
 
@@ -250,6 +255,8 @@ impl DiskWorker {
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancel_flag.clone();
+        let scan_gen = Arc::new(AtomicU64::new(0));
+        let scan_gen_worker = scan_gen.clone();
 
         let (wake_rx, wake_tx) = match UnixStream::pair() {
             Ok((r, w)) => {
@@ -268,15 +275,68 @@ impl DiskWorker {
                     &wake_tx,
                     WorkerEvent::VolumesLoaded(list_mounted_volumes()),
                 );
+                let init_gen = scan_gen_worker.load(Ordering::Acquire);
                 let tree = scan_directory_tree(&initial_path, &cancel_worker, &evt_tx, &wake_tx);
-                send_evt(&evt_tx, &wake_tx, WorkerEvent::ScanFinished(tree));
+                if !cancel_worker.load(Ordering::Acquire)
+                    && scan_gen_worker.load(Ordering::Acquire) == init_gen
+                {
+                    send_evt(&evt_tx, &wake_tx, WorkerEvent::ScanFinished(tree));
+                }
 
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
-                        WorkerCmd::ScanPath(path) => {
-                            cancel_worker.store(false, Ordering::Relaxed);
+                        WorkerCmd::ScanPath(mut path) => {
+                            // Coalesce bursty ScanPath requests so we only scan the latest target.
+                            let mut deferred = Vec::new();
+                            while let Ok(next_cmd) = cmd_rx.try_recv() {
+                                match next_cmd {
+                                    WorkerCmd::ScanPath(newer) => path = newer,
+                                    other => deferred.push(other),
+                                }
+                            }
+                            let my_gen = scan_gen_worker.load(Ordering::Acquire);
+                            cancel_worker.store(false, Ordering::Release);
                             let tree = scan_directory_tree(&path, &cancel_worker, &evt_tx, &wake_tx);
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::ScanFinished(tree));
+                            if !cancel_worker.load(Ordering::Acquire)
+                                && scan_gen_worker.load(Ordering::Acquire) == my_gen
+                            {
+                                send_evt(&evt_tx, &wake_tx, WorkerEvent::ScanFinished(tree));
+                            }
+                            for other in deferred {
+                                match other {
+                                    WorkerCmd::RefreshVolumes => {
+                                        send_evt(
+                                            &evt_tx,
+                                            &wake_tx,
+                                            WorkerEvent::VolumesLoaded(list_mounted_volumes()),
+                                        );
+                                    }
+                                    WorkerCmd::ScanCleanup => {
+                                        let entries = scan_cleanup_targets();
+                                        send_evt(&evt_tx, &wake_tx, WorkerEvent::CleanupLoaded(entries));
+                                    }
+                                    WorkerCmd::RunCleanup(kind) => {
+                                        let res = execute_cleanup(kind);
+                                        let (ok, message) = match res {
+                                            Ok(msg) => (true, msg),
+                                            Err(err) => (false, err),
+                                        };
+                                        send_evt(
+                                            &evt_tx,
+                                            &wake_tx,
+                                            WorkerEvent::CleanupFinished { ok, message },
+                                        );
+                                        let entries = scan_cleanup_targets();
+                                        send_evt(&evt_tx, &wake_tx, WorkerEvent::CleanupLoaded(entries));
+                                        send_evt(
+                                            &evt_tx,
+                                            &wake_tx,
+                                            WorkerEvent::VolumesLoaded(list_mounted_volumes()),
+                                        );
+                                    }
+                                    WorkerCmd::ScanPath(_) => {}
+                                }
+                            }
                         }
                         WorkerCmd::RefreshVolumes => {
                             send_evt(
@@ -316,12 +376,14 @@ impl DiskWorker {
             cmd_tx,
             evt_rx,
             cancel_flag,
+            scan_gen,
             wake_rx,
         }
     }
 
     pub fn scan_path(&self, path: PathBuf) {
-        self.cancel_flag.store(true, Ordering::Relaxed);
+        self.scan_gen.fetch_add(1, Ordering::AcqRel);
+        self.cancel_flag.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCmd::ScanPath(path));
     }
 
@@ -591,8 +653,7 @@ fn scan_subtree_recursive(
             counters.errors.fetch_add(1, Ordering::Relaxed);
             continue;
         };
-        let child_path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&child_path) else {
+        let Ok(meta) = entry.metadata() else {
             counters.errors.fetch_add(1, Ordering::Relaxed);
             continue;
         };
@@ -604,6 +665,7 @@ fn scan_subtree_recursive(
             continue;
         }
         if ft.is_dir() {
+            let child_path = entry.path();
             let sub = scan_subtree_recursive(&child_path, root_dev, cancel, counters);
             total_bytes = total_bytes.saturating_add(sub.size_bytes);
             total_items = total_items.saturating_add(sub.item_count).saturating_add(1);
@@ -636,15 +698,16 @@ fn scan_subtree_recursive(
 
 fn flatten_temp_node(temp: TempNode, parent: Option<usize>, arena: &mut Vec<DiskNode>) -> usize {
     let id = arena.len();
+    let child_count = temp.children.len();
     arena.push(DiskNode {
         name: temp.name,
         is_dir: temp.is_dir,
         size_bytes: temp.size_bytes,
         item_count: temp.item_count,
         parent,
-        children: Vec::with_capacity(temp.children.len()),
+        children: Vec::new(),
     });
-    let mut child_ids = Vec::with_capacity(temp.children.len());
+    let mut child_ids = Vec::with_capacity(child_count);
     for child in temp.children {
         let cid = flatten_temp_node(child, Some(id), arena);
         child_ids.push(cid);
@@ -669,7 +732,7 @@ pub fn scan_directory_tree(
         .map(ToString::to_string)
         .unwrap_or_else(|| root_path.display().to_string());
 
-    let Ok(root_meta) = fs::symlink_metadata(root_path) else {
+    let Ok(root_meta) = fs::metadata(root_path) else {
         return DiskTree {
             root_path: root_path.to_path_buf(),
             nodes: vec![DiskNode {
@@ -786,7 +849,13 @@ pub fn scan_directory_tree(
     let total_bytes: u64 = all_children.iter().map(|c| c.size_bytes).sum();
     let total_items: u64 = all_children
         .iter()
-        .map(|c| c.item_count.saturating_add(1))
+        .map(|c| {
+            if c.is_dir {
+                c.item_count.saturating_add(1)
+            } else {
+                c.item_count
+            }
+        })
         .sum();
 
     let root_temp = TempNode {
@@ -825,13 +894,61 @@ pub fn is_protected_path(path: &Path) -> bool {
     false
 }
 
-/// Moves a file or directory to the user's Freedesktop Trash (`~/.local/share/Trash`).
+fn trash_percent_encode(path: &Path) -> String {
+    let mut out = String::new();
+    for &b in path.as_os_str().as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn format_trash_deletion_date() -> String {
+    let mut now: libc::time_t = 0;
+    unsafe { libc::time(&mut now) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&now, &mut tm).is_null() };
+    if ok {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    } else {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{ts}")
+    }
+}
+
+fn user_trash_root() -> Result<PathBuf, String> {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed).join("Trash"));
+        }
+    }
+    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+    Ok(PathBuf::from(home).join(".local/share/Trash"))
+}
+
+/// Moves a file or directory to the user's Freedesktop Trash (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`).
 pub fn move_to_trash(path: &Path) -> Result<(), String> {
     if is_protected_path(path) {
         return Err(vexel_i18n::t("disk.err.protected_path"));
     }
-    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    let trash_root = PathBuf::from(home).join(".local/share/Trash");
+    let trash_root = user_trash_root()?;
     let files_dir = trash_root.join("files");
     let info_dir = trash_root.join("info");
     fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
@@ -850,14 +967,10 @@ pub fn move_to_trash(path: &Path) -> Result<(), String> {
 
     let dst = files_dir.join(&candidate);
     let info_path = info_dir.join(format!("{candidate}.trashinfo"));
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let trashinfo = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        path.display(),
-        ts
+        trash_percent_encode(path),
+        format_trash_deletion_date()
     );
     fs::write(&info_path, trashinfo).map_err(|e| e.to_string())?;
 
@@ -923,7 +1036,7 @@ pub fn open_in_terminal(path: &Path) {
 }
 
 fn dir_size_fast(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Ok(meta) = fs::metadata(path) else {
         return 0;
     };
     let dev = meta.dev();
@@ -932,15 +1045,14 @@ fn dir_size_fast(path: &Path) -> u64 {
     while let Some(cur) = stack.pop() {
         let Ok(rd) = fs::read_dir(&cur) else { continue };
         for entry in rd.flatten() {
-            let p = entry.path();
-            let Ok(m) = fs::symlink_metadata(&p) else {
+            let Ok(m) = entry.metadata() else {
                 continue;
             };
             if m.dev() != dev || m.file_type().is_symlink() {
                 continue;
             }
             if m.file_type().is_dir() {
-                stack.push(p);
+                stack.push(entry.path());
             } else if m.file_type().is_file() {
                 let b = m.blocks().saturating_mul(512);
                 total = total.saturating_add(if b > 0 { b } else { m.len() });
@@ -1121,13 +1233,56 @@ fn clear_dir_contents(dir: &Path, skip_names: &[&str]) -> Result<(), String> {
             continue;
         }
         let p = entry.path();
-        if p.is_dir() {
+        // Use non-following file_type so symlinks to directories are unlinked safely
+        // instead of failing or traversing outside the target cache directory.
+        let is_real_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        if is_real_dir {
             let _ = fs::remove_dir_all(&p);
         } else {
             let _ = fs::remove_file(&p);
         }
     }
     Ok(())
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+fn run_privileged_command(program: &str, args: &[&str]) -> Result<std::process::ExitStatus, String> {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let mut cmd = if is_root {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    } else if let Some(pkexec) = [
+        Path::new("/run/wrappers/bin/pkexec"),
+        Path::new("/usr/bin/pkexec"),
+        Path::new("/bin/pkexec"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .map(Path::to_path_buf)
+    .or_else(|| find_in_path("pkexec"))
+    {
+        let mut c = Command::new(pkexec);
+        c.arg(program).args(args);
+        c
+    } else if let Some(run0) = find_in_path("run0") {
+        let mut c = Command::new(run0);
+        c.args(["--background=", "--", program]).args(args);
+        c
+    } else {
+        return Err("Neither pkexec nor run0 found".to_string());
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| e.to_string())
 }
 
 fn execute_cleanup(kind: CleanupKind) -> Result<String, String> {
@@ -1137,15 +1292,19 @@ fn execute_cleanup(kind: CleanupKind) -> Result<String, String> {
             let Some(h) = home else {
                 return Err("HOME not set".into());
             };
-            clear_dir_contents(&h.join(".local/share/Trash/files"), &[])?;
-            clear_dir_contents(&h.join(".local/share/Trash/info"), &[])?;
+            let trash_root = user_trash_root().unwrap_or_else(|_| h.join(".local/share/Trash"));
+            clear_dir_contents(&trash_root.join("files"), &[])?;
+            clear_dir_contents(&trash_root.join("info"), &[])?;
             Ok(vexel_i18n::t("disk.clean.done_ok"))
         }
         CleanupKind::UserCache => {
             let Some(h) = home else {
                 return Err("HOME not set".into());
             };
-            clear_dir_contents(&h.join(".cache"), &["vexel-de", "vexel-os", "fontconfig"])?;
+            clear_dir_contents(
+                &h.join(".cache"),
+                &["vexel-de", "vexel-os", "fontconfig", "vexel-fontconfig"],
+            )?;
             Ok(vexel_i18n::t("disk.clean.done_ok"))
         }
         CleanupKind::Thumbnails => {
@@ -1184,40 +1343,26 @@ fn execute_cleanup(kind: CleanupKind) -> Result<String, String> {
             Ok(vexel_i18n::t("disk.clean.done_ok"))
         }
         CleanupKind::NixStore => {
-            // Prefer `nh clean all` if available, else `pkexec nix-collect-garbage --delete-older-than 7d`
-            let status = if Command::new("which")
-                .arg("nh")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-            {
-                Command::new("pkexec")
-                    .args(["nh", "clean", "all", "--keep-since", "7d", "--keep", "5"])
-                    .stdin(Stdio::null())
-                    .status()
+            // Prefer `nh clean all` if available, else `nix-collect-garbage --delete-older-than 7d`
+            let status = if find_in_path("nh").is_some() {
+                run_privileged_command(
+                    "nh",
+                    &["clean", "all", "--keep-since", "7d", "--keep", "5"],
+                )
             } else {
-                Command::new("pkexec")
-                    .args(["nix-collect-garbage", "--delete-older-than", "7d"])
-                    .stdin(Stdio::null())
-                    .status()
+                run_privileged_command("nix-collect-garbage", &["--delete-older-than", "7d"])
             };
             match status {
                 Ok(s) if s.success() => Ok(vexel_i18n::t("disk.clean.done_ok")),
                 Ok(s) => Err(format!("exit code {}", s.code().unwrap_or(-1))),
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(e),
             }
         }
         CleanupKind::JournalLogs => {
-            let status = Command::new("pkexec")
-                .args(["journalctl", "--vacuum-time=7d"])
-                .stdin(Stdio::null())
-                .status();
-            match status {
+            match run_privileged_command("journalctl", &["--vacuum-time=7d"]) {
                 Ok(s) if s.success() => Ok(vexel_i18n::t("disk.clean.done_ok")),
                 Ok(s) => Err(format!("exit code {}", s.code().unwrap_or(-1))),
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(e),
             }
         }
     }
@@ -1273,5 +1418,45 @@ mod tests {
         assert!(is_protected_path(Path::new("/nix/store")));
         assert!(is_protected_path(Path::new("/etc")));
         assert!(!is_protected_path(Path::new("/tmp/some-junk-dir")));
+    }
+
+    #[test]
+    fn trash_encoding_and_symlink_safe_cleanup_work() {
+        assert_eq!(
+            trash_percent_encode(Path::new("/home/ml/My File #1%.txt")),
+            "/home/ml/My%20File%20%231%25.txt"
+        );
+        let date = format_trash_deletion_date();
+        assert_eq!(date.len(), 19, "expected YYYY-MM-DDThh:mm:ss, got {date}");
+        assert_eq!(&date[10..11], "T");
+
+        let base = std::env::temp_dir().join(format!("vexel-disk-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cache = base.join("cache");
+        let outside = base.join("outside");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"important").unwrap();
+        fs::write(cache.join("junk.bin"), b"1234").unwrap();
+        std::os::unix::fs::symlink(&outside, cache.join("link_to_outside")).unwrap();
+
+        clear_dir_contents(&cache, &[]).unwrap();
+        assert!(!cache.join("junk.bin").exists());
+        assert!(!cache.join("link_to_outside").exists());
+        assert!(
+            outside.join("keep.txt").exists(),
+            "symlink target must never be deleted by clear_dir_contents"
+        );
+
+        // Also verify item_count accuracy on scan + remove_node
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut tree = scan_directory_tree(&outside, &cancel, &tx, &None);
+        assert_eq!(tree.nodes[0].item_count, 1);
+        let child = tree.nodes[0].children[0];
+        assert!(tree.remove_node(child));
+        assert_eq!(tree.nodes[0].item_count, 0);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
