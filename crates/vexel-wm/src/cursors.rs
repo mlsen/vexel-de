@@ -86,10 +86,21 @@ struct CachedCursor {
     hotspot: Point<f64, Logical>,
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CURSOR_THEME_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Notifies all `CursorAtlas` instances that `XCURSOR_THEME` has changed so they avoid
+/// locking/allocating `env::var("XCURSOR_THEME")` on every single rendered frame.
+pub fn notify_cursor_theme_changed() {
+    CURSOR_THEME_GEN.fetch_add(1, Ordering::Release);
+}
+
 #[derive(Default)]
 pub struct CursorAtlas {
     cache: HashMap<(CursorShape, i32), CachedCursor>,
     loaded_theme: String,
+    theme_gen: u64,
 }
 
 impl CursorAtlas {
@@ -97,6 +108,7 @@ impl CursorAtlas {
         let mut atlas = Self {
             cache: HashMap::new(),
             loaded_theme: env::var("XCURSOR_THEME").unwrap_or_default(),
+            theme_gen: CURSOR_THEME_GEN.load(Ordering::Acquire),
         };
         // Pre-warm default arrow at 1x and 2x so frame 0 has zero rasterization overhead
         atlas.get_or_build(CursorShape::Default, 1);
@@ -105,10 +117,14 @@ impl CursorAtlas {
     }
 
     fn get_or_build(&mut self, shape: CursorShape, scale_int: i32) -> &CachedCursor {
-        let active_theme = env::var("XCURSOR_THEME").unwrap_or_default();
-        if self.loaded_theme != active_theme {
-            self.cache.clear();
-            self.loaded_theme = active_theme;
+        let gen = CURSOR_THEME_GEN.load(Ordering::Acquire);
+        if self.theme_gen != gen {
+            self.theme_gen = gen;
+            let active_theme = env::var("XCURSOR_THEME").unwrap_or_default();
+            if self.loaded_theme != active_theme {
+                self.cache.clear();
+                self.loaded_theme = active_theme;
+            }
         }
         let s = scale_int.clamp(1, 3);
         self.cache.entry((shape, s)).or_insert_with(|| {

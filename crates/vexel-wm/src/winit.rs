@@ -509,6 +509,11 @@ pub fn run_winit_backend(
 
             let mut submitted_damage: Option<Vec<Rectangle<i32, smithay::utils::Physical>>> = None;
             {
+                let age = if force_redraw {
+                    0
+                } else {
+                    backend.buffer_age().unwrap_or(0)
+                };
                 match backend.bind() {
                     Ok((renderer, mut framebuffer)) => {
                         let elements =
@@ -516,7 +521,7 @@ pub fn run_winit_backend(
                         match damage_tracker.render_output(
                             renderer,
                             &mut framebuffer,
-                            0,
+                            age,
                             &elements,
                             clear_color,
                         ) {
@@ -575,8 +580,16 @@ pub fn run_winit_backend(
 
             let elapsed = state.start_time.elapsed();
             for output in &state.outputs {
+                let out_geo = state.output_geometry_or_default(Some(output));
                 state.space.elements().for_each(|window| {
-                    window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                    let overlaps = state
+                        .space
+                        .element_bbox(window)
+                        .map(|b| b.overlaps(out_geo))
+                        .unwrap_or(true);
+                    if overlaps {
+                        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                    }
                 });
                 let map = layer_map_for_output(output);
                 for layer in map.layers() {
@@ -587,8 +600,16 @@ pub fn run_winit_backend(
         } else if last_frame_sent.elapsed() >= Duration::from_millis(50) {
             let elapsed = state.start_time.elapsed();
             for output in &state.outputs {
+                let out_geo = state.output_geometry_or_default(Some(output));
                 state.space.elements().for_each(|window| {
-                    window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                    let overlaps = state
+                        .space
+                        .element_bbox(window)
+                        .map(|b| b.overlaps(out_geo))
+                        .unwrap_or(true);
+                    if overlaps {
+                        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                    }
                 });
                 let map = layer_map_for_output(output);
                 for layer in map.layers() {
@@ -598,6 +619,7 @@ pub fn run_winit_backend(
             last_frame_sent = std::time::Instant::now();
         }
 
+        state.reap_children();
         state.check_idle_lock();
         state.space.refresh();
         state.popups.cleanup();

@@ -550,15 +550,6 @@ pub fn push_window_chrome(
 
     // 1. Full cached 2x HiDPI Mockup titlebar (rounded top corners, Fluent glass, app badge, title, buttons!)
     if let Some(ref win_key) = win_key {
-        let (raw_title, app_id) = VexelState::window_title_and_app_id(window);
-        let display_title = if !raw_title.is_empty() {
-            raw_title.clone()
-        } else if !app_id.is_empty() {
-            app_id.clone()
-        } else {
-            "VEXEL Window".to_string()
-        };
-
         const BUF_SCALE: i32 = 2;
         let tb_w = layout.titlebar.size.w.max(24);
         let tb_h = layout.titlebar.size.h.max(20);
@@ -580,29 +571,76 @@ pub fn push_window_chrome(
         } else {
             (0, 0)
         };
+        let scale_milli = (BUF_SCALE as u32) * 1000;
 
-        let cache_key = TitleCacheKey {
-            title: display_title.clone(),
-            app_id: app_id.clone(),
-            width: canvas_w,
-            height: canvas_h,
-            focused: is_focused,
-            snapped,
-            maximized: is_maximized,
-            hover_btn,
-            pressed_btn,
-            theme_id: state.theme.meta.id.clone(),
-            scale_milli: (BUF_SCALE as u32) * 1000,
-            blur_pos_q,
+        // Zero-allocation cache hit check against borrowed window title/app_id strings
+        let needs_rebuild = match state.title_cache.get(win_key) {
+            Some(c)
+                if c.key.width == canvas_w
+                    && c.key.height == canvas_h
+                    && c.key.focused == is_focused
+                    && c.key.snapped == snapped
+                    && c.key.maximized == is_maximized
+                    && c.key.hover_btn == hover_btn
+                    && c.key.pressed_btn == pressed_btn
+                    && c.key.scale_milli == scale_milli
+                    && c.key.blur_pos_q == blur_pos_q
+                    && c.key.theme_id == state.theme.meta.id =>
+            {
+                window
+                    .toplevel()
+                    .map(|t| {
+                        smithay::wayland::compositor::with_states(t.wl_surface(), |states| {
+                            let guard = states
+                                .data_map
+                                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                                .map(|d| d.lock().unwrap());
+                            let raw_title = guard
+                                .as_ref()
+                                .and_then(|d| d.title.as_deref())
+                                .unwrap_or("");
+                            let app_id = guard
+                                .as_ref()
+                                .and_then(|d| d.app_id.as_deref())
+                                .unwrap_or("");
+                            let display_title = if !raw_title.is_empty() {
+                                raw_title
+                            } else if !app_id.is_empty() {
+                                app_id
+                            } else {
+                                "VEXEL Window"
+                            };
+                            c.key.title != display_title || c.key.app_id != app_id
+                        })
+                    })
+                    .unwrap_or(true)
+            }
+            _ => true,
         };
 
-        let needs_rebuild = state
-            .title_cache
-            .get(win_key)
-            .map(|c| c.key != cache_key)
-            .unwrap_or(true);
-
         if needs_rebuild {
+            let (raw_title, app_id) = VexelState::window_title_and_app_id(window);
+            let display_title = if !raw_title.is_empty() {
+                raw_title
+            } else if !app_id.is_empty() {
+                app_id.clone()
+            } else {
+                "VEXEL Window".to_string()
+            };
+            let cache_key = TitleCacheKey {
+                title: display_title.clone(),
+                app_id: app_id.clone(),
+                width: canvas_w,
+                height: canvas_h,
+                focused: is_focused,
+                snapped,
+                maximized: is_maximized,
+                hover_btn,
+                pressed_btn,
+                theme_id: state.theme.meta.id.clone(),
+                scale_milli,
+                blur_pos_q,
+            };
             if let Some(mut canvas) = Canvas::new(buf_w, buf_h) {
                 let s = BUF_SCALE as f32;
                 let w = buf_w as f32;
@@ -680,10 +718,12 @@ pub fn push_window_chrome(
                 if let Some(blurred_wp) = blurred_match {
                     let ow = out_logical.size.w.max(1) as f32;
                     let oh = out_logical.size.h.max(1) as f32;
-                    let u0 = (canvas_loc.x as f32 / ow).clamp(0.0, 1.0);
-                    let v0 = (canvas_loc.y as f32 / oh).clamp(0.0, 1.0);
-                    let u1 = ((canvas_loc.x + canvas_w) as f32 / ow).clamp(0.0, 1.0);
-                    let v1 = ((canvas_loc.y + canvas_h) as f32 / oh).clamp(0.0, 1.0);
+                    let local_x = (canvas_loc.x - out_logical.loc.x) as f32;
+                    let local_y = (canvas_loc.y - out_logical.loc.y) as f32;
+                    let u0 = (local_x / ow).clamp(0.0, 1.0);
+                    let v0 = (local_y / oh).clamp(0.0, 1.0);
+                    let u1 = ((local_x + canvas_w as f32) / ow).clamp(0.0, 1.0);
+                    let v1 = ((local_y + canvas_h as f32) / oh).clamp(0.0, 1.0);
                     canvas.fill_frosted_backdrop(blurred_wp, u0, v0, u1, v1, tb_bg, radius, false);
                 } else if rounded {
                     // Inset opaque-border fills to the stroke centerline so anti-aliased outer
@@ -1032,6 +1072,8 @@ pub fn capture_missing_alt_tab_thumbs(renderer: &mut GlesRenderer, state: &mut V
     let bg_clear = state.bg_clear_color();
 
     for id in needed {
+        // Mark as attempted so failed/empty windows never retry GLES offscreen allocation every frame
+        state.alt_tab_thumbs.insert(id, None);
         let Some(window) = state.find_window_by_id(id) else {
             continue;
         };
@@ -1079,7 +1121,7 @@ pub fn capture_missing_alt_tab_thumbs(renderer: &mut GlesRenderer, state: &mut V
         if pixels.len() >= expected {
             state
                 .alt_tab_thumbs
-                .insert(id, (tw as u32, th as u32, pixels[..expected].to_vec()));
+                .insert(id, Some((tw as u32, th as u32, pixels[..expected].to_vec())));
         }
     }
 }
@@ -1293,7 +1335,7 @@ pub fn push_alt_tab_overlay(
                 c_accent
             };
 
-            if let Some((tw, th, rgba)) = state.alt_tab_thumbs.get(&entry.id) {
+            if let Some(Some((tw, th, rgba))) = state.alt_tab_thumbs.get(&entry.id) {
                 let fit = (prev_w / (*tw as f32)).min(prev_h / (*th as f32));
                 let dw = ((*tw as f32) * fit).round().clamp(16.0, prev_w) as i32;
                 let dh = ((*th as f32) * fit).round().clamp(12.0, prev_h) as i32;

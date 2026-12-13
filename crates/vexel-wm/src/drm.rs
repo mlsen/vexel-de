@@ -19,9 +19,7 @@ use smithay::{
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            element::{solid::SolidColorRenderElement, Id, Kind},
             gles::GlesRenderer,
-            utils::CommitCounter,
             ImportDma,
         },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
@@ -54,7 +52,7 @@ use smithay::{
 use tracing::{error, info, warn};
 
 use crate::cursors::CursorAtlas;
-use crate::decorations::{capture_missing_alt_tab_thumbs, VexelRenderElement};
+use crate::decorations::capture_missing_alt_tab_thumbs;
 use crate::input::{process_input_event, release_all_pressed_keys};
 use crate::screencopy::fulfill_screencopies_offscreen;
 use crate::state::{build_gamma_lut, VexelState};
@@ -73,8 +71,6 @@ struct DrmOutputSurface {
     phys_size: Size<i32, Physical>,
     last_scale: f64,
     force_full_frames: u8,
-    bg_elem_id: Id,
-    bg_commit: CommitCounter,
     last_damage_gen: u64,
     last_rendered_gen: u64,
     last_full_redraw: Instant,
@@ -689,7 +685,6 @@ pub fn run_drm_backend(
             }
         };
 
-        used_crtcs.insert(crtc_handle);
         let conn_name = format!("{:?}-{}", conn_info.interface(), conn_info.interface_id());
         let (phys_w, phys_h) = conn_info.size().unwrap_or((0, 0));
         let (w, h) = drm_mode.size();
@@ -753,9 +748,11 @@ pub fn run_drm_backend(
             Ok(c) => c,
             Err(err) => {
                 error!(output = %conn_name, error = %err, "failed to create DrmCompositor");
+                state.display_handle.remove_global::<VexelState>(global);
                 continue;
             }
         };
+        used_crtcs.insert(crtc_handle);
 
         info!(
             output = %conn_name,
@@ -780,8 +777,6 @@ pub fn run_drm_backend(
             phys_size: (w as i32, h as i32).into(),
             last_scale: out_scale,
             force_full_frames: 0,
-            bg_elem_id: Id::new(),
-            bg_commit: CommitCounter::default(),
             last_damage_gen: 0,
             last_rendered_gen: 0,
             last_full_redraw: Instant::now(),
@@ -1015,7 +1010,17 @@ pub fn run_drm_backend(
                         .unwrap_or(false);
                     if !still_connected {
                         let removed = surfaces.remove(idx);
-                        info!(output = %removed.output.name(), "DRM monitor disconnected — removing output");
+                        let removed_name = removed.output.name();
+                        info!(output = %removed_name, "DRM monitor disconnected — removing output");
+                        let mut keep_sc = Vec::with_capacity(state.pending_screencopies.len());
+                        for req in state.pending_screencopies.drain(..) {
+                            if req.output_name == removed_name {
+                                req.frame.failed();
+                            } else {
+                                keep_sc.push(req);
+                            }
+                        }
+                        state.pending_screencopies = keep_sc;
                         used_crtcs.remove(&removed.crtc);
                         state.space.unmap_output(&removed.output);
                         state.outputs.retain(|o| o != &removed.output);
@@ -1251,8 +1256,6 @@ pub fn run_drm_backend(
                         phys_size: (w as i32, h as i32).into(),
                         last_scale: out_scale,
                         force_full_frames: 0,
-                        bg_elem_id: Id::new(),
-                        bg_commit: CommitCounter::default(),
                         last_damage_gen: 0,
                         last_rendered_gen: 0,
                         last_full_redraw: Instant::now(),
@@ -1436,26 +1439,17 @@ pub fn run_drm_backend(
 
             // On virtual/software DRM drivers (bochs-drm, virtio-gpu 2D, llvmpipe/kms_swrast),
             // partial damage / FB_DAMAGE_CLIPS can leave stale pixels burned into the framebuffer.
-            // Pushing a persistent full-output opaque background element whose CommitCounter only
-            // bumps when input/Wayland state changed forces a clean full-frame repaint with zero
-            // swapchain churn and zero idle CPU overhead.
+            // Resetting buffer ages when state changed forces a genuine full-frame repaint even
+            // when an opaque wallpaper covers the entire output.
             if force_full_redraw || s.force_full_frames > 0 {
                 let dirty = s.force_full_frames > 0
                     || state.damage_generation != s.last_damage_gen
                     || s.last_full_redraw.elapsed() >= Duration::from_millis(500);
                 if dirty {
-                    s.bg_commit.increment();
+                    s.compositor.reset_buffer_ages();
                     s.last_damage_gen = state.damage_generation;
                     s.last_full_redraw = Instant::now();
                 }
-                let bg = SolidColorRenderElement::new(
-                    s.bg_elem_id.clone(),
-                    Rectangle::from_size(s.phys_size),
-                    s.bg_commit,
-                    clear_color,
-                    Kind::Unspecified,
-                );
-                elements.push(VexelRenderElement::Solid(bg));
             }
 
             match s
@@ -1512,6 +1506,7 @@ pub fn run_drm_backend(
             }
         }
 
+        state.reap_children();
         state.check_idle_lock();
         state.space.refresh();
         state.popups.cleanup();

@@ -326,8 +326,10 @@ pub struct VexelState {
     pub window_mru: Vec<u64>,
     /// Active Alt+Tab / Super+Tab window switcher overlay state.
     pub alt_tab: Option<AltTabState>,
-    /// Live offscreen RGBA thumbnails `(w, h, rgba)` captured when Alt+Tab opens.
-    pub alt_tab_thumbs: HashMap<u64, (u32, u32, Vec<u8>)>,
+    /// Live offscreen RGBA thumbnails (`None` = attempted but empty/failed) captured when Alt+Tab opens.
+    pub alt_tab_thumbs: HashMap<u64, Option<(u32, u32, Vec<u8>)>>,
+    /// Tracked child processes spawned by the compositor so exited apps are reaped cleanly (no zombies).
+    pub spawned_children: std::cell::RefCell<Vec<std::process::Child>>,
     /// Pending `zwlr-screencopy-v1` frame requests fulfilled on the next render pass.
     pub pending_screencopies: Vec<PendingScreencopy>,
 
@@ -590,6 +592,7 @@ impl VexelState {
             window_mru: Vec::new(),
             alt_tab: None,
             alt_tab_thumbs: HashMap::new(),
+            spawned_children: std::cell::RefCell::new(Vec::new()),
             pending_screencopies: Vec::new(),
             next_window_id: 1,
             cascade_step: 0,
@@ -631,11 +634,23 @@ impl VexelState {
 
     pub fn mark_output_dirty(&mut self, output_name: &str) {
         self.damage_generation = self.damage_generation.wrapping_add(1);
-        let entry = self
-            .output_damage_gen
-            .entry(output_name.to_string())
-            .or_insert(0);
-        *entry = entry.wrapping_add(1);
+        if let Some(entry) = self.output_damage_gen.get_mut(output_name) {
+            *entry = entry.wrapping_add(1);
+        } else {
+            self.output_damage_gen.insert(output_name.to_string(), 1);
+        }
+    }
+
+    pub fn track_child(&self, child: std::process::Child) {
+        if let Ok(mut list) = self.spawned_children.try_borrow_mut() {
+            list.push(child);
+        }
+    }
+
+    pub fn reap_children(&self) {
+        if let Ok(mut list) = self.spawned_children.try_borrow_mut() {
+            list.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        }
     }
 
     pub fn output_damage_generation(&self, output_name: &str) -> u64 {
@@ -2691,11 +2706,14 @@ impl VexelState {
             cmd.args(&entry.args);
             self.apply_session_env(&mut cmd);
             match cmd.spawn() {
-                Ok(_) => info!(
-                    desktop = %entry.desktop_file,
-                    program = %entry.program,
-                    "launched XDG autostart app"
-                ),
+                Ok(child) => {
+                    self.track_child(child);
+                    info!(
+                        desktop = %entry.desktop_file,
+                        program = %entry.program,
+                        "launched XDG autostart app"
+                    );
+                }
                 Err(err) => warn!(
                     desktop = %entry.desktop_file,
                     program = %entry.program,
@@ -2715,7 +2733,10 @@ impl VexelState {
                 cmd.args(&args);
                 self.apply_session_env(&mut cmd);
                 match cmd.spawn() {
-                    Ok(_) => info!(command = trimmed, "launched vexel.kdl autostart app"),
+                    Ok(child) => {
+                        self.track_child(child);
+                        info!(command = trimmed, "launched vexel.kdl autostart app");
+                    }
                     Err(err) => warn!(
                         command = trimmed,
                         error = %err,
@@ -2731,16 +2752,14 @@ impl VexelState {
     }
 
     pub fn spawn_command(&self, cmd: &str) {
-        let mut parts = cmd.split_whitespace();
-        let Some(program) = parts.next() else {
+        let Some((program, args)) = crate::autostart::parse_desktop_exec(cmd) else {
             return;
         };
-        let args: Vec<&str> = parts.collect();
         // Resolve first-party VEXEL binaries via dev_bin_dir -> sibling -> PATH
         let resolved = if program.starts_with("vexel-") {
-            self.resolve_first_party_bin(program)
+            self.resolve_first_party_bin(&program)
         } else {
-            PathBuf::from(program)
+            PathBuf::from(&program)
         };
         let mut command = Command::new(&resolved);
         command.args(&args);
@@ -2755,9 +2774,11 @@ impl VexelState {
         } else {
             command.env_remove("VEXEL_LOCALE");
         }
-        match command.spawn()
-        {
-            Ok(_) => info!(command = cmd, resolved = %resolved.display(), wayland_display = %self.socket_name, "spawned Wayland app"),
+        match command.spawn() {
+            Ok(child) => {
+                self.track_child(child);
+                info!(command = cmd, resolved = %resolved.display(), wayland_display = %self.socket_name, "spawned Wayland app");
+            }
             Err(err) => warn!(command = cmd, error = %err, "failed to spawn app"),
         }
     }
@@ -2801,10 +2822,13 @@ impl VexelState {
         let current = std::env::var("XCURSOR_THEME").unwrap_or_default();
         if current != resolved {
             std::env::set_var("XCURSOR_THEME", &resolved);
+            crate::cursors::notify_cursor_theme_changed();
             if self.apply_host_theme_sync {
                 let mut cmd = Command::new("dbus-update-activation-environment");
                 cmd.args(["--systemd", "XCURSOR_THEME"]);
-                let _ = cmd.spawn();
+                if let Ok(child) = cmd.spawn() {
+                    self.track_child(child);
+                }
             }
             info!(cursor_theme = %resolved, "updated active XCursor theme");
         }
