@@ -424,12 +424,16 @@ HELP
         let
           fontsConf = mkFontsConf pkgs;
           runtimeLibs = mkRuntimeLibs pkgs;
+          devReloadBin = pkgs.runCommand "vexel-dev-reload-bin" {} ''
+            mkdir -p $out/bin
+            install -m 0755 ${mkDevReloadScript pkgs} $out/bin/vexel-dev-reload
+          '';
         in
         {
           default = pkgs.mkShell {
             name = "vexel-de-dev";
 
-            nativeBuildInputs = with pkgs; [
+            nativeBuildInputs = [ devReloadBin ] ++ (with pkgs; [
               rustc
               cargo
               rustfmt
@@ -442,7 +446,7 @@ HELP
               wl-clipboard
               libarchive
               _7zz
-            ];
+            ]);
 
             buildInputs = runtimeLibs ++ (with pkgs; [
               wayland-protocols
