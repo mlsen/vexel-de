@@ -4,6 +4,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
 use vexel_protocol::sys::network::{self, NetworkSnapshot};
 
 /// Runs a subprocess with `LC_ALL=C` and a strict timeout so a stalled `bluetoothd`/NM/PipeWire
@@ -125,6 +126,12 @@ pub struct NetUpdate {
     pub message: Option<(bool, String)>,
 }
 
+#[derive(Debug, Clone)]
+pub struct BtUpdate {
+    pub snapshot: BluetoothSnapshot,
+    pub message: Option<(bool, String)>,
+}
+
 enum SysCmd {
     Refresh,
     SetVolume(u8),
@@ -138,6 +145,10 @@ enum SysCmd {
     ConnectWifi { ssid: String, password: Option<String> },
     DisconnectNetDevice(String),
     ToggleVpn { uuid: String, active: bool },
+    RefreshBluetooth { scan: bool },
+    ConnectBt(String),
+    DisconnectBt(String),
+    PairBt(String),
 }
 
 /// Non-blocking background worker so `wpctl` / `pactl` / `nmcli` subprocesses NEVER stall
@@ -146,6 +157,7 @@ pub struct SystemWorker {
     cmd_tx: Sender<SysCmd>,
     status_rx: Receiver<SystemStatus>,
     net_rx: Receiver<NetUpdate>,
+    bt_rx: Receiver<BtUpdate>,
 }
 
 impl SystemWorker {
@@ -153,6 +165,7 @@ impl SystemWorker {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SysCmd>();
         let (status_tx, status_rx) = mpsc::channel::<SystemStatus>();
         let (net_tx, net_rx) = mpsc::channel::<NetUpdate>();
+        let (bt_tx, bt_rx) = mpsc::channel::<BtUpdate>();
 
         let _ = thread::Builder::new()
             .name("vexel-sys-worker".into())
@@ -192,6 +205,10 @@ impl SystemWorker {
                     let mut net_connect: Option<(String, Option<String>)> = None;
                     let mut net_disconnect: Option<String> = None;
                     let mut vpn_toggle: Option<(String, bool)> = None;
+                    let mut want_bt_refresh: Option<bool> = None;
+                    let mut bt_connect: Option<String> = None;
+                    let mut bt_disconnect: Option<String> = None;
+                    let mut bt_pair: Option<String> = None;
 
                     let mut handle = |c: SysCmd| match c {
                         SysCmd::Refresh => want_full_refresh = true,
@@ -214,6 +231,12 @@ impl SystemWorker {
                         SysCmd::ToggleVpn { uuid, active } => {
                             vpn_toggle = Some((uuid, active));
                         }
+                        SysCmd::RefreshBluetooth { scan } => {
+                            want_bt_refresh = Some(want_bt_refresh.unwrap_or(false) || scan);
+                        }
+                        SysCmd::ConnectBt(mac) => bt_connect = Some(mac),
+                        SysCmd::DisconnectBt(mac) => bt_disconnect = Some(mac),
+                        SysCmd::PairBt(mac) => bt_pair = Some(mac),
                     };
 
                     if let Some(c) = first {
@@ -294,6 +317,43 @@ impl SystemWorker {
                         });
                     }
 
+                    let mut bt_msg: Option<(bool, String)> = None;
+                    if let Some(mac) = bt_connect {
+                        match bluetooth::connect_device(&mac) {
+                            Ok(m) => bt_msg = Some((true, m)),
+                            Err(e) => bt_msg = Some((false, e)),
+                        }
+                        want_bt_refresh = Some(false);
+                        want_full_refresh = true;
+                    }
+                    if let Some(mac) = bt_disconnect {
+                        match bluetooth::disconnect_device(&mac) {
+                            Ok(m) => bt_msg = Some((true, m)),
+                            Err(e) => bt_msg = Some((false, e)),
+                        }
+                        want_bt_refresh = Some(false);
+                        want_full_refresh = true;
+                    }
+                    if let Some(mac) = bt_pair {
+                        match bluetooth::pair_and_connect(&mac) {
+                            Ok(m) => bt_msg = Some((true, m)),
+                            Err(e) => bt_msg = Some((false, e)),
+                        }
+                        want_bt_refresh = Some(false);
+                        want_full_refresh = true;
+                    }
+                    if let Some(scan) = want_bt_refresh {
+                        let snapshot = if scan {
+                            bluetooth::scan_for_devices(4)
+                        } else {
+                            bluetooth::query_bluetooth_snapshot()
+                        };
+                        let _ = bt_tx.send(BtUpdate {
+                            snapshot,
+                            message: bt_msg.take(),
+                        });
+                    }
+
                     if want_full_refresh {
                         idle_tick = idle_tick.wrapping_add(1);
                         // Refresh BT on explicit toggle/refresh or every 3rd idle tick (~30s)
@@ -330,6 +390,7 @@ impl SystemWorker {
             cmd_tx,
             status_rx,
             net_rx,
+            bt_rx,
         }
     }
 
@@ -384,6 +445,22 @@ impl SystemWorker {
         });
     }
 
+    pub fn refresh_bluetooth(&self, scan: bool) {
+        let _ = self.cmd_tx.send(SysCmd::RefreshBluetooth { scan });
+    }
+
+    pub fn connect_bt(&self, mac: String) {
+        let _ = self.cmd_tx.send(SysCmd::ConnectBt(mac));
+    }
+
+    pub fn disconnect_bt(&self, mac: String) {
+        let _ = self.cmd_tx.send(SysCmd::DisconnectBt(mac));
+    }
+
+    pub fn pair_bt(&self, mac: String) {
+        let _ = self.cmd_tx.send(SysCmd::PairBt(mac));
+    }
+
     pub fn poll_latest(&self) -> Option<SystemStatus> {
         let mut latest = None;
         while let Ok(st) = self.status_rx.try_recv() {
@@ -395,6 +472,14 @@ impl SystemWorker {
     pub fn poll_net_update(&self) -> Option<NetUpdate> {
         let mut latest = None;
         while let Ok(u) = self.net_rx.try_recv() {
+            latest = Some(u);
+        }
+        latest
+    }
+
+    pub fn poll_bt_update(&self) -> Option<BtUpdate> {
+        let mut latest = None;
+        while let Ok(u) = self.bt_rx.try_recv() {
             latest = Some(u);
         }
         latest

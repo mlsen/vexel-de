@@ -11,6 +11,7 @@ use vexel_ui::{
 };
 
 use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
+use crate::pages_bt::BtPageState;
 use crate::pages_net::{NetPageState, NetTextField};
 
 pub const SIDEBAR_W: f32 = 204.0;
@@ -26,6 +27,7 @@ pub enum SettingsPage {
     Desktop,
     Keybinds,
     Network,
+    Bluetooth,
     Audio,
     System,
 }
@@ -40,7 +42,8 @@ impl SettingsPage {
             "desktop" | "taskbar" | "panel" | "windows" | "rules" => Self::Desktop,
             "keybinds" | "keys" | "shortcuts" => Self::Keybinds,
             "network" | "wifi" | "vpn" | "net" | "ethernet" => Self::Network,
-            "audio" | "sound" | "volume" | "bluetooth" | "bt" => Self::Audio,
+            "bluetooth" | "bt" => Self::Bluetooth,
+            "audio" | "sound" | "volume" => Self::Audio,
             "system" | "about" | "language" | "locale" | "region" | "power" | "battery" => {
                 Self::System
             }
@@ -182,6 +185,14 @@ pub enum SettingsHit {
     NetTogglePwReveal,
     NetPwSubmit,
     NetPwCancel,
+    // Bluetooth
+    BtScan,
+    BtTogglePower,
+    BtToggleDiscoverable,
+    BtToggleConnect(String, bool),
+    BtPair(String),
+    BtTrust(String, bool),
+    BtRemove(String),
     // System & Language
     SetLocale(String),
     SetIdleLock(u64), // 0 = off, else seconds
@@ -214,6 +225,7 @@ pub struct UiState<'a> {
     pub host: &'a HostInfo,
     pub audio_net: &'a AudioNetStatus,
     pub net: &'a NetPageState,
+    pub bt: &'a BtPageState,
     // Installed system fonts & paging
     pub ui_fonts: &'a [String],
     pub mono_fonts: &'a [String],
@@ -437,6 +449,10 @@ impl SettingsRenderer {
                 canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
                 c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
             ),
+            SettingsPage::Bluetooth => self.render_bluetooth(
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+            ),
             SettingsPage::Audio => self.render_audio_net(
                 canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
                 c_text, c_text_sec, c_muted, c_ok, c_warn,
@@ -531,7 +547,7 @@ impl SettingsRenderer {
             None,
         ));
 
-        let nav_items: [(SettingsPage, &str, String, &str); 10] = [
+        let nav_items: [(SettingsPage, &str, String, &str); 11] = [
             (SettingsPage::Appearance, "TH", vexel_i18n::t("settings.nav_appearance"), "theme wallpaper scale color dark light design"),
             (SettingsPage::Fonts, "FN", vexel_i18n::t("settings.nav_fonts"), "font typography sans mono schrift"),
             (SettingsPage::Terminal, "TM", vexel_i18n::t("settings.nav_terminal"), "terminal shell cursor opacity padding"),
@@ -540,6 +556,7 @@ impl SettingsRenderer {
             (SettingsPage::Desktop, "WM", vexel_i18n::t("settings.nav_desktop"), "desktop taskbar panel workspaces window rules focus mouse telemetry"),
             (SettingsPage::Keybinds, "KB", vexel_i18n::t("settings.nav_keybinds"), "keybinds shortcuts hotkeys bindings tasten"),
             (SettingsPage::Network, "NW", vexel_i18n::t("settings.nav_network"), "network wifi wlan vpn ethernet ip dns hotspot"),
+            (SettingsPage::Bluetooth, "BT", vexel_i18n::t("settings.nav_bluetooth"), "bluetooth headphones mouse keyboard pair device"),
             (SettingsPage::Audio, "AU", vexel_i18n::t("settings.nav_audio"), "audio volume mute sound speaker mic pipewire"),
             (SettingsPage::System, "SY", vexel_i18n::t("settings.nav_system"), "system language locale lock reload defaults sprache"),
         ];

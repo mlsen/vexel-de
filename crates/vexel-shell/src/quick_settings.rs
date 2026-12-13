@@ -1,3 +1,4 @@
+use vexel_protocol::sys::bluetooth::BluetoothSnapshot;
 use vexel_protocol::sys::network::NetworkSnapshot;
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{scale_logical_u32, ui_layout_scale, Canvas, Color, TextAlign, TextEngine, TextStyle};
@@ -13,6 +14,7 @@ pub const QS_HEIGHT: u32 = 508;
 pub enum QuickSettingsView {
     Main,
     Network,
+    Bluetooth,
 }
 
 pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
@@ -58,6 +60,9 @@ pub enum QuickSettingsHit {
     NetPwSubmit,
     NetPwCancel,
     NetPwToggleReveal,
+    // Bluetooth sub-view
+    BtRescan,
+    BtDeviceAction(usize),
 }
 
 pub struct QuickSettingsState {
@@ -79,6 +84,10 @@ pub struct QuickSettingsState {
     pub net_pw_ssid: Option<String>,
     pub net_pw_input: String,
     pub net_pw_reveal: bool,
+    // Bluetooth sub-view state
+    pub bt_snapshot: BluetoothSnapshot,
+    pub bt_loading: bool,
+    pub bt_status_msg: Option<(bool, String)>,
 }
 
 impl QuickSettingsState {
@@ -101,6 +110,9 @@ impl QuickSettingsState {
             net_pw_ssid: None,
             net_pw_input: String::new(),
             net_pw_reveal: false,
+            bt_snapshot: BluetoothSnapshot::default(),
+            bt_loading: false,
+            bt_status_msg: None,
         }
     }
 
@@ -218,6 +230,14 @@ impl QuickSettingsState {
         if self.view == QuickSettingsView::Network {
             self.render_network_subview(
                 canvas, text, theme, sys, w, h, s, pad, gap, tile_r, card, border, accent,
+                accent_txt, err, text_pri, text_sec, text_mut, hover_bg, &ui_font, &mono_font,
+                title_sz, body_sz, small_sz,
+            );
+            return;
+        }
+        if self.view == QuickSettingsView::Bluetooth {
+            self.render_bluetooth_subview(
+                canvas, text, theme, sys, w, h, s, pad, tile_r, card, border, accent,
                 accent_txt, err, text_pri, text_sec, text_mut, hover_bg, &ui_font, &mono_font,
                 title_sz, body_sz, small_sz,
             );
@@ -518,8 +538,16 @@ impl QuickSettingsState {
 
         y += tile_h * 2 + gap * 2;
 
-        // 2b. Optional Laptop Row: Bluetooth Toggle + Battery Status Card
-        let mut extra_tiles: Vec<(Option<QuickSettingsHit>, String, String, bool, bool)> = Vec::new();
+        // 2b. Optional Laptop Row: Bluetooth Toggle (with sub-view chevron) + Battery Status Card
+        struct ExtraTile {
+            hit: Option<QuickSettingsHit>,
+            sub_hit: Option<QuickSettingsHit>,
+            label: String,
+            sub: String,
+            active: bool,
+            warn_low: bool,
+        }
+        let mut extra_tiles: Vec<ExtraTile> = Vec::new();
         if sys.bluetooth.available {
             let bt_sub = if sys.bluetooth.powered {
                 sys.bluetooth
@@ -529,13 +557,14 @@ impl QuickSettingsState {
             } else {
                 vexel_i18n::t("shell.quick_settings.bt_off")
             };
-            extra_tiles.push((
-                Some(QuickSettingsHit::ToggleBluetooth),
-                vexel_i18n::t("shell.quick_settings.bluetooth"),
-                bt_sub,
-                sys.bluetooth.powered,
-                false,
-            ));
+            extra_tiles.push(ExtraTile {
+                hit: Some(QuickSettingsHit::ToggleBluetooth),
+                sub_hit: Some(QuickSettingsHit::OpenSubView(QuickSettingsView::Bluetooth)),
+                label: vexel_i18n::t("shell.quick_settings.bluetooth"),
+                sub: bt_sub,
+                active: sys.bluetooth.powered,
+                warn_low: false,
+            });
         }
         if let Some(ref bat) = sys.battery {
             let bat_sub = if bat.charging {
@@ -546,30 +575,53 @@ impl QuickSettingsState {
                 vexel_i18n::tf("shell.quick_settings.bat_discharging", &[("pct", &bat.percent.to_string())])
             };
             let is_low = !bat.charging && bat.percent <= 20;
-            extra_tiles.push((
-                Some(QuickSettingsHit::OpenSettingsPage("power")),
-                vexel_i18n::t("shell.quick_settings.battery"),
-                bat_sub,
-                bat.charging,
-                is_low,
-            ));
+            extra_tiles.push(ExtraTile {
+                hit: Some(QuickSettingsHit::OpenSettingsPage("power")),
+                sub_hit: None,
+                label: vexel_i18n::t("shell.quick_settings.battery"),
+                sub: bat_sub,
+                active: bat.charging,
+                warn_low: is_low,
+            });
         }
         if !extra_tiles.is_empty() {
             let cols = extra_tiles.len() as i32;
             let e_tile_w = (inner_w - gap * (cols - 1)) / cols;
             let tpad = (10.0 * s).round() as i32;
-            for (idx, (hit_opt, label, sub, active, warn_low)) in extra_tiles.into_iter().enumerate() {
+            for (idx, tile) in extra_tiles.into_iter().enumerate() {
+                let ExtraTile {
+                    hit: hit_opt,
+                    sub_hit,
+                    label,
+                    sub,
+                    active,
+                    warn_low,
+                } = tile;
                 let rect = HitRect {
                     x: pad + (idx as i32) * (e_tile_w + gap),
                     y,
                     w: e_tile_w,
                     h: tile_h,
                 };
+                let chev_w = if sub_hit.is_some() { (32.0 * s).round() as i32 } else { 0 };
+                let main_rect = HitRect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w - chev_w,
+                    h: rect.h,
+                };
+                let chev_rect = HitRect {
+                    x: rect.x + rect.w - chev_w,
+                    y: rect.y,
+                    w: chev_w,
+                    h: rect.h,
+                };
                 let hovered = hit_opt.is_some() && self.hovered == hit_opt;
+                let chev_hov = sub_hit.is_some() && self.hovered == sub_hit;
                 let tile_bg = if warn_low {
                     err.with_alpha(48)
                 } else if active {
-                    if hovered { accent.with_alpha(230) } else { accent }
+                    if hovered || chev_hov { accent.with_alpha(230) } else { accent }
                 } else if hovered {
                     hover_bg
                 } else {
@@ -584,6 +636,16 @@ impl QuickSettingsState {
                     text_sec
                 };
                 canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r, tile_bg);
+                if chev_hov && !active {
+                    canvas.fill_rounded_rect(
+                        chev_rect.x as f32,
+                        chev_rect.y as f32,
+                        chev_rect.w as f32,
+                        chev_rect.h as f32,
+                        tile_r,
+                        hover_bg,
+                    );
+                }
                 if !active || warn_low {
                     canvas.stroke_rounded_rect(
                         rect.x as f32,
@@ -595,12 +657,13 @@ impl QuickSettingsState {
                         if warn_low { err } else { border },
                     );
                 }
+                let txt_w = (main_rect.w - tpad - (4.0 * s).round() as i32).max(24);
                 text.draw_text_ellipsized(
                     canvas,
                     &label,
                     rect.x + tpad,
                     rect.y + (7.0 * s).round() as i32,
-                    rect.w - tpad * 2,
+                    txt_w,
                     (20.0 * s).round() as i32,
                     TextStyle {
                         font_family: Some(&ui_font),
@@ -616,7 +679,7 @@ impl QuickSettingsState {
                     &sub,
                     rect.x + tpad,
                     rect.y + (27.0 * s).round() as i32,
-                    rect.w - tpad * 2,
+                    txt_w,
                     (18.0 * s).round() as i32,
                     TextStyle {
                         font_family: Some(&ui_font),
@@ -627,8 +690,35 @@ impl QuickSettingsState {
                         align: TextAlign::Left,
                     },
                 );
+                if let Some(sh) = sub_hit {
+                    let div_col = if active { accent_txt.with_alpha(70) } else { border };
+                    canvas.fill_rect(
+                        chev_rect.x as f32,
+                        (chev_rect.y + (10.0 * s).round() as i32) as f32,
+                        (1.0 * s).max(1.0),
+                        (chev_rect.h - (20.0 * s).round() as i32).max(8) as f32,
+                        div_col,
+                    );
+                    text.draw_text(
+                        canvas,
+                        "›",
+                        chev_rect.x,
+                        chev_rect.y,
+                        chev_rect.w,
+                        chev_rect.h,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: title_sz,
+                            bold: true,
+                            color: fg_pri,
+                            align: TextAlign::Center,
+                        },
+                    );
+                    self.hit_zones.push((chev_rect, sh));
+                }
                 if let Some(hit) = hit_opt {
-                    self.hit_zones.push((rect, hit));
+                    self.hit_zones.push((main_rect, hit));
                 }
             }
             y += tile_h + (12.0 * s).round() as i32;
@@ -2228,6 +2318,231 @@ impl QuickSettingsState {
             (4.0 * s).max(3.0),
             (y - list_top_y - row_gap).max(24) as f32,
             nets.len(),
+            max_rows,
+            self.sub_scroll,
+            20.0 * s,
+        ) {
+            sb.render(canvas, false, false, theme);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_bluetooth_subview(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        theme: &Theme,
+        sys: &SystemStatus,
+        w: i32,
+        h: i32,
+        s: f32,
+        pad: i32,
+        tile_r: f32,
+        card: Color,
+        border: Color,
+        accent: Color,
+        accent_txt: Color,
+        err: Color,
+        text_pri: Color,
+        text_sec: Color,
+        text_mut: Color,
+        hover_bg: Color,
+        ui_font: &str,
+        mono_font: &str,
+        title_sz: f32,
+        body_sz: f32,
+        small_sz: f32,
+    ) {
+        let ok_col = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
+        let inner_w = w - pad * 2;
+        let mut y = pad;
+
+        let hdr_h = (26.0 * s).round() as i32;
+        let back_w = (28.0 * s).round() as i32;
+        let back_rect = HitRect { x: pad, y, w: back_w, h: hdr_h };
+        canvas.fill_rounded_rect(
+            back_rect.x as f32, back_rect.y as f32, back_rect.w as f32, back_rect.h as f32, tile_r,
+            if self.hovered == Some(QuickSettingsHit::BackToMain) { hover_bg } else { card },
+        );
+        text.draw_text(
+            canvas, "←", back_rect.x, back_rect.y, back_rect.w, back_rect.h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: title_sz, bold: true, color: text_pri, align: TextAlign::Center },
+        );
+        self.hit_zones.push((back_rect, QuickSettingsHit::BackToMain));
+
+        let close_w = (24.0 * s).round() as i32;
+        let close_rect = HitRect { x: w - pad - close_w, y, w: close_w, h: hdr_h };
+        if self.hovered == Some(QuickSettingsHit::Close) {
+            canvas.fill_rounded_rect(close_rect.x as f32, close_rect.y as f32, close_rect.w as f32, close_rect.h as f32, tile_r, hover_bg);
+        }
+        text.draw_text(
+            canvas, "×", close_rect.x, close_rect.y, close_rect.w, close_rect.h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: title_sz, bold: false, color: text_sec, align: TextAlign::Center },
+        );
+        self.hit_zones.push((close_rect, QuickSettingsHit::Close));
+
+        let powered = if self.bt_snapshot.available {
+            self.bt_snapshot.powered
+        } else {
+            sys.bluetooth.powered
+        };
+        let pow_w = (68.0 * s).round() as i32;
+        let pow_rect = HitRect { x: close_rect.x - (6.0 * s).round() as i32 - pow_w, y, w: pow_w, h: hdr_h };
+        let pow_hov = self.hovered == Some(QuickSettingsHit::ToggleBluetooth);
+        canvas.fill_rounded_rect(
+            pow_rect.x as f32, pow_rect.y as f32, pow_rect.w as f32, pow_rect.h as f32, tile_r,
+            if powered { if pow_hov { accent.with_alpha(225) } else { accent } } else if pow_hov { hover_bg } else { card },
+        );
+        let pow_lbl = if powered {
+            vexel_i18n::t("shell.quick_settings.bt_on")
+        } else {
+            vexel_i18n::t("shell.quick_settings.bt_off")
+        };
+        text.draw_text(
+            canvas, &pow_lbl, pow_rect.x, pow_rect.y, pow_rect.w, pow_rect.h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: small_sz, bold: true, color: if powered { accent_txt } else { text_sec }, align: TextAlign::Center },
+        );
+        self.hit_zones.push((pow_rect, QuickSettingsHit::ToggleBluetooth));
+
+        let scan_w = (28.0 * s).round() as i32;
+        let scan_rect = HitRect { x: pow_rect.x - (6.0 * s).round() as i32 - scan_w, y, w: scan_w, h: hdr_h };
+        canvas.fill_rounded_rect(
+            scan_rect.x as f32, scan_rect.y as f32, scan_rect.w as f32, scan_rect.h as f32, tile_r,
+            if self.hovered == Some(QuickSettingsHit::BtRescan) { hover_bg } else { card },
+        );
+        text.draw_text(
+            canvas, if self.bt_loading { "…" } else { "↻" }, scan_rect.x, scan_rect.y, scan_rect.w, scan_rect.h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: body_sz, bold: true, color: if self.bt_loading { accent } else { text_pri }, align: TextAlign::Center },
+        );
+        self.hit_zones.push((scan_rect, QuickSettingsHit::BtRescan));
+
+        let title = vexel_i18n::t("shell.quick_settings.bluetooth");
+        let tx = back_rect.x + back_rect.w + (8.0 * s).round() as i32;
+        text.draw_text_ellipsized(
+            canvas, &title, tx, y, (scan_rect.x - tx - (6.0 * s).round() as i32).max(40), hdr_h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: title_sz, bold: true, color: text_pri, align: TextAlign::Left },
+        );
+        y += hdr_h + (10.0 * s).round() as i32;
+
+        let footer_lbl = vexel_i18n::t("shell.quick_settings.open_bt_settings");
+        let list_bottom = self.render_subview_footer_link(
+            canvas, text, w, h, s, pad, tile_r, card, border, accent, text_pri, text_sec, ui_font,
+            body_sz, &footer_lbl, "bluetooth",
+        );
+
+        if let Some((is_ok, ref msg)) = self.bt_status_msg {
+            let bh = (24.0 * s).round() as i32;
+            let bcol = if is_ok { ok_col } else { err };
+            canvas.fill_rounded_rect(pad as f32, y as f32, inner_w as f32, bh as f32, tile_r, bcol.with_alpha(38));
+            canvas.stroke_rounded_rect(pad as f32, y as f32, inner_w as f32, bh as f32, tile_r, (1.0 * s).max(1.0), bcol.with_alpha(150));
+            text.draw_text_ellipsized(
+                canvas, msg, pad + (8.0 * s).round() as i32, y, inner_w - (16.0 * s).round() as i32, bh,
+                TextStyle { font_family: Some(ui_font), monospace: false, size: small_sz, bold: true, color: bcol, align: TextAlign::Left },
+            );
+            y += bh + (8.0 * s).round() as i32;
+        }
+
+        let rem_h = (list_bottom - y).max(0);
+        self.notif_area_rect = Some(HitRect { x: pad, y, w: inner_w, h: rem_h });
+
+        if !powered {
+            let msg = vexel_i18n::t("shell.quick_settings.bt_disabled_hint");
+            text.draw_text(
+                canvas, &msg, pad, y, inner_w, rem_h.max((40.0 * s).round() as i32),
+                TextStyle { font_family: Some(ui_font), monospace: false, size: body_sz, bold: false, color: text_mut, align: TextAlign::Center },
+            );
+            return;
+        }
+
+        let devs = &self.bt_snapshot.devices;
+        if devs.is_empty() {
+            let msg = if self.bt_loading {
+                vexel_i18n::t("shell.quick_settings.bt_scanning")
+            } else {
+                vexel_i18n::t("shell.quick_settings.bt_no_devices")
+            };
+            text.draw_text(
+                canvas, &msg, pad, y, inner_w, rem_h.max((40.0 * s).round() as i32),
+                TextStyle { font_family: Some(ui_font), monospace: false, size: body_sz, bold: false, color: text_mut, align: TextAlign::Center },
+            );
+            return;
+        }
+
+        let row_h = (42.0 * s).round() as i32;
+        let row_gap = (5.0 * s).round() as i32;
+        let max_rows = ((rem_h + row_gap) / (row_h + row_gap)).max(1) as usize;
+        let max_scroll = devs.len().saturating_sub(max_rows);
+        if self.sub_scroll > max_scroll {
+            self.sub_scroll = max_scroll;
+        }
+        let has_sb = devs.len() > max_rows;
+        let sb_w = if has_sb { (8.0 * s).round() as i32 } else { 0 };
+        let row_w = (inner_w - sb_w).max(80);
+        let list_top_y = y;
+
+        for (idx, dev) in devs.iter().enumerate().skip(self.sub_scroll).take(max_rows) {
+            let rect = HitRect { x: pad, y, w: row_w, h: row_h };
+            let hit = QuickSettingsHit::BtDeviceAction(idx);
+            let hov = self.hovered.as_ref() == Some(&hit);
+            canvas.fill_rounded_rect(
+                rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r,
+                if dev.connected { accent.with_alpha(44) } else if hov { hover_bg } else { card },
+            );
+            canvas.stroke_rounded_rect(
+                rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r, (1.0 * s).max(1.0),
+                if dev.connected { accent } else { border },
+            );
+            let bdg_w = (44.0 * s).round() as i32;
+            let bdg_h = (20.0 * s).round() as i32;
+            let bdg_x = rect.x + (8.0 * s).round() as i32;
+            let bdg_y = rect.y + (rect.h - bdg_h) / 2;
+            canvas.fill_rounded_rect(
+                bdg_x as f32, bdg_y as f32, bdg_w as f32, bdg_h as f32, 4.0 * s,
+                if dev.connected { ok_col.with_alpha(48) } else { hover_bg },
+            );
+            text.draw_text(
+                canvas, dev.kind_badge(), bdg_x, bdg_y, bdg_w, bdg_h,
+                TextStyle { font_family: Some(mono_font), monospace: true, size: (small_sz * 0.80).max(8.0), bold: true, color: if dev.connected { ok_col } else { text_sec }, align: TextAlign::Center },
+            );
+
+            let nx = bdg_x + bdg_w + (8.0 * s).round() as i32;
+            let right_w = (88.0 * s).round() as i32;
+            let nw = (rect.x + rect.w - nx - right_w - (8.0 * s).round() as i32).max(40);
+            text.draw_text_ellipsized(
+                canvas, &dev.name, nx, rect.y + (4.0 * s).round() as i32, nw, (18.0 * s).round() as i32,
+                TextStyle { font_family: Some(ui_font), monospace: false, size: body_sz, bold: dev.connected, color: text_pri, align: TextAlign::Left },
+            );
+            let sub = if let Some(bat) = dev.battery_pct {
+                format!("{} · {}%", dev.mac, bat)
+            } else {
+                dev.mac.clone()
+            };
+            text.draw_text_ellipsized(
+                canvas, &sub, nx, rect.y + (22.0 * s).round() as i32, nw, (15.0 * s).round() as i32,
+                TextStyle { font_family: Some(mono_font), monospace: true, size: (small_sz * 0.85).max(8.5), bold: false, color: text_mut, align: TextAlign::Left },
+            );
+
+            let act_lbl = if dev.connected {
+                vexel_i18n::t("shell.quick_settings.net_connected")
+            } else if dev.paired {
+                vexel_i18n::t("shell.quick_settings.net_connect")
+            } else {
+                vexel_i18n::t("shell.quick_settings.bt_pair")
+            };
+            text.draw_text(
+                canvas, &act_lbl, rect.x + rect.w - right_w - (8.0 * s).round() as i32, rect.y, right_w, rect.h,
+                TextStyle { font_family: Some(ui_font), monospace: false, size: (small_sz * 0.90).max(9.0), bold: dev.connected, color: if dev.connected { ok_col } else { accent }, align: TextAlign::Right },
+            );
+            self.hit_zones.push((rect, hit));
+            y += row_h + row_gap;
+        }
+
+        if let Some(sb) = vexel_ui::ScrollbarMetrics::compute(
+            (pad + row_w + (3.0 * s).round() as i32) as f32,
+            list_top_y as f32,
+            (4.0 * s).max(3.0),
+            (y - list_top_y - row_gap).max(24) as f32,
+            devs.len(),
             max_rows,
             self.sub_scroll,
             20.0 * s,

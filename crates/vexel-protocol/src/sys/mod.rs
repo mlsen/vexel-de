@@ -1,3 +1,4 @@
+pub mod bluetooth;
 pub mod network;
 
 use std::io::Read;

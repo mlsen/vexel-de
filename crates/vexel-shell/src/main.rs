@@ -1072,6 +1072,16 @@ impl ShellApp {
                 qs.dirty = true;
             }
         }
+        if let Some(upd) = self.sys_worker.poll_bt_update() {
+            if let Some(qs) = &mut self.quick_settings {
+                qs.state.bt_snapshot = upd.snapshot;
+                qs.state.bt_loading = false;
+                if let Some(msg) = upd.message {
+                    qs.state.bt_status_msg = Some(msg);
+                }
+                qs.dirty = true;
+            }
+        }
         if let Some(items) = self.tray_worker.poll_latest() {
             if items != self.tray_items {
                 self.tray_items = items.clone();
@@ -3025,6 +3035,10 @@ impl PointerHandler for ShellApp {
                                         qs.state.net_loading = true;
                                         qs.state.net_status_msg = None;
                                         self.sys_worker.refresh_network(false);
+                                    } else if view == QuickSettingsView::Bluetooth {
+                                        qs.state.bt_loading = true;
+                                        qs.state.bt_status_msg = None;
+                                        self.sys_worker.refresh_bluetooth(false);
                                     }
                                     qs.dirty = true;
                                 }
@@ -3200,7 +3214,39 @@ impl PointerHandler for ShellApp {
                                     self.system_status.bluetooth.connected_name = None;
                                 }
                                 if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.bt_snapshot.powered = !cur;
+                                    if qs.state.view == QuickSettingsView::Bluetooth {
+                                        qs.state.bt_loading = true;
+                                        self.sys_worker.refresh_bluetooth(false);
+                                    }
                                     qs.dirty = true;
+                                }
+                            }
+                            Some(QuickSettingsHit::BtRescan) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.bt_loading = true;
+                                    qs.state.bt_status_msg = None;
+                                    qs.dirty = true;
+                                }
+                                self.sys_worker.refresh_bluetooth(true);
+                            }
+                            Some(QuickSettingsHit::BtDeviceAction(idx)) => {
+                                let dev_opt = self
+                                    .quick_settings
+                                    .as_ref()
+                                    .and_then(|q| q.state.bt_snapshot.devices.get(idx).cloned());
+                                if let Some(dev) = dev_opt {
+                                    if let Some(qs) = &mut self.quick_settings {
+                                        qs.state.bt_loading = true;
+                                        qs.dirty = true;
+                                    }
+                                    if dev.connected {
+                                        self.sys_worker.disconnect_bt(dev.mac);
+                                    } else if dev.paired {
+                                        self.sys_worker.connect_bt(dev.mac);
+                                    } else {
+                                        self.sys_worker.pair_bt(dev.mac);
+                                    }
                                 }
                             }
                             Some(QuickSettingsHit::MediaPrev) => {
@@ -3318,6 +3364,10 @@ impl PointerHandler for ShellApp {
                                         QuickSettingsView::Network => {
                                             let total = qs.state.net_snapshot.wifi_networks.len();
                                             qs.state.scroll_sublist(delta, total, 5);
+                                        }
+                                        QuickSettingsView::Bluetooth => {
+                                            let total = qs.state.bt_snapshot.devices.len();
+                                            qs.state.scroll_sublist(delta, total, 6);
                                         }
                                     }
                                     qs.dirty = true;

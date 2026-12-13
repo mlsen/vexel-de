@@ -1,4 +1,5 @@
 mod backend;
+mod pages_bt;
 mod pages_net;
 mod ui;
 
@@ -50,9 +51,10 @@ use crate::backend::{
     bind_settings_socket, bundled_theme_choices, fallback_theme, ipc_get_stats, ipc_get_theme,
     ipc_list_outputs, ipc_reload, ipc_set_locale, ipc_set_output_scale, ipc_set_scale,
     ipc_set_theme, ipc_spawn, load_active_config, read_host_info, settings_socket_path,
-    try_forward_to_running_instance, AudioNetStatus, HostInfo, NetEvent, NetworkWorker,
-    SysControlWorker, ThemeChoice,
+    try_forward_to_running_instance, AudioNetStatus, BluetoothWorker, BtEvent, HostInfo, NetEvent,
+    NetworkWorker, SysControlWorker, ThemeChoice,
 };
+use crate::pages_bt::BtPageState;
 use crate::pages_net::{NetPageState, NetTextField};
 use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState, SIDEBAR_W};
 
@@ -114,6 +116,8 @@ struct SettingsApp {
     sys_worker: SysControlWorker,
     net_state: NetPageState,
     net_worker: NetworkWorker,
+    bt_state: BtPageState,
+    bt_worker: BluetoothWorker,
 
     // Discovered installed fonts & pagination (loaded lazily on Fonts/Terminal pages)
     fonts_loaded: bool,
@@ -258,6 +262,9 @@ impl SettingsApp {
         } else if p == SettingsPage::Network {
             self.net_state.loading = true;
             self.net_worker.refresh(false);
+        } else if p == SettingsPage::Bluetooth {
+            self.bt_state.loading = true;
+            self.bt_worker.refresh();
         }
         self.dirty = true;
     }
@@ -744,6 +751,47 @@ impl SettingsApp {
                 self.net_state.focused_field = None;
                 self.dirty = true;
             }
+            SettingsHit::BtScan => {
+                self.bt_state.loading = true;
+                self.bt_worker.scan();
+                self.dirty = true;
+            }
+            SettingsHit::BtTogglePower => {
+                let next = !self.bt_state.snapshot.powered;
+                self.bt_state.snapshot.powered = next;
+                self.bt_state.loading = true;
+                self.bt_worker.set_power(next);
+                self.dirty = true;
+            }
+            SettingsHit::BtToggleDiscoverable => {
+                let next = !self.bt_state.snapshot.discoverable;
+                self.bt_state.snapshot.discoverable = next;
+                self.bt_worker.set_discoverable(next);
+                self.dirty = true;
+            }
+            SettingsHit::BtToggleConnect(mac, connected) => {
+                self.bt_state.loading = true;
+                if connected {
+                    self.bt_worker.disconnect(mac);
+                } else {
+                    self.bt_worker.connect(mac);
+                }
+                self.dirty = true;
+            }
+            SettingsHit::BtPair(mac) => {
+                self.bt_state.loading = true;
+                self.bt_worker.pair(mac);
+                self.dirty = true;
+            }
+            SettingsHit::BtTrust(mac, trusted) => {
+                self.bt_worker.trust(mac, trusted);
+                self.dirty = true;
+            }
+            SettingsHit::BtRemove(mac) => {
+                self.bt_state.loading = true;
+                self.bt_worker.remove(mac);
+                self.dirty = true;
+            }
             SettingsHit::RefreshAudioNet => {
                 self.sys_worker.refresh();
                 self.set_status(vexel_i18n::t("settings.status.audio_net_refreshed"));
@@ -1035,6 +1083,7 @@ impl SettingsApp {
             host: &self.host,
             audio_net: &self.audio_net,
             net: &self.net_state,
+            bt: &self.bt_state,
             ui_fonts: &self.ui_fonts,
             mono_fonts: &self.mono_fonts,
             ui_font_page: self.ui_font_page,
@@ -1910,6 +1959,8 @@ fn main() {
         sys_worker: SysControlWorker::spawn(),
         net_state: NetPageState::default(),
         net_worker: NetworkWorker::spawn(),
+        bt_state: BtPageState::default(),
+        bt_worker: BluetoothWorker::spawn(),
 
         fonts_loaded: needs_fonts_now,
         ui_fonts,
@@ -1956,6 +2007,9 @@ fn main() {
     if app.page == SettingsPage::Network {
         app.net_state.loading = true;
         app.net_worker.refresh(false);
+    } else if app.page == SettingsPage::Bluetooth {
+        app.bt_state.loading = true;
+        app.bt_worker.refresh();
     }
 
     info!("vexel-settings started (page={:?})", app.page);
@@ -2062,6 +2116,22 @@ fn main() {
                 }
                 NetEvent::Error(err) => {
                     app.net_state.loading = false;
+                    app.set_status(err);
+                }
+            }
+        }
+        while let Some(ev) = app.bt_worker.poll_event() {
+            match ev {
+                BtEvent::Snapshot(snap, msg) => {
+                    app.bt_state.snapshot = snap;
+                    app.bt_state.loading = false;
+                    if let Some(m) = msg {
+                        app.set_status(m);
+                    }
+                    app.dirty = true;
+                }
+                BtEvent::Error(err) => {
+                    app.bt_state.loading = false;
                     app.set_status(err);
                 }
             }

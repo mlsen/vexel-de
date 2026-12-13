@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use vexel_protocol::ipc::default_socket_path;
+use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
 use vexel_protocol::sys::network::{self, NetworkSnapshot};
 use vexel_protocol::{
     IpcMethod, IpcRequest, IpcResponse, OutputInfo, SystemStats, Theme, VexelConfig, WindowInfo,
@@ -622,6 +623,150 @@ impl NetworkWorker {
         });
     }
     pub fn poll_event(&self) -> Option<NetEvent> {
+        self.rx.try_recv().ok()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BtEvent {
+    Snapshot(BluetoothSnapshot, Option<String>),
+    Error(String),
+}
+
+enum BtCmd {
+    Refresh,
+    Scan,
+    SetPower(bool),
+    SetDiscoverable(bool),
+    Connect(String),
+    Disconnect(String),
+    Pair(String),
+    Trust(String, bool),
+    Remove(String),
+}
+
+pub struct BluetoothWorker {
+    tx: Sender<BtCmd>,
+    rx: Receiver<BtEvent>,
+}
+
+impl BluetoothWorker {
+    pub fn spawn() -> Self {
+        let (tx, cmd_rx) = mpsc::channel::<BtCmd>();
+        let (ev_tx, rx) = mpsc::channel::<BtEvent>();
+
+        let _ = thread::Builder::new()
+            .name("vexel-settings-bt".into())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        BtCmd::Refresh => {
+                            let snap = bluetooth::query_bluetooth_snapshot();
+                            let _ = ev_tx.send(BtEvent::Snapshot(snap, None));
+                        }
+                        BtCmd::Scan => {
+                            let snap = bluetooth::scan_for_devices(5);
+                            let _ = ev_tx.send(BtEvent::Snapshot(snap, None));
+                        }
+                        BtCmd::SetPower(on) => match bluetooth::set_powered(on) {
+                            Ok(m) => {
+                                thread::sleep(Duration::from_millis(500));
+                                let snap = bluetooth::query_bluetooth_snapshot();
+                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(BtEvent::Error(e));
+                            }
+                        },
+                        BtCmd::SetDiscoverable(on) => match bluetooth::set_discoverable(on) {
+                            Ok(m) => {
+                                let snap = bluetooth::query_bluetooth_snapshot();
+                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(BtEvent::Error(e));
+                            }
+                        },
+                        BtCmd::Connect(mac) => match bluetooth::connect_device(&mac) {
+                            Ok(m) => {
+                                let snap = bluetooth::query_bluetooth_snapshot();
+                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(BtEvent::Error(e));
+                            }
+                        },
+                        BtCmd::Disconnect(mac) => match bluetooth::disconnect_device(&mac) {
+                            Ok(m) => {
+                                let snap = bluetooth::query_bluetooth_snapshot();
+                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(BtEvent::Error(e));
+                            }
+                        },
+                        BtCmd::Pair(mac) => match bluetooth::pair_and_connect(&mac) {
+                            Ok(m) => {
+                                let snap = bluetooth::query_bluetooth_snapshot();
+                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(BtEvent::Error(e));
+                            }
+                        },
+                        BtCmd::Trust(mac, tr) => match bluetooth::set_trusted(&mac, tr) {
+                            Ok(m) => {
+                                let snap = bluetooth::query_bluetooth_snapshot();
+                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(BtEvent::Error(e));
+                            }
+                        },
+                        BtCmd::Remove(mac) => match bluetooth::remove_device(&mac) {
+                            Ok(m) => {
+                                let snap = bluetooth::query_bluetooth_snapshot();
+                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(BtEvent::Error(e));
+                            }
+                        },
+                    }
+                }
+            });
+
+        Self { tx, rx }
+    }
+
+    pub fn refresh(&self) {
+        let _ = self.tx.send(BtCmd::Refresh);
+    }
+    pub fn scan(&self) {
+        let _ = self.tx.send(BtCmd::Scan);
+    }
+    pub fn set_power(&self, on: bool) {
+        let _ = self.tx.send(BtCmd::SetPower(on));
+    }
+    pub fn set_discoverable(&self, on: bool) {
+        let _ = self.tx.send(BtCmd::SetDiscoverable(on));
+    }
+    pub fn connect(&self, mac: String) {
+        let _ = self.tx.send(BtCmd::Connect(mac));
+    }
+    pub fn disconnect(&self, mac: String) {
+        let _ = self.tx.send(BtCmd::Disconnect(mac));
+    }
+    pub fn pair(&self, mac: String) {
+        let _ = self.tx.send(BtCmd::Pair(mac));
+    }
+    pub fn trust(&self, mac: String, trusted: bool) {
+        let _ = self.tx.send(BtCmd::Trust(mac, trusted));
+    }
+    pub fn remove(&self, mac: String) {
+        let _ = self.tx.send(BtCmd::Remove(mac));
+    }
+    pub fn poll_event(&self) -> Option<BtEvent> {
         self.rx.try_recv().ok()
     }
 }
