@@ -164,6 +164,9 @@ struct SettingsApp {
     wallpaper_picking: bool,
 
     hovered: Option<SettingsHit>,
+    /// Minimal hover-only physical damage rect `(x, y, w, h)` to avoid full-window
+    /// SHM uploads when gliding the cursor across dense buttons (eliminates hover lag!).
+    hover_damage_only: Option<(i32, i32, i32, i32)>,
     dragging_volume: bool,
     status_msg: String,
     status_until: Option<Instant>,
@@ -191,10 +194,26 @@ impl SettingsApp {
         }
     }
 
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.hover_damage_only = None;
+    }
+
+    fn mark_hover_dirty(&mut self, rect: Option<(i32, i32, i32, i32)>) {
+        if !self.dirty || self.hover_damage_only.is_some() {
+            if let Some(r) = rect {
+                self.hover_damage_only = union_damage_rects(self.hover_damage_only, Some(r));
+            } else {
+                self.hover_damage_only = None;
+            }
+        }
+        self.dirty = true;
+    }
+
     fn set_status(&mut self, msg: impl Into<String>) {
         self.status_msg = msg.into();
         self.status_until = Some(Instant::now() + Duration::from_secs(4));
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn refresh_wm_state(&mut self) {
@@ -209,12 +228,12 @@ impl SettingsApp {
                 self.selected_output = 0;
             }
         }
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn save_and_apply(&mut self) {
         self.config.apply_to_theme(&mut self.theme);
-        self.dirty = true;
+        self.mark_dirty();
         if let Some(ref parse_err) = self.config_load_error {
             let bak = self.config_path.with_extension("kdl.bak");
             let _ = std::fs::copy(&self.config_path, &bak);
@@ -237,7 +256,7 @@ impl SettingsApp {
                         ));
                     }
                     Err(err) => {
-                        self.dirty = true;
+                        self.mark_dirty();
                         self.set_status(vexel_i18n::tf(
                             "settings.status.saved_wm_err",
                             &[("error", &err)],
@@ -301,14 +320,14 @@ impl SettingsApp {
             self.tools_state.disks_loading = true;
             self.tools_worker.refresh_disks();
         }
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn request_exit(&mut self) {
         if self.unsaved {
             self.confirm_discard = true;
             self.renderer.hovered_confirm = None;
-            self.dirty = true;
+            self.mark_dirty();
         } else {
             self.exit = true;
         }
@@ -453,13 +472,13 @@ impl SettingsApp {
                 let pages = self.ui_fonts.len().div_ceil(7).max(1);
                 let cur = self.ui_font_page as i32;
                 self.ui_font_page = (cur + delta).rem_euclid(pages as i32) as usize;
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::PageMonoFonts(delta) => {
                 let pages = self.mono_fonts.len().div_ceil(7).max(1);
                 let cur = self.mono_font_page as i32;
                 self.mono_font_page = (cur + delta).rem_euclid(pages as i32) as usize;
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::ResetFonts => {
                 self.config.fonts = FontConfig::default();
@@ -477,7 +496,7 @@ impl SettingsApp {
                 let pages = self.mono_fonts.len().div_ceil(7).max(1);
                 let cur = self.term_font_page as i32;
                 self.term_font_page = (cur + delta).rem_euclid(pages as i32) as usize;
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::SetTermFontSize(tenths) => {
                 self.config.terminal.font_size = (tenths as f32 / 10.0).clamp(8.0, 24.0);
@@ -516,7 +535,7 @@ impl SettingsApp {
             SettingsHit::SelectOutput(idx) => {
                 if idx < self.outputs.len() {
                     self.selected_output = idx;
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             SettingsHit::SetOutputScale(pct) => {
@@ -673,16 +692,16 @@ impl SettingsApp {
             }
             SettingsHit::StartCaptureNew => {
                 self.capturing_row = Some(None);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::CycleNewActionKind => {
                 self.new_action_kind = self.new_action_kind.next();
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::FocusNewCmd => {
                 self.new_cmd_focused = true;
                 self.new_cmd_input.focused = true;
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::AddKeybind => {
                 if self.new_key.is_empty() {
@@ -732,7 +751,7 @@ impl SettingsApp {
             SettingsHit::RecaptureRow(idx) => {
                 if idx < self.config.keybinds.len() {
                     self.capturing_row = Some(Some(idx));
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             SettingsHit::DeleteRow(idx) => {
@@ -755,7 +774,7 @@ impl SettingsApp {
                         s.muted = false;
                     }
                     self.sys_worker.set_volume(pct);
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             SettingsHit::ToggleMute => {
@@ -765,23 +784,23 @@ impl SettingsApp {
                 }
                 self.sys_worker.toggle_mute();
                 self.audio_worker.refresh();
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::AudioRefresh => {
                 self.sys_worker.refresh();
                 self.audio_state.loading = true;
                 self.audio_worker.refresh();
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::AudioSelectSink(name) => {
                 self.audio_state.loading = true;
                 self.audio_worker.select_sink(name);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::AudioSelectSource(name) => {
                 self.audio_state.loading = true;
                 self.audio_worker.select_source(name);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::AudioStepMic(delta) => {
                 let cur = self
@@ -796,14 +815,14 @@ impl SettingsApp {
                     s.muted = false;
                 }
                 self.audio_worker.set_mic_vol(next);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::AudioToggleMicMute => {
                 if let Some(s) = self.audio_state.snapshot.sources.iter_mut().find(|s| s.is_default) {
                     s.muted = !s.muted;
                 }
                 self.audio_worker.toggle_mic_mute();
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::AudioStepStream(idx, delta) => {
                 if let Some(st) = self.audio_state.snapshot.streams.iter_mut().find(|s| s.index == idx) {
@@ -811,14 +830,14 @@ impl SettingsApp {
                     st.volume_pct = next;
                     st.muted = false;
                     self.audio_worker.set_stream_vol(idx, next);
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             SettingsHit::AudioMuteStream(idx, mute) => {
                 if let Some(st) = self.audio_state.snapshot.streams.iter_mut().find(|s| s.index == idx) {
                     st.muted = mute;
                     self.audio_worker.set_stream_mute(idx, mute);
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             SettingsHit::ToggleWifi => {
@@ -827,12 +846,12 @@ impl SettingsApp {
                 self.net_state.snapshot.wifi_enabled = next;
                 self.net_state.loading = true;
                 self.net_worker.set_wifi(next);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetRescan => {
                 self.net_state.loading = true;
                 self.net_worker.refresh(true);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetToggleHotspot => {
                 let enable = !self.net_state.snapshot.hotspot_active;
@@ -842,7 +861,7 @@ impl SettingsApp {
                     format!("{}-Hotspot", self.host.hostname),
                     "vexel-hotspot".to_string(),
                 );
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetWifiAction(idx) => {
                 if let Some(ap) = self.net_state.snapshot.wifi_networks.get(idx).cloned() {
@@ -850,7 +869,7 @@ impl SettingsApp {
                         if let Some(dev) = self.net_state.snapshot.wifi_device.clone() {
                             self.net_state.loading = true;
                             self.net_worker.disconnect_device(dev);
-                            self.dirty = true;
+                            self.mark_dirty();
                         }
                     } else if ap.saved || !ap.is_secured() {
                         self.net_state.pw_ssid = None;
@@ -866,14 +885,14 @@ impl SettingsApp {
                         self.net_state.pw_text.clear();
                         self.net_state.pw_reveal = false;
                         self.net_state.focused_field = Some(NetTextField::WifiPassword);
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
             }
             SettingsHit::NetDisconnectDevice(dev) => {
                 self.net_state.loading = true;
                 self.net_worker.disconnect_device(dev);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetToggleConn(uuid, active) => {
                 self.net_state.loading = true;
@@ -882,7 +901,7 @@ impl SettingsApp {
                 } else {
                     self.net_worker.activate_conn(uuid);
                 }
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetDeleteConn(uuid) => {
                 if self.net_state.edit_uuid.as_deref() == Some(uuid.as_str()) {
@@ -890,12 +909,12 @@ impl SettingsApp {
                 }
                 self.net_state.loading = true;
                 self.net_worker.delete_conn(uuid);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetToggleAutoconnect(uuid, en) => {
                 self.net_state.loading = true;
                 self.net_worker.set_autoconnect(uuid, en);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetEditConn(uuid, name) => {
                 self.net_state.edit_uuid = Some(uuid.clone());
@@ -905,11 +924,11 @@ impl SettingsApp {
                 self.net_state.edit_gateway.clear();
                 self.net_state.edit_dns.clear();
                 self.net_worker.load_conn_ip4(uuid);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetEditSetManual(manual) => {
                 self.net_state.edit_manual = manual;
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetEditSave => {
                 if let Some(uuid) = self.net_state.edit_uuid.clone() {
@@ -921,21 +940,21 @@ impl SettingsApp {
                         self.net_state.edit_gateway.clone(),
                         self.net_state.edit_dns.clone(),
                     );
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             SettingsHit::NetEditClose => {
                 self.net_state.edit_uuid = None;
                 self.net_state.focused_field = None;
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetFocusField(field) => {
                 self.net_state.focused_field = Some(field);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetTogglePwReveal => {
                 self.net_state.pw_reveal = !self.net_state.pw_reveal;
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::NetPwSubmit => {
                 if let Some(ssid) = self.net_state.pw_ssid.take() {
@@ -953,25 +972,25 @@ impl SettingsApp {
                 self.net_state.pw_ssid = None;
                 self.net_state.pw_text.clear();
                 self.net_state.focused_field = None;
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::BtScan => {
                 self.bt_state.loading = true;
                 self.bt_worker.scan();
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::BtTogglePower => {
                 let next = !self.bt_state.snapshot.powered;
                 self.bt_state.snapshot.powered = next;
                 self.bt_state.loading = true;
                 self.bt_worker.set_power(next);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::BtToggleDiscoverable => {
                 let next = !self.bt_state.snapshot.discoverable;
                 self.bt_state.snapshot.discoverable = next;
                 self.bt_worker.set_discoverable(next);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::BtToggleConnect(mac, connected) => {
                 self.bt_state.loading = true;
@@ -980,36 +999,36 @@ impl SettingsApp {
                 } else {
                     self.bt_worker.connect(mac);
                 }
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::BtPair(mac) => {
                 self.bt_state.loading = true;
                 self.bt_worker.pair(mac);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::BtTrust(mac, trusted) => {
                 self.bt_worker.trust(mac, trusted);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::BtRemove(mac) => {
                 self.bt_state.loading = true;
                 self.bt_worker.remove(mac);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::PowerRefresh => {
                 self.power_state.loading = true;
                 self.power_worker.refresh();
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::PowerSetProfile(prof) => {
                 self.power_state.snapshot.active_profile = Some(prof);
                 self.power_worker.set_profile(prof);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::PowerSetChargeLimit(bat, pct) => {
                 self.power_state.loading = true;
                 self.power_worker.set_charge_limit(bat, pct);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::PowerSuspendNow => {
                 self.power_worker.suspend_now();
@@ -1021,29 +1040,29 @@ impl SettingsApp {
             SettingsHit::TimeRefresh => {
                 self.time_state.loading = true;
                 self.time_worker.refresh(false);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::TimeToggleNtp => {
                 let next = !self.time_state.snapshot.ntp_enabled;
                 self.time_state.loading = true;
                 self.time_worker.set_ntp(next);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::TimeSetTimezone(tz) => {
                 self.time_state.loading = true;
                 self.time_worker.set_timezone(tz);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::TimeFocusField(field) => {
                 self.time_state.focused_field = Some(field);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::TimeSetManual => {
                 let val = self.time_state.manual_input.trim().to_string();
                 if !val.is_empty() {
                     self.time_state.loading = true;
                     self.time_worker.set_manual_time(val);
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             SettingsHit::AppsRefresh => {
@@ -1054,12 +1073,12 @@ impl SettingsApp {
                     slot.current = desktop_id.clone();
                     let mimes = slot.apply_mimes.clone();
                     self.tools_worker.set_default_app(desktop_id, mimes);
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             SettingsHit::AutostartFocusInput => {
                 self.tools_state.autostart_focused = true;
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::AutostartAdd => {
                 let cmd = self.tools_state.autostart_input.trim().to_string();
@@ -1079,12 +1098,12 @@ impl SettingsApp {
             SettingsHit::PrintersRefresh => {
                 self.tools_state.printers_loading = true;
                 self.tools_worker.refresh_printers(false);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::PrintersDiscover => {
                 self.tools_state.printers_loading = true;
                 self.tools_worker.refresh_printers(true);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::PrinterSetDefault(name) => {
                 self.tools_worker.set_default_printer(name);
@@ -1098,12 +1117,12 @@ impl SettingsApp {
             SettingsHit::PrinterAddUri(uri) => {
                 self.tools_state.printers_loading = true;
                 self.tools_worker.add_printer_uri(uri);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::DisksRefresh => {
                 self.tools_state.disks_loading = true;
                 self.tools_worker.refresh_disks();
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::DiskToggleMount(path, mounted) => {
                 self.tools_state.disks_loading = true;
@@ -1112,12 +1131,12 @@ impl SettingsApp {
                 } else {
                     self.tools_worker.mount_part(path);
                 }
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::DiskEject(path) => {
                 self.tools_state.disks_loading = true;
                 self.tools_worker.eject_disk(path);
-                self.dirty = true;
+                self.mark_dirty();
             }
             SettingsHit::RefreshAudioNet => {
                 self.sys_worker.refresh();
@@ -1381,6 +1400,7 @@ impl SettingsApp {
             .unwrap_or(true);
         if need_new {
             self.canvas = Canvas::new(phys_w, phys_h);
+            self.hover_damage_only = None;
         }
         let Some(canvas) = self.canvas.as_mut() else {
             return;
@@ -1459,7 +1479,15 @@ impl SettingsApp {
         let surf = self.window.wl_surface();
         surf.set_buffer_scale(buf_scale as i32);
         let _ = buffer.attach_to(surf);
-        surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        if let Some((dx, dy, dw, dh)) = self.hover_damage_only.take() {
+            let cx = dx.clamp(0, phys_w as i32);
+            let cy = dy.clamp(0, phys_h as i32);
+            let cw = dw.min((phys_w as i32 - cx).max(1));
+            let ch = dh.min((phys_h as i32 - cy).max(1));
+            surf.damage_buffer(cx, cy, cw, ch);
+        } else {
+            surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        }
         surf.frame(qh, surf.clone());
         self.frame_pending = true;
         self.last_commit = Instant::now();
@@ -1543,7 +1571,7 @@ impl CompositorHandler for SettingsApp {
         let next = new_factor.clamp(1, 3) as u32;
         if self.buf_scale != next {
             self.buf_scale = next;
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
     fn transform_changed(
@@ -1611,7 +1639,7 @@ impl WindowHandler for SettingsApp {
             self.height = h.get().max(480);
         }
         self.configured = true;
-        self.dirty = true;
+        self.mark_dirty();
     }
 }
 
@@ -1700,7 +1728,7 @@ impl KeyboardHandler for SettingsApp {
             match sym {
                 Keysym::Escape => {
                     self.confirm_discard = false;
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 Keysym::Return | Keysym::KP_Enter => {
                     self.exit = true;
@@ -1719,7 +1747,7 @@ impl KeyboardHandler for SettingsApp {
                 && !self.modifiers.shift
             {
                 self.capturing_row = None;
-                self.dirty = true;
+                self.mark_dirty();
                 return;
             }
             if let Some(key_name) = keysym_to_config_name(sym) {
@@ -1757,7 +1785,7 @@ impl KeyboardHandler for SettingsApp {
                     }
                 }
                 self.capturing_row = None;
-                self.dirty = true;
+                self.mark_dirty();
             }
             return;
         }
@@ -1774,7 +1802,7 @@ impl KeyboardHandler for SettingsApp {
         if self.modifiers.ctrl && (sym == Keysym::f || sym == Keysym::F) {
             self.search_input.focused = true;
             self.new_cmd_focused = false;
-            self.dirty = true;
+            self.mark_dirty();
             return;
         }
 
@@ -1787,7 +1815,7 @@ impl KeyboardHandler for SettingsApp {
                         self.net_state.pw_text.clear();
                     }
                     self.net_state.focused_field = None;
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 Keysym::Return | Keysym::KP_Enter => {
                     if field == NetTextField::WifiPassword {
@@ -1803,7 +1831,7 @@ impl KeyboardHandler for SettingsApp {
                         NetTextField::Ip4Gateway => NetTextField::Ip4Dns,
                         NetTextField::Ip4Dns => NetTextField::Ip4Addr,
                     });
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 Keysym::BackSpace => {
                     let target = match field {
@@ -1813,7 +1841,7 @@ impl KeyboardHandler for SettingsApp {
                         NetTextField::Ip4Dns => &mut self.net_state.edit_dns,
                     };
                     target.pop();
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 _ => {
                     if let Some(ref utf8) = event.utf8 {
@@ -1823,11 +1851,15 @@ impl KeyboardHandler for SettingsApp {
                             NetTextField::Ip4Gateway => &mut self.net_state.edit_gateway,
                             NetTextField::Ip4Dns => &mut self.net_state.edit_dns,
                         };
+                        let mut changed = false;
                         for ch in utf8.chars() {
                             if !ch.is_control() && target.len() < 128 {
                                 target.push(ch);
-                                self.dirty = true;
+                                changed = true;
                             }
+                        }
+                        if changed {
+                            self.mark_dirty();
                         }
                     }
                 }
@@ -1840,14 +1872,14 @@ impl KeyboardHandler for SettingsApp {
             match sym {
                 Keysym::Escape => {
                     self.time_state.focused_field = None;
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 Keysym::Return | Keysym::KP_Enter => {
                     if field == TimeTextField::ManualTime {
                         self.handle_click(SettingsHit::TimeSetManual, 0.0);
                     } else {
                         self.time_state.focused_field = None;
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
                 Keysym::BackSpace => {
@@ -1856,7 +1888,7 @@ impl KeyboardHandler for SettingsApp {
                         TimeTextField::TzFilter => &mut self.time_state.tz_filter,
                     };
                     target.pop();
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 _ => {
                     if let Some(ref utf8) = event.utf8 {
@@ -1864,11 +1896,15 @@ impl KeyboardHandler for SettingsApp {
                             TimeTextField::ManualTime => &mut self.time_state.manual_input,
                             TimeTextField::TzFilter => &mut self.time_state.tz_filter,
                         };
+                        let mut changed = false;
                         for ch in utf8.chars() {
                             if !ch.is_control() && target.len() < 64 {
                                 target.push(ch);
-                                self.dirty = true;
+                                changed = true;
                             }
+                        }
+                        if changed {
+                            self.mark_dirty();
                         }
                     }
                 }
@@ -1881,21 +1917,21 @@ impl KeyboardHandler for SettingsApp {
             match sym {
                 Keysym::Escape => {
                     self.tools_state.autostart_focused = false;
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 Keysym::Return | Keysym::KP_Enter => {
                     self.handle_click(SettingsHit::AutostartAdd, 0.0);
                 }
                 Keysym::BackSpace => {
                     self.tools_state.autostart_input.pop();
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 _ => {
                     if let Some(ref utf8) = event.utf8 {
                         for ch in utf8.chars() {
                             if !ch.is_control() && self.tools_state.autostart_input.len() < 160 {
                                 self.tools_state.autostart_input.push(ch);
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                         }
                     }
@@ -1915,7 +1951,7 @@ impl KeyboardHandler for SettingsApp {
                 self.modifiers.alt,
             ) {
                 TextInputEvent::Changed | TextInputEvent::Moved => {
-                    self.dirty = true;
+                    self.mark_dirty();
                     if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
                         self.key_repeater.on_press((event.raw_code, sym, event.utf8));
                     }
@@ -1926,11 +1962,11 @@ impl KeyboardHandler for SettingsApp {
                     } else {
                         self.search_input.focused = false;
                     }
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 TextInputEvent::Submitted => {
                     self.search_input.focused = false;
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 TextInputEvent::Ignored => {}
             }
@@ -1948,7 +1984,7 @@ impl KeyboardHandler for SettingsApp {
                 self.modifiers.alt,
             ) {
                 TextInputEvent::Changed | TextInputEvent::Moved => {
-                    self.dirty = true;
+                    self.mark_dirty();
                     if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
                         self.key_repeater.on_press((event.raw_code, sym, event.utf8));
                     }
@@ -1956,7 +1992,7 @@ impl KeyboardHandler for SettingsApp {
                 TextInputEvent::Cancelled => {
                     self.new_cmd_focused = false;
                     self.new_cmd_input.focused = false;
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 TextInputEvent::Submitted => {
                     self.new_cmd_focused = false;
@@ -2036,7 +2072,7 @@ impl PointerHandler for SettingsApp {
                         });
                         if next_hov != self.renderer.hovered_confirm {
                             self.renderer.hovered_confirm = next_hov;
-                            self.dirty = true;
+                            self.mark_dirty();
                         }
                         continue;
                     }
@@ -2046,7 +2082,7 @@ impl PointerHandler for SettingsApp {
                                 let next = sb.offset_for_pointer(py, grab_off);
                                 if next != self.kb_scroll {
                                     self.kb_scroll = next;
-                                    self.dirty = true;
+                                    self.mark_dirty();
                                 }
                             }
                         } else if let Some(sb) = self.renderer.content_scrollbar {
@@ -2054,7 +2090,7 @@ impl PointerHandler for SettingsApp {
                                 .clamp(0.0, self.renderer.content_max_scroll);
                             if (next - self.page_scroll).abs() > 0.25 {
                                 self.page_scroll = next;
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                         }
                         continue;
@@ -2069,7 +2105,7 @@ impl PointerHandler for SettingsApp {
                                     s.muted = false;
                                 }
                                 self.sys_worker.set_volume(pct);
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                         }
                         continue;
@@ -2080,12 +2116,14 @@ impl PointerHandler for SettingsApp {
                         .is_some();
                     if sb_hov != self.renderer.hovered_scrollbar {
                         self.renderer.hovered_scrollbar = sb_hov;
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                     let hit = self.renderer.hit_test(px, py);
                     if hit != self.hovered {
+                        let r1 = self.hovered.as_ref().and_then(|h| self.renderer.hit_rect_for(h));
+                        let r2 = hit.as_ref().and_then(|h| self.renderer.hit_rect_for(h));
                         self.hovered = hit;
-                        self.dirty = true;
+                        self.mark_hover_dirty(union_damage_rects(r1, r2));
                     }
                 }
                 PointerEventKind::Leave { .. } => {
@@ -2094,10 +2132,17 @@ impl PointerHandler for SettingsApp {
                         || self.renderer.hovered_scrollbar
                         || self.renderer.hovered_confirm.is_some()
                     {
+                        let rect = if self.renderer.hovered_scrollbar
+                            || self.renderer.hovered_confirm.is_some()
+                        {
+                            None
+                        } else {
+                            self.hovered.as_ref().and_then(|h| self.renderer.hit_rect_for(h))
+                        };
                         self.hovered = None;
                         self.renderer.hovered_scrollbar = false;
                         self.renderer.hovered_confirm = None;
-                        self.dirty = true;
+                        self.mark_hover_dirty(rect);
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
@@ -2107,7 +2152,7 @@ impl PointerHandler for SettingsApp {
                                 self.exit = true;
                             } else if cancel.contains(px, py) {
                                 self.confirm_discard = false;
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                         }
                         continue;
@@ -2119,14 +2164,14 @@ impl PointerHandler for SettingsApp {
                             self.search_input.clear();
                             self.search_input.focused = true;
                             self.new_cmd_focused = false;
-                            self.dirty = true;
+                            self.mark_dirty();
                             continue;
                         }
                         if draw_res.box_rect.contains(px, py) {
                             self.search_input.focused = true;
                             self.new_cmd_focused = false;
                             self.capturing_row = None;
-                            self.dirty = true;
+                            self.mark_dirty();
                             continue;
                         }
                     }
@@ -2136,7 +2181,7 @@ impl PointerHandler for SettingsApp {
                         if draw_res.action_rect.is_some_and(|r| r.contains(px, py)) {
                             self.new_cmd_input.clear();
                             self.new_cmd_focused = true;
-                            self.dirty = true;
+                            self.mark_dirty();
                             continue;
                         }
                     }
@@ -2148,7 +2193,7 @@ impl PointerHandler for SettingsApp {
                         match sb_hit {
                             ScrollbarHit::Thumb => {
                                 self.dragging_scrollbar = Some((is_kb, py - sb.thumb.y));
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                             ScrollbarHit::TrackAbove => {
                                 if is_kb {
@@ -2158,7 +2203,7 @@ impl PointerHandler for SettingsApp {
                                 } else {
                                     self.page_scroll = (self.page_scroll - 160.0).max(0.0);
                                 }
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                             ScrollbarHit::TrackBelow => {
                                 if is_kb {
@@ -2169,7 +2214,7 @@ impl PointerHandler for SettingsApp {
                                     self.page_scroll = (self.page_scroll + 160.0)
                                         .min(self.renderer.content_max_scroll);
                                 }
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                             ScrollbarHit::None => {}
                         }
@@ -2177,18 +2222,19 @@ impl PointerHandler for SettingsApp {
                     }
 
                     if let Some(hit) = self.renderer.hit_test(px, py) {
+                        self.hover_damage_only = None;
                         self.handle_click(hit, px);
                     } else {
                         self.capturing_row = None;
                         self.new_cmd_focused = false;
                         self.search_input.focused = false;
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     self.dragging_volume = false;
                     if self.dragging_scrollbar.take().is_some() {
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
@@ -2208,7 +2254,7 @@ impl PointerHandler for SettingsApp {
                                 .clamp(0.0, self.renderer.sidebar_max_scroll);
                             if (next - self.sidebar_scroll).abs() > 0.1 {
                                 self.sidebar_scroll = next;
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                         } else if self.page == SettingsPage::Keybinds {
                             let total = self.config.keybinds.len();
@@ -2217,13 +2263,13 @@ impl PointerHandler for SettingsApp {
                             self.kb_scroll = (self.kb_scroll as isize + (step * 2) as isize)
                                 .clamp(0, max_scroll as isize)
                                 as usize;
-                            self.dirty = true;
+                            self.mark_dirty();
                         } else if self.renderer.content_max_scroll > 0.5 {
                             let next = (self.page_scroll + step as f32 * 44.0)
                                 .clamp(0.0, self.renderer.content_max_scroll);
                             if (next - self.page_scroll).abs() > 0.1 {
                                 self.page_scroll = next;
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                         }
                     }
@@ -2400,6 +2446,7 @@ fn main() {
         wallpaper_picking: false,
 
         hovered: None,
+        hover_damage_only: None,
         dragging_volume: false,
         status_msg: initial_status_msg,
         status_until: initial_status_until,
@@ -2466,7 +2513,7 @@ fn main() {
                     ),
                     TextInputEvent::Changed | TextInputEvent::Moved
                 ) {
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
             } else if app.new_cmd_focused
                 && matches!(
@@ -2480,7 +2527,7 @@ fn main() {
                     TextInputEvent::Changed | TextInputEvent::Moved
                 )
             {
-                app.dirty = true;
+                app.mark_dirty();
             }
         }
 
@@ -2516,7 +2563,7 @@ fn main() {
 
         if let Some(an) = app.sys_worker.poll_latest() {
             app.audio_net = an;
-            app.dirty = true;
+            app.mark_dirty();
         }
         while let Some(ev) = app.net_worker.poll_event() {
             match ev {
@@ -2527,7 +2574,7 @@ fn main() {
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
                 NetEvent::ConnectionIp4 {
                     uuid,
@@ -2541,7 +2588,7 @@ fn main() {
                         app.net_state.edit_addr = addr;
                         app.net_state.edit_gateway = gateway;
                         app.net_state.edit_dns = dns;
-                        app.dirty = true;
+                        app.mark_dirty();
                     }
                 }
                 NetEvent::Error(err) => {
@@ -2558,7 +2605,7 @@ fn main() {
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
                 BtEvent::Error(err) => {
                     app.bt_state.loading = false;
@@ -2573,7 +2620,7 @@ fn main() {
             }
             app.audio_state.snapshot = snap;
             app.audio_state.loading = false;
-            app.dirty = true;
+            app.mark_dirty();
         }
         while let Some(ev) = app.power_worker.poll_event() {
             match ev {
@@ -2583,7 +2630,7 @@ fn main() {
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
                 PowerEvent::Error(err) => {
                     app.power_state.loading = false;
@@ -2602,7 +2649,7 @@ fn main() {
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
                 TimeEvent::Error(err) => {
                     app.time_state.loading = false;
@@ -2617,7 +2664,7 @@ fn main() {
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
                 ToolsEvent::Printers(snap, msg) => {
                     app.tools_state.printers = snap;
@@ -2625,7 +2672,7 @@ fn main() {
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
                 ToolsEvent::Disks(snap, msg) => {
                     app.tools_state.disks = snap;
@@ -2633,7 +2680,7 @@ fn main() {
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
                 ToolsEvent::Error(err) => {
                     app.tools_state.printers_loading = false;
@@ -2643,7 +2690,7 @@ fn main() {
             }
         }
 
-        if app.last_poll.elapsed() >= Duration::from_millis(5000) {
+        if app.last_poll.elapsed() >= Duration::from_millis(10_000) {
             app.last_poll = Instant::now();
             if let Some(stats) = ipc_get_stats() {
                 let changed = app.stats.as_ref().is_none_or(|prev| {
@@ -2654,7 +2701,7 @@ fn main() {
                 });
                 app.stats = Some(stats);
                 if changed {
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
             }
             if let Some(t) = ipc_get_theme() {
@@ -2664,14 +2711,14 @@ fn main() {
                     || (t.typography.ui_scale - app.theme.typography.ui_scale).abs() > 0.01
                 {
                     app.theme = t;
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
             }
             if let Some(locale_info) = query_wm_locale() {
                 if locale_info.active != vexel_i18n::current_locale() {
                     vexel_i18n::set_locale(&locale_info.active);
                     app.window.set_title(vexel_i18n::t("settings.window_title"));
-                    app.dirty = true;
+                    app.mark_dirty();
                 }
             }
         }
@@ -2680,7 +2727,7 @@ fn main() {
             if Instant::now() >= until {
                 app.status_until = None;
                 app.status_msg.clear();
-                app.dirty = true;
+                app.mark_dirty();
             }
         }
 
@@ -2731,6 +2778,22 @@ fn main() {
     }
     if ctl_listener.is_some() {
         let _ = std::fs::remove_file(settings_socket_path());
+    }
+}
+
+fn union_damage_rects(
+    a: Option<(i32, i32, i32, i32)>,
+    b: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some((ax, ay, aw, ah)), Some((bx, by, bw, bh))) => {
+            let x0 = ax.min(bx);
+            let y0 = ay.min(by);
+            let x1 = (ax + aw).max(bx + bw);
+            let y1 = (ay + ah).max(by + bh);
+            Some((x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)))
+        }
     }
 }
 

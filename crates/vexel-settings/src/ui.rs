@@ -355,6 +355,34 @@ impl SettingsRenderer {
         None
     }
 
+    /// Returns the physical-pixel bounding box `(x, y, w, h)` of a hit target so hover-only
+    /// repaints can emit minimal `wl_surface.damage_buffer` rects instead of full-window uploads.
+    pub fn hit_rect_for(&self, target: &SettingsHit) -> Option<(i32, i32, i32, i32)> {
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        let mut found = false;
+        for h in &self.hits {
+            if &h.hit == target {
+                min_x = min_x.min(h.x);
+                min_y = min_y.min(h.y);
+                max_x = max_x.max(h.x + h.w);
+                max_y = max_y.max(h.y + h.h);
+                found = true;
+            }
+        }
+        if !found {
+            return None;
+        }
+        let pad = 6;
+        let x0 = (min_x.floor() as i32 - pad).max(0);
+        let y0 = (min_y.floor() as i32 - pad).max(0);
+        let x1 = max_x.ceil() as i32 + pad;
+        let y1 = max_y.ceil() as i32 + pad;
+        Some((x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)))
+    }
+
     pub fn hit_test_scrollbar(&self, px: f32, py: f32, scale: f32) -> Option<(bool, ScrollbarMetrics, ScrollbarHit)> {
         let slop = 5.0 * scale;
         if let Some(sb) = self.kb_scrollbar {
@@ -2026,7 +2054,7 @@ impl SettingsRenderer {
 
         // Card 3: Night-Light (DRM Gamma-LUT) & Variable Refresh Rate (VRR)
         let nl_y = det_y + det_h + 12.0 * s;
-        let nl_h = 114.0 * s;
+        let nl_h = 156.0 * s;
         canvas.fill_rounded_rect(x, nl_y, w, nl_h, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, nl_y, w, nl_h, 9.0 * s, 1.0, c_border);
 
@@ -2049,10 +2077,25 @@ impl SettingsRenderer {
                 ..Default::default()
             },
         );
+        text.draw_text_ellipsized(
+            canvas,
+            &vexel_i18n::t("settings.displays.night_light_desc"),
+            (x + 14.0 * s) as i32,
+            (nl_y + 30.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (16.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 10.8 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
 
         let nl_toggle = SettingsHit::ToggleNightLight;
         let mut nx = x + 14.0 * s;
-        let ny1 = nl_y + 38.0 * s;
+        let ny1 = nl_y + 52.0 * s;
         let nl_lbl = if st.config.night_light_enabled {
             vexel_i18n::t("settings.displays.night_light_on")
         } else {
@@ -2076,7 +2119,7 @@ impl SettingsRenderer {
             nx += 68.0 * s;
         }
 
-        let ny2 = nl_y + 74.0 * s;
+        let ny2 = nl_y + 92.0 * s;
         let vrr_lbl = vexel_i18n::t("settings.displays.vrr_label");
         text.draw_text(
             canvas,
@@ -2088,6 +2131,7 @@ impl SettingsRenderer {
             TextStyle {
                 font_family: ui_font,
                 size: 11.5 * s,
+                bold: true,
                 color: c_text_sec,
                 align: TextAlign::Left,
                 ..Default::default()
@@ -2108,6 +2152,22 @@ impl SettingsRenderer {
             );
             vx += pw + 8.0 * s;
         }
+        text.draw_text_ellipsized(
+            canvas,
+            &vexel_i18n::t("settings.displays.vrr_desc"),
+            (x + 14.0 * s) as i32,
+            (nl_y + 124.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (18.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 10.8 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        self.track_bottom(nl_y + nl_h);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3090,7 +3150,7 @@ impl SettingsRenderer {
 
         // Card 1: Keyboard XKB
         let kb_y = y + 54.0 * s;
-        let kb_h = 166.0 * s;
+        let kb_h = 188.0 * s;
         canvas.fill_rounded_rect(x, kb_y, w, kb_h, 8.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, kb_y, w, kb_h, 8.0 * s, 1.0, c_border);
 
@@ -3116,6 +3176,21 @@ impl SettingsRenderer {
                 ..Default::default()
             },
         );
+        text.draw_text_ellipsized(
+            canvas,
+            &vexel_i18n::t("settings.input.keyboard_desc"),
+            (x + 14.0 * s) as i32,
+            (kb_y + 32.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (16.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 10.8 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
 
         let layouts: &[(&str, &str, &str)] = &[
             ("us", "altgr-intl", "US AltGr-Intl"),
@@ -3124,7 +3199,7 @@ impl SettingsRenderer {
             ("us", "", "English (US)"),
         ];
         let mut lx = x + 14.0 * s;
-        let ly = kb_y + 42.0 * s;
+        let ly = kb_y + 56.0 * s;
         for &(lay, var, lbl) in layouts {
             let hit = SettingsHit::SetKbLayout(lay, var);
             let pw = 108.0 * s;
@@ -3138,7 +3213,7 @@ impl SettingsRenderer {
         }
 
         // Repeat delay & rate steppers + Caps Lock -> Escape option
-        let row2_y = kb_y + 88.0 * s;
+        let row2_y = kb_y + 102.0 * s;
         text.draw_text(
             canvas,
             &vexel_i18n::tf(
@@ -3196,7 +3271,7 @@ impl SettingsRenderer {
             caps_hit,
         );
 
-        let row3_y = kb_y + 124.0 * s;
+        let row3_y = kb_y + 140.0 * s;
         text.draw_text(
             canvas,
             &vexel_i18n::tf(
@@ -3229,7 +3304,7 @@ impl SettingsRenderer {
 
         // Card 2: Pointer / Touchpad (libinput)
         let ptr_y = kb_y + kb_h + 14.0 * s;
-        let ptr_h = 152.0 * s;
+        let ptr_h = 174.0 * s;
         canvas.fill_rounded_rect(x, ptr_y, w, ptr_h, 8.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, ptr_y, w, ptr_h, 8.0 * s, 1.0, c_border);
 
@@ -3247,6 +3322,21 @@ impl SettingsRenderer {
                 size: 13.0 * s,
                 bold: true,
                 color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        text.draw_text_ellipsized(
+            canvas,
+            &vexel_i18n::t("settings.input.pointer_desc"),
+            (x + 14.0 * s) as i32,
+            (ptr_y + 32.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (16.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 10.8 * s,
+                color: c_muted,
                 align: TextAlign::Left,
                 ..Default::default()
             },
@@ -3282,7 +3372,7 @@ impl SettingsRenderer {
             ),
         ];
         let mut tx = x + 14.0 * s;
-        let ty = ptr_y + 44.0 * s;
+        let ty = ptr_y + 56.0 * s;
         for (hit, lbl, active) in toggles {
             let pw = 148.0 * s;
             self.draw_pill_btn(
@@ -3292,7 +3382,7 @@ impl SettingsRenderer {
             tx += pw + 8.0 * s;
         }
 
-        let sp_y = ptr_y + 94.0 * s;
+        let sp_y = ptr_y + 108.0 * s;
         text.draw_text(
             canvas,
             &vexel_i18n::tf(
@@ -3388,7 +3478,7 @@ impl SettingsRenderer {
 
         // Card 1: Focus & Virtual Desktops
         let c1_y = y + 54.0 * s;
-        let c1_h = 116.0 * s;
+        let c1_h = 152.0 * s;
         canvas.fill_rounded_rect(x, c1_y, w, c1_h, 8.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, c1_y, w, c1_h, 8.0 * s, 1.0, c_border);
 
@@ -3403,6 +3493,21 @@ impl SettingsRenderer {
             st.config.focus_follows_mouse, st.hovered == Some(&ffm_hit),
             c_surface, c_border, c_accent, c_accent_txt, c_text, ui_font, ffm_hit,
         );
+        text.draw_text_ellipsized(
+            canvas,
+            &vexel_i18n::t("settings.desktop.ffm_desc"),
+            (x + 14.0 * s) as i32,
+            (c1_y + 48.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (16.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 10.8 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
 
         text.draw_text(
             canvas,
@@ -3411,7 +3516,7 @@ impl SettingsRenderer {
                 &[("count", &st.config.desktops.to_string())],
             ),
             (x + 14.0 * s) as i32,
-            (c1_y + 62.0 * s) as i32,
+            (c1_y + 78.0 * s) as i32,
             (170.0 * s) as i32,
             (28.0 * s) as i32,
             TextStyle {
@@ -3428,12 +3533,27 @@ impl SettingsRenderer {
             let hit = SettingsHit::SetDesktopCount(cnt);
             let lbl = cnt.to_string();
             self.draw_pill_btn(
-                canvas, text, s, dx, c1_y + 62.0 * s, 38.0 * s, 28.0 * s, &lbl,
+                canvas, text, s, dx, c1_y + 78.0 * s, 38.0 * s, 28.0 * s, &lbl,
                 st.config.desktops == cnt, st.hovered == Some(&hit),
                 c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, hit,
             );
             dx += 44.0 * s;
         }
+        text.draw_text_ellipsized(
+            canvas,
+            &vexel_i18n::t("settings.desktop.desktops_desc"),
+            (x + 14.0 * s) as i32,
+            (c1_y + 114.0 * s) as i32,
+            (w - 28.0 * s) as i32,
+            (18.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 10.8 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
 
         // Card 1b: Taskbar Configuration
         let tb_y = c1_y + c1_h + 14.0 * s;
