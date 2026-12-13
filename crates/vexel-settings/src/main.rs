@@ -50,10 +50,10 @@ use wayland_client::{
 
 use crate::backend::{
     bind_settings_socket, bundled_theme_choices, fallback_theme, ipc_get_stats, ipc_get_theme,
-    ipc_list_outputs, ipc_reload, ipc_set_locale, ipc_set_output_scale, ipc_set_scale,
-    ipc_set_theme, ipc_spawn, load_active_config, read_host_info, settings_socket_path,
-    try_forward_to_running_instance, AudioNetStatus, AudioWorker, BluetoothWorker, BtEvent,
-    HostInfo, NetEvent, NetworkWorker, SysControlWorker, ThemeChoice,
+    ipc_list_outputs, ipc_reload, ipc_set_locale, ipc_set_output_config, ipc_set_output_scale,
+    ipc_set_scale, ipc_set_theme, ipc_spawn, load_active_config, read_host_info,
+    settings_socket_path, try_forward_to_running_instance, AudioNetStatus, AudioWorker,
+    BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, SysControlWorker, ThemeChoice,
 };
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
@@ -488,6 +488,9 @@ impl SettingsApp {
                 if let Some(out) = self.outputs.get(self.selected_output).cloned() {
                     if pct == 0 {
                         self.config.output_scales.remove(&out.name);
+                        if let Some(ocfg) = self.config.outputs.get_mut(&out.name) {
+                            ocfg.scale = None;
+                        }
                         let global = self
                             .config
                             .ui_scale
@@ -502,6 +505,7 @@ impl SettingsApp {
                     } else {
                         let sc = (pct as f32 / 100.0).clamp(0.5, 3.0);
                         self.config.output_scales.insert(out.name.clone(), sc);
+                        self.config.outputs.entry(out.name.clone()).or_default().scale = Some(sc);
                         self.unsaved = true;
                         match ipc_set_output_scale(&out.name, sc) {
                             Ok(()) => {
@@ -513,6 +517,102 @@ impl SettingsApp {
                             }
                             Err(e) => self.set_status(format!("{}: {e}", out.name)),
                         }
+                    }
+                }
+            }
+            SettingsHit::SetOutputPrimary => {
+                if let Some(out) = self.outputs.get(self.selected_output).cloned() {
+                    for ocfg in self.config.outputs.values_mut() {
+                        ocfg.primary = false;
+                    }
+                    self.config.outputs.entry(out.name.clone()).or_default().primary = true;
+                    let _ = ipc_set_output_config(
+                        &out.name,
+                        None,
+                        None,
+                        None,
+                        Some(true),
+                        None,
+                        None,
+                        None,
+                    );
+                    self.selected_output = 0;
+                    self.save_and_apply();
+                    self.refresh_wm_state();
+                }
+            }
+            SettingsHit::SetOutputTransform(tr) => {
+                if let Some(out) = self.outputs.get(self.selected_output).cloned() {
+                    self.config.outputs.entry(out.name.clone()).or_default().transform = tr;
+                    let _ = ipc_set_output_config(
+                        &out.name,
+                        None,
+                        None,
+                        Some(tr),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    self.save_and_apply();
+                    self.refresh_wm_state();
+                }
+            }
+            SettingsHit::SetOutputMode(w, h, hz) => {
+                if let Some(out) = self.outputs.get(self.selected_output).cloned() {
+                    self.config.outputs.entry(out.name.clone()).or_default().mode =
+                        Some(format!("{w}x{h}@{:.0}", hz as f32 / 1000.0));
+                    let _ = ipc_set_output_config(
+                        &out.name,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(w),
+                        Some(h),
+                        Some(hz),
+                    );
+                    self.save_and_apply();
+                    self.refresh_wm_state();
+                }
+            }
+            SettingsHit::PlaceOutput(dx, dy) => {
+                if let Some(out) = self.outputs.get(self.selected_output).cloned() {
+                    if dx == 0 && dy == 0 {
+                        for ocfg in self.config.outputs.values_mut() {
+                            ocfg.x = None;
+                            ocfg.y = None;
+                        }
+                        self.save_and_apply();
+                        self.refresh_wm_state();
+                    } else if let Some(anchor) = self
+                        .outputs
+                        .iter()
+                        .enumerate()
+                        .find(|(i, _)| *i != self.selected_output)
+                        .map(|(_, o)| o.clone())
+                    {
+                        let (nx, ny) = match (dx, dy) {
+                            (-1, 0) => (anchor.x - out.logical_width, anchor.y),
+                            (1, 0) => (anchor.x + anchor.logical_width, anchor.y),
+                            (0, -1) => (anchor.x, anchor.y - out.logical_height),
+                            _ => (anchor.x, anchor.y + anchor.logical_height),
+                        };
+                        let ocfg = self.config.outputs.entry(out.name.clone()).or_default();
+                        ocfg.x = Some(nx);
+                        ocfg.y = Some(ny);
+                        let _ = ipc_set_output_config(
+                            &out.name,
+                            Some(nx),
+                            Some(ny),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        self.save_and_apply();
+                        self.refresh_wm_state();
                     }
                 }
             }

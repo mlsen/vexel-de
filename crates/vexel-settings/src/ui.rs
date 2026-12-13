@@ -3,7 +3,7 @@ use std::path::Path;
 
 use vexel_protocol::{
     Appearance, BindAction, ColorSchemePreference, CursorStyle, KeyboardLayoutVisibility,
-    OutputInfo, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowRule,
+    OutputInfo, OutputTransform, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowRule,
 };
 use vexel_ui::{
     draw_confirm_modal, render_theme_wallpaper, Canvas, Color, ScrollbarHit, ScrollbarMetrics,
@@ -134,6 +134,10 @@ pub enum SettingsHit {
     // Displays
     SelectOutput(usize),
     SetOutputScale(u32), // 0 = Auto (remove override), else scale * 100
+    SetOutputPrimary,
+    SetOutputTransform(OutputTransform),
+    SetOutputMode(i32, i32, i32), // width, height, refresh_mhz
+    PlaceOutput(i8, i8),          // (-1,0)=left, (1,0)=right, (0,-1)=above, (0,1)=below, (0,0)=reset
     RefreshOutputs,
     ToggleNightLight,
     SetNightLightTemp(u32),
@@ -1664,10 +1668,15 @@ impl SettingsRenderer {
                     if sel { c_accent } else { c_border },
                 );
 
-                // Monitor badge number + name + resolution + scale
+                // Monitor badge number + name + primary star + resolution + scale
+                let mon_hdr = if o.primary {
+                    format!("★ {} ({})", o.name, idx + 1)
+                } else {
+                    format!("{} ({})", o.name, idx + 1)
+                };
                 text.draw_text(
                     canvas,
-                    &format!("{}  ({})", o.name, idx + 1),
+                    &mon_hdr,
                     (rx + 8.0 * s) as i32,
                     (ry + rh * 0.24) as i32,
                     (rw - 16.0 * s) as i32,
@@ -1701,9 +1710,21 @@ impl SettingsRenderer {
             }
         }
 
-        // Selected Monitor Detail & Per-Output Scale Card
+        // Selected Monitor Detail, Scale, Rotation, Arrangement & Modes Card
         let det_y = map_y + map_h + 12.0 * s;
-        let det_h = 136.0 * s;
+        let has_modes = st
+            .outputs
+            .get(st.selected_output)
+            .map(|o| !o.available_modes.is_empty())
+            .unwrap_or(false);
+        let has_multi = st.outputs.len() > 1;
+        let mut det_h = 184.0 * s;
+        if has_multi {
+            det_h += 42.0 * s;
+        }
+        if has_modes {
+            det_h += 58.0 * s;
+        }
         canvas.fill_rounded_rect(x, det_y, w, det_h, 9.0 * s, c_surface);
         canvas.stroke_rounded_rect(x, det_y, w, det_h, 9.0 * s, 1.0, c_border);
 
@@ -1715,7 +1736,7 @@ impl SettingsRenderer {
                 &vexel_i18n::tf("settings.displays.selected_monitor", &[("name", &out.name)]),
                 (x + 14.0 * s) as i32,
                 (det_y + 12.0 * s) as i32,
-                (w - 28.0 * s) as i32,
+                (w - 190.0 * s).max(120.0 * s) as i32,
                 (22.0 * s) as i32,
                 TextStyle {
                     font_family: ui_font,
@@ -1725,6 +1746,17 @@ impl SettingsRenderer {
                     align: TextAlign::Left,
                     ..Default::default()
                 },
+            );
+            let prim_hit = SettingsHit::SetOutputPrimary;
+            let prim_lbl = if out.primary {
+                vexel_i18n::t("settings.displays.primary_active")
+            } else {
+                vexel_i18n::t("settings.displays.set_primary")
+            };
+            self.draw_pill_btn(
+                canvas, text, s, x + w - 166.0 * s, det_y + 10.0 * s, 152.0 * s, 26.0 * s, &prim_lbl,
+                out.primary, st.hovered == Some(&prim_hit), c_surface, c_border, c_ok,
+                Color::rgba(15, 18, 24, 255), c_text, ui_font, prim_hit,
             );
             text.draw_text(
                 canvas,
@@ -1791,7 +1823,7 @@ impl SettingsRenderer {
                 (200, "200%"),
             ];
             let mut px = x + 14.0 * s;
-            let py = det_y + 90.0 * s;
+            let mut py = det_y + 90.0 * s;
             let ph = 30.0 * s;
             for (val, lbl) in opts {
                 let active = match (val, override_scale) {
@@ -1802,27 +1834,129 @@ impl SettingsRenderer {
                 let hit = SettingsHit::SetOutputScale(val);
                 let pw = if val == 0 { 66.0 * s } else { 58.0 * s };
                 self.draw_pill_btn(
-                    canvas,
-                    text,
-                    s,
-                    px,
-                    py,
-                    pw,
-                    ph,
-                    lbl,
-                    active,
-                    st.hovered == Some(&hit),
-                    c_surface,
-                    c_border,
-                    c_accent,
-                    c_accent_txt,
-                    c_text,
-                    mono_font,
-                    hit,
+                    canvas, text, s, px, py, pw, ph, lbl, active, st.hovered == Some(&hit),
+                    c_surface, c_border, c_accent, c_accent_txt, c_text, mono_font, hit,
                 );
                 px += pw + 6.0 * s;
             }
+
+            // Rotation / Transform row
+            py += 42.0 * s;
+            let rot_lbl = vexel_i18n::t("settings.displays.rotation");
+            text.draw_text(
+                canvas,
+                &rot_lbl,
+                (x + 14.0 * s) as i32,
+                py as i32,
+                (116.0 * s) as i32,
+                (28.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.0 * s,
+                    bold: true,
+                    color: c_text_sec,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            let mut rx = x + 134.0 * s;
+            for (tr, lbl) in [
+                (OutputTransform::Normal, "0°"),
+                (OutputTransform::Rotate90, "90°"),
+                (OutputTransform::Rotate180, "180°"),
+                (OutputTransform::Rotate270, "270°"),
+            ] {
+                let hit = SettingsHit::SetOutputTransform(tr);
+                self.draw_pill_btn(
+                    canvas, text, s, rx, py, 56.0 * s, 28.0 * s, lbl, out.transform == tr,
+                    st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt, c_text,
+                    mono_font, hit,
+                );
+                rx += 62.0 * s;
+            }
+
+            // Multi-monitor relative positioning row
+            if has_multi {
+                py += 40.0 * s;
+                let arr_lbl = vexel_i18n::t("settings.displays.position");
+                text.draw_text(
+                    canvas,
+                    &arr_lbl,
+                    (x + 14.0 * s) as i32,
+                    py as i32,
+                    (116.0 * s) as i32,
+                    (28.0 * s) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 12.0 * s,
+                        bold: true,
+                        color: c_text_sec,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+                let mut ax = x + 134.0 * s;
+                let places = [
+                    ((-1, 0), vexel_i18n::t("settings.displays.pos_left")),
+                    ((1, 0), vexel_i18n::t("settings.displays.pos_right")),
+                    ((0, -1), vexel_i18n::t("settings.displays.pos_above")),
+                    ((0, 1), vexel_i18n::t("settings.displays.pos_below")),
+                    ((0, 0), vexel_i18n::t("settings.displays.pos_reset")),
+                ];
+                for ((dx, dy), lbl) in places {
+                    let hit = SettingsHit::PlaceOutput(dx, dy);
+                    let bw = 72.0 * s;
+                    self.draw_pill_btn(
+                        canvas, text, s, ax, py, bw, 28.0 * s, &lbl, false,
+                        st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt,
+                        c_text, ui_font, hit,
+                    );
+                    ax += bw + 6.0 * s;
+                }
+            }
+
+            // Available resolutions & refresh rates
+            if has_modes {
+                py += 40.0 * s;
+                let m_lbl = vexel_i18n::t("settings.displays.resolution");
+                text.draw_text(
+                    canvas,
+                    &m_lbl,
+                    (x + 14.0 * s) as i32,
+                    py as i32,
+                    (w - 28.0 * s) as i32,
+                    (18.0 * s) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 12.0 * s,
+                        bold: true,
+                        color: c_text_sec,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+                py += 22.0 * s;
+                let mut mx = x + 14.0 * s;
+                for m in out.available_modes.iter().take(5) {
+                    let mw = 114.0 * s;
+                    if mx + mw > x + w - 10.0 * s {
+                        break;
+                    }
+                    let is_cur = m.width == out.width
+                        && m.height == out.height
+                        && (m.refresh_mhz - out.refresh_mhz).abs() <= 1000;
+                    let lbl = format!("{}×{} {:.0}Hz", m.width, m.height, m.refresh_mhz as f32 / 1000.0);
+                    let hit = SettingsHit::SetOutputMode(m.width, m.height, m.refresh_mhz);
+                    self.draw_pill_btn(
+                        canvas, text, s, mx, py, mw, 26.0 * s, &lbl, is_cur,
+                        st.hovered == Some(&hit), c_surface, c_border, c_accent, c_accent_txt,
+                        c_text, mono_font, hit,
+                    );
+                    mx += mw + 6.0 * s;
+                }
+            }
         }
+        self.track_bottom(det_y + det_h);
 
         // Card 3: Night-Light (DRM Gamma-LUT) & Variable Refresh Rate (VRR)
         let nl_y = det_y + det_h + 12.0 * s;

@@ -709,14 +709,44 @@ impl VexelState {
         (self.theme.typography.ui_scale as f64).clamp(0.5, 3.0)
     }
 
-    /// Re-lays out all outputs side-by-side left-to-right in global Space coordinates.
+    /// Re-lays out all outputs in global Space coordinates, honoring per-output
+    /// `primary`, `x`/`y` coordinates, and `transform` from `vexel.kdl`.
     pub fn relayout_outputs(&mut self) {
+        if let Some(primary_idx) = self.outputs.iter().position(|o| {
+            self.config
+                .outputs
+                .get(&o.name())
+                .map(|c| c.primary)
+                .unwrap_or(false)
+        }) {
+            if primary_idx > 0 {
+                let primary = self.outputs.remove(primary_idx);
+                self.outputs.insert(0, primary);
+            }
+        }
+
         let mut cursor_x = 0;
         let outputs = self.outputs.clone();
         for out in outputs {
-            self.space.map_output(&out, (cursor_x, 0));
+            let ocfg = self.config.outputs.get(&out.name()).cloned();
+            if let Some(ref cfg) = ocfg {
+                let tr = match cfg.transform {
+                    vexel_protocol::OutputTransform::Normal => smithay::utils::Transform::Normal,
+                    vexel_protocol::OutputTransform::Rotate90 => smithay::utils::Transform::_90,
+                    vexel_protocol::OutputTransform::Rotate180 => smithay::utils::Transform::_180,
+                    vexel_protocol::OutputTransform::Rotate270 => smithay::utils::Transform::_270,
+                };
+                if out.current_transform() != tr {
+                    out.change_current_state(None, Some(tr), None, None);
+                }
+            }
+            let pos = match ocfg.and_then(|c| c.x.zip(c.y)) {
+                Some((cx, cy)) => (cx, cy),
+                None => (cursor_x, 0),
+            };
+            self.space.map_output(&out, pos);
             let geo = self.output_geometry_or_default(Some(&out));
-            cursor_x += geo.size.w;
+            cursor_x = cursor_x.max(pos.0 + geo.size.w);
 
             let mut map = layer_map_for_output(&out);
             map.arrange();
@@ -803,7 +833,68 @@ impl VexelState {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_output_config(
+        &mut self,
+        name: &str,
+        x: Option<i32>,
+        y: Option<i32>,
+        transform: Option<vexel_protocol::OutputTransform>,
+        primary: Option<bool>,
+        width: Option<i32>,
+        height: Option<i32>,
+        refresh_mhz: Option<i32>,
+    ) -> bool {
+        let Some(output) = self.outputs.iter().find(|o| o.name() == name).cloned() else {
+            return false;
+        };
+        if primary == Some(true) {
+            for ocfg in self.config.outputs.values_mut() {
+                ocfg.primary = false;
+            }
+        }
+        let entry = self.config.outputs.entry(name.to_string()).or_default();
+        if let Some(nx) = x {
+            entry.x = Some(nx.clamp(-16384, 16384));
+        }
+        if let Some(ny) = y {
+            entry.y = Some(ny.clamp(-16384, 16384));
+        }
+        if let Some(tr) = transform {
+            entry.transform = tr;
+        }
+        if let Some(pr) = primary {
+            entry.primary = pr;
+        }
+        if let (Some(w), Some(h)) = (width, height) {
+            let hz = refresh_mhz.unwrap_or(60_000);
+            let target_mode = output
+                .modes()
+                .into_iter()
+                .find(|m| m.size.w == w && m.size.h == h && (m.refresh - hz).abs() <= 1000)
+                .unwrap_or(smithay::output::Mode {
+                    size: (w.max(320), h.max(200)).into(),
+                    refresh: hz.max(24_000),
+                });
+            output.change_current_state(Some(target_mode), None, None, None);
+            entry.mode = Some(format!("{w}x{h}@{:.0}", hz as f32 / 1000.0));
+        }
+
+        self.relayout_outputs();
+        self.title_cache.clear();
+        self.wallpaper_cache.clear();
+        self.blurred_wallpaper_cache.clear();
+        self.alt_tab_cache = None;
+        self.clamp_windows_to_outputs();
+        self.pointer_location =
+            self.clamp_pointer_to_outputs(self.pointer_location, self.pointer_location);
+        self.notify_shell("theme_changed");
+        self.mark_dirty();
+        true
+    }
+
     pub fn list_output_infos(&self) -> Vec<vexel_protocol::OutputInfo> {
+        let primary_name = self.primary_output().map(|o| o.name());
         self.outputs
             .iter()
             .map(|o| {
@@ -812,6 +903,39 @@ impl VexelState {
                 let (w, h, refresh) = mode
                     .map(|m| (m.size.w, m.size.h, m.refresh))
                     .unwrap_or((geo.size.w, geo.size.h, 60_000));
+                let transform = match o.current_transform() {
+                    smithay::utils::Transform::_90 => vexel_protocol::OutputTransform::Rotate90,
+                    smithay::utils::Transform::_180 => vexel_protocol::OutputTransform::Rotate180,
+                    smithay::utils::Transform::_270 => vexel_protocol::OutputTransform::Rotate270,
+                    _ => vexel_protocol::OutputTransform::Normal,
+                };
+                let mut available_modes: Vec<vexel_protocol::OutputModeInfo> = Vec::new();
+                for m in o.modes() {
+                    let info = vexel_protocol::OutputModeInfo {
+                        width: m.size.w,
+                        height: m.size.h,
+                        refresh_mhz: m.refresh,
+                    };
+                    if !available_modes.iter().any(|e| {
+                        e.width == info.width
+                            && e.height == info.height
+                            && (e.refresh_mhz - info.refresh_mhz).abs() <= 500
+                    }) {
+                        available_modes.push(info);
+                    }
+                }
+                if available_modes.is_empty() {
+                    available_modes.push(vexel_protocol::OutputModeInfo {
+                        width: w,
+                        height: h,
+                        refresh_mhz: refresh,
+                    });
+                }
+                available_modes.sort_by(|a, b| {
+                    (b.width * b.height)
+                        .cmp(&(a.width * a.height))
+                        .then_with(|| b.refresh_mhz.cmp(&a.refresh_mhz))
+                });
                 vexel_protocol::OutputInfo {
                     name: o.name(),
                     width: w,
@@ -822,6 +946,9 @@ impl VexelState {
                     y: geo.loc.y,
                     scale: o.current_scale().fractional_scale() as f32,
                     refresh_mhz: refresh,
+                    transform,
+                    primary: primary_name.as_deref() == Some(o.name().as_str()),
+                    available_modes,
                 }
             })
             .collect()
@@ -2920,6 +3047,7 @@ impl VexelState {
         if self.config.input != prev_input {
             self.apply_input_config();
         }
+        self.relayout_outputs();
         self.notify_shell("reload_config");
         self.notify_shell(&format!("locale_changed {}", vexel_i18n::configured_locale()));
         self.mark_dirty();
@@ -3277,6 +3405,23 @@ impl VexelState {
                 if self.apply_single_output_scale(&name, scale) {
                     info!(output = %name, scale, "updated per-output scale via IPC");
                     IpcResponse::ok(req.id, json!({ "output": name, "scale": scale }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("output '{name}' not found"))
+                }
+            }
+            IpcMethod::SetOutputConfig {
+                name,
+                x,
+                y,
+                transform,
+                primary,
+                width,
+                height,
+                refresh_mhz,
+            } => {
+                if self.apply_output_config(&name, x, y, transform, primary, width, height, refresh_mhz) {
+                    info!(output = %name, ?x, ?y, ?transform, ?primary, "updated output config via IPC");
+                    IpcResponse::ok(req.id, json!({ "output": name, "applied": true }))
                 } else {
                     IpcResponse::err(req.id, -32004, format!("output '{name}' not found"))
                 }

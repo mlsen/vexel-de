@@ -13,13 +13,13 @@ pub use apps::{
 };
 pub use config::{
     BindAction, ColorSchemePreference, ConfigError, CursorStyle, FontConfig, InputConfig, Keybind,
-    KeyboardConfig, KeyboardLayoutVisibility, Modifiers, PointerConfig, TaskbarConfig,
-    TerminalConfig, VexelConfig, WindowRule,
+    KeyboardConfig, KeyboardLayoutVisibility, Modifiers, OutputConfig, PointerConfig,
+    TaskbarConfig, TerminalConfig, VexelConfig, WindowRule,
 };
 pub use ipc::{
     decode_vxsh_rgba, DebugSnapshot, DesktopStateInfo, IpcError, IpcMethod, IpcRequest,
     IpcResponse, KeyboardLayoutInfo, LayerSurfaceInfo, LocaleStateInfo, NightLightInfo, OutputInfo,
-    SnapZone, SystemStats, VrrMode, WindowInfo,
+    OutputModeInfo, OutputTransform, SnapZone, SystemStats, VrrMode, WindowInfo,
 };
 pub use theme::{Appearance, Density, Theme, ThemeError};
 pub use theme_sync::{

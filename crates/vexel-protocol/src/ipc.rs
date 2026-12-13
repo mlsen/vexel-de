@@ -112,6 +112,43 @@ pub struct LocaleStateInfo {
     pub active: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputTransform {
+    #[default]
+    Normal,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+}
+
+impl OutputTransform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Rotate90 => "90",
+            Self::Rotate180 => "180",
+            Self::Rotate270 => "270",
+        }
+    }
+
+    pub fn from_kdl_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "90" | "rotate90" | "rot90" => Self::Rotate90,
+            "180" | "rotate180" | "rot180" => Self::Rotate180,
+            "270" | "rotate270" | "rot270" => Self::Rotate270,
+            _ => Self::Normal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputModeInfo {
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputInfo {
     pub name: String,
@@ -123,6 +160,12 @@ pub struct OutputInfo {
     pub y: i32,
     pub scale: f32,
     pub refresh_mhz: i32,
+    #[serde(default)]
+    pub transform: OutputTransform,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default)]
+    pub available_modes: Vec<OutputModeInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +263,23 @@ pub enum IpcMethod {
     SetLocale { locale: String },
     SetScale { scale: f32 },
     SetOutputScale { name: String, scale: f32 },
+    SetOutputConfig {
+        name: String,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        transform: Option<OutputTransform>,
+        #[serde(default)]
+        primary: Option<bool>,
+        #[serde(default)]
+        width: Option<i32>,
+        #[serde(default)]
+        height: Option<i32>,
+        #[serde(default)]
+        refresh_mhz: Option<i32>,
+    },
     SnapFocused { zone: SnapZone },
     Spawn { command: String },
     CaptureScreen { path: String },

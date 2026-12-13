@@ -13,7 +13,8 @@ use vexel_protocol::sys::audio::{self, AudioSnapshot};
 use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
 use vexel_protocol::sys::network::{self, NetworkSnapshot};
 use vexel_protocol::{
-    IpcMethod, IpcRequest, IpcResponse, OutputInfo, SystemStats, Theme, VexelConfig, WindowInfo,
+    IpcMethod, IpcRequest, IpcResponse, OutputInfo, OutputTransform, SystemStats, Theme,
+    VexelConfig, WindowInfo,
 };
 
 const CATPPUCCIN_FRAPPE_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
@@ -162,6 +163,30 @@ pub fn ipc_set_output_scale(name: &str, scale: f32) -> Result<(), String> {
     send_ipc(IpcMethod::SetOutputScale {
         name: name.to_string(),
         scale,
+    })
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ipc_set_output_config(
+    name: &str,
+    x: Option<i32>,
+    y: Option<i32>,
+    transform: Option<OutputTransform>,
+    primary: Option<bool>,
+    width: Option<i32>,
+    height: Option<i32>,
+    refresh_mhz: Option<i32>,
+) -> Result<(), String> {
+    send_ipc(IpcMethod::SetOutputConfig {
+        name: name.to_string(),
+        x,
+        y,
+        transform,
+        primary,
+        width,
+        height,
+        refresh_mhz,
     })
     .map(|_| ())
 }

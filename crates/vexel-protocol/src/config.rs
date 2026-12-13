@@ -6,7 +6,7 @@ use kdl::KdlDocument;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ipc::{SnapZone, VrrMode};
+use crate::ipc::{OutputTransform, SnapZone, VrrMode};
 use crate::theme::{Appearance, Theme};
 
 #[derive(Debug, Error)]
@@ -426,6 +426,22 @@ impl Default for TaskbarConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OutputConfig {
+    #[serde(default)]
+    pub scale: Option<f32>,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub transform: OutputTransform,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VexelConfig {
     pub theme: String,
@@ -438,6 +454,8 @@ pub struct VexelConfig {
     pub ui_scale: Option<f32>,
     #[serde(default)]
     pub output_scales: HashMap<String, f32>,
+    #[serde(default)]
+    pub outputs: HashMap<String, OutputConfig>,
     #[serde(default)]
     pub taskbar: TaskbarConfig,
     #[serde(default)]
@@ -478,6 +496,7 @@ impl Default for VexelConfig {
             locale: None,
             ui_scale: Some(1.15),
             output_scales: HashMap::new(),
+            outputs: HashMap::new(),
             taskbar: TaskbarConfig::default(),
             pinned_apps: vec![
                 "vexel-term".to_string(),
@@ -1173,6 +1192,7 @@ impl VexelConfig {
                         continue;
                     };
                     if let Some(out_children) = node.children() {
+                        let mut ocfg = cfg.outputs.get(name).cloned().unwrap_or_default();
                         if let Some(scale_node) = out_children.get("scale") {
                             if let Some(v) = scale_node.entries().first().map(|e| e.value()) {
                                 let scale = v
@@ -1190,7 +1210,39 @@ impl VexelConfig {
                                     )));
                                 }
                                 cfg.output_scales.insert(name.to_string(), scale);
+                                ocfg.scale = Some(scale);
                             }
+                        }
+                        if let Some(x_node) = out_children.get("x") {
+                            if let Some(v) = x_node.entries().first().and_then(|e| e.value().as_i64()) {
+                                ocfg.x = Some(v.clamp(-16384, 16384) as i32);
+                            }
+                        }
+                        if let Some(y_node) = out_children.get("y") {
+                            if let Some(v) = y_node.entries().first().and_then(|e| e.value().as_i64()) {
+                                ocfg.y = Some(v.clamp(-16384, 16384) as i32);
+                            }
+                        }
+                        if let Some(tr_node) = out_children.get("transform") {
+                            if let Some(v) = tr_node.entries().first().and_then(|e| e.value().as_string()) {
+                                ocfg.transform = OutputTransform::from_kdl_str(v);
+                            }
+                        }
+                        if let Some(p_node) = out_children.get("primary") {
+                            if let Some(b) = p_node.entries().first().and_then(|e| e.value().as_bool()) {
+                                ocfg.primary = b;
+                            }
+                        }
+                        if let Some(m_node) = out_children.get("mode") {
+                            if let Some(v) = m_node.entries().first().and_then(|e| e.value().as_string()) {
+                                let trimmed = v.trim();
+                                if !trimmed.is_empty() {
+                                    ocfg.mode = Some(trimmed.to_string());
+                                }
+                            }
+                        }
+                        if ocfg != OutputConfig::default() {
+                            cfg.outputs.insert(name.to_string(), ocfg);
                         }
                     }
                 }
@@ -1458,16 +1510,44 @@ impl VexelConfig {
             out.push_str("}\n\n");
         }
 
-        if !self.output_scales.is_empty() {
+        let mut merged_outputs: HashMap<String, OutputConfig> = self.outputs.clone();
+        for (name, &scale) in &self.output_scales {
+            merged_outputs.entry(name.clone()).or_default().scale = Some(scale);
+        }
+        merged_outputs.retain(|_, v| v != &OutputConfig::default());
+        if !merged_outputs.is_empty() {
             out.push_str("outputs {\n");
-            let mut entries: Vec<(&String, &f32)> = self.output_scales.iter().collect();
+            let mut entries: Vec<(&String, &OutputConfig)> = merged_outputs.iter().collect();
             entries.sort_by(|a, b| a.0.cmp(b.0));
-            for (name, scale) in entries {
-                out.push_str(&format!(
-                    "    output \"{}\" {{ scale {:.2}; }}\n",
-                    escape_kdl_str(name),
-                    scale.clamp(0.5, 3.0)
-                ));
+            for (name, ocfg) in entries {
+                let mut parts = Vec::new();
+                if let Some(scale) = ocfg.scale {
+                    parts.push(format!("scale {:.2}", scale.clamp(0.5, 3.0)));
+                }
+                if let Some(x) = ocfg.x {
+                    parts.push(format!("x {x}"));
+                }
+                if let Some(y) = ocfg.y {
+                    parts.push(format!("y {y}"));
+                }
+                if ocfg.transform != OutputTransform::Normal {
+                    parts.push(format!("transform \"{}\"", ocfg.transform.as_str()));
+                }
+                if ocfg.primary {
+                    parts.push("primary true".to_string());
+                }
+                if let Some(ref mode) = ocfg.mode {
+                    if !mode.trim().is_empty() {
+                        parts.push(format!("mode \"{}\"", escape_kdl_str(mode.trim())));
+                    }
+                }
+                if !parts.is_empty() {
+                    out.push_str(&format!(
+                        "    output \"{}\" {{ {}; }}\n",
+                        escape_kdl_str(name),
+                        parts.join("; ")
+                    ));
+                }
             }
             out.push_str("}\n\n");
         }
