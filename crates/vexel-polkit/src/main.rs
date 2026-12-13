@@ -107,9 +107,22 @@ impl PolkitAgent {
             Arc::new(Mutex::new((None, None)));
         let state_bg = state.clone();
         let cancel_bg = cancel_flag.clone();
-        let _ = std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("vexel-polkit-dialog".into())
             .spawn(move || {
+                struct ResolveGuard(Arc<Mutex<(Option<PromptOutcome>, Option<Waker>)>>);
+                impl Drop for ResolveGuard {
+                    fn drop(&mut self) {
+                        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.0.is_none() {
+                            guard.0 = Some(PromptOutcome::Cancelled);
+                            if let Some(waker) = guard.1.take() {
+                                waker.wake();
+                            }
+                        }
+                    }
+                }
+                let _guard = ResolveGuard(state_bg.clone());
                 let outcome = show_auth_prompt(
                     prompt_req,
                     cancel_bg,
@@ -123,12 +136,19 @@ impl PolkitAgent {
                         res
                     }),
                 );
-                let mut guard = state_bg.lock().unwrap();
+                let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
                 guard.0 = Some(outcome);
                 if let Some(waker) = guard.1.take() {
                     waker.wake();
                 }
             });
+        if let Err(err) = spawn_res {
+            warn!(error = %err, "failed to spawn vexel-polkit dialog thread");
+            if let Ok(mut map) = self.active_cancels.lock() {
+                map.remove(&cookie);
+            }
+            return Err(PolkitError::Cancelled(format!("failed to spawn auth dialog: {err}")));
+        }
 
         let outcome = ThreadResultFuture { state }.await;
         let result = match outcome {

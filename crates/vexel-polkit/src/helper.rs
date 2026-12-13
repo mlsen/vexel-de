@@ -22,13 +22,22 @@ pub fn find_polkit_helper() -> Option<&'static str> {
 }
 
 pub fn username_for_uid(uid: u32) -> String {
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        if !pw.is_null() && !(*pw).pw_name.is_null() {
-            return CStr::from_ptr((*pw).pw_name)
-                .to_string_lossy()
-                .into_owned();
-        }
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut res,
+        )
+    };
+    if rc == 0 && !res.is_null() && !pwd.pw_name.is_null() {
+        return unsafe { CStr::from_ptr(pwd.pw_name) }
+            .to_string_lossy()
+            .into_owned();
     }
     env::var("USER").unwrap_or_else(|_| format!("uid-{uid}"))
 }
@@ -165,31 +174,53 @@ pub fn authenticate_with_helper(username: &str, cookie: &str, password: &str) ->
         .spawn()
         .map_err(|e| vexel_i18n::tf("polkit.helper_spawn_failed", &[("helper", helper), ("error", &e.to_string())]))?;
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| vexel_i18n::t("polkit.helper_no_stdin"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| vexel_i18n::t("polkit.helper_no_stdout"))?;
+    let mut stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(vexel_i18n::t("polkit.helper_no_stdin"));
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(vexel_i18n::t("polkit.helper_no_stdout"));
+        }
+    };
 
     // Protocol: first line is cookie, then helper prompts PAM_PROMPT_ECHO_OFF, we send password.
-    writeln!(stdin, "{cookie}").map_err(|e| vexel_i18n::tf("polkit.cookie_write_failed", &[("error", &e.to_string())]))?;
+    if let Err(e) = writeln!(stdin, "{cookie}") {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(vexel_i18n::tf(
+            "polkit.cookie_write_failed",
+            &[("error", &e.to_string())],
+        ));
+    }
     let _ = stdin.flush();
 
-    let (succeeded, last_err) = run_pam_conversation(stdout, &mut stdin, password);
+    // Enforce bounded read timeout on stdout pipe via poll() so a stalled helper cannot deadlock.
+    let (succeeded, last_err) = {
+        use std::os::fd::AsRawFd;
+        let out_fd = stdout.as_raw_fd();
+        let mut reader = TimeoutPipeReader {
+            inner: stdout,
+            fd: out_fd,
+            deadline: std::time::Instant::now() + Duration::from_secs(30),
+        };
+        run_pam_conversation(&mut reader, &mut stdin, password)
+    };
 
     drop(stdin);
     // Bounded 10s wait so a stalled setuid helper cannot hang the polkit agent indefinitely
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut status = None;
     loop {
         match child.try_wait() {
-            Ok(Some(st)) => {
-                status = Some(st);
-                break;
-            }
+            Ok(Some(_)) => break,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
@@ -198,13 +229,56 @@ pub fn authenticate_with_helper(username: &str, cookie: &str, password: &str) ->
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => break,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
         }
     }
-    if succeeded || status.map(|s| s.success()).unwrap_or(false) {
+    if succeeded {
         Ok(())
     } else {
         Err(last_err)
+    }
+}
+
+struct TimeoutPipeReader<R> {
+    inner: R,
+    fd: std::os::fd::RawFd,
+    deadline: std::time::Instant,
+}
+
+impl<R: Read> Read for TimeoutPipeReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let rem = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "polkit helper read timed out",
+                ));
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(500) as i32) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                continue;
+            }
+            return self.inner.read(buf);
+        }
     }
 }
 

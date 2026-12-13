@@ -120,16 +120,31 @@ impl PromptApp {
         self.req.error_hint.clear();
         self.dirty = true;
 
-        let pw = self.password_input.text().to_string();
+        let mut pw = self.password_input.text().to_string();
         self.password_input.clear();
         let verify = self.verify_fn.clone();
         let (tx, rx) = mpsc::channel();
         self.auth_rx = Some(rx);
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("vexel-polkit-auth".into())
             .spawn(move || {
-                let _ = tx.send(verify(&pw));
-            });
+                let res = verify(&pw);
+                unsafe {
+                    for b in pw.as_bytes_mut() {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                drop(pw);
+                let _ = tx.send(res);
+            })
+        {
+            self.checking = false;
+            self.checking_since = None;
+            self.auth_rx = None;
+            self.req.error_hint = format!("auth thread error: {err}");
+            self.dirty = true;
+        }
     }
 
     fn hit_test(&self, px: f32, py: f32) -> Option<DialogHit> {
@@ -606,21 +621,32 @@ pub fn show_auth_prompt(
             }
         }
         if let Some(rx) = &app.auth_rx {
-            if let Ok(res) = rx.try_recv() {
-                app.checking = false;
-                app.checking_since = None;
-                app.auth_rx = None;
-                match res {
-                    Ok(()) => {
-                        app.done = Some(PromptOutcome::Authenticated);
-                        break;
-                    }
-                    Err(err) => {
-                        app.req.error_hint = err;
-                        app.error_shake_start = Some(Instant::now());
-                        app.dirty = true;
+            match rx.try_recv() {
+                Ok(res) => {
+                    app.checking = false;
+                    app.checking_since = None;
+                    app.auth_rx = None;
+                    match res {
+                        Ok(()) => {
+                            app.done = Some(PromptOutcome::Authenticated);
+                            break;
+                        }
+                        Err(err) => {
+                            app.req.error_hint = err;
+                            app.error_shake_start = Some(Instant::now());
+                            app.dirty = true;
+                        }
                     }
                 }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    app.checking = false;
+                    app.checking_since = None;
+                    app.auth_rx = None;
+                    app.req.error_hint = vexel_i18n::t("polkit.auth_failed");
+                    app.error_shake_start = Some(Instant::now());
+                    app.dirty = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if app.dirty && app.configured {

@@ -216,7 +216,7 @@ impl LockApp {
         let (tx, rx) = mpsc::channel();
         self.auth_rx = Some(rx);
 
-        let _ = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("vexel-lock-auth".into())
             .spawn(move || {
                 let res = verify_password(&user, &pw, demo.as_deref());
@@ -229,7 +229,15 @@ impl LockApp {
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 drop(pw);
                 let _ = tx.send(res);
-            });
+            })
+        {
+            self.checking = false;
+            self.checking_since = None;
+            self.auth_rx = None;
+            self.error_msg = format!("Authentication worker error: {err}");
+            self.error_until = Some(Instant::now() + Duration::from_secs(4));
+            self.mark_primary_dirty();
+        }
     }
 
     fn render_surface(&mut self, idx: usize) {
@@ -1069,6 +1077,12 @@ fn main() {
     let qh = event_queue.handle();
 
     let compositor_state = CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
+    // Bind shm and load theme BEFORE acquiring ext-session-lock-v1 so any startup error
+    // cannot leave the compositor permanently locked!
+    let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
+    let theme = query_wm_theme().unwrap_or_else(|| {
+        Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
+    });
     let session_lock_state = SessionLockState::new(&globals, &qh);
     let session_lock = match session_lock_state.lock(&qh) {
         Ok(lock) => {
@@ -1082,11 +1096,6 @@ fn main() {
     } else {
         None
     };
-    let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
-
-    let theme = query_wm_theme().unwrap_or_else(|| {
-        Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
-    });
     let (clock_hm, clock_date) = current_clock_strings();
 
     let mut app = LockApp {
@@ -1175,27 +1184,39 @@ fn main() {
 
         // Check async auth result
         if let Some(rx) = &app.auth_rx {
-            if let Ok(res) = rx.try_recv() {
-                app.checking = false;
-                app.checking_since = None;
-                app.auth_rx = None;
-                match res {
-                    AuthResult::Success => {
-                        info!("vexel-lock unlocked successfully");
-                        if let Some(lock) = app.session_lock.take() {
-                            lock.unlock();
-                            let _ = event_queue.roundtrip(&mut app);
+            match rx.try_recv() {
+                Ok(res) => {
+                    app.checking = false;
+                    app.checking_since = None;
+                    app.auth_rx = None;
+                    match res {
+                        AuthResult::Success => {
+                            info!("vexel-lock unlocked successfully");
+                            if let Some(lock) = app.session_lock.take() {
+                                lock.unlock();
+                                let _ = event_queue.roundtrip(&mut app);
+                            }
+                            app.unlocked = true;
+                            break;
                         }
-                        app.unlocked = true;
-                        break;
-                    }
-                    AuthResult::Failed(msg) => {
-                        app.error_msg = msg;
-                        app.error_until = Some(Instant::now() + Duration::from_secs(4));
-                        app.error_shake_start = Some(Instant::now());
-                        app.mark_primary_dirty();
+                        AuthResult::Failed(msg) => {
+                            app.error_msg = msg;
+                            app.error_until = Some(Instant::now() + Duration::from_secs(4));
+                            app.error_shake_start = Some(Instant::now());
+                            app.mark_primary_dirty();
+                        }
                     }
                 }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    app.checking = false;
+                    app.checking_since = None;
+                    app.auth_rx = None;
+                    app.error_msg = vexel_i18n::t("lock.wrong_password");
+                    app.error_until = Some(Instant::now() + Duration::from_secs(4));
+                    app.error_shake_start = Some(Instant::now());
+                    app.mark_primary_dirty();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 

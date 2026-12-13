@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,6 +12,26 @@ use serde::{Deserialize, Serialize};
 use vexel_protocol::ClipAppConfig;
 
 const MAX_TEXT_BYTES: usize = 512 * 1024;
+const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
+
+fn current_uid_suffix() -> String {
+    use std::os::unix::fs::MetadataExt;
+    let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+    format!("-{uid}")
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(bytes)?;
+    f.flush()?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -120,12 +140,13 @@ pub fn store_path() -> PathBuf {
 }
 
 pub fn volatile_store_path() -> PathBuf {
-    let dir = env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join("vexel-clipboard.json")
+    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("vexel-clipboard.json");
+        }
+    }
+    PathBuf::from("/tmp").join(format!("vexel-clipboard{}.json", current_uid_suffix()))
 }
 
 pub fn active_store_path() -> PathBuf {
@@ -141,13 +162,14 @@ pub fn images_dir() -> PathBuf {
     let cfg = ClipAppConfig::load();
     if cfg.persist_history {
         state_dir().join("clip-imgs")
+    } else if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("vexel-clip-imgs");
+        }
+        PathBuf::from("/tmp").join(format!("vexel-clip-imgs{}", current_uid_suffix()))
     } else {
-        let dir = env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        dir.join("vexel-clip-imgs")
+        PathBuf::from("/tmp").join(format!("vexel-clip-imgs{}", current_uid_suffix()))
     }
 }
 
@@ -196,9 +218,10 @@ impl ClipStore {
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-                let _ = fs::rename(&tmp, &path);
+            if write_private_file(&tmp, json.as_bytes()).is_ok()
+                && fs::rename(&tmp, &path).is_err()
+            {
+                let _ = fs::remove_file(&tmp);
             }
         }
     }
@@ -229,7 +252,10 @@ impl ClipStore {
             return false;
         }
         let h = hash_bytes(text.as_bytes());
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.hash == h) {
+        if let Some(existing) = self.entries.iter_mut().find(|e| {
+            e.hash == h
+                && matches!(&e.content, ClipContent::Text { text: existing_text } if existing_text == &text)
+        }) {
             existing.created_unix = unix_now();
             self.sort_entries();
             return true;
@@ -251,27 +277,26 @@ impl ClipStore {
     }
 
     pub fn push_png(&mut self, png_bytes: &[u8]) -> bool {
-        if png_bytes.len() < 16 {
+        if png_bytes.len() < 16 || png_bytes.len() > MAX_PNG_BYTES {
             return false;
         }
         let h = hash_bytes(png_bytes);
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.hash == h) {
+        if let Some(existing) = self.entries.iter_mut().find(|e| {
+            e.hash == h
+                && matches!(&e.content, ClipContent::Image { bytes_len, .. } if *bytes_len == png_bytes.len())
+        }) {
             existing.created_unix = unix_now();
             self.sort_entries();
             return true;
         }
         let dir = images_dir();
         let _ = fs::create_dir_all(&dir);
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         let id = self.next_id.max(1);
         self.next_id = id + 1;
         let path = dir.join(format!("clip-{id}.png"));
-        if fs::write(&path, png_bytes).is_err() {
+        if write_private_file(&path, png_bytes).is_err() {
             return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         }
         self.entries.insert(
             0,
