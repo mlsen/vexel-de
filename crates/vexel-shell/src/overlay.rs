@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use vexel_protocol::{Appearance, Theme, WindowInfo};
 use vexel_ui::{Canvas, Color, IconLoader, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle};
 
-use crate::apps::{find_app_for_id, fuzzy_score, DesktopApp};
+use crate::apps::{find_app_for_id, fuzzy_score, score_desktop_app, DesktopApp};
 use crate::calc::evaluate_math;
 use crate::emoji::search_emojis;
 use crate::ipc_client;
@@ -175,38 +175,40 @@ impl OverlayState {
         let q = self.input.text().trim();
         let mut results: Vec<(i32, OverlayItem)> = Vec::new();
 
-        let cmd_item = |badge: &str, title: &str, subtitle: &str, tag: &'static str, action: OverlayAction| {
-            OverlayItem {
-                badge: badge.into(),
-                icon_name: String::new(),
-                title: title.into(),
-                subtitle: subtitle.into(),
-                tag,
-                is_calc: false,
-                action,
-            }
+        let cmd_item = |badge: &str, title: &str, subtitle: &str, tag: &'static str, action: OverlayAction, aliases: String| {
+            (
+                OverlayItem {
+                    badge: badge.into(),
+                    icon_name: String::new(),
+                    title: title.into(),
+                    subtitle: subtitle.into(),
+                    tag,
+                    is_calc: false,
+                    action,
+                },
+                aliases,
+            )
         };
 
-        let cmds = || -> Vec<OverlayItem> {
+        let cmds = || -> Vec<(OverlayItem, String)> {
             vec![
-                cmd_item("SC", "> Scale: 100% (1.0)", "vexel-ctl ui scale 1.0", "CMD", OverlayAction::SetScale(1.0)),
-                cmd_item("SC", "> Scale: 125% (1.25)", "vexel-ctl ui scale 1.25", "CMD", OverlayAction::SetScale(1.25)),
-                cmd_item("SC", "> Scale: 140% (1.4)", "vexel-ctl ui scale 1.4", "CMD", OverlayAction::SetScale(1.4)),
-                cmd_item("SC", "> Scale: 160% (1.6)", "vexel-ctl ui scale 1.6", "CMD", OverlayAction::SetScale(1.6)),
-                cmd_item("LK", &vexel_i18n::t("shell.overlay.cmd_lock"), &vexel_i18n::t("shell.overlay.cmd_lock_sub"), "PWR", OverlayAction::PowerAction("lock")),
-                cmd_item("LO", &vexel_i18n::t("shell.overlay.cmd_logout"), &vexel_i18n::t("shell.overlay.cmd_logout_sub"), "PWR", OverlayAction::PowerAction("logout")),
-                cmd_item("ZZ", &vexel_i18n::t("shell.overlay.cmd_suspend"), &vexel_i18n::t("shell.overlay.cmd_suspend_sub"), "PWR", OverlayAction::PowerAction("suspend")),
-                cmd_item("RB", &vexel_i18n::t("shell.overlay.cmd_reboot"), &vexel_i18n::t("shell.overlay.cmd_reboot_sub"), "PWR", OverlayAction::PowerAction("reboot")),
-                cmd_item("PW", &vexel_i18n::t("shell.overlay.cmd_poweroff"), &vexel_i18n::t("shell.overlay.cmd_poweroff_sub"), "PWR", OverlayAction::PowerAction("poweroff")),
-                cmd_item("WM", &vexel_i18n::t("shell.overlay.cmd_show_desktop"), &vexel_i18n::t("shell.overlay.cmd_show_desktop_sub"), "CMD", OverlayAction::ShowDesktop),
-                cmd_item("RL", &vexel_i18n::t("shell.overlay.cmd_reload"), &vexel_i18n::t("shell.overlay.cmd_reload_sub"), "CMD", OverlayAction::Reload),
+                cmd_item("SC", "> Scale: 100% (1.0)", "vexel-ctl ui scale 1.0", "CMD", OverlayAction::SetScale(1.0), "skalierung zoom".into()),
+                cmd_item("SC", "> Scale: 125% (1.25)", "vexel-ctl ui scale 1.25", "CMD", OverlayAction::SetScale(1.25), "skalierung zoom".into()),
+                cmd_item("SC", "> Scale: 140% (1.4)", "vexel-ctl ui scale 1.4", "CMD", OverlayAction::SetScale(1.4), "skalierung zoom".into()),
+                cmd_item("SC", "> Scale: 160% (1.6)", "vexel-ctl ui scale 1.6", "CMD", OverlayAction::SetScale(1.6), "skalierung zoom".into()),
+                cmd_item("LK", &vexel_i18n::t("shell.overlay.cmd_lock"), &vexel_i18n::t("shell.overlay.cmd_lock_sub"), "PWR", OverlayAction::PowerAction("lock"), format!("{} {} lock screen", vexel_i18n::t_en("shell.overlay.cmd_lock"), vexel_i18n::t_en("shell.overlay.cmd_lock_sub"))),
+                cmd_item("LO", &vexel_i18n::t("shell.overlay.cmd_logout"), &vexel_i18n::t("shell.overlay.cmd_logout_sub"), "PWR", OverlayAction::PowerAction("logout"), format!("{} {} logout sign out", vexel_i18n::t_en("shell.overlay.cmd_logout"), vexel_i18n::t_en("shell.overlay.cmd_logout_sub"))),
+                cmd_item("ZZ", &vexel_i18n::t("shell.overlay.cmd_suspend"), &vexel_i18n::t("shell.overlay.cmd_suspend_sub"), "PWR", OverlayAction::PowerAction("suspend"), format!("{} {} sleep standby", vexel_i18n::t_en("shell.overlay.cmd_suspend"), vexel_i18n::t_en("shell.overlay.cmd_suspend_sub"))),
+                cmd_item("RB", &vexel_i18n::t("shell.overlay.cmd_reboot"), &vexel_i18n::t("shell.overlay.cmd_reboot_sub"), "PWR", OverlayAction::PowerAction("reboot"), format!("{} {} restart reboot", vexel_i18n::t_en("shell.overlay.cmd_reboot"), vexel_i18n::t_en("shell.overlay.cmd_reboot_sub"))),
+                cmd_item("PW", &vexel_i18n::t("shell.overlay.cmd_poweroff"), &vexel_i18n::t("shell.overlay.cmd_poweroff_sub"), "PWR", OverlayAction::PowerAction("poweroff"), format!("{} {} shutdown poweroff turn off", vexel_i18n::t_en("shell.overlay.cmd_poweroff"), vexel_i18n::t_en("shell.overlay.cmd_poweroff_sub"))),
+                cmd_item("WM", &vexel_i18n::t("shell.overlay.cmd_show_desktop"), &vexel_i18n::t("shell.overlay.cmd_show_desktop_sub"), "CMD", OverlayAction::ShowDesktop, format!("{} {}", vexel_i18n::t_en("shell.overlay.cmd_show_desktop"), vexel_i18n::t_en("shell.overlay.cmd_show_desktop_sub"))),
+                cmd_item("RL", &vexel_i18n::t("shell.overlay.cmd_reload"), &vexel_i18n::t("shell.overlay.cmd_reload_sub"), "CMD", OverlayAction::Reload, format!("{} {}", vexel_i18n::t_en("shell.overlay.cmd_reload"), vexel_i18n::t_en("shell.overlay.cmd_reload_sub"))),
             ]
         };
 
         if self.kind == OverlayKind::StartMenu {
             for app in apps {
-                let hay = format!("{} {}", app.name, app.comment);
-                if let Some(score) = fuzzy_score(q, &hay) {
+                if let Some(score) = score_desktop_app(q, app) {
                     results.push((
                         score,
                         OverlayItem {
@@ -290,8 +292,8 @@ impl OverlayState {
 
         if let Some(sub) = q.strip_prefix('>') {
             let sub = sub.trim();
-            for cmd in cmds() {
-                let hay = format!("{} {}", cmd.title, cmd.subtitle);
+            for (cmd, aliases) in cmds() {
+                let hay = format!("{} {} {}", cmd.title, cmd.subtitle, aliases);
                 if let Some(score) = fuzzy_score(sub, &hay) {
                     results.push((score, cmd));
                 }
@@ -329,8 +331,7 @@ impl OverlayState {
             }
         } else if !q.starts_with('=') {
             for app in apps {
-                let hay = format!("{} {}", app.name, app.comment);
-                if let Some(score) = fuzzy_score(q, &hay) {
+                if let Some(score) = score_desktop_app(q, app) {
                     results.push((
                         score + 50,
                         OverlayItem {
@@ -370,8 +371,8 @@ impl OverlayState {
                         ));
                     }
                 }
-                for cmd in cmds() {
-                    if let Some(score) = fuzzy_score(q, &format!("{} {}", cmd.title, cmd.subtitle)) {
+                for (cmd, aliases) in cmds() {
+                    if let Some(score) = fuzzy_score(q, &format!("{} {} {}", cmd.title, cmd.subtitle, aliases)) {
                         results.push((score, cmd));
                     }
                 }

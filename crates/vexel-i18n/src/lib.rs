@@ -426,6 +426,16 @@ pub fn t(key: &str) -> String {
         .unwrap_or_else(|| key.to_string())
 }
 
+/// Look up the English (fallback) string by key, regardless of the active locale.
+/// Useful for bilingual search aliases (e.g. matching "Settings" while UI locale is German).
+pub fn t_en(key: &str) -> String {
+    state_lock()
+        .read()
+        .ok()
+        .and_then(|s| s.fallback.strings.get(key).cloned())
+        .unwrap_or_else(|| key.to_string())
+}
+
 /// Look up a translated string and substitute named `{placeholders}`.
 pub fn tf(key: &str, args: &[(&str, &str)]) -> String {
     let mut out = t(key);

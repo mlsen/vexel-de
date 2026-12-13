@@ -11,6 +11,63 @@ pub struct DesktopApp {
     pub badge: String,
     pub icon: String,
     pub desktop_id: String,
+    /// Additional searchable names (English `Name`, `GenericName`, executable name)
+    /// so apps can be found by English names even when the UI locale is non-English.
+    pub alt_names: Vec<String>,
+    /// Additional searchable keywords & English descriptions (`Comment`, `Keywords`, synonyms).
+    pub keywords: String,
+}
+
+fn push_unique_term(list: &mut Vec<String>, primary: &str, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(primary) {
+        return;
+    }
+    if !list.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+        list.push(trimmed.to_string());
+    }
+}
+
+fn builtin_vexel_app(
+    key_prefix: &str,
+    exec: &str,
+    badge: &str,
+    icon: &str,
+    desktop_id: &str,
+    extra_aliases: &[&str],
+    extra_keywords: &str,
+) -> DesktopApp {
+    let name_key = format!("shell.apps.{key_prefix}_name");
+    let comment_key = format!("shell.apps.{key_prefix}_comment");
+    let name = vexel_i18n::t(&name_key);
+    let comment = vexel_i18n::t(&comment_key);
+    let en_name = vexel_i18n::t_en(&name_key);
+    let en_comment = vexel_i18n::t_en(&comment_key);
+
+    let mut alt_names = Vec::new();
+    push_unique_term(&mut alt_names, &name, &en_name);
+    for alias in extra_aliases {
+        push_unique_term(&mut alt_names, &name, alias);
+    }
+
+    let mut kw_parts: Vec<&str> = Vec::new();
+    if !en_comment.is_empty() && !en_comment.eq_ignore_ascii_case(&comment) {
+        kw_parts.push(&en_comment);
+    }
+    if !extra_keywords.is_empty() {
+        kw_parts.push(extra_keywords);
+    }
+
+    DesktopApp {
+        name,
+        comment,
+        exec: exec.to_string(),
+        badge: badge.to_string(),
+        icon: icon.to_string(),
+        desktop_id: desktop_id.to_string(),
+        alt_names,
+        keywords: kw_parts.join(" "),
+    }
 }
 
 /// Matches a window `app_id` or pinned command (e.g. `vexel-term`, `firefox`, `org.telegram.desktop`)
@@ -37,86 +94,96 @@ pub fn find_app_for_id<'a>(apps: &'a [DesktopApp], needle: &str) -> Option<&'a D
 /// Scans standard XDG & NixOS `.desktop` directories once on startup.
 pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     let mut apps = vec![
-        DesktopApp {
-            name: vexel_i18n::t("shell.apps.term_name"),
-            comment: vexel_i18n::t("shell.apps.term_comment"),
-            exec: "vexel-term".to_string(),
-            badge: ">_".to_string(),
-            icon: "utilities-terminal".to_string(),
-            desktop_id: "vexel-term".to_string(),
-        },
-        DesktopApp {
-            name: vexel_i18n::t("shell.apps.files_name"),
-            comment: vexel_i18n::t("shell.apps.files_comment"),
-            exec: "vexel-files".to_string(),
-            badge: "FS".to_string(),
-            icon: "system-file-manager".to_string(),
-            desktop_id: "vexel-files".to_string(),
-        },
-        DesktopApp {
-            name: vexel_i18n::t("shell.apps.view_name"),
-            comment: vexel_i18n::t("shell.apps.view_comment"),
-            exec: "vexel-view".to_string(),
-            badge: "IM".to_string(),
-            icon: "image-x-generic".to_string(),
-            desktop_id: "vexel-view".to_string(),
-        },
-        DesktopApp {
-            name: vexel_i18n::t("shell.apps.taskmgr_name"),
-            comment: vexel_i18n::t("shell.apps.taskmgr_comment"),
-            exec: "vexel-taskmgr".to_string(),
-            badge: "TM".to_string(),
-            icon: "utilities-system-monitor".to_string(),
-            desktop_id: "vexel-taskmgr".to_string(),
-        },
-        DesktopApp {
-            name: vexel_i18n::t("shell.apps.settings_name"),
-            comment: vexel_i18n::t("shell.apps.settings_comment"),
-            exec: "vexel-settings".to_string(),
-            badge: "ST".to_string(),
-            icon: "preferences-system".to_string(),
-            desktop_id: "vexel-settings".to_string(),
-        },
-        DesktopApp {
-            name: vexel_i18n::t("shell.apps.shot_name"),
-            comment: vexel_i18n::t("shell.apps.shot_comment"),
-            exec: "vexel-shot".to_string(),
-            badge: "SS".to_string(),
-            icon: "applets-screenshooter".to_string(),
-            desktop_id: "vexel-shot".to_string(),
-        },
-        DesktopApp {
-            name: vexel_i18n::t("shell.apps.clip_name"),
-            comment: vexel_i18n::t("shell.apps.clip_comment"),
-            exec: "vexel-clip".to_string(),
-            badge: "CB".to_string(),
-            icon: "edit-paste".to_string(),
-            desktop_id: "vexel-clip".to_string(),
-        },
-        DesktopApp {
-            name: vexel_i18n::t("shell.apps.edit_name"),
-            comment: vexel_i18n::t("shell.apps.edit_comment"),
-            exec: "vexel-edit".to_string(),
-            badge: "ED".to_string(),
-            icon: "accessories-text-editor".to_string(),
-            desktop_id: "vexel-edit".to_string(),
-        },
-        DesktopApp {
-            name: vexel_i18n::t("shell.apps.store_name"),
-            comment: vexel_i18n::t("shell.apps.store_comment"),
-            exec: "vexel-store".to_string(),
-            badge: "ST".to_string(),
-            icon: "system-software-install".to_string(),
-            desktop_id: "vexel-store".to_string(),
-        },
-        DesktopApp {
-            name: vexel_i18n::t("shell.apps.foot_name"),
-            comment: vexel_i18n::t("shell.apps.foot_comment"),
-            exec: "foot -f monospace:size=11".to_string(),
-            badge: "FT".to_string(),
-            icon: "foot".to_string(),
-            desktop_id: "foot".to_string(),
-        },
+        builtin_vexel_app(
+            "term",
+            "vexel-term",
+            ">_",
+            "utilities-terminal",
+            "vexel-term",
+            &["Terminal", "Console", "Shell"],
+            "command line bash zsh",
+        ),
+        builtin_vexel_app(
+            "files",
+            "vexel-files",
+            "FS",
+            "system-file-manager",
+            "vexel-files",
+            &["Files", "File Manager", "Explorer"],
+            "folders directories browser",
+        ),
+        builtin_vexel_app(
+            "view",
+            "vexel-view",
+            "IM",
+            "image-x-generic",
+            "vexel-view",
+            &["Image Viewer", "Photos"],
+            "pictures gallery png jpg",
+        ),
+        builtin_vexel_app(
+            "taskmgr",
+            "vexel-taskmgr",
+            "TM",
+            "utilities-system-monitor",
+            "vexel-taskmgr",
+            &["Task Manager", "System Monitor"],
+            "processes cpu memory ram performance",
+        ),
+        builtin_vexel_app(
+            "settings",
+            "vexel-settings",
+            "ST",
+            "preferences-system",
+            "vexel-settings",
+            &["Settings", "Preferences", "System Settings", "Control Center"],
+            "config theme display monitor wifi bluetooth audio keyboard",
+        ),
+        builtin_vexel_app(
+            "shot",
+            "vexel-shot",
+            "SS",
+            "applets-screenshooter",
+            "vexel-shot",
+            &["Screenshot", "Screen Capture", "Snipping Tool"],
+            "capture region screen",
+        ),
+        builtin_vexel_app(
+            "clip",
+            "vexel-clip",
+            "CB",
+            "edit-paste",
+            "vexel-clip",
+            &["Clipboard", "Clipboard Manager"],
+            "copy paste history",
+        ),
+        builtin_vexel_app(
+            "edit",
+            "vexel-edit",
+            "ED",
+            "accessories-text-editor",
+            "vexel-edit",
+            &["Editor", "Text Editor", "Notepad"],
+            "notes code plain text",
+        ),
+        builtin_vexel_app(
+            "store",
+            "vexel-store",
+            "ST",
+            "system-software-install",
+            "vexel-store",
+            &["Software", "App Store", "Package Manager"],
+            "install apps packages updates",
+        ),
+        builtin_vexel_app(
+            "foot",
+            "foot -f monospace:size=11",
+            "FT",
+            "foot",
+            "foot",
+            &["Foot Terminal"],
+            "terminal shell",
+        ),
     ];
 
     let mut seen_names: HashSet<String> = HashSet::new();
@@ -205,7 +272,15 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
             "Icon" if icon.is_none() => icon = Some(val.to_string()),
             "NoDisplay" | "Hidden" if val.eq_ignore_ascii_case("true") => hidden = true,
             "Terminal" if val.eq_ignore_ascii_case("true") => terminal = true,
-            k if k == "Name" || k.starts_with("Name[") || k == "Comment" || k.starts_with("Comment[") => {
+            k if k == "Name"
+                || k.starts_with("Name[")
+                || k == "GenericName"
+                || k.starts_with("GenericName[")
+                || k == "Comment"
+                || k.starts_with("Comment[")
+                || k == "Keywords"
+                || k.starts_with("Keywords[") =>
+            {
                 localized_fields.push((k.to_string(), val.to_string()));
             }
             _ => {}
@@ -237,6 +312,47 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
         .unwrap_or_default()
         .to_string();
 
+    // Collect English/unlocalized Name, GenericName, Comment & Keywords so apps remain
+    // searchable by their English names even when the active UI locale is German (or others).
+    let mut alt_names: Vec<String> = Vec::new();
+    let mut kw_parts: Vec<String> = Vec::new();
+
+    if let Some(loc_gen) = vexel_i18n::pick_desktop_localized(&localized_fields, "GenericName") {
+        push_unique_term(&mut alt_names, &name, loc_gen);
+    }
+    if let Some(loc_kw) = vexel_i18n::pick_desktop_localized(&localized_fields, "Keywords") {
+        kw_parts.push(loc_kw.replace(';', " "));
+    }
+    for (k, v) in &localized_fields {
+        if k == "Name" || k == "Name[en]" || k.starts_with("Name[en_") || k.starts_with("Name[en-") {
+            push_unique_term(&mut alt_names, &name, v);
+        } else if k == "GenericName"
+            || k == "GenericName[en]"
+            || k.starts_with("GenericName[en_")
+            || k.starts_with("GenericName[en-")
+        {
+            push_unique_term(&mut alt_names, &name, v);
+        } else if k == "Comment"
+            || k == "Comment[en]"
+            || k.starts_with("Comment[en_")
+            || k.starts_with("Comment[en-")
+        {
+            if !v.eq_ignore_ascii_case(&comment) {
+                kw_parts.push(v.clone());
+            }
+        } else if k == "Keywords"
+            || k == "Keywords[en]"
+            || k.starts_with("Keywords[en_")
+            || k.starts_with("Keywords[en-")
+        {
+            kw_parts.push(v.replace(';', " "));
+        }
+    }
+    if let Some(bin) = final_exec.split_whitespace().next() {
+        let base = bin.rsplit('/').next().unwrap_or(bin);
+        push_unique_term(&mut alt_names, &name, base);
+    }
+
     Some(DesktopApp {
         name,
         comment,
@@ -244,6 +360,8 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
         badge,
         icon: icon.unwrap_or_default(),
         desktop_id,
+        alt_names,
+        keywords: kw_parts.join(" "),
     })
 }
 
@@ -289,7 +407,22 @@ pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
         return Some(1000);
     }
     if h.starts_with(&q) {
-        return Some(700 - h.len() as i32);
+        return Some(750 - h.len() as i32);
+    }
+    // Exact or prefix match on any word boundary (e.g. "Settings" inside "VEXEL Settings")
+    let mut best_word: Option<i32> = None;
+    for word in h.split(|c: char| !c.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        if word == q {
+            best_word = Some(best_word.unwrap_or(i32::MIN).max(850 - h.len() as i32));
+        } else if word.starts_with(&q) {
+            best_word = Some(best_word.unwrap_or(i32::MIN).max(650 - h.len() as i32));
+        }
+    }
+    if let Some(ws) = best_word {
+        return Some(ws);
     }
     if let Some(pos) = h.find(&q) {
         return Some(500 - pos as i32 * 2);
@@ -305,4 +438,76 @@ pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
         }
     }
     Some(200 + matched * 5 - h.len() as i32)
+}
+
+/// Scores a [`DesktopApp`] against `query`, matching localized names, English aliases
+/// (`alt_names`), `desktop_id`, comments, and XDG `Keywords` with sensible priority.
+pub fn score_desktop_app(query: &str, app: &DesktopApp) -> Option<i32> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let mut best: Option<i32> = None;
+    let mut consider = |score: Option<i32>, bonus: i32| {
+        if let Some(s) = score {
+            let total = s + bonus;
+            best = Some(best.map_or(total, |prev| prev.max(total)));
+        }
+    };
+
+    consider(fuzzy_score(q, &app.name), 120);
+    for alt in &app.alt_names {
+        consider(fuzzy_score(q, alt), 100);
+    }
+    if !app.desktop_id.is_empty() {
+        consider(fuzzy_score(q, &app.desktop_id), 60);
+    }
+    if !app.comment.is_empty() {
+        consider(fuzzy_score(q, &app.comment), 0);
+    }
+    if !app.keywords.is_empty() {
+        consider(fuzzy_score(q, &app.keywords), -20);
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_german_settings_app_via_english_query() {
+        let _prev = vexel_i18n::current_locale();
+        vexel_i18n::set_locale("de");
+        let apps = scan_desktop_apps();
+        let settings = apps
+            .iter()
+            .find(|a| a.desktop_id == "vexel-settings")
+            .expect("vexel-settings builtin present");
+        let en_score = score_desktop_app("Settings", settings).expect("English query matches");
+        let de_score = score_desktop_app("Einstellungen", settings).expect("German query matches");
+        assert!(en_score > 800, "expected high score for English 'Settings', got {en_score}");
+        assert!(de_score > 800, "expected high score for German 'Einstellungen', got {de_score}");
+    }
+
+    #[test]
+    fn desktop_file_parser_retains_english_aliases_and_keywords() {
+        let dir = std::env::temp_dir().join("vexel-shell-apps-test");
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("org.example.calc.desktop");
+        fs::write(
+            &file,
+            "[Desktop Entry]\nType=Application\nName=Calculator\nName[de]=Taschenrechner\nGenericName=Math Utility\nComment=Perform arithmetic\nComment[de]=Rechnen\nKeywords=math;calc;\nExec=gnome-calculator %u\nIcon=accessories-calculator\n",
+        )
+        .unwrap();
+
+        vexel_i18n::set_locale("de");
+        let app = parse_desktop_file(&file).expect("parsed desktop app");
+        assert_eq!(app.name, "Taschenrechner");
+        assert!(score_desktop_app("Calculator", &app).is_some());
+        assert!(score_desktop_app("Taschenrechner", &app).is_some());
+        assert!(score_desktop_app("math", &app).is_some());
+
+        let _ = fs::remove_file(&file);
+    }
 }
