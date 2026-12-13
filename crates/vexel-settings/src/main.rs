@@ -1,7 +1,9 @@
 mod backend;
 mod ui;
 
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -44,15 +46,16 @@ use wayland_client::{
 };
 
 use crate::backend::{
-    bundled_theme_choices, fallback_theme, ipc_get_stats, ipc_get_theme, ipc_list_outputs,
-    ipc_reload, ipc_set_locale, ipc_set_output_scale, ipc_set_scale, ipc_set_theme, ipc_spawn,
-    load_active_config, read_host_info, AudioNetStatus, HostInfo, SysControlWorker, ThemeChoice,
+    bind_settings_socket, bundled_theme_choices, fallback_theme, ipc_get_stats, ipc_get_theme,
+    ipc_list_outputs, ipc_reload, ipc_set_locale, ipc_set_output_scale, ipc_set_scale,
+    ipc_set_theme, ipc_spawn, load_active_config, read_host_info, settings_socket_path,
+    try_forward_to_running_instance, AudioNetStatus, HostInfo, SysControlWorker, ThemeChoice,
 };
-use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState};
+use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState, SIDEBAR_W};
 
 const BTN_LEFT: u32 = 0x110;
 
-fn parse_initial_page() -> SettingsPage {
+fn parse_page_arg() -> Option<String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let val = if arg == "--page" {
@@ -60,21 +63,17 @@ fn parse_initial_page() -> SettingsPage {
         } else {
             arg.strip_prefix("--page=").map(str::to_string)
         };
-        if let Some(v) = val {
-            return match v.to_ascii_lowercase().as_str() {
-                "fonts" | "font" | "typography" => SettingsPage::Fonts,
-                "terminal" | "term" => SettingsPage::Terminal,
-                "displays" | "display" | "monitors" => SettingsPage::Displays,
-                "input" | "keyboard" | "mouse" => SettingsPage::Input,
-                "desktop" | "windows" | "rules" => SettingsPage::Desktop,
-                "keybinds" | "keys" | "shortcuts" => SettingsPage::Keybinds,
-                "audio" | "network" | "sound" => SettingsPage::AudioNet,
-                "system" | "about" | "language" | "locale" | "region" => SettingsPage::System,
-                _ => SettingsPage::Appearance,
-            };
+        if val.is_some() {
+            return val;
         }
     }
-    SettingsPage::Appearance
+    None
+}
+
+fn parse_initial_page(page_arg: Option<&str>) -> SettingsPage {
+    page_arg
+        .map(SettingsPage::from_arg)
+        .unwrap_or(SettingsPage::Appearance)
 }
 
 struct SettingsApp {
@@ -131,6 +130,7 @@ struct SettingsApp {
     // Search, page scrolling, modals & async wallpaper picker
     search_input: TextInput,
     page_scroll: f32,
+    sidebar_scroll: f32,
     confirm_discard: bool,
     dragging_scrollbar: Option<(bool, f32)>,
     wallpaper_tx: Sender<Option<String>>,
@@ -904,6 +904,7 @@ impl SettingsApp {
             new_action_kind: self.new_action_kind,
             new_cmd_focused: self.new_cmd_focused,
             page_scroll: self.page_scroll,
+            sidebar_scroll: self.sidebar_scroll,
             confirm_discard: self.confirm_discard,
             dragging_scrollbar: self.dragging_scrollbar.is_some(),
             search_query: &search_query,
@@ -1548,7 +1549,14 @@ impl PointerHandler for SettingsApp {
                         0
                     };
                     if step != 0 {
-                        if self.page == SettingsPage::Keybinds {
+                        if ev.position.0 < SIDEBAR_W as f64 && self.renderer.sidebar_max_scroll > 0.5 {
+                            let next = (self.sidebar_scroll + step as f32 * 36.0)
+                                .clamp(0.0, self.renderer.sidebar_max_scroll);
+                            if (next - self.sidebar_scroll).abs() > 0.1 {
+                                self.sidebar_scroll = next;
+                                self.dirty = true;
+                            }
+                        } else if self.page == SettingsPage::Keybinds {
                             let total = self.config.keybinds.len();
                             let vis = self.renderer.kb_visible_rows.max(1);
                             let max_scroll = total.saturating_sub(vis);
@@ -1604,7 +1612,12 @@ fn main() {
 
     vexel_i18n::init();
 
-    let initial_page = parse_initial_page();
+    let page_arg = parse_page_arg();
+    if try_forward_to_running_instance(page_arg.as_deref()) {
+        return;
+    }
+    let initial_page = parse_initial_page(page_arg.as_deref());
+    let ctl_listener: Option<UnixListener> = bind_settings_socket();
 
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
@@ -1713,6 +1726,7 @@ fn main() {
 
         search_input,
         page_scroll: 0.0,
+        sidebar_scroll: 0.0,
         confirm_discard: false,
         dragging_scrollbar: None,
         wallpaper_tx,
@@ -1793,6 +1807,22 @@ fn main() {
             }
         }
 
+        if let Some(ref listener) = ctl_listener {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut line = String::new();
+                let mut reader = BufReader::new(&stream);
+                if reader.read_line(&mut line).is_ok() {
+                    let trimmed = line.trim();
+                    if let Some(page_name) = trimmed.strip_prefix("page ") {
+                        let target = SettingsPage::from_arg(page_name);
+                        app.handle_click(SettingsHit::Nav(target), 0.0);
+                    }
+                    let _ = stream.write_all(b"ok\n");
+                }
+            }
+        }
+
         if let Some(an) = app.sys_worker.poll_latest() {
             app.audio_net = an;
             app.dirty = true;
@@ -1851,20 +1881,28 @@ fn main() {
         }
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
+            let mut pfds = [
+                libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: ctl_listener.as_ref().map(|l| l.as_raw_fd()).unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds = if ctl_listener.is_some() { 2 } else { 1 };
             let base_ms = if app.dirty && app.frame_pending { 8 } else { 300 };
             let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
-            let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
             if ret > 0 {
-                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     drop(guard);
                     break;
                 }
-                if (pfd.revents & libc::POLLIN) != 0 {
+                if (pfds[0].revents & libc::POLLIN) != 0 {
                     if guard.read().is_err() {
                         break;
                     }
@@ -1875,6 +1913,9 @@ fn main() {
                 drop(guard);
             }
         }
+    }
+    if ctl_listener.is_some() {
+        let _ = std::fs::remove_file(settings_socket_path());
     }
 }
 

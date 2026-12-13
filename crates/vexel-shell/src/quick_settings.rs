@@ -27,6 +27,7 @@ pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
 pub enum QuickSettingsHit {
     Close,
     OpenSettings,
+    OpenSettingsPage(&'static str),
     ToggleMute,
     ToggleWifi,
     ToggleDnd,
@@ -438,7 +439,7 @@ impl QuickSettingsState {
             };
             let is_low = !bat.charging && bat.percent <= 20;
             extra_tiles.push((
-                None,
+                Some(QuickSettingsHit::OpenSettingsPage("power")),
                 vexel_i18n::t("shell.quick_settings.battery"),
                 bat_sub,
                 bat.charging,

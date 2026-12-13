@@ -28,6 +28,26 @@ pub enum SettingsPage {
     System,
 }
 
+impl SettingsPage {
+    pub fn from_arg(val: &str) -> Self {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "fonts" | "font" | "typography" => Self::Fonts,
+            "terminal" | "term" => Self::Terminal,
+            "displays" | "display" | "monitors" | "monitor" => Self::Displays,
+            "input" | "keyboard" | "mouse" | "touchpad" => Self::Input,
+            "desktop" | "taskbar" | "panel" | "windows" | "rules" => Self::Desktop,
+            "keybinds" | "keys" | "shortcuts" => Self::Keybinds,
+            "audio" | "network" | "wifi" | "vpn" | "bluetooth" | "bt" | "sound" | "volume" => {
+                Self::AudioNet
+            }
+            "system" | "about" | "language" | "locale" | "region" | "power" | "battery" => {
+                Self::System
+            }
+            _ => Self::Appearance,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewActionKind {
     Spawn,
@@ -191,6 +211,7 @@ pub struct UiState<'a> {
     pub new_cmd_focused: bool,
     // Page scroll & modals
     pub page_scroll: f32,
+    pub sidebar_scroll: f32,
     pub confirm_discard: bool,
     pub dragging_scrollbar: bool,
     pub search_query: &'a str,
@@ -205,6 +226,7 @@ pub struct SettingsRenderer {
     pub volume_slider_rect: Option<(f32, f32, f32, f32)>,
     pub kb_visible_rows: usize,
     pub content_max_scroll: f32,
+    pub sidebar_max_scroll: f32,
     pub content_scrollbar: Option<ScrollbarMetrics>,
     pub kb_scrollbar: Option<ScrollbarMetrics>,
     pub hovered_scrollbar: bool,
@@ -225,6 +247,7 @@ impl SettingsRenderer {
             volume_slider_rect: None,
             kb_visible_rows: 10,
             content_max_scroll: 0.0,
+            sidebar_max_scroll: 0.0,
             content_scrollbar: None,
             kb_scrollbar: None,
             hovered_scrollbar: false,
@@ -507,13 +530,22 @@ impl SettingsRenderer {
 
         let nav_top = search_y + search_h + 8.0 * s;
         let stats_reserve = if st.stats.is_some() { 58.0 * s } else { 10.0 * s };
-        let avail_nav_h = (body_h - nav_top - stats_reserve).max(160.0 * s);
+        let nav_bottom = (body_h - stats_reserve).max(nav_top + 120.0 * s);
+        let avail_nav_h = (nav_bottom - nav_top).max(120.0 * s);
         let nav_count = filtered_nav.len().max(1) as f32;
-        let nav_gap = 3.5 * s;
-        let nav_h = ((avail_nav_h - nav_gap * (nav_count - 1.0)) / nav_count).clamp(24.0 * s, 34.0 * s);
-        let mut ny = nav_top;
+        let nav_gap = 3.0 * s;
+        let nav_h = ((avail_nav_h - nav_gap * (nav_count - 1.0)) / nav_count).clamp(26.0 * s, 32.0 * s);
+        let total_nav_h = nav_count * nav_h + (nav_count - 1.0).max(0.0) * nav_gap;
+        self.sidebar_max_scroll = ((total_nav_h - avail_nav_h).max(0.0)) / s;
+        let sb_scroll_px = (st.sidebar_scroll * s).clamp(0.0, (total_nav_h - avail_nav_h).max(0.0));
+        let mut ny = nav_top - sb_scroll_px;
 
         for (page, badge, label, _) in filtered_nav {
+            let item_bottom = ny + nav_h;
+            if item_bottom < nav_top || ny > nav_bottom {
+                ny += nav_h + nav_gap;
+                continue;
+            }
             let active = st.page == page;
             let hit = SettingsHit::Nav(page);
             let hovered = st.hovered == Some(&hit);
@@ -587,8 +619,17 @@ impl SettingsRenderer {
                     ..Default::default()
                 },
             );
-            self.push_hit(nx, ny, nw, nav_h, hit);
+            self.push_hit(nx, ny.max(nav_top), nw, (item_bottom.min(nav_bottom) - ny.max(nav_top)).max(0.0), hit);
             ny += nav_h + nav_gap;
+        }
+        // Subtle sidebar scroll indicator when scrollable
+        if self.sidebar_max_scroll > 1.0 {
+            let track_x = sb_w - 4.0 * s;
+            let thumb_frac = (avail_nav_h / total_nav_h).clamp(0.15, 1.0);
+            let thumb_h = (avail_nav_h * thumb_frac).max(18.0 * s);
+            let scroll_frac = (sb_scroll_px / (total_nav_h - avail_nav_h).max(1.0)).clamp(0.0, 1.0);
+            let thumb_y = nav_top + (avail_nav_h - thumb_h) * scroll_frac;
+            canvas.fill_rounded_rect(track_x, thumb_y, 2.5 * s, thumb_h, 1.5 * s, c_border);
         }
 
         // Sidebar bottom quick summary

@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{
-    IpcMethod, IpcRequest, IpcResponse, OutputInfo, SystemStats, Theme, VexelConfig,
+    IpcMethod, IpcRequest, IpcResponse, OutputInfo, SystemStats, Theme, VexelConfig, WindowInfo,
 };
 
 const CATPPUCCIN_FRAPPE_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
@@ -178,6 +178,56 @@ pub fn ipc_spawn(cmd: &str) {
     let _ = send_ipc(IpcMethod::Spawn {
         command: cmd.to_string(),
     });
+}
+
+pub fn ipc_focus_settings_window() {
+    if let Ok(val) = send_ipc(IpcMethod::ListWindows) {
+        if let Ok(windows) = serde_json::from_value::<Vec<WindowInfo>>(val) {
+            if let Some(win) = windows
+                .iter()
+                .find(|w| w.app_id.eq_ignore_ascii_case("vexel-settings"))
+            {
+                let _ = send_ipc(IpcMethod::FocusWindow { id: win.id });
+            }
+        }
+    }
+}
+
+pub fn settings_socket_path() -> PathBuf {
+    let dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(dir).join("vexel-settings.sock")
+}
+
+/// If another `vexel-settings` instance is already running, ask it to switch page
+/// (if requested) and focus its window instead of opening a duplicate window.
+pub fn try_forward_to_running_instance(page_arg: Option<&str>) -> bool {
+    let sock = settings_socket_path();
+    let Ok(mut stream) = UnixStream::connect(&sock) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let msg = match page_arg {
+        Some(p) if !p.trim().is_empty() => format!("page {}\n", p.trim()),
+        _ => "focus\n".to_string(),
+    };
+    if stream.write_all(msg.as_bytes()).is_err() {
+        return false;
+    }
+    let _ = stream.flush();
+    let mut reader = BufReader::new(stream);
+    let mut ack = String::new();
+    let _ = reader.read_line(&mut ack);
+    ipc_focus_settings_window();
+    true
+}
+
+pub fn bind_settings_socket() -> Option<UnixListener> {
+    let sock = settings_socket_path();
+    let _ = fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).ok()?;
+    let _ = listener.set_nonblocking(true);
+    Some(listener)
 }
 
 #[derive(Debug, Clone)]

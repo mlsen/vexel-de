@@ -2956,6 +2956,10 @@ impl PointerHandler for ShellApp {
                                 self.close_quick_settings();
                                 ipc_client::spawn("vexel-settings");
                             }
+                            Some(QuickSettingsHit::OpenSettingsPage(page)) => {
+                                self.close_quick_settings();
+                                ipc_client::spawn(&format!("vexel-settings --page {page}"));
+                            }
                             Some(QuickSettingsHit::ToggleMute) => {
                                 self.sys_worker.toggle_mute();
                                 self.system_status.muted = !self.system_status.muted;
