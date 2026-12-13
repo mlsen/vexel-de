@@ -1382,7 +1382,7 @@ impl StoreRenderer {
                     align: TextAlign::Left,
                 },
             );
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &v,
                 cx + (10.0 * s).round() as i32,

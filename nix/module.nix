@@ -311,6 +311,9 @@ in
     hardware.graphics.enable = true;
 
     security.polkit.enable = lib.mkIf cfg.enablePolkit true;
+    # NixOS 26.11 (polkit-128) defaults security.wrappers.pkexec.enable to false; enable the SUID
+    # wrapper so vexel-store / PolicyKit elevation works out of the box alongside vexel-polkit.
+    security.wrappers.pkexec.enable = lib.mkIf cfg.enablePolkit (lib.mkForce true);
     security.pam.services.vexel-lock = lib.optionalAttrs (cfg.sshAgent == "gnome-keyring") {
       enableGnomeKeyring = true;
     };

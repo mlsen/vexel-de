@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -786,16 +787,42 @@ fn run_nix_cmd_streaming(
     run_cmd_streaming_both(cmd, evt_tx)
 }
 
+fn is_setuid_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.mode() & 0o4000) != 0)
+        .unwrap_or(false)
+}
+
 fn find_pkexec_binary() -> Option<String> {
-    // Prefer NixOS SUID wrapper first so PolicyKit elevation works reliably on NixOS.
+    // Only use a pkexec binary that actually has the setuid-root bit set; on NixOS 26.11+
+    // `/run/current-system/sw/bin/pkexec` is non-SUID when `security.wrappers.pkexec.enable`
+    // is false and fails with "pkexec must be setuid root".
     for candidate in ["/run/wrappers/bin/pkexec", "/usr/bin/pkexec"] {
-        if Path::new(candidate).is_file() {
+        let p = Path::new(candidate);
+        if is_setuid_file(p) {
             return Some(candidate.to_string());
         }
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in path_var.split(':') {
             let cand = Path::new(dir).join("pkexec");
+            if is_setuid_file(&cand) {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn find_run0_binary() -> Option<String> {
+    for candidate in ["/run/current-system/sw/bin/run0", "/usr/bin/run0"] {
+        if Path::new(candidate).is_file() {
+            return Some(candidate.to_string());
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            let cand = Path::new(dir).join("run0");
             if cand.is_file() {
                 return Some(cand.to_string_lossy().into_owned());
             }
@@ -819,11 +846,17 @@ fn is_running_as_root() -> bool {
 fn privileged_sh_cmd(script: &str, args: &[&str]) -> Result<Command, String> {
     let mut cmd = if is_running_as_root() {
         Command::new("sh")
-    } else {
-        let pkexec = find_pkexec_binary().ok_or_else(|| vexel_i18n::t("store.err.no_pkexec"))?;
+    } else if let Some(pkexec) = find_pkexec_binary() {
         let mut c = Command::new(pkexec);
         c.arg("sh");
         c
+    } else if let Some(run0) = find_run0_binary() {
+        // systemd's setuid-free PolicyKit elevator (works even when pkexec SUID wrapper is disabled).
+        let mut c = Command::new(run0);
+        c.args(["--background=", "--", "sh"]);
+        c
+    } else {
+        return Err(vexel_i18n::t("store.err.no_pkexec"));
     };
     cmd.arg("-c").arg(script).arg("vexel-nixos-ops");
     for a in args {
