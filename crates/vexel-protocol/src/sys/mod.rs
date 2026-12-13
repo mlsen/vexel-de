@@ -3,6 +3,7 @@ pub mod bluetooth;
 pub mod datetime;
 pub mod network;
 pub mod power;
+pub mod tools;
 
 use std::io::Read;
 use std::process::{Command, Output, Stdio};

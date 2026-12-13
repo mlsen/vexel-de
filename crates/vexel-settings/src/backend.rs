@@ -14,6 +14,7 @@ use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
 use vexel_protocol::sys::datetime::{self, DateTimeSnapshot};
 use vexel_protocol::sys::network::{self, NetworkSnapshot};
 use vexel_protocol::sys::power::{self, PowerProfile, PowerSnapshot};
+use vexel_protocol::sys::tools::{self, DefaultAppSlot, DisksSnapshot, PrintersSnapshot};
 use vexel_protocol::{
     IpcMethod, IpcRequest, IpcResponse, OutputInfo, OutputTransform, SystemStats, Theme,
     VexelConfig, WindowInfo,
@@ -1033,6 +1034,174 @@ impl TimeWorker {
         let _ = self.tx.send(TimeCmd::SetManualTime(dt));
     }
     pub fn poll_event(&self) -> Option<TimeEvent> {
+        self.rx.try_recv().ok()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ToolsEvent {
+    DefaultApps(Vec<DefaultAppSlot>, Option<String>),
+    Printers(PrintersSnapshot, Option<String>),
+    Disks(DisksSnapshot, Option<String>),
+    Error(String),
+}
+
+enum ToolsCmd {
+    RefreshApps,
+    SetDefaultApp(String, Vec<String>),
+    RefreshPrinters { discover: bool },
+    SetDefaultPrinter(String),
+    TestPage(String),
+    CancelJob(String),
+    AddPrinterUri(String),
+    RefreshDisks,
+    MountPart(String),
+    UnmountPart(String),
+    EjectDisk(String),
+}
+
+pub struct ToolsWorker {
+    tx: Sender<ToolsCmd>,
+    rx: Receiver<ToolsEvent>,
+}
+
+impl ToolsWorker {
+    pub fn spawn() -> Self {
+        let (tx, cmd_rx) = mpsc::channel::<ToolsCmd>();
+        let (ev_tx, rx) = mpsc::channel::<ToolsEvent>();
+        let _ = thread::Builder::new()
+            .name("vexel-settings-tools".into())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        ToolsCmd::RefreshApps => {
+                            let _ = ev_tx.send(ToolsEvent::DefaultApps(tools::query_default_apps(), None));
+                        }
+                        ToolsCmd::SetDefaultApp(id, mimes) => match tools::set_default_app(&id, &mimes) {
+                            Ok(m) => {
+                                let _ = ev_tx.send(ToolsEvent::DefaultApps(tools::query_default_apps(), Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ToolsEvent::Error(e));
+                            }
+                        },
+                        ToolsCmd::RefreshPrinters { discover } => {
+                            let _ = ev_tx.send(ToolsEvent::Printers(
+                                tools::query_printers_snapshot(discover),
+                                None,
+                            ));
+                        }
+                        ToolsCmd::SetDefaultPrinter(name) => match tools::set_default_printer(&name) {
+                            Ok(m) => {
+                                let _ = ev_tx.send(ToolsEvent::Printers(
+                                    tools::query_printers_snapshot(false),
+                                    Some(m),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ToolsEvent::Error(e));
+                            }
+                        },
+                        ToolsCmd::TestPage(name) => match tools::print_test_page(&name) {
+                            Ok(m) => {
+                                let _ = ev_tx.send(ToolsEvent::Printers(
+                                    tools::query_printers_snapshot(false),
+                                    Some(m),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ToolsEvent::Error(e));
+                            }
+                        },
+                        ToolsCmd::CancelJob(id) => match tools::cancel_print_job(&id) {
+                            Ok(m) => {
+                                let _ = ev_tx.send(ToolsEvent::Printers(
+                                    tools::query_printers_snapshot(false),
+                                    Some(m),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ToolsEvent::Error(e));
+                            }
+                        },
+                        ToolsCmd::AddPrinterUri(uri) => match tools::add_discovered_printer(&uri) {
+                            Ok(m) => {
+                                let _ = ev_tx.send(ToolsEvent::Printers(
+                                    tools::query_printers_snapshot(false),
+                                    Some(m),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ToolsEvent::Error(e));
+                            }
+                        },
+                        ToolsCmd::RefreshDisks => {
+                            let _ = ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), None));
+                        }
+                        ToolsCmd::MountPart(p) => match tools::mount_partition(&p) {
+                            Ok(m) => {
+                                let _ = ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ToolsEvent::Error(e));
+                            }
+                        },
+                        ToolsCmd::UnmountPart(p) => match tools::unmount_partition(&p) {
+                            Ok(m) => {
+                                let _ = ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ToolsEvent::Error(e));
+                            }
+                        },
+                        ToolsCmd::EjectDisk(p) => match tools::eject_disk(&p) {
+                            Ok(m) => {
+                                let _ = ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), Some(m)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ToolsEvent::Error(e));
+                            }
+                        },
+                    }
+                }
+            });
+        Self { tx, rx }
+    }
+
+    pub fn refresh_apps(&self) {
+        let _ = self.tx.send(ToolsCmd::RefreshApps);
+    }
+    pub fn set_default_app(&self, desktop_id: String, mimes: Vec<String>) {
+        let _ = self.tx.send(ToolsCmd::SetDefaultApp(desktop_id, mimes));
+    }
+    pub fn refresh_printers(&self, discover: bool) {
+        let _ = self.tx.send(ToolsCmd::RefreshPrinters { discover });
+    }
+    pub fn set_default_printer(&self, name: String) {
+        let _ = self.tx.send(ToolsCmd::SetDefaultPrinter(name));
+    }
+    pub fn print_test_page(&self, name: String) {
+        let _ = self.tx.send(ToolsCmd::TestPage(name));
+    }
+    pub fn cancel_job(&self, id: String) {
+        let _ = self.tx.send(ToolsCmd::CancelJob(id));
+    }
+    pub fn add_printer_uri(&self, uri: String) {
+        let _ = self.tx.send(ToolsCmd::AddPrinterUri(uri));
+    }
+    pub fn refresh_disks(&self) {
+        let _ = self.tx.send(ToolsCmd::RefreshDisks);
+    }
+    pub fn mount_part(&self, path: String) {
+        let _ = self.tx.send(ToolsCmd::MountPart(path));
+    }
+    pub fn unmount_part(&self, path: String) {
+        let _ = self.tx.send(ToolsCmd::UnmountPart(path));
+    }
+    pub fn eject_disk(&self, path: String) {
+        let _ = self.tx.send(ToolsCmd::EjectDisk(path));
+    }
+    pub fn poll_event(&self) -> Option<ToolsEvent> {
         self.rx.try_recv().ok()
     }
 }

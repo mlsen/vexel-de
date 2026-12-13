@@ -4,6 +4,7 @@ mod pages_bt;
 mod pages_net;
 mod pages_power;
 mod pages_time;
+mod pages_tools;
 mod ui;
 
 use std::io::{BufRead, BufReader, Write};
@@ -56,13 +57,14 @@ use crate::backend::{
     ipc_set_scale, ipc_set_theme, ipc_spawn, load_active_config, read_host_info,
     settings_socket_path, try_forward_to_running_instance, AudioNetStatus, AudioWorker,
     BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, PowerEvent, PowerWorker,
-    SysControlWorker, ThemeChoice, TimeEvent, TimeWorker,
+    SysControlWorker, ThemeChoice, TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
 };
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_net::{NetPageState, NetTextField};
 use crate::pages_power::PowerPageState;
 use crate::pages_time::{TimePageState, TimeTextField};
+use crate::pages_tools::ToolsPageState;
 use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState, SIDEBAR_W};
 
 const BTN_LEFT: u32 = 0x110;
@@ -131,6 +133,8 @@ struct SettingsApp {
     power_worker: PowerWorker,
     time_state: TimePageState,
     time_worker: TimeWorker,
+    tools_state: ToolsPageState,
+    tools_worker: ToolsWorker,
 
     // Discovered installed fonts & pagination (loaded lazily on Fonts/Terminal pages)
     fonts_loaded: bool,
@@ -267,6 +271,7 @@ impl SettingsApp {
         self.page_scroll = 0.0;
         self.net_state.focused_field = None;
         self.time_state.focused_field = None;
+        self.tools_state.autostart_focused = false;
         if matches!(p, SettingsPage::Fonts | SettingsPage::Terminal) {
             self.ensure_fonts_loaded();
         } else if p == SettingsPage::Displays {
@@ -287,6 +292,14 @@ impl SettingsApp {
         } else if p == SettingsPage::DateTime {
             self.time_state.loading = true;
             self.time_worker.refresh(true);
+        } else if p == SettingsPage::Apps {
+            self.tools_worker.refresh_apps();
+        } else if p == SettingsPage::Printers {
+            self.tools_state.printers_loading = true;
+            self.tools_worker.refresh_printers(false);
+        } else if p == SettingsPage::Disks {
+            self.tools_state.disks_loading = true;
+            self.tools_worker.refresh_disks();
         }
         self.dirty = true;
     }
@@ -311,6 +324,9 @@ impl SettingsApp {
         }
         if !matches!(hit, SettingsHit::TimeFocusField(_)) {
             self.time_state.focused_field = None;
+        }
+        if !matches!(hit, SettingsHit::AutostartFocusInput) {
+            self.tools_state.autostart_focused = false;
         }
         self.search_input.focused = false;
 
@@ -1030,6 +1046,79 @@ impl SettingsApp {
                     self.dirty = true;
                 }
             }
+            SettingsHit::AppsRefresh => {
+                self.tools_worker.refresh_apps();
+            }
+            SettingsHit::SetDefaultApp(slot_idx, desktop_id) => {
+                if let Some(slot) = self.tools_state.default_apps.get_mut(slot_idx) {
+                    slot.current = desktop_id.clone();
+                    let mimes = slot.apply_mimes.clone();
+                    self.tools_worker.set_default_app(desktop_id, mimes);
+                    self.dirty = true;
+                }
+            }
+            SettingsHit::AutostartFocusInput => {
+                self.tools_state.autostart_focused = true;
+                self.dirty = true;
+            }
+            SettingsHit::AutostartAdd => {
+                let cmd = self.tools_state.autostart_input.trim().to_string();
+                if !cmd.is_empty() && !self.config.autostart.iter().any(|c| c == &cmd) {
+                    self.config.autostart.push(cmd);
+                    self.tools_state.autostart_input.clear();
+                    self.tools_state.autostart_focused = false;
+                    self.save_and_apply();
+                }
+            }
+            SettingsHit::AutostartRemove(idx) => {
+                if idx < self.config.autostart.len() {
+                    self.config.autostart.remove(idx);
+                    self.save_and_apply();
+                }
+            }
+            SettingsHit::PrintersRefresh => {
+                self.tools_state.printers_loading = true;
+                self.tools_worker.refresh_printers(false);
+                self.dirty = true;
+            }
+            SettingsHit::PrintersDiscover => {
+                self.tools_state.printers_loading = true;
+                self.tools_worker.refresh_printers(true);
+                self.dirty = true;
+            }
+            SettingsHit::PrinterSetDefault(name) => {
+                self.tools_worker.set_default_printer(name);
+            }
+            SettingsHit::PrinterTestPage(name) => {
+                self.tools_worker.print_test_page(name);
+            }
+            SettingsHit::PrinterCancelJob(id) => {
+                self.tools_worker.cancel_job(id);
+            }
+            SettingsHit::PrinterAddUri(uri) => {
+                self.tools_state.printers_loading = true;
+                self.tools_worker.add_printer_uri(uri);
+                self.dirty = true;
+            }
+            SettingsHit::DisksRefresh => {
+                self.tools_state.disks_loading = true;
+                self.tools_worker.refresh_disks();
+                self.dirty = true;
+            }
+            SettingsHit::DiskToggleMount(path, mounted) => {
+                self.tools_state.disks_loading = true;
+                if mounted {
+                    self.tools_worker.unmount_part(path);
+                } else {
+                    self.tools_worker.mount_part(path);
+                }
+                self.dirty = true;
+            }
+            SettingsHit::DiskEject(path) => {
+                self.tools_state.disks_loading = true;
+                self.tools_worker.eject_disk(path);
+                self.dirty = true;
+            }
             SettingsHit::RefreshAudioNet => {
                 self.sys_worker.refresh();
                 self.set_status(vexel_i18n::t("settings.status.audio_net_refreshed"));
@@ -1325,6 +1414,7 @@ impl SettingsApp {
             audio: &self.audio_state,
             power: &self.power_state,
             time: &self.time_state,
+            tools: &self.tools_state,
             ui_fonts: &self.ui_fonts,
             mono_fonts: &self.mono_fonts,
             ui_font_page: self.ui_font_page,
@@ -1777,6 +1867,34 @@ impl KeyboardHandler for SettingsApp {
                         for ch in utf8.chars() {
                             if !ch.is_control() && target.len() < 64 {
                                 target.push(ch);
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2d. Inline Autostart command input
+        if self.tools_state.autostart_focused {
+            match sym {
+                Keysym::Escape => {
+                    self.tools_state.autostart_focused = false;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.handle_click(SettingsHit::AutostartAdd, 0.0);
+                }
+                Keysym::BackSpace => {
+                    self.tools_state.autostart_input.pop();
+                    self.dirty = true;
+                }
+                _ => {
+                    if let Some(ref utf8) = event.utf8 {
+                        for ch in utf8.chars() {
+                            if !ch.is_control() && self.tools_state.autostart_input.len() < 160 {
+                                self.tools_state.autostart_input.push(ch);
                                 self.dirty = true;
                             }
                         }
@@ -2254,6 +2372,8 @@ fn main() {
         power_worker: PowerWorker::spawn(),
         time_state: TimePageState::default(),
         time_worker: TimeWorker::spawn(),
+        tools_state: ToolsPageState::default(),
+        tools_worker: ToolsWorker::spawn(),
 
         fonts_loaded: needs_fonts_now,
         ui_fonts,
@@ -2312,6 +2432,14 @@ fn main() {
     } else if app.page == SettingsPage::DateTime {
         app.time_state.loading = true;
         app.time_worker.refresh(true);
+    } else if app.page == SettingsPage::Apps {
+        app.tools_worker.refresh_apps();
+    } else if app.page == SettingsPage::Printers {
+        app.tools_state.printers_loading = true;
+        app.tools_worker.refresh_printers(false);
+    } else if app.page == SettingsPage::Disks {
+        app.tools_state.disks_loading = true;
+        app.tools_worker.refresh_disks();
     }
 
     info!("vexel-settings started (page={:?})", app.page);
@@ -2478,6 +2606,38 @@ fn main() {
                 }
                 TimeEvent::Error(err) => {
                     app.time_state.loading = false;
+                    app.set_status(err);
+                }
+            }
+        }
+        while let Some(ev) = app.tools_worker.poll_event() {
+            match ev {
+                ToolsEvent::DefaultApps(slots, msg) => {
+                    app.tools_state.default_apps = slots;
+                    if let Some(m) = msg {
+                        app.set_status(m);
+                    }
+                    app.dirty = true;
+                }
+                ToolsEvent::Printers(snap, msg) => {
+                    app.tools_state.printers = snap;
+                    app.tools_state.printers_loading = false;
+                    if let Some(m) = msg {
+                        app.set_status(m);
+                    }
+                    app.dirty = true;
+                }
+                ToolsEvent::Disks(snap, msg) => {
+                    app.tools_state.disks = snap;
+                    app.tools_state.disks_loading = false;
+                    if let Some(m) = msg {
+                        app.set_status(m);
+                    }
+                    app.dirty = true;
+                }
+                ToolsEvent::Error(err) => {
+                    app.tools_state.printers_loading = false;
+                    app.tools_state.disks_loading = false;
                     app.set_status(err);
                 }
             }
