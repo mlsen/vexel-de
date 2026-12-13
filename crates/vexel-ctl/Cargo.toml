@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 clap.workspace = true
+png = "0.17"
 serde_json.workspace = true
 vexel-i18n.workspace = true
 vexel-protocol.workspace = true

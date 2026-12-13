@@ -1,6 +1,7 @@
 pub mod apps;
 pub mod config;
 pub mod ipc;
+pub mod qmp;
 pub mod theme;
 pub mod theme_sync;
 
@@ -14,8 +15,9 @@ pub use config::{
     KeyboardConfig, Modifiers, PointerConfig, TerminalConfig, VexelConfig, WindowRule,
 };
 pub use ipc::{
-    DesktopStateInfo, IpcError, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo,
-    LocaleStateInfo, NightLightInfo, OutputInfo, SnapZone, SystemStats, VrrMode, WindowInfo,
+    decode_vxsh_rgba, DebugSnapshot, DesktopStateInfo, IpcError, IpcMethod, IpcRequest,
+    IpcResponse, KeyboardLayoutInfo, LayerSurfaceInfo, LocaleStateInfo, NightLightInfo, OutputInfo,
+    SnapZone, SystemStats, VrrMode, WindowInfo,
 };
 pub use theme::{Appearance, Density, Theme, ThemeError};
 pub use theme_sync::{

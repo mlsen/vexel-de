@@ -1,9 +1,14 @@
-use std::io::{BufRead, BufReader, Write};
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use vexel_protocol::ipc::{default_shell_socket_path, default_socket_path};
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, SnapZone, VrrMode};
+use vexel_protocol::{decode_vxsh_rgba, IpcMethod, IpcRequest, IpcResponse, SnapZone, VrrMode};
 
 #[derive(Debug, Parser)]
 #[command(name = "vexel-ctl", about = "CLI control client for VEXEL DE")]
@@ -39,6 +44,35 @@ enum Command {
     Window {
         #[command(subcommand)]
         action: WindowAction,
+    },
+    /// List connected outputs (resolution, scale, position, refresh rate)
+    Outputs,
+    /// Spawn a command inside the running VEXEL Wayland session
+    Spawn {
+        /// Command string to execute (passed to vexel-wm's launcher)
+        #[arg(required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
+    /// Capture a compositor screenshot directly to a PNG file (headless/CLI-friendly)
+    Screenshot {
+        /// Destination PNG path (defaults to /tmp/vexel-screenshot-<pid>.png)
+        path: Option<PathBuf>,
+        /// Maximum time in milliseconds to wait for the next compositor frame
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
+    },
+    /// Debugging and state inspection helpers
+    Debug {
+        #[command(subcommand)]
+        action: DebugAction,
+    },
+    /// Inspect and control a running VEXEL QEMU VM via its QMP debug socket
+    Vm {
+        /// Explicit path to a QEMU QMP Unix socket (defaults to auto-detecting vexel-os / vexel-de VM)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: VmAction,
     },
     /// Inspect and switch virtual desktops (1..9)
     Desktop {
@@ -79,6 +113,37 @@ enum Command {
         /// Clear the dev binary override and return to system binaries
         #[arg(long, default_value_t = false)]
         clear: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DebugAction {
+    /// Print a full JSON snapshot of compositor state (outputs, windows, layers, theme, stats)
+    Dump,
+}
+
+#[derive(Debug, Subcommand)]
+enum VmAction {
+    /// Query QEMU VM execution status (running/paused)
+    Status,
+    /// Capture the VM display framebuffer to a PNG file via QMP screendump
+    Screenshot {
+        /// Destination PNG path (defaults to /tmp/vexel-vm-screenshot-<pid>.png)
+        path: Option<PathBuf>,
+    },
+    /// Send one or more key chords to the VM (e.g. "ret", "tab", "ctrl-alt-f2")
+    Key {
+        #[arg(required = true, num_args = 1..)]
+        chords: Vec<String>,
+        /// Hold duration in milliseconds per chord
+        #[arg(long)]
+        hold_ms: Option<u64>,
+    },
+    /// Print the trailing lines of the VM's serial console log
+    Serial {
+        /// Number of lines to show from the end of serial.log
+        #[arg(long, default_value_t = 80)]
+        lines: usize,
     },
 }
 
@@ -247,6 +312,161 @@ fn send_shell_command(cmd: &str) -> Result<(), String> {
     stream.flush().map_err(|e| e.to_string())
 }
 
+fn capture_screenshot_png(dest: &Path, timeout_ms: u64) -> Result<(u32, u32, u64), String> {
+    let runtime = env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/tmp".to_string());
+    let dump_path = PathBuf::from(runtime).join(format!("vexel-ctl-shot-{}.vxsh", std::process::id()));
+    let _ = fs::remove_file(&dump_path);
+
+    let resp = send_request(IpcMethod::CaptureScreen {
+        path: dump_path.display().to_string(),
+    })?;
+    if let Some(err) = resp.error {
+        return Err(format!("IPC error ({}): {}", err.code, err.message));
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+    let raw = loop {
+        if dump_path.exists() {
+            let data = fs::read(&dump_path).map_err(|e| format!("failed to read capture dump: {e}"))?;
+            let _ = fs::remove_file(&dump_path);
+            break data;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {timeout_ms}ms waiting for vexel-wm to capture a frame"
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    let (width, height, rgba) = decode_vxsh_rgba(&raw)?;
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create directory: {e}"))?;
+    }
+    let file = fs::File::create(dest).map_err(|e| format!("failed to create {}: {e}", dest.display()))?;
+    let writer = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut png_writer = encoder
+        .write_header()
+        .map_err(|e| format!("failed to write PNG header: {e}"))?;
+    png_writer
+        .write_image_data(rgba)
+        .map_err(|e| format!("failed to encode PNG pixels: {e}"))?;
+    drop(png_writer);
+
+    let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    Ok((width, height, bytes))
+}
+
+fn capture_vm_screenshot_png(socket: &Path, dest: &Path) -> Result<(u64, String), String> {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("failed creating directory: {e}"))?;
+    }
+    match vexel_protocol::qmp::qmp_screendump(socket, dest, "png") {
+        Ok(_) => {
+            let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+            Ok((bytes, "png".to_string()))
+        }
+        Err(_) => {
+            // Fallback for older QEMU builds without direct PNG screendump: capture P6 PPM and encode PNG
+            let ppm_path = dest.with_extension("ppm");
+            let _ = fs::remove_file(&ppm_path);
+            vexel_protocol::qmp::qmp_screendump(socket, &ppm_path, "ppm")?;
+            let ppm_bytes =
+                fs::read(&ppm_path).map_err(|e| format!("failed reading PPM screendump: {e}"))?;
+            let _ = fs::remove_file(&ppm_path);
+            let (width, height, rgb) = vexel_protocol::qmp::decode_ppm_p6_rgb(&ppm_bytes)?;
+            let file = fs::File::create(dest)
+                .map_err(|e| format!("failed creating {}: {e}", dest.display()))?;
+            let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut png_writer = encoder
+                .write_header()
+                .map_err(|e| format!("failed writing PNG header: {e}"))?;
+            png_writer
+                .write_image_data(rgb)
+                .map_err(|e| format!("failed encoding PNG pixels: {e}"))?;
+            drop(png_writer);
+            let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+            Ok((bytes, "ppm->png".to_string()))
+        }
+    }
+}
+
+fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), String> {
+    match action {
+        VmAction::Serial { lines } => {
+            let (path, tail) =
+                vexel_protocol::qmp::read_serial_log_tail(socket.as_deref(), lines)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path": path.display().to_string(),
+                    "lines": lines,
+                    "content": tail,
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+        VmAction::Status => {
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            let status = vexel_protocol::qmp::qmp_status(&sock)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "socket": sock.display().to_string(),
+                    "status": status,
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+        VmAction::Screenshot { path } => {
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            let dest = path.unwrap_or_else(|| {
+                PathBuf::from(format!("/tmp/vexel-vm-screenshot-{}.png", std::process::id()))
+            });
+            let (bytes, mode) = capture_vm_screenshot_png(&sock, &dest)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "socket": sock.display().to_string(),
+                    "path": dest.display().to_string(),
+                    "bytes": bytes,
+                    "mode": mode,
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+        VmAction::Key { chords, hold_ms } => {
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            for (idx, chord) in chords.iter().enumerate() {
+                vexel_protocol::qmp::qmp_send_key_chord(&sock, chord, hold_ms)?;
+                if idx + 1 < chords.len() {
+                    thread::sleep(Duration::from_millis(60));
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "socket": sock.display().to_string(),
+                    "sent": chords,
+                }))
+                .unwrap()
+            );
+            Ok(())
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -267,6 +487,37 @@ fn main() {
         }
         Command::QuickSettings => {
             if let Err(msg) = send_shell_command("toggle_quick_settings") {
+                eprintln!("Error: {msg}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Command::Screenshot { path, timeout_ms } => {
+            let dest = path.unwrap_or_else(|| {
+                PathBuf::from(format!("/tmp/vexel-screenshot-{}.png", std::process::id()))
+            });
+            match capture_screenshot_png(&dest, timeout_ms) {
+                Ok((width, height, bytes)) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "path": dest.display().to_string(),
+                            "width": width,
+                            "height": height,
+                            "bytes": bytes,
+                        }))
+                        .unwrap()
+                    );
+                }
+                Err(msg) => {
+                    eprintln!("Error: {msg}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Command::Vm { socket, action } => {
+            if let Err(msg) = handle_vm_command(socket, action) {
                 eprintln!("Error: {msg}");
                 std::process::exit(1);
             }
@@ -376,6 +627,13 @@ fn main() {
             WindowAction::Close { id } => IpcMethod::CloseWindow { id },
             WindowAction::Snap { zone } => IpcMethod::SnapFocused { zone: zone.into() },
         },
+        Command::Outputs => IpcMethod::ListOutputs,
+        Command::Spawn { command } => IpcMethod::Spawn {
+            command: command.join(" "),
+        },
+        Command::Debug {
+            action: DebugAction::Dump,
+        } => IpcMethod::DebugDump,
         Command::Desktop { action } => match action {
             DesktopAction::List => IpcMethod::GetDesktops,
             DesktopAction::Switch { desktop } => IpcMethod::SwitchDesktop { desktop },
@@ -414,7 +672,12 @@ fn main() {
                 dir: if clear { None } else { dir },
             }
         }
-        Command::Notify { .. } | Command::QuickSettings => unreachable!(),
+        Command::Notify { .. }
+        | Command::QuickSettings
+        | Command::Screenshot { .. }
+        | Command::Vm { .. } => {
+            unreachable!()
+        }
     };
 
     match send_request(method) {

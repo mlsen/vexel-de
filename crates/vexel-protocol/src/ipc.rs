@@ -133,6 +133,66 @@ pub struct SystemStats {
     pub window_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerSurfaceInfo {
+    pub output: String,
+    pub namespace: String,
+    pub layer: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub exclusive_zone: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebugSnapshot {
+    pub compositor: String,
+    pub version: String,
+    pub uptime_ms: u64,
+    pub wayland_socket: String,
+    pub ipc_socket: String,
+    pub xwayland_display: Option<String>,
+    pub greeter_mode: bool,
+    pub session_locked: bool,
+    pub dpms_off: bool,
+    pub lid_closed: bool,
+    pub damage_generation: u64,
+    pub pointer_x: f64,
+    pub pointer_y: f64,
+    pub focused_window_id: Option<u64>,
+    pub window_mru: Vec<u64>,
+    pub dev_bin_dir: Option<String>,
+    pub shell_pid: Option<u32>,
+    pub stats: SystemStats,
+    pub desktops: DesktopStateInfo,
+    pub locale: LocaleStateInfo,
+    pub keyboard_layout: KeyboardLayoutInfo,
+    pub night_light: NightLightInfo,
+    pub outputs: Vec<OutputInfo>,
+    pub windows: Vec<WindowInfo>,
+    pub layer_surfaces: Vec<LayerSurfaceInfo>,
+}
+
+/// Decode a raw `VXSH` framebuffer dump written by `vexel-wm` (`CaptureScreen` IPC).
+///
+/// Format: 4-byte magic `"VXSH"`, 4-byte LE width, 4-byte LE height, followed by `width * height * 4` RGBA bytes.
+pub fn decode_vxsh_rgba(bytes: &[u8]) -> Result<(u32, u32, &[u8]), String> {
+    if bytes.len() < 12 || &bytes[0..4] != b"VXSH" {
+        return Err("invalid VXSH header".to_string());
+    }
+    let width = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let height = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "VXSH dimensions overflow".to_string())?;
+    if width == 0 || height == 0 || bytes.len() < 12 + expected {
+        return Err("incomplete VXSH framebuffer".to_string());
+    }
+    Ok((width, height, &bytes[12..12 + expected]))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum IpcMethod {
@@ -168,6 +228,8 @@ pub enum IpcMethod {
     RestartShell { bin: Option<String> },
     /// Override/clear directory checked first for `vexel-*` binaries during live development
     SetDevBinDir { dir: Option<String> },
+    /// Return a comprehensive JSON snapshot of live compositor state for debugging & automation
+    DebugDump,
     Reload,
 }
 
@@ -242,5 +304,27 @@ mod tests {
             IpcMethod::SetScale { scale } => assert!((scale - 1.15).abs() < 1e-6),
             other => panic!("unexpected call: {other:?}"),
         }
+    }
+
+    #[test]
+    fn roundtrip_debug_dump_method() {
+        let req = IpcRequest::new(7, IpcMethod::DebugDump);
+        let json = serde_json::to_string(&req).unwrap();
+        let decoded: IpcRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(decoded.call, IpcMethod::DebugDump));
+    }
+
+    #[test]
+    fn decode_vxsh_valid_and_invalid() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"VXSH");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255]);
+        let (w, h, rgba) = decode_vxsh_rgba(&buf).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba.len(), 8);
+        assert!(decode_vxsh_rgba(b"BAD!").is_err());
+        assert!(decode_vxsh_rgba(&buf[..14]).is_err());
     }
 }

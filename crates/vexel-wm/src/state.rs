@@ -53,7 +53,7 @@ use smithay::{
         },
         session_lock::{LockSurface, SessionLockManagerState},
         shell::{
-            wlr_layer::{Layer, WlrLayerShellState},
+            wlr_layer::{ExclusiveZone, Layer, WlrLayerShellState},
             xdg::{
                 decoration::XdgDecorationState, SurfaceCachedState, ToplevelSurface, XdgShellState,
                 XdgToplevelSurfaceData,
@@ -65,9 +65,9 @@ use smithay::{
 };
 use tracing::{error, info, warn};
 use vexel_protocol::{
-    ColorSchemePreference, DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse,
-    KeyboardLayoutInfo, LocaleStateInfo, NightLightInfo, PointerConfig, SnapZone, SystemStats,
-    Theme, VexelConfig, VrrMode, WindowInfo,
+    ColorSchemePreference, DebugSnapshot, DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse,
+    KeyboardLayoutInfo, LayerSurfaceInfo, LocaleStateInfo, NightLightInfo, PointerConfig, SnapZone,
+    SystemStats, Theme, VexelConfig, VrrMode, WindowInfo,
 };
 use vexel_ui::TextEngine;
 
@@ -3010,6 +3010,86 @@ impl VexelState {
         list
     }
 
+    pub fn list_layer_surface_infos(&self) -> Vec<LayerSurfaceInfo> {
+        let mut out = Vec::new();
+        let layers = [
+            (Layer::Background, "background"),
+            (Layer::Bottom, "bottom"),
+            (Layer::Top, "top"),
+            (Layer::Overlay, "overlay"),
+        ];
+        for output in &self.outputs {
+            let out_name = output.name();
+            let out_geo = self.output_geometry_or_default(Some(output));
+            let map = layer_map_for_output(output);
+            for (layer_kind, layer_name) in layers {
+                for layer in map.layers_on(layer_kind) {
+                    let geo = map.layer_geometry(layer).unwrap_or_default();
+                    let exclusive_zone = match layer.cached_state().exclusive_zone {
+                        ExclusiveZone::Exclusive(px) => px as i32,
+                        ExclusiveZone::Neutral => 0,
+                        ExclusiveZone::DontCare => -1,
+                    };
+                    out.push(LayerSurfaceInfo {
+                        output: out_name.clone(),
+                        namespace: layer.namespace().to_string(),
+                        layer: layer_name.to_string(),
+                        x: out_geo.loc.x + geo.loc.x,
+                        y: out_geo.loc.y + geo.loc.y,
+                        width: geo.size.w,
+                        height: geo.size.h,
+                        exclusive_zone,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn debug_snapshot(&mut self) -> DebugSnapshot {
+        let windows = self.list_window_infos();
+        let focused_window_id = windows.iter().find(|w| w.focused).map(|w| w.id);
+        let stats = SystemStats {
+            wm_pss_kib: self.wm_pss_kib.load(Ordering::Relaxed),
+            active_theme: self.theme.meta.id.clone(),
+            ui_scale: self.theme.typography.ui_scale,
+            window_count: self.space.elements().count(),
+        };
+        let locale = LocaleStateInfo {
+            configured: vexel_i18n::configured_locale(),
+            active: vexel_i18n::current_locale(),
+        };
+        DebugSnapshot {
+            compositor: "vexel-wm".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            uptime_ms: self.start_time.elapsed().as_millis() as u64,
+            wayland_socket: self.socket_name.clone(),
+            ipc_socket: vexel_protocol::ipc::default_socket_path()
+                .display()
+                .to_string(),
+            xwayland_display: self.xwayland_display.clone(),
+            greeter_mode: self.is_greeter_mode(),
+            session_locked: self.session_lock.is_some(),
+            dpms_off: self.dpms_off,
+            lid_closed: self.lid_closed,
+            damage_generation: self.damage_generation,
+            pointer_x: self.pointer_location.x,
+            pointer_y: self.pointer_location.y,
+            focused_window_id,
+            window_mru: self.window_mru.clone(),
+            dev_bin_dir: self.dev_bin_dir.as_ref().map(|p| p.display().to_string()),
+            shell_pid: self.shell_child.as_ref().map(|c| c.id()),
+            stats,
+            desktops: self.desktop_state_info(),
+            locale,
+            keyboard_layout: self.keyboard_layout_info(),
+            night_light: self.night_light_info(),
+            outputs: self.list_output_infos(),
+            windows,
+            layer_surfaces: self.list_layer_surface_infos(),
+        }
+    }
+
     pub fn handle_ipc_request(&mut self, req: IpcRequest) -> IpcResponse {
         if !matches!(
             req.call,
@@ -3022,6 +3102,7 @@ impl VexelState {
                 | IpcMethod::GetKeyboardLayout
                 | IpcMethod::GetNightLight
                 | IpcMethod::GetLocale
+                | IpcMethod::DebugDump
         ) {
             self.mark_dirty();
         }
@@ -3287,6 +3368,9 @@ impl VexelState {
                         IpcResponse::ok(req.id, json!({ "dev_bin_dir": null }))
                     }
                 }
+            }
+            IpcMethod::DebugDump => {
+                IpcResponse::ok(req.id, serde_json::to_value(self.debug_snapshot()).unwrap())
             }
             IpcMethod::Reload => match self.reload_config_and_theme() {
                 Ok(()) => IpcResponse::ok(
@@ -3922,5 +4006,18 @@ mod tests {
         }
         assert!(state.should_exit, "compositor should exit promptly once greeter command terminates");
         let _ = &mut display;
+    }
+
+    #[test]
+    fn debug_dump_returns_full_compositor_snapshot() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        let gen_before = state.damage_generation;
+        let resp = state.handle_ipc_request(IpcRequest::new(42, IpcMethod::DebugDump));
+        assert!(resp.error.is_none());
+        assert_eq!(state.damage_generation, gen_before, "DebugDump should not mark damage dirty");
+        let snap: DebugSnapshot = serde_json::from_value(resp.result.unwrap()).unwrap();
+        assert_eq!(snap.compositor, "vexel-wm");
+        assert!(!snap.outputs.is_empty());
+        assert_eq!(snap.desktops.active, 1);
     }
 }
