@@ -87,10 +87,9 @@ pub struct LockedProfileSource {
 }
 
 pub fn short_rev(rev: &str) -> &str {
-    if rev.len() > 8 {
-        &rev[..8]
-    } else {
-        rev
+    match rev.char_indices().nth(8) {
+        Some((idx, _)) => &rev[..idx],
+        None => rev,
     }
 }
 
@@ -127,7 +126,12 @@ pub fn save_cached_report(report: &UpdateCheckReport) {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(report) {
-        let _ = fs::write(path, json);
+        let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
+        if fs::write(&tmp, json).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
     }
 }
 
@@ -449,9 +453,14 @@ pub fn parse_profile_sources_json(raw: &str, default_nixpkgs_ref: &str) -> Vec<L
 }
 
 /// Parses `git ls-remote` output and extracts the 40-char commit SHA.
+/// Supports branches (`refs/heads/<ref>`), lightweight tags (`refs/tags/<ref>`),
+/// and annotated tags (preferring the peeled commit `refs/tags/<ref>^{}`).
 pub fn parse_git_ls_remote_sha(stdout: &str, wanted_ref: &str) -> Option<String> {
     let mut first_sha: Option<String> = None;
+    let mut tag_sha: Option<String> = None;
     let exact_head = format!("refs/heads/{wanted_ref}");
+    let exact_tag = format!("refs/tags/{wanted_ref}");
+    let peeled_tag = format!("refs/tags/{wanted_ref}^{{}}");
     for line in stdout.lines() {
         let mut parts = line.split_whitespace();
         let Some(sha) = parts.next() else {
@@ -464,11 +473,14 @@ pub fn parse_git_ls_remote_sha(stdout: &str, wanted_ref: &str) -> Option<String>
         if first_sha.is_none() {
             first_sha = Some(sha.to_string());
         }
-        if r == wanted_ref || r == exact_head {
+        if r == wanted_ref || r == exact_head || r == peeled_tag {
             return Some(sha.to_string());
         }
+        if r == exact_tag {
+            tag_sha = Some(sha.to_string());
+        }
     }
-    first_sha
+    tag_sha.or(first_sha)
 }
 
 fn resolve_remote_head(
@@ -481,18 +493,35 @@ fn resolve_remote_head(
         return cached.clone();
     }
 
-    let query_ref = if ref_name.is_empty() || ref_name == "HEAD" {
-        "HEAD".to_string()
+    let query_refs: Vec<String> = if ref_name.is_empty() || ref_name == "HEAD" {
+        vec!["HEAD".to_string()]
     } else if ref_name.starts_with("refs/") {
-        ref_name.to_string()
+        vec![ref_name.to_string()]
     } else {
-        format!("refs/heads/{ref_name}")
+        vec![
+            format!("refs/heads/{ref_name}"),
+            format!("refs/tags/{ref_name}"),
+            format!("refs/tags/{ref_name}^{{}}"),
+        ]
     };
 
-    // Fast, zero-rate-limit upstream check via `git ls-remote`
-    let mut resolved = Command::new("git")
+    // Fast, zero-rate-limit upstream check via `git ls-remote` with low-speed timeout
+    let mut git_cmd = Command::new("git");
+    git_cmd
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["ls-remote", repo_url, &query_ref])
+        .args([
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=10",
+            "ls-remote",
+            "--",
+            repo_url,
+        ]);
+    for r in &query_refs {
+        git_cmd.arg(r);
+    }
+    let mut resolved = git_cmd
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -715,7 +744,7 @@ pub fn notify_if_updates(report: &mut UpdateCheckReport, force: bool) -> bool {
 
     let action_label = vexel_i18n::t("store.updates.open_store");
     let action_cmd = format!("vexel-store --tab {target_tab}");
-    let app_name = vexel_i18n::t("store.title");
+    let app_name = vexel_i18n::t("store.window_title");
 
     let sent = send_shell_action_notification(&app_name, &title, &body, &action_label, &action_cmd)
         || send_notify_send_fallback(&app_name, &title, &body);
@@ -864,5 +893,21 @@ mod tests {
             parse_git_ls_remote_sha(out, "nixos-unstable").as_deref(),
             Some("abcdef0123456789abcdef0123456789abcdef01")
         );
+
+        let annotated_tag = "\
+1111111111111111111111111111111111111111\trefs/tags/v1.2.3
+2222222222222222222222222222222222222222\trefs/tags/v1.2.3^{}
+";
+        assert_eq!(
+            parse_git_ls_remote_sha(annotated_tag, "v1.2.3").as_deref(),
+            Some("2222222222222222222222222222222222222222")
+        );
+    }
+
+    #[test]
+    fn short_rev_handles_ascii_and_utf8_safely() {
+        assert_eq!(short_rev("abcdef0123456789"), "abcdef01");
+        assert_eq!(short_rev("short"), "short");
+        assert_eq!(short_rev("äöüß€£¥©®™"), "äöüß€£¥©");
     }
 }

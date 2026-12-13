@@ -1027,10 +1027,10 @@ pub(crate) fn describe_action(action: &BindAction) -> String {
         BindAction::ToggleMaximize => vexel_i18n::t("settings.keybinds.desc_toggle_max"),
         BindAction::UnmaximizeOrMinimize => format!(
             "{} / {}",
-            vexel_i18n::t("shell.win_restore"),
-            vexel_i18n::t("shell.win_minimize")
+            vexel_i18n::t("shell.menu.restore"),
+            vexel_i18n::t("shell.menu.minimize")
         ),
-        BindAction::MinimizeFocused => vexel_i18n::t("shell.win_minimize"),
+        BindAction::MinimizeFocused => vexel_i18n::t("shell.menu.minimize"),
         BindAction::CloseFocused => vexel_i18n::t("settings.keybinds.desc_close"),
         BindAction::ToggleLauncher => vexel_i18n::t("settings.keybinds.desc_launcher"),
         BindAction::ToggleStartMenu => vexel_i18n::t("settings.keybinds.desc_start"),
