@@ -94,6 +94,10 @@ fn resolve_config_path(cli_path: Option<PathBuf>) -> Option<PathBuf> {
     if repo_cfg.exists() {
         return Some(repo_cfg);
     }
+    let etc_cfg = PathBuf::from("/etc/vexel/vexel.kdl");
+    if etc_cfg.exists() {
+        return Some(etc_cfg);
+    }
     if let Some(share) = exe_share_dir() {
         let share_cfg = share.join("vexel.kdl");
         if share_cfg.exists() {

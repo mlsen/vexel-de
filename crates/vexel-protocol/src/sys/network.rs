@@ -550,11 +550,19 @@ pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String
         );
     }
     let ssid = if ssid.trim().is_empty() { "VEXEL-Hotspot" } else { ssid.trim() };
-    let pw = if password.len() >= 8 { password } else { "vexel-hotspot" };
+    if ssid.starts_with('-') || ssid.contains(['\n', '\r']) {
+        return Err("Invalid hotspot SSID".to_string());
+    }
+    if password.len() < 8 {
+        return Err("Hotspot password must be at least 8 characters".to_string());
+    }
+    if password.contains(['\n', '\r']) {
+        return Err("Invalid hotspot password".to_string());
+    }
     cmd_result_msg(
         run_cmd_timeout(
             "nmcli",
-            &["device", "wifi", "hotspot", "ssid", ssid, "password", pw],
+            &["device", "wifi", "hotspot", "ssid", ssid, "password", password],
             t,
         ),
         &format!("Hotspot '{ssid}' started"),

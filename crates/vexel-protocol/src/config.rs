@@ -946,15 +946,19 @@ impl VexelConfig {
             if let Some(children) = ui_node.children() {
                 if let Some(scale_node) = children.get("scale") {
                     if let Some(v) = scale_node.entries().first().map(|e| e.value()) {
-                        let scale = v
-                            .as_f64()
-                            .map(|f| f as f32)
-                            .or_else(|| v.as_i64().map(|i| i as f32))
-                            .ok_or_else(|| ConfigError::Invalid("ui.scale must be a number".into()))?;
-                        if !(0.5..=3.0).contains(&scale) {
-                            return Err(ConfigError::Invalid(format!("ui.scale {scale} out of range 0.5..=3.0")));
+                        if v.as_string().is_some_and(|s| s.eq_ignore_ascii_case("auto")) {
+                            cfg.ui_scale = None;
+                        } else {
+                            let scale = v
+                                .as_f64()
+                                .map(|f| f as f32)
+                                .or_else(|| v.as_i64().map(|i| i as f32))
+                                .ok_or_else(|| ConfigError::Invalid("ui.scale must be a number or \"auto\"".into()))?;
+                            if !scale.is_finite() || !(0.5..=3.0).contains(&scale) {
+                                return Err(ConfigError::Invalid(format!("ui.scale {scale} out of range 0.5..=3.0")));
+                            }
+                            cfg.ui_scale = Some(scale);
                         }
-                        cfg.ui_scale = Some(scale);
                     }
                 }
                 if let Some(d_node) = children.get("desktops") {
@@ -1380,19 +1384,19 @@ impl VexelConfig {
         }
         out.push('\n');
 
-        if self.ui_scale.is_some() || self.desktops != default_desktop_count() || self.focus_follows_mouse {
-            out.push_str("ui {\n");
-            if let Some(scale) = self.ui_scale {
-                out.push_str(&format!("    scale {:.2}\n", scale.clamp(0.5, 3.0)));
-            }
-            if self.desktops != default_desktop_count() {
-                out.push_str(&format!("    desktops {}\n", self.desktops.clamp(1, 9)));
-            }
-            if self.focus_follows_mouse {
-                out.push_str("    focus-follows-mouse true\n");
-            }
-            out.push_str("}\n\n");
+        out.push_str("ui {\n");
+        if let Some(scale) = self.ui_scale.filter(|s| s.is_finite()) {
+            out.push_str(&format!("    scale {:.2}\n", scale.clamp(0.5, 3.0)));
+        } else {
+            out.push_str("    scale \"auto\"\n");
         }
+        if self.desktops != default_desktop_count() {
+            out.push_str(&format!("    desktops {}\n", self.desktops.clamp(1, 9)));
+        }
+        if self.focus_follows_mouse {
+            out.push_str("    focus-follows-mouse true\n");
+        }
+        out.push_str("}\n\n");
 
         if !self.window_rules.is_empty() {
             out.push_str("window-rules {\n");

@@ -5,46 +5,55 @@ pub mod network;
 pub mod power;
 pub mod tools;
 
-use std::io::Read;
-use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::io::{Read, Write};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Runs a subprocess with `LC_ALL=C` and a strict timeout, capturing both stdout and stderr
-/// without ever stalling the calling thread if a system daemon hangs.
-pub fn run_cmd_timeout(prog: &str, args: &[&str], timeout: Duration) -> Option<Output> {
-    let mut child = Command::new(prog)
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+const MAX_CMD_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
-    let (tx_out, rx_out) = mpsc::channel();
-    let (tx_err, rx_err) = mpsc::channel();
+fn wait_child_with_timeout(
+    mut child: Child,
+    stdin_data: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Option<Output> {
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
 
-    let _ = thread::spawn(move || {
+    // Spawn stdout/stderr readers BEFORE writing stdin so a child writing output while
+    // consuming stdin can never deadlock on full pipe buffers.
+    let out_handle = thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx_out.send(buf);
+        let _ = stdout.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
+        buf
     });
-    let _ = thread::spawn(move || {
+    let err_handle = thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        let _ = tx_err.send(buf);
+        let _ = stderr.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
+        buf
     });
+
+    if let Some(mut data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = thread::spawn(move || {
+                let _ = stdin.write_all(&data);
+                let _ = stdin.flush();
+                for b in &mut data {
+                    unsafe {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    }
 
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let out_bytes = rx_out.recv_timeout(Duration::from_millis(80)).unwrap_or_default();
-                let err_bytes = rx_err.recv_timeout(Duration::from_millis(80)).unwrap_or_default();
+                let out_bytes = out_handle.join().unwrap_or_default();
+                let err_bytes = err_handle.join().unwrap_or_default();
                 return Some(Output {
                     status,
                     stdout: out_bytes,
@@ -68,6 +77,20 @@ pub fn run_cmd_timeout(prog: &str, args: &[&str], timeout: Duration) -> Option<O
     }
 }
 
+/// Runs a subprocess with `LC_ALL=C` and a strict timeout, capturing both stdout and stderr
+/// without ever stalling the calling thread if a system daemon hangs.
+pub fn run_cmd_timeout(prog: &str, args: &[&str], timeout: Duration) -> Option<Output> {
+    let child = Command::new(prog)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    wait_child_with_timeout(child, None, timeout)
+}
+
 /// Runs a command with stdin data piped (useful for `bluetoothctl` or password prompts).
 #[allow(dead_code)]
 pub fn run_cmd_with_stdin_timeout(
@@ -76,8 +99,7 @@ pub fn run_cmd_with_stdin_timeout(
     stdin_data: &str,
     timeout: Duration,
 ) -> Option<Output> {
-    use std::io::Write;
-    let mut child = Command::new(prog)
+    let child = Command::new(prog)
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::piped())
@@ -85,54 +107,7 @@ pub fn run_cmd_with_stdin_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_data.as_bytes());
-    }
-
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
-    let (tx_out, rx_out) = mpsc::channel();
-    let (tx_err, rx_err) = mpsc::channel();
-
-    let _ = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx_out.send(buf);
-    });
-    let _ = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        let _ = tx_err.send(buf);
-    });
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out_bytes = rx_out.recv_timeout(Duration::from_millis(80)).unwrap_or_default();
-                let err_bytes = rx_err.recv_timeout(Duration::from_millis(80)).unwrap_or_default();
-                return Some(Output {
-                    status,
-                    stdout: out_bytes,
-                    stderr: err_bytes,
-                });
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    wait_child_with_timeout(child, Some(stdin_data.as_bytes().to_vec()), timeout)
 }
 
 pub fn cmd_result_msg(out: Option<Output>, ok_msg: &str) -> Result<String, String> {

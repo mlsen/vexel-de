@@ -332,7 +332,7 @@ fn strip_hex_hash(hex: &str) -> &str {
 /// Returns a high-contrast foreground color (`dark_fg` vs `light_fg`) for a `#RRGGBB` pill background.
 fn contrasting_fg<'a>(bg_hex: &str, dark_fg: &'a str, light_fg: &'a str) -> &'a str {
     let raw = strip_hex_hash(bg_hex);
-    if raw.len() >= 6 {
+    if raw.len() >= 6 && raw.is_ascii() {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&raw[0..2], 16),
             u8::from_str_radix(&raw[2..4], 16),

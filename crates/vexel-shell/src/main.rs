@@ -4668,6 +4668,12 @@ fn load_shell_config() -> VexelConfig {
             return cfg;
         }
     }
+    let etc_cfg = PathBuf::from("/etc/vexel/vexel.kdl");
+    if etc_cfg.exists() {
+        if let Ok(cfg) = VexelConfig::from_file(&etc_cfg) {
+            return cfg;
+        }
+    }
     VexelConfig::default()
 }
 

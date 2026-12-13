@@ -158,9 +158,11 @@ pub fn query_power_snapshot() -> PowerSnapshot {
                         .zip(read_u64(&path.join("charge_full_design")))
                 })
                 .and_then(|(full, design)| {
-                    (full * 100 + design / 2)
-                        .checked_div(design)
-                        .map(|pct| pct.min(100) as u8)
+                    if design == 0 {
+                        return None;
+                    }
+                    let pct = ((full as u128) * 100 + (design as u128) / 2) / (design as u128);
+                    Some(pct.min(100) as u8)
                 });
             let cycle_count = read_u64(&path.join("cycle_count"))
                 .filter(|&c| c > 0)

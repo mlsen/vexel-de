@@ -273,10 +273,13 @@ pub fn decode_ppm_p6_rgb(bytes: &[u8]) -> Result<(u32, u32, &[u8]), String> {
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| "PPM pixel size overflow".to_string())?;
-    if bytes.len() < pos + expected {
+    let end = pos
+        .checked_add(expected)
+        .ok_or_else(|| "PPM pixel size overflow".to_string())?;
+    if bytes.len() < end {
         return Err("truncated PPM pixel data".to_string());
     }
-    Ok((width, height, &bytes[pos..pos + expected]))
+    Ok((width, height, &bytes[pos..end]))
 }
 
 /// Resolve and read the trailing `lines` of a VM's `serial.log`.

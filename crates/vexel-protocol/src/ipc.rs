@@ -230,10 +230,13 @@ pub fn decode_vxsh_rgba(bytes: &[u8]) -> Result<(u32, u32, &[u8]), String> {
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| "VXSH dimensions overflow".to_string())?;
-    if width == 0 || height == 0 || bytes.len() < 12 + expected {
+    let end = 12usize
+        .checked_add(expected)
+        .ok_or_else(|| "VXSH size overflow".to_string())?;
+    if width == 0 || height == 0 || bytes.len() < end {
         return Err("incomplete VXSH framebuffer".to_string());
     }
-    Ok((width, height, &bytes[12..12 + expected]))
+    Ok((width, height, &bytes[12..end]))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

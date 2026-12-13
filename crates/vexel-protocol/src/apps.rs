@@ -50,7 +50,11 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), ConfigError> {
 }
 
 fn kdl_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
 }
 
 fn read_str<'a>(doc: &'a KdlDocument, key: &str) -> Option<&'a str> {

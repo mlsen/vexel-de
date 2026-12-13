@@ -874,6 +874,7 @@ fn read_locale_from_vexel_kdl() -> Option<String> {
         paths.push(PathBuf::from(home).join(".config/vexel/vexel.kdl"));
     }
     paths.push(PathBuf::from("config/vexel.kdl"));
+    paths.push(PathBuf::from("/etc/vexel/vexel.kdl"));
     if let Ok(themes_dir) = env::var("VEXEL_THEMES_DIR") {
         if let Some(parent) = Path::new(&themes_dir).parent() {
             paths.push(parent.join("vexel.kdl"));

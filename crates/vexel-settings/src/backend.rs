@@ -89,6 +89,12 @@ pub fn load_active_config() -> (VexelConfig, PathBuf, Option<String>) {
             return (cfg, user_path, load_err);
         }
     }
+    let etc_cfg = PathBuf::from("/etc/vexel/vexel.kdl");
+    if etc_cfg.exists() {
+        if let Ok(cfg) = VexelConfig::from_file(&etc_cfg) {
+            return (cfg, user_path, load_err);
+        }
+    }
     if let Ok(exe) = env::current_exe() {
         if let Some(share) = exe
             .parent()

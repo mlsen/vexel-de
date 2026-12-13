@@ -101,6 +101,26 @@ impl Default for TextInput {
     }
 }
 
+fn zeroize_string_bytes(s: &mut String) {
+    // SAFETY: writing 0x00 bytes into a UTF-8 String buffer keeps valid UTF-8 (NUL is valid UTF-8),
+    // and we immediately clear the length afterward.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+impl Drop for TextInput {
+    fn drop(&mut self) {
+        if self.masked && !self.text.is_empty() {
+            zeroize_string_bytes(&mut self.text);
+        }
+    }
+}
+
 impl TextInput {
     pub fn new() -> Self {
         Self {
@@ -161,7 +181,11 @@ impl TextInput {
     }
 
     pub fn clear(&mut self) {
-        self.text.clear();
+        if self.masked {
+            zeroize_string_bytes(&mut self.text);
+        } else {
+            self.text.clear();
+        }
         self.cursor = 0;
         self.anchor = None;
         self.scroll_x = 0.0;
