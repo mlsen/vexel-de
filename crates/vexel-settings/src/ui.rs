@@ -11,6 +11,7 @@ use vexel_ui::{
 };
 
 use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
+use crate::pages_net::{NetPageState, NetTextField};
 
 pub const SIDEBAR_W: f32 = 204.0;
 pub const FOOTER_H: f32 = 44.0;
@@ -24,7 +25,8 @@ pub enum SettingsPage {
     Input,
     Desktop,
     Keybinds,
-    AudioNet,
+    Network,
+    Audio,
     System,
 }
 
@@ -37,9 +39,8 @@ impl SettingsPage {
             "input" | "keyboard" | "mouse" | "touchpad" => Self::Input,
             "desktop" | "taskbar" | "panel" | "windows" | "rules" => Self::Desktop,
             "keybinds" | "keys" | "shortcuts" => Self::Keybinds,
-            "audio" | "network" | "wifi" | "vpn" | "bluetooth" | "bt" | "sound" | "volume" => {
-                Self::AudioNet
-            }
+            "network" | "wifi" | "vpn" | "net" | "ethernet" => Self::Network,
+            "audio" | "sound" | "volume" | "bluetooth" | "bt" => Self::Audio,
             "system" | "about" | "language" | "locale" | "region" | "power" | "battery" => {
                 Self::System
             }
@@ -160,12 +161,27 @@ pub enum SettingsHit {
     AddKeybind,
     RecaptureRow(usize),
     DeleteRow(usize),
-    // Audio & Net
+    // Audio & Network
     VolumeSlider,
     ToggleMute,
     ToggleWifi,
     RefreshAudioNet,
     OpenTaskMgr,
+    NetRescan,
+    NetToggleHotspot,
+    NetWifiAction(usize),
+    NetDisconnectDevice(String),
+    NetToggleConn(String, bool),
+    NetDeleteConn(String),
+    NetToggleAutoconnect(String, bool),
+    NetEditConn(String, String),
+    NetEditSetManual(bool),
+    NetEditSave,
+    NetEditClose,
+    NetFocusField(NetTextField),
+    NetTogglePwReveal,
+    NetPwSubmit,
+    NetPwCancel,
     // System & Language
     SetLocale(String),
     SetIdleLock(u64), // 0 = off, else seconds
@@ -197,6 +213,7 @@ pub struct UiState<'a> {
     pub stats: Option<&'a SystemStats>,
     pub host: &'a HostInfo,
     pub audio_net: &'a AudioNetStatus,
+    pub net: &'a NetPageState,
     // Installed system fonts & paging
     pub ui_fonts: &'a [String],
     pub mono_fonts: &'a [String],
@@ -293,7 +310,11 @@ impl SettingsRenderer {
         Some((frac * 100.0).round() as u8)
     }
 
-    fn push_hit(&mut self, x: f32, y: f32, w: f32, h: f32, hit: SettingsHit) {
+    pub(crate) fn track_bottom(&mut self, bottom_y: f32) {
+        self.content_raw_bottom = self.content_raw_bottom.max(bottom_y);
+    }
+
+    pub(crate) fn push_hit(&mut self, x: f32, y: f32, w: f32, h: f32, hit: SettingsHit) {
         let is_chrome = matches!(hit, SettingsHit::Nav(_) | SettingsHit::SaveAndApply);
         if !is_chrome {
             self.content_raw_bottom = self.content_raw_bottom.max(y + h);
@@ -412,7 +433,11 @@ impl SettingsRenderer {
                 canvas, text, s, cx, cy, cw, ch, st, new_cmd_input, c_surface, c_border, c_accent,
                 c_accent_txt, c_text, c_text_sec, c_muted, c_warn, c_err,
             ),
-            SettingsPage::AudioNet => self.render_audio_net(
+            SettingsPage::Network => self.render_network(
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+            ),
+            SettingsPage::Audio => self.render_audio_net(
                 canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
                 c_text, c_text_sec, c_muted, c_ok, c_warn,
             ),
@@ -506,7 +531,7 @@ impl SettingsRenderer {
             None,
         ));
 
-        let nav_items: [(SettingsPage, &str, String, &str); 9] = [
+        let nav_items: [(SettingsPage, &str, String, &str); 10] = [
             (SettingsPage::Appearance, "TH", vexel_i18n::t("settings.nav_appearance"), "theme wallpaper scale color dark light design"),
             (SettingsPage::Fonts, "FN", vexel_i18n::t("settings.nav_fonts"), "font typography sans mono schrift"),
             (SettingsPage::Terminal, "TM", vexel_i18n::t("settings.nav_terminal"), "terminal shell cursor opacity padding"),
@@ -514,7 +539,8 @@ impl SettingsRenderer {
             (SettingsPage::Input, "IN", vexel_i18n::t("settings.nav_input"), "keyboard mouse touchpad layout repeat accel"),
             (SettingsPage::Desktop, "WM", vexel_i18n::t("settings.nav_desktop"), "desktop taskbar panel workspaces window rules focus mouse telemetry"),
             (SettingsPage::Keybinds, "KB", vexel_i18n::t("settings.nav_keybinds"), "keybinds shortcuts hotkeys bindings tasten"),
-            (SettingsPage::AudioNet, "AN", vexel_i18n::t("settings.nav_audionet"), "audio volume mute wifi network sound"),
+            (SettingsPage::Network, "NW", vexel_i18n::t("settings.nav_network"), "network wifi wlan vpn ethernet ip dns hotspot"),
+            (SettingsPage::Audio, "AU", vexel_i18n::t("settings.nav_audio"), "audio volume mute sound speaker mic pipewire"),
             (SettingsPage::System, "SY", vexel_i18n::t("settings.nav_system"), "system language locale lock reload defaults sprache"),
         ];
 
@@ -4357,7 +4383,7 @@ impl SettingsRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_pill_btn(
+    pub(crate) fn draw_pill_btn(
         &mut self,
         canvas: &mut Canvas,
         text: &mut TextEngine,

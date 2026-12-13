@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use vexel_protocol::ipc::default_socket_path;
+use vexel_protocol::sys::network::{self, NetworkSnapshot};
 use vexel_protocol::{
     IpcMethod, IpcRequest, IpcResponse, OutputInfo, SystemStats, Theme, VexelConfig, WindowInfo,
 };
@@ -325,7 +326,6 @@ enum SysCmd {
     Refresh,
     SetVolume(u8),
     ToggleMute,
-    ToggleWifi,
 }
 
 pub struct SysControlWorker {
@@ -347,14 +347,12 @@ impl SysControlWorker {
                     // Coalesce bursty slider commands
                     let mut last_vol: Option<u8> = None;
                     let mut toggle_mute = false;
-                    let mut toggle_wifi = false;
                     let mut want_full = false;
 
                     let mut handle = |c: SysCmd| match c {
                         SysCmd::Refresh => want_full = true,
                         SysCmd::SetVolume(v) => last_vol = Some(v),
                         SysCmd::ToggleMute => toggle_mute = !toggle_mute,
-                        SysCmd::ToggleWifi => toggle_wifi = !toggle_wifi,
                     };
                     handle(first);
                     while let Ok(next) = cmd_rx.try_recv() {
@@ -366,10 +364,6 @@ impl SysControlWorker {
                     }
                     if toggle_mute {
                         apply_toggle_mute();
-                    }
-                    if toggle_wifi {
-                        apply_toggle_wifi();
-                        want_full = true;
                     }
                     if want_full {
                         last_status = query_audio_net();
@@ -399,16 +393,236 @@ impl SysControlWorker {
         let _ = self.tx.send(SysCmd::ToggleMute);
     }
 
-    pub fn toggle_wifi(&self) {
-        let _ = self.tx.send(SysCmd::ToggleWifi);
-    }
-
     pub fn poll_latest(&self) -> Option<AudioNetStatus> {
         let mut latest = None;
         while let Ok(st) = self.rx.try_recv() {
             latest = Some(st);
         }
         latest
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum NetEvent {
+    Snapshot(NetworkSnapshot, Option<String>),
+    ConnectionIp4 {
+        uuid: String,
+        method: String,
+        addr: String,
+        gateway: String,
+        dns: String,
+    },
+    Error(String),
+}
+
+enum NetCmd {
+    Refresh { rescan: bool },
+    SetWifi(bool),
+    ConnectWifi { ssid: String, password: Option<String> },
+    DisconnectDevice(String),
+    ActivateConn(String),
+    DeactivateConn(String),
+    DeleteConn(String),
+    SetAutoconnect(String, bool),
+    LoadConnIp4(String),
+    SaveConnIp4 {
+        uuid: String,
+        manual: bool,
+        addr: String,
+        gateway: String,
+        dns: String,
+    },
+    ToggleHotspot {
+        enable: bool,
+        ssid: String,
+        password: String,
+    },
+}
+
+pub struct NetworkWorker {
+    tx: Sender<NetCmd>,
+    rx: Receiver<NetEvent>,
+}
+
+impl NetworkWorker {
+    pub fn spawn() -> Self {
+        let (tx, cmd_rx) = mpsc::channel::<NetCmd>();
+        let (ev_tx, rx) = mpsc::channel::<NetEvent>();
+
+        let _ = thread::Builder::new()
+            .name("vexel-settings-net".into())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        NetCmd::Refresh { rescan } => {
+                            let snap = network::query_network_snapshot(rescan);
+                            let _ = ev_tx.send(NetEvent::Snapshot(snap, None));
+                        }
+                        NetCmd::SetWifi(en) => match network::set_wifi_enabled(en) {
+                            Ok(msg) => {
+                                thread::sleep(Duration::from_millis(350));
+                                let snap = network::query_network_snapshot(false);
+                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(NetEvent::Error(e));
+                            }
+                        },
+                        NetCmd::ConnectWifi { ssid, password } => {
+                            match network::connect_wifi(&ssid, password.as_deref()) {
+                                Ok(msg) => {
+                                    let snap = network::query_network_snapshot(false);
+                                    let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(NetEvent::Error(e));
+                                }
+                            }
+                        }
+                        NetCmd::DisconnectDevice(dev) => match network::disconnect_device(&dev) {
+                            Ok(msg) => {
+                                let snap = network::query_network_snapshot(false);
+                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(NetEvent::Error(e));
+                            }
+                        },
+                        NetCmd::ActivateConn(id) => match network::activate_connection(&id) {
+                            Ok(msg) => {
+                                let snap = network::query_network_snapshot(false);
+                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(NetEvent::Error(e));
+                            }
+                        },
+                        NetCmd::DeactivateConn(id) => match network::deactivate_connection(&id) {
+                            Ok(msg) => {
+                                let snap = network::query_network_snapshot(false);
+                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(NetEvent::Error(e));
+                            }
+                        },
+                        NetCmd::DeleteConn(id) => match network::delete_connection(&id) {
+                            Ok(msg) => {
+                                let snap = network::query_network_snapshot(false);
+                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(NetEvent::Error(e));
+                            }
+                        },
+                        NetCmd::SetAutoconnect(id, en) => {
+                            match network::set_connection_autoconnect(&id, en) {
+                                Ok(msg) => {
+                                    let snap = network::query_network_snapshot(false);
+                                    let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(NetEvent::Error(e));
+                                }
+                            }
+                        }
+                        NetCmd::LoadConnIp4(uuid) => {
+                            let (method, addr, gateway, dns) = network::query_connection_ip4(&uuid);
+                            let _ = ev_tx.send(NetEvent::ConnectionIp4 {
+                                uuid,
+                                method,
+                                addr,
+                                gateway,
+                                dns,
+                            });
+                        }
+                        NetCmd::SaveConnIp4 {
+                            uuid,
+                            manual,
+                            addr,
+                            gateway,
+                            dns,
+                        } => match network::set_connection_ip4(&uuid, manual, &addr, &gateway, &dns) {
+                            Ok(msg) => {
+                                let snap = network::query_network_snapshot(false);
+                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(NetEvent::Error(e));
+                            }
+                        },
+                        NetCmd::ToggleHotspot {
+                            enable,
+                            ssid,
+                            password,
+                        } => match network::toggle_hotspot(enable, &ssid, &password) {
+                            Ok(msg) => {
+                                let snap = network::query_network_snapshot(false);
+                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(NetEvent::Error(e));
+                            }
+                        },
+                    }
+                }
+            });
+
+        Self { tx, rx }
+    }
+
+    pub fn refresh(&self, rescan: bool) {
+        let _ = self.tx.send(NetCmd::Refresh { rescan });
+    }
+    pub fn set_wifi(&self, enabled: bool) {
+        let _ = self.tx.send(NetCmd::SetWifi(enabled));
+    }
+    pub fn connect_wifi(&self, ssid: String, password: Option<String>) {
+        let _ = self.tx.send(NetCmd::ConnectWifi { ssid, password });
+    }
+    pub fn disconnect_device(&self, dev: String) {
+        let _ = self.tx.send(NetCmd::DisconnectDevice(dev));
+    }
+    pub fn activate_conn(&self, uuid: String) {
+        let _ = self.tx.send(NetCmd::ActivateConn(uuid));
+    }
+    pub fn deactivate_conn(&self, uuid: String) {
+        let _ = self.tx.send(NetCmd::DeactivateConn(uuid));
+    }
+    pub fn delete_conn(&self, uuid: String) {
+        let _ = self.tx.send(NetCmd::DeleteConn(uuid));
+    }
+    pub fn set_autoconnect(&self, uuid: String, enabled: bool) {
+        let _ = self.tx.send(NetCmd::SetAutoconnect(uuid, enabled));
+    }
+    pub fn load_conn_ip4(&self, uuid: String) {
+        let _ = self.tx.send(NetCmd::LoadConnIp4(uuid));
+    }
+    pub fn save_conn_ip4(
+        &self,
+        uuid: String,
+        manual: bool,
+        addr: String,
+        gateway: String,
+        dns: String,
+    ) {
+        let _ = self.tx.send(NetCmd::SaveConnIp4 {
+            uuid,
+            manual,
+            addr,
+            gateway,
+            dns,
+        });
+    }
+    pub fn toggle_hotspot(&self, enable: bool, ssid: String, password: String) {
+        let _ = self.tx.send(NetCmd::ToggleHotspot {
+            enable,
+            ssid,
+            password,
+        });
+    }
+    pub fn poll_event(&self) -> Option<NetEvent> {
+        self.rx.try_recv().ok()
     }
 }
 
@@ -541,21 +755,6 @@ fn apply_toggle_mute() {
     let _ = Command::new("pactl")
         .env("LC_ALL", "C")
         .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
-        .status();
-}
-
-fn apply_toggle_wifi() {
-    let cur = Command::new("nmcli")
-        .env("LC_ALL", "C")
-        .args(["radio", "wifi"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
-        .unwrap_or(true);
-    let next = if cur { "off" } else { "on" };
-    let _ = Command::new("nmcli")
-        .env("LC_ALL", "C")
-        .args(["radio", "wifi", next])
         .status();
 }
 

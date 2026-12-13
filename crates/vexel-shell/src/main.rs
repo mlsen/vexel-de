@@ -63,7 +63,9 @@ use crate::notifications::{
 use crate::osd::{render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
 use crate::popup_menu::{render_tooltip, PopupMenuAction, PopupMenuEntry, PopupMenuState};
-use crate::quick_settings::{quick_settings_height, QuickSettingsHit, QuickSettingsState, QS_WIDTH};
+use crate::quick_settings::{
+    quick_settings_height, QuickSettingsHit, QuickSettingsState, QuickSettingsView, QS_WIDTH,
+};
 use crate::system::{NetKind, SystemStatus, SystemWorker};
 use crate::taskbar::{PinnedAppEntry, TaskbarHit, TaskbarState};
 use crate::time::local_clock_strings;
@@ -1058,6 +1060,16 @@ impl ShellApp {
                     }
                     qs.dirty = true;
                 }
+            }
+        }
+        if let Some(upd) = self.sys_worker.poll_net_update() {
+            if let Some(qs) = &mut self.quick_settings {
+                qs.state.net_snapshot = upd.snapshot;
+                qs.state.net_loading = false;
+                if let Some(msg) = upd.message {
+                    qs.state.net_status_msg = Some(msg);
+                }
+                qs.dirty = true;
             }
         }
         if let Some(items) = self.tray_worker.poll_latest() {
@@ -2689,9 +2701,52 @@ impl KeyboardHandler for ShellApp {
             }
             return;
         }
-        if self.quick_settings.is_some() {
+        if let Some(qs) = &mut self.quick_settings {
+            if qs.state.view == QuickSettingsView::Network && qs.state.net_pw_ssid.is_some() {
+                match event.keysym {
+                    Keysym::Escape => {
+                        qs.state.net_pw_ssid = None;
+                        qs.state.net_pw_input.clear();
+                        qs.dirty = true;
+                    }
+                    Keysym::BackSpace => {
+                        qs.state.net_pw_input.pop();
+                        qs.dirty = true;
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        if let Some(ssid) = qs.state.net_pw_ssid.take() {
+                            let pw = std::mem::take(&mut qs.state.net_pw_input);
+                            qs.state.net_loading = true;
+                            qs.state.net_status_msg = Some((
+                                true,
+                                vexel_i18n::tf("shell.quick_settings.net_connecting", &[("ssid", &ssid)]),
+                            ));
+                            qs.dirty = true;
+                            self.sys_worker.connect_wifi(ssid, Some(pw));
+                        }
+                    }
+                    _ => {
+                        if let Some(ref utf8) = event.utf8 {
+                            for ch in utf8.chars() {
+                                if !ch.is_control() && qs.state.net_pw_input.len() < 128 {
+                                    qs.state.net_pw_input.push(ch);
+                                    qs.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.draw_dirty(qh);
+                return;
+            }
             if event.keysym == Keysym::Escape {
-                self.close_quick_settings();
+                if qs.state.view != QuickSettingsView::Main {
+                    qs.state.view = QuickSettingsView::Main;
+                    qs.state.sub_scroll = 0;
+                    qs.dirty = true;
+                } else {
+                    self.close_quick_settings();
+                }
                 self.draw_dirty(qh);
             }
             return;
@@ -2952,6 +3007,28 @@ impl PointerHandler for ShellApp {
                             .and_then(|q| q.state.hit_test(event.position.0, event.position.1));
                         match hit {
                             Some(QuickSettingsHit::Close) => self.close_quick_settings(),
+                            Some(QuickSettingsHit::BackToMain) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.view = QuickSettingsView::Main;
+                                    qs.state.sub_scroll = 0;
+                                    qs.state.net_pw_ssid = None;
+                                    qs.state.net_pw_input.clear();
+                                    qs.dirty = true;
+                                }
+                            }
+                            Some(QuickSettingsHit::OpenSubView(view)) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.view = view;
+                                    qs.state.sub_scroll = 0;
+                                    qs.state.hovered = None;
+                                    if view == QuickSettingsView::Network {
+                                        qs.state.net_loading = true;
+                                        qs.state.net_status_msg = None;
+                                        self.sys_worker.refresh_network(false);
+                                    }
+                                    qs.dirty = true;
+                                }
+                            }
                             Some(QuickSettingsHit::OpenSettings) => {
                                 self.close_quick_settings();
                                 ipc_client::spawn("vexel-settings");
@@ -2969,19 +3046,131 @@ impl PointerHandler for ShellApp {
                                 }
                             }
                             Some(QuickSettingsHit::ToggleWifi) => {
-                                if self.system_status.net_kind == NetKind::Ethernet
-                                    || (self.system_status.net_kind == NetKind::Offline
-                                        && self.system_status.wifi_enabled)
+                                let in_net_subview = self
+                                    .quick_settings
+                                    .as_ref()
+                                    .map(|q| q.state.view == QuickSettingsView::Network)
+                                    .unwrap_or(false);
+                                if !in_net_subview
+                                    && (self.system_status.net_kind == NetKind::Ethernet
+                                        || (self.system_status.net_kind == NetKind::Offline
+                                            && self.system_status.wifi_enabled))
                                 {
-                                    // Ethernet active, or Wi-Fi radio is already ON but disconnected -> open Settings
-                                    self.close_quick_settings();
-                                    ipc_client::spawn("vexel-settings");
-                                } else {
-                                    self.sys_worker.toggle_wifi(self.system_status.wifi_enabled);
-                                    self.system_status.wifi_enabled = !self.system_status.wifi_enabled;
+                                    // Ethernet active, or Wi-Fi is ON but disconnected -> open Network sub-view
                                     if let Some(qs) = &mut self.quick_settings {
+                                        qs.state.view = QuickSettingsView::Network;
+                                        qs.state.sub_scroll = 0;
+                                        qs.state.net_loading = true;
+                                        qs.state.net_status_msg = None;
                                         qs.dirty = true;
                                     }
+                                    self.sys_worker.refresh_network(false);
+                                } else {
+                                    let next = !self.system_status.wifi_enabled;
+                                    self.sys_worker.toggle_wifi(self.system_status.wifi_enabled);
+                                    self.system_status.wifi_enabled = next;
+                                    if let Some(qs) = &mut self.quick_settings {
+                                        qs.state.net_snapshot.wifi_enabled = next;
+                                        if in_net_subview {
+                                            qs.state.net_loading = true;
+                                            self.sys_worker.refresh_network(false);
+                                        }
+                                        qs.dirty = true;
+                                    }
+                                }
+                            }
+                            Some(QuickSettingsHit::NetRescan) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.net_loading = true;
+                                    qs.state.net_status_msg = None;
+                                    qs.dirty = true;
+                                }
+                                self.sys_worker.refresh_network(true);
+                            }
+                            Some(QuickSettingsHit::NetConnectWifi(idx)) => {
+                                let net_opt = self
+                                    .quick_settings
+                                    .as_ref()
+                                    .and_then(|q| q.state.net_snapshot.wifi_networks.get(idx).cloned());
+                                if let Some(net) = net_opt {
+                                    if net.in_use {
+                                        if let Some(dev) = self
+                                            .quick_settings
+                                            .as_ref()
+                                            .and_then(|q| q.state.net_snapshot.wifi_device.clone())
+                                        {
+                                            if let Some(qs) = &mut self.quick_settings {
+                                                qs.state.net_loading = true;
+                                                qs.dirty = true;
+                                            }
+                                            self.sys_worker.disconnect_net_device(dev);
+                                        }
+                                    } else if net.saved || !net.is_secured() {
+                                        if let Some(qs) = &mut self.quick_settings {
+                                            qs.state.net_pw_ssid = None;
+                                            qs.state.net_pw_input.clear();
+                                            qs.state.net_loading = true;
+                                            qs.state.net_status_msg = Some((
+                                                true,
+                                                vexel_i18n::tf(
+                                                    "shell.quick_settings.net_connecting",
+                                                    &[("ssid", &net.ssid)],
+                                                ),
+                                            ));
+                                            qs.dirty = true;
+                                        }
+                                        self.sys_worker.connect_wifi(net.ssid, None);
+                                    } else if let Some(qs) = &mut self.quick_settings {
+                                        qs.state.net_pw_ssid = Some(net.ssid);
+                                        qs.state.net_pw_input.clear();
+                                        qs.state.net_pw_reveal = false;
+                                        qs.state.net_status_msg = None;
+                                        qs.dirty = true;
+                                    }
+                                }
+                            }
+                            Some(QuickSettingsHit::NetDisconnectDevice(dev)) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.net_loading = true;
+                                    qs.dirty = true;
+                                }
+                                self.sys_worker.disconnect_net_device(dev);
+                            }
+                            Some(QuickSettingsHit::NetToggleVpn(uuid, active)) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.net_loading = true;
+                                    qs.dirty = true;
+                                }
+                                self.sys_worker.toggle_vpn(uuid, active);
+                            }
+                            Some(QuickSettingsHit::NetPwSubmit) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    if let Some(ssid) = qs.state.net_pw_ssid.take() {
+                                        let pw = std::mem::take(&mut qs.state.net_pw_input);
+                                        qs.state.net_loading = true;
+                                        qs.state.net_status_msg = Some((
+                                            true,
+                                            vexel_i18n::tf(
+                                                "shell.quick_settings.net_connecting",
+                                                &[("ssid", &ssid)],
+                                            ),
+                                        ));
+                                        qs.dirty = true;
+                                        self.sys_worker.connect_wifi(ssid, Some(pw));
+                                    }
+                                }
+                            }
+                            Some(QuickSettingsHit::NetPwCancel) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.net_pw_ssid = None;
+                                    qs.state.net_pw_input.clear();
+                                    qs.dirty = true;
+                                }
+                            }
+                            Some(QuickSettingsHit::NetPwToggleReveal) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.net_pw_reveal = !qs.state.net_pw_reveal;
+                                    qs.dirty = true;
                                 }
                             }
                             Some(QuickSettingsHit::ToggleDnd) => {
@@ -3120,9 +3309,17 @@ impl PointerHandler for ShellApp {
                                 }
                             } else if over_notifs {
                                 let delta = steps.clamp(-4, 4) as isize;
-                                let total = self.notifications.items.len();
                                 if let Some(qs) = &mut self.quick_settings {
-                                    qs.state.scroll_notifications(delta, total);
+                                    match qs.state.view {
+                                        QuickSettingsView::Main => {
+                                            let total = self.notifications.items.len();
+                                            qs.state.scroll_notifications(delta, total);
+                                        }
+                                        QuickSettingsView::Network => {
+                                            let total = qs.state.net_snapshot.wifi_networks.len();
+                                            qs.state.scroll_sublist(delta, total, 5);
+                                        }
+                                    }
                                     qs.dirty = true;
                                 }
                             }

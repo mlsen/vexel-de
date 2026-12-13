@@ -4,6 +4,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use vexel_protocol::sys::network::{self, NetworkSnapshot};
+
 /// Runs a subprocess with `LC_ALL=C` and a strict timeout so a stalled `bluetoothd`/NM/PipeWire
 /// daemon can never hang `SystemWorker` (and localized `nmcli` output parses reliably).
 fn run_cmd_output_timeout(prog: &str, args: &[&str], timeout: Duration) -> Option<Output> {
@@ -117,6 +119,12 @@ impl Default for SystemStatus {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct NetUpdate {
+    pub snapshot: NetworkSnapshot,
+    pub message: Option<(bool, String)>,
+}
+
 enum SysCmd {
     Refresh,
     SetVolume(u8),
@@ -126,6 +134,10 @@ enum SysCmd {
     ToggleWifi(bool),
     SetBrightness(u8),
     ToggleBluetooth(bool),
+    RefreshNetwork { rescan: bool },
+    ConnectWifi { ssid: String, password: Option<String> },
+    DisconnectNetDevice(String),
+    ToggleVpn { uuid: String, active: bool },
 }
 
 /// Non-blocking background worker so `wpctl` / `pactl` / `nmcli` subprocesses NEVER stall
@@ -133,12 +145,14 @@ enum SysCmd {
 pub struct SystemWorker {
     cmd_tx: Sender<SysCmd>,
     status_rx: Receiver<SystemStatus>,
+    net_rx: Receiver<NetUpdate>,
 }
 
 impl SystemWorker {
     pub fn spawn() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SysCmd>();
         let (status_tx, status_rx) = mpsc::channel::<SystemStatus>();
+        let (net_tx, net_rx) = mpsc::channel::<NetUpdate>();
 
         let _ = thread::Builder::new()
             .name("vexel-sys-worker".into())
@@ -174,6 +188,10 @@ impl SystemWorker {
                     let mut want_audio_refresh = false;
                     let mut want_bright_refresh = false;
                     let mut want_media_refresh = false;
+                    let mut want_net_refresh: Option<bool> = None;
+                    let mut net_connect: Option<(String, Option<String>)> = None;
+                    let mut net_disconnect: Option<String> = None;
+                    let mut vpn_toggle: Option<(String, bool)> = None;
 
                     let mut handle = |c: SysCmd| match c {
                         SysCmd::Refresh => want_full_refresh = true,
@@ -184,6 +202,18 @@ impl SystemWorker {
                         SysCmd::ToggleWifi(cur) => toggle_wifi_arg = Some(cur),
                         SysCmd::SetBrightness(b) => pending_bright = Some(b),
                         SysCmd::ToggleBluetooth(cur) => toggle_bt_arg = Some(cur),
+                        SysCmd::RefreshNetwork { rescan } => {
+                            want_net_refresh = Some(want_net_refresh.unwrap_or(false) || rescan);
+                        }
+                        SysCmd::ConnectWifi { ssid, password } => {
+                            net_connect = Some((ssid, password));
+                        }
+                        SysCmd::DisconnectNetDevice(dev) => {
+                            net_disconnect = Some(dev);
+                        }
+                        SysCmd::ToggleVpn { uuid, active } => {
+                            vpn_toggle = Some((uuid, active));
+                        }
                     };
 
                     if let Some(c) = first {
@@ -226,6 +256,44 @@ impl SystemWorker {
                         want_full_refresh = true;
                     }
 
+                    let mut net_msg: Option<(bool, String)> = None;
+                    if let Some((ssid, password)) = net_connect {
+                        match network::connect_wifi(&ssid, password.as_deref()) {
+                            Ok(m) => net_msg = Some((true, m)),
+                            Err(e) => net_msg = Some((false, e)),
+                        }
+                        want_net_refresh = Some(false);
+                        want_full_refresh = true;
+                    }
+                    if let Some(dev) = net_disconnect {
+                        match network::disconnect_device(&dev) {
+                            Ok(m) => net_msg = Some((true, m)),
+                            Err(e) => net_msg = Some((false, e)),
+                        }
+                        want_net_refresh = Some(false);
+                        want_full_refresh = true;
+                    }
+                    if let Some((uuid, active)) = vpn_toggle {
+                        let res = if active {
+                            network::deactivate_connection(&uuid)
+                        } else {
+                            network::activate_connection(&uuid)
+                        };
+                        match res {
+                            Ok(m) => net_msg = Some((true, m)),
+                            Err(e) => net_msg = Some((false, e)),
+                        }
+                        want_net_refresh = Some(false);
+                        want_full_refresh = true;
+                    }
+                    if let Some(rescan) = want_net_refresh {
+                        let snapshot = network::query_network_snapshot(rescan);
+                        let _ = net_tx.send(NetUpdate {
+                            snapshot,
+                            message: net_msg.take(),
+                        });
+                    }
+
                     if want_full_refresh {
                         idle_tick = idle_tick.wrapping_add(1);
                         // Refresh BT on explicit toggle/refresh or every 3rd idle tick (~30s)
@@ -258,7 +326,11 @@ impl SystemWorker {
                 }
             });
 
-        Self { cmd_tx, status_rx }
+        Self {
+            cmd_tx,
+            status_rx,
+            net_rx,
+        }
     }
 
     pub fn request_refresh(&self) {
@@ -293,10 +365,37 @@ impl SystemWorker {
         let _ = self.cmd_tx.send(SysCmd::ToggleBluetooth(currently_powered));
     }
 
+    pub fn refresh_network(&self, rescan: bool) {
+        let _ = self.cmd_tx.send(SysCmd::RefreshNetwork { rescan });
+    }
+
+    pub fn connect_wifi(&self, ssid: String, password: Option<String>) {
+        let _ = self.cmd_tx.send(SysCmd::ConnectWifi { ssid, password });
+    }
+
+    pub fn disconnect_net_device(&self, device: String) {
+        let _ = self.cmd_tx.send(SysCmd::DisconnectNetDevice(device));
+    }
+
+    pub fn toggle_vpn(&self, uuid: String, currently_active: bool) {
+        let _ = self.cmd_tx.send(SysCmd::ToggleVpn {
+            uuid,
+            active: currently_active,
+        });
+    }
+
     pub fn poll_latest(&self) -> Option<SystemStatus> {
         let mut latest = None;
         while let Ok(st) = self.status_rx.try_recv() {
             latest = Some(st);
+        }
+        latest
+    }
+
+    pub fn poll_net_update(&self) -> Option<NetUpdate> {
+        let mut latest = None;
+        while let Ok(u) = self.net_rx.try_recv() {
+            latest = Some(u);
         }
         latest
     }

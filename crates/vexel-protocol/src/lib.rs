@@ -2,6 +2,7 @@ pub mod apps;
 pub mod config;
 pub mod ipc;
 pub mod qmp;
+pub mod sys;
 pub mod theme;
 pub mod theme_sync;
 

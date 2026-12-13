@@ -1,3 +1,4 @@
+use vexel_protocol::sys::network::NetworkSnapshot;
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{scale_logical_u32, ui_layout_scale, Canvas, Color, TextAlign, TextEngine, TextStyle};
 
@@ -7,6 +8,12 @@ use crate::taskbar::HitRect;
 
 pub const QS_WIDTH: u32 = 424;
 pub const QS_HEIGHT: u32 = 508;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickSettingsView {
+    Main,
+    Network,
+}
 
 pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
     let mut h = QS_HEIGHT;
@@ -26,6 +33,8 @@ pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuickSettingsHit {
     Close,
+    BackToMain,
+    OpenSubView(QuickSettingsView),
     OpenSettings,
     OpenSettingsPage(&'static str),
     ToggleMute,
@@ -41,33 +50,67 @@ pub enum QuickSettingsHit {
     SetScale(u32), // scale * 100 (e.g. 125 -> 1.25)
     ClearNotifications,
     DismissNotification(u32),
+    // Network sub-view
+    NetRescan,
+    NetConnectWifi(usize), // index into net_snapshot.wifi_networks
+    NetDisconnectDevice(String),
+    NetToggleVpn(String, bool), // (uuid, currently_active)
+    NetPwSubmit,
+    NetPwCancel,
+    NetPwToggleReveal,
 }
 
 pub struct QuickSettingsState {
+    pub view: QuickSettingsView,
     pub hovered: Option<QuickSettingsHit>,
     pub dragging_volume: bool,
     pub dragging_brightness: bool,
     pub notif_scroll: usize,
+    pub sub_scroll: usize,
     pub slider_rect: Option<HitRect>,
     pub brightness_slider_rect: Option<HitRect>,
     pub notif_area_rect: Option<HitRect>,
     pub hit_zones: Vec<(HitRect, QuickSettingsHit)>,
     pub render_scale: f32,
+    // Network sub-view state
+    pub net_snapshot: NetworkSnapshot,
+    pub net_loading: bool,
+    pub net_status_msg: Option<(bool, String)>,
+    pub net_pw_ssid: Option<String>,
+    pub net_pw_input: String,
+    pub net_pw_reveal: bool,
 }
 
 impl QuickSettingsState {
     pub fn new() -> Self {
         Self {
+            view: QuickSettingsView::Main,
             hovered: None,
             dragging_volume: false,
             dragging_brightness: false,
             notif_scroll: 0,
+            sub_scroll: 0,
             slider_rect: None,
             brightness_slider_rect: None,
             notif_area_rect: None,
             hit_zones: Vec::new(),
             render_scale: 2.0,
+            net_snapshot: NetworkSnapshot::default(),
+            net_loading: false,
+            net_status_msg: None,
+            net_pw_ssid: None,
+            net_pw_input: String::new(),
+            net_pw_reveal: false,
         }
+    }
+
+    pub fn scroll_sublist(&mut self, delta: isize, total: usize, visible: usize) {
+        let max_off = total.saturating_sub(visible);
+        if max_off == 0 {
+            self.sub_scroll = 0;
+            return;
+        }
+        self.sub_scroll = (self.sub_scroll as isize + delta).clamp(0, max_off as isize) as usize;
     }
 
     pub fn scroll_notifications(&mut self, delta: isize, total: usize) {
@@ -171,6 +214,15 @@ impl QuickSettingsState {
         canvas.clear(Color::TRANSPARENT);
         canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, panel_bg);
         canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.0 * s).max(1.0), border);
+
+        if self.view == QuickSettingsView::Network {
+            self.render_network_subview(
+                canvas, text, theme, sys, w, h, s, pad, gap, tile_r, card, border, accent,
+                accent_txt, err, text_pri, text_sec, text_mut, hover_bg, &ui_font, &mono_font,
+                title_sz, body_sz, small_sz,
+            );
+            return;
+        }
 
         let mut y = pad;
 
@@ -294,21 +346,24 @@ impl QuickSettingsState {
         } else {
             sys.net_label.clone()
         };
-        let tiles: [(QuickSettingsHit, String, String, bool); 4] = [
+        let tiles: [(QuickSettingsHit, Option<QuickSettingsHit>, String, String, bool); 4] = [
             (
                 QuickSettingsHit::ToggleMute,
+                None,
                 vexel_i18n::t("shell.quick_settings.audio"),
                 audio_sub,
                 !sys.muted,
             ),
             (
                 QuickSettingsHit::ToggleWifi,
+                Some(QuickSettingsHit::OpenSubView(QuickSettingsView::Network)),
                 net_title,
                 net_sub,
                 sys.net_kind != NetKind::Offline,
             ),
             (
                 QuickSettingsHit::ToggleDnd,
+                None,
                 vexel_i18n::t("shell.quick_settings.dnd"),
                 if dnd {
                     vexel_i18n::t("shell.quick_settings.dnd_on")
@@ -319,6 +374,7 @@ impl QuickSettingsState {
             ),
             (
                 QuickSettingsHit::ToggleNightLight,
+                None,
                 vexel_i18n::t("shell.quick_settings.night_light"),
                 if night_light_enabled {
                     vexel_i18n::tf(
@@ -332,7 +388,7 @@ impl QuickSettingsState {
             ),
         ];
 
-        for (idx, (hit, label, sub, active)) in tiles.into_iter().enumerate() {
+        for (idx, (hit, sub_hit, label, sub, active)) in tiles.into_iter().enumerate() {
             let col = (idx % 2) as i32;
             let row = (idx / 2) as i32;
             let rect = HitRect {
@@ -341,10 +397,24 @@ impl QuickSettingsState {
                 w: tile_w,
                 h: tile_h,
             };
-            let hovered = self.hovered.as_ref() == Some(&hit);
+            let chev_w = if sub_hit.is_some() { (32.0 * s).round() as i32 } else { 0 };
+            let main_rect = HitRect {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w - chev_w,
+                h: rect.h,
+            };
+            let chev_rect = HitRect {
+                x: rect.x + rect.w - chev_w,
+                y: rect.y,
+                w: chev_w,
+                h: rect.h,
+            };
+            let main_hovered = self.hovered.as_ref() == Some(&hit);
+            let chev_hovered = sub_hit.is_some() && self.hovered == sub_hit;
             let tile_bg = if active {
-                if hovered { accent.with_alpha(230) } else { accent }
-            } else if hovered {
+                if main_hovered || chev_hovered { accent.with_alpha(230) } else { accent }
+            } else if main_hovered {
                 hover_bg
             } else {
                 card
@@ -360,6 +430,16 @@ impl QuickSettingsState {
                 tile_r,
                 tile_bg,
             );
+            if chev_hovered && !active {
+                canvas.fill_rounded_rect(
+                    chev_rect.x as f32,
+                    chev_rect.y as f32,
+                    chev_rect.w as f32,
+                    chev_rect.h as f32,
+                    tile_r,
+                    hover_bg,
+                );
+            }
             if !active {
                 canvas.stroke_rounded_rect(
                     rect.x as f32,
@@ -373,12 +453,13 @@ impl QuickSettingsState {
             }
 
             let tpad = (10.0 * s).round() as i32;
+            let text_max_w = (main_rect.w - tpad - (4.0 * s).round() as i32).max(24);
             text.draw_text_ellipsized(
                 canvas,
                 &label,
                 rect.x + tpad,
                 rect.y + (7.0 * s).round() as i32,
-                rect.w - tpad * 2,
+                text_max_w,
                 (20.0 * s).round() as i32,
                 TextStyle {
                     font_family: Some(&ui_font),
@@ -394,7 +475,7 @@ impl QuickSettingsState {
                 &sub,
                 rect.x + tpad,
                 rect.y + (27.0 * s).round() as i32,
-                rect.w - tpad * 2,
+                text_max_w,
                 (18.0 * s).round() as i32,
                 TextStyle {
                     font_family: Some(&ui_font),
@@ -405,7 +486,34 @@ impl QuickSettingsState {
                     align: TextAlign::Left,
                 },
             );
-            self.hit_zones.push((rect, hit));
+            if let Some(sh) = sub_hit {
+                let div_col = if active { accent_txt.with_alpha(70) } else { border };
+                canvas.fill_rect(
+                    chev_rect.x as f32,
+                    (chev_rect.y + (10.0 * s).round() as i32) as f32,
+                    (1.0 * s).max(1.0),
+                    (chev_rect.h - (20.0 * s).round() as i32).max(8) as f32,
+                    div_col,
+                );
+                text.draw_text(
+                    canvas,
+                    "›",
+                    chev_rect.x,
+                    chev_rect.y,
+                    chev_rect.w,
+                    chev_rect.h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: title_sz,
+                        bold: true,
+                        color: fg_pri,
+                        align: TextAlign::Center,
+                    },
+                );
+                self.hit_zones.push((chev_rect, sh));
+            }
+            self.hit_zones.push((main_rect, hit));
         }
 
         y += tile_h * 2 + gap * 2;
@@ -1164,5 +1272,1005 @@ impl QuickSettingsState {
                 sb.render(canvas, false, false, theme);
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_subview_footer_link(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        w: i32,
+        h: i32,
+        s: f32,
+        pad: i32,
+        tile_r: f32,
+        card: Color,
+        border: Color,
+        accent: Color,
+        text_pri: Color,
+        text_sec: Color,
+        ui_font: &str,
+        body_sz: f32,
+        label: &str,
+        page: &'static str,
+    ) -> i32 {
+        let foot_h = (34.0 * s).round() as i32;
+        let foot_y = h - pad - foot_h;
+        let rect = HitRect {
+            x: pad,
+            y: foot_y,
+            w: w - pad * 2,
+            h: foot_h,
+        };
+        let hit = QuickSettingsHit::OpenSettingsPage(page);
+        let hovered = self.hovered.as_ref() == Some(&hit);
+        canvas.fill_rounded_rect(
+            rect.x as f32,
+            rect.y as f32,
+            rect.w as f32,
+            rect.h as f32,
+            tile_r,
+            if hovered { accent.with_alpha(52) } else { card },
+        );
+        canvas.stroke_rounded_rect(
+            rect.x as f32,
+            rect.y as f32,
+            rect.w as f32,
+            rect.h as f32,
+            tile_r,
+            (1.0 * s).max(1.0),
+            if hovered { accent } else { border },
+        );
+        text.draw_text_ellipsized(
+            canvas,
+            label,
+            rect.x + (12.0 * s).round() as i32,
+            rect.y,
+            rect.w - (34.0 * s).round() as i32,
+            rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: (body_sz * 0.94).max(10.5),
+                bold: true,
+                color: if hovered { text_pri } else { text_sec },
+                align: TextAlign::Left,
+            },
+        );
+        text.draw_text(
+            canvas,
+            "↗",
+            rect.x + rect.w - (26.0 * s).round() as i32,
+            rect.y,
+            (20.0 * s).round() as i32,
+            rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: body_sz,
+                bold: true,
+                color: if hovered { accent } else { text_sec },
+                align: TextAlign::Center,
+            },
+        );
+        self.hit_zones.push((rect, hit));
+        foot_y - (8.0 * s).round() as i32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_network_subview(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        theme: &Theme,
+        sys: &SystemStatus,
+        w: i32,
+        h: i32,
+        s: f32,
+        pad: i32,
+        gap: i32,
+        tile_r: f32,
+        card: Color,
+        border: Color,
+        accent: Color,
+        accent_txt: Color,
+        err: Color,
+        text_pri: Color,
+        text_sec: Color,
+        text_mut: Color,
+        hover_bg: Color,
+        ui_font: &str,
+        mono_font: &str,
+        title_sz: f32,
+        body_sz: f32,
+        small_sz: f32,
+    ) {
+        let ok_col = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
+        let inner_w = w - pad * 2;
+        let mut y = pad;
+
+        // 1. Header: [←]  Netzwerk          [↻] [WLAN An/Aus] [×]
+        let hdr_h = (26.0 * s).round() as i32;
+        let back_w = (28.0 * s).round() as i32;
+        let back_rect = HitRect {
+            x: pad,
+            y,
+            w: back_w,
+            h: hdr_h,
+        };
+        let back_hov = self.hovered == Some(QuickSettingsHit::BackToMain);
+        canvas.fill_rounded_rect(
+            back_rect.x as f32,
+            back_rect.y as f32,
+            back_rect.w as f32,
+            back_rect.h as f32,
+            tile_r,
+            if back_hov { hover_bg } else { card },
+        );
+        text.draw_text(
+            canvas,
+            "←",
+            back_rect.x,
+            back_rect.y,
+            back_rect.w,
+            back_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: title_sz,
+                bold: true,
+                color: text_pri,
+                align: TextAlign::Center,
+            },
+        );
+        self.hit_zones.push((back_rect, QuickSettingsHit::BackToMain));
+
+        let close_w = (24.0 * s).round() as i32;
+        let close_rect = HitRect {
+            x: w - pad - close_w,
+            y,
+            w: close_w,
+            h: hdr_h,
+        };
+        if self.hovered == Some(QuickSettingsHit::Close) {
+            canvas.fill_rounded_rect(
+                close_rect.x as f32,
+                close_rect.y as f32,
+                close_rect.w as f32,
+                close_rect.h as f32,
+                tile_r,
+                hover_bg,
+            );
+        }
+        text.draw_text(
+            canvas,
+            "×",
+            close_rect.x,
+            close_rect.y,
+            close_rect.w,
+            close_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: title_sz,
+                bold: false,
+                color: text_sec,
+                align: TextAlign::Center,
+            },
+        );
+        self.hit_zones.push((close_rect, QuickSettingsHit::Close));
+
+        let wifi_on = if self.net_snapshot.available {
+            self.net_snapshot.wifi_enabled
+        } else {
+            sys.wifi_enabled
+        };
+        let wifi_btn_w = (72.0 * s).round() as i32;
+        let wifi_rect = HitRect {
+            x: close_rect.x - (6.0 * s).round() as i32 - wifi_btn_w,
+            y,
+            w: wifi_btn_w,
+            h: hdr_h,
+        };
+        let wifi_hov = self.hovered == Some(QuickSettingsHit::ToggleWifi);
+        canvas.fill_rounded_rect(
+            wifi_rect.x as f32,
+            wifi_rect.y as f32,
+            wifi_rect.w as f32,
+            wifi_rect.h as f32,
+            tile_r,
+            if wifi_on {
+                if wifi_hov { accent.with_alpha(225) } else { accent }
+            } else if wifi_hov {
+                hover_bg
+            } else {
+                card
+            },
+        );
+        let wifi_lbl = if wifi_on {
+            vexel_i18n::t("shell.quick_settings.net_wifi_on")
+        } else {
+            vexel_i18n::t("shell.quick_settings.net_wifi_off")
+        };
+        text.draw_text(
+            canvas,
+            &wifi_lbl,
+            wifi_rect.x,
+            wifi_rect.y,
+            wifi_rect.w,
+            wifi_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: small_sz,
+                bold: true,
+                color: if wifi_on { accent_txt } else { text_sec },
+                align: TextAlign::Center,
+            },
+        );
+        self.hit_zones.push((wifi_rect, QuickSettingsHit::ToggleWifi));
+
+        let scan_w = (28.0 * s).round() as i32;
+        let scan_rect = HitRect {
+            x: wifi_rect.x - (6.0 * s).round() as i32 - scan_w,
+            y,
+            w: scan_w,
+            h: hdr_h,
+        };
+        let scan_hov = self.hovered == Some(QuickSettingsHit::NetRescan);
+        canvas.fill_rounded_rect(
+            scan_rect.x as f32,
+            scan_rect.y as f32,
+            scan_rect.w as f32,
+            scan_rect.h as f32,
+            tile_r,
+            if scan_hov { hover_bg } else { card },
+        );
+        text.draw_text(
+            canvas,
+            if self.net_loading { "…" } else { "↻" },
+            scan_rect.x,
+            scan_rect.y,
+            scan_rect.w,
+            scan_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: body_sz,
+                bold: true,
+                color: if self.net_loading { accent } else { text_pri },
+                align: TextAlign::Center,
+            },
+        );
+        self.hit_zones.push((scan_rect, QuickSettingsHit::NetRescan));
+
+        let title = vexel_i18n::t("shell.quick_settings.network");
+        let tx = back_rect.x + back_rect.w + (8.0 * s).round() as i32;
+        text.draw_text_ellipsized(
+            canvas,
+            &title,
+            tx,
+            y,
+            (scan_rect.x - tx - (6.0 * s).round() as i32).max(40),
+            hdr_h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: title_sz,
+                bold: true,
+                color: text_pri,
+                align: TextAlign::Left,
+            },
+        );
+        y += hdr_h + (10.0 * s).round() as i32;
+
+        // Footer link to vexel-settings --page network
+        let footer_lbl = vexel_i18n::t("shell.quick_settings.open_net_settings");
+        let list_bottom = self.render_subview_footer_link(
+            canvas, text, w, h, s, pad, tile_r, card, border, accent, text_pri, text_sec, ui_font,
+            body_sz, &footer_lbl, "network",
+        );
+
+        // Optional status message banner
+        if let Some((is_ok, ref msg)) = self.net_status_msg {
+            let bh = (24.0 * s).round() as i32;
+            let bcol = if is_ok { ok_col } else { err };
+            canvas.fill_rounded_rect(
+                pad as f32,
+                y as f32,
+                inner_w as f32,
+                bh as f32,
+                tile_r,
+                bcol.with_alpha(38),
+            );
+            canvas.stroke_rounded_rect(
+                pad as f32,
+                y as f32,
+                inner_w as f32,
+                bh as f32,
+                tile_r,
+                (1.0 * s).max(1.0),
+                bcol.with_alpha(150),
+            );
+            text.draw_text_ellipsized(
+                canvas,
+                msg,
+                pad + (8.0 * s).round() as i32,
+                y,
+                inner_w - (16.0 * s).round() as i32,
+                bh,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: true,
+                    color: bcol,
+                    align: TextAlign::Left,
+                },
+            );
+            y += bh + (8.0 * s).round() as i32;
+        }
+
+        // Inline password prompt card when connecting to a new secured Wi-Fi
+        if let Some(ref target_ssid) = self.net_pw_ssid {
+            let pw_card_h = (98.0 * s).round() as i32;
+            canvas.fill_rounded_rect(pad as f32, y as f32, inner_w as f32, pw_card_h as f32, tile_r, card);
+            canvas.stroke_rounded_rect(
+                pad as f32,
+                y as f32,
+                inner_w as f32,
+                pw_card_h as f32,
+                tile_r,
+                (1.5 * s).max(1.0),
+                accent,
+            );
+            let p_hdr = vexel_i18n::tf("shell.quick_settings.net_pw_prompt", &[("ssid", target_ssid)]);
+            text.draw_text_ellipsized(
+                canvas,
+                &p_hdr,
+                pad + (10.0 * s).round() as i32,
+                y + (6.0 * s).round() as i32,
+                inner_w - (20.0 * s).round() as i32,
+                (18.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Left,
+                },
+            );
+            let inp_y = y + (28.0 * s).round() as i32;
+            let inp_h = (28.0 * s).round() as i32;
+            let rev_w = (46.0 * s).round() as i32;
+            let inp_w = inner_w - (20.0 * s).round() as i32 - rev_w - (6.0 * s).round() as i32;
+            canvas.fill_rounded_rect(
+                (pad + (10.0 * s).round() as i32) as f32,
+                inp_y as f32,
+                inp_w as f32,
+                inp_h as f32,
+                tile_r,
+                Color::from_hex_or(&theme.colors.bg, Color::rgba(17, 19, 25, 255)),
+            );
+            canvas.stroke_rounded_rect(
+                (pad + (10.0 * s).round() as i32) as f32,
+                inp_y as f32,
+                inp_w as f32,
+                inp_h as f32,
+                tile_r,
+                (1.0 * s).max(1.0),
+                accent,
+            );
+            let shown_pw = if self.net_pw_input.is_empty() {
+                vexel_i18n::t("shell.quick_settings.net_pw_placeholder")
+            } else if self.net_pw_reveal {
+                format!("{}|", self.net_pw_input)
+            } else {
+                format!("{}|", "•".repeat(self.net_pw_input.chars().count()))
+            };
+            text.draw_text_ellipsized(
+                canvas,
+                &shown_pw,
+                pad + (18.0 * s).round() as i32,
+                inp_y,
+                (inp_w - (14.0 * s).round() as i32).max(20),
+                inp_h,
+                TextStyle {
+                    font_family: Some(mono_font),
+                    monospace: true,
+                    size: body_sz,
+                    bold: false,
+                    color: if self.net_pw_input.is_empty() { text_mut } else { text_pri },
+                    align: TextAlign::Left,
+                },
+            );
+            let rev_rect = HitRect {
+                x: pad + (10.0 * s).round() as i32 + inp_w + (6.0 * s).round() as i32,
+                y: inp_y,
+                w: rev_w,
+                h: inp_h,
+            };
+            let rev_hov = self.hovered == Some(QuickSettingsHit::NetPwToggleReveal);
+            canvas.fill_rounded_rect(
+                rev_rect.x as f32,
+                rev_rect.y as f32,
+                rev_rect.w as f32,
+                rev_rect.h as f32,
+                tile_r,
+                if rev_hov { hover_bg } else { card },
+            );
+            canvas.stroke_rounded_rect(
+                rev_rect.x as f32,
+                rev_rect.y as f32,
+                rev_rect.w as f32,
+                rev_rect.h as f32,
+                tile_r,
+                (1.0 * s).max(1.0),
+                border,
+            );
+            text.draw_text(
+                canvas,
+                if self.net_pw_reveal { "Hide" } else { "Show" },
+                rev_rect.x,
+                rev_rect.y,
+                rev_rect.w,
+                rev_rect.h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: (small_sz * 0.90).max(9.0),
+                    bold: false,
+                    color: text_sec,
+                    align: TextAlign::Center,
+                },
+            );
+            self.hit_zones.push((rev_rect, QuickSettingsHit::NetPwToggleReveal));
+
+            let btn_y = inp_y + inp_h + (8.0 * s).round() as i32;
+            let btn_h = (26.0 * s).round() as i32;
+            let btn_w = (inner_w - (26.0 * s).round() as i32) / 2;
+            let cancel_rect = HitRect {
+                x: pad + (10.0 * s).round() as i32,
+                y: btn_y,
+                w: btn_w,
+                h: btn_h,
+            };
+            let conn_rect = HitRect {
+                x: cancel_rect.x + btn_w + (6.0 * s).round() as i32,
+                y: btn_y,
+                w: btn_w,
+                h: btn_h,
+            };
+            let cancel_hov = self.hovered == Some(QuickSettingsHit::NetPwCancel);
+            canvas.fill_rounded_rect(
+                cancel_rect.x as f32,
+                cancel_rect.y as f32,
+                cancel_rect.w as f32,
+                cancel_rect.h as f32,
+                tile_r,
+                if cancel_hov { hover_bg } else { card },
+            );
+            canvas.stroke_rounded_rect(
+                cancel_rect.x as f32,
+                cancel_rect.y as f32,
+                cancel_rect.w as f32,
+                cancel_rect.h as f32,
+                tile_r,
+                (1.0 * s).max(1.0),
+                border,
+            );
+            let cancel_lbl = vexel_i18n::t("common.cancel");
+            text.draw_text(
+                canvas,
+                &cancel_lbl,
+                cancel_rect.x,
+                cancel_rect.y,
+                cancel_rect.w,
+                cancel_rect.h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: true,
+                    color: text_sec,
+                    align: TextAlign::Center,
+                },
+            );
+            self.hit_zones.push((cancel_rect, QuickSettingsHit::NetPwCancel));
+
+            let conn_hov = self.hovered == Some(QuickSettingsHit::NetPwSubmit);
+            canvas.fill_rounded_rect(
+                conn_rect.x as f32,
+                conn_rect.y as f32,
+                conn_rect.w as f32,
+                conn_rect.h as f32,
+                tile_r,
+                if conn_hov { accent.with_alpha(225) } else { accent },
+            );
+            let conn_lbl = vexel_i18n::t("shell.quick_settings.net_connect");
+            text.draw_text(
+                canvas,
+                &conn_lbl,
+                conn_rect.x,
+                conn_rect.y,
+                conn_rect.w,
+                conn_rect.h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: true,
+                    color: accent_txt,
+                    align: TextAlign::Center,
+                },
+            );
+            self.hit_zones.push((conn_rect, QuickSettingsHit::NetPwSubmit));
+            y += pw_card_h + (8.0 * s).round() as i32;
+        }
+
+        // Active Ethernet / wired card (if connected)
+        if let Some(eth) = self
+            .net_snapshot
+            .devices
+            .iter()
+            .find(|d| d.kind == "ethernet" && d.state.starts_with("connected"))
+        {
+            let eh = (42.0 * s).round() as i32;
+            let erect = HitRect {
+                x: pad,
+                y,
+                w: inner_w,
+                h: eh,
+            };
+            canvas.fill_rounded_rect(erect.x as f32, erect.y as f32, erect.w as f32, erect.h as f32, tile_r, card);
+            canvas.stroke_rounded_rect(
+                erect.x as f32,
+                erect.y as f32,
+                erect.w as f32,
+                erect.h as f32,
+                tile_r,
+                (1.0 * s).max(1.0),
+                ok_col.with_alpha(130),
+            );
+            let disc_w = (76.0 * s).round() as i32;
+            let disc_rect = HitRect {
+                x: erect.x + erect.w - disc_w - (8.0 * s).round() as i32,
+                y: erect.y + (8.0 * s).round() as i32,
+                w: disc_w,
+                h: eh - (16.0 * s).round() as i32,
+            };
+            let title_eth = if eth.connection.is_empty() {
+                format!("Ethernet ({})", eth.device)
+            } else {
+                format!("{} ({})", eth.connection, eth.device)
+            };
+            text.draw_text_ellipsized(
+                canvas,
+                &title_eth,
+                erect.x + (10.0 * s).round() as i32,
+                erect.y + (4.0 * s).round() as i32,
+                (disc_rect.x - erect.x - (16.0 * s).round() as i32).max(40),
+                (18.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: body_sz,
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Left,
+                },
+            );
+            let ip_line = if eth.ip4.is_empty() {
+                eth.state.clone()
+            } else {
+                eth.ip4.clone()
+            };
+            text.draw_text_ellipsized(
+                canvas,
+                &ip_line,
+                erect.x + (10.0 * s).round() as i32,
+                erect.y + (22.0 * s).round() as i32,
+                (disc_rect.x - erect.x - (16.0 * s).round() as i32).max(40),
+                (16.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(mono_font),
+                    monospace: true,
+                    size: (small_sz * 0.92).max(9.0),
+                    bold: false,
+                    color: ok_col,
+                    align: TextAlign::Left,
+                },
+            );
+            let dhit = QuickSettingsHit::NetDisconnectDevice(eth.device.clone());
+            let dhov = self.hovered.as_ref() == Some(&dhit);
+            canvas.fill_rounded_rect(
+                disc_rect.x as f32,
+                disc_rect.y as f32,
+                disc_rect.w as f32,
+                disc_rect.h as f32,
+                tile_r,
+                if dhov { err.with_alpha(55) } else { hover_bg },
+            );
+            let disc_lbl = vexel_i18n::t("shell.quick_settings.net_disconnect");
+            text.draw_text(
+                canvas,
+                &disc_lbl,
+                disc_rect.x,
+                disc_rect.y,
+                disc_rect.w,
+                disc_rect.h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: (small_sz * 0.90).max(9.0),
+                    bold: true,
+                    color: if dhov { err } else { text_sec },
+                    align: TextAlign::Center,
+                },
+            );
+            self.hit_zones.push((disc_rect, dhit));
+            y += eh + gap;
+        }
+
+        // VPN quick list (up to 2 rows if present)
+        if !self.net_snapshot.vpn_connections.is_empty() {
+            let lbl_h = (16.0 * s).round() as i32;
+            let vpn_hdr = vexel_i18n::t("shell.quick_settings.net_vpn");
+            text.draw_text(
+                canvas,
+                &vpn_hdr,
+                pad,
+                y,
+                inner_w,
+                lbl_h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: true,
+                    color: text_sec,
+                    align: TextAlign::Left,
+                },
+            );
+            y += lbl_h + (4.0 * s).round() as i32;
+            let vrow_h = (32.0 * s).round() as i32;
+            for vpn in self.net_snapshot.vpn_connections.iter().take(2) {
+                if y + vrow_h > list_bottom - (40.0 * s).round() as i32 {
+                    break;
+                }
+                let rect = HitRect {
+                    x: pad,
+                    y,
+                    w: inner_w,
+                    h: vrow_h,
+                };
+                let hit = QuickSettingsHit::NetToggleVpn(vpn.uuid.clone(), vpn.active);
+                let hov = self.hovered.as_ref() == Some(&hit);
+                canvas.fill_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    tile_r,
+                    if vpn.active {
+                        accent.with_alpha(44)
+                    } else if hov {
+                        hover_bg
+                    } else {
+                        card
+                    },
+                );
+                canvas.stroke_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    tile_r,
+                    (1.0 * s).max(1.0),
+                    if vpn.active { accent } else { border },
+                );
+                text.draw_text_ellipsized(
+                    canvas,
+                    &vpn.name,
+                    rect.x + (10.0 * s).round() as i32,
+                    rect.y,
+                    rect.w - (94.0 * s).round() as i32,
+                    rect.h,
+                    TextStyle {
+                        font_family: Some(ui_font),
+                        monospace: false,
+                        size: body_sz,
+                        bold: vpn.active,
+                        color: text_pri,
+                        align: TextAlign::Left,
+                    },
+                );
+                let vstate = if vpn.active {
+                    vexel_i18n::t("shell.quick_settings.net_connected")
+                } else {
+                    vexel_i18n::t("shell.quick_settings.net_connect")
+                };
+                text.draw_text(
+                    canvas,
+                    &vstate,
+                    rect.x + rect.w - (86.0 * s).round() as i32,
+                    rect.y,
+                    (78.0 * s).round() as i32,
+                    rect.h,
+                    TextStyle {
+                        font_family: Some(ui_font),
+                        monospace: false,
+                        size: small_sz,
+                        bold: true,
+                        color: if vpn.active { ok_col } else { accent },
+                        align: TextAlign::Right,
+                    },
+                );
+                self.hit_zones.push((rect, hit));
+                y += vrow_h + (5.0 * s).round() as i32;
+            }
+            y += (3.0 * s).round() as i32;
+        }
+
+        // Wi-Fi networks list
+        let wifi_hdr = vexel_i18n::t("shell.quick_settings.net_wifi_list");
+        let lbl_h = (16.0 * s).round() as i32;
+        text.draw_text(
+            canvas,
+            &wifi_hdr,
+            pad,
+            y,
+            inner_w,
+            lbl_h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: small_sz,
+                bold: true,
+                color: text_sec,
+                align: TextAlign::Left,
+            },
+        );
+        y += lbl_h + (6.0 * s).round() as i32;
+
+        let rem_h = (list_bottom - y).max(0);
+        self.notif_area_rect = Some(HitRect {
+            x: pad,
+            y,
+            w: inner_w,
+            h: rem_h,
+        });
+
+        if !wifi_on {
+            let off_msg = vexel_i18n::t("shell.quick_settings.net_wifi_disabled_hint");
+            text.draw_text(
+                canvas,
+                &off_msg,
+                pad,
+                y,
+                inner_w,
+                rem_h.max((40.0 * s).round() as i32),
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: body_sz,
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Center,
+                },
+            );
+            return;
+        }
+
+        let nets = &self.net_snapshot.wifi_networks;
+        if nets.is_empty() {
+            let empty_msg = if self.net_loading {
+                vexel_i18n::t("shell.quick_settings.net_scanning")
+            } else {
+                vexel_i18n::t("shell.quick_settings.net_no_wifi")
+            };
+            text.draw_text(
+                canvas,
+                &empty_msg,
+                pad,
+                y,
+                inner_w,
+                rem_h.max((40.0 * s).round() as i32),
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: body_sz,
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Center,
+                },
+            );
+            return;
+        }
+
+        let row_h = (40.0 * s).round() as i32;
+        let row_gap = (5.0 * s).round() as i32;
+        let max_rows = ((rem_h + row_gap) / (row_h + row_gap)).max(1) as usize;
+        let max_scroll = nets.len().saturating_sub(max_rows);
+        if self.sub_scroll > max_scroll {
+            self.sub_scroll = max_scroll;
+        }
+        let has_sb = nets.len() > max_rows;
+        let sb_w = if has_sb { (8.0 * s).round() as i32 } else { 0 };
+        let row_w = (inner_w - sb_w).max(80);
+        let list_top_y = y;
+
+        for (offset, net) in nets.iter().enumerate().skip(self.sub_scroll).take(max_rows) {
+            let rect = HitRect {
+                x: pad,
+                y,
+                w: row_w,
+                h: row_h,
+            };
+            let hit = QuickSettingsHit::NetConnectWifi(offset);
+            let hov = self.hovered.as_ref() == Some(&hit);
+            canvas.fill_rounded_rect(
+                rect.x as f32,
+                rect.y as f32,
+                rect.w as f32,
+                rect.h as f32,
+                tile_r,
+                if net.in_use {
+                    accent.with_alpha(44)
+                } else if hov {
+                    hover_bg
+                } else {
+                    card
+                },
+            );
+            canvas.stroke_rounded_rect(
+                rect.x as f32,
+                rect.y as f32,
+                rect.w as f32,
+                rect.h as f32,
+                tile_r,
+                (1.0 * s).max(1.0),
+                if net.in_use { accent } else { border },
+            );
+
+            // 4-bar signal indicator on the left
+            draw_signal_bars(
+                canvas,
+                (rect.x + (10.0 * s).round() as i32) as f32,
+                (rect.y + (11.0 * s).round() as i32) as f32,
+                s,
+                net.signal,
+                if net.in_use { ok_col } else { accent },
+                border,
+            );
+
+            let nx = rect.x + (34.0 * s).round() as i32;
+            let right_badge_w = (82.0 * s).round() as i32;
+            let nw = (rect.w - (44.0 * s).round() as i32 - right_badge_w).max(40);
+            text.draw_text_ellipsized(
+                canvas,
+                &net.ssid,
+                nx,
+                rect.y + (4.0 * s).round() as i32,
+                nw,
+                (18.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: body_sz,
+                    bold: net.in_use,
+                    color: text_pri,
+                    align: TextAlign::Left,
+                },
+            );
+            let sec_txt = if net.is_secured() {
+                format!("{} · {}%", net.security, net.signal)
+            } else {
+                format!("Open · {}%", net.signal)
+            };
+            text.draw_text_ellipsized(
+                canvas,
+                &sec_txt,
+                nx,
+                rect.y + (21.0 * s).round() as i32,
+                nw,
+                (15.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(mono_font),
+                    monospace: true,
+                    size: (small_sz * 0.88).max(8.5),
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Left,
+                },
+            );
+
+            let badge = if net.in_use {
+                vexel_i18n::t("shell.quick_settings.net_connected")
+            } else if net.saved {
+                vexel_i18n::t("shell.quick_settings.net_saved")
+            } else if net.is_secured() {
+                "🔒".to_string()
+            } else {
+                vexel_i18n::t("shell.quick_settings.net_connect")
+            };
+            text.draw_text(
+                canvas,
+                &badge,
+                rect.x + rect.w - right_badge_w - (8.0 * s).round() as i32,
+                rect.y,
+                right_badge_w,
+                rect.h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: (small_sz * 0.92).max(9.0),
+                    bold: net.in_use,
+                    color: if net.in_use {
+                        ok_col
+                    } else if net.saved {
+                        accent
+                    } else {
+                        text_sec
+                    },
+                    align: TextAlign::Right,
+                },
+            );
+
+            self.hit_zones.push((rect, hit));
+            y += row_h + row_gap;
+        }
+
+        if let Some(sb) = vexel_ui::ScrollbarMetrics::compute(
+            (pad + row_w + (3.0 * s).round() as i32) as f32,
+            list_top_y as f32,
+            (4.0 * s).max(3.0),
+            (y - list_top_y - row_gap).max(24) as f32,
+            nets.len(),
+            max_rows,
+            self.sub_scroll,
+            20.0 * s,
+        ) {
+            sb.render(canvas, false, false, theme);
+        }
+    }
+}
+
+fn draw_signal_bars(
+    canvas: &mut Canvas,
+    x: f32,
+    y: f32,
+    s: f32,
+    signal: u8,
+    active_col: Color,
+    dim_col: Color,
+) {
+    let bars = if signal >= 75 {
+        4
+    } else if signal >= 50 {
+        3
+    } else if signal >= 25 {
+        2
+    } else if signal > 0 {
+        1
+    } else {
+        0
+    };
+    let bw = (3.0 * s).round().max(2.0);
+    let bgap = (2.0 * s).round().max(1.0);
+    let max_h = (16.0 * s).round().max(10.0);
+    for i in 0..4 {
+        let bh = (max_h * ((i + 1) as f32 / 4.0)).round().max(3.0);
+        let bx = x + (i as f32) * (bw + bgap);
+        let by = y + (max_h - bh);
+        canvas.fill_rounded_rect(
+            bx,
+            by,
+            bw,
+            bh,
+            1.0,
+            if i < bars { active_col } else { dim_col },
+        );
     }
 }

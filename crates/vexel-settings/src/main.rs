@@ -1,4 +1,5 @@
 mod backend;
+mod pages_net;
 mod ui;
 
 use std::io::{BufRead, BufReader, Write};
@@ -49,8 +50,10 @@ use crate::backend::{
     bind_settings_socket, bundled_theme_choices, fallback_theme, ipc_get_stats, ipc_get_theme,
     ipc_list_outputs, ipc_reload, ipc_set_locale, ipc_set_output_scale, ipc_set_scale,
     ipc_set_theme, ipc_spawn, load_active_config, read_host_info, settings_socket_path,
-    try_forward_to_running_instance, AudioNetStatus, HostInfo, SysControlWorker, ThemeChoice,
+    try_forward_to_running_instance, AudioNetStatus, HostInfo, NetEvent, NetworkWorker,
+    SysControlWorker, ThemeChoice,
 };
+use crate::pages_net::{NetPageState, NetTextField};
 use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState, SIDEBAR_W};
 
 const BTN_LEFT: u32 = 0x110;
@@ -109,6 +112,8 @@ struct SettingsApp {
     host: HostInfo,
     audio_net: AudioNetStatus,
     sys_worker: SysControlWorker,
+    net_state: NetPageState,
+    net_worker: NetworkWorker,
 
     // Discovered installed fonts & pagination (loaded lazily on Fonts/Terminal pages)
     fonts_loaded: bool,
@@ -243,12 +248,16 @@ impl SettingsApp {
     fn select_page(&mut self, p: SettingsPage) {
         self.page = p;
         self.page_scroll = 0.0;
+        self.net_state.focused_field = None;
         if matches!(p, SettingsPage::Fonts | SettingsPage::Terminal) {
             self.ensure_fonts_loaded();
         } else if p == SettingsPage::Displays {
             self.refresh_wm_state();
-        } else if p == SettingsPage::AudioNet {
+        } else if p == SettingsPage::Audio {
             self.sys_worker.refresh();
+        } else if p == SettingsPage::Network {
+            self.net_state.loading = true;
+            self.net_worker.refresh(false);
         }
         self.dirty = true;
     }
@@ -267,6 +276,9 @@ impl SettingsApp {
         self.capturing_row = None;
         if !matches!(hit, SettingsHit::FocusNewCmd) {
             self.new_cmd_focused = false;
+        }
+        if !matches!(hit, SettingsHit::NetFocusField(_)) {
+            self.net_state.focused_field = None;
         }
         self.search_input.focused = false;
 
@@ -599,8 +611,137 @@ impl SettingsApp {
                 self.dirty = true;
             }
             SettingsHit::ToggleWifi => {
-                self.audio_net.wifi_enabled = !self.audio_net.wifi_enabled;
-                self.sys_worker.toggle_wifi();
+                let next = !self.net_state.snapshot.wifi_enabled;
+                self.audio_net.wifi_enabled = next;
+                self.net_state.snapshot.wifi_enabled = next;
+                self.net_state.loading = true;
+                self.net_worker.set_wifi(next);
+                self.dirty = true;
+            }
+            SettingsHit::NetRescan => {
+                self.net_state.loading = true;
+                self.net_worker.refresh(true);
+                self.dirty = true;
+            }
+            SettingsHit::NetToggleHotspot => {
+                let enable = !self.net_state.snapshot.hotspot_active;
+                self.net_state.loading = true;
+                self.net_worker.toggle_hotspot(
+                    enable,
+                    format!("{}-Hotspot", self.host.hostname),
+                    "vexel-hotspot".to_string(),
+                );
+                self.dirty = true;
+            }
+            SettingsHit::NetWifiAction(idx) => {
+                if let Some(ap) = self.net_state.snapshot.wifi_networks.get(idx).cloned() {
+                    if ap.in_use {
+                        if let Some(dev) = self.net_state.snapshot.wifi_device.clone() {
+                            self.net_state.loading = true;
+                            self.net_worker.disconnect_device(dev);
+                            self.dirty = true;
+                        }
+                    } else if ap.saved || !ap.is_secured() {
+                        self.net_state.pw_ssid = None;
+                        self.net_state.pw_text.clear();
+                        self.net_state.loading = true;
+                        self.set_status(vexel_i18n::tf(
+                            "shell.quick_settings.net_connecting",
+                            &[("ssid", &ap.ssid)],
+                        ));
+                        self.net_worker.connect_wifi(ap.ssid, None);
+                    } else {
+                        self.net_state.pw_ssid = Some(ap.ssid);
+                        self.net_state.pw_text.clear();
+                        self.net_state.pw_reveal = false;
+                        self.net_state.focused_field = Some(NetTextField::WifiPassword);
+                        self.dirty = true;
+                    }
+                }
+            }
+            SettingsHit::NetDisconnectDevice(dev) => {
+                self.net_state.loading = true;
+                self.net_worker.disconnect_device(dev);
+                self.dirty = true;
+            }
+            SettingsHit::NetToggleConn(uuid, active) => {
+                self.net_state.loading = true;
+                if active {
+                    self.net_worker.deactivate_conn(uuid);
+                } else {
+                    self.net_worker.activate_conn(uuid);
+                }
+                self.dirty = true;
+            }
+            SettingsHit::NetDeleteConn(uuid) => {
+                if self.net_state.edit_uuid.as_deref() == Some(uuid.as_str()) {
+                    self.net_state.edit_uuid = None;
+                }
+                self.net_state.loading = true;
+                self.net_worker.delete_conn(uuid);
+                self.dirty = true;
+            }
+            SettingsHit::NetToggleAutoconnect(uuid, en) => {
+                self.net_state.loading = true;
+                self.net_worker.set_autoconnect(uuid, en);
+                self.dirty = true;
+            }
+            SettingsHit::NetEditConn(uuid, name) => {
+                self.net_state.edit_uuid = Some(uuid.clone());
+                self.net_state.edit_name = name;
+                self.net_state.edit_manual = false;
+                self.net_state.edit_addr.clear();
+                self.net_state.edit_gateway.clear();
+                self.net_state.edit_dns.clear();
+                self.net_worker.load_conn_ip4(uuid);
+                self.dirty = true;
+            }
+            SettingsHit::NetEditSetManual(manual) => {
+                self.net_state.edit_manual = manual;
+                self.dirty = true;
+            }
+            SettingsHit::NetEditSave => {
+                if let Some(uuid) = self.net_state.edit_uuid.clone() {
+                    self.net_state.loading = true;
+                    self.net_worker.save_conn_ip4(
+                        uuid,
+                        self.net_state.edit_manual,
+                        self.net_state.edit_addr.clone(),
+                        self.net_state.edit_gateway.clone(),
+                        self.net_state.edit_dns.clone(),
+                    );
+                    self.dirty = true;
+                }
+            }
+            SettingsHit::NetEditClose => {
+                self.net_state.edit_uuid = None;
+                self.net_state.focused_field = None;
+                self.dirty = true;
+            }
+            SettingsHit::NetFocusField(field) => {
+                self.net_state.focused_field = Some(field);
+                self.dirty = true;
+            }
+            SettingsHit::NetTogglePwReveal => {
+                self.net_state.pw_reveal = !self.net_state.pw_reveal;
+                self.dirty = true;
+            }
+            SettingsHit::NetPwSubmit => {
+                if let Some(ssid) = self.net_state.pw_ssid.take() {
+                    let pw = std::mem::take(&mut self.net_state.pw_text);
+                    self.net_state.focused_field = None;
+                    self.net_state.loading = true;
+                    self.set_status(vexel_i18n::tf(
+                        "shell.quick_settings.net_connecting",
+                        &[("ssid", &ssid)],
+                    ));
+                    self.net_worker.connect_wifi(ssid, Some(pw));
+                }
+            }
+            SettingsHit::NetPwCancel => {
+                self.net_state.pw_ssid = None;
+                self.net_state.pw_text.clear();
+                self.net_state.focused_field = None;
                 self.dirty = true;
             }
             SettingsHit::RefreshAudioNet => {
@@ -893,6 +1034,7 @@ impl SettingsApp {
             stats: self.stats.as_ref(),
             host: &self.host,
             audio_net: &self.audio_net,
+            net: &self.net_state,
             ui_fonts: &self.ui_fonts,
             mono_fonts: &self.mono_fonts,
             ui_font_page: self.ui_font_page,
@@ -1256,6 +1398,63 @@ impl KeyboardHandler for SettingsApp {
             return;
         }
 
+        // 2b. Inline Network text input (Wi-Fi password / IPv4 / Gateway / DNS)
+        if let Some(field) = self.net_state.focused_field {
+            match sym {
+                Keysym::Escape => {
+                    if field == NetTextField::WifiPassword {
+                        self.net_state.pw_ssid = None;
+                        self.net_state.pw_text.clear();
+                    }
+                    self.net_state.focused_field = None;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    if field == NetTextField::WifiPassword {
+                        self.handle_click(SettingsHit::NetPwSubmit, 0.0);
+                    } else {
+                        self.handle_click(SettingsHit::NetEditSave, 0.0);
+                    }
+                }
+                Keysym::Tab => {
+                    self.net_state.focused_field = Some(match field {
+                        NetTextField::WifiPassword => NetTextField::WifiPassword,
+                        NetTextField::Ip4Addr => NetTextField::Ip4Gateway,
+                        NetTextField::Ip4Gateway => NetTextField::Ip4Dns,
+                        NetTextField::Ip4Dns => NetTextField::Ip4Addr,
+                    });
+                    self.dirty = true;
+                }
+                Keysym::BackSpace => {
+                    let target = match field {
+                        NetTextField::WifiPassword => &mut self.net_state.pw_text,
+                        NetTextField::Ip4Addr => &mut self.net_state.edit_addr,
+                        NetTextField::Ip4Gateway => &mut self.net_state.edit_gateway,
+                        NetTextField::Ip4Dns => &mut self.net_state.edit_dns,
+                    };
+                    target.pop();
+                    self.dirty = true;
+                }
+                _ => {
+                    if let Some(ref utf8) = event.utf8 {
+                        let target = match field {
+                            NetTextField::WifiPassword => &mut self.net_state.pw_text,
+                            NetTextField::Ip4Addr => &mut self.net_state.edit_addr,
+                            NetTextField::Ip4Gateway => &mut self.net_state.edit_gateway,
+                            NetTextField::Ip4Dns => &mut self.net_state.edit_dns,
+                        };
+                        for ch in utf8.chars() {
+                            if !ch.is_control() && target.len() < 128 {
+                                target.push(ch);
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         // 2a. Sidebar Search Input
         if self.search_input.focused {
             let key = keysym_to_input_key(sym, event.utf8.as_deref());
@@ -1330,8 +1529,9 @@ impl KeyboardHandler for SettingsApp {
             Keysym::_5 => self.select_page(SettingsPage::Input),
             Keysym::_6 => self.select_page(SettingsPage::Desktop),
             Keysym::_7 => self.select_page(SettingsPage::Keybinds),
-            Keysym::_8 => self.select_page(SettingsPage::AudioNet),
-            Keysym::_9 => self.select_page(SettingsPage::System),
+            Keysym::_8 => self.select_page(SettingsPage::Network),
+            Keysym::_9 => self.select_page(SettingsPage::Audio),
+            Keysym::_0 => self.select_page(SettingsPage::System),
             _ => {}
         }
     }
@@ -1708,6 +1908,8 @@ fn main() {
         host: read_host_info(),
         audio_net: AudioNetStatus::default(),
         sys_worker: SysControlWorker::spawn(),
+        net_state: NetPageState::default(),
+        net_worker: NetworkWorker::spawn(),
 
         fonts_loaded: needs_fonts_now,
         ui_fonts,
@@ -1750,6 +1952,11 @@ fn main() {
         modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
     };
+
+    if app.page == SettingsPage::Network {
+        app.net_state.loading = true;
+        app.net_worker.refresh(false);
+    }
 
     info!("vexel-settings started (page={:?})", app.page);
 
@@ -1826,6 +2033,38 @@ fn main() {
         if let Some(an) = app.sys_worker.poll_latest() {
             app.audio_net = an;
             app.dirty = true;
+        }
+        while let Some(ev) = app.net_worker.poll_event() {
+            match ev {
+                NetEvent::Snapshot(snap, msg) => {
+                    app.audio_net.wifi_enabled = snap.wifi_enabled;
+                    app.net_state.snapshot = snap;
+                    app.net_state.loading = false;
+                    if let Some(m) = msg {
+                        app.set_status(m);
+                    }
+                    app.dirty = true;
+                }
+                NetEvent::ConnectionIp4 {
+                    uuid,
+                    method,
+                    addr,
+                    gateway,
+                    dns,
+                } => {
+                    if app.net_state.edit_uuid.as_deref() == Some(uuid.as_str()) {
+                        app.net_state.edit_manual = method.eq_ignore_ascii_case("manual");
+                        app.net_state.edit_addr = addr;
+                        app.net_state.edit_gateway = gateway;
+                        app.net_state.edit_dns = dns;
+                        app.dirty = true;
+                    }
+                }
+                NetEvent::Error(err) => {
+                    app.net_state.loading = false;
+                    app.set_status(err);
+                }
+            }
         }
 
         if app.last_poll.elapsed() >= Duration::from_millis(5000) {
