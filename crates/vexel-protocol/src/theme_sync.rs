@@ -931,8 +931,8 @@ mod tests {
 
     #[test]
     fn merges_gtk_settings_preserving_existing_keys() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/slate-carbon.toml");
-        let theme = Theme::from_file(&path).expect("load slate-carbon");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-frappe.toml");
+        let theme = Theme::from_file(&path).expect("load catppuccin-frappe");
         let existing = "[Settings]\ngtk-icon-theme-name=Papirus\ngtk-application-prefer-dark-theme=0\n";
         let merged = merge_gtk_settings_ini(existing, &theme);
         assert!(merged.contains("gtk-icon-theme-name=Papirus"));
@@ -943,8 +943,8 @@ mod tests {
 
     #[test]
     fn generates_gtk_css_and_qt_scheme() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/crisp-daylight.toml");
-        let theme = Theme::from_file(&path).expect("load crisp-daylight");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-latte.toml");
+        let theme = Theme::from_file(&path).expect("load catppuccin-latte");
         let css = render_gtk_css(&theme);
         assert!(css.contains("@define-color accent_color"));
         assert!(css.contains(&theme.colors.accent));
@@ -953,16 +953,16 @@ mod tests {
         assert!(qt.contains("active_colors="));
         let starship = render_starship_toml(&theme);
         assert!(starship.contains(&theme.colors.accent));
-        assert!(starship.contains("fg:#ffffff bg:#15803d"));
+        assert!(starship.contains("fg:#ffffff bg:#2c7a20"));
         let fish = render_fish_theme(&theme);
-        assert!(fish.contains("set -g fish_color_command 2563eb"));
-        assert!(fish.contains("set -g fish_color_quote 15803d"));
+        assert!(fish.contains("set -g fish_color_command 8839ef"));
+        assert!(fish.contains("set -g fish_color_quote 2c7a20"));
     }
 
     #[test]
     fn color_scheme_override_controls_gtk_dark_and_css_surfaces() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/crisp-daylight.toml");
-        let light_theme = Theme::from_file(&path).expect("load crisp-daylight");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-latte.toml");
+        let light_theme = Theme::from_file(&path).expect("load catppuccin-latte");
 
         let effective = ColorSchemePreference::Dark.resolve(light_theme.meta.appearance);
         assert_eq!(effective, Appearance::Dark);

@@ -40,7 +40,7 @@ let
     // VEXEL DE Live-USB Standard-Konfiguration (~/.config/vexel/vexel.kdl)
     // Super+K wechselt live zwischen US AltGr-Intl und DE!
     // Keine feste ui { scale } -> DRM EDID Auto-DPI skaliert ThinkPad & 4K-Monitore automatisch.
-    theme "slate-carbon"
+    theme "catppuccin-frappe"
 
     input {
         keyboard {

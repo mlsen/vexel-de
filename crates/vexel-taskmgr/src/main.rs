@@ -49,7 +49,7 @@ use crate::ui::{RenderState, TaskMgrHit, TaskMgrRenderer, TaskMgrTab};
 
 const BTN_LEFT: u32 = 0x110;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(1000);
-const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
+const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 fn parse_initial_tab() -> TaskMgrTab {
     let mut args = std::env::args().skip(1);

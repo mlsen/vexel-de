@@ -3655,10 +3655,10 @@ fn load_initial_theme() -> Theme {
     if let Some(theme) = ipc_client::get_theme() {
         return theme;
     }
-    if let Ok(theme) = Theme::from_file("themes/slate-carbon.toml") {
+    if let Ok(theme) = Theme::from_file("themes/catppuccin-frappe.toml") {
         return theme;
     }
-    Theme::from_toml_str(include_str!("../../../themes/slate-carbon.toml")).unwrap_or_else(|e| {
+    Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap_or_else(|e| {
         eprintln!("Failed to load built-in fallback theme: {e}");
         std::process::exit(1);
     })

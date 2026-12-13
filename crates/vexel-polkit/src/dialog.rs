@@ -42,7 +42,7 @@ use wayland_client::{
 const BTN_LEFT: u32 = 0x110;
 const DIALOG_W: u32 = 524;
 const DIALOG_H: u32 = 336;
-const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
+const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 #[derive(Debug, Clone)]
 pub struct AuthPromptRequest {

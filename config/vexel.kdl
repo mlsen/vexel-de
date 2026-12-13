@@ -1,7 +1,7 @@
 // VEXEL DE — Standard-Konfiguration (~/.config/vexel/vexel.kdl)
 // Änderungen werden mit `vexel-ctl reload` (oder Super+Shift+R) live übernommen.
 
-theme "slate-carbon"
+theme "catppuccin-frappe"
 
 // Sprache / Locale ("auto" = System-Umgebung LC_ALL/LC_MESSAGES/LANG, oder "de", "en", ...):
 // locale "auto"

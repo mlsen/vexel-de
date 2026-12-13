@@ -203,9 +203,6 @@ mod tests {
     fn load_bundled_themes() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes");
         for name in [
-            "slate-carbon.toml",
-            "frosted-fluent.toml",
-            "crisp-daylight.toml",
             "catppuccin-latte.toml",
             "catppuccin-frappe.toml",
             "catppuccin-macchiato.toml",

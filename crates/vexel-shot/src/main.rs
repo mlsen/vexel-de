@@ -53,7 +53,7 @@ enum SelDragMode {
     Move { off_x: i32, off_y: i32, w: i32, h: i32 },
     Resize { left: bool, right: bool, top: bool, bottom: bool },
 }
-const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
+const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 const PALETTE: [Color; 5] = [
     Color { r: 239, g: 68, b: 68, a: 255 },   // Red

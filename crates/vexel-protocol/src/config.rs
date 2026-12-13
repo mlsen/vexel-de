@@ -404,7 +404,7 @@ pub struct VexelConfig {
 impl Default for VexelConfig {
     fn default() -> Self {
         Self {
-            theme: "slate-carbon".to_string(),
+            theme: "catppuccin-frappe".to_string(),
             color_scheme: ColorSchemePreference::Auto,
             cursor_theme: None,
             locale: None,
@@ -1559,7 +1559,7 @@ mod tests {
     fn load_default_vexel_kdl() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/vexel.kdl");
         let cfg = VexelConfig::from_file(&path).expect("failed to parse config/vexel.kdl");
-        assert_eq!(cfg.theme, "slate-carbon");
+        assert_eq!(cfg.theme, "catppuccin-frappe");
         assert_eq!(cfg.ui_scale, Some(1.25));
         assert_eq!(cfg.input.keyboard.model, "pc105");
         assert_eq!(cfg.input.keyboard.layout, "us");
@@ -1584,7 +1584,7 @@ mod tests {
     #[test]
     fn kdl_serialization_roundtrips_cleanly() {
         let mut cfg = VexelConfig {
-            theme: "frosted-fluent".to_string(),
+            theme: "catppuccin-mocha".to_string(),
             ui_scale: Some(1.5),
             wallpaper: Some("/home/ml/Pictures/catppuccin.png".to_string()),
             pinned_apps: vec!["vexel-term".into(), "firefox".into()],
@@ -1637,7 +1637,7 @@ mod tests {
 
         let kdl = cfg.to_kdl_string();
         let parsed = VexelConfig::from_kdl_str(&kdl).expect("serialized KDL must re-parse");
-        assert_eq!(parsed.theme, "frosted-fluent");
+        assert_eq!(parsed.theme, "catppuccin-mocha");
         assert_eq!(parsed.color_scheme, ColorSchemePreference::Dark);
         assert_eq!(parsed.locale.as_deref(), Some("de"));
         assert_eq!(parsed.fonts.ui_font.as_deref(), Some("IBM Plex Sans"));

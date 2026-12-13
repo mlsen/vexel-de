@@ -3641,7 +3641,7 @@ mod tests {
         let event_loop: EventLoop<'static, VexelState> = EventLoop::try_new().unwrap();
         let mut display: Display<VexelState> = Display::new().unwrap();
         let themes_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes");
-        let theme = Theme::from_file(themes_dir.join("slate-carbon.toml")).unwrap();
+        let theme = Theme::from_file(themes_dir.join("catppuccin-frappe.toml")).unwrap();
         let config = VexelConfig::default();
 
         let mut state = VexelState::new(

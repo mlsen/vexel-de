@@ -298,7 +298,7 @@ mod tests {
         );
         assert_eq!(parse_brightnessctl_machine("invalid"), None);
 
-        let theme = Theme::from_toml_str(include_str!("../../../themes/slate-carbon.toml")).unwrap();
+        let theme = Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
         let mut canvas = Canvas::new(OSD_WIDTH * 2, OSD_HEIGHT * 2).unwrap();
         let mut text = TextEngine::new();
         render_osd(

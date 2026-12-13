@@ -49,7 +49,7 @@ use crate::store::{restore_to_clipboard, ClipContent, ClipEntry, ClipStore};
 const BTN_LEFT: u32 = 0x110;
 const POPUP_W: u32 = 538;
 const POPUP_H: u32 = 608;
-const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
+const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipHit {

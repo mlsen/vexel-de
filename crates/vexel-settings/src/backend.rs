@@ -13,13 +13,10 @@ use vexel_protocol::{
     IpcMethod, IpcRequest, IpcResponse, OutputInfo, SystemStats, Theme, VexelConfig,
 };
 
-const SLATE_CARBON_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
-const FROSTED_FLUENT_TOML: &str = include_str!("../../../themes/frosted-fluent.toml");
-const CRISP_DAYLIGHT_TOML: &str = include_str!("../../../themes/crisp-daylight.toml");
-const CATPPUCCIN_LATTE_TOML: &str = include_str!("../../../themes/catppuccin-latte.toml");
 const CATPPUCCIN_FRAPPE_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 const CATPPUCCIN_MACCHIATO_TOML: &str = include_str!("../../../themes/catppuccin-macchiato.toml");
 const CATPPUCCIN_MOCHA_TOML: &str = include_str!("../../../themes/catppuccin-mocha.toml");
+const CATPPUCCIN_LATTE_TOML: &str = include_str!("../../../themes/catppuccin-latte.toml");
 
 #[derive(Debug, Clone)]
 pub struct ThemeChoice {
@@ -31,30 +28,6 @@ pub struct ThemeChoice {
 
 pub fn bundled_theme_choices() -> Vec<ThemeChoice> {
     vec![
-        ThemeChoice {
-            id: "slate-carbon",
-            name: "Slate Carbon",
-            subtitle_key: "settings.themes.slate_carbon",
-            theme: Theme::from_toml_str(SLATE_CARBON_TOML).expect("valid slate-carbon theme"),
-        },
-        ThemeChoice {
-            id: "frosted-fluent",
-            name: "Frosted Fluent",
-            subtitle_key: "settings.themes.frosted_fluent",
-            theme: Theme::from_toml_str(FROSTED_FLUENT_TOML).expect("valid frosted-fluent theme"),
-        },
-        ThemeChoice {
-            id: "crisp-daylight",
-            name: "Crisp Daylight",
-            subtitle_key: "settings.themes.crisp_daylight",
-            theme: Theme::from_toml_str(CRISP_DAYLIGHT_TOML).expect("valid crisp-daylight theme"),
-        },
-        ThemeChoice {
-            id: "catppuccin-latte",
-            name: "Catppuccin Latte",
-            subtitle_key: "settings.themes.catppuccin_latte",
-            theme: Theme::from_toml_str(CATPPUCCIN_LATTE_TOML).expect("valid catppuccin-latte theme"),
-        },
         ThemeChoice {
             id: "catppuccin-frappe",
             name: "Catppuccin Frappé",
@@ -74,11 +47,17 @@ pub fn bundled_theme_choices() -> Vec<ThemeChoice> {
             subtitle_key: "settings.themes.catppuccin_mocha",
             theme: Theme::from_toml_str(CATPPUCCIN_MOCHA_TOML).expect("valid catppuccin-mocha theme"),
         },
+        ThemeChoice {
+            id: "catppuccin-latte",
+            name: "Catppuccin Latte",
+            subtitle_key: "settings.themes.catppuccin_latte",
+            theme: Theme::from_toml_str(CATPPUCCIN_LATTE_TOML).expect("valid catppuccin-latte theme"),
+        },
     ]
 }
 
 pub fn fallback_theme() -> Theme {
-    Theme::from_toml_str(SLATE_CARBON_TOML).expect("valid embedded theme")
+    Theme::from_toml_str(CATPPUCCIN_FRAPPE_TOML).expect("valid embedded theme")
 }
 
 pub fn user_config_path() -> PathBuf {
@@ -537,7 +516,7 @@ mod tests {
     #[test]
     fn loads_bundled_themes_and_host_info() {
         let themes = bundled_theme_choices();
-        assert_eq!(themes.len(), 7);
+        assert_eq!(themes.len(), 4);
         let host = read_host_info();
         assert!(host.cpu_cores >= 1);
         assert!(host.ram_total_gib > 0.0);

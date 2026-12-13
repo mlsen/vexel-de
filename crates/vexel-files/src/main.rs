@@ -3610,13 +3610,13 @@ fn load_initial_theme() -> Theme {
     if let Some(t) = fetch_theme_from_wm() {
         return t;
     }
-    Theme::from_file("themes/slate-carbon.toml").unwrap_or_else(|_| {
+    Theme::from_file("themes/catppuccin-frappe.toml").unwrap_or_else(|_| {
         if let Ok(dir) = std::env::var("VEXEL_THEMES_DIR") {
-            if let Ok(t) = Theme::from_file(format!("{dir}/slate-carbon.toml")) {
+            if let Ok(t) = Theme::from_file(format!("{dir}/catppuccin-frappe.toml")) {
                 return t;
             }
         }
-        toml::from_str(include_str!("../../../themes/slate-carbon.toml"))
+        toml::from_str(include_str!("../../../themes/catppuccin-frappe.toml"))
             .expect("embedded fallback theme")
     })
 }

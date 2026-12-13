@@ -610,7 +610,7 @@ mod tests {
 
         let theme = Theme::from_file(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../themes/slate-carbon.toml"),
+                .join("../../themes/catppuccin-frappe.toml"),
         )
         .unwrap();
         let mut canvas = Canvas::new(CAL_WIDTH * 2, CAL_HEIGHT * 2).unwrap();

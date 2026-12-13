@@ -47,7 +47,7 @@ use crate::backend::{
 use crate::ui::{ModalInfo, RenderView, StoreHit, StoreRenderer, StoreTab};
 
 const BTN_LEFT: u32 = 0x110;
-const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
+const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 #[derive(Debug, Clone)]
 enum PendingConfirm {

@@ -49,7 +49,7 @@ use wayland_client::{
 use crate::auth::{current_hostname, current_username, verify_password, AuthResult};
 
 const BTN_LEFT: u32 = 0x110;
-const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
+const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 enum LockSurfaceKind {
     SessionLock(SessionLockSurface),

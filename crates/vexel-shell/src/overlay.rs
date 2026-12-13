@@ -1292,8 +1292,8 @@ mod tests {
         let themes = [
             Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml"))
                 .expect("parse catppuccin-mocha theme"),
-            Theme::from_toml_str(include_str!("../../../themes/frosted-fluent.toml"))
-                .expect("parse frosted-fluent theme"),
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml"))
+                .expect("parse catppuccin-frappe theme"),
         ];
         let mut text = TextEngine::new();
         let mut icons = IconLoader::new();

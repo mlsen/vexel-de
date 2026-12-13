@@ -1264,7 +1264,7 @@ mod tests {
     use super::*;
 
     fn test_theme() -> Theme {
-        toml::from_str(include_str!("../../../themes/slate-carbon.toml")).expect("valid theme")
+        toml::from_str(include_str!("../../../themes/catppuccin-frappe.toml")).expect("valid theme")
     }
 
     fn test_image(w: u32, h: u32) -> DecodedImage {

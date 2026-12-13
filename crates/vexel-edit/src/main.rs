@@ -53,7 +53,7 @@ use crate::editor::{
 use crate::ui::{EditHit, EditRenderer, ProjectSearchOverlay};
 
 const BTN_LEFT: u32 = 0x110;
-const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/slate-carbon.toml");
+const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingClose {

@@ -59,15 +59,12 @@ in
 
     theme = lib.mkOption {
       type = lib.types.enum [
-        "slate-carbon"
-        "frosted-fluent"
-        "crisp-daylight"
-        "catppuccin-latte"
         "catppuccin-frappe"
         "catppuccin-macchiato"
         "catppuccin-mocha"
+        "catppuccin-latte"
       ];
-      default = "slate-carbon";
+      default = "catppuccin-frappe";
       description = "Active VEXEL DE theme.";
     };
 

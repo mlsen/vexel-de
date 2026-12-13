@@ -888,7 +888,7 @@ mod tests {
     fn settings_modal_renders_and_hit_tests_controls() {
         let mut canvas = Canvas::new(900, 700).expect("canvas");
         let mut text = TextEngine::new();
-        let theme = Theme::from_toml_str(include_str!("../../../themes/slate-carbon.toml"))
+        let theme = Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml"))
             .expect("theme");
         let mut modal = SettingsModalState::new();
         modal.open();
