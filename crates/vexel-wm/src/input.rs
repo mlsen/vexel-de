@@ -291,7 +291,10 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
         state.modifiers_alt = modifiers.alt;
 
         let raw_sym = handle.modified_sym().raw();
-        if key_state == KeyState::Pressed && raw_sym == keysyms::KEY_Terminate_Server {
+        if key_state == KeyState::Pressed
+            && raw_sym == keysyms::KEY_Terminate_Server
+            && !state.is_screen_locked()
+        {
             info!("Terminate_Server (Ctrl+Alt+Backspace) pressed — exiting compositor");
             state.request_exit();
             return FilterResult::Intercept(());
@@ -578,6 +581,12 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
 }
 
 fn update_pointer_hover(state: &mut VexelState, pos: Point<f64, Logical>, serial: smithay::utils::Serial) {
+    if state.is_screen_locked() {
+        state.wm_cursor_override = None;
+        state.snap_divider_hovered = None;
+        state.hovered_titlebar_btn = None;
+        return;
+    }
     if state
         .seat
         .get_pointer()
@@ -863,6 +872,30 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
     let serial = SERIAL_COUNTER.next_serial();
     let button = event.button_code();
     let button_state = event.state();
+
+    // While the screen is locked, NEVER hit-test or dispatch actions to hidden desktop windows/layers.
+    if state.is_screen_locked() {
+        state.pressed_titlebar_btn = None;
+        if button_state == ButtonState::Pressed {
+            let pos = pointer.current_location();
+            if let Some((surf, _)) = state.surface_under(pos) {
+                if let Some(kb) = state.seat.get_keyboard() {
+                    kb.set_focus(state, Some(surf), serial);
+                }
+            }
+        }
+        pointer.button(
+            state,
+            &ButtonEvent {
+                button,
+                state: button_state,
+                serial,
+                time: event.time_msec(),
+            },
+        );
+        pointer.frame(state);
+        return;
+    }
 
     // Trigger titlebar buttons (Close / Maximize / Minimize) on Release only if still over the same button!
     if button_state == ButtonState::Released && button == BTN_LEFT {

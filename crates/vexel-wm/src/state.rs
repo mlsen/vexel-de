@@ -1934,6 +1934,9 @@ impl VexelState {
     }
 
     pub fn focus_window_no_raise(&mut self, window: &Window, serial: Serial) {
+        if self.is_screen_locked() {
+            return;
+        }
         if let Some(key) = Self::window_key(window) {
             if let Some(meta) = self.window_meta.get_mut(&key) {
                 let wid = meta.id;
@@ -1951,6 +1954,9 @@ impl VexelState {
     }
 
     pub fn focus_window(&mut self, window: &Window, serial: Serial) {
+        if self.is_screen_locked() {
+            return;
+        }
         if let Some(key) = Self::window_key(window) {
             let mut target_desktop = None;
             if let Some(meta) = self.window_meta.get_mut(&key) {
@@ -2175,6 +2181,18 @@ impl VexelState {
             return;
         };
         let key = Self::surface_key(toplevel.wl_surface());
+        // Exit fullscreen cleanly before snapping so SSD and fullscreen state never desync.
+        if self.window_is_fullscreen(window) {
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                if let Some(prev_ssd) = meta.fullscreen_saved_ssd.take() {
+                    meta.ssd = prev_ssd;
+                }
+                meta.snap = None;
+            }
+            toplevel.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+            });
+        }
         let outer = self.snap_zone_outer_rect_for(output, zone);
         let has_ssd = self.window_has_ssd(window);
         let tb_h = if has_ssd {
@@ -2243,6 +2261,8 @@ impl VexelState {
                 meta.pending_location = None;
                 self.space.map_element(window.clone(), restore.loc, true);
             }
+            self.mark_dirty();
+            self.notify_shell("windows_changed");
             return;
         }
 
@@ -2262,6 +2282,8 @@ impl VexelState {
             meta.pending_location = None;
             self.space.map_element(window.clone(), target_loc, true);
         }
+        self.mark_dirty();
+        self.notify_shell("windows_changed");
     }
 
     pub fn unsnap_for_drag(
@@ -2274,6 +2296,16 @@ impl VexelState {
             return self.space.element_location(window).unwrap_or_default();
         };
         let key = Self::surface_key(toplevel.wl_surface());
+        if self.window_is_fullscreen(window) {
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                if let Some(prev_ssd) = meta.fullscreen_saved_ssd.take() {
+                    meta.ssd = prev_ssd;
+                }
+            }
+            toplevel.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+            });
+        }
         let tb_h = if self.window_has_ssd(window) {
             self.theme.geometry.titlebar_height.max(26) as i32
         } else {
@@ -2731,12 +2763,21 @@ impl VexelState {
     }
 
     pub fn load_theme(&mut self, name: &str) -> Result<String, String> {
-        let filename = if name.ends_with(".toml") {
-            name.to_string()
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || trimmed.contains('\0')
+        {
+            return Err(format!("invalid theme name: {name:?}"));
+        }
+        let filename = if trimmed.ends_with(".toml") {
+            trimmed.to_string()
         } else {
-            format!("{name}.toml")
+            format!("{trimmed}.toml")
         };
-        let path = self.themes_dir.join(filename);
+        let path = self.themes_dir.join(&filename);
         let mut theme = Theme::from_file(&path)
             .map_err(|e| format!("failed to load theme from {}: {e}", path.display()))?;
         self.config.apply_to_theme(&mut theme);
@@ -3127,7 +3168,7 @@ impl VexelState {
                     sticky: meta.map(|m| m.sticky).unwrap_or(false),
                     snap: meta.and_then(|m| m.snap),
                     x: loc.x,
-                    y: (loc.y - tb_h).max(0),
+                    y: loc.y - tb_h,
                     width: geo.size.w.max(0),
                     height: (geo.size.h + tb_h).max(0),
                 })
@@ -3464,17 +3505,26 @@ impl VexelState {
                     );
                     IpcResponse::ok(req.id, json!({ "ok": true }))
                 } else if let Some(path) = png_path {
-                    match std::fs::read(&path) {
-                        Ok(bytes) => {
-                            set_data_device_selection(
-                                &self.display_handle,
-                                &self.seat,
-                                vec!["image/png".to_string()],
-                                ServerClipboardData { bytes },
-                            );
-                            IpcResponse::ok(req.id, json!({ "ok": true }))
-                        }
-                        Err(e) => IpcResponse::err(req.id, -32000, format!("read png failed: {e}")),
+                    const MAX_CLIPBOARD_PNG_BYTES: u64 = 16 * 1024 * 1024;
+                    match std::fs::metadata(&path) {
+                        Ok(meta) if meta.len() > MAX_CLIPBOARD_PNG_BYTES => IpcResponse::err(
+                            req.id,
+                            -32602,
+                            "png_path exceeds 16 MiB clipboard limit",
+                        ),
+                        Ok(_) => match std::fs::read(&path) {
+                            Ok(bytes) => {
+                                set_data_device_selection(
+                                    &self.display_handle,
+                                    &self.seat,
+                                    vec!["image/png".to_string()],
+                                    ServerClipboardData { bytes },
+                                );
+                                IpcResponse::ok(req.id, json!({ "ok": true }))
+                            }
+                            Err(e) => IpcResponse::err(req.id, -32000, format!("read png failed: {e}")),
+                        },
+                        Err(e) => IpcResponse::err(req.id, -32000, format!("stat png failed: {e}")),
                     }
                 } else {
                     IpcResponse::err(req.id, -32602, "missing text or png_path")
@@ -3810,7 +3860,7 @@ pub fn read_self_pss_kib() -> u64 {
 
 pub fn parse_hex_rgba(hex: &str) -> Option<[f32; 4]> {
     let h = hex.strip_prefix('#').unwrap_or(hex);
-    if h.len() != 6 {
+    if h.len() != 6 || !h.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;

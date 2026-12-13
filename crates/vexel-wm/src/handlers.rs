@@ -131,6 +131,8 @@ impl CompositorHandler for VexelState {
                             layer.cached_state().keyboard_interactivity,
                             KeyboardInteractivity::Exclusive
                         )
+                        && (!self.is_screen_locked()
+                            || (self.session_lock.is_none() && layer.namespace() == "vexel-lock"))
                     {
                         focus_exclusive_layer = Some(surface.clone());
                     }
@@ -242,12 +244,21 @@ impl SelectionHandler for VexelState {
             return;
         };
 
-        // Open OS pipe to receive clipboard payload without spawning any helper windows!
+        // Open OS pipe with O_CLOEXEC so concurrently spawned children never inherit the write end.
         let mut fds = [0i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             return;
         }
         use std::os::fd::{FromRawFd, OwnedFd};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ACTIVE_CLIP_INGESTS: AtomicUsize = AtomicUsize::new(0);
+        if ACTIVE_CLIP_INGESTS.load(Ordering::Acquire) >= 4 {
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return;
+        }
         let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
@@ -261,9 +272,17 @@ impl SelectionHandler for VexelState {
             .filter(|p| p.exists())
             .unwrap_or_else(|| std::path::PathBuf::from("vexel-clip"));
 
-        let _ = std::thread::Builder::new()
+        ACTIVE_CLIP_INGESTS.fetch_add(1, Ordering::AcqRel);
+        if std::thread::Builder::new()
             .name("vexel-clip-ingest".into())
             .spawn(move || {
+                struct IngestGuard;
+                impl Drop for IngestGuard {
+                    fn drop(&mut self) {
+                        ACTIVE_CLIP_INGESTS.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = IngestGuard;
                 use std::io::{ErrorKind, Read, Write};
                 use std::os::fd::AsRawFd;
                 let mut reader = std::fs::File::from(read_fd);
@@ -319,7 +338,11 @@ impl SelectionHandler for VexelState {
                         let _ = child.wait();
                     }
                 }
-            });
+            })
+            .is_err()
+        {
+            ACTIVE_CLIP_INGESTS.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn send_selection(
@@ -464,7 +487,10 @@ impl WlrLayerShellHandler for VexelState {
 
         info!(namespace = %namespace, layer = ?layer, "mapped wlr-layer-shell surface");
 
-        if wants_kb_exclusive {
+        if wants_kb_exclusive
+            && (!self.is_screen_locked()
+                || (self.session_lock.is_none() && namespace == "vexel-lock"))
+        {
             if let Some(kb) = self.seat.get_keyboard() {
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
                 kb.set_focus(self, Some(wl_surface), serial);
@@ -494,7 +520,7 @@ impl WlrLayerShellHandler for VexelState {
             .and_then(|kb| kb.current_focus())
             .map(|f| f == destroyed_wl)
             .unwrap_or(false);
-        if had_focus {
+        if had_focus && !self.is_screen_locked() {
             let top = self
                 .window_mru
                 .iter()
@@ -779,6 +805,16 @@ impl XdgShellHandler for VexelState {
         let key = Self::surface_key(surface.wl_surface());
         if let Some(meta) = self.window_meta.remove(&key) {
             self.window_mru.retain(|&id| id != meta.id);
+            self.alt_tab_thumbs.remove(&meta.id);
+            if let Some(ref mut at) = self.alt_tab {
+                at.entries.retain(|e| e.id != meta.id);
+                if at.entries.is_empty() {
+                    self.alt_tab = None;
+                    self.alt_tab_cache = None;
+                } else if at.selected >= at.entries.len() {
+                    at.selected = at.entries.len() - 1;
+                }
+            }
         }
         self.title_cache.remove(&key);
         self.chrome_cache.remove(&key);
@@ -797,20 +833,24 @@ impl XdgShellHandler for VexelState {
         if let Some(window) = window {
             self.space.unmap_elem(&window);
         }
-        let top = self
-            .space
-            .elements()
-            .rev()
-            .find(|w| self.window_is_visible(w))
-            .cloned();
-        if let Some(top) = top {
-            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            self.focus_window(&top, serial);
-        } else {
-            if let Some(kb) = self.seat.get_keyboard() {
+        if !self.is_screen_locked() {
+            let top = self
+                .space
+                .elements()
+                .rev()
+                .find(|w| self.window_is_visible(w))
+                .cloned();
+            if let Some(top) = top {
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                kb.set_focus(self, None, serial);
+                self.focus_window(&top, serial);
+            } else {
+                if let Some(kb) = self.seat.get_keyboard() {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    kb.set_focus(self, None, serial);
+                }
+                self.notify_shell("windows_changed");
             }
+        } else {
             self.notify_shell("windows_changed");
         }
     }
@@ -893,8 +933,28 @@ impl SessionLockHandler for VexelState {
         self.alt_tab = None;
         self.alt_tab_cache = None;
         self.snap_preview = None;
+        self.pressed_titlebar_btn = None;
+        self.hovered_titlebar_btn = None;
+        self.snap_divider_hovered = None;
+        self.wm_cursor_override = None;
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.unset_grab(self, serial, time);
+            let loc = pointer.current_location();
+            pointer.motion(
+                self,
+                None,
+                &smithay::input::pointer::MotionEvent {
+                    location: loc,
+                    serial,
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
         if let Some(kb) = self.seat.get_keyboard() {
+            kb.unset_grab(self);
             kb.set_focus(self, None, serial);
         }
         confirmation.lock();

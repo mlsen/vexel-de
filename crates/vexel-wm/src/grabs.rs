@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use smithay::{
+    backend::input::ButtonState,
     desktop::Window,
     input::pointer::{
         AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent,
@@ -19,7 +20,6 @@ use smithay::{
 use crate::decorations::ResizeEdges;
 use crate::state::VexelState;
 
-const BTN_LEFT: u32 = 0x110;
 const MIN_WIN_W: i32 = 280;
 const MIN_WIN_H: i32 = 160;
 
@@ -102,7 +102,7 @@ impl PointerGrab<VexelState> for MoveSurfaceGrab {
     ) {
         handle.button(data, event);
 
-        if !handle.current_pressed().contains(&BTN_LEFT) {
+        if event.button == self.start_data.button && event.state == ButtonState::Released {
             let loc = handle.current_location();
             let did_drag = self.drag_started;
             data.snap_preview = None;
@@ -243,11 +243,13 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
                     let mut cached =
                         states.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
                     let cur = cached.current();
-                    let min_w = if cur.min_size.w > 0 { cur.min_size.w } else { MIN_WIN_W };
-                    let min_h = if cur.min_size.h > 0 { cur.min_size.h } else { MIN_WIN_H };
-                    let max_w = if cur.max_size.w > 0 { cur.max_size.w } else { i32::MAX };
-                    let max_h = if cur.max_size.h > 0 { cur.max_size.h } else { i32::MAX };
-                    (min_w.max(120), min_h.max(80), max_w, max_h)
+                    let raw_min_w = if cur.min_size.w > 0 { cur.min_size.w } else { MIN_WIN_W };
+                    let raw_min_h = if cur.min_size.h > 0 { cur.min_size.h } else { MIN_WIN_H };
+                    let max_w = if cur.max_size.w > 0 { cur.max_size.w.max(120) } else { i32::MAX };
+                    let max_h = if cur.max_size.h > 0 { cur.max_size.h.max(80) } else { i32::MAX };
+                    let min_w = raw_min_w.max(120).min(max_w);
+                    let min_h = raw_min_h.max(80).min(max_h);
+                    (min_w, min_h, max_w, max_h)
                 })
             })
             .unwrap_or((MIN_WIN_W, MIN_WIN_H, i32::MAX, i32::MAX));
@@ -327,7 +329,7 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
         event: &ButtonEvent,
     ) {
         handle.button(data, event);
-        if !handle.current_pressed().contains(&self.button) {
+        if event.button == self.button && event.state == ButtonState::Released {
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }
@@ -484,7 +486,7 @@ impl PointerGrab<VexelState> for SnapDividerGrab {
         event: &ButtonEvent,
     ) {
         handle.button(data, event);
-        if !handle.current_pressed().contains(&BTN_LEFT) {
+        if event.button == self.start_data.button && event.state == ButtonState::Released {
             if let Some(out) = data.output_by_name(&self.output_name) {
                 let area = data.usable_work_area_for(Some(&out));
                 if area.size.w > 0 {

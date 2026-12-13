@@ -1,7 +1,10 @@
 use std::cell::RefCell;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::{Duration, Instant};
 
 use smithay::reexports::calloop::{
     generic::Generic, Interest, LoopHandle, Mode, PostAction,
@@ -13,6 +16,27 @@ use vexel_protocol::{IpcRequest, IpcResponse};
 use crate::state::VexelState;
 
 const MAX_IPC_REQUEST_BYTES: usize = 64 * 1024;
+const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
+
+fn peer_uid_matches(stream: &UnixStream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && cred.uid == unsafe { libc::geteuid() }
+}
 
 pub fn register_ipc_server(loop_handle: &LoopHandle<'static, VexelState>) -> Result<(), String> {
     let socket_path = default_socket_path();
@@ -22,6 +46,7 @@ pub fn register_ipc_server(loop_handle: &LoopHandle<'static, VexelState>) -> Res
 
     let listener = UnixListener::bind(&socket_path)
         .map_err(|e| format!("failed to bind IPC socket {}: {e}", socket_path.display()))?;
+    let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed to set IPC socket nonblocking: {e}"))?;
@@ -64,11 +89,27 @@ fn dispatch_ipc_lines(stream: &mut UnixStream, buf: &mut Vec<u8>, state: &mut Ve
         if let Ok(encoded) = serde_json::to_string(&response) {
             let payload = format!("{encoded}\n");
             let mut written = 0usize;
+            let write_deadline = Instant::now() + IPC_WRITE_TIMEOUT;
             while written < payload.len() {
                 match stream.write(&payload.as_bytes()[written..]) {
                     Ok(0) => return true,
                     Ok(n) => written += n,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        let rem = write_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return true;
+                        }
+                        let mut pfd = libc::pollfd {
+                            fd: stream.as_raw_fd(),
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().max(1) as i32) };
+                        if rc <= 0 {
+                            return true;
+                        }
+                    }
                     Err(_) => return true,
                 }
             }
@@ -83,6 +124,10 @@ fn handle_ipc_accept(
     state: &mut VexelState,
     loop_handle: &LoopHandle<'static, VexelState>,
 ) {
+    if !peer_uid_matches(&stream) {
+        warn!("rejected IPC connection from mismatched peer UID");
+        return;
+    }
     if stream.set_nonblocking(true).is_err() {
         return;
     }
@@ -118,8 +163,12 @@ fn handle_ipc_accept(
 
     // Slow-client path: register a non-blocking calloop source so a stalled client NEVER blocks a 144Hz frame!
     let pending = RefCell::new(buf);
+    let accepted_at = Instant::now();
     let source = Generic::new(stream, Interest::READ, Mode::Level);
     if let Err(err) = loop_handle.insert_source(source, move |_, stream_ref, state| {
+        if accepted_at.elapsed() >= IPC_CLIENT_TIMEOUT {
+            return Ok(PostAction::Remove);
+        }
         let mut buf = pending.borrow_mut();
         let mut tmp = [0u8; 4096];
         let mut eof = false;

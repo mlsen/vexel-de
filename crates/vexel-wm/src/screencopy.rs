@@ -219,8 +219,16 @@ pub(crate) fn copy_rgba_to_bgra(
     dst_stride: usize,
     flip_y: bool,
 ) -> bool {
-    let src_stride = w * 4;
-    if dst_stride < src_stride || src_rgba.len() < src_stride * h || dst_bgra.len() < dst_stride * h {
+    let Some(src_stride) = w.checked_mul(4) else {
+        return false;
+    };
+    let Some(src_need) = src_stride.checked_mul(h) else {
+        return false;
+    };
+    let Some(dst_need) = dst_stride.checked_mul(h) else {
+        return false;
+    };
+    if dst_stride < src_stride || src_rgba.len() < src_need || dst_bgra.len() < dst_need {
         return false;
     }
     for y in 0..h {
@@ -266,7 +274,12 @@ pub fn fulfill_screencopies_from_framebuffer(
         let ry = req.region_phys.loc.y.clamp(0, fb_size.h.saturating_sub(1).max(0));
         let rw = req.region_phys.size.w.min((fb_size.w - rx).max(1)).max(1);
         let rh = req.region_phys.size.h.min((fb_size.h - ry).max(1)).max(1);
-        let copy_rect = Rectangle::new((rx, ry).into(), (rw, rh).into());
+        let read_y = if flip_y {
+            (fb_size.h - ry - rh).max(0)
+        } else {
+            ry
+        };
+        let copy_rect = Rectangle::new((rx, read_y).into(), (rw, rh).into());
 
         // Copy as Abgr8888 (RGBA8) and swizzle cleanly into client's Argb8888 (BGRA8) wl_shm buffer
         let Ok(mapping) = renderer.copy_framebuffer(framebuffer, copy_rect, Fourcc::Abgr8888) else {
@@ -281,14 +294,27 @@ pub fn fulfill_screencopies_from_framebuffer(
         };
 
         let write_ok = with_buffer_contents_mut(&req.buffer, |ptr, len, spec| {
-            let w = rw as usize;
-            let h = rh as usize;
-            let dst_stride = spec.stride as usize;
-            if spec.width < rw || spec.height < rh {
+            if !matches!(spec.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888) {
                 return false;
             }
-            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            copy_rgba_to_bgra(pixels, dst, w, h, dst_stride, flip_y)
+            if spec.offset < 0 || spec.stride < 0 || spec.width < rw || spec.height < rh {
+                return false;
+            }
+            let w = rw as usize;
+            let h = rh as usize;
+            let offset = spec.offset as usize;
+            let dst_stride = spec.stride as usize;
+            let Some(need) = dst_stride.checked_mul(h) else {
+                return false;
+            };
+            let Some(end) = offset.checked_add(need) else {
+                return false;
+            };
+            if end > len {
+                return false;
+            }
+            let pool = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+            copy_rgba_to_bgra(pixels, &mut pool[offset..end], w, h, dst_stride, flip_y)
         })
         .unwrap_or(false);
 
