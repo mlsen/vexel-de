@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use vexel_protocol::ipc::default_socket_path;
+use vexel_protocol::sys::audio::{self, AudioSnapshot};
 use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
 use vexel_protocol::sys::network::{self, NetworkSnapshot};
 use vexel_protocol::{
@@ -768,6 +769,90 @@ impl BluetoothWorker {
     }
     pub fn poll_event(&self) -> Option<BtEvent> {
         self.rx.try_recv().ok()
+    }
+}
+
+enum AudioCmd {
+    Refresh,
+    SelectSink(String),
+    SelectSource(String),
+    SetMicVol(u8),
+    ToggleMicMute,
+    SetStreamVol(u32, u8),
+    SetStreamMute(u32, bool),
+}
+
+pub struct AudioWorker {
+    tx: Sender<AudioCmd>,
+    rx: Receiver<AudioSnapshot>,
+}
+
+impl AudioWorker {
+    pub fn spawn() -> Self {
+        let (tx, cmd_rx) = mpsc::channel::<AudioCmd>();
+        let (st_tx, rx) = mpsc::channel::<AudioSnapshot>();
+
+        let _ = thread::Builder::new()
+            .name("vexel-settings-audio".into())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        AudioCmd::Refresh => {}
+                        AudioCmd::SelectSink(name) => {
+                            let _ = audio::set_default_sink(&name);
+                        }
+                        AudioCmd::SelectSource(name) => {
+                            let _ = audio::set_default_source(&name);
+                        }
+                        AudioCmd::SetMicVol(pct) => {
+                            let _ = audio::set_source_volume("@DEFAULT_SOURCE@", pct);
+                        }
+                        AudioCmd::ToggleMicMute => {
+                            let snap = audio::query_audio_snapshot();
+                            let muted = snap.default_source().map(|s| s.muted).unwrap_or(false);
+                            let _ = audio::set_source_mute("@DEFAULT_SOURCE@", !muted);
+                        }
+                        AudioCmd::SetStreamVol(idx, pct) => {
+                            let _ = audio::set_stream_volume(idx, pct);
+                        }
+                        AudioCmd::SetStreamMute(idx, mute) => {
+                            let _ = audio::set_stream_mute(idx, mute);
+                        }
+                    }
+                    let _ = st_tx.send(audio::query_audio_snapshot());
+                }
+            });
+
+        Self { tx, rx }
+    }
+
+    pub fn refresh(&self) {
+        let _ = self.tx.send(AudioCmd::Refresh);
+    }
+    pub fn select_sink(&self, name: String) {
+        let _ = self.tx.send(AudioCmd::SelectSink(name));
+    }
+    pub fn select_source(&self, name: String) {
+        let _ = self.tx.send(AudioCmd::SelectSource(name));
+    }
+    pub fn set_mic_vol(&self, pct: u8) {
+        let _ = self.tx.send(AudioCmd::SetMicVol(pct.min(100)));
+    }
+    pub fn toggle_mic_mute(&self) {
+        let _ = self.tx.send(AudioCmd::ToggleMicMute);
+    }
+    pub fn set_stream_vol(&self, idx: u32, pct: u8) {
+        let _ = self.tx.send(AudioCmd::SetStreamVol(idx, pct.min(100)));
+    }
+    pub fn set_stream_mute(&self, idx: u32, mute: bool) {
+        let _ = self.tx.send(AudioCmd::SetStreamMute(idx, mute));
+    }
+    pub fn poll_snapshot(&self) -> Option<AudioSnapshot> {
+        let mut latest = None;
+        while let Ok(s) = self.rx.try_recv() {
+            latest = Some(s);
+        }
+        latest
     }
 }
 

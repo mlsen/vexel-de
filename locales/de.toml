@@ -153,6 +153,13 @@ bt_disabled_hint = "Bluetooth ist ausgeschaltet."
 bt_scanning = "Suche nach Bluetooth-Geräten…"
 bt_no_devices = "Keine Bluetooth-Geräte gefunden."
 bt_pair = "Koppeln"
+open_audio_settings = "Audio-Einstellungen öffnen"
+audio_devices = "Audio-Geräte"
+audio_outputs = "Ausgabegerät"
+audio_inputs = "Mikrofon / Eingabe"
+audio_none = "Keine Geräte gefunden."
+audio_mic_on = "Mikro: An"
+audio_mic_muted = "Mikro: Stumm"
 
 [shell.overlay]
 launcher_placeholder = "Apps, : Emoji, = Rechner, > Commands, @ Fenster..."
@@ -438,6 +445,15 @@ nearby_hdr = "Geräte in der Nähe ({count})"
 no_nearby = "Keine neuen Geräte gefunden — klicke auf Scannen."
 trust = "Vertrauen"
 pair = "Koppeln"
+
+[settings.audio]
+title = "Audio & Mixer"
+outputs_hdr = "Ausgabegeräte (Lautsprecher / Kopfhörer)"
+inputs_hdr = "Mikrofon / Eingabegeräte ({pct}%)"
+apps_hdr = "Anwendungen ({count})"
+no_devices = "Keine Audio-Geräte gefunden (PipeWire / pactl prüfen)."
+no_streams = "Aktuell gibt keine Anwendung Audio wieder."
+active = "Aktiv"
 
 [settings.audionet]
 title = "Audio & Netzwerk"

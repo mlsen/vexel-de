@@ -153,6 +153,13 @@ bt_disabled_hint = "Bluetooth is turned off."
 bt_scanning = "Scanning for Bluetooth devices…"
 bt_no_devices = "No Bluetooth devices found."
 bt_pair = "Pair"
+open_audio_settings = "Open Audio Settings"
+audio_devices = "Audio Devices"
+audio_outputs = "Output Device"
+audio_inputs = "Microphone / Input"
+audio_none = "No devices found."
+audio_mic_on = "Mic: On"
+audio_mic_muted = "Mic: Muted"
 
 [shell.overlay]
 launcher_placeholder = "Apps, : Emoji, = Calc, > Commands, @ Windows..."
@@ -438,6 +445,15 @@ nearby_hdr = "Nearby Devices ({count})"
 no_nearby = "No nearby devices found — click Scan."
 trust = "Trust"
 pair = "Pair"
+
+[settings.audio]
+title = "Audio & Mixer"
+outputs_hdr = "Output Devices (Speakers / Headphones)"
+inputs_hdr = "Microphone / Input Devices ({pct}%)"
+apps_hdr = "Applications ({count})"
+no_devices = "No audio devices found (check PipeWire / pactl)."
+no_streams = "No applications are currently playing audio."
+active = "Active"
 
 [settings.audionet]
 title = "Audio & Network"

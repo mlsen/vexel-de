@@ -1,4 +1,5 @@
 mod backend;
+mod pages_audio;
 mod pages_bt;
 mod pages_net;
 mod ui;
@@ -51,9 +52,10 @@ use crate::backend::{
     bind_settings_socket, bundled_theme_choices, fallback_theme, ipc_get_stats, ipc_get_theme,
     ipc_list_outputs, ipc_reload, ipc_set_locale, ipc_set_output_scale, ipc_set_scale,
     ipc_set_theme, ipc_spawn, load_active_config, read_host_info, settings_socket_path,
-    try_forward_to_running_instance, AudioNetStatus, BluetoothWorker, BtEvent, HostInfo, NetEvent,
-    NetworkWorker, SysControlWorker, ThemeChoice,
+    try_forward_to_running_instance, AudioNetStatus, AudioWorker, BluetoothWorker, BtEvent,
+    HostInfo, NetEvent, NetworkWorker, SysControlWorker, ThemeChoice,
 };
+use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_net::{NetPageState, NetTextField};
 use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState, SIDEBAR_W};
@@ -118,6 +120,8 @@ struct SettingsApp {
     net_worker: NetworkWorker,
     bt_state: BtPageState,
     bt_worker: BluetoothWorker,
+    audio_state: AudioPageState,
+    audio_worker: AudioWorker,
 
     // Discovered installed fonts & pagination (loaded lazily on Fonts/Terminal pages)
     fonts_loaded: bool,
@@ -259,6 +263,8 @@ impl SettingsApp {
             self.refresh_wm_state();
         } else if p == SettingsPage::Audio {
             self.sys_worker.refresh();
+            self.audio_state.loading = true;
+            self.audio_worker.refresh();
         } else if p == SettingsPage::Network {
             self.net_state.loading = true;
             self.net_worker.refresh(false);
@@ -608,14 +614,77 @@ impl SettingsApp {
                 self.dragging_volume = true;
                 if let Some(pct) = self.renderer.volume_from_px(px) {
                     self.audio_net.volume_pct = pct;
+                    self.audio_net.muted = false;
+                    if let Some(s) = self.audio_state.snapshot.sinks.iter_mut().find(|s| s.is_default) {
+                        s.volume_pct = pct;
+                        s.muted = false;
+                    }
                     self.sys_worker.set_volume(pct);
                     self.dirty = true;
                 }
             }
             SettingsHit::ToggleMute => {
                 self.audio_net.muted = !self.audio_net.muted;
+                if let Some(s) = self.audio_state.snapshot.sinks.iter_mut().find(|s| s.is_default) {
+                    s.muted = self.audio_net.muted;
+                }
                 self.sys_worker.toggle_mute();
+                self.audio_worker.refresh();
                 self.dirty = true;
+            }
+            SettingsHit::AudioRefresh => {
+                self.sys_worker.refresh();
+                self.audio_state.loading = true;
+                self.audio_worker.refresh();
+                self.dirty = true;
+            }
+            SettingsHit::AudioSelectSink(name) => {
+                self.audio_state.loading = true;
+                self.audio_worker.select_sink(name);
+                self.dirty = true;
+            }
+            SettingsHit::AudioSelectSource(name) => {
+                self.audio_state.loading = true;
+                self.audio_worker.select_source(name);
+                self.dirty = true;
+            }
+            SettingsHit::AudioStepMic(delta) => {
+                let cur = self
+                    .audio_state
+                    .snapshot
+                    .default_source()
+                    .map(|d| d.volume_pct as i32)
+                    .unwrap_or(100);
+                let next = (cur + delta).clamp(0, 100) as u8;
+                if let Some(s) = self.audio_state.snapshot.sources.iter_mut().find(|s| s.is_default) {
+                    s.volume_pct = next;
+                    s.muted = false;
+                }
+                self.audio_worker.set_mic_vol(next);
+                self.dirty = true;
+            }
+            SettingsHit::AudioToggleMicMute => {
+                if let Some(s) = self.audio_state.snapshot.sources.iter_mut().find(|s| s.is_default) {
+                    s.muted = !s.muted;
+                }
+                self.audio_worker.toggle_mic_mute();
+                self.dirty = true;
+            }
+            SettingsHit::AudioStepStream(idx, delta) => {
+                if let Some(st) = self.audio_state.snapshot.streams.iter_mut().find(|s| s.index == idx) {
+                    let next = (st.volume_pct as i32 + delta).clamp(0, 100) as u8;
+                    st.volume_pct = next;
+                    st.muted = false;
+                    self.audio_worker.set_stream_vol(idx, next);
+                    self.dirty = true;
+                }
+            }
+            SettingsHit::AudioMuteStream(idx, mute) => {
+                if let Some(st) = self.audio_state.snapshot.streams.iter_mut().find(|s| s.index == idx) {
+                    st.muted = mute;
+                    self.audio_worker.set_stream_mute(idx, mute);
+                    self.dirty = true;
+                }
             }
             SettingsHit::ToggleWifi => {
                 let next = !self.net_state.snapshot.wifi_enabled;
@@ -1084,6 +1153,7 @@ impl SettingsApp {
             audio_net: &self.audio_net,
             net: &self.net_state,
             bt: &self.bt_state,
+            audio: &self.audio_state,
             ui_fonts: &self.ui_fonts,
             mono_fonts: &self.mono_fonts,
             ui_font_page: self.ui_font_page,
@@ -1663,6 +1733,11 @@ impl PointerHandler for SettingsApp {
                         if let Some(pct) = self.renderer.volume_from_px(px) {
                             if pct != self.audio_net.volume_pct {
                                 self.audio_net.volume_pct = pct;
+                                self.audio_net.muted = false;
+                                if let Some(s) = self.audio_state.snapshot.sinks.iter_mut().find(|s| s.is_default) {
+                                    s.volume_pct = pct;
+                                    s.muted = false;
+                                }
                                 self.sys_worker.set_volume(pct);
                                 self.dirty = true;
                             }
@@ -1961,6 +2036,8 @@ fn main() {
         net_worker: NetworkWorker::spawn(),
         bt_state: BtPageState::default(),
         bt_worker: BluetoothWorker::spawn(),
+        audio_state: AudioPageState::default(),
+        audio_worker: AudioWorker::spawn(),
 
         fonts_loaded: needs_fonts_now,
         ui_fonts,
@@ -2010,6 +2087,9 @@ fn main() {
     } else if app.page == SettingsPage::Bluetooth {
         app.bt_state.loading = true;
         app.bt_worker.refresh();
+    } else if app.page == SettingsPage::Audio {
+        app.audio_state.loading = true;
+        app.audio_worker.refresh();
     }
 
     info!("vexel-settings started (page={:?})", app.page);
@@ -2135,6 +2215,15 @@ fn main() {
                     app.set_status(err);
                 }
             }
+        }
+        if let Some(snap) = app.audio_worker.poll_snapshot() {
+            if let Some(sink) = snap.default_sink() {
+                app.audio_net.volume_pct = sink.volume_pct;
+                app.audio_net.muted = sink.muted;
+            }
+            app.audio_state.snapshot = snap;
+            app.audio_state.loading = false;
+            app.dirty = true;
         }
 
         if app.last_poll.elapsed() >= Duration::from_millis(5000) {

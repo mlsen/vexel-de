@@ -1082,6 +1082,13 @@ impl ShellApp {
                 qs.dirty = true;
             }
         }
+        if let Some(snap) = self.sys_worker.poll_audio_snapshot() {
+            if let Some(qs) = &mut self.quick_settings {
+                qs.state.audio_snapshot = snap;
+                qs.state.audio_loading = false;
+                qs.dirty = true;
+            }
+        }
         if let Some(items) = self.tray_worker.poll_latest() {
             if items != self.tray_items {
                 self.tray_items = items.clone();
@@ -3039,6 +3046,9 @@ impl PointerHandler for ShellApp {
                                         qs.state.bt_loading = true;
                                         qs.state.bt_status_msg = None;
                                         self.sys_worker.refresh_bluetooth(false);
+                                    } else if view == QuickSettingsView::Audio {
+                                        qs.state.audio_loading = true;
+                                        self.sys_worker.refresh_audio_devices();
                                     }
                                     qs.dirty = true;
                                 }
@@ -3249,6 +3259,31 @@ impl PointerHandler for ShellApp {
                                     }
                                 }
                             }
+                            Some(QuickSettingsHit::AudioRefresh) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.audio_loading = true;
+                                    qs.dirty = true;
+                                }
+                                self.sys_worker.refresh_audio_devices();
+                            }
+                            Some(QuickSettingsHit::AudioSelectSink(name)) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.audio_loading = true;
+                                    qs.dirty = true;
+                                }
+                                self.sys_worker.set_default_sink(name);
+                            }
+                            Some(QuickSettingsHit::AudioSelectSource(name)) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.audio_loading = true;
+                                    qs.dirty = true;
+                                }
+                                self.sys_worker.set_default_source(name);
+                            }
+                            Some(QuickSettingsHit::AudioToggleMicMute) => {
+                                self.sys_worker.toggle_mic_mute();
+                                self.sys_worker.refresh_audio_devices();
+                            }
                             Some(QuickSettingsHit::MediaPrev) => {
                                 self.sys_worker.media_control("previous");
                             }
@@ -3369,6 +3404,7 @@ impl PointerHandler for ShellApp {
                                             let total = qs.state.bt_snapshot.devices.len();
                                             qs.state.scroll_sublist(delta, total, 6);
                                         }
+                                        QuickSettingsView::Audio => {}
                                     }
                                     qs.dirty = true;
                                 }

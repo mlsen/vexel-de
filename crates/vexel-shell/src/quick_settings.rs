@@ -1,3 +1,4 @@
+use vexel_protocol::sys::audio::AudioSnapshot;
 use vexel_protocol::sys::bluetooth::BluetoothSnapshot;
 use vexel_protocol::sys::network::NetworkSnapshot;
 use vexel_protocol::{Appearance, Theme};
@@ -15,6 +16,7 @@ pub enum QuickSettingsView {
     Main,
     Network,
     Bluetooth,
+    Audio,
 }
 
 pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
@@ -63,6 +65,11 @@ pub enum QuickSettingsHit {
     // Bluetooth sub-view
     BtRescan,
     BtDeviceAction(usize),
+    // Audio sub-view
+    AudioRefresh,
+    AudioSelectSink(String),
+    AudioSelectSource(String),
+    AudioToggleMicMute,
 }
 
 pub struct QuickSettingsState {
@@ -88,6 +95,9 @@ pub struct QuickSettingsState {
     pub bt_snapshot: BluetoothSnapshot,
     pub bt_loading: bool,
     pub bt_status_msg: Option<(bool, String)>,
+    // Audio sub-view state
+    pub audio_snapshot: AudioSnapshot,
+    pub audio_loading: bool,
 }
 
 impl QuickSettingsState {
@@ -113,6 +123,8 @@ impl QuickSettingsState {
             bt_snapshot: BluetoothSnapshot::default(),
             bt_loading: false,
             bt_status_msg: None,
+            audio_snapshot: AudioSnapshot::default(),
+            audio_loading: false,
         }
     }
 
@@ -243,6 +255,14 @@ impl QuickSettingsState {
             );
             return;
         }
+        if self.view == QuickSettingsView::Audio {
+            self.render_audio_subview(
+                canvas, text, theme, w, h, s, pad, tile_r, card, border, accent,
+                text_pri, text_sec, text_mut, hover_bg, &ui_font, &mono_font,
+                title_sz, body_sz, small_sz,
+            );
+            return;
+        }
 
         let mut y = pad;
 
@@ -369,7 +389,7 @@ impl QuickSettingsState {
         let tiles: [(QuickSettingsHit, Option<QuickSettingsHit>, String, String, bool); 4] = [
             (
                 QuickSettingsHit::ToggleMute,
-                None,
+                Some(QuickSettingsHit::OpenSubView(QuickSettingsView::Audio)),
                 vexel_i18n::t("shell.quick_settings.audio"),
                 audio_sub,
                 !sys.muted,
@@ -2548,6 +2568,200 @@ impl QuickSettingsState {
             20.0 * s,
         ) {
             sb.render(canvas, false, false, theme);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_audio_subview(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        theme: &Theme,
+        w: i32,
+        h: i32,
+        s: f32,
+        pad: i32,
+        tile_r: f32,
+        card: Color,
+        border: Color,
+        accent: Color,
+        text_pri: Color,
+        text_sec: Color,
+        text_mut: Color,
+        hover_bg: Color,
+        ui_font: &str,
+        mono_font: &str,
+        title_sz: f32,
+        body_sz: f32,
+        small_sz: f32,
+    ) {
+        let ok_col = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
+        let inner_w = w - pad * 2;
+        let mut y = pad;
+
+        let hdr_h = (26.0 * s).round() as i32;
+        let back_w = (28.0 * s).round() as i32;
+        let back_rect = HitRect { x: pad, y, w: back_w, h: hdr_h };
+        canvas.fill_rounded_rect(
+            back_rect.x as f32, back_rect.y as f32, back_rect.w as f32, back_rect.h as f32, tile_r,
+            if self.hovered == Some(QuickSettingsHit::BackToMain) { hover_bg } else { card },
+        );
+        text.draw_text(
+            canvas, "←", back_rect.x, back_rect.y, back_rect.w, back_rect.h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: title_sz, bold: true, color: text_pri, align: TextAlign::Center },
+        );
+        self.hit_zones.push((back_rect, QuickSettingsHit::BackToMain));
+
+        let close_w = (24.0 * s).round() as i32;
+        let close_rect = HitRect { x: w - pad - close_w, y, w: close_w, h: hdr_h };
+        if self.hovered == Some(QuickSettingsHit::Close) {
+            canvas.fill_rounded_rect(close_rect.x as f32, close_rect.y as f32, close_rect.w as f32, close_rect.h as f32, tile_r, hover_bg);
+        }
+        text.draw_text(
+            canvas, "×", close_rect.x, close_rect.y, close_rect.w, close_rect.h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: title_sz, bold: false, color: text_sec, align: TextAlign::Center },
+        );
+        self.hit_zones.push((close_rect, QuickSettingsHit::Close));
+
+        let ref_w = (28.0 * s).round() as i32;
+        let ref_rect = HitRect { x: close_rect.x - (6.0 * s).round() as i32 - ref_w, y, w: ref_w, h: hdr_h };
+        canvas.fill_rounded_rect(
+            ref_rect.x as f32, ref_rect.y as f32, ref_rect.w as f32, ref_rect.h as f32, tile_r,
+            if self.hovered == Some(QuickSettingsHit::AudioRefresh) { hover_bg } else { card },
+        );
+        text.draw_text(
+            canvas, if self.audio_loading { "…" } else { "↻" }, ref_rect.x, ref_rect.y, ref_rect.w, ref_rect.h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: body_sz, bold: true, color: if self.audio_loading { accent } else { text_pri }, align: TextAlign::Center },
+        );
+        self.hit_zones.push((ref_rect, QuickSettingsHit::AudioRefresh));
+
+        let title = vexel_i18n::t("shell.quick_settings.audio_devices");
+        let tx = back_rect.x + back_rect.w + (8.0 * s).round() as i32;
+        text.draw_text_ellipsized(
+            canvas, &title, tx, y, (ref_rect.x - tx - (6.0 * s).round() as i32).max(40), hdr_h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: title_sz, bold: true, color: text_pri, align: TextAlign::Left },
+        );
+        y += hdr_h + (10.0 * s).round() as i32;
+
+        let footer_lbl = vexel_i18n::t("shell.quick_settings.open_audio_settings");
+        let list_bottom = self.render_subview_footer_link(
+            canvas, text, w, h, s, pad, tile_r, card, border, accent, text_pri, text_sec, ui_font,
+            body_sz, &footer_lbl, "audio",
+        );
+
+        let lbl_h = (18.0 * s).round() as i32;
+        let row_h = (36.0 * s).round() as i32;
+        let row_gap = (5.0 * s).round() as i32;
+
+        // Output devices (Sinks)
+        let out_hdr = vexel_i18n::t("shell.quick_settings.audio_outputs");
+        text.draw_text(
+            canvas, &out_hdr, pad, y, inner_w, lbl_h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: small_sz, bold: true, color: text_sec, align: TextAlign::Left },
+        );
+        y += lbl_h + (5.0 * s).round() as i32;
+
+        if self.audio_snapshot.sinks.is_empty() {
+            let msg = vexel_i18n::t("shell.quick_settings.audio_none");
+            text.draw_text(
+                canvas, &msg, pad, y, inner_w, row_h,
+                TextStyle { font_family: Some(ui_font), monospace: false, size: body_sz, bold: false, color: text_mut, align: TextAlign::Left },
+            );
+            y += row_h + (8.0 * s).round() as i32;
+        } else {
+            for sink in self.audio_snapshot.sinks.iter().take(5) {
+                if y + row_h > list_bottom - (80.0 * s).round() as i32 {
+                    break;
+                }
+                let rect = HitRect { x: pad, y, w: inner_w, h: row_h };
+                let hit = QuickSettingsHit::AudioSelectSink(sink.name.clone());
+                let hov = self.hovered.as_ref() == Some(&hit);
+                canvas.fill_rounded_rect(
+                    rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r,
+                    if sink.is_default { accent.with_alpha(44) } else if hov { hover_bg } else { card },
+                );
+                canvas.stroke_rounded_rect(
+                    rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r, (1.0 * s).max(1.0),
+                    if sink.is_default { accent } else { border },
+                );
+                let pct_w = (46.0 * s).round() as i32;
+                text.draw_text_ellipsized(
+                    canvas, &sink.description, rect.x + (10.0 * s).round() as i32, rect.y,
+                    (rect.w - pct_w - (18.0 * s).round() as i32).max(40), rect.h,
+                    TextStyle { font_family: Some(ui_font), monospace: false, size: body_sz, bold: sink.is_default, color: if sink.is_default { text_pri } else { text_sec }, align: TextAlign::Left },
+                );
+                let val = if sink.muted { "MUTE".to_string() } else { format!("{}%", sink.volume_pct) };
+                text.draw_text(
+                    canvas, &val, rect.x + rect.w - pct_w - (8.0 * s).round() as i32, rect.y, pct_w, rect.h,
+                    TextStyle { font_family: Some(mono_font), monospace: true, size: small_sz, bold: sink.is_default, color: if sink.is_default { ok_col } else { text_mut }, align: TextAlign::Right },
+                );
+                self.hit_zones.push((rect, hit));
+                y += row_h + row_gap;
+            }
+            y += (6.0 * s).round() as i32;
+        }
+
+        // Input devices (Microphones) + quick mic mute
+        let in_hdr = vexel_i18n::t("shell.quick_settings.audio_inputs");
+        let mic_btn_w = (88.0 * s).round() as i32;
+        text.draw_text(
+            canvas, &in_hdr, pad, y, inner_w - mic_btn_w - (6.0 * s).round() as i32, lbl_h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: small_sz, bold: true, color: text_sec, align: TextAlign::Left },
+        );
+        let mic_muted = self.audio_snapshot.default_source().map(|d| d.muted).unwrap_or(false);
+        let mic_rect = HitRect { x: pad + inner_w - mic_btn_w, y: y - (2.0 * s).round() as i32, w: mic_btn_w, h: lbl_h + (4.0 * s).round() as i32 };
+        let mic_hov = self.hovered == Some(QuickSettingsHit::AudioToggleMicMute);
+        if mic_hov {
+            canvas.fill_rounded_rect(mic_rect.x as f32, mic_rect.y as f32, mic_rect.w as f32, mic_rect.h as f32, tile_r, hover_bg);
+        }
+        let mic_lbl = if mic_muted {
+            vexel_i18n::t("shell.quick_settings.audio_mic_muted")
+        } else {
+            vexel_i18n::t("shell.quick_settings.audio_mic_on")
+        };
+        text.draw_text(
+            canvas, &mic_lbl, mic_rect.x, mic_rect.y, mic_rect.w, mic_rect.h,
+            TextStyle { font_family: Some(ui_font), monospace: false, size: small_sz, bold: true, color: if mic_muted { Color::from_hex_or(&theme.colors.err, Color::WHITE) } else { accent }, align: TextAlign::Right },
+        );
+        self.hit_zones.push((mic_rect, QuickSettingsHit::AudioToggleMicMute));
+        y += lbl_h + (6.0 * s).round() as i32;
+
+        if self.audio_snapshot.sources.is_empty() {
+            let msg = vexel_i18n::t("shell.quick_settings.audio_none");
+            text.draw_text(
+                canvas, &msg, pad, y, inner_w, row_h,
+                TextStyle { font_family: Some(ui_font), monospace: false, size: body_sz, bold: false, color: text_mut, align: TextAlign::Left },
+            );
+        } else {
+            for src in self.audio_snapshot.sources.iter().take(4) {
+                if y + row_h > list_bottom {
+                    break;
+                }
+                let rect = HitRect { x: pad, y, w: inner_w, h: row_h };
+                let hit = QuickSettingsHit::AudioSelectSource(src.name.clone());
+                let hov = self.hovered.as_ref() == Some(&hit);
+                canvas.fill_rounded_rect(
+                    rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r,
+                    if src.is_default { accent.with_alpha(44) } else if hov { hover_bg } else { card },
+                );
+                canvas.stroke_rounded_rect(
+                    rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, tile_r, (1.0 * s).max(1.0),
+                    if src.is_default { accent } else { border },
+                );
+                let pct_w = (46.0 * s).round() as i32;
+                text.draw_text_ellipsized(
+                    canvas, &src.description, rect.x + (10.0 * s).round() as i32, rect.y,
+                    (rect.w - pct_w - (18.0 * s).round() as i32).max(40), rect.h,
+                    TextStyle { font_family: Some(ui_font), monospace: false, size: body_sz, bold: src.is_default, color: if src.is_default { text_pri } else { text_sec }, align: TextAlign::Left },
+                );
+                let val = if src.muted { "MUTE".to_string() } else { format!("{}%", src.volume_pct) };
+                text.draw_text(
+                    canvas, &val, rect.x + rect.w - pct_w - (8.0 * s).round() as i32, rect.y, pct_w, rect.h,
+                    TextStyle { font_family: Some(mono_font), monospace: true, size: small_sz, bold: src.is_default, color: if src.is_default { ok_col } else { text_mut }, align: TextAlign::Right },
+                );
+                self.hit_zones.push((rect, hit));
+                y += row_h + row_gap;
+            }
         }
     }
 }

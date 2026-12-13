@@ -11,6 +11,7 @@ use vexel_ui::{
 };
 
 use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
+use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_net::{NetPageState, NetTextField};
 
@@ -167,8 +168,17 @@ pub enum SettingsHit {
     // Audio & Network
     VolumeSlider,
     ToggleMute,
+    AudioRefresh,
+    AudioSelectSink(String),
+    AudioSelectSource(String),
+    AudioStepMic(i32),
+    AudioToggleMicMute,
+    AudioStepStream(u32, i32),
+    AudioMuteStream(u32, bool),
     ToggleWifi,
+    #[allow(dead_code)]
     RefreshAudioNet,
+    #[allow(dead_code)]
     OpenTaskMgr,
     NetRescan,
     NetToggleHotspot,
@@ -226,6 +236,7 @@ pub struct UiState<'a> {
     pub audio_net: &'a AudioNetStatus,
     pub net: &'a NetPageState,
     pub bt: &'a BtPageState,
+    pub audio: &'a AudioPageState,
     // Installed system fonts & paging
     pub ui_fonts: &'a [String],
     pub mono_fonts: &'a [String],
@@ -453,9 +464,9 @@ impl SettingsRenderer {
                 canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
                 c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
             ),
-            SettingsPage::Audio => self.render_audio_net(
-                canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
-                c_text, c_text_sec, c_muted, c_ok, c_warn,
+            SettingsPage::Audio => self.render_audio(
+                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn,
             ),
             SettingsPage::System => self.render_system(
                 canvas, text, s, cx, cy, cw, ch, st, c_surface, c_border, c_accent, c_accent_txt,
@@ -2195,6 +2206,7 @@ impl SettingsRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     fn render_audio_net(
         &mut self,
         canvas: &mut Canvas,

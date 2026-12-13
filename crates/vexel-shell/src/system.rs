@@ -4,6 +4,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use vexel_protocol::sys::audio::{self, AudioSnapshot};
 use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
 use vexel_protocol::sys::network::{self, NetworkSnapshot};
 
@@ -149,6 +150,9 @@ enum SysCmd {
     ConnectBt(String),
     DisconnectBt(String),
     PairBt(String),
+    RefreshAudio,
+    SetDefaultSink(String),
+    SetDefaultSource(String),
 }
 
 /// Non-blocking background worker so `wpctl` / `pactl` / `nmcli` subprocesses NEVER stall
@@ -158,6 +162,7 @@ pub struct SystemWorker {
     status_rx: Receiver<SystemStatus>,
     net_rx: Receiver<NetUpdate>,
     bt_rx: Receiver<BtUpdate>,
+    audio_rx: Receiver<AudioSnapshot>,
 }
 
 impl SystemWorker {
@@ -166,6 +171,7 @@ impl SystemWorker {
         let (status_tx, status_rx) = mpsc::channel::<SystemStatus>();
         let (net_tx, net_rx) = mpsc::channel::<NetUpdate>();
         let (bt_tx, bt_rx) = mpsc::channel::<BtUpdate>();
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioSnapshot>();
 
         let _ = thread::Builder::new()
             .name("vexel-sys-worker".into())
@@ -209,6 +215,9 @@ impl SystemWorker {
                     let mut bt_connect: Option<String> = None;
                     let mut bt_disconnect: Option<String> = None;
                     let mut bt_pair: Option<String> = None;
+                    let mut want_audio_snap = false;
+                    let mut set_sink: Option<String> = None;
+                    let mut set_source: Option<String> = None;
 
                     let mut handle = |c: SysCmd| match c {
                         SysCmd::Refresh => want_full_refresh = true,
@@ -237,6 +246,9 @@ impl SystemWorker {
                         SysCmd::ConnectBt(mac) => bt_connect = Some(mac),
                         SysCmd::DisconnectBt(mac) => bt_disconnect = Some(mac),
                         SysCmd::PairBt(mac) => bt_pair = Some(mac),
+                        SysCmd::RefreshAudio => want_audio_snap = true,
+                        SysCmd::SetDefaultSink(name) => set_sink = Some(name),
+                        SysCmd::SetDefaultSource(name) => set_source = Some(name),
                     };
 
                     if let Some(c) = first {
@@ -354,6 +366,19 @@ impl SystemWorker {
                         });
                     }
 
+                    if let Some(sink) = set_sink {
+                        let _ = audio::set_default_sink(&sink);
+                        want_audio_snap = true;
+                        want_audio_refresh = true;
+                    }
+                    if let Some(src) = set_source {
+                        let _ = audio::set_default_source(&src);
+                        want_audio_snap = true;
+                    }
+                    if want_audio_snap {
+                        let _ = audio_tx.send(audio::query_audio_snapshot());
+                    }
+
                     if want_full_refresh {
                         idle_tick = idle_tick.wrapping_add(1);
                         // Refresh BT on explicit toggle/refresh or every 3rd idle tick (~30s)
@@ -391,6 +416,7 @@ impl SystemWorker {
             status_rx,
             net_rx,
             bt_rx,
+            audio_rx,
         }
     }
 
@@ -461,6 +487,18 @@ impl SystemWorker {
         let _ = self.cmd_tx.send(SysCmd::PairBt(mac));
     }
 
+    pub fn refresh_audio_devices(&self) {
+        let _ = self.cmd_tx.send(SysCmd::RefreshAudio);
+    }
+
+    pub fn set_default_sink(&self, name: String) {
+        let _ = self.cmd_tx.send(SysCmd::SetDefaultSink(name));
+    }
+
+    pub fn set_default_source(&self, name: String) {
+        let _ = self.cmd_tx.send(SysCmd::SetDefaultSource(name));
+    }
+
     pub fn poll_latest(&self) -> Option<SystemStatus> {
         let mut latest = None;
         while let Ok(st) = self.status_rx.try_recv() {
@@ -481,6 +519,14 @@ impl SystemWorker {
         let mut latest = None;
         while let Ok(u) = self.bt_rx.try_recv() {
             latest = Some(u);
+        }
+        latest
+    }
+
+    pub fn poll_audio_snapshot(&self) -> Option<AudioSnapshot> {
+        let mut latest = None;
+        while let Ok(a) = self.audio_rx.try_recv() {
+            latest = Some(a);
         }
         latest
     }
