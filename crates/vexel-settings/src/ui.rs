@@ -242,6 +242,11 @@ pub enum SettingsHit {
     // System & Language
     SetLocale(String),
     SetIdleLock(u64), // 0 = off, else seconds
+    ToggleUpdatesEnabled,
+    ToggleUpdatesSystem,
+    ToggleUpdatesProfile,
+    SetUpdateInterval(u32),
+    RunUpdateCheckNow,
     ReloadWm,
     ResetDefaults,
     OpenConfigDir,
@@ -481,6 +486,7 @@ impl SettingsRenderer {
         self.hits.push(HitRect { x, y, w, h, hit });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         canvas: &mut Canvas,

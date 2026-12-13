@@ -126,6 +126,12 @@ in
       description = "Enable udiskie user service to automatically mount removable USB drives with desktop notification toasts.";
     };
 
+    enableUpdateChecks = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Enable periodic lightweight background update checks (systemd user timer calling vexel-store --check-updates --notify).";
+    };
+
     enableThemeSyncTools = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -271,6 +277,26 @@ in
         ExecStart = "${pkgs.udiskie}/bin/udiskie --no-tray --notify --automount";
         Restart = "on-failure";
         RestartSec = 5;
+      };
+    };
+
+    # Periodic lightweight update checker (0 MiB idle RAM; respects updates {} in vexel.kdl)
+    systemd.user.services.vexel-update-check = lib.mkIf cfg.enableUpdateChecks {
+      description = "VEXEL DE background update notification check";
+      after = [ "graphical-session.target" "network-online.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${cfg.package}/bin/vexel-store --check-updates --notify";
+      };
+    };
+
+    systemd.user.timers.vexel-update-check = lib.mkIf cfg.enableUpdateChecks {
+      description = "Periodic VEXEL DE update notification check";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnStartupSec = "3m";
+        OnUnitActiveSec = "1h";
+        Persistent = true;
       };
     };
 

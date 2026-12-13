@@ -14,7 +14,7 @@ pub use apps::{
 pub use config::{
     BindAction, ColorSchemePreference, ConfigError, CursorStyle, FontConfig, InputConfig, Keybind,
     KeyboardConfig, KeyboardLayoutVisibility, Modifiers, OutputConfig, PointerConfig,
-    TaskbarConfig, TerminalConfig, VexelConfig, WindowRule,
+    TaskbarConfig, TerminalConfig, UpdatesConfig, VexelConfig, WindowRule,
 };
 pub use ipc::{
     decode_vxsh_rgba, DebugSnapshot, DesktopStateInfo, IpcError, IpcMethod, IpcRequest,

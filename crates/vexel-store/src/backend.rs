@@ -137,6 +137,7 @@ pub struct NixSystemInfo {
 pub enum WorkerCmd {
     RefreshInstalled,
     RefreshSystemInfo,
+    CheckUpdates { force: bool, notify: bool },
     Search(String),
     Install(String),
     Remove { element_key: String, attr: String },
@@ -151,6 +152,7 @@ pub enum WorkerCmd {
 pub enum WorkerEvent {
     InstalledLoaded(Vec<InstalledProfilePkg>),
     SystemInfoLoaded(NixSystemInfo),
+    UpdatesChecked(crate::updates::UpdateCheckReport),
     SearchResults {
         results: Vec<PackageEntry>,
         used_fallback: bool,
@@ -220,6 +222,39 @@ impl StoreWorker {
                                 &evt_tx,
                                 &wake_tx,
                                 WorkerEvent::SystemInfoLoaded(query_nix_system_info(list.len())),
+                            );
+                        }
+                        WorkerCmd::CheckUpdates { force, notify } => {
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::TaskStarted(vexel_i18n::t("store.updates.checking")),
+                            );
+                            let mut rep = crate::updates::run_update_check(force);
+                            if notify {
+                                crate::updates::notify_if_updates(&mut rep, force);
+                            }
+                            let (ok, message) = if let Some(ref err) = rep.error {
+                                (false, err.clone())
+                            } else if rep.has_updates() {
+                                (
+                                    true,
+                                    vexel_i18n::tf(
+                                        "store.updates.found_summary",
+                                        &[
+                                            ("sys", &rep.system_updates.len().to_string()),
+                                            ("apps", &rep.profile_updates.len().to_string()),
+                                        ],
+                                    ),
+                                )
+                            } else {
+                                (true, vexel_i18n::t("store.updates.up_to_date"))
+                            };
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::UpdatesChecked(rep));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::TaskFinished { ok, message },
                             );
                         }
                         WorkerCmd::Search(query) => {
@@ -401,6 +436,7 @@ impl StoreWorker {
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list));
                             match res {
                                 Ok(()) => {
+                                    crate::updates::clear_cached_updates(false, true);
                                     notify_shell_apps_changed();
                                     send_evt(
                                         &evt_tx,
@@ -484,6 +520,7 @@ impl StoreWorker {
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list.clone()));
                             match res {
                                 Ok(()) => {
+                                    crate::updates::clear_cached_updates(true, false);
                                     notify_shell_apps_changed();
                                     let msg = if boot_only {
                                         vexel_i18n::t("store.status.sys_update_boot_ok")
@@ -1620,7 +1657,7 @@ fn query_profile_list() -> Vec<InstalledProfilePkg> {
 }
 
 /// Converts a Unix timestamp (seconds since 1970-01-01 UTC) into `YYYY-MM-DD`.
-fn format_unix_date_ymd(secs: i64) -> String {
+pub(crate) fn format_unix_date_ymd(secs: i64) -> String {
     let z = secs.div_euclid(86_400) + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -1679,6 +1716,14 @@ fn parse_flake_lock_nixpkgs_meta(raw: &str) -> (String, String) {
         .unwrap_or_default();
 
     (ref_name, date)
+}
+
+pub(crate) fn is_running_on_live_iso() -> bool {
+    let mounts_raw = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    detect_live_iso_from_mounts(
+        &mounts_raw,
+        Path::new("/nix/.ro-store").exists() || Path::new("/iso").exists(),
+    )
 }
 
 fn detect_live_iso_from_mounts(mounts_raw: &str, ro_store_exists: bool) -> bool {

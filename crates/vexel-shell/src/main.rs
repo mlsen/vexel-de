@@ -58,7 +58,7 @@ use crate::apps::{find_app_for_id, scan_desktop_apps, DesktopApp};
 use crate::calendar::{CalendarHit, CalendarState, CAL_HEIGHT, CAL_WIDTH};
 use crate::notifications::{
     start_notification_daemon, NotificationDaemonHandle, NotificationEvent, NotificationStore,
-    Urgency,
+    ToastHit, Urgency,
 };
 use crate::osd::{render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
@@ -1247,8 +1247,16 @@ impl ShellApp {
         }
     }
 
-    fn push_local_notification(&mut self, app_name: &str, summary: &str, body: &str, qh: &QueueHandle<Self>) {
+    fn push_local_notification(
+        &mut self,
+        app_name: &str,
+        summary: &str,
+        body: &str,
+        action: Option<(String, String)>,
+        qh: &QueueHandle<Self>,
+    ) {
         let id = self.notify_daemon.alloc_id();
+        let timeout_ms = if action.is_some() { 9000 } else { 5000 };
         self.notifications.push(
             id,
             0,
@@ -1256,7 +1264,8 @@ impl ShellApp {
             summary.to_string(),
             body.to_string(),
             Urgency::Normal,
-            5000,
+            action,
+            timeout_ms,
         );
         self.sync_taskbar_status_fields();
         if let Some(qs) = &mut self.quick_settings {
@@ -1280,10 +1289,19 @@ impl ShellApp {
                     summary,
                     body,
                     urgency,
+                    action,
                     timeout_ms,
                 } => {
-                    self.notifications
-                        .push(id, replaces_id, app_name, summary, body, urgency, timeout_ms);
+                    self.notifications.push(
+                        id,
+                        replaces_id,
+                        app_name,
+                        summary,
+                        body,
+                        urgency,
+                        action,
+                        timeout_ms,
+                    );
                     changed = true;
                 }
                 NotificationEvent::Closed { id } => {
@@ -3421,11 +3439,19 @@ impl PointerHandler for ShellApp {
                                 }
                             }
                             Some(QuickSettingsHit::DismissNotification(id)) => {
-                                self.notifications.close(id);
-                                self.sync_taskbar_status_fields();
-                                self.sync_toast_surface(qh);
-                                if let Some(qs) = &mut self.quick_settings {
-                                    qs.dirty = true;
+                                if let Some(cmd) = self.notifications.action_cmd_for(id) {
+                                    self.notifications.close(id);
+                                    self.sync_taskbar_status_fields();
+                                    self.sync_toast_surface(qh);
+                                    self.close_quick_settings();
+                                    ipc_client::spawn(&cmd);
+                                } else {
+                                    self.notifications.close(id);
+                                    self.sync_taskbar_status_fields();
+                                    self.sync_toast_surface(qh);
+                                    if let Some(qs) = &mut self.quick_settings {
+                                        qs.dirty = true;
+                                    }
                                 }
                             }
                             None => {}
@@ -3501,27 +3527,42 @@ impl PointerHandler for ShellApp {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                         self.notifications.hovered_toast_id = self
                             .notifications
-                            .hit_test_toast(event.position.0, event.position.1);
+                            .hit_test_toast(event.position.0, event.position.1)
+                            .map(ToastHit::id);
                     }
                     PointerEventKind::Leave { .. } => {
                         self.notifications.hovered_toast_id = None;
                     }
                     PointerEventKind::Press { button: BTN_LEFT, .. } => {
-                        if let Some(id) = self
+                        if let Some(hit) = self
                             .notifications
                             .hit_test_toast(event.position.0, event.position.1)
                         {
-                            self.notifications.dismiss_toast(id);
-                            self.notifications.hovered_toast_id = None;
-                            self.sync_toast_surface(qh);
+                            match hit {
+                                ToastHit::Action(id) => {
+                                    let cmd = self.notifications.action_cmd_for(id);
+                                    self.notifications.close(id);
+                                    self.notifications.hovered_toast_id = None;
+                                    self.sync_taskbar_status_fields();
+                                    self.sync_toast_surface(qh);
+                                    if let Some(cmd) = cmd {
+                                        ipc_client::spawn(&cmd);
+                                    }
+                                }
+                                ToastHit::Dismiss(id) => {
+                                    self.notifications.dismiss_toast(id);
+                                    self.notifications.hovered_toast_id = None;
+                                    self.sync_toast_surface(qh);
+                                }
+                            }
                         }
                     }
                     PointerEventKind::Press { button: BTN_MIDDLE, .. } => {
-                        if let Some(id) = self
+                        if let Some(hit) = self
                             .notifications
                             .hit_test_toast(event.position.0, event.position.1)
                         {
-                            self.notifications.close(id);
+                            self.notifications.close(hit.id());
                             self.notifications.hovered_toast_id = None;
                             self.sync_taskbar_status_fields();
                             self.sync_toast_surface(qh);
@@ -4362,13 +4403,36 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                         }
                     } else if let Some(rest) = trimmed.strip_prefix("osd ") {
                         app.handle_osd_command(rest.trim(), qh);
+                    } else if let Some(rest) = trimmed.strip_prefix("notify_action ") {
+                        let parts: Vec<&str> = rest.split('\t').collect();
+                        if parts.len() >= 5 {
+                            let app_name = parts[0].trim();
+                            let title = parts[1].trim();
+                            let body = parts[2].trim();
+                            let action_lbl = parts[3].trim();
+                            let action_cmd = parts[4].trim();
+                            if !title.is_empty() {
+                                let act = if !action_lbl.is_empty() && !action_cmd.is_empty() {
+                                    Some((action_lbl.to_string(), action_cmd.to_string()))
+                                } else {
+                                    None
+                                };
+                                app.push_local_notification(
+                                    if app_name.is_empty() { "VEXEL" } else { app_name },
+                                    title,
+                                    body,
+                                    act,
+                                    qh,
+                                );
+                            }
+                        }
                     } else if let Some(rest) = trimmed.strip_prefix("notify ") {
                         let (title, body) = rest
                             .split_once('|')
                             .map(|(t, b)| (t.trim(), b.trim()))
                             .unwrap_or((rest.trim(), ""));
                         if !title.is_empty() {
-                            app.push_local_notification("VEXEL", title, body, qh);
+                            app.push_local_notification("VEXEL", title, body, None, qh);
                         }
                     }
                 }

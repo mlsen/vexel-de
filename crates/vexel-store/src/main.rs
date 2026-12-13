@@ -1,5 +1,6 @@
 mod backend;
 mod ui;
+mod updates;
 
 use std::collections::HashSet;
 use std::os::fd::AsRawFd;
@@ -100,6 +101,7 @@ struct StoreApp {
     installed_profile: Vec<InstalledProfilePkg>,
     sys_bins: HashSet<String>,
     sys_info: NixSystemInfo,
+    update_report: Option<updates::UpdateCheckReport>,
     last_search_fallback: bool,
 
     visible_packages: Vec<PackageEntry>,
@@ -479,6 +481,16 @@ impl StoreApp {
                 self.hovered = None;
                 self.dirty = true;
             }
+            StoreHit::CheckUpdates => {
+                if self.busy_label.is_some() {
+                    return;
+                }
+                self.clear_status();
+                self.worker.send(WorkerCmd::CheckUpdates {
+                    force: true,
+                    notify: false,
+                });
+            }
             StoreHit::UpgradeAll => {
                 if self.busy_label.is_some() {
                     return;
@@ -515,6 +527,11 @@ impl StoreApp {
                 }
                 WorkerEvent::SystemInfoLoaded(info) => {
                     self.sys_info = info;
+                    self.update_report = updates::load_cached_report();
+                    self.dirty = true;
+                }
+                WorkerEvent::UpdatesChecked(rep) => {
+                    self.update_report = Some(rep);
                     self.dirty = true;
                 }
                 WorkerEvent::SearchResults {
@@ -806,6 +823,7 @@ impl StoreApp {
             scroll_row: self.scroll_row,
             hovered: self.hovered.as_ref(),
             sys_info: &self.sys_info,
+            update_report: self.update_report.as_ref(),
             busy_label: self.busy_label.as_deref(),
             busy_elapsed_secs,
             logs: &self.logs,
@@ -1220,6 +1238,16 @@ impl ProvidesRegistryState for StoreApp {
     registry_handlers![OutputState, SeatState];
 }
 
+fn parse_cli_tab(arg: &str) -> Option<StoreTab> {
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "discover" | "entdecken" => Some(StoreTab::Discover),
+        "search" | "suche" => Some(StoreTab::Search),
+        "installed" | "installiert" | "apps" => Some(StoreTab::Installed),
+        "system" | "updates" => Some(StoreTab::System),
+        _ => None,
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1230,6 +1258,63 @@ fn main() {
     vexel_i18n::init();
     if let Some(loc) = query_wm_locale() {
         vexel_i18n::set_locale(&loc.active);
+    }
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut initial_tab = StoreTab::Discover;
+    let mut check_updates = false;
+    let mut do_notify = false;
+    let mut force_check = false;
+    let mut output_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check-updates" => check_updates = true,
+            "--notify" => do_notify = true,
+            "--force" => force_check = true,
+            "--json" => output_json = true,
+            "--tab" => {
+                if let Some(val) = args.get(i + 1) {
+                    if let Some(tab) = parse_cli_tab(val) {
+                        initial_tab = tab;
+                    }
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--tab=") => {
+                if let Some(tab) = parse_cli_tab(&s["--tab=".len()..]) {
+                    initial_tab = tab;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if check_updates {
+        let mut rep = updates::run_update_check(force_check);
+        if do_notify {
+            updates::notify_if_updates(&mut rep, force_check);
+        }
+        if output_json {
+            if let Ok(json) = serde_json::to_string_pretty(&rep) {
+                println!("{json}");
+            }
+        } else if let Some(ref err) = rep.error {
+            eprintln!("update check warning: {err}");
+        } else if rep.has_updates() {
+            println!(
+                "updates available: {} system input(s), {} profile package(s)",
+                rep.system_updates.len(),
+                rep.profile_updates.len()
+            );
+        } else {
+            println!(
+                "up to date (checked {} system input(s), {} profile package(s))",
+                rep.checked_system_inputs, rep.checked_profile_pkgs
+            );
+        }
+        return;
     }
 
     let conn = match Connection::connect_to_env() {
@@ -1281,7 +1366,7 @@ fn main() {
         exit: false,
 
         theme,
-        tab: StoreTab::Discover,
+        tab: initial_tab,
         category: Category::All,
         search_input: TextInput::new(),
         search_debounce: None,
@@ -1292,6 +1377,7 @@ fn main() {
         installed_profile: Vec::new(),
         sys_bins,
         sys_info: NixSystemInfo::default(),
+        update_report: updates::load_cached_report(),
         last_search_fallback: false,
 
         visible_packages: Vec::new(),

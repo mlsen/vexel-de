@@ -1235,6 +1235,35 @@ impl SettingsApp {
                     ));
                 }
             }
+            SettingsHit::ToggleUpdatesEnabled => {
+                self.config.updates.enabled = !self.config.updates.enabled;
+                self.save_and_apply();
+                self.set_status(vexel_i18n::t("settings.status.updates_saved"));
+            }
+            SettingsHit::ToggleUpdatesSystem => {
+                self.config.updates.check_system = !self.config.updates.check_system;
+                self.save_and_apply();
+                self.set_status(vexel_i18n::t("settings.status.updates_saved"));
+            }
+            SettingsHit::ToggleUpdatesProfile => {
+                self.config.updates.check_profile = !self.config.updates.check_profile;
+                self.save_and_apply();
+                self.set_status(vexel_i18n::t("settings.status.updates_saved"));
+            }
+            SettingsHit::SetUpdateInterval(hours) => {
+                self.config.updates.interval_hours = hours.clamp(1, 720);
+                self.save_and_apply();
+                self.set_status(vexel_i18n::t("settings.status.updates_saved"));
+            }
+            SettingsHit::RunUpdateCheckNow => {
+                let _ = std::process::Command::new("vexel-store")
+                    .args(["--check-updates", "--notify", "--force"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                self.set_status(vexel_i18n::t("settings.status.updates_checking"));
+            }
             SettingsHit::SetKbLayout(layout, variant) => {
                 self.config.input.keyboard.layout = layout.to_string();
                 self.config.input.keyboard.variant = variant.to_string();

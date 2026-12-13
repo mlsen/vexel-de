@@ -1,0 +1,868 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use vexel_protocol::ipc::default_shell_socket_path;
+use vexel_protocol::{UpdatesConfig, VexelConfig};
+
+use crate::backend::{format_unix_date_ymd, is_running_on_live_iso, normalize_nixpkgs_attr};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputUpdateInfo {
+    pub name: String,
+    pub repo_url: String,
+    pub ref_name: String,
+    pub locked_rev: String,
+    pub latest_rev: String,
+    pub locked_date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileUpdateInfo {
+    pub attr: String,
+    pub element_key: String,
+    pub repo_url: String,
+    pub ref_name: String,
+    pub locked_rev: String,
+    pub latest_rev: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckReport {
+    pub checked_at_unix: i64,
+    pub system_updates: Vec<InputUpdateInfo>,
+    pub profile_updates: Vec<ProfileUpdateInfo>,
+    pub checked_system_inputs: usize,
+    pub checked_profile_pkgs: usize,
+    #[serde(default)]
+    pub last_notified_fingerprint: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl UpdateCheckReport {
+    pub fn total_updates(&self) -> usize {
+        self.system_updates.len() + self.profile_updates.len()
+    }
+
+    pub fn has_updates(&self) -> bool {
+        self.total_updates() > 0
+    }
+
+    pub fn fingerprint(&self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(self.total_updates());
+        for u in &self.system_updates {
+            parts.push(format!("sys:{}:{}", u.name, short_rev(&u.latest_rev)));
+        }
+        for u in &self.profile_updates {
+            parts.push(format!("prof:{}:{}", u.attr, short_rev(&u.latest_rev)));
+        }
+        parts.sort();
+        parts.join("|")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedFlakeInput {
+    pub name: String,
+    pub repo_url: String,
+    pub ref_name: String,
+    pub locked_rev: String,
+    pub locked_date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedProfileSource {
+    pub element_key: String,
+    pub attr: String,
+    pub repo_url: String,
+    pub ref_name: String,
+    pub locked_rev: String,
+}
+
+pub fn short_rev(rev: &str) -> &str {
+    if rev.len() > 8 {
+        &rev[..8]
+    } else {
+        rev
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn update_cache_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg).join("vexel-de/update-check.json"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".cache/vexel-de/update-check.json"))
+}
+
+pub fn load_cached_report() -> Option<UpdateCheckReport> {
+    let path = update_cache_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_cached_report(report: &UpdateCheckReport) {
+    let Some(path) = update_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(report) {
+        let _ = fs::write(path, json);
+    }
+}
+
+pub fn clear_cached_updates(clear_system: bool, clear_profile: bool) {
+    if let Some(mut rep) = load_cached_report() {
+        if clear_system {
+            rep.system_updates.clear();
+        }
+        if clear_profile {
+            rep.profile_updates.clear();
+        }
+        if !rep.has_updates() {
+            rep.last_notified_fingerprint = None;
+        }
+        save_cached_report(&rep);
+    }
+}
+
+pub fn load_updates_config() -> UpdatesConfig {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            paths.push(PathBuf::from(xdg).join("vexel/vexel.kdl"));
+        }
+    } else if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            paths.push(PathBuf::from(home).join(".config/vexel/vexel.kdl"));
+        }
+    }
+    paths.push(PathBuf::from("/etc/vexel/vexel.kdl"));
+    for p in paths {
+        if p.is_file() {
+            if let Ok(cfg) = VexelConfig::from_file(&p) {
+                return cfg.updates;
+            }
+        }
+    }
+    UpdatesConfig::default()
+}
+
+/// Parses all direct remote Git/GitHub/GitLab root inputs from a `flake.lock` JSON file.
+pub fn parse_flake_lock_inputs(raw: &str) -> Vec<LockedFlakeInput> {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(nodes) = val.get("nodes").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let Some(root_inputs) = nodes
+        .get("root")
+        .and_then(|r| r.get("inputs"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (input_name, target_val) in root_inputs {
+        let Some(node_key) = target_val.as_str() else {
+            // Skip `follows` arrays (they inherit another input's lock)
+            continue;
+        };
+        let Some(node) = nodes.get(node_key) else {
+            continue;
+        };
+        let Some(locked) = node.get("locked").and_then(Value::as_object) else {
+            continue;
+        };
+        let original = node.get("original").and_then(Value::as_object);
+        let Some(rev) = locked.get("rev").and_then(Value::as_str) else {
+            continue;
+        };
+        if rev.trim().is_empty() {
+            continue;
+        }
+        let locked_type = locked.get("type").and_then(Value::as_str).unwrap_or("");
+        let repo_url = match locked_type {
+            "github" => {
+                let owner = locked.get("owner").and_then(Value::as_str).unwrap_or("");
+                let repo = locked.get("repo").and_then(Value::as_str).unwrap_or("");
+                if owner.is_empty() || repo.is_empty() {
+                    continue;
+                }
+                format!("https://github.com/{owner}/{repo}.git")
+            }
+            "gitlab" => {
+                let host = locked
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .unwrap_or("gitlab.com");
+                let owner = locked.get("owner").and_then(Value::as_str).unwrap_or("");
+                let repo = locked.get("repo").and_then(Value::as_str).unwrap_or("");
+                if owner.is_empty() || repo.is_empty() {
+                    continue;
+                }
+                format!("https://{host}/{owner}/{repo}.git")
+            }
+            "git" => {
+                let url = original
+                    .and_then(|o| o.get("url"))
+                    .or_else(|| locked.get("url"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if url.is_empty() || url.starts_with("file:") || url.starts_with('/') {
+                    continue;
+                }
+                url.to_string()
+            }
+            _ => continue,
+        };
+
+        // If `original.rev` is explicitly pinned to a specific commit, don't flag it as outdated.
+        if original
+            .and_then(|o| o.get("rev"))
+            .and_then(Value::as_str)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+
+        let ref_name = original
+            .and_then(|o| o.get("ref"))
+            .or_else(|| locked.get("ref"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("HEAD")
+            .to_string();
+
+        let locked_date = locked
+            .get("lastModified")
+            .and_then(Value::as_i64)
+            .map(format_unix_date_ymd)
+            .unwrap_or_default();
+
+        out.push(LockedFlakeInput {
+            name: input_name.clone(),
+            repo_url,
+            ref_name,
+            locked_rev: rev.to_string(),
+            locked_date,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn extract_query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = url.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_github_or_git_flake_url(
+    original_url: &str,
+    locked_url: &str,
+    default_nixpkgs_ref: &str,
+) -> Option<(String, String, String)> {
+    let orig = original_url.trim();
+    let locked = locked_url.trim();
+    let locked_base = locked.split('?').next().unwrap_or(locked);
+
+    // Extract locked 40-char rev either from `?rev=...` or `github:owner/repo/<rev>`
+    let locked_rev = extract_query_param(locked, "rev")
+        .filter(|s| is_hex_sha(s))
+        .map(ToString::to_string)
+        .or_else(|| {
+            locked_base
+                .strip_prefix("github:")
+                .or_else(|| locked_base.strip_prefix("gitlab:"))
+                .and_then(|rest| rest.split('/').nth(2))
+                .filter(|s| is_hex_sha(s))
+                .map(ToString::to_string)
+        })?;
+
+    // Resolve upstream repo_url + ref_name
+    if orig == "flake:nixpkgs" || orig.starts_with("flake:nixpkgs/") {
+        let ref_name = orig
+            .strip_prefix("flake:nixpkgs/")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_nixpkgs_ref);
+        return Some((
+            "https://github.com/NixOS/nixpkgs.git".to_string(),
+            ref_name.to_string(),
+            locked_rev,
+        ));
+    }
+
+    let orig_base = orig.split('?').next().unwrap_or(orig);
+    if let Some(rest) = orig_base.strip_prefix("github:") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() >= 2 {
+            let ref_part = parts.get(2).copied().unwrap_or("");
+            if is_hex_sha(ref_part) {
+                // Explicitly pinned to a commit hash
+                return None;
+            }
+            let ref_name = extract_query_param(orig, "ref")
+                .or_else(|| (!ref_part.is_empty()).then_some(ref_part))
+                .unwrap_or("HEAD");
+            return Some((
+                format!("https://github.com/{}/{}.git", parts[0], parts[1]),
+                ref_name.to_string(),
+                locked_rev,
+            ));
+        }
+    }
+
+    if let Some(rest) = orig_base.strip_prefix("gitlab:") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() >= 2 {
+            let ref_part = parts.get(2).copied().unwrap_or("");
+            if is_hex_sha(ref_part) {
+                return None;
+            }
+            let host = extract_query_param(orig, "host").unwrap_or("gitlab.com");
+            let ref_name = extract_query_param(orig, "ref")
+                .or_else(|| (!ref_part.is_empty()).then_some(ref_part))
+                .unwrap_or("HEAD");
+            return Some((
+                format!("https://{host}/{}/{}.git", parts[0], parts[1]),
+                ref_name.to_string(),
+                locked_rev,
+            ));
+        }
+    }
+
+    if let Some(git_url) = orig_base.strip_prefix("git+") {
+        if git_url.starts_with("http://") || git_url.starts_with("https://") {
+            let ref_name = extract_query_param(orig, "ref").unwrap_or("HEAD");
+            return Some((git_url.to_string(), ref_name.to_string(), locked_rev));
+        }
+    }
+
+    // Fallback: derive repo from locked github URL if original was indirect (e.g. `flake:foo`)
+    if let Some(rest) = locked_base.strip_prefix("github:") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() >= 2 {
+            let ref_name = if parts[0].eq_ignore_ascii_case("nixos")
+                && parts[1].eq_ignore_ascii_case("nixpkgs")
+            {
+                default_nixpkgs_ref
+            } else {
+                "HEAD"
+            };
+            return Some((
+                format!("https://github.com/{}/{}.git", parts[0], parts[1]),
+                ref_name.to_string(),
+                locked_rev,
+            ));
+        }
+    }
+
+    None
+}
+
+/// Parses `nix profile list --json` output into checkable upstream flake sources.
+pub fn parse_profile_sources_json(raw: &str, default_nixpkgs_ref: &str) -> Vec<LockedProfileSource> {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(elements) = val.get("elements") else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut handle_item = |key: String, item: &Value| {
+        if !item.get("active").and_then(Value::as_bool).unwrap_or(true) {
+            return;
+        }
+        let orig_url = item
+            .get("originalUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let locked_url = item.get("url").and_then(Value::as_str).unwrap_or("");
+        if orig_url.is_empty() && locked_url.is_empty() {
+            return;
+        }
+        let Some((repo_url, ref_name, locked_rev)) =
+            parse_github_or_git_flake_url(orig_url, locked_url, default_nixpkgs_ref)
+        else {
+            return;
+        };
+        let attr_raw = item
+            .get("attrPath")
+            .and_then(Value::as_str)
+            .unwrap_or(&key);
+        let attr = normalize_nixpkgs_attr(attr_raw);
+        out.push(LockedProfileSource {
+            element_key: key,
+            attr,
+            repo_url,
+            ref_name,
+            locked_rev,
+        });
+    };
+
+    if let Some(map) = elements.as_object() {
+        for (k, item) in map {
+            handle_item(k.clone(), item);
+        }
+    } else if let Some(arr) = elements.as_array() {
+        for (idx, item) in arr.iter().enumerate() {
+            handle_item(idx.to_string(), item);
+        }
+    }
+    out.sort_by_key(|a| a.attr.to_ascii_lowercase());
+    out
+}
+
+/// Parses `git ls-remote` output and extracts the 40-char commit SHA.
+pub fn parse_git_ls_remote_sha(stdout: &str, wanted_ref: &str) -> Option<String> {
+    let mut first_sha: Option<String> = None;
+    let exact_head = format!("refs/heads/{wanted_ref}");
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(sha) = parts.next() else {
+            continue;
+        };
+        if !is_hex_sha(sha) {
+            continue;
+        }
+        let r = parts.next().unwrap_or("");
+        if first_sha.is_none() {
+            first_sha = Some(sha.to_string());
+        }
+        if r == wanted_ref || r == exact_head {
+            return Some(sha.to_string());
+        }
+    }
+    first_sha
+}
+
+fn resolve_remote_head(
+    repo_url: &str,
+    ref_name: &str,
+    cache: &mut HashMap<(String, String), Option<String>>,
+) -> Option<String> {
+    let key = (repo_url.to_string(), ref_name.to_string());
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+
+    let query_ref = if ref_name.is_empty() || ref_name == "HEAD" {
+        "HEAD".to_string()
+    } else if ref_name.starts_with("refs/") {
+        ref_name.to_string()
+    } else {
+        format!("refs/heads/{ref_name}")
+    };
+
+    // Fast, zero-rate-limit upstream check via `git ls-remote`
+    let mut resolved = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["ls-remote", repo_url, &query_ref])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_git_ls_remote_sha(&String::from_utf8_lossy(&o.stdout), ref_name));
+
+    // Fallback for GitHub repos via `curl` when `git` is unavailable
+    if resolved.is_none() {
+        if let Some(slug) = repo_url
+            .strip_prefix("https://github.com/")
+            .map(|s| s.trim_end_matches(".git"))
+        {
+            let target_ref = if ref_name.is_empty() { "HEAD" } else { ref_name };
+            let api_url = format!("https://api.github.com/repos/{slug}/commits/{target_ref}");
+            resolved = Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "8",
+                    "-H",
+                    "Accept: application/vnd.github.sha",
+                    "-H",
+                    "User-Agent: vexel-store-update-check",
+                    &api_url,
+                ])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| is_hex_sha(s));
+        }
+    }
+
+    cache.insert(key, resolved.clone());
+    resolved
+}
+
+fn query_nix_profile_json() -> Option<String> {
+    let out = Command::new("nix")
+        .args([
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "profile",
+            "list",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Runs a full update check for NixOS system flake inputs and user `nix profile` packages.
+/// Respects `UpdatesConfig` (enabled, interval_hours, check_system, check_profile) unless `force` is true.
+pub fn run_update_check(force: bool) -> UpdateCheckReport {
+    let cfg = load_updates_config();
+    let prev = load_cached_report();
+
+    if !force {
+        if !cfg.enabled {
+            return prev.unwrap_or_default();
+        }
+        if let Some(ref cached) = prev {
+            let min_age = (cfg.interval_hours.max(1) as i64) * 3600;
+            if now_unix().saturating_sub(cached.checked_at_unix) < min_age {
+                return cached.clone();
+            }
+        }
+    }
+
+    let mut report = UpdateCheckReport {
+        checked_at_unix: now_unix(),
+        last_notified_fingerprint: prev.and_then(|p| p.last_notified_fingerprint),
+        ..UpdateCheckReport::default()
+    };
+
+    let mut remote_cache: HashMap<(String, String), Option<String>> = HashMap::new();
+    let mut default_nixpkgs_ref = "nixos-unstable".to_string();
+    let mut any_remote_succeeded = false;
+    let mut any_remote_attempted = false;
+
+    // 1. NixOS System Flake Inputs (`/etc/nixos/flake.lock` or `$VEXEL_NIXOS_FLAKE/flake.lock`)
+    let env_flake = std::env::var("VEXEL_NIXOS_FLAKE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let skip_live = is_running_on_live_iso() && env_flake.is_none();
+    if cfg.check_system && !skip_live {
+        let flake_dir = env_flake.unwrap_or_else(|| "/etc/nixos".to_string());
+        let lock_path = Path::new(&flake_dir).join("flake.lock");
+        if let Ok(raw) = fs::read_to_string(&lock_path) {
+            let inputs = parse_flake_lock_inputs(&raw);
+            for inp in &inputs {
+                if inp.name == "nixpkgs" && !inp.ref_name.is_empty() && inp.ref_name != "HEAD" {
+                    default_nixpkgs_ref = inp.ref_name.clone();
+                }
+            }
+            report.checked_system_inputs = inputs.len();
+            for inp in inputs {
+                any_remote_attempted = true;
+                if let Some(latest) =
+                    resolve_remote_head(&inp.repo_url, &inp.ref_name, &mut remote_cache)
+                {
+                    any_remote_succeeded = true;
+                    if !latest.eq_ignore_ascii_case(&inp.locked_rev) {
+                        report.system_updates.push(InputUpdateInfo {
+                            name: inp.name,
+                            repo_url: inp.repo_url,
+                            ref_name: inp.ref_name,
+                            locked_rev: inp.locked_rev,
+                            latest_rev: latest,
+                            locked_date: inp.locked_date,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. User `nix profile` Packages
+    if cfg.check_profile {
+        if let Some(raw_profile) = query_nix_profile_json() {
+            let sources = parse_profile_sources_json(&raw_profile, &default_nixpkgs_ref);
+            report.checked_profile_pkgs = sources.len();
+            for src in sources {
+                any_remote_attempted = true;
+                if let Some(latest) =
+                    resolve_remote_head(&src.repo_url, &src.ref_name, &mut remote_cache)
+                {
+                    any_remote_succeeded = true;
+                    if !latest.eq_ignore_ascii_case(&src.locked_rev) {
+                        report.profile_updates.push(ProfileUpdateInfo {
+                            attr: src.attr,
+                            element_key: src.element_key,
+                            repo_url: src.repo_url,
+                            ref_name: src.ref_name,
+                            locked_rev: src.locked_rev,
+                            latest_rev: latest,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if any_remote_attempted && !any_remote_succeeded {
+        report.error = Some(vexel_i18n::t("store.updates.offline"));
+    }
+
+    save_cached_report(&report);
+    report
+}
+
+/// Dispatches an actionable desktop notification when pending updates exist.
+/// Deduplicates by update fingerprint unless `force` is true.
+pub fn notify_if_updates(report: &mut UpdateCheckReport, force: bool) -> bool {
+    if !report.has_updates() {
+        return false;
+    }
+    let fp = report.fingerprint();
+    if !force && report.last_notified_fingerprint.as_deref() == Some(fp.as_str()) {
+        return false;
+    }
+
+    let sys_n = report.system_updates.len();
+    let prof_n = report.profile_updates.len();
+    let (title, body, target_tab) = match (sys_n > 0, prof_n > 0) {
+        (true, true) => {
+            let names: Vec<&str> = report
+                .system_updates
+                .iter()
+                .take(3)
+                .map(|u| u.name.as_str())
+                .collect();
+            (
+                vexel_i18n::t("store.updates.notify_both_title"),
+                vexel_i18n::tf(
+                    "store.updates.notify_both_body",
+                    &[
+                        ("sys", &sys_n.to_string()),
+                        ("inputs", &names.join(", ")),
+                        ("apps", &prof_n.to_string()),
+                    ],
+                ),
+                "system",
+            )
+        }
+        (true, false) => {
+            let names: Vec<&str> = report
+                .system_updates
+                .iter()
+                .take(4)
+                .map(|u| u.name.as_str())
+                .collect();
+            (
+                vexel_i18n::t("store.updates.notify_sys_title"),
+                vexel_i18n::tf(
+                    "store.updates.notify_sys_body",
+                    &[("count", &sys_n.to_string()), ("inputs", &names.join(", "))],
+                ),
+                "system",
+            )
+        }
+        (false, true) => (
+            vexel_i18n::t("store.updates.notify_apps_title"),
+            vexel_i18n::tf(
+                "store.updates.notify_apps_body",
+                &[("count", &prof_n.to_string())],
+            ),
+            "installed",
+        ),
+        (false, false) => return false,
+    };
+
+    let action_label = vexel_i18n::t("store.updates.open_store");
+    let action_cmd = format!("vexel-store --tab {target_tab}");
+    let app_name = vexel_i18n::t("store.title");
+
+    let sent = send_shell_action_notification(&app_name, &title, &body, &action_label, &action_cmd)
+        || send_notify_send_fallback(&app_name, &title, &body);
+
+    if sent {
+        report.last_notified_fingerprint = Some(fp);
+        save_cached_report(report);
+    }
+    sent
+}
+
+fn sanitize_tab(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ").trim().to_string()
+}
+
+fn send_shell_action_notification(
+    app_name: &str,
+    title: &str,
+    body: &str,
+    action_label: &str,
+    action_cmd: &str,
+) -> bool {
+    let sock = default_shell_socket_path();
+    let Ok(mut stream) = UnixStream::connect(sock) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let line = format!(
+        "notify_action {}\t{}\t{}\t{}\t{}\n",
+        sanitize_tab(app_name),
+        sanitize_tab(title),
+        sanitize_tab(body),
+        sanitize_tab(action_label),
+        sanitize_tab(action_cmd),
+    );
+    stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+fn send_notify_send_fallback(app_name: &str, title: &str, body: &str) -> bool {
+    Command::new("notify-send")
+        .args(["-a", app_name, title, body])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_flake_lock_direct_inputs_and_skips_follows_and_paths() {
+        let sample = r#"{
+          "nodes": {
+            "nixpkgs": {
+              "locked": {
+                "lastModified": 1733900000,
+                "owner": "NixOS",
+                "repo": "nixpkgs",
+                "rev": "1111111111111111111111111111111111111111",
+                "type": "github"
+              },
+              "original": {
+                "owner": "NixOS",
+                "ref": "nixos-unstable",
+                "repo": "nixpkgs",
+                "type": "github"
+              }
+            },
+            "vexel-os": {
+              "locked": {
+                "lastModified": 1733950000,
+                "owner": "vexel",
+                "repo": "vexel-os",
+                "rev": "2222222222222222222222222222222222222222",
+                "type": "github"
+              },
+              "original": {
+                "owner": "vexel",
+                "repo": "vexel-os",
+                "type": "github"
+              }
+            },
+            "local-override": {
+              "locked": {
+                "path": "/tmp/local",
+                "type": "path"
+              }
+            },
+            "root": {
+              "inputs": {
+                "nixpkgs": "nixpkgs",
+                "vexel-os": "vexel-os",
+                "local": "local-override",
+                "followed": ["vexel-os", "nixpkgs"]
+              }
+            }
+          }
+        }"#;
+
+        let inputs = parse_flake_lock_inputs(sample);
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].name, "nixpkgs");
+        assert_eq!(inputs[0].repo_url, "https://github.com/NixOS/nixpkgs.git");
+        assert_eq!(inputs[0].ref_name, "nixos-unstable");
+        assert_eq!(inputs[1].name, "vexel-os");
+        assert_eq!(inputs[1].ref_name, "HEAD");
+    }
+
+    #[test]
+    fn parses_profile_sources_for_nixpkgs_and_github_flakes() {
+        let sample = r#"{
+          "elements": {
+            "ripgrep": {
+              "active": true,
+              "attrPath": "legacyPackages.x86_64-linux.ripgrep",
+              "originalUrl": "flake:nixpkgs",
+              "url": "github:NixOS/nixpkgs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?narHash=sha256-xyz"
+            },
+            "custom": {
+              "active": true,
+              "attrPath": "packages.x86_64-linux.default",
+              "originalUrl": "github:foo/bar/main",
+              "url": "github:foo/bar/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          }
+        }"#;
+
+        let sources = parse_profile_sources_json(sample, "nixos-unstable");
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].attr, "default");
+        assert_eq!(sources[0].repo_url, "https://github.com/foo/bar.git");
+        assert_eq!(sources[0].ref_name, "main");
+        assert_eq!(sources[1].attr, "ripgrep");
+        assert_eq!(sources[1].repo_url, "https://github.com/NixOS/nixpkgs.git");
+        assert_eq!(sources[1].ref_name, "nixos-unstable");
+    }
+
+    #[test]
+    fn parses_git_ls_remote_output() {
+        let out = "abcdef0123456789abcdef0123456789abcdef01\trefs/heads/nixos-unstable\n";
+        assert_eq!(
+            parse_git_ls_remote_sha(out, "nixos-unstable").as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef01")
+        );
+    }
+}

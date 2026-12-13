@@ -2983,6 +2983,176 @@ impl SettingsRenderer {
         cy += row_h;
         self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
 
+        // Section: Update Notifications
+        cy += 18.0 * s;
+        cy = self.draw_section_header(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            &vexel_i18n::t("settings.system.updates_hdr"),
+            ui_font,
+            c_accent,
+            c_border,
+        );
+        cy = self.draw_switch_row(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            &vexel_i18n::t("settings.system.updates_enabled"),
+            Some(&vexel_i18n::t("settings.system.updates_enabled_desc")),
+            st.config.updates.enabled,
+            SettingsHit::ToggleUpdatesEnabled,
+            st.hovered,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_muted,
+            ui_font,
+        );
+        if st.config.updates.enabled {
+            let row_h = 50.0 * s;
+            let cur_hours = st.config.updates.interval_hours;
+            let interval_presets: [u32; 4] = [6, 12, 24, 168];
+            let fmt_interval = |hrs: u32| match hrs {
+                6 => vexel_i18n::t("settings.system.updates_every_6h"),
+                12 => vexel_i18n::t("settings.system.updates_every_12h"),
+                24 => vexel_i18n::t("settings.system.updates_daily"),
+                168 => vexel_i18n::t("settings.system.updates_weekly"),
+                other => vexel_i18n::tf(
+                    "settings.system.updates_every_nh",
+                    &[("hours", &other.to_string())],
+                ),
+            };
+            let interval_items: Vec<DropdownItem> = interval_presets
+                .iter()
+                .map(|&hrs| DropdownItem {
+                    label: fmt_interval(hrs),
+                    sub: None,
+                    selected: cur_hours == hrs,
+                    hit: SettingsHit::SetUpdateInterval(hrs),
+                })
+                .collect();
+            let dd_y = cy + (row_h - dd_h) * 0.5;
+            let upd_dd_hit = SettingsHit::ToggleDropdown(DropdownId::UpdateInterval);
+            self.draw_select_field(
+                canvas,
+                text,
+                s,
+                dd_x,
+                dd_y,
+                dd_w,
+                dd_h,
+                DropdownId::UpdateInterval,
+                &fmt_interval(cur_hours),
+                st.open_dropdown == Some(DropdownId::UpdateInterval),
+                st.hovered == Some(&upd_dd_hit),
+                false,
+                interval_items,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_text,
+                c_muted,
+                ui_font,
+            );
+            self.draw_row_info(
+                canvas,
+                text,
+                s,
+                x,
+                cy,
+                (dd_x - x - 16.0 * s).max(100.0 * s),
+                row_h,
+                &vexel_i18n::t("settings.system.updates_interval"),
+                None,
+                ui_font,
+                c_text,
+                c_muted,
+            );
+            cy += row_h;
+            self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
+
+            cy = self.draw_switch_row(
+                canvas,
+                text,
+                s,
+                x,
+                cy,
+                w,
+                &vexel_i18n::t("settings.system.updates_check_system"),
+                None,
+                st.config.updates.check_system,
+                SettingsHit::ToggleUpdatesSystem,
+                st.hovered,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_muted,
+                ui_font,
+            );
+            cy = self.draw_switch_row(
+                canvas,
+                text,
+                s,
+                x,
+                cy,
+                w,
+                &vexel_i18n::t("settings.system.updates_check_profile"),
+                None,
+                st.config.updates.check_profile,
+                SettingsHit::ToggleUpdatesProfile,
+                st.hovered,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_muted,
+                ui_font,
+            );
+        }
+        cy += 8.0 * s;
+        let chk_hit = SettingsHit::RunUpdateCheckNow;
+        self.draw_action_btn(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            190.0 * s,
+            30.0 * s,
+            &vexel_i18n::t("settings.system.updates_check_now"),
+            ActionBtnStyle::Secondary,
+            st.hovered == Some(&chk_hit),
+            chk_hit,
+            c_bg,
+            c_surface,
+            c_border,
+            c_accent,
+            c_accent_txt,
+            c_text,
+            c_text_sec,
+            c_muted,
+            c_accent,
+            c_err,
+            ui_font,
+        );
+        cy += 34.0 * s;
+
         // Section: Host / System Info (clean hairline rows)
         cy += 18.0 * s;
         cy = self.draw_section_header(

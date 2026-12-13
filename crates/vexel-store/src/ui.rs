@@ -5,6 +5,7 @@ use vexel_ui::{
 };
 
 use crate::backend::{Category, NixOsConfigMode, NixSystemInfo, PackageEntry};
+use crate::updates::UpdateCheckReport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreTab {
@@ -65,6 +66,7 @@ pub enum StoreHit {
     SystemUpdateSwitch,
     SystemUpdateBoot,
     SystemRollback,
+    CheckUpdates,
     UpgradeAll,
     GarbageCollect,
     DismissStatus,
@@ -89,6 +91,7 @@ pub struct RenderView<'a> {
     pub scroll_row: usize,
     pub hovered: Option<&'a StoreHit>,
     pub sys_info: &'a NixSystemInfo,
+    pub update_report: Option<&'a UpdateCheckReport>,
     pub busy_label: Option<&'a str>,
     pub busy_elapsed_secs: f32,
     pub logs: &'a [String],
@@ -257,12 +260,22 @@ impl StoreRenderer {
             if tab == StoreTab::Installed && view.sys_info.profile_pkg_count > 0 {
                 lbl = format!("{lbl} ({})", view.sys_info.profile_pkg_count);
             }
-            text.draw_text(
+            let badge_count = match (tab, view.update_report) {
+                (StoreTab::System, Some(rep)) if !rep.system_updates.is_empty() => {
+                    rep.system_updates.len()
+                }
+                (StoreTab::Installed, Some(rep)) if !rep.profile_updates.is_empty() => {
+                    rep.profile_updates.len()
+                }
+                _ => 0,
+            };
+            let badge_reserve = if badge_count > 0 { (28.0 * s).round() as i32 } else { 0 };
+            text.draw_text_ellipsized(
                 canvas,
                 &lbl,
                 rect.x + (12.0 * s).round() as i32,
                 rect.y,
-                rect.w - (18.0 * s).round() as i32,
+                (rect.w - (18.0 * s).round() as i32 - badge_reserve).max(40),
                 rect.h,
                 TextStyle {
                     font_family: Some(&ui_font),
@@ -273,6 +286,37 @@ impl StoreRenderer {
                     align: TextAlign::Left,
                 },
             );
+            if badge_count > 0 {
+                let bw = (22.0 * s).round() as i32;
+                let bh = (18.0 * s).round() as i32;
+                let bx = rect.x + rect.w - bw - (6.0 * s).round() as i32;
+                let by = rect.y + (rect.h - bh) / 2;
+                canvas.fill_rounded_rect(
+                    bx as f32,
+                    by as f32,
+                    bw as f32,
+                    bh as f32,
+                    (bh as f32) * 0.5,
+                    accent,
+                );
+                let b_txt = badge_count.to_string();
+                text.draw_text(
+                    canvas,
+                    &b_txt,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: tiny_sz * 0.92,
+                        bold: true,
+                        color: accent_txt,
+                        align: TextAlign::Center,
+                    },
+                );
+            }
             self.hit_zones.push((rect, hit));
             sy += tab_h + tab_gap;
         }
@@ -1401,8 +1445,126 @@ impl StoreRenderer {
         }
         y += card_h + (10.0 * s).round() as i32;
 
-        // NixOS System Updates Panel (Flake / Channels / Live-ISO guard)
+        // Live Update Status Strip + "Check for Updates" button
         let busy = view.busy_label.is_some();
+        let strip_h = (40.0 * s).round() as i32;
+        let strip_rect = HitRect {
+            x: x0 + pad,
+            y,
+            w: inner_w,
+            h: strip_h,
+        };
+        let has_pending = view.update_report.map(|r| r.has_updates()).unwrap_or(false);
+        canvas.fill_rounded_rect(
+            strip_rect.x as f32,
+            strip_rect.y as f32,
+            strip_rect.w as f32,
+            strip_rect.h as f32,
+            rad,
+            if has_pending { accent.with_alpha(28) } else { surface },
+        );
+        canvas.stroke_rounded_rect(
+            strip_rect.x as f32,
+            strip_rect.y as f32,
+            strip_rect.w as f32,
+            strip_rect.h as f32,
+            rad,
+            1.0,
+            if has_pending { accent } else { border },
+        );
+        let chk_btn_w = (156.0 * s).round() as i32;
+        let chk_btn_h = (28.0 * s).round() as i32;
+        let chk_rect = HitRect {
+            x: strip_rect.x + strip_rect.w - chk_btn_w - (8.0 * s).round() as i32,
+            y: strip_rect.y + (strip_rect.h - chk_btn_h) / 2,
+            w: chk_btn_w,
+            h: chk_btn_h,
+        };
+        let chk_hov = !busy && view.hovered == Some(&StoreHit::CheckUpdates);
+        canvas.fill_rounded_rect(
+            chk_rect.x as f32,
+            chk_rect.y as f32,
+            chk_rect.w as f32,
+            chk_rect.h as f32,
+            rad,
+            if chk_hov { hover_bg } else { bg_inner },
+        );
+        canvas.stroke_rounded_rect(
+            chk_rect.x as f32,
+            chk_rect.y as f32,
+            chk_rect.w as f32,
+            chk_rect.h as f32,
+            rad,
+            1.0,
+            if chk_hov { accent } else { border },
+        );
+        let chk_lbl = vexel_i18n::t("store.updates.btn_check");
+        text.draw_text(
+            canvas,
+            &chk_lbl,
+            chk_rect.x + (6.0 * s).round() as i32,
+            chk_rect.y,
+            chk_rect.w - (12.0 * s).round() as i32,
+            chk_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: tiny_sz,
+                bold: true,
+                color: if busy { text_mut } else { text_pri },
+                align: TextAlign::Center,
+            },
+        );
+        if !busy {
+            self.hit_zones.push((chk_rect, StoreHit::CheckUpdates));
+        }
+
+        let (upd_text, upd_col) = match view.update_report {
+            Some(rep) if rep.has_updates() => {
+                let mut detail = vexel_i18n::tf(
+                    "store.updates.found_summary",
+                    &[
+                        ("sys", &rep.system_updates.len().to_string()),
+                        ("apps", &rep.profile_updates.len().to_string()),
+                    ],
+                );
+                if !rep.system_updates.is_empty() {
+                    let names: Vec<&str> = rep
+                        .system_updates
+                        .iter()
+                        .take(3)
+                        .map(|u| u.name.as_str())
+                        .collect();
+                    detail.push_str(&format!(" · {}", names.join(", ")));
+                }
+                (detail, accent)
+            }
+            Some(rep) if rep.error.is_some() => {
+                (rep.error.clone().unwrap_or_default(), err_col)
+            }
+            Some(rep) if rep.checked_at_unix > 0 => (vexel_i18n::t("store.updates.up_to_date"), ok_col),
+            _ => (vexel_i18n::t("store.updates.never_checked"), text_sec),
+        };
+        text.draw_text_ellipsized(
+            canvas,
+            &upd_text,
+            strip_rect.x + (12.0 * s).round() as i32,
+            strip_rect.y,
+            (chk_rect.x - strip_rect.x - (20.0 * s).round() as i32).max(80),
+            strip_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: sub_sz * 0.94,
+                bold: has_pending,
+                color: upd_col,
+                align: TextAlign::Left,
+            },
+        );
+
+        y += strip_h + (10.0 * s).round() as i32;
+
+        // NixOS System Updates Panel (Flake / Channels / Live-ISO guard)
         let can_sys_update = !busy && view.sys_info.config_mode.can_update_system();
         let can_rollback = !busy && view.sys_info.can_rollback;
 

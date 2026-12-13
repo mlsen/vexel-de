@@ -390,6 +390,37 @@ impl KeyboardLayoutVisibility {
     }
 }
 
+fn default_update_interval_hours() -> u32 {
+    24
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesConfig {
+    /// Enable background update check notifications.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Minimum hours between automatic update checks (default: 24).
+    #[serde(default = "default_update_interval_hours")]
+    pub interval_hours: u32,
+    /// Check NixOS system flake inputs (`/etc/nixos/flake.lock`).
+    #[serde(default = "default_true")]
+    pub check_system: bool,
+    /// Check user `nix profile` packages against upstream flakes.
+    #[serde(default = "default_true")]
+    pub check_profile: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_hours: default_update_interval_hours(),
+            check_system: true,
+            check_profile: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskbarConfig {
     /// Show live DE/WM/SH memory telemetry pill (clicking opens vexel-taskmgr).
@@ -459,6 +490,8 @@ pub struct VexelConfig {
     #[serde(default)]
     pub taskbar: TaskbarConfig,
     #[serde(default)]
+    pub updates: UpdatesConfig,
+    #[serde(default)]
     pub pinned_apps: Vec<String>,
     #[serde(default)]
     pub autostart: Vec<String>,
@@ -500,6 +533,7 @@ impl Default for VexelConfig {
             output_scales: HashMap::new(),
             outputs: HashMap::new(),
             taskbar: TaskbarConfig::default(),
+            updates: UpdatesConfig::default(),
             pinned_apps: vec![
                 "vexel-term".to_string(),
                 "vexel-files".to_string(),
@@ -822,6 +856,39 @@ impl VexelConfig {
                     .and_then(|e| e.value().as_bool())
                 {
                     cfg.taskbar.show_desktop_sliver = b;
+                }
+            }
+        }
+
+        if let Some(upd_node) = doc.get("updates") {
+            if let Some(children) = upd_node.children() {
+                if let Some(b) = children
+                    .get("enabled")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_bool())
+                {
+                    cfg.updates.enabled = b;
+                }
+                if let Some(hours) = children
+                    .get("interval-hours")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_i64())
+                {
+                    cfg.updates.interval_hours = (hours.clamp(1, 720)) as u32;
+                }
+                if let Some(b) = children
+                    .get("check-system")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_bool())
+                {
+                    cfg.updates.check_system = b;
+                }
+                if let Some(b) = children
+                    .get("check-profile")
+                    .and_then(|n| n.entries().first())
+                    .and_then(|e| e.value().as_bool())
+                {
+                    cfg.updates.check_profile = b;
                 }
             }
         }
@@ -1392,6 +1459,26 @@ impl VexelConfig {
             out.push_str("}\n\n");
         }
 
+        if self.updates != UpdatesConfig::default() {
+            out.push_str("updates {\n");
+            if !self.updates.enabled {
+                out.push_str("    enabled false\n");
+            }
+            if self.updates.interval_hours != default_update_interval_hours() {
+                out.push_str(&format!(
+                    "    interval-hours {}\n",
+                    self.updates.interval_hours.clamp(1, 720)
+                ));
+            }
+            if !self.updates.check_system {
+                out.push_str("    check-system false\n");
+            }
+            if !self.updates.check_profile {
+                out.push_str("    check-profile false\n");
+            }
+            out.push_str("}\n\n");
+        }
+
         out.push_str("pinned {\n");
         for app in &self.pinned_apps {
             out.push_str(&format!("    app \"{}\"\n", escape_kdl_str(app)));
@@ -1884,6 +1971,10 @@ mod tests {
         cfg.taskbar.show_search = false;
         cfg.taskbar.show_date = false;
         cfg.taskbar.show_desktop_sliver = false;
+        cfg.updates.enabled = false;
+        cfg.updates.interval_hours = 168;
+        cfg.updates.check_system = true;
+        cfg.updates.check_profile = false;
 
         let kdl = cfg.to_kdl_string();
         let parsed = VexelConfig::from_kdl_str(&kdl).expect("serialized KDL must re-parse");
@@ -1920,6 +2011,7 @@ mod tests {
         assert_eq!(parsed.night_light_temp_k, 3600);
         assert_eq!(parsed.vrr, VrrMode::OnDemand);
         assert_eq!(parsed.taskbar, cfg.taskbar);
+        assert_eq!(parsed.updates, cfg.updates);
         assert!(parsed.window_rules[0].matches("org.pulseaudio.pavucontrol", "Volume"));
         assert!(!parsed.window_rules[0].matches("firefox", "Volume"));
         assert_eq!(parsed.keybinds.len(), cfg.keybinds.len());

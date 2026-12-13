@@ -12,6 +12,7 @@ pub enum DropdownId {
     OutputScale,
     IdleLock,
     IdleSuspend,
+    UpdateInterval,
     Timezone,
     Locale,
     DefaultApp(usize),

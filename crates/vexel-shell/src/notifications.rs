@@ -21,6 +21,20 @@ pub enum Urgency {
     Critical,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastHit {
+    Action(u32),
+    Dismiss(u32),
+}
+
+impl ToastHit {
+    pub fn id(self) -> u32 {
+        match self {
+            ToastHit::Action(id) | ToastHit::Dismiss(id) => id,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NotificationItem {
     pub id: u32,
@@ -28,6 +42,7 @@ pub struct NotificationItem {
     pub summary: String,
     pub body: String,
     pub urgency: Urgency,
+    pub action: Option<(String, String)>,
     pub timestamp: String,
     pub created_at: Instant,
     pub expires_at: Instant,
@@ -43,6 +58,7 @@ pub enum NotificationEvent {
         summary: String,
         body: String,
         urgency: Urgency,
+        action: Option<(String, String)>,
         timeout_ms: i32,
     },
     Closed {
@@ -67,7 +83,11 @@ impl DbusNotifyService {
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl DbusNotifyService {
     fn get_capabilities(&self) -> Vec<String> {
-        vec!["body".to_string(), "persistence".to_string()]
+        vec![
+            "body".to_string(),
+            "persistence".to_string(),
+            "actions".to_string(),
+        ]
     }
 
     fn get_server_information(&self) -> (String, String, String, String) {
@@ -87,7 +107,7 @@ impl DbusNotifyService {
         _app_icon: &str,
         summary: &str,
         body: &str,
-        _actions: Vec<String>,
+        actions: Vec<String>,
         hints: HashMap<String, Value<'_>>,
         expire_timeout: i32,
     ) -> u32 {
@@ -103,6 +123,36 @@ impl DbusNotifyService {
             _ => Urgency::Normal,
         };
 
+        let hint_cmd = hints
+            .get("x-vexel-action-cmd")
+            .and_then(|v| <&str>::try_from(v).ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let mut action = None;
+        for [key_raw, label_raw] in actions.as_chunks::<2>().0 {
+            let key = key_raw.trim();
+            let label = label_raw.trim();
+            if let Some(cmd) = key.strip_prefix("exec:") {
+                let cmd = cmd.trim();
+                if !cmd.is_empty() {
+                    let lbl = if label.is_empty() { "Open" } else { label };
+                    action = Some((lbl.to_string(), cmd.to_string()));
+                    break;
+                }
+            } else if let Some(ref cmd) = hint_cmd {
+                let lbl = if label.is_empty() { "Open" } else { label };
+                action = Some((lbl.to_string(), cmd.clone()));
+                break;
+            }
+        }
+        if action.is_none() {
+            if let Some(cmd) = hint_cmd {
+                action = Some(("Open".to_string(), cmd));
+            }
+        }
+
         let _ = self.tx.send(NotificationEvent::Added {
             id,
             replaces_id,
@@ -110,6 +160,7 @@ impl DbusNotifyService {
             summary: summary.to_string(),
             body: body.to_string(),
             urgency,
+            action,
             timeout_ms: expire_timeout,
         });
         self.wake();
@@ -191,7 +242,7 @@ pub struct NotificationStore {
     pub items: Vec<NotificationItem>,
     pub dnd: bool,
     pub hovered_toast_id: Option<u32>,
-    pub hit_zones: Vec<(HitRect, u32)>,
+    pub hit_zones: Vec<(HitRect, ToastHit)>,
     pub render_scale: f32,
 }
 
@@ -215,6 +266,7 @@ impl NotificationStore {
         summary: String,
         body: String,
         urgency: Urgency,
+        action: Option<(String, String)>,
         timeout_ms: i32,
     ) {
         let now = Instant::now();
@@ -225,6 +277,8 @@ impl NotificationStore {
             Duration::from_millis((timeout_ms as u64).clamp(1500, 15000))
         } else if urgency == Urgency::Critical {
             Duration::from_secs(10)
+        } else if action.is_some() {
+            Duration::from_secs(8)
         } else {
             Duration::from_secs(5)
         };
@@ -245,6 +299,7 @@ impl NotificationStore {
             },
             body: clean_body,
             urgency,
+            action,
             timestamp: ts,
             created_at: now,
             expires_at: now + dur,
@@ -313,24 +368,37 @@ impl NotificationStore {
         changed
     }
 
-    pub fn hit_test_toast(&self, px: f64, py: f64) -> Option<u32> {
+    pub fn action_cmd_for(&self, id: u32) -> Option<String> {
+        self.items
+            .iter()
+            .find(|n| n.id == id)
+            .and_then(|n| n.action.as_ref().map(|(_, cmd)| cmd.clone()))
+    }
+
+    pub fn hit_test_toast(&self, px: f64, py: f64) -> Option<ToastHit> {
         let s = self.render_scale as f64;
-        for (rect, id) in &self.hit_zones {
+        for (rect, hit) in &self.hit_zones {
             if rect.contains(px * s, py * s) {
-                return Some(*id);
+                return Some(*hit);
             }
         }
         None
     }
 
     pub fn desired_toast_surface_size(&self) -> Option<(u32, u32)> {
-        let count = self.active_toasts().len();
-        if count == 0 {
+        let active = self.active_toasts();
+        if active.is_empty() {
             return None;
         }
-        let card_h: u32 = vexel_ui::scale_logical_u32(82);
         let gap: u32 = vexel_ui::scale_logical_u32(8);
-        let total_h = (count as u32) * card_h + ((count as u32).saturating_sub(1)) * gap;
+        let mut total_h: u32 = 0;
+        for (i, item) in active.iter().enumerate() {
+            let h = if item.action.is_some() { 104 } else { 82 };
+            total_h += vexel_ui::scale_logical_u32(h);
+            if i + 1 < active.len() {
+                total_h += gap;
+            }
+        }
         Some((vexel_ui::scale_logical_u32(360), total_h))
     }
 
@@ -375,7 +443,6 @@ impl NotificationStore {
         let meta_sz = (theme.typography.base_size * s * 0.76).clamp(9.5, 30.0);
 
         let w = canvas.width() as i32;
-        let card_h = (82.0 * s).round() as i32;
         let gap = (8.0 * s).round() as i32;
         let radius = (theme.geometry.popover_radius.max(6) as f32) * s;
         let pad = (12.0 * s).round() as i32;
@@ -389,8 +456,13 @@ impl NotificationStore {
             .cloned()
             .collect();
 
-        for (idx, item) in toasts.iter().enumerate() {
-            let y = (idx as i32) * (card_h + gap);
+        let mut y = 0i32;
+        for item in &toasts {
+            let card_h = if item.action.is_some() {
+                (104.0 * s).round() as i32
+            } else {
+                (82.0 * s).round() as i32
+            };
             let rect = HitRect { x: 0, y, w, h: card_h };
 
             canvas.fill_rounded_rect(
@@ -465,13 +537,19 @@ impl NotificationStore {
                     align: TextAlign::Right,
                 },
             );
+            let close_rect = HitRect {
+                x: w - pad - (18.0 * s).round() as i32,
+                y: meta_y - (2.0 * s).round() as i32,
+                w: (20.0 * s).round() as i32,
+                h: meta_h + (4.0 * s).round() as i32,
+            };
             text.draw_text(
                 canvas,
                 "×",
-                w - pad - (16.0 * s).round() as i32,
-                meta_y - (2.0 * s).round() as i32,
-                (18.0 * s).round() as i32,
-                meta_h + (2.0 * s).round() as i32,
+                close_rect.x,
+                close_rect.y,
+                close_rect.w,
+                close_rect.h,
                 TextStyle {
                     font_family: Some(&ui_font),
                     monospace: false,
@@ -481,6 +559,7 @@ impl NotificationStore {
                     align: TextAlign::Center,
                 },
             );
+            self.hit_zones.push((close_rect, ToastHit::Dismiss(item.id)));
 
             // Summary
             let sum_y = meta_y + meta_h + (2.0 * s).round() as i32;
@@ -524,6 +603,55 @@ impl NotificationStore {
                 );
             }
 
+            // Action pill button (if actionable notification)
+            if let Some((ref label, _)) = item.action {
+                let btn_h = (22.0 * s).round() as i32;
+                let btn_y = y + card_h - (10.0 * s).round() as i32 - btn_h;
+                let btn_style = TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: meta_sz,
+                    bold: true,
+                    color: accent,
+                    align: TextAlign::Center,
+                };
+                let label_w = text.measure_width(label, btn_style).ceil() as i32;
+                let btn_w = (label_w + (20.0 * s).round() as i32).clamp((68.0 * s).round() as i32, content_w);
+                let btn_rect = HitRect {
+                    x: w - pad - btn_w,
+                    y: btn_y,
+                    w: btn_w,
+                    h: btn_h,
+                };
+                canvas.fill_rounded_rect(
+                    btn_rect.x as f32,
+                    btn_rect.y as f32,
+                    btn_rect.w as f32,
+                    btn_rect.h as f32,
+                    (4.0 * s).clamp(3.0, 7.0),
+                    accent.with_alpha(40),
+                );
+                canvas.stroke_rounded_rect(
+                    btn_rect.x as f32,
+                    btn_rect.y as f32,
+                    btn_rect.w as f32,
+                    btn_rect.h as f32,
+                    (4.0 * s).clamp(3.0, 7.0),
+                    (1.0 * s).max(1.0),
+                    accent,
+                );
+                text.draw_text(
+                    canvas,
+                    label,
+                    btn_rect.x,
+                    btn_rect.y,
+                    btn_rect.w,
+                    btn_rect.h,
+                    btn_style,
+                );
+                self.hit_zones.push((btn_rect, ToastHit::Action(item.id)));
+            }
+
             // Subtle remaining-time progress line along bottom
             let total = item.expires_at.saturating_duration_since(item.created_at).as_secs_f32().max(0.1);
             let rem = item.expires_at.saturating_duration_since(now).as_secs_f32().clamp(0.0, total);
@@ -540,7 +668,13 @@ impl NotificationStore {
                 stripe_col.with_alpha(150),
             );
 
-            self.hit_zones.push((rect, item.id));
+            let card_hit = if item.action.is_some() {
+                ToastHit::Action(item.id)
+            } else {
+                ToastHit::Dismiss(item.id)
+            };
+            self.hit_zones.push((rect, card_hit));
+            y += card_h + gap;
         }
     }
 }
