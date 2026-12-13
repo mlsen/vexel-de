@@ -267,7 +267,15 @@ fn pick_best_drm_mode(modes: &[DrmMode], preferred_env: Option<(u16, u16)>) -> O
 fn is_virtual_drm_driver(driver: &str) -> bool {
     matches!(
         driver.to_ascii_lowercase().as_str(),
-        "bochs-drm" | "bochs" | "virtio_gpu" | "qxl" | "vmwgfx" | "simpledrm" | "vkms" | "cirrus"
+        "bochs-drm"
+            | "bochs"
+            | "virtio_gpu"
+            | "virtio-gpu"
+            | "qxl"
+            | "vmwgfx"
+            | "simpledrm"
+            | "vkms"
+            | "cirrus"
     )
 }
 
@@ -421,7 +429,6 @@ fn recommend_output_scale(
     is_virtual_drm: bool,
     virtual_host_dpi: Option<f64>,
     output_scales: &HashMap<String, f32>,
-    config_ui_scale: Option<f32>,
     fallback_scale: f64,
     cli_override: bool,
 ) -> (f64, Option<f64>) {
@@ -439,11 +446,8 @@ fn recommend_output_scale(
         return ((configured as f64).clamp(0.5, 3.0), measured_dpi);
     }
 
-    if let Some(global_cfg) = config_ui_scale {
-        return ((global_cfg as f64).clamp(0.5, 3.0), measured_dpi);
-    }
-
-    // Auto-DPI scaling:
+    // Auto-DPI scaling (note: VexelConfig::default().ui_scale is Some(1.15) and default vexel.kdl
+    // sets `scale 1.25`, so `fallback_scale` must only be used when no DPI/HiDPI signal exists):
     // - Physical monitors: real EDID dimensions against standard 96 DPI baseline
     // - Virtual GPUs (QEMU/KVM): ignore QEMU's synthetic 100-DPI EDID; prefer host DPI hint
     //   (`-smbios type=1,sku=vexel-dpi:<DPI>`) or fall back to resolution-based HiDPI heuristic.
@@ -714,11 +718,10 @@ pub fn run_drm_backend(
             is_virtual_drm,
             virtual_host_dpi,
             &state.config.output_scales,
-            state.config.ui_scale,
             initial_scale,
             cli_scale_override,
         );
-        if surfaces.is_empty() && state.config.ui_scale.is_none() && !cli_scale_override {
+        if surfaces.is_empty() {
             state.theme.typography.ui_scale = out_scale as f32;
         }
         output.change_current_state(
@@ -1052,7 +1055,6 @@ pub fn run_drm_backend(
                                         is_virtual_drm,
                                         virtual_host_dpi,
                                         &state.config.output_scales,
-                                        state.config.ui_scale,
                                         state.output_scale_f64(),
                                         cli_scale_override,
                                     );
@@ -1068,10 +1070,7 @@ pub fn run_drm_backend(
                                     );
                                     s.output.set_preferred(out_mode);
                                     if scale_changed {
-                                        if state.primary_output().as_ref() == Some(&s.output)
-                                            && state.config.ui_scale.is_none()
-                                            && !cli_scale_override
-                                        {
+                                        if state.primary_output().as_ref() == Some(&s.output) {
                                             state.theme.typography.ui_scale = new_scale as f32;
                                         }
                                         let mut map = layer_map_for_output(&s.output);
@@ -1194,7 +1193,6 @@ pub fn run_drm_backend(
                         is_virtual_drm,
                         virtual_host_dpi,
                         &state.config.output_scales,
-                        state.config.ui_scale,
                         fallback_scale,
                         cli_scale_override,
                     );
@@ -1565,40 +1563,40 @@ mod tests {
     #[test]
     fn physical_monitors_auto_scale_from_96_dpi_baseline() {
         let empty = HashMap::new();
-        // 24" 1080p (92 DPI) -> 1.0
-        let (s, _) = recommend_output_scale("DP-1", 1920, 1080, 527, 296, false, None, &empty, None, 1.0, false);
+        // 24" 1080p (92 DPI) -> 1.0 (even when default fallback_scale is 1.25 from vexel.kdl)
+        let (s, _) = recommend_output_scale("DP-1", 1920, 1080, 527, 296, false, None, &empty, 1.25, false);
         assert_eq!(s, 1.0);
         // 27" 1440p (109 DPI) -> 1.0
-        let (s, _) = recommend_output_scale("DP-1", 2560, 1440, 597, 336, false, None, &empty, None, 1.0, false);
+        let (s, _) = recommend_output_scale("DP-1", 2560, 1440, 597, 336, false, None, &empty, 1.25, false);
         assert_eq!(s, 1.0);
         // 32" 4K (138 DPI) -> 1.5
-        let (s, _) = recommend_output_scale("DP-1", 3840, 2160, 708, 398, false, None, &empty, None, 1.0, false);
+        let (s, _) = recommend_output_scale("DP-1", 3840, 2160, 708, 398, false, None, &empty, 1.25, false);
         assert_eq!(s, 1.5);
         // 28" 3840x2560 (164 DPI) -> 1.75
-        let (s, _) = recommend_output_scale("DP-1", 3840, 2560, 594, 396, false, None, &empty, None, 1.0, false);
+        let (s, _) = recommend_output_scale("DP-1", 3840, 2560, 594, 396, false, None, &empty, 1.25, false);
         assert_eq!(s, 1.75);
         // 24" 4K (185 DPI) -> 2.0
-        let (s, _) = recommend_output_scale("DP-1", 3840, 2160, 527, 296, false, None, &empty, None, 1.0, false);
+        let (s, _) = recommend_output_scale("DP-1", 3840, 2160, 527, 296, false, None, &empty, 1.25, false);
         assert_eq!(s, 2.0);
         // 14" 1080p laptop (158 DPI) capped by 720p logical floor -> 1.5
-        let (s, _) = recommend_output_scale("eDP-1", 1920, 1080, 309, 174, false, None, &empty, None, 1.0, false);
+        let (s, _) = recommend_output_scale("eDP-1", 1920, 1080, 309, 174, false, None, &empty, 1.25, false);
         assert_eq!(s, 1.5);
     }
 
     #[test]
     fn virtual_drm_ignores_synthetic_100dpi_edid_and_uses_host_hint_or_resolution() {
         let empty = HashMap::new();
-        // QEMU synthetic 100-DPI EDID on 2560x1440 with host DPI 164 -> 1.75
-        let (s, dpi) = recommend_output_scale("Virtual-1", 2560, 1440, 650, 366, true, Some(164.0), &empty, None, 1.0, false);
+        // QEMU synthetic 100-DPI EDID on 2560x1440 with host DPI 163 -> 1.75 (not blocked by 1.25 fallback!)
+        let (s, dpi) = recommend_output_scale("Virtual-1", 2560, 1440, 650, 366, true, Some(163.0), &empty, 1.25, false);
         assert_eq!(s, 1.75);
-        assert_eq!(dpi, Some(164.0));
+        assert_eq!(dpi, Some(163.0));
 
         // QEMU synthetic 100-DPI EDID on 1920x1080 with host DPI 192 -> 1.5 (logical 1280x720)
-        let (s, _) = recommend_output_scale("Virtual-1", 1920, 1080, 488, 274, true, Some(192.0), &empty, None, 1.0, false);
+        let (s, _) = recommend_output_scale("Virtual-1", 1920, 1080, 488, 274, true, Some(192.0), &empty, 1.25, false);
         assert_eq!(s, 1.5);
 
         // Generic VM without host DPI hint maximized to 4K -> 1.75 resolution fallback
-        let (s, dpi) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, None, &empty, None, 1.0, false);
+        let (s, dpi) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, None, &empty, 1.25, false);
         assert_eq!(s, 1.75);
         assert_eq!(dpi, None);
     }
@@ -1608,10 +1606,10 @@ mod tests {
         let mut per_out = HashMap::new();
         per_out.insert("Virtual-1".to_string(), 1.25);
 
-        let (s, _) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, Some(192.0), &per_out, None, 1.0, false);
+        let (s, _) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, Some(192.0), &per_out, 1.0, false);
         assert_eq!(s, 1.25);
 
-        let (s, _) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, Some(192.0), &per_out, None, 2.0, true);
+        let (s, _) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, Some(192.0), &per_out, 2.0, true);
         assert_eq!(s, 2.0);
 
         assert_eq!(parse_dpi_from_dmi_sku("vexel-dpi:168"), Some(168.0));
