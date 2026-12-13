@@ -51,8 +51,8 @@ const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frapp
 
 #[derive(Debug, Clone)]
 enum PendingConfirm {
-    TrashNode { node_id: usize, name: String, size: u64 },
-    DeleteNode { node_id: usize, name: String, size: u64 },
+    TrashNode { node_id: usize, path: PathBuf, name: String, size: u64 },
+    DeleteNode { node_id: usize, path: PathBuf, name: String, size: u64 },
     RunCleanup { kind: CleanupKind, size: u64 },
 }
 
@@ -226,11 +226,15 @@ impl DiskApp {
         let Some(nid) = self.selected_node else {
             return;
         };
-        let Some(node) = self.tree.as_ref().and_then(|t| t.node(nid)) else {
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        let Some(node) = tree.node(nid) else {
             return;
         };
         self.pending_confirm = Some(PendingConfirm::TrashNode {
             node_id: nid,
+            path: tree.full_path(nid),
             name: node.name.clone(),
             size: node.size_bytes,
         });
@@ -242,11 +246,15 @@ impl DiskApp {
         let Some(nid) = self.selected_node else {
             return;
         };
-        let Some(node) = self.tree.as_ref().and_then(|t| t.node(nid)) else {
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        let Some(node) = tree.node(nid) else {
             return;
         };
         self.pending_confirm = Some(PendingConfirm::DeleteNode {
             node_id: nid,
+            path: tree.full_path(nid),
             name: node.name.clone(),
             size: node.size_bytes,
         });
@@ -259,46 +267,44 @@ impl DiskApp {
             return;
         };
         match action {
-            PendingConfirm::TrashNode { node_id, name, .. } => {
-                let path = self.tree.as_ref().map(|t| t.full_path(node_id));
-                if let Some(p) = path {
-                    match move_to_trash(&p) {
-                        Ok(()) => {
-                            if let Some(tree) = &mut self.tree {
+            PendingConfirm::TrashNode { node_id, path, name, .. } => {
+                match move_to_trash(&path) {
+                    Ok(()) => {
+                        if let Some(tree) = &mut self.tree {
+                            if tree.full_path(node_id) == path {
                                 tree.remove_node(node_id);
-                                self.selected_node = tree
-                                    .node(self.current_node)
-                                    .and_then(|n| n.children.first().copied());
                             }
-                            self.worker.send(WorkerCmd::RefreshVolumes);
-                            self.set_status(
-                                vexel_i18n::tf("disk.status.trashed", &[("name", &name)]),
-                                false,
-                            );
+                            self.selected_node = tree
+                                .node(self.current_node)
+                                .and_then(|n| n.children.first().copied());
                         }
-                        Err(err) => self.set_status(err, true),
+                        self.worker.send(WorkerCmd::RefreshVolumes);
+                        self.set_status(
+                            vexel_i18n::tf("disk.status.trashed", &[("name", &name)]),
+                            false,
+                        );
                     }
+                    Err(err) => self.set_status(err, true),
                 }
             }
-            PendingConfirm::DeleteNode { node_id, name, .. } => {
-                let path = self.tree.as_ref().map(|t| t.full_path(node_id));
-                if let Some(p) = path {
-                    match delete_permanently(&p) {
-                        Ok(()) => {
-                            if let Some(tree) = &mut self.tree {
+            PendingConfirm::DeleteNode { node_id, path, name, .. } => {
+                match delete_permanently(&path) {
+                    Ok(()) => {
+                        if let Some(tree) = &mut self.tree {
+                            if tree.full_path(node_id) == path {
                                 tree.remove_node(node_id);
-                                self.selected_node = tree
-                                    .node(self.current_node)
-                                    .and_then(|n| n.children.first().copied());
                             }
-                            self.worker.send(WorkerCmd::RefreshVolumes);
-                            self.set_status(
-                                vexel_i18n::tf("disk.status.deleted", &[("name", &name)]),
-                                false,
-                            );
+                            self.selected_node = tree
+                                .node(self.current_node)
+                                .and_then(|n| n.children.first().copied());
                         }
-                        Err(err) => self.set_status(err, true),
+                        self.worker.send(WorkerCmd::RefreshVolumes);
+                        self.set_status(
+                            vexel_i18n::tf("disk.status.deleted", &[("name", &name)]),
+                            false,
+                        );
                     }
+                    Err(err) => self.set_status(err, true),
                 }
             }
             PendingConfirm::RunCleanup { kind, .. } => {
@@ -453,6 +459,7 @@ impl DiskApp {
                             .and_then(|n| n.children.first().copied());
                         self.hovered_node = None;
                         self.scroll_row = 0;
+                        self.pending_confirm = None;
                         self.tree = Some(tree);
                         self.dirty = true;
                     }
@@ -464,7 +471,6 @@ impl DiskApp {
                     self.dirty = true;
                 }
                 WorkerEvent::CleanupFinished { ok, message } => {
-                    self.cleanup_busy = None;
                     self.set_status(message, !ok);
                 }
             }
@@ -1001,7 +1007,10 @@ impl PointerHandler for DiskApp {
                     } else {
                         0
                     };
-                    if delta != 0 && self.renderer.is_over_table(self.pointer_pos.0, self.pointer_pos.1) {
+                    if delta != 0
+                        && self.pending_confirm.is_none()
+                        && self.renderer.is_over_table(self.pointer_pos.0, self.pointer_pos.1)
+                    {
                         let total = self
                             .tree
                             .as_ref()

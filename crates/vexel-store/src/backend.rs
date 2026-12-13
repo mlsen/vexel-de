@@ -903,7 +903,7 @@ fn privileged_sh_cmd(script: &str, args: &[&str]) -> Result<Command, String> {
 }
 
 fn is_dir_writable_by_user(dir: &Path) -> bool {
-    let probe = dir.join(".vexel-write-probe");
+    let probe = dir.join(format!(".vexel-write-probe.{}", std::process::id()));
     if fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1058,9 +1058,14 @@ fn run_nix_streaming(args: &[&str], evt_tx: &Sender<WorkerEvent>) -> Result<(), 
 /// with `--option eval-cache false` and `--repair` so Nix rewrites missing `.drv`/store files.
 fn run_nix_nixpkgs_with_repair(
     args: &[&str],
+    allow_unfree: bool,
     evt_tx: &Sender<WorkerEvent>,
 ) -> Result<(), String> {
-    match run_nix_cmd_streaming(nix_nixpkgs_cmd()?, args, evt_tx) {
+    let mut base_cmd = nix_nixpkgs_cmd()?;
+    if allow_unfree {
+        base_cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
+    }
+    match run_nix_cmd_streaming(base_cmd, args, evt_tx) {
         Ok(()) => Ok(()),
         Err(err) if is_missing_store_path_err(&err) => {
             let _ = evt_tx.send(WorkerEvent::TaskLog(
@@ -1068,6 +1073,9 @@ fn run_nix_nixpkgs_with_repair(
                     .to_string(),
             ));
             let mut repair_cmd = nix_nixpkgs_cmd()?;
+            if allow_unfree {
+                repair_cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
+            }
             repair_cmd.args(["--option", "eval-cache", "false"]);
             let mut repair_args: Vec<&str> = args.to_vec();
             repair_args.push("--repair");
@@ -1079,6 +1087,9 @@ fn run_nix_nixpkgs_with_repair(
                             .to_string(),
                     ));
                     let mut fallback_cmd = nix_nixpkgs_cmd()?;
+                    if allow_unfree {
+                        fallback_cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
+                    }
                     fallback_cmd.args(["--option", "eval-cache", "false"]);
                     let mut fallback_args: Vec<&str> = args.to_vec();
                     fallback_args.push("--refresh");
@@ -1110,9 +1121,6 @@ fn is_known_unfree_attr(attr: &str) -> bool {
 fn run_nix_profile_add(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
     let flake_ref = format!("nixpkgs#{attr}");
     let allow_unfree = is_known_unfree_attr(attr);
-    if allow_unfree {
-        std::env::set_var("NIXPKGS_ALLOW_UNFREE", "1");
-    }
     let add_args: Vec<&str> = if allow_unfree {
         vec!["profile", "add", "--impure", &flake_ref]
     } else {
@@ -1123,10 +1131,10 @@ fn run_nix_profile_add(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), S
     } else {
         vec!["profile", "install", &flake_ref]
     };
-    match run_nix_nixpkgs_with_repair(&add_args, evt_tx) {
+    match run_nix_nixpkgs_with_repair(&add_args, allow_unfree, evt_tx) {
         Ok(()) => Ok(()),
         Err(err) if is_unknown_subcommand_err(&err) => {
-            run_nix_nixpkgs_with_repair(&install_args, evt_tx)
+            run_nix_nixpkgs_with_repair(&install_args, allow_unfree, evt_tx)
         }
         Err(err) => Err(err),
     }
@@ -1142,11 +1150,15 @@ fn run_nix_profile_remove(
 ) -> (Result<(), String>, Vec<InstalledProfilePkg>) {
     let mut res = run_nix_streaming(&["profile", "remove", element_key], evt_tx);
     let mut list = query_profile_list();
-    let still_present = list.iter().find(|p| {
-        p.element_key.eq_ignore_ascii_case(element_key)
-            || p.attr.eq_ignore_ascii_case(attr)
-    });
-    if let Some(rem) = still_present.cloned() {
+    let is_still_there = |pkgs: &[InstalledProfilePkg]| -> Option<InstalledProfilePkg> {
+        pkgs.iter()
+            .find(|p| {
+                p.element_key.eq_ignore_ascii_case(element_key)
+                    || p.attr.eq_ignore_ascii_case(attr)
+            })
+            .cloned()
+    };
+    if let Some(rem) = is_still_there(&list) {
         let fallback_key = if !rem.element_key.eq_ignore_ascii_case(element_key) {
             rem.element_key.as_str()
         } else {
@@ -1157,6 +1169,11 @@ fn run_nix_profile_remove(
             list = query_profile_list();
         }
     }
+    if res.is_ok() && is_still_there(&list).is_some() {
+        res = Err(format!(
+            "Package '{attr}' is still present in nix profile after removal attempt"
+        ));
+    }
     (res, list)
 }
 
@@ -1164,10 +1181,10 @@ fn run_nix_profile_upgrade_all(evt_tx: &Sender<WorkerEvent>) -> Result<(), Strin
     match run_nix_streaming(&["profile", "upgrade", "--all"], evt_tx) {
         Ok(()) => Ok(()),
         Err(err) if err.contains("flake-registry.json") && has_local_nixpkgs_registry() => {
-            run_nix_nixpkgs_with_repair(&["profile", "upgrade", "--all"], evt_tx)
+            run_nix_nixpkgs_with_repair(&["profile", "upgrade", "--all"], false, evt_tx)
         }
         Err(err) if is_missing_store_path_err(&err) => {
-            run_nix_nixpkgs_with_repair(&["profile", "upgrade", "--all"], evt_tx)
+            run_nix_nixpkgs_with_repair(&["profile", "upgrade", "--all"], false, evt_tx)
         }
         Err(err) => Err(err),
     }
@@ -1557,7 +1574,7 @@ fn search_nixpkgs_fast_eval(query: &str) -> Result<Vec<PackageEntry>, String> {
 }
 
 fn search_nixpkgs_full(query: &str) -> Result<Vec<PackageEntry>, String> {
-    let out = run_nix_nixpkgs_output_with_repair(&["search", "nixpkgs", query, "--json"])?;
+    let out = run_nix_nixpkgs_output_with_repair(&["search", "nixpkgs", "--json", "--", query])?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format_nix_failure(out.status, &stderr, "nix search failed"));

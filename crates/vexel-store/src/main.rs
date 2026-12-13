@@ -431,6 +431,8 @@ impl StoreApp {
                 if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
                     let attr = pkg.attr.clone();
                     self.clear_status();
+                    self.busy_label = Some(vexel_i18n::tf("store.status.running", &[("pkg", &attr)]));
+                    self.dirty = true;
                     self.worker.send(WorkerCmd::RunOnce(attr));
                 }
             }
@@ -486,6 +488,8 @@ impl StoreApp {
                     return;
                 }
                 self.clear_status();
+                self.busy_label = Some(vexel_i18n::t("store.updates.checking"));
+                self.dirty = true;
                 self.worker.send(WorkerCmd::CheckUpdates {
                     force: true,
                     notify: false,
@@ -497,6 +501,8 @@ impl StoreApp {
                 }
                 self.clear_status();
                 self.clear_logs();
+                self.busy_label = Some(vexel_i18n::t("store.status.upgrading"));
+                self.dirty = true;
                 self.worker.send(WorkerCmd::UpgradeAll);
             }
             StoreHit::GarbageCollect => {

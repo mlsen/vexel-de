@@ -604,11 +604,14 @@ impl ScanCounters {
     }
 }
 
+const MAX_SCAN_DEPTH: u32 = 256;
+
 fn scan_subtree_recursive(
     path: &Path,
     root_dev: u64,
     cancel: &AtomicBool,
     counters: &ScanCounters,
+    depth: u32,
 ) -> TempNode {
     let name = path
         .file_name()
@@ -616,7 +619,7 @@ fn scan_subtree_recursive(
         .map(ToString::to_string)
         .unwrap_or_else(|| path.display().to_string());
 
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) || depth >= MAX_SCAN_DEPTH {
         return TempNode {
             name,
             is_dir: true,
@@ -666,7 +669,7 @@ fn scan_subtree_recursive(
         }
         if ft.is_dir() {
             let child_path = entry.path();
-            let sub = scan_subtree_recursive(&child_path, root_dev, cancel, counters);
+            let sub = scan_subtree_recursive(&child_path, root_dev, cancel, counters, depth + 1);
             total_bytes = total_bytes.saturating_add(sub.size_bytes);
             total_items = total_items.saturating_add(sub.item_count).saturating_add(1);
             children.push(sub);
@@ -831,7 +834,7 @@ pub fn scan_directory_tree(
                 }
                 let next = q.lock().ok().and_then(|mut v| v.pop());
                 let Some(dir) = next else { break };
-                let sub = scan_subtree_recursive(&dir, root_dev, cancel_ref, c);
+                let sub = scan_subtree_recursive(&dir, root_dev, cancel_ref, c, 1);
                 if let Ok(mut out) = res.lock() {
                     out.push(sub);
                 }
@@ -846,17 +849,17 @@ pub fn scan_directory_tree(
     all_children.extend(top_files);
     all_children.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
 
-    let total_bytes: u64 = all_children.iter().map(|c| c.size_bytes).sum();
-    let total_items: u64 = all_children
+    let total_bytes: u64 = all_children
         .iter()
-        .map(|c| {
-            if c.is_dir {
-                c.item_count.saturating_add(1)
-            } else {
-                c.item_count
-            }
-        })
-        .sum();
+        .fold(0u64, |acc, c| acc.saturating_add(c.size_bytes));
+    let total_items: u64 = all_children.iter().fold(0u64, |acc, c| {
+        let add = if c.is_dir {
+            c.item_count.saturating_add(1)
+        } else {
+            c.item_count
+        };
+        acc.saturating_add(add)
+    });
 
     let root_temp = TempNode {
         name: root_name,
@@ -877,17 +880,46 @@ pub fn scan_directory_tree(
     }
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
 /// Returns true if deleting `path` is refused for safety (system root or critical top-level dirs).
 pub fn is_protected_path(path: &Path) -> bool {
     let protected = [
         "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/nix", "/nix/store",
         "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var",
     ];
-    if protected.iter().any(|p| path == Path::new(p)) {
+    let check_one = |candidate: &Path| -> bool {
+        if protected.iter().any(|p| candidate == Path::new(p)) {
+            return true;
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() && candidate == Path::new(&home) {
+                return true;
+            }
+        }
+        false
+    };
+    let lex = normalize_lexical(path);
+    if check_one(path) || check_one(&lex) {
         return true;
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() && path == Path::new(&home) {
+    if let Ok(canon) = fs::canonicalize(path) {
+        if check_one(&canon) {
             return true;
         }
     }
@@ -960,7 +992,9 @@ pub fn move_to_trash(path: &Path) -> Result<(), String> {
         .unwrap_or("item");
     let mut candidate = base_name.to_string();
     let mut suffix = 1u32;
-    while files_dir.join(&candidate).exists() || info_dir.join(format!("{candidate}.trashinfo")).exists() {
+    while fs::symlink_metadata(files_dir.join(&candidate)).is_ok()
+        || fs::symlink_metadata(info_dir.join(format!("{candidate}.trashinfo"))).is_ok()
+    {
         candidate = format!("{base_name}.{suffix}");
         suffix += 1;
     }
@@ -1222,7 +1256,10 @@ pub fn scan_cleanup_targets() -> Vec<CleanupEntry> {
 }
 
 fn clear_dir_contents(dir: &Path, skip_names: &[&str]) -> Result<(), String> {
-    if !dir.is_dir() {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return Ok(());
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
         return Ok(());
     }
     let rd = fs::read_dir(dir).map_err(|e| e.to_string())?;
@@ -1252,6 +1289,12 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+fn is_setuid_root_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.mode() & 0o4000) != 0 && m.uid() == 0)
+        .unwrap_or(false)
+}
+
 fn run_privileged_command(program: &str, args: &[&str]) -> Result<std::process::ExitStatus, String> {
     let is_root = unsafe { libc::geteuid() } == 0;
     let mut cmd = if is_root {
@@ -1264,9 +1307,9 @@ fn run_privileged_command(program: &str, args: &[&str]) -> Result<std::process::
         Path::new("/bin/pkexec"),
     ]
     .into_iter()
-    .find(|p| p.is_file())
+    .find(|p| is_setuid_root_file(p))
     .map(Path::to_path_buf)
-    .or_else(|| find_in_path("pkexec"))
+    .or_else(|| find_in_path("pkexec").filter(|p| is_setuid_root_file(p)))
     {
         let mut c = Command::new(pkexec);
         c.arg(program).args(args);
@@ -1276,7 +1319,7 @@ fn run_privileged_command(program: &str, args: &[&str]) -> Result<std::process::
         c.args(["--background=", "--", program]).args(args);
         c
     } else {
-        return Err("Neither pkexec nor run0 found".to_string());
+        return Err("Neither setuid pkexec nor run0 found".to_string());
     };
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())

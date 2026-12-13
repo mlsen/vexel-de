@@ -127,10 +127,8 @@ pub fn save_cached_report(report: &UpdateCheckReport) {
     }
     if let Ok(json) = serde_json::to_string_pretty(report) {
         let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
-        if fs::write(&tmp, json).is_ok() {
-            if fs::rename(&tmp, &path).is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
+        if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
