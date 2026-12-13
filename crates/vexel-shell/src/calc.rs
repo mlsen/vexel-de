@@ -23,7 +23,7 @@ pub fn evaluate_math(raw: &str) -> Option<(String, String)> {
 
     let bytes = expr.as_bytes();
     let mut pos = 0;
-    let val = parse_expr(bytes, &mut pos)?;
+    let val = parse_expr(bytes, &mut pos, 0)?;
     skip_ws(bytes, &mut pos);
     if pos != bytes.len() || !val.is_finite() {
         return None;
@@ -38,24 +38,29 @@ pub fn evaluate_math(raw: &str) -> Option<(String, String)> {
     Some((expr, formatted))
 }
 
+const MAX_CALC_DEPTH: u8 = 64;
+
 fn skip_ws(b: &[u8], pos: &mut usize) {
     while *pos < b.len() && b[*pos].is_ascii_whitespace() {
         *pos += 1;
     }
 }
 
-fn parse_expr(b: &[u8], pos: &mut usize) -> Option<f64> {
-    let mut val = parse_term(b, pos)?;
+fn parse_expr(b: &[u8], pos: &mut usize, depth: u8) -> Option<f64> {
+    if depth >= MAX_CALC_DEPTH {
+        return None;
+    }
+    let mut val = parse_term(b, pos, depth + 1)?;
     loop {
         skip_ws(b, pos);
         match b.get(*pos) {
             Some(b'+') => {
                 *pos += 1;
-                val += parse_term(b, pos)?;
+                val += parse_term(b, pos, depth + 1)?;
             }
             Some(b'-') => {
                 *pos += 1;
-                val -= parse_term(b, pos)?;
+                val -= parse_term(b, pos, depth + 1)?;
             }
             _ => break,
         }
@@ -63,18 +68,21 @@ fn parse_expr(b: &[u8], pos: &mut usize) -> Option<f64> {
     Some(val)
 }
 
-fn parse_term(b: &[u8], pos: &mut usize) -> Option<f64> {
-    let mut val = parse_factor(b, pos)?;
+fn parse_term(b: &[u8], pos: &mut usize, depth: u8) -> Option<f64> {
+    if depth >= MAX_CALC_DEPTH {
+        return None;
+    }
+    let mut val = parse_factor(b, pos, depth + 1)?;
     loop {
         skip_ws(b, pos);
         match b.get(*pos) {
             Some(b'*') => {
                 *pos += 1;
-                val *= parse_factor(b, pos)?;
+                val *= parse_factor(b, pos, depth + 1)?;
             }
             Some(b'/') => {
                 *pos += 1;
-                let rhs = parse_factor(b, pos)?;
+                let rhs = parse_factor(b, pos, depth + 1)?;
                 if rhs == 0.0 {
                     return None;
                 }
@@ -82,7 +90,7 @@ fn parse_term(b: &[u8], pos: &mut usize) -> Option<f64> {
             }
             Some(b'%') => {
                 *pos += 1;
-                let rhs = parse_factor(b, pos)?;
+                let rhs = parse_factor(b, pos, depth + 1)?;
                 if rhs == 0.0 {
                     return None;
                 }
@@ -94,20 +102,23 @@ fn parse_term(b: &[u8], pos: &mut usize) -> Option<f64> {
     Some(val)
 }
 
-fn parse_factor(b: &[u8], pos: &mut usize) -> Option<f64> {
+fn parse_factor(b: &[u8], pos: &mut usize, depth: u8) -> Option<f64> {
+    if depth >= MAX_CALC_DEPTH {
+        return None;
+    }
     skip_ws(b, pos);
     match b.get(*pos) {
         Some(b'+') => {
             *pos += 1;
-            parse_factor(b, pos)
+            parse_factor(b, pos, depth + 1)
         }
         Some(b'-') => {
             *pos += 1;
-            Some(-parse_factor(b, pos)?)
+            Some(-parse_factor(b, pos, depth + 1)?)
         }
         Some(b'(') => {
             *pos += 1;
-            let val = parse_expr(b, pos)?;
+            let val = parse_expr(b, pos, depth + 1)?;
             skip_ws(b, pos);
             if b.get(*pos) != Some(&b')') {
                 return None;

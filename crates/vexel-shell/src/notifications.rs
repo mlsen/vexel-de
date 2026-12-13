@@ -123,35 +123,12 @@ impl DbusNotifyService {
             _ => Urgency::Normal,
         };
 
-        let hint_cmd = hints
-            .get("x-vexel-action-cmd")
-            .and_then(|v| <&str>::try_from(v).ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-
-        let mut action = None;
-        for [key_raw, label_raw] in actions.as_chunks::<2>().0 {
-            let key = key_raw.trim();
-            let label = label_raw.trim();
-            if let Some(cmd) = key.strip_prefix("exec:") {
-                let cmd = cmd.trim();
-                if !cmd.is_empty() {
-                    let lbl = if label.is_empty() { "Open" } else { label };
-                    action = Some((lbl.to_string(), cmd.to_string()));
-                    break;
-                }
-            } else if let Some(ref cmd) = hint_cmd {
-                let lbl = if label.is_empty() { "Open" } else { label };
-                action = Some((lbl.to_string(), cmd.clone()));
-                break;
-            }
-        }
-        if action.is_none() {
-            if let Some(cmd) = hint_cmd {
-                action = Some(("Open".to_string(), cmd));
-            }
-        }
+        // Security: never accept arbitrary command execution strings (`exec:` or `x-vexel-action-cmd`)
+        // from untrusted public D-Bus `org.freedesktop.Notifications.Notify` callers.
+        // Trusted actionable toasts (e.g. VEXEL Store updates) arrive exclusively over the local
+        // UID-verified `vexel-shell` control socket (`notify_action`).
+        let _ = actions;
+        let action: Option<(String, String)> = None;
 
         let _ = self.tx.send(NotificationEvent::Added {
             id,

@@ -503,10 +503,7 @@ impl ShellApp {
         let mut cfg = load_shell_config();
         cfg.pinned_apps = self.pinned_execs.clone();
         if let Some(path) = user_config_path() {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(&path, cfg.to_kdl_string());
+            let _ = cfg.save_to_file(&path);
         }
         self.rebuild_pinned_entries();
     }
@@ -3971,6 +3968,14 @@ impl PointerHandler for ShellApp {
                         }
                     }
                     PointerEventKind::Leave { .. } => {
+                        // In Wayland, implicit pointer grab keeps Leave suppressed until button release;
+                        // receiving Leave while a drag is still active means release happened off-surface.
+                        if let Some(drag) = self.taskbar_drag.take() {
+                            self.clear_bar_drag_visuals();
+                            if let TaskbarDrag::Pinned { active: true, .. } = drag {
+                                self.save_pinned_execs();
+                            }
+                        }
                         if self.bars[bar_idx].taskbar.hovered.is_some() {
                             self.bars[bar_idx].taskbar.hovered = None;
                             self.bars[bar_idx].dirty = true;
@@ -4275,12 +4280,33 @@ fn load_initial_theme() -> Theme {
     })
 }
 
+fn peer_uid_matches(stream: &std::os::unix::net::UnixStream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && cred.uid == unsafe { libc::geteuid() }
+}
+
 fn bind_shell_control_socket() -> Option<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
     let path = default_shell_socket_path();
     if path.exists() {
         let _ = fs::remove_file(&path);
     }
     let listener = UnixListener::bind(&path).ok()?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     listener.set_nonblocking(true).ok()?;
     info!(socket = %path.display(), "vexel-shell control socket listening");
     Some(listener)
@@ -4290,6 +4316,10 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
+                if !peer_uid_matches(&stream) {
+                    warn!("rejected vexel-shell control socket connection from mismatched peer UID");
+                    continue;
+                }
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
                 let reader = BufReader::new(stream);
                 for line in reader.lines().map_while(Result::ok) {

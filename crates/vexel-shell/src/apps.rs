@@ -195,6 +195,7 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
         ),
     ];
 
+    let builtin_count = apps.len();
     let mut seen_names: HashSet<String> = HashSet::new();
     for a in &apps {
         seen_names.insert(a.name.to_ascii_lowercase());
@@ -242,8 +243,8 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     }
 
     // Keep pinned VEXEL core apps first, sort remaining alphabetically
-    if apps.len() > 10 {
-        apps[10..].sort_by_key(|a| a.name.to_ascii_lowercase());
+    if apps.len() > builtin_count {
+        apps[builtin_count..].sort_by_key(|a| a.name.to_lowercase());
     }
     apps
 }
@@ -409,11 +410,11 @@ fn make_badge(name: &str) -> String {
 
 /// Simple fuzzy score (higher = better match, None = no match).
 pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Some(0);
     }
-    let h = haystack.to_ascii_lowercase();
+    let h = haystack.to_lowercase();
     if h == q {
         return Some(1000);
     }

@@ -492,6 +492,9 @@ impl TrayWorker {
                         if let Ok(mut list) = owned_keys.lock() {
                             list.retain(|k| !dead_keys.contains(k));
                         }
+                        for dk in &dead_keys {
+                            dead_counts.remove(dk);
+                        }
                     }
 
                     if resolved != last_sent {
