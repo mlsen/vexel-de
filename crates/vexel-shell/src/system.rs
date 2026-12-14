@@ -1,6 +1,8 @@
 use std::fs;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,6 +10,8 @@ use vexel_protocol::sys::audio::{self, AudioSnapshot};
 use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
 use vexel_protocol::sys::network::{self, NetworkSnapshot};
 use vexel_protocol::sys::power::{self, PowerProfile};
+
+use crate::sys_events::{self, EventCoverage, SysEvent};
 
 /// Runs a subprocess with `LC_ALL=C` and a strict timeout so a stalled `bluetoothd`/NM/PipeWire
 /// daemon can never hang `SystemWorker` (and localized `nmcli` output parses reliably).
@@ -138,6 +142,10 @@ pub struct BtUpdate {
 
 enum SysCmd {
     Refresh,
+    /// Periodic safety-net tick (battery/backlight via sysfs + polling of uncovered sources).
+    IdleTick,
+    /// A D-Bus / `pactl subscribe` change notification.
+    Event(SysEvent),
     SetVolume(u8),
     ToggleMute,
     ToggleMicMute,
@@ -172,6 +180,7 @@ pub struct SystemWorker {
 impl SystemWorker {
     pub fn spawn() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SysCmd>();
+        let event_tx = cmd_tx.clone();
         let (status_tx, status_rx) = mpsc::channel::<SystemStatus>();
         let (net_tx, net_rx) = mpsc::channel::<NetUpdate>();
         let (bt_tx, bt_rx) = mpsc::channel::<BtUpdate>();
@@ -180,24 +189,39 @@ impl SystemWorker {
         let _ = thread::Builder::new()
             .name("vexel-sys-worker".into())
             .spawn(move || {
+                // Change notifications replace periodic nmcli/wpctl/playerctl/bluetoothctl/
+                // powerprofilesctl spawns; sources that cannot be subscribed keep being polled.
+                let coverage: Arc<EventCoverage> = {
+                    let tx = event_tx.clone();
+                    sys_events::spawn_watchers(move |ev| {
+                        let _ = tx.send(SysCmd::Event(ev));
+                    })
+                };
+
                 // Initial async status fetch
                 let mut last_bt = read_bluetooth_status();
                 let mut last_status = query_system_status_with_bt(last_bt.clone());
                 let mut idle_tick: u32 = 0;
                 let _ = status_tx.send(last_status.clone());
+                crate::wake::notify();
 
                 loop {
-                    let mut is_idle_poll = false;
-                    // 10s idle interval cuts idle subprocess churn in half on battery;
-                    // explicit user commands still wake immediately (0ms).
-                    let first = match cmd_rx.recv_timeout(Duration::from_secs(10)) {
+                    // Explicit user commands and change events still wake immediately (0ms).
+                    let idle_interval = if coverage.all() {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_secs(10)
+                    };
+                    let first = match cmd_rx.recv_timeout(idle_interval) {
                         Ok(cmd) => Some(cmd),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            is_idle_poll = true;
-                            Some(SysCmd::Refresh)
-                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => Some(SysCmd::IdleTick),
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+                    // Signals tend to arrive in bursts (NM state machine, track change):
+                    // give them a moment to coalesce into one refresh.
+                    if matches!(first, Some(SysCmd::Event(_))) {
+                        thread::sleep(Duration::from_millis(150));
+                    }
 
                     // Coalesce bursts (e.g. rapid volume/brightness slider dragging!)
                     let mut pending_vol: Option<u8> = None;
@@ -223,9 +247,23 @@ impl SystemWorker {
                     let mut set_sink: Option<String> = None;
                     let mut set_source: Option<String> = None;
                     let mut set_power_prof: Option<PowerProfile> = None;
+                    let mut idle_tick_req = false;
+                    let mut ev_net = false;
+                    let mut ev_bt = false;
+                    let mut ev_media = false;
+                    let mut ev_audio = false;
+                    let mut ev_power = false;
 
                     let mut handle = |c: SysCmd| match c {
                         SysCmd::Refresh => want_full_refresh = true,
+                        SysCmd::IdleTick => idle_tick_req = true,
+                        SysCmd::Event(ev) => match ev {
+                            SysEvent::Net => ev_net = true,
+                            SysEvent::Bluetooth => ev_bt = true,
+                            SysEvent::Media => ev_media = true,
+                            SysEvent::Audio => ev_audio = true,
+                            SysEvent::Power => ev_power = true,
+                        },
                         SysCmd::SetVolume(v) => pending_vol = Some(v),
                         SysCmd::ToggleMute => toggle_mute = !toggle_mute,
                         SysCmd::ToggleMicMute => toggle_mic = !toggle_mic,
@@ -261,7 +299,6 @@ impl SystemWorker {
                         handle(c);
                     }
                     while let Ok(c) = cmd_rx.try_recv() {
-                        is_idle_poll = false;
                         handle(c);
                     }
 
@@ -333,6 +370,7 @@ impl SystemWorker {
                             snapshot,
                             message: net_msg.take(),
                         });
+                        crate::wake::notify();
                     }
 
                     let mut bt_msg: Option<(bool, String)> = None;
@@ -370,6 +408,7 @@ impl SystemWorker {
                             snapshot,
                             message: bt_msg.take(),
                         });
+                        crate::wake::notify();
                     }
 
                     if let Some(sink) = set_sink {
@@ -383,6 +422,7 @@ impl SystemWorker {
                     }
                     if want_audio_snap {
                         let _ = audio_tx.send(audio::query_audio_snapshot());
+                        crate::wake::notify();
                     }
                     if let Some(p) = set_power_prof {
                         let _ = power::set_power_profile(p);
@@ -390,16 +430,67 @@ impl SystemWorker {
                     }
 
                     if want_full_refresh {
-                        idle_tick = idle_tick.wrapping_add(1);
-                        // Refresh BT on explicit toggle/refresh or every 3rd idle tick (~30s)
-                        if !is_idle_poll || toggle_bt_arg.is_some() || idle_tick.is_multiple_of(3) {
-                            last_bt = read_bluetooth_status();
-                        }
+                        last_bt = read_bluetooth_status();
                         last_status = query_system_status_with_bt(last_bt.clone());
                         if status_tx.send(last_status.clone()).is_err() {
                             break;
                         }
-                    } else if want_audio_refresh || want_bright_refresh || want_media_refresh {
+                        crate::wake::notify();
+                        continue;
+                    }
+
+                    if idle_tick_req || ev_net || ev_bt || ev_media || ev_audio || ev_power {
+                        let before = last_status.clone();
+                        if idle_tick_req {
+                            idle_tick = idle_tick.wrapping_add(1);
+                            // Cheap sysfs reads only.
+                            last_status.battery = read_battery_status();
+                            last_status.brightness_pct = read_backlight_pct();
+                            // Poll (with subprocesses) only what has no live event source.
+                            ev_net |= !coverage.net.load(Ordering::Relaxed);
+                            ev_media |= !coverage.media.load(Ordering::Relaxed);
+                            ev_audio |= !coverage.audio.load(Ordering::Relaxed);
+                            ev_power |= !coverage.power.load(Ordering::Relaxed);
+                            // BT polling stays at every 3rd tick (~30s) when unsubscribed.
+                            ev_bt |= !coverage.bluetooth.load(Ordering::Relaxed)
+                                && idle_tick.is_multiple_of(3);
+                        }
+                        if ev_audio {
+                            if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl) {
+                                last_status.volume_pct = vol;
+                                last_status.muted = muted;
+                                last_status.audio_available = true;
+                            }
+                        }
+                        if ev_net {
+                            if let Some((kind, label, wifi_on)) =
+                                read_network_nmcli().or_else(read_network_sysfs)
+                            {
+                                last_status.net_kind = kind;
+                                last_status.net_label = label;
+                                last_status.wifi_enabled = wifi_on;
+                            }
+                        }
+                        if ev_bt {
+                            last_bt = read_bluetooth_status();
+                            last_status.bluetooth = last_bt.clone();
+                        }
+                        if ev_media {
+                            last_status.media = read_mpris_media();
+                        }
+                        if ev_power {
+                            last_status.power_profile = read_power_profile();
+                        }
+                        // Only wake the UI when something visible actually changed.
+                        if last_status != before {
+                            if status_tx.send(last_status.clone()).is_err() {
+                                break;
+                            }
+                            crate::wake::notify();
+                        }
+                    }
+
+                    if want_audio_refresh || want_bright_refresh || want_media_refresh {
                         // Fast targeted update: NEVER run nmcli/bluetoothctl during volume/brightness/media interactions!
                         if want_audio_refresh {
                             if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl) {
@@ -417,6 +508,7 @@ impl SystemWorker {
                         if status_tx.send(last_status.clone()).is_err() {
                             break;
                         }
+                        crate::wake::notify();
                     }
                 }
             });
@@ -570,6 +662,9 @@ fn query_system_status_with_bt(bluetooth: BluetoothStatus) -> SystemStatus {
 }
 
 fn read_power_profile() -> Option<PowerProfile> {
+    if let Some(p) = sys_events::read_power_profile_dbus() {
+        return PowerProfile::from_str_opt(&p);
+    }
     let out = run_cmd_output_timeout("powerprofilesctl", &["get"], Duration::from_millis(450))?;
     if !out.status.success() {
         return None;
@@ -913,9 +1008,14 @@ pub fn spawn_sleep_lock_watcher() {
                     thread::sleep(Duration::from_millis(650));
                     // Dropping the delay FD tells logind it may now proceed with suspend
                     drop(lock_fd.take());
-                } else if lock_fd.is_none() {
-                    // System resumed — re-acquire delay inhibitor for the next suspend cycle
-                    lock_fd = acquire_delay_lock(&proxy);
+                } else {
+                    // Resumed: the main loop may be sleeping towards a pre-suspend deadline
+                    // (monotonic clocks stop while suspended) — wake it to refresh the clock.
+                    crate::wake::notify();
+                    if lock_fd.is_none() {
+                        // Re-acquire delay inhibitor for the next suspend cycle
+                        lock_fd = acquire_delay_lock(&proxy);
+                    }
                 }
             }
         });

@@ -8,10 +8,12 @@ mod osd;
 mod overlay;
 mod popup_menu;
 mod quick_settings;
+mod sys_events;
 mod system;
 mod taskbar;
 mod time;
 mod tray;
+mod wake;
 
 use std::collections::HashMap;
 use std::env;
@@ -274,6 +276,8 @@ struct ShellApp {
     last_theme_poll: Instant,
     last_stats_poll: Instant,
     last_toast_tick: Instant,
+    /// Wall-clock minute (`time() / 60`) the taskbar clock was last rendered for.
+    clock_minute: i64,
 }
 
 impl ShellApp {
@@ -1426,12 +1430,45 @@ impl ShellApp {
 
     fn sync_from_wm(&mut self) {
         self.sync_windows_from_wm();
+        self.periodic_tick();
+    }
 
-        if self.last_theme_poll.elapsed() >= Duration::from_secs(15) {
+    /// Timer-driven housekeeping, called once per main-loop iteration. Everything here is
+    /// gated by its own deadline so mouse-move bursts don't redo work, and
+    /// [`Self::next_timer_ms`] lets the loop sleep until the earliest deadline.
+    fn periodic_tick(&mut self) {
+        // The WM pushes `windows_changed` / `theme_changed`; these polls only recover from a
+        // dropped push (bounded notify queue) and are therefore rare.
+        if self.last_ipc_poll.elapsed() >= WM_FALLBACK_POLL {
+            self.last_ipc_poll = Instant::now();
+            self.sync_windows_from_wm();
+        }
+        if self.last_theme_poll.elapsed() >= THEME_FALLBACK_POLL {
             self.last_theme_poll = Instant::now();
             self.sync_theme_from_wm();
         }
+        // Wall clock (not Instant): stays correct across suspend/resume and time jumps.
+        if wall_clock_secs() / 60 != self.clock_minute {
+            self.update_clock();
+        }
+        self.update_telemetry();
+    }
 
+    /// Milliseconds until the next [`Self::periodic_tick`] deadline (for `poll()`).
+    fn next_timer_ms(&self) -> i32 {
+        let now = Instant::now();
+        let to_next_minute = 60 - wall_clock_secs().rem_euclid(60) as u64;
+        let mut next = now + Duration::from_secs(to_next_minute) + Duration::from_millis(50);
+        next = next.min(self.last_ipc_poll + WM_FALLBACK_POLL);
+        next = next.min(self.last_theme_poll + THEME_FALLBACK_POLL);
+        if self.taskbar_config.show_telemetry {
+            next = next.min(self.last_stats_poll + TELEMETRY_POLL);
+        }
+        next.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32
+    }
+
+    fn update_clock(&mut self) {
+        self.clock_minute = wall_clock_secs() / 60;
         let (t, d) = local_clock_strings();
         if t != self.clock_time || d != self.clock_date {
             self.clock_time = t.clone();
@@ -1446,10 +1483,10 @@ impl ShellApp {
                 cal.dirty = true;
             }
         }
+    }
 
-        if self.taskbar_config.show_telemetry
-            && self.last_stats_poll.elapsed() >= Duration::from_secs(3)
-        {
+    fn update_telemetry(&mut self) {
+        if self.taskbar_config.show_telemetry && self.last_stats_poll.elapsed() >= TELEMETRY_POLL {
             self.last_stats_poll = Instant::now();
             let sh_pss = ipc_client::read_self_pss_kib();
             let wm_pss = ipc_client::get_stats()
@@ -4581,6 +4618,7 @@ fn main() {
         last_theme_poll: Instant::now() - Duration::from_secs(10),
         last_stats_poll: Instant::now() - Duration::from_secs(2),
         last_toast_tick: Instant::now(),
+        clock_minute: -1,
     };
 
     // Initial roundtrip discovers all connected wl_outputs and creates one taskbar per monitor
@@ -4613,6 +4651,7 @@ fn main() {
             drain_control_socket(listener, &mut app, &qh);
         }
 
+        wake::drain();
         app.drain_notifications(&qh);
         app.drain_system_status(&qh);
         if app.osd.as_ref().map(|o| Instant::now() >= o.expires_at).unwrap_or(false) {
@@ -4620,11 +4659,8 @@ fn main() {
         }
 
         // WM pushes windows_changed/theme_changed/layout_changed over vexel-shell.sock;
-        // 3s fallback poll keeps clock/PSS fresh with minimal IPC churn.
-        if app.last_ipc_poll.elapsed() >= Duration::from_secs(3) {
-            app.last_ipc_poll = Instant::now();
-            app.sync_from_wm();
-        }
+        // clock, telemetry and the rare fallback polls run on their own deadlines.
+        app.periodic_tick();
         app.draw_dirty(&qh);
 
         if conn.flush().is_err() || app.exit {
@@ -4651,17 +4687,32 @@ fn main() {
                     revents: 0,
                 });
             }
+            // System-status / tray workers wake the loop as soon as they have results.
+            if let Some(fd) = wake::fd() {
+                fds.push(libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
             let waiting_for_frame = app.bars.iter().any(|b| b.dirty && b.frame_pending_since.is_some())
                 || app.overlay.as_ref().map(|o| o.dirty && o.frame_pending_since.is_some()).unwrap_or(false)
                 || app.quick_settings.as_ref().map(|q| q.dirty && q.frame_pending_since.is_some()).unwrap_or(false);
-            let idle_ms = if waiting_for_frame {
+            let mut idle_ms = if waiting_for_frame {
                 16
-            } else if app.toast_stack.is_some() || app.osd.is_some() {
-                100
             } else {
-                // Deep idle: all Wayland, control-socket & notification events wake poll() in 0ms
-                1000
+                // Deep idle: Wayland, control-socket, notification and worker events wake
+                // poll() in 0ms; otherwise sleep until the next clock/fallback deadline.
+                app.next_timer_ms()
             };
+            if app.toast_stack.is_some() {
+                let since = app.last_toast_tick.elapsed().as_millis() as i32;
+                idle_ms = idle_ms.min((500 - since).max(10));
+            }
+            if let Some(osd) = &app.osd {
+                let left = osd.expires_at.saturating_duration_since(Instant::now()).as_millis() as i32;
+                idle_ms = idle_ms.min(left.max(10));
+            }
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 {
@@ -4682,6 +4733,17 @@ fn main() {
         }
     }
 }
+
+fn wall_clock_secs() -> i64 {
+    unsafe { libc::time(std::ptr::null_mut()) as i64 }
+}
+
+/// Fallback re-sync of windows/desktops in case a WM push was dropped.
+const WM_FALLBACK_POLL: Duration = Duration::from_secs(30);
+/// Fallback theme re-sync (the WM pushes `theme_changed`).
+const THEME_FALLBACK_POLL: Duration = Duration::from_secs(120);
+/// PSS telemetry refresh (only while `show-telemetry` is enabled).
+const TELEMETRY_POLL: Duration = Duration::from_secs(3);
 
 fn user_config_path() -> Option<PathBuf> {
     env::var("HOME")

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -224,6 +224,34 @@ enum SniFetch {
     Dead,
 }
 
+/// All StatusNotifierItem properties the tray needs, fetched with a single `GetAll`
+/// round trip (pixmaps are deserialized straight into byte vectors).
+#[derive(Debug, Default, zbus::zvariant::DeserializeDict, zbus::zvariant::Type)]
+#[zvariant(signature = "a{sv}", rename_all = "PascalCase", crate = "zbus::zvariant")]
+struct SniProps {
+    status: Option<String>,
+    id: Option<String>,
+    title: Option<String>,
+    icon_name: Option<String>,
+    icon_theme_path: Option<String>,
+    menu: Option<OwnedObjectPath>,
+    item_is_menu: Option<bool>,
+    icon_pixmap: Option<Vec<(i32, i32, Vec<u8>)>>,
+}
+
+fn fetch_sni_props(conn: &Connection, service: &str, path: &str) -> Option<SniProps> {
+    let reply = conn
+        .call_method(
+            Some(service),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &("org.kde.StatusNotifierItem",),
+        )
+        .ok()?;
+    reply.body().deserialize::<SniProps>().ok()
+}
+
 fn fetch_sni_item(
     conn: &Connection,
     key: &str,
@@ -232,7 +260,18 @@ fn fetch_sni_item(
     text_color: Color,
 ) -> SniFetch {
     let (service, path) = split_sni_key(key);
-    let Ok(proxy) = Proxy::new(conn, service, path, "org.kde.StatusNotifierItem") else {
+    if let Some(props) = fetch_sni_props(conn, service, path) {
+        return build_sni_item(key, service, path, props, icons, prefer_dark, text_color);
+    }
+    // Fallback for items whose GetAll fails or carries unexpected types: per-property reads
+    // without the proxy's AddMatch/GetAll property-cache setup.
+    let Ok(proxy) = zbus::blocking::proxy::Builder::<Proxy<'_>>::new(conn)
+        .destination(service)
+        .and_then(|b| b.path(path))
+        .and_then(|b| b.interface("org.kde.StatusNotifierItem"))
+        .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+        .and_then(|b| b.build())
+    else {
         return SniFetch::Dead;
     };
 
@@ -251,21 +290,46 @@ fn fetch_sni_item(
     if status.eq_ignore_ascii_case("Passive") {
         return SniFetch::Passive;
     }
-    let id: String = proxy.get_property("Id").unwrap_or_default();
-    let title: String = proxy.get_property("Title").unwrap_or_default();
-    let icon_name: String = proxy.get_property("IconName").unwrap_or_default();
-    let icon_theme_path: String = proxy.get_property("IconThemePath").unwrap_or_default();
-    let menu_path: Option<String> = proxy
-        .get_property::<OwnedObjectPath>("Menu")
-        .ok()
+    let props = SniProps {
+        status: Some(status),
+        id: proxy.get_property("Id").ok(),
+        title: proxy.get_property("Title").ok(),
+        icon_name: proxy.get_property("IconName").ok(),
+        icon_theme_path: proxy.get_property("IconThemePath").ok(),
+        menu: proxy.get_property("Menu").ok(),
+        item_is_menu: proxy.get_property("ItemIsMenu").ok(),
+        icon_pixmap: proxy.get_property("IconPixmap").ok(),
+    };
+    build_sni_item(key, service, path, props, icons, prefer_dark, text_color)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sni_item(
+    key: &str,
+    service: &str,
+    path: &str,
+    props: SniProps,
+    icons: &mut IconLoader,
+    prefer_dark: bool,
+    text_color: Color,
+) -> SniFetch {
+    let status = props.status.unwrap_or_else(|| "Active".into());
+    if status.eq_ignore_ascii_case("Passive") {
+        return SniFetch::Passive;
+    }
+    let id = props.id.unwrap_or_default();
+    let title = props.title.unwrap_or_default();
+    let icon_name = props.icon_name.unwrap_or_default();
+    let icon_theme_path = props.icon_theme_path.unwrap_or_default();
+    let menu_path: Option<String> = props
+        .menu
         .map(|p| p.as_str().to_string())
         .filter(|p| !p.is_empty() && p != "/NO_DBUSMENU");
-    let item_is_menu: bool = proxy.get_property("ItemIsMenu").unwrap_or(false);
+    let item_is_menu = props.item_is_menu.unwrap_or(false);
 
     // 1. Prefer SNI IconPixmap (largest available), trimmed to visible bounds
-    let mut pixmap = proxy
-        .get_property::<Vec<(i32, i32, Vec<u8>)>>("IconPixmap")
-        .ok()
+    let mut pixmap = props
+        .icon_pixmap
         .and_then(|mut list| {
             list.sort_by_key(|(w, h, _)| (*w).min(*h));
             list.into_iter()
@@ -399,6 +463,78 @@ fn query_host_watcher_items(conn: &Connection) -> Vec<String> {
         .unwrap_or_default()
 }
 
+const SNI_SIGNAL_RULE: &str = "type='signal',interface='org.kde.StatusNotifierItem'";
+const SNI_HOST_WATCHER_RULE: &str = "type='signal',interface='org.kde.StatusNotifierWatcher'";
+const NAME_OWNER_RULE: &str = "type='signal',sender='org.freedesktop.DBus',\
+    interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+
+/// Turns tray-relevant D-Bus signals into `TrayCommand::Refresh` and drops items whose
+/// owner left the bus right away (instead of polling every item every few seconds).
+fn spawn_sni_signal_watcher(
+    conn: Connection,
+    owned_keys: Arc<Mutex<Vec<String>>>,
+    owns_watcher: bool,
+    tx: Sender<TrayCommand>,
+) {
+    let _ = thread::Builder::new()
+        .name("vexel-sni-signals".into())
+        .spawn(move || {
+            let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
+                return;
+            };
+            let iter = zbus::blocking::MessageIterator::from(&conn);
+            let mut rules = vec![SNI_SIGNAL_RULE, NAME_OWNER_RULE];
+            if !owns_watcher {
+                rules.push(SNI_HOST_WATCHER_RULE);
+            }
+            for rule in rules {
+                if let Ok(r) = zbus::MatchRule::try_from(rule) {
+                    if let Err(err) = dbus.add_match_rule(r) {
+                        warn!(rule, error = %err, "tray: D-Bus AddMatch failed");
+                    }
+                }
+            }
+            for msg in iter {
+                let Ok(msg) = msg else {
+                    continue;
+                };
+                let header = msg.header();
+                if header.message_type() != zbus::message::Type::Signal {
+                    continue;
+                }
+                let iface = header.interface().map(|i| i.as_str().to_owned());
+                let member = header.member().map(|m| m.as_str().to_owned());
+                let refresh = match (iface.as_deref(), member.as_deref()) {
+                    (Some("org.kde.StatusNotifierItem"), _) => true,
+                    (Some("org.kde.StatusNotifierWatcher"), _) => !owns_watcher,
+                    (Some("org.freedesktop.DBus"), Some("NameOwnerChanged")) => {
+                        let Ok((name, _old, new)) = msg.body().deserialize::<(String, String, String)>()
+                        else {
+                            continue;
+                        };
+                        if !new.is_empty() {
+                            false
+                        } else if owns_watcher {
+                            let mut removed = false;
+                            if let Ok(mut list) = owned_keys.lock() {
+                                let before = list.len();
+                                list.retain(|k| split_sni_key(k).0 != name);
+                                removed = list.len() != before;
+                            }
+                            removed
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if refresh && tx.send(TrayCommand::Refresh).is_err() {
+                    break;
+                }
+            }
+        });
+}
+
 pub struct TrayWorker {
     cmd_tx: Sender<TrayCommand>,
     items_rx: Receiver<Vec<TrayItem>>,
@@ -415,6 +551,7 @@ impl TrayWorker {
         let (items_tx, items_rx) = mpsc::channel::<Vec<TrayItem>>();
         let (menu_tx, menu_rx) = mpsc::channel::<TrayMenuResponse>();
         let trigger_tx = cmd_tx.clone();
+        let signal_tx = cmd_tx.clone();
 
         let _ = thread::Builder::new()
             .name("vexel-sni-tray".into())
@@ -452,8 +589,11 @@ impl TrayWorker {
                     }
                 };
 
+                spawn_sni_signal_watcher(conn.clone(), owned_keys.clone(), owns_watcher, signal_tx);
+
                 let mut icons = IconLoader::new();
                 icons.set_preferred_theme(initial_icon_theme);
+                let mut pending: VecDeque<TrayCommand> = VecDeque::new();
                 let mut prefer_dark = initial_dark;
                 let mut text_color = initial_text_color;
                 let mut last_sent: Vec<TrayItem> = Vec::new();
@@ -502,9 +642,26 @@ impl TrayWorker {
                         if items_tx.send(resolved).is_err() {
                             break;
                         }
+                        crate::wake::notify();
                     }
 
-                    match cmd_rx.recv_timeout(Duration::from_secs(6)) {
+                    // Item changes arrive as SNI signals / NameOwnerChanged (see
+                    // `spawn_sni_signal_watcher`); the timeout is only a slow safety net.
+                    let next = match pending.pop_front() {
+                        Some(c) => Ok(c),
+                        None => cmd_rx.recv_timeout(Duration::from_secs(60)),
+                    };
+                    if matches!(next, Ok(TrayCommand::Refresh)) {
+                        // Coalesce icon-animation / registration bursts into one refetch.
+                        thread::sleep(Duration::from_millis(150));
+                        while let Ok(c) = cmd_rx.try_recv() {
+                            if !matches!(c, TrayCommand::Refresh) {
+                                pending.push_back(c);
+                            }
+                        }
+                    }
+
+                    match next {
                         Ok(TrayCommand::Refresh) => {}
                         Ok(TrayCommand::SetAppearance {
                             prefer_dark: next_dark,
@@ -723,6 +880,35 @@ impl TrayWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sni_props_deserialize_from_getall_dict() {
+        use zbus::zvariant::{serialized::Context, to_bytes, ObjectPath, LE};
+        let mut map: HashMap<&str, Value<'_>> = HashMap::new();
+        map.insert("Status", Value::from("NeedsAttention"));
+        map.insert("Id", Value::from("steam"));
+        map.insert("IconName", Value::from("steam_tray"));
+        map.insert("ItemIsMenu", Value::from(true));
+        map.insert("Menu", Value::from(ObjectPath::try_from("/MenuBar").unwrap()));
+        map.insert(
+            "IconPixmap",
+            Value::from(vec![(2i32, 1i32, vec![255u8, 1, 2, 3, 255, 4, 5, 6])]),
+        );
+        // Unknown keys (ToolTip, Category, ...) must be ignored.
+        map.insert("Category", Value::from("ApplicationStatus"));
+
+        let encoded = to_bytes(Context::new_dbus(LE, 0), &map).unwrap();
+        let (props, _) = encoded.deserialize::<SniProps>().unwrap();
+        assert_eq!(props.status.as_deref(), Some("NeedsAttention"));
+        assert_eq!(props.id.as_deref(), Some("steam"));
+        assert_eq!(props.icon_name.as_deref(), Some("steam_tray"));
+        assert_eq!(props.item_is_menu, Some(true));
+        assert_eq!(props.menu.as_ref().map(|p| p.as_str()), Some("/MenuBar"));
+        let pix = props.icon_pixmap.unwrap();
+        assert_eq!(pix.len(), 1);
+        assert_eq!((pix[0].0, pix[0].1, pix[0].2.len()), (2, 1, 8));
+        assert!(props.title.is_none());
+    }
 
     #[test]
     fn normalizes_sni_service_keys() {

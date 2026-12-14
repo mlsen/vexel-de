@@ -3091,6 +3091,7 @@ name = "vexel-shell"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "serde",
  "serde_json",
  "smithay-client-toolkit",
  "tracing",
