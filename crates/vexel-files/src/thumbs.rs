@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -180,8 +181,10 @@ pub struct ThumbnailCache {
     queue: Arc<(Mutex<SharedQueue>, Condvar)>,
     res_rx: Receiver<(ThumbKey, DecodeOutcome)>,
     generation: Arc<AtomicU64>,
-    cache: HashMap<ThumbKey, CacheSlot>,
-    lru: VecDeque<ThumbKey>,
+    /// Slot + last-use tick. `get` refreshes the tick, so thumbnails that are on screen are
+    /// never evicted in favour of ones that scrolled away (true LRU instead of FIFO).
+    cache: HashMap<ThumbKey, (CacheSlot, Cell<u64>)>,
+    use_tick: Cell<u64>,
     in_flight: HashSet<ThumbKey>,
     max_entries: usize,
 }
@@ -254,7 +257,7 @@ impl ThumbnailCache {
             res_rx,
             generation,
             cache: HashMap::new(),
-            lru: VecDeque::new(),
+            use_tick: Cell::new(0),
             in_flight: HashSet::new(),
             max_entries: max_entries.max(32),
         }
@@ -275,7 +278,10 @@ impl ThumbnailCache {
     /// Look up an already-decoded thumbnail without blocking.
     pub fn get(&self, key: &ThumbKey) -> Option<&Arc<ThumbEntry>> {
         match self.cache.get(key) {
-            Some(CacheSlot::Ready(entry)) => Some(entry),
+            Some((CacheSlot::Ready(entry), last_used)) => {
+                last_used.set(self.next_tick());
+                Some(entry)
+            }
             _ => None,
         }
     }
@@ -337,18 +343,29 @@ impl ThumbnailCache {
     pub fn clear(&mut self) {
         self.bump_generation();
         self.cache.clear();
-        self.lru.clear();
         self.in_flight.clear();
     }
 
+    fn next_tick(&self) -> u64 {
+        let t = self.use_tick.get().wrapping_add(1);
+        self.use_tick.set(t);
+        t
+    }
+
     fn insert(&mut self, key: ThumbKey, slot: CacheSlot) {
-        self.lru.retain(|k| k != &key);
-        self.lru.push_back(key.clone());
-        self.cache.insert(key, slot);
-        while self.lru.len() > self.max_entries {
-            if let Some(oldest) = self.lru.pop_front() {
-                self.cache.remove(&oldest);
-            }
+        let tick = self.next_tick();
+        self.cache.insert(key, (slot, Cell::new(tick)));
+        while self.cache.len() > self.max_entries {
+            // O(n) over a few hundred entries, only when the cache is full.
+            let Some(oldest) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, (_, used))| used.get())
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.cache.remove(&oldest);
         }
     }
 }

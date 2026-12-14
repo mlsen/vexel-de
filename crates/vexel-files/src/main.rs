@@ -53,8 +53,8 @@ use wayland_client::{
 use crate::fs_ops::{
     compress_to_tar_gz, copy_recursive, discover_sidebar_places, extract_archive, format_size,
     free_space_bytes, home_dir, is_archive_path, move_entry, move_to_trash, open_in_editor,
-    open_terminal_in, open_with_default_app, permanent_delete, read_directory, restore_from_trash,
-    search_recursive, unique_dest_path, FileEntry, SidebarPlace, SortColumn,
+    filter_and_sort_entries, open_terminal_in, open_with_default_app, permanent_delete,
+    restore_from_trash, scan_directory, search_recursive, unique_dest_path, FileEntry, SidebarPlace, SortColumn,
 };
 use crate::network::{
     discover_network_mounts, find_network_mount_for_path, load_bookmarks, parse_network_uri,
@@ -119,6 +119,10 @@ struct PaneState {
     history_back: Vec<PathBuf>,
     history_fwd: Vec<PathBuf>,
     entries: Vec<FileEntry>,
+    /// Raw (unfiltered, unsorted) listing of `scanned_dir`: filter / sort / hidden toggles
+    /// are applied in memory from here instead of re-reading + re-stat'ing the directory.
+    scanned: Vec<FileEntry>,
+    scanned_dir: Option<PathBuf>,
     selected: usize,
     selected_set: HashSet<usize>,
     selection_anchor: Option<usize>,
@@ -144,6 +148,8 @@ impl PaneState {
             history_back: Vec::new(),
             history_fwd: Vec::new(),
             entries: Vec::new(),
+            scanned: Vec::new(),
+            scanned_dir: None,
             selected: 0,
             selected_set: HashSet::new(),
             selection_anchor: None,
@@ -224,36 +230,17 @@ impl PaneState {
         }
     }
 
+    /// Re-reads the directory from disk (navigation, refresh, after file operations).
     fn reload(&mut self, show_hidden: bool) {
-        let prev_name = self.entries.get(self.selected).map(|e| e.name.clone());
-        match read_directory(
-            &self.dir,
-            show_hidden,
-            &self.filter,
-            self.sort_col,
-            self.sort_asc,
-        ) {
-            Ok(list) => {
-                self.entries = list;
-                self.error = None;
-                self.selected_set.clear();
-                if let Some(name) = prev_name {
-                    if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
-                        self.selected = idx;
-                    } else {
-                        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
-                    }
-                } else {
-                    self.selected = self.selected.min(self.entries.len().saturating_sub(1));
-                }
-                if !self.entries.is_empty() {
-                    self.selected_set.insert(self.selected);
-                    self.selection_anchor = Some(self.selected);
-                } else {
-                    self.selection_anchor = None;
-                }
+        match scan_directory(&self.dir) {
+            Ok(all) => {
+                self.scanned = all;
+                self.scanned_dir = Some(self.dir.clone());
+                self.apply_view(show_hidden);
             }
             Err(e) => {
+                self.scanned.clear();
+                self.scanned_dir = None;
                 self.entries.clear();
                 self.selected = 0;
                 self.selected_set.clear();
@@ -261,6 +248,45 @@ impl PaneState {
                 self.scroll = 0;
                 self.error = Some(e);
             }
+        }
+    }
+
+    /// Re-applies filter / sort / hidden visibility to the cached listing (no filesystem I/O).
+    /// Falls back to [`Self::reload`] if the cache does not belong to the current directory.
+    fn refilter(&mut self, show_hidden: bool) {
+        if self.scanned_dir.as_deref() != Some(self.dir.as_path()) {
+            self.reload(show_hidden);
+            return;
+        }
+        self.apply_view(show_hidden);
+    }
+
+    fn apply_view(&mut self, show_hidden: bool) {
+        let prev_name = self.entries.get(self.selected).map(|e| e.name.clone());
+        let list = filter_and_sort_entries(
+            &self.scanned,
+            show_hidden,
+            &self.filter,
+            self.sort_col,
+            self.sort_asc,
+        );
+        self.entries = list;
+        self.error = None;
+        self.selected_set.clear();
+        if let Some(name) = prev_name {
+            if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
+                self.selected = idx;
+            } else {
+                self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+            }
+        } else {
+            self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+        }
+        if !self.entries.is_empty() {
+            self.selected_set.insert(self.selected);
+            self.selection_anchor = Some(self.selected);
+        } else {
+            self.selection_anchor = None;
         }
     }
 
@@ -527,7 +553,7 @@ impl FilesApp {
                     p.filter = q;
                     p.selected = 0;
                     p.scroll = 0;
-                    p.reload(show);
+                    p.refilter(show);
                 } else if self.input_mode == InputMode::RecursiveSearch {
                     self.run_recursive_search();
                 }
@@ -820,7 +846,7 @@ impl FilesApp {
                 pane.view_mode = vm;
                 pane.sort_col = sc;
                 pane.sort_asc = sa;
-                pane.reload(show);
+                pane.refilter(show);
             }
         }
         if save {
@@ -981,6 +1007,15 @@ impl FilesApp {
     }
 
     fn reload_active_tab(&mut self) {
+        self.update_active_tab(true);
+    }
+
+    /// Re-applies the hidden-files toggle etc. to the active tab from the cached listings.
+    fn refilter_active_tab(&mut self) {
+        self.update_active_tab(false);
+    }
+
+    fn update_active_tab(&mut self, rescan: bool) {
         let show = self.show_hidden;
         let vis0 = self.renderer.visible_rows_per_pane[0];
         let cols0 = if self.tabs[self.active_tab].panes[0].view_mode == ViewMode::Icons {
@@ -995,10 +1030,18 @@ impl FilesApp {
             1
         };
         let tab = &mut self.tabs[self.active_tab];
-        tab.panes[0].reload(show);
+        if rescan {
+            tab.panes[0].reload(show);
+        } else {
+            tab.panes[0].refilter(show);
+        }
         tab.panes[0].ensure_selected_visible(vis0, cols0);
         if tab.dual_pane {
-            tab.panes[1].reload(show);
+            if rescan {
+                tab.panes[1].reload(show);
+            } else {
+                tab.panes[1].refilter(show);
+            }
             tab.panes[1].ensure_selected_visible(vis1, cols1);
         }
         self.refresh_mounts();
@@ -1654,7 +1697,7 @@ impl FilesApp {
             ContextAction::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
                 self.save_app_cfg();
-                self.reload_active_tab();
+                self.refilter_active_tab();
             }
             ContextAction::Refresh => {
                 self.thumbs.clear();
@@ -1896,7 +1939,7 @@ impl FilesApp {
         if q.is_empty() {
             self.search_in_flight = false;
             let p = self.tab_mut().active_mut();
-            p.reload(show);
+            p.refilter(show);
         } else {
             let root = self.tab().active().dir.clone();
             self.search_in_flight = true;
@@ -2694,7 +2737,7 @@ impl KeyboardHandler for FilesApp {
                         self.search_gen = self.search_gen.wrapping_add(1);
                         self.search_in_flight = false;
                         self.tab_mut().active_mut().filter.clear();
-                        self.tab_mut().active_mut().reload(show);
+                        self.tab_mut().active_mut().refilter(show);
                     }
                     self.input_mode = InputMode::None;
                     self.input.clear();
@@ -2762,7 +2805,7 @@ impl KeyboardHandler for FilesApp {
                 Keysym::h | Keysym::H => {
                     self.show_hidden = !self.show_hidden;
                     self.save_app_cfg();
-                    self.reload_active_tab();
+                    self.refilter_active_tab();
                 }
                 Keysym::l | Keysym::L => {
                     let cur = self.tab().active().dir.to_string_lossy().into_owned();
@@ -3146,7 +3189,7 @@ impl PointerHandler for FilesApp {
                                     p.filter.clear();
                                     p.selected = 0;
                                     p.scroll = 0;
-                                    p.reload(show);
+                                    p.refilter(show);
                                 } else if self.input_mode == InputMode::RecursiveSearch {
                                     self.run_recursive_search();
                                 }
@@ -3293,7 +3336,7 @@ impl PointerHandler for FilesApp {
                         Some(UiHit::ToggleHidden) => {
                             self.show_hidden = !self.show_hidden;
                             self.save_app_cfg();
-                            self.reload_active_tab();
+                            self.refilter_active_tab();
                         }
                         Some(UiHit::ToggleDualPane) => {
                             let cur_dir = self.tab().active().dir.clone();
@@ -3349,7 +3392,7 @@ impl PointerHandler for FilesApp {
                                 pane.sort_col = col;
                                 pane.sort_asc = true;
                             }
-                            pane.reload(show);
+                            pane.refilter(show);
                             self.dirty = true;
                         }
                         Some(UiHit::PaneRow(p_idx, row_idx)) => {
@@ -3622,6 +3665,7 @@ fn load_initial_theme() -> Theme {
 }
 
 fn main() {
+    vexel_ui::mem::tune_allocator();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

@@ -200,6 +200,8 @@ pub fn classify_entry(name: &str, is_dir: bool, is_exec: bool) -> (EntryKind, St
     (kind, badge)
 }
 
+/// Convenience wrapper (scan + filter + sort), used by tests.
+#[cfg(test)]
 pub fn read_directory(
     dir: &Path,
     show_hidden: bool,
@@ -207,31 +209,37 @@ pub fn read_directory(
     sort_col: SortColumn,
     sort_asc: bool,
 ) -> Result<Vec<FileEntry>, String> {
+    let all = scan_directory(dir)?;
+    Ok(filter_and_sort_entries(&all, show_hidden, filter, sort_col, sort_asc))
+}
+
+/// Reads every entry of `dir` (including hidden ones), unsorted and unfiltered.
+///
+/// Uses the `d_type` from `readdir` to detect symlinks and issues exactly one `stat` per
+/// entry (`lstat` for regular entries, a following `stat` only for symlinks). Hidden-file,
+/// filter and sort changes are then applied in memory via [`filter_and_sort_entries`]
+/// without touching the filesystem again.
+pub fn scan_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
     let rd = fs::read_dir(dir).map_err(|e| {
         vexel_i18n::tf(
             "ux.files_cannot_read",
             &[("path", &dir.display().to_string()), ("err", &e.to_string())],
         )
     })?;
-    let filter_lower = filter.trim().to_ascii_lowercase();
     let mut entries = Vec::new();
 
     for item in rd.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
         let is_hidden = name.starts_with('.');
-        if is_hidden && !show_hidden {
-            continue;
-        }
-        if !filter_lower.is_empty() && !name.to_ascii_lowercase().contains(&filter_lower) {
-            continue;
-        }
         let path = item.path();
-        let sym_meta = fs::symlink_metadata(&path).ok();
-        let is_symlink = sym_meta
-            .as_ref()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        let meta = fs::metadata(&path).ok().or(sym_meta);
+        let is_symlink = item.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+        // DirEntry::metadata() is an lstat (no extra path resolution); only symlinks need
+        // a second, following stat to show their target's size/kind.
+        let meta = if is_symlink {
+            fs::metadata(&path).ok().or_else(|| item.metadata().ok())
+        } else {
+            item.metadata().ok()
+        };
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let size = if is_dir {
             0
@@ -273,6 +281,44 @@ pub fn read_directory(
             ext_badge,
         });
     }
+    Ok(entries)
+}
+
+/// ASCII case-insensitive ordering without allocating lowercase copies
+/// (same result as comparing `to_ascii_lowercase()` strings).
+fn cmp_name_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// ASCII case-insensitive substring test; `needle_lower` must already be lowercase.
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+/// Applies hidden-file visibility, the name filter and the sort order to a scanned listing.
+pub fn filter_and_sort_entries(
+    all: &[FileEntry],
+    show_hidden: bool,
+    filter: &str,
+    sort_col: SortColumn,
+    sort_asc: bool,
+) -> Vec<FileEntry> {
+    let filter_lower = filter.trim().to_ascii_lowercase();
+    let mut entries: Vec<FileEntry> = all
+        .iter()
+        .filter(|e| show_hidden || !e.is_hidden)
+        .filter(|e| filter_lower.is_empty() || contains_ci(&e.name, &filter_lower))
+        .cloned()
+        .collect();
 
     entries.sort_by(|a, b| {
         // Directories always grouped before files (Windows Explorer / Power-User convention)
@@ -282,24 +328,24 @@ pub fn read_directory(
             _ => {}
         }
         let ord = match sort_col {
-            SortColumn::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            SortColumn::Name => cmp_name_ci(&a.name, &b.name),
             SortColumn::Size => a
                 .size
                 .cmp(&b.size)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                .then_with(|| cmp_name_ci(&a.name, &b.name)),
             SortColumn::Kind => a
                 .ext_badge
                 .cmp(&b.ext_badge)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                .then_with(|| cmp_name_ci(&a.name, &b.name)),
             SortColumn::Modified => a
                 .modified_secs
                 .cmp(&b.modified_secs)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                .then_with(|| cmp_name_ci(&a.name, &b.name)),
         };
         if sort_asc { ord } else { ord.reverse() }
     });
 
-    Ok(entries)
+    entries
 }
 
 pub fn format_size(bytes: u64) -> String {
