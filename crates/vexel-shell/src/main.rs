@@ -735,7 +735,9 @@ impl ShellApp {
                 bar.taskbar.launcher_open = false;
                 bar.dirty = true;
             }
-            // The start menu / launcher canvas + shm pool are several MiB: give them back.
+            // The start menu / launcher canvas + shm pool are several MiB, and its many app
+            // labels filled the glyph caches: give both back (taskbar labels re-raster lazily).
+            self.text_engine.trim();
             vexel_ui::mem::trim();
         }
     }

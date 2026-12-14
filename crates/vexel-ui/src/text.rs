@@ -8,6 +8,9 @@ use crate::canvas::Canvas;
 use crate::color::Color;
 
 const MAX_LABEL_CACHE_ENTRIES: usize = 2048;
+/// Byte budget for rasterized label masks: at 2x scale a single label mask is ~5-10 KiB, so the
+/// entry cap alone allowed 10-20 MiB (e.g. after typing a lot into the launcher).
+const MAX_LABEL_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHED_TEXT_BYTES: usize = 180;
 const MAX_WRAPPED_CACHE_ENTRIES: usize = 256;
 const MAX_CACHED_WRAPPED_BYTES: usize = 1024;
@@ -420,6 +423,8 @@ pub struct TextEngine {
     cache_tick: u64,
     eviction_count: u32,
     raster_ops: u32,
+    /// Sum of `mask.len()` over `label_cache`.
+    label_cache_bytes: usize,
 }
 
 impl Default for TextEngine {
@@ -513,7 +518,19 @@ impl TextEngine {
             cache_tick: 0,
             eviction_count: 0,
             raster_ops: 0,
+            label_cache_bytes: 0,
         }
+    }
+
+    /// Drops all rasterized/shaped text caches (e.g. after a large popup with many labels was
+    /// closed). They refill lazily on the next draw.
+    pub fn trim(&mut self) {
+        self.label_cache = HashMap::new();
+        self.label_cache_bytes = 0;
+        self.width_cache = HashMap::new();
+        self.ellipsis_cache = HashMap::new();
+        self.wrapped_cache = HashMap::new();
+        self.swash_cache = SwashCache::new();
     }
 
     /// Returns `(ui_families, mono_families)` discovered from the system Fontconfig/font DB,
@@ -639,7 +656,9 @@ impl TextEngine {
 
     /// Evicts the least-recently-used half of `label_cache` instead of dropping all entries at once.
     fn evict_stale_labels(&mut self) {
-        if self.label_cache.len() < MAX_LABEL_CACHE_ENTRIES {
+        if self.label_cache.len() < MAX_LABEL_CACHE_ENTRIES
+            && self.label_cache_bytes < MAX_LABEL_CACHE_BYTES
+        {
             return;
         }
         let mut ticks: Vec<u64> = self.label_cache.values().map(|v| v.last_used).collect();
@@ -647,6 +666,7 @@ impl TextEngine {
         let (_, median, _) = ticks.select_nth_unstable(mid);
         let cutoff = *median;
         self.label_cache.retain(|_, v| v.last_used > cutoff);
+        self.label_cache_bytes = self.label_cache.values().map(|v| v.mask.len()).sum();
         self.eviction_count = self.eviction_count.wrapping_add(1);
         // Only reset SwashCache every 8 label evictions to avoid frame hitches while still bounding RAM.
         if self.eviction_count.is_multiple_of(8) {
@@ -970,7 +990,10 @@ impl TextEngine {
                 y + max_h,
                 style.color,
             );
-            self.label_cache.insert(Self::cache_key(text, &style), cached);
+            self.label_cache_bytes += cached.mask.len();
+            if let Some(old) = self.label_cache.insert(Self::cache_key(text, &style), cached) {
+                self.label_cache_bytes = self.label_cache_bytes.saturating_sub(old.mask.len());
+            }
             return;
         }
 
