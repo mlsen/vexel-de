@@ -156,6 +156,16 @@ in
       '';
     };
 
+    cjkFonts = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Install Noto Sans CJK so Chinese/Japanese/Korean text renders instead of tofu boxes.
+        Without any CJK font, VEXEL's text engine has to probe every installed font face when
+        such text appears (e.g. a browser tab title), which costs ~65 MiB per process.
+      '';
+    };
+
     enableFishShell = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -399,6 +409,8 @@ in
         nerd-fonts.jetbrains-mono
         noto-fonts
         noto-fonts-color-emoji
+      ] ++ lib.optionals cfg.cjkFonts [
+        noto-fonts-cjk-sans
       ] ++ lib.optionals cfg.extraFonts [
         roboto
         cantarell-fonts

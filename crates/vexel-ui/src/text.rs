@@ -428,10 +428,81 @@ impl Default for TextEngine {
     }
 }
 
+/// Monospace families whose Regular/Bold upright faces stay flagged as monospace (and are
+/// therefore pre-loaded by cosmic-text and used as monospace fallbacks).
+const PRELOADED_MONO_FAMILIES: &[&str] = &[
+    "JetBrainsMono Nerd Font",
+    "JetBrainsMono Nerd Font Mono",
+    "JetBrains Mono",
+    "Fira Mono",
+    "DejaVu Sans Mono",
+    "Noto Sans Mono",
+    "Liberation Mono",
+];
+
+/// Same as `FontSystem::new()`, minus its most expensive side effect.
+///
+/// cosmic-text 0.12 eagerly parses and caches *every* face flagged `monospaced` at start-up.
+/// With Nerd Fonts and a few coding fonts installed that is dozens of faces: ~16 MiB of
+/// anonymous memory plus ~17 MiB of touched font pages in *every* VEXEL process. Here only
+/// the Regular/Bold upright faces of a few common monospace families keep the flag. All
+/// faces stay in the database, so any font can still be selected by family name (terminal,
+/// editor and settings font pickers are unaffected); only the automatic monospace glyph
+/// fallback considers fewer candidates.
+fn build_font_system() -> FontSystem {
+    use cosmic_text::fontdb;
+
+    let mut db = fontdb::Database::new();
+    // Keep cosmic-text's defaults so unnamed `Family::*` lookups resolve exactly as before.
+    db.set_monospace_family("Fira Mono");
+    db.set_sans_serif_family("Fira Sans");
+    db.set_serif_family("DejaVu Serif");
+    db.load_system_fonts();
+
+    let keep_mono = |info: &fontdb::FaceInfo| {
+        let upright = info.style == fontdb::Style::Normal;
+        let regular_or_bold = matches!(info.weight.0, 400 | 700);
+        upright
+            && regular_or_bold
+            && info
+                .families
+                .iter()
+                .any(|(name, _)| PRELOADED_MONO_FAMILIES.iter().any(|f| f == name))
+    };
+    let demote: Vec<fontdb::FaceInfo> = db
+        .faces()
+        .filter(|f| f.monospaced && !keep_mono(f))
+        .cloned()
+        .collect();
+    for mut info in demote {
+        db.remove_face(info.id);
+        info.monospaced = false;
+        info.id = fontdb::ID::dummy();
+        db.push_face_info(info);
+    }
+
+    FontSystem::new_with_locale_and_db(system_locale(), db)
+}
+
+/// BCP-47 style locale like cosmic-text's `sys_locale` lookup (`de_DE.UTF-8` -> `de-DE`).
+fn system_locale() -> String {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty() && v != "C" && v != "POSIX")
+        .map(|v| {
+            let base = v.split(['.', '@']).next().unwrap_or("en_US");
+            base.replace('_', "-")
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "en-US".to_string())
+}
+
 impl TextEngine {
     pub fn new() -> Self {
         Self {
-            font_system: FontSystem::new(),
+            font_system: build_font_system(),
             swash_cache: SwashCache::new(),
             label_cache: HashMap::with_capacity(256),
             width_cache: HashMap::with_capacity(256),
