@@ -106,7 +106,7 @@ impl CompositorHandler for VexelState {
         }
 
         // Handle wlr-layer-shell commits, exclusive zones & keyboard interactivity across all outputs
-        let mut focus_exclusive_layer: Option<WlSurface> = None;
+        let mut exclusive_layer_candidate: Option<(WlSurface, String)> = None;
         for out_idx in 0..self.outputs.len() {
             let output = self.outputs[out_idx].clone();
             let mut map = layer_map_for_output(&output);
@@ -131,10 +131,9 @@ impl CompositorHandler for VexelState {
                             layer.cached_state().keyboard_interactivity,
                             KeyboardInteractivity::Exclusive
                         )
-                        && (!self.is_screen_locked()
-                            || (self.session_lock.is_none() && layer.namespace() == "vexel-lock"))
                     {
-                        focus_exclusive_layer = Some(surface.clone());
+                        exclusive_layer_candidate =
+                            Some((surface.clone(), layer.namespace().to_string()));
                     }
                 } else {
                     layer.layer_surface().send_pending_configure();
@@ -142,11 +141,17 @@ impl CompositorHandler for VexelState {
                 break;
             }
         }
-        if let Some(layer_wl) = focus_exclusive_layer {
-            if let Some(kb) = self.seat.get_keyboard() {
-                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                kb.set_focus(self, Some(layer_wl), serial);
-                self.refresh_toplevel_activation();
+        // Check lock state AFTER the per-output LayerMap MutexGuard is dropped (is_screen_locked
+        // locks layer_map_for_output on every output and would deadlock if called while `map` is held).
+        if let Some((layer_wl, namespace)) = exclusive_layer_candidate {
+            if !self.is_screen_locked()
+                || (self.session_lock.is_none() && namespace == "vexel-lock")
+            {
+                if let Some(kb) = self.seat.get_keyboard() {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    kb.set_focus(self, Some(layer_wl), serial);
+                    self.refresh_toplevel_activation();
+                }
             }
         }
 

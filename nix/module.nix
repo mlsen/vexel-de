@@ -273,6 +273,7 @@ in
     systemd.user.services.vexel-xdg-user-dirs = {
       description = "Update XDG user directories for VEXEL DE";
       wantedBy = [ "default.target" ];
+      unitConfig.ConditionUser = "!@system";
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${pkgs.xdg-user-dirs}/bin/xdg-user-dirs-update";
@@ -284,6 +285,7 @@ in
       description = "VEXEL DE removable media auto-mounter (udiskie)";
       wantedBy = [ "default.target" ];
       after = [ "dbus.service" ];
+      unitConfig.ConditionUser = "!@system";
       serviceConfig = {
         ExecStart = "${pkgs.udiskie}/bin/udiskie --no-tray --notify --automount";
         Restart = "on-failure";
@@ -295,7 +297,10 @@ in
     systemd.user.services.vexel-update-check = lib.mkIf cfg.enableUpdateChecks {
       description = "VEXEL DE background update notification check";
       after = [ "dbus.service" ];
-      unitConfig.ConditionPathExists = "/etc/nixos/flake.nix";
+      unitConfig = {
+        ConditionUser = "!@system";
+        ConditionPathExists = "/etc/nixos/flake.nix";
+      };
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${cfg.package}/bin/vexel-store --check-updates --notify";
@@ -305,6 +310,7 @@ in
     systemd.user.timers.vexel-update-check = lib.mkIf cfg.enableUpdateChecks {
       description = "Periodic VEXEL DE update notification check";
       wantedBy = [ "timers.target" ];
+      unitConfig.ConditionUser = "!@system";
       timerConfig = {
         OnStartupSec = "3m";
         OnUnitActiveSec = "1h";
