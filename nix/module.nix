@@ -145,6 +145,17 @@ in
       description = "Enable dconf, gsettings (glib), xdg-utils, zenity, and Freedesktop icon themes for full desktop integration.";
     };
 
+    extraFonts = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Install the optional UI/coding font selection offered in VEXEL Settings (Roboto,
+        Cantarell, Liberation, Fira Code, Hack, Source Code Pro). The core fonts (Inter,
+        JetBrains Mono, Noto, Noto Color Emoji) are always installed. Disable to shrink the
+        system closure and the font database every app has to index.
+      '';
+    };
+
     enableFishShell = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -384,16 +395,17 @@ in
       fontconfig.enable = lib.mkDefault true;
       packages = with pkgs; [
         inter
+        jetbrains-mono
+        nerd-fonts.jetbrains-mono
+        noto-fonts
+        noto-fonts-color-emoji
+      ] ++ lib.optionals cfg.extraFonts [
         roboto
         cantarell-fonts
         liberation_ttf
-        jetbrains-mono
-        nerd-fonts.jetbrains-mono
         fira-code
         hack-font
         source-code-pro
-        noto-fonts
-        noto-fonts-color-emoji
       ];
       fontconfig.defaultFonts = {
         sansSerif = [ "Inter" "Noto Sans" ];

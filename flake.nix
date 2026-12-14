@@ -17,9 +17,17 @@
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
-      mkRuntimeLibs = pkgs: with pkgs; [
+      # Libraries needed (linked or dlopen'ed) by the shm-based shell/app binaries.
+      mkClientRuntimeLibs = pkgs: with pkgs; [
         wayland
         libxkbcommon
+        dbus
+        fontconfig
+        freetype
+      ];
+
+      # Full set for vexel-wm (DRM/GBM/EGL/libinput/seat + winit nested backend on X11).
+      mkRuntimeLibs = pkgs: (mkClientRuntimeLibs pkgs) ++ (with pkgs; [
         libinput
         seatd
         udev
@@ -28,15 +36,11 @@
         libGL
         libglvnd
         pixman
-        pipewire
-        dbus
-        fontconfig
-        freetype
         libx11
         libxcursor
         libxi
         libxrandr
-      ];
+      ]);
 
       mkFontsConf = pkgs: pkgs.writeText "vexel-fonts.conf" ''
         <?xml version="1.0"?>
@@ -206,6 +210,7 @@ HELP
       mkVexelPackage = pkgs:
         let
           runtimeLibs = mkRuntimeLibs pkgs;
+          clientRuntimeLibs = mkClientRuntimeLibs pkgs;
           fontsConf = mkFontsConf pkgs;
           devReload = mkDevReloadScript pkgs;
           archiveTools = with pkgs; [
@@ -222,7 +227,19 @@ HELP
         pkgs.rustPlatform.buildRustPackage {
           pname = "vexel-de";
           version = "0.1.0";
-          src = self;
+          # Only what the build needs: edits to README/ARCHITECTURE/mockups/nix modules no
+          # longer change the source hash and trigger a full workspace rebuild.
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./crates
+              ./themes
+              ./locales
+              ./config
+            ];
+          };
 
           cargoLock = {
             lockFile = ./Cargo.lock;
@@ -370,10 +387,17 @@ HELP
             Categories=Utility;
             EOF
 
-            rpath="${pkgs.lib.makeLibraryPath runtimeLibs}"
+            wm_rpath="${pkgs.lib.makeLibraryPath runtimeLibs}"
+            client_rpath="${pkgs.lib.makeLibraryPath clientRuntimeLibs}"
             for bin in vexel-wm vexel-shell vexel-ctl vexel-mcp vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip vexel-edit vexel-store vexel-disk; do
-              patchelf --add-rpath "$rpath" "$out/bin/$bin"
-              addDriverRunpath "$out/bin/$bin"
+              # Only the compositor needs GPU/input/X11 libraries (and the driver runpath);
+              # a short RUNPATH keeps ld.so's library search cheap for every app launch.
+              if [ "$bin" = "vexel-wm" ]; then
+                patchelf --add-rpath "$wm_rpath" "$out/bin/$bin"
+                addDriverRunpath "$out/bin/$bin"
+              else
+                patchelf --add-rpath "$client_rpath" "$out/bin/$bin"
+              fi
 
               extra_args=()
               if [ "$bin" = "vexel-files" ]; then
