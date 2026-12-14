@@ -304,10 +304,17 @@ impl MetricsSampler {
     }
 }
 
+/// ASCII case-insensitive name order without allocating lowercase copies per comparison.
+fn cmp_name_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
 pub fn sort_processes(list: &mut [ProcEntry], col: ProcSortCol, asc: bool) {
     list.sort_by(|a, b| {
         let ord = match col {
-            ProcSortCol::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            ProcSortCol::Name => cmp_name_ci(&a.name, &b.name),
             ProcSortCol::Pid => a.pid.cmp(&b.pid),
             ProcSortCol::Cpu => a
                 .cpu_pct
@@ -317,7 +324,7 @@ pub fn sort_processes(list: &mut [ProcEntry], col: ProcSortCol, asc: bool) {
             ProcSortCol::Mem => a
                 .display_mem_kib()
                 .cmp(&b.display_mem_kib())
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                .then_with(|| cmp_name_ci(&a.name, &b.name)),
             ProcSortCol::State => a.state.cmp(&b.state),
         };
         if asc { ord } else { ord.reverse() }
