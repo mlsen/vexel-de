@@ -111,7 +111,8 @@ struct DiskApp {
     status_is_err: bool,
     status_until: Option<Instant>,
     pending_confirm: Option<PendingConfirm>,
-    last_theme_poll: Instant,
+    /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
+    appearance: vexel_ui::AppearanceWatcher,
     frame_pending_since: Option<Instant>,
 
     text_engine: TextEngine,
@@ -478,10 +479,9 @@ impl DiskApp {
     }
 
     fn poll_theme(&mut self) {
-        if self.last_theme_poll.elapsed() < Duration::from_secs(2) {
+        if !self.appearance.changed() {
             return;
         }
-        self.last_theme_poll = Instant::now();
         if let Some(theme) = query_wm_theme() {
             if theme.meta.name != self.theme.meta.name
                 || theme.colors.bg != self.theme.colors.bg
@@ -1161,7 +1161,7 @@ fn main() {
         status_is_err: false,
         status_until: None,
         pending_confirm: None,
-        last_theme_poll: Instant::now(),
+        appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
 
         text_engine: TextEngine::new(),

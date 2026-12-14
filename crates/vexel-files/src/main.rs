@@ -476,7 +476,8 @@ struct FilesApp {
     status_msg_until: Option<Instant>,
     free_space_str: String,
     last_title: String,
-    last_theme_poll: Instant,
+    /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
+    appearance: vexel_ui::AppearanceWatcher,
     last_mounts_poll: Instant,
 
     text_engine: TextEngine,
@@ -3781,7 +3782,7 @@ fn main() {
         status_msg_until: None,
         free_space_str: "—".to_string(),
         last_title: "VEXEL Files".to_string(),
-        last_theme_poll: Instant::now(),
+        appearance: vexel_ui::AppearanceWatcher::new(),
         last_mounts_poll: Instant::now(),
         text_engine: TextEngine::new(),
         renderer: FilesRenderer::new(),
@@ -3853,8 +3854,7 @@ fn main() {
 
         app.update_title();
 
-        if app.last_theme_poll.elapsed() >= Duration::from_millis(4000) {
-            app.last_theme_poll = Instant::now();
+        if app.appearance.changed() {
             app.sync_theme_from_wm();
         }
 

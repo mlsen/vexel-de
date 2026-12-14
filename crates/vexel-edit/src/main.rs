@@ -110,7 +110,8 @@ struct EditApp {
     status_msg: String,
     status_until: Option<Instant>,
     last_title: String,
-    last_theme_poll: Instant,
+    /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
+    appearance: vexel_ui::AppearanceWatcher,
     frame_pending_since: Option<Instant>,
 
     text_engine: TextEngine,
@@ -1947,7 +1948,7 @@ fn main() {
         status_msg: String::new(),
         status_until: None,
         last_title: String::new(),
-        last_theme_poll: Instant::now(),
+        appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
         text_engine: TextEngine::new(),
         renderer: EditRenderer::new(),
@@ -1995,8 +1996,7 @@ fn main() {
             }
         }
 
-        if app.last_theme_poll.elapsed() >= Duration::from_millis(4000) {
-            app.last_theme_poll = Instant::now();
+        if app.appearance.changed() {
             if let Some(t) = query_wm_theme() {
                 if t.meta.id != app.theme.meta.id
                     || (t.typography.ui_scale - app.theme.typography.ui_scale).abs() > 0.01

@@ -289,7 +289,8 @@ struct TermApp {
     renderer: TermRenderer,
     canvas: Option<Canvas>,
     last_title: String,
-    last_theme_poll: Instant,
+    /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
+    appearance: vexel_ui::AppearanceWatcher,
     frame_pending_since: Option<Instant>,
 
     pointer: Option<wl_pointer::WlPointer>,
@@ -2773,7 +2774,7 @@ fn main() {
         renderer: TermRenderer::new(),
         canvas: None,
         last_title: "vexel-term".to_string(),
-        last_theme_poll: Instant::now(),
+        appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
         pointer: None,
         keyboard: None,
@@ -2881,8 +2882,7 @@ fn main() {
 
         app.update_window_title();
 
-        if app.last_theme_poll.elapsed() >= Duration::from_millis(4000) {
-            app.last_theme_poll = Instant::now();
+        if app.appearance.changed() {
             app.sync_theme_from_wm();
         }
 

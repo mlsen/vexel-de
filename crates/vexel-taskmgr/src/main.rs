@@ -111,7 +111,8 @@ struct TaskMgrApp {
     status_msg: String,
     status_until: Option<Instant>,
     last_sample: Instant,
-    last_theme_poll: Instant,
+    /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
+    appearance: vexel_ui::AppearanceWatcher,
     frame_pending_since: Option<Instant>,
 
     text_engine: TextEngine,
@@ -463,10 +464,9 @@ impl TaskMgrApp {
     }
 
     fn poll_theme(&mut self) {
-        if self.last_theme_poll.elapsed() < Duration::from_millis(4000) {
+        if !self.appearance.changed() {
             return;
         }
-        self.last_theme_poll = Instant::now();
         if let Some(theme) = query_wm_theme() {
             if theme.meta.id != self.theme.meta.id
                 || theme.typography.ui_font != self.theme.typography.ui_font
@@ -1233,7 +1233,7 @@ fn main() {
         status_msg: String::new(),
         status_until: None,
         last_sample: Instant::now(),
-        last_theme_poll: Instant::now(),
+        appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
 
         text_engine: TextEngine::new(),

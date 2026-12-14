@@ -182,6 +182,8 @@ struct SettingsApp {
     status_msg: String,
     status_until: Option<Instant>,
     last_poll: Instant,
+    /// inotify watch on the WM appearance stamp (theme / locale changes).
+    appearance: vexel_ui::AppearanceWatcher,
     frame_pending: bool,
     last_commit: Instant,
 
@@ -2751,6 +2753,7 @@ fn main() {
         status_msg: initial_status_msg,
         status_until: initial_status_until,
         last_poll: Instant::now(),
+        appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending: false,
         last_commit: Instant::now() - Duration::from_secs(1),
 
@@ -3025,6 +3028,10 @@ fn main() {
                     app.mark_dirty();
                 }
             }
+        }
+
+        // Theme / locale: only re-query when the WM rewrote its appearance stamp.
+        if app.appearance.changed() {
             if let Some(t) = ipc_get_theme() {
                 if t.meta.id != app.theme.meta.id
                     || t.typography.ui_font != app.theme.typography.ui_font

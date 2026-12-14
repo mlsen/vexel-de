@@ -122,7 +122,8 @@ struct StoreApp {
     status_is_err: bool,
     status_until: Option<Instant>,
     pending_confirm: Option<PendingConfirm>,
-    last_theme_poll: Instant,
+    /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
+    appearance: vexel_ui::AppearanceWatcher,
     frame_pending_since: Option<Instant>,
 
     text_engine: TextEngine,
@@ -716,10 +717,9 @@ impl StoreApp {
     }
 
     fn poll_theme(&mut self) {
-        if self.last_theme_poll.elapsed() < Duration::from_secs(4) {
+        if !self.appearance.changed() {
             return;
         }
-        self.last_theme_poll = Instant::now();
         if let Some(new_theme) = query_wm_theme() {
             if new_theme.meta.id != self.theme.meta.id
                 || new_theme.typography.ui_font != self.theme.typography.ui_font
@@ -1405,7 +1405,7 @@ fn main() {
         status_is_err: false,
         status_until: None,
         pending_confirm: None,
-        last_theme_poll: Instant::now(),
+        appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
 
         text_engine: TextEngine::new(),

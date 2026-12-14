@@ -2760,7 +2760,26 @@ impl VexelState {
     }
 
     pub fn notify_shell(&self, cmd: &str) {
+        if cmd == "theme_changed" || cmd.starts_with("locale_changed") {
+            Self::touch_appearance_stamp();
+        }
         let _ = self.shell_notify_tx.try_send(cmd.to_string());
+    }
+
+    /// Rewrites `<ipc-socket>.state/appearance` so apps watching it with inotify
+    /// (`vexel_ui::AppearanceWatcher`) re-query theme/locale only when they really changed.
+    fn touch_appearance_stamp() {
+        use std::os::unix::fs::PermissionsExt;
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = vexel_protocol::ipc::wm_state_dir();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let gen = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let _ = std::fs::write(
+            dir.join(vexel_protocol::ipc::APPEARANCE_STAMP_FILE),
+            gen.to_string(),
+        );
     }
 
     pub fn spawn_command(&self, cmd: &str) {

@@ -34,6 +34,22 @@ pub fn default_socket_path() -> PathBuf {
     dir.join(format!("vexel-ipc{suffix}.sock"))
 }
 
+/// File (inside [`wm_state_dir`]) that `vexel-wm` rewrites whenever the theme or locale
+/// changes. Apps watch it with inotify instead of polling `GetTheme`/`GetLocale` over IPC.
+pub const APPEARANCE_STAMP_FILE: &str = "appearance";
+
+/// Per-WM-instance state directory next to its IPC socket (`<socket>.state`), so nested
+/// dev sessions with their own `VEXEL_IPC_SOCKET` don't share change stamps.
+pub fn wm_state_dir() -> PathBuf {
+    let sock = default_socket_path();
+    let mut name = sock
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "vexel-ipc.sock".into());
+    name.push(".state");
+    sock.with_file_name(name)
+}
+
 pub fn default_shell_socket_path() -> PathBuf {
     if let Ok(path) = env::var("VEXEL_SHELL_SOCKET") {
         return PathBuf::from(path);
