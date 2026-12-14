@@ -10,6 +10,13 @@ let
     ${pkgs.starship}/bin/starship init fish --print-full-init > $out
   '';
 
+  # Ship only the 2 Bibata cursor variants offered in vexel-settings (~53 MiB instead of all 12 / 322 MiB)
+  bibataModernCursors = pkgs.runCommand "bibata-modern-cursors" { } ''
+    mkdir -p $out/share/icons
+    cp -r ${pkgs.bibata-cursors}/share/icons/Bibata-Modern-Classic $out/share/icons/
+    cp -r ${pkgs.bibata-cursors}/share/icons/Bibata-Modern-Ice $out/share/icons/
+  '';
+
   # Lightweight Wayland-native SSH passphrase prompt used when sshAgent = "openssh"
   zenityAskPass = pkgs.writeShellScript "vexel-ssh-askpass" ''
     exec ${pkgs.zenity}/bin/zenity --password --title="VEXEL SSH" --text="''${1:-Enter SSH passphrase:}"
@@ -188,12 +195,11 @@ in
         schemeVariants = [ "catppuccin" ];
         colorVariants = [ "purple" ];
       })
-      pkgs.bibata-cursors
+      bibataModernCursors
       pkgs.catppuccin-cursors.mochaDark
       pkgs.catppuccin-cursors.mochaMauve
       pkgs.catppuccin-cursors.latteDark
       pkgs.adwaita-icon-theme
-      pkgs.papirus-icon-theme
       pkgs.hicolor-icon-theme
       pkgs.qt6.qtwayland
       pkgs.qt6Packages.qt6ct
