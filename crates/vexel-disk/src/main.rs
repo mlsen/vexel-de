@@ -41,7 +41,7 @@ use wayland_client::{
 
 use crate::scanner::{
     delete_permanently, format_bytes, move_to_trash, open_in_files, open_in_terminal, CleanupEntry,
-    CleanupKind, DiskTree, DiskWorker, VolumeInfo, WorkerCmd, WorkerEvent,
+    CleanupKind, DiskTree, DiskWorker, HomeSnapshot, VolumeInfo, WorkerCmd, WorkerEvent,
 };
 use crate::ui::{DiskHit, DiskRenderer, DiskTab, ModalInfo, RenderView, ScanProgressView};
 use crate::viz::VizMode;
@@ -54,6 +54,7 @@ enum PendingConfirm {
     TrashNode { node_id: usize, path: PathBuf, name: String, size: u64 },
     DeleteNode { node_id: usize, path: PathBuf, name: String, size: u64 },
     RunCleanup { kind: CleanupKind, size: u64 },
+    DeleteSnapshot { id: u64, date: String },
 }
 
 struct ScanProgress {
@@ -105,6 +106,8 @@ struct DiskApp {
     cleanup_entries: Vec<CleanupEntry>,
     cleanup_loaded: bool,
     cleanup_busy: Option<(String, Instant)>,
+    snapshots: Vec<HomeSnapshot>,
+    snapshots_loaded: bool,
     last_spinner_tick: Instant,
 
     status_msg: String,
@@ -317,6 +320,11 @@ impl DiskApp {
                 self.worker.send(WorkerCmd::RunCleanup(kind));
                 self.dirty = true;
             }
+            PendingConfirm::DeleteSnapshot { id, .. } => {
+                self.cleanup_busy = Some((vexel_i18n::t("disk.snap.loading"), Instant::now()));
+                self.worker.send(WorkerCmd::DeleteSnapshot(id));
+                self.dirty = true;
+            }
         }
     }
 
@@ -336,6 +344,9 @@ impl DiskApp {
                         self.cleanup_busy =
                             Some((vexel_i18n::t("disk.clean.scanning"), Instant::now()));
                         self.worker.send(WorkerCmd::ScanCleanup);
+                    }
+                    if tab == DiskTab::Snapshots && !self.snapshots_loaded {
+                        self.worker.send(WorkerCmd::ListSnapshots);
                     }
                     self.dirty = true;
                 }
@@ -420,6 +431,31 @@ impl DiskApp {
                 self.hovered = None;
                 self.dirty = true;
             }
+            DiskHit::RefreshSnapshots => {
+                self.snapshots_loaded = false;
+                self.worker.send(WorkerCmd::ListSnapshots);
+                self.dirty = true;
+            }
+            DiskHit::CreateSnapshot => {
+                self.cleanup_busy = Some((vexel_i18n::t("disk.snap.loading"), Instant::now()));
+                self.worker
+                    .send(WorkerCmd::CreateSnapshot("Manual VEXEL snapshot".to_string()));
+                self.dirty = true;
+            }
+            DiskHit::OpenSnapshot(path) => {
+                open_in_files(&path);
+            }
+            DiskHit::DeleteSnapshot(id) => {
+                let date = self
+                    .snapshots
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.date.clone())
+                    .unwrap_or_default();
+                self.pending_confirm = Some(PendingConfirm::DeleteSnapshot { id, date });
+                self.hovered = None;
+                self.dirty = true;
+            }
             DiskHit::DismissStatus => {
                 self.status_msg.clear();
                 self.status_is_err = false;
@@ -472,6 +508,19 @@ impl DiskApp {
                     self.dirty = true;
                 }
                 WorkerEvent::CleanupFinished { ok, message } => {
+                    self.set_status(message, !ok);
+                }
+                WorkerEvent::SnapshotsLoaded(res) => {
+                    self.cleanup_busy = None;
+                    self.snapshots_loaded = true;
+                    match res {
+                        Ok(list) => self.snapshots = list,
+                        Err(err) => self.set_status(err, true),
+                    }
+                    self.dirty = true;
+                }
+                WorkerEvent::SnapshotOpFinished { ok, message } => {
+                    self.cleanup_busy = None;
                     self.set_status(message, !ok);
                 }
             }
@@ -562,6 +611,16 @@ impl DiskApp {
                 vexel_i18n::t("common.cancel"),
                 *kind == CleanupKind::Trash || *kind == CleanupKind::UserCache,
             ),
+            PendingConfirm::DeleteSnapshot { id, date } => (
+                vexel_i18n::t("disk.snap.delete_title"),
+                vexel_i18n::tf(
+                    "disk.snap.delete_msg",
+                    &[("id", &id.to_string()), ("date", date)],
+                ),
+                vexel_i18n::t("disk.snap.btn_delete"),
+                vexel_i18n::t("common.cancel"),
+                true,
+            ),
         });
         let modal = modal_strings
             .as_ref()
@@ -601,6 +660,8 @@ impl DiskApp {
             cleanup_entries: &self.cleanup_entries,
             cleanup_busy,
             cleanup_elapsed_secs,
+            snapshots: &self.snapshots,
+            snapshots_loaded: self.snapshots_loaded,
             status_msg: &self.status_msg,
             status_is_err: self.status_is_err,
             list_sb_hovered: self.list_sb_hovered,
@@ -646,6 +707,7 @@ impl DiskApp {
             }
             Keysym::_1 => self.handle_click(DiskHit::SelectTab(DiskTab::Analyze)),
             Keysym::_2 => self.handle_click(DiskHit::SelectTab(DiskTab::Cleanup)),
+            Keysym::_3 => self.handle_click(DiskHit::SelectTab(DiskTab::Snapshots)),
             Keysym::v | Keysym::V => {
                 self.viz_mode = match self.viz_mode {
                     VizMode::Treemap => VizMode::Sunburst,
@@ -1155,6 +1217,8 @@ fn main() {
         cleanup_entries: Vec::new(),
         cleanup_loaded: false,
         cleanup_busy: None,
+        snapshots: Vec::new(),
+        snapshots_loaded: false,
         last_spinner_tick: Instant::now(),
 
         status_msg: String::new(),

@@ -2964,6 +2964,7 @@ name = "vexel-disk"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "serde_json",
  "smithay-client-toolkit",
  "tracing",
  "tracing-subscriber",

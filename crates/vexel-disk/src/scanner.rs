@@ -206,11 +206,23 @@ pub struct CleanupEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct HomeSnapshot {
+    pub id: u64,
+    pub date: String,
+    pub description: String,
+    pub cleanup: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub enum WorkerCmd {
     ScanPath(PathBuf),
     RefreshVolumes,
     ScanCleanup,
     RunCleanup(CleanupKind),
+    ListSnapshots,
+    CreateSnapshot(String),
+    DeleteSnapshot(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +237,11 @@ pub enum WorkerEvent {
     ScanFinished(DiskTree),
     CleanupLoaded(Vec<CleanupEntry>),
     CleanupFinished {
+        ok: bool,
+        message: String,
+    },
+    SnapshotsLoaded(Result<Vec<HomeSnapshot>, String>),
+    SnapshotOpFinished {
         ok: bool,
         message: String,
     },
@@ -334,6 +351,45 @@ impl DiskWorker {
                                             WorkerEvent::VolumesLoaded(list_mounted_volumes()),
                                         );
                                     }
+                                    WorkerCmd::ListSnapshots => {
+                                        send_evt(
+                                            &evt_tx,
+                                            &wake_tx,
+                                            WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
+                                        );
+                                    }
+                                    WorkerCmd::CreateSnapshot(desc) => {
+                                        let (ok, message) = match create_home_snapshot(&desc) {
+                                            Ok(m) => (true, m),
+                                            Err(e) => (false, e),
+                                        };
+                                        send_evt(
+                                            &evt_tx,
+                                            &wake_tx,
+                                            WorkerEvent::SnapshotOpFinished { ok, message },
+                                        );
+                                        send_evt(
+                                            &evt_tx,
+                                            &wake_tx,
+                                            WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
+                                        );
+                                    }
+                                    WorkerCmd::DeleteSnapshot(id) => {
+                                        let (ok, message) = match delete_home_snapshot(id) {
+                                            Ok(m) => (true, m),
+                                            Err(e) => (false, e),
+                                        };
+                                        send_evt(
+                                            &evt_tx,
+                                            &wake_tx,
+                                            WorkerEvent::SnapshotOpFinished { ok, message },
+                                        );
+                                        send_evt(
+                                            &evt_tx,
+                                            &wake_tx,
+                                            WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
+                                        );
+                                    }
                                     WorkerCmd::ScanPath(_) => {}
                                 }
                             }
@@ -366,6 +422,45 @@ impl DiskWorker {
                                 &evt_tx,
                                 &wake_tx,
                                 WorkerEvent::VolumesLoaded(list_mounted_volumes()),
+                            );
+                        }
+                        WorkerCmd::ListSnapshots => {
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
+                            );
+                        }
+                        WorkerCmd::CreateSnapshot(desc) => {
+                            let (ok, message) = match create_home_snapshot(&desc) {
+                                Ok(m) => (true, m),
+                                Err(e) => (false, e),
+                            };
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SnapshotOpFinished { ok, message },
+                            );
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
+                            );
+                        }
+                        WorkerCmd::DeleteSnapshot(id) => {
+                            let (ok, message) = match delete_home_snapshot(id) {
+                                Ok(m) => (true, m),
+                                Err(e) => (false, e),
+                            };
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SnapshotOpFinished { ok, message },
+                            );
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
                             );
                         }
                     }
@@ -1411,9 +1506,173 @@ fn execute_cleanup(kind: CleanupKind) -> Result<String, String> {
     }
 }
 
+/// Parse `snapper -c home --jsonout list` output into sorted (newest-first) snapshots.
+pub fn parse_snapper_json(raw: &str) -> Vec<HomeSnapshot> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let arr = val
+        .get("home")
+        .and_then(|v| v.as_array())
+        .or_else(|| {
+            val.as_object()
+                .and_then(|m| m.values().next())
+                .and_then(|v| v.as_array())
+        });
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let id = item.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+        if id == 0 {
+            continue;
+        }
+        let date = item
+            .get("date")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let cleanup = item
+            .get("cleanup")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        out.push(HomeSnapshot {
+            id,
+            date,
+            description,
+            cleanup,
+            path: PathBuf::from(format!("/home/.snapshots/{id}/snapshot")),
+        });
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.id));
+    out
+}
+
+pub fn list_home_snapshots() -> Result<Vec<HomeSnapshot>, String> {
+    if let Ok(out) = Command::new("snapper")
+        .args(["-c", "home", "--jsonout", "list"])
+        .output()
+    {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Ok(parse_snapper_json(&stdout));
+        }
+    }
+    let snap_dir = Path::new("/home/.snapshots");
+    if !snap_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(snap_dir) {
+        for entry in rd.flatten() {
+            let Ok(id) = entry.file_name().to_string_lossy().parse::<u64>() else {
+                continue;
+            };
+            if id == 0 {
+                continue;
+            }
+            let xml = fs::read_to_string(entry.path().join("info.xml")).unwrap_or_default();
+            let extract = |tag: &str| -> String {
+                let open = format!("<{tag}>");
+                let close = format!("</{tag}>");
+                xml.find(&open)
+                    .and_then(|s| {
+                        let rest = &xml[s + open.len()..];
+                        rest.find(&close).map(|e| rest[..e].trim().to_string())
+                    })
+                    .unwrap_or_default()
+            };
+            out.push(HomeSnapshot {
+                id,
+                date: extract("date"),
+                description: extract("description"),
+                cleanup: extract("cleanup"),
+                path: entry.path().join("snapshot"),
+            });
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.id));
+    Ok(out)
+}
+
+pub fn create_home_snapshot(description: &str) -> Result<String, String> {
+    let desc = if description.trim().is_empty() {
+        "Manual VEXEL snapshot"
+    } else {
+        description.trim()
+    };
+    let out = Command::new("pkexec")
+        .args([
+            "snapper",
+            "-c",
+            "home",
+            "create",
+            "--description",
+            desc,
+            "--cleanup-algorithm",
+            "number",
+        ])
+        .output()
+        .map_err(|e| format!("Failed to run snapper: {e}"))?;
+    if out.status.success() {
+        Ok(vexel_i18n::t("disk.snap.created"))
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            "Snapshot creation failed".to_string()
+        } else {
+            err
+        })
+    }
+}
+
+pub fn delete_home_snapshot(id: u64) -> Result<String, String> {
+    let out = Command::new("pkexec")
+        .args(["snapper", "-c", "home", "delete", &id.to_string()])
+        .output()
+        .map_err(|e| format!("Failed to delete snapshot: {e}"))?;
+    if out.status.success() {
+        Ok(vexel_i18n::tf("disk.snap.deleted", &[("id", &id.to_string())]))
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            "Snapshot deletion failed".to_string()
+        } else {
+            err
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_snapper_json_sorted_newest_first() {
+        let raw = r#"{
+            "home": [
+                {"number": 0, "date": "", "description": "current", "cleanup": ""},
+                {"number": 2, "date": "2026-12-14 10:00:00", "description": "timeline", "cleanup": "timeline"},
+                {"number": 5, "date": "2026-12-14 14:30:00", "description": "Before update", "cleanup": "number"}
+            ]
+        }"#;
+        let snaps = parse_snapper_json(raw);
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].id, 5);
+        assert_eq!(snaps[0].description, "Before update");
+        assert_eq!(snaps[0].path, PathBuf::from("/home/.snapshots/5/snapshot"));
+        assert_eq!(snaps[1].id, 2);
+    }
 
     #[test]
     fn formats_bytes_human_readable() {

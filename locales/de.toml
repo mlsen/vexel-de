@@ -1220,6 +1220,21 @@ empty = "Noch kein Verzeichnis gescannt."
 [disk.tab]
 analyze = "Analyse"
 cleanup = "Aufräumen"
+snapshots = "Snapshots"
+
+[disk.snap]
+title = "Btrfs /home Snapshots"
+subtitle = "Automatische & manuelle Sicherungen deines Home-Verzeichnisses — einzelne Dateien per Klick wiederherstellen."
+btn_create = "+ Snapshot erstellen"
+btn_refresh = "Aktualisieren"
+btn_open = "Öffnen"
+btn_delete = "Löschen"
+empty = "Keine Snapper-/home-Snapshots gefunden. Aktiviere `vexelOs.snapshots.enable = true;` in den System-Einstellungen oder `/etc/nixos/configuration.nix`."
+loading = "Lade Snapshots…"
+created = "Snapshot erstellt"
+deleted = "Snapshot #{id} gelöscht"
+delete_title = "Snapshot löschen?"
+delete_msg = "Btrfs-Snapshot #{id} ({date}) unwiderruflich entfernen?"
 
 [disk.sidebar]
 locations = "SCHNELLSCAN"

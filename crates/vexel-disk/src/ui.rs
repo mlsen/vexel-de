@@ -6,7 +6,7 @@ use vexel_ui::{
     TextStyle, UiRect,
 };
 
-use crate::scanner::{format_bytes, CleanupEntry, CleanupKind, DiskTree, VolumeInfo};
+use crate::scanner::{format_bytes, CleanupEntry, CleanupKind, DiskTree, HomeSnapshot, VolumeInfo};
 use crate::viz::{
     compute_squarified_treemap, compute_sunburst_arcs, hit_test_sunburst, SunburstArc,
     SunburstHit, SunburstLayout, TreemapCell, VizMode,
@@ -16,6 +16,7 @@ use crate::viz::{
 pub enum DiskTab {
     Analyze,
     Cleanup,
+    Snapshots,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,10 @@ pub enum DiskHit {
     DeletePerm,
     RefreshCleanup,
     RunCleanup(CleanupKind),
+    RefreshSnapshots,
+    CreateSnapshot,
+    OpenSnapshot(PathBuf),
+    DeleteSnapshot(u64),
     DismissStatus,
     ModalConfirm,
     ModalCancel,
@@ -88,6 +93,8 @@ pub struct RenderView<'a> {
     pub cleanup_entries: &'a [CleanupEntry],
     pub cleanup_busy: Option<&'a str>,
     pub cleanup_elapsed_secs: f32,
+    pub snapshots: &'a [HomeSnapshot],
+    pub snapshots_loaded: bool,
     pub status_msg: &'a str,
     pub status_is_err: bool,
     pub list_sb_hovered: bool,
@@ -273,6 +280,7 @@ impl DiskRenderer {
         for (tab, key) in [
             (DiskTab::Analyze, "disk.tab.analyze"),
             (DiskTab::Cleanup, "disk.tab.cleanup"),
+            (DiskTab::Snapshots, "disk.tab.snapshots"),
         ] {
             let rect = HitRect {
                 x: (10.0 * s).round() as i32,
@@ -599,6 +607,11 @@ impl DiskRenderer {
                 canvas, text, view, main_x, 0, main_w, body_h, s, rad, pad, bg, surface, border,
                 accent, accent_txt, ok_col, warn_col, err_col, hover_bg, text_pri, text_sec,
                 text_mut, &ui_font, &mono_font, title_sz, sub_sz, tiny_sz,
+            ),
+            DiskTab::Snapshots => self.render_snapshots_view(
+                canvas, text, view, main_x, 0, main_w, body_h, s, rad, pad, surface, border,
+                accent, accent_txt, err_col, hover_bg, text_pri, text_sec, text_mut, &ui_font,
+                &mono_font, title_sz, sub_sz, tiny_sz,
             ),
         }
 
@@ -2187,6 +2200,337 @@ fn segment_palette(accent: Color, is_light: bool) -> [Color; 10] {
     }
 }
 
+impl DiskRenderer {
+    #[allow(clippy::too_many_arguments)]
+    fn render_snapshots_view(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        view: &RenderView<'_>,
+        x0: i32,
+        y0: i32,
+        w: i32,
+        h: i32,
+        s: f32,
+        rad: f32,
+        pad: i32,
+        surface: Color,
+        border: Color,
+        accent: Color,
+        accent_txt: Color,
+        err_col: Color,
+        hover_bg: Color,
+        text_pri: Color,
+        text_sec: Color,
+        text_mut: Color,
+        ui_font: &str,
+        mono_font: &str,
+        title_sz: f32,
+        sub_sz: f32,
+        tiny_sz: f32,
+    ) {
+        let mut y = y0 + pad;
+        let inner_w = (w - pad * 2).max(200);
+        let title_h = (30.0 * s).round() as i32;
+        let gap = (8.0 * s).round() as i32;
+        let busy = view.cleanup_busy.is_some();
+
+        let ref_w = (104.0 * s).round() as i32;
+        let create_w = (156.0 * s).round() as i32;
+
+        let ref_rect = HitRect {
+            x: x0 + w - pad - ref_w,
+            y,
+            w: ref_w,
+            h: title_h,
+        };
+        let create_rect = HitRect {
+            x: ref_rect.x - gap - create_w,
+            y,
+            w: create_w,
+            h: title_h,
+        };
+
+        let ref_hov = !busy && view.hovered == Some(&DiskHit::RefreshSnapshots);
+        canvas.fill_rounded_rect(
+            ref_rect.x as f32,
+            ref_rect.y as f32,
+            ref_rect.w as f32,
+            ref_rect.h as f32,
+            rad,
+            if ref_hov { hover_bg } else { surface },
+        );
+        canvas.stroke_rounded_rect(
+            ref_rect.x as f32,
+            ref_rect.y as f32,
+            ref_rect.w as f32,
+            ref_rect.h as f32,
+            rad,
+            1.0,
+            border,
+        );
+        text.draw_text(
+            canvas,
+            &vexel_i18n::t("disk.snap.btn_refresh"),
+            ref_rect.x,
+            ref_rect.y,
+            ref_rect.w,
+            ref_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: tiny_sz,
+                bold: false,
+                color: if busy { text_mut } else { text_pri },
+                align: TextAlign::Center,
+            },
+        );
+        if !busy {
+            self.hit_zones.push((ref_rect, DiskHit::RefreshSnapshots));
+        }
+
+        let cr_hov = !busy && view.hovered == Some(&DiskHit::CreateSnapshot);
+        canvas.fill_rounded_rect(
+            create_rect.x as f32,
+            create_rect.y as f32,
+            create_rect.w as f32,
+            create_rect.h as f32,
+            rad,
+            if cr_hov { accent.with_alpha(230) } else { accent },
+        );
+        text.draw_text(
+            canvas,
+            &vexel_i18n::t("disk.snap.btn_create"),
+            create_rect.x,
+            create_rect.y,
+            create_rect.w,
+            create_rect.h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: tiny_sz,
+                bold: true,
+                color: accent_txt,
+                align: TextAlign::Center,
+            },
+        );
+        if !busy {
+            self.hit_zones.push((create_rect, DiskHit::CreateSnapshot));
+        }
+
+        text.draw_text(
+            canvas,
+            &vexel_i18n::t("disk.snap.title"),
+            x0 + pad,
+            y,
+            (inner_w - ref_w - create_w - gap * 2).max(100),
+            title_h,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: title_sz,
+                bold: true,
+                color: text_pri,
+                align: TextAlign::Left,
+            },
+        );
+        y += title_h + (4.0 * s).round() as i32;
+
+        text.draw_text_ellipsized(
+            canvas,
+            &vexel_i18n::t("disk.snap.subtitle"),
+            x0 + pad,
+            y,
+            inner_w,
+            (20.0 * s).round() as i32,
+            TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: tiny_sz,
+                bold: false,
+                color: text_sec,
+                align: TextAlign::Left,
+            },
+        );
+        y += (26.0 * s).round() as i32;
+
+        if !view.snapshots_loaded {
+            text.draw_text(
+                canvas,
+                &vexel_i18n::t("disk.snap.loading"),
+                x0 + pad,
+                y + (12.0 * s).round() as i32,
+                inner_w,
+                (24.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: sub_sz,
+                    bold: false,
+                    color: text_sec,
+                    align: TextAlign::Left,
+                },
+            );
+            return;
+        }
+
+        if view.snapshots.is_empty() {
+            let card_h = (64.0 * s).round() as i32;
+            canvas.fill_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, card_h as f32, rad, surface);
+            canvas.stroke_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, card_h as f32, rad, 1.0, border);
+            text.draw_text_ellipsized(
+                canvas,
+                &vexel_i18n::t("disk.snap.empty"),
+                x0 + pad + (12.0 * s).round() as i32,
+                y,
+                inner_w - (24.0 * s).round() as i32,
+                card_h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: tiny_sz,
+                    bold: false,
+                    color: text_sec,
+                    align: TextAlign::Left,
+                },
+            );
+            return;
+        }
+
+        let row_h = (48.0 * s).round() as i32;
+        let btn_w = (76.0 * s).round() as i32;
+        let btn_h = (26.0 * s).round() as i32;
+        let bottom_limit = y0 + h - pad;
+
+        for snap in view.snapshots {
+            if y + row_h > bottom_limit {
+                break;
+            }
+            canvas.fill_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, row_h as f32, rad, surface);
+            canvas.stroke_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, row_h as f32, rad, 1.0, border);
+
+            let del_rect = HitRect {
+                x: x0 + pad + inner_w - (10.0 * s).round() as i32 - btn_w,
+                y: y + (row_h - btn_h) / 2,
+                w: btn_w,
+                h: btn_h,
+            };
+            let open_rect = HitRect {
+                x: del_rect.x - gap - btn_w,
+                y: del_rect.y,
+                w: btn_w,
+                h: btn_h,
+            };
+
+            let open_hit = DiskHit::OpenSnapshot(snap.path.clone());
+            let open_hov = !busy && view.hovered == Some(&open_hit);
+            canvas.fill_rounded_rect(
+                open_rect.x as f32,
+                open_rect.y as f32,
+                open_rect.w as f32,
+                open_rect.h as f32,
+                rad * 0.8,
+                if open_hov { accent } else { hover_bg },
+            );
+            text.draw_text(
+                canvas,
+                &vexel_i18n::t("disk.snap.btn_open"),
+                open_rect.x,
+                open_rect.y,
+                open_rect.w,
+                open_rect.h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: tiny_sz,
+                    bold: false,
+                    color: if open_hov { accent_txt } else { text_pri },
+                    align: TextAlign::Center,
+                },
+            );
+            if !busy {
+                self.hit_zones.push((open_rect, open_hit));
+            }
+
+            let del_hit = DiskHit::DeleteSnapshot(snap.id);
+            let del_hov = !busy && view.hovered == Some(&del_hit);
+            canvas.fill_rounded_rect(
+                del_rect.x as f32,
+                del_rect.y as f32,
+                del_rect.w as f32,
+                del_rect.h as f32,
+                rad * 0.8,
+                if del_hov { err_col } else { hover_bg },
+            );
+            text.draw_text(
+                canvas,
+                &vexel_i18n::t("disk.snap.btn_delete"),
+                del_rect.x,
+                del_rect.y,
+                del_rect.w,
+                del_rect.h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: tiny_sz,
+                    bold: false,
+                    color: if del_hov { accent_txt } else { err_col },
+                    align: TextAlign::Center,
+                },
+            );
+            if !busy {
+                self.hit_zones.push((del_rect, del_hit));
+            }
+
+            let text_w = (open_rect.x - (x0 + pad + (12.0 * s).round() as i32) - gap).max(80);
+            let headline = if snap.description.is_empty() {
+                format!("#{} — {}", snap.id, snap.date)
+            } else {
+                format!("#{} — {}", snap.id, snap.description)
+            };
+            text.draw_text_ellipsized(
+                canvas,
+                &headline,
+                x0 + pad + (12.0 * s).round() as i32,
+                y + (5.0 * s).round() as i32,
+                text_w,
+                (20.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: sub_sz,
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Left,
+                },
+            );
+            let meta_line = if snap.cleanup.is_empty() {
+                snap.date.clone()
+            } else {
+                format!("{}  ·  {}", snap.date, snap.cleanup)
+            };
+            text.draw_text_ellipsized(
+                canvas,
+                &meta_line,
+                x0 + pad + (12.0 * s).round() as i32,
+                y + (25.0 * s).round() as i32,
+                text_w,
+                (18.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(mono_font),
+                    monospace: true,
+                    size: tiny_sz,
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Left,
+                },
+            );
+
+            y += row_h + (6.0 * s).round() as i32;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2253,6 +2597,7 @@ mod tests {
             (DiskTab::Analyze, VizMode::Treemap),
             (DiskTab::Analyze, VizMode::Sunburst),
             (DiskTab::Cleanup, VizMode::Treemap),
+            (DiskTab::Snapshots, VizMode::Treemap),
         ] {
             let view = RenderView {
                 theme: &theme,
@@ -2271,6 +2616,8 @@ mod tests {
                 cleanup_entries: &cleanup,
                 cleanup_busy: None,
                 cleanup_elapsed_secs: 0.0,
+                snapshots: &[],
+                snapshots_loaded: true,
                 status_msg: "",
                 status_is_err: false,
                 list_sb_hovered: false,
