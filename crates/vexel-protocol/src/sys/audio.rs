@@ -251,6 +251,18 @@ pub fn set_source_mute(target: &str, mute: bool) -> Result<String, String> {
     )
 }
 
+/// Toggles the source mute state in one `pactl` call (no snapshot query needed first).
+pub fn toggle_source_mute(target: &str) -> Result<String, String> {
+    cmd_result_msg(
+        run_cmd_timeout(
+            "pactl",
+            &["set-source-mute", target, "toggle"],
+            Duration::from_millis(1200),
+        ),
+        "Microphone mute toggled",
+    )
+}
+
 pub fn set_stream_volume(index: u32, pct: u8) -> Result<String, String> {
     let idx = index.to_string();
     let pct_arg = format!("{}%", pct.min(100));

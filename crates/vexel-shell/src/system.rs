@@ -1,10 +1,10 @@
 use std::fs;
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use vexel_protocol::sys::audio::{self, AudioSnapshot};
 use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
@@ -14,50 +14,9 @@ use vexel_protocol::sys::power::{self, PowerProfile};
 use crate::sys_events::{self, EventCoverage, SysEvent};
 
 /// Runs a subprocess with `LC_ALL=C` and a strict timeout so a stalled `bluetoothd`/NM/PipeWire
-/// daemon can never hang `SystemWorker` (and localized `nmcli` output parses reliably).
+/// daemon can never hang `SystemWorker` (shared poll()/pidfd based runner, no helper threads).
 fn run_cmd_output_timeout(prog: &str, args: &[&str], timeout: Duration) -> Option<Output> {
-    let mut child = Command::new(prog)
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = mpsc::channel();
-    let _ = thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out_bytes = rx.recv_timeout(Duration::from_millis(50)).unwrap_or_default();
-                return Some(Output {
-                    status,
-                    stdout: out_bytes,
-                    stderr: Vec::new(),
-                });
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    vexel_protocol::sys::run_cmd_timeout(prog, args, timeout)
 }
 
 fn run_cmd_status_timeout(prog: &str, args: &[&str], timeout: Duration) -> bool {

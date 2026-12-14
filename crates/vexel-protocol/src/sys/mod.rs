@@ -5,76 +5,185 @@ pub mod network;
 pub mod power;
 pub mod tools;
 
-use std::io::{Read, Write};
-use std::process::{Child, Command, Output, Stdio};
-use std::thread;
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const MAX_CMD_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CMD_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
+fn set_nonblocking(fd: RawFd) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// `pidfd_open(2)`: becomes readable when the child exits (Linux >= 5.3).
+fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) };
+    if fd < 0 {
+        None
+    } else {
+        Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    }
+}
+
+/// Drains a non-blocking pipe. Returns `false` once it reached EOF (or failed).
+fn drain_pipe(pipe: &mut impl Read, buf: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => {
+                // Keep draining past the cap (discarding) so the child never blocks on a
+                // full pipe.
+                let room = MAX_CMD_OUTPUT_BYTES.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..n.min(room)]);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Collects stdout/stderr, feeds optional stdin and waits for exit with one `poll()` loop on
+/// the calling thread: no reader threads, no sleep-polling of `try_wait`, and a hard deadline
+/// even if a grandchild keeps the pipes open.
 fn wait_child_with_timeout(
     mut child: Child,
     stdin_data: Option<Vec<u8>>,
     timeout: Duration,
 ) -> Option<Output> {
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    let mut stdin = if stdin_data.is_some() { child.stdin.take() } else { None };
+    let mut data = stdin_data.unwrap_or_default();
+    let mut written = 0usize;
 
-    // Spawn stdout/stderr readers BEFORE writing stdin so a child writing output while
-    // consuming stdin can never deadlock on full pipe buffers.
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
-        buf
-    });
+    set_nonblocking(stdout.as_raw_fd());
+    set_nonblocking(stderr.as_raw_fd());
+    if let Some(ref s) = stdin {
+        set_nonblocking(s.as_raw_fd());
+    }
+    let pidfd = pidfd_open(child.id());
 
-    if let Some(mut data) = stdin_data {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = thread::spawn(move || {
-                let _ = stdin.write_all(&data);
-                let _ = stdin.flush();
-                for b in &mut data {
-                    unsafe {
-                        std::ptr::write_volatile(b, 0);
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let (mut out_open, mut err_open) = (true, true);
+    let mut exited: Option<ExitStatus> = None;
+    let deadline = Instant::now() + timeout;
+
+    const OUT: u8 = 0;
+    const ERR: u8 = 1;
+    const IN: u8 = 2;
+    const PID: u8 = 3;
+
+    let finished = loop {
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => exited = Some(st),
+                Ok(None) => {}
+                Err(_) => break false,
+            }
+        }
+        if exited.is_some() && !out_open && !err_open {
+            break true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break false;
+        }
+        let remaining_ms = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
+
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(4);
+        let mut kinds: Vec<u8> = Vec::with_capacity(4);
+        let mut push = |fd: RawFd, events: libc::c_short, kind: u8| {
+            fds.push(libc::pollfd { fd, events, revents: 0 });
+            kinds.push(kind);
+        };
+        if out_open {
+            push(stdout.as_raw_fd(), libc::POLLIN, OUT);
+        }
+        if err_open {
+            push(stderr.as_raw_fd(), libc::POLLIN, ERR);
+        }
+        if let Some(ref s) = stdin {
+            push(s.as_raw_fd(), libc::POLLOUT, IN);
+        }
+        let mut wait_ms = remaining_ms;
+        if exited.is_none() {
+            match pidfd {
+                Some(ref p) => push(p.as_raw_fd(), libc::POLLIN, PID),
+                // Very old kernels: fall back to a short re-check interval.
+                None => wait_ms = wait_ms.min(10),
+            }
+        }
+        if fds.is_empty() {
+            std::thread::sleep(Duration::from_millis(wait_ms.max(1) as u64));
+            continue;
+        }
+
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break false;
+        }
+        for (pfd, kind) in fds.iter().zip(kinds.iter()) {
+            if pfd.revents == 0 {
+                continue;
+            }
+            match *kind {
+                OUT => out_open = drain_pipe(&mut stdout, &mut out_buf),
+                ERR => err_open = drain_pipe(&mut stderr, &mut err_buf),
+                IN => {
+                    let mut done = (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0;
+                    if !done {
+                        if let Some(ref mut s) = stdin {
+                            match s.write(&data[written..]) {
+                                Ok(n) => written += n,
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                                Err(_) => done = true,
+                            }
+                        }
+                        done |= written >= data.len();
+                    }
+                    if done {
+                        // Close stdin so the child sees EOF.
+                        stdin = None;
                     }
                 }
-                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-            });
+                _ => {}
+            }
         }
-    }
+    };
 
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out_bytes = out_handle.join().unwrap_or_default();
-                let err_bytes = err_handle.join().unwrap_or_default();
-                return Some(Output {
-                    status,
-                    stdout: out_bytes,
-                    stderr: err_bytes,
-                });
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+    // Scrub secrets (e.g. passwords fed via stdin) from memory.
+    for b in &mut data {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
         }
     }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+
+    // If only a background grandchild still holds the pipes (the child itself exited),
+    // return what was collected instead of waiting for it.
+    if !finished && exited.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    Some(Output {
+        status: exited?,
+        stdout: out_buf,
+        stderr: err_buf,
+    })
 }
 
 /// Runs a subprocess with `LC_ALL=C` and a strict timeout, capturing both stdout and stderr
@@ -126,5 +235,45 @@ pub fn cmd_result_msg(out: Option<Output>, ok_msg: &str) -> Result<String, Strin
         } else {
             Err(format!("Command failed (exit {})", out.status))
         }
+    }
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+
+    #[test]
+    fn captures_stdout_stderr_and_status() {
+        let out = run_cmd_timeout("sh", &["-c", "echo out; echo err >&2; exit 3"], Duration::from_secs(5))
+            .expect("sh runs");
+        assert_eq!(out.stdout, b"out\n");
+        assert_eq!(out.stderr, b"err\n");
+        assert_eq!(out.status.code(), Some(3));
+    }
+
+    #[test]
+    fn feeds_stdin_and_drains_large_output() {
+        let input = "x".repeat(300 * 1024);
+        let out = run_cmd_with_stdin_timeout("cat", &[], &input, Duration::from_secs(10)).expect("cat runs");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), input.len());
+    }
+
+    #[test]
+    fn kills_child_after_timeout() {
+        let start = Instant::now();
+        assert!(run_cmd_timeout("sleep", &["5"], Duration::from_millis(200)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn deadline_holds_when_grandchild_keeps_pipe_open() {
+        let start = Instant::now();
+        // The shell exits immediately but its background child inherits stdout.
+        let res = run_cmd_timeout("sh", &["-c", "sleep 3 & echo hi"], Duration::from_millis(300))
+            .expect("the shell itself exited");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(res.stdout, b"hi\n");
+        assert!(res.status.success());
     }
 }

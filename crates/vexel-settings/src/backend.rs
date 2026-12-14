@@ -3,7 +3,6 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -829,29 +828,52 @@ impl AudioWorker {
         let _ = thread::Builder::new()
             .name("vexel-settings-audio".into())
             .spawn(move || {
-                while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
+                while let Ok(first) = cmd_rx.recv() {
+                    // Coalesce slider drags / repeated clicks: apply only the latest value per
+                    // target and query the (5-spawn) snapshot once per burst.
+                    let mut sink: Option<String> = None;
+                    let mut source: Option<String> = None;
+                    let mut mic_vol: Option<u8> = None;
+                    let mut mic_toggles = 0u32;
+                    let mut stream_vol: Vec<(u32, u8)> = Vec::new();
+                    let mut stream_mute: Vec<(u32, bool)> = Vec::new();
+                    let mut apply = |cmd: AudioCmd| match cmd {
                         AudioCmd::Refresh => {}
-                        AudioCmd::SelectSink(name) => {
-                            let _ = audio::set_default_sink(&name);
-                        }
-                        AudioCmd::SelectSource(name) => {
-                            let _ = audio::set_default_source(&name);
-                        }
-                        AudioCmd::SetMicVol(pct) => {
-                            let _ = audio::set_source_volume("@DEFAULT_SOURCE@", pct);
-                        }
-                        AudioCmd::ToggleMicMute => {
-                            let snap = audio::query_audio_snapshot();
-                            let muted = snap.default_source().map(|s| s.muted).unwrap_or(false);
-                            let _ = audio::set_source_mute("@DEFAULT_SOURCE@", !muted);
-                        }
+                        AudioCmd::SelectSink(name) => sink = Some(name),
+                        AudioCmd::SelectSource(name) => source = Some(name),
+                        AudioCmd::SetMicVol(pct) => mic_vol = Some(pct),
+                        AudioCmd::ToggleMicMute => mic_toggles += 1,
                         AudioCmd::SetStreamVol(idx, pct) => {
-                            let _ = audio::set_stream_volume(idx, pct);
+                            stream_vol.retain(|(i, _)| *i != idx);
+                            stream_vol.push((idx, pct));
                         }
                         AudioCmd::SetStreamMute(idx, mute) => {
-                            let _ = audio::set_stream_mute(idx, mute);
+                            stream_mute.retain(|(i, _)| *i != idx);
+                            stream_mute.push((idx, mute));
                         }
+                    };
+                    apply(first);
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        apply(cmd);
+                    }
+
+                    if let Some(name) = sink {
+                        let _ = audio::set_default_sink(&name);
+                    }
+                    if let Some(name) = source {
+                        let _ = audio::set_default_source(&name);
+                    }
+                    if let Some(pct) = mic_vol {
+                        let _ = audio::set_source_volume("@DEFAULT_SOURCE@", pct);
+                    }
+                    if mic_toggles % 2 == 1 {
+                        let _ = audio::toggle_source_mute("@DEFAULT_SOURCE@");
+                    }
+                    for (idx, pct) in stream_vol {
+                        let _ = audio::set_stream_volume(idx, pct);
+                    }
+                    for (idx, mute) in stream_mute {
+                        let _ = audio::set_stream_mute(idx, mute);
                     }
                     let _ = st_tx.send(audio::query_audio_snapshot());
                 }
@@ -1217,12 +1239,18 @@ impl ToolsWorker {
     }
 }
 
+/// Bounded subprocess helpers: a hung PipeWire/NetworkManager can no longer block the
+/// settings worker forever (previously plain `Command::output()` without a timeout).
+fn cmd_out(prog: &str, args: &[&str]) -> Option<std::process::Output> {
+    vexel_protocol::sys::run_cmd_timeout(prog, args, Duration::from_millis(1500))
+}
+
+fn cmd_ok(prog: &str, args: &[&str]) -> bool {
+    cmd_out(prog, args).map(|o| o.status.success()).unwrap_or(false)
+}
+
 fn query_audio_only(st: &mut AudioNetStatus) {
-    if let Ok(out) = Command::new("wpctl")
-        .env("LC_ALL", "C")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-    {
+    if let Some(out) = cmd_out("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]) {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
             st.muted = txt.contains("MUTED");
@@ -1230,11 +1258,7 @@ fn query_audio_only(st: &mut AudioNetStatus) {
                 st.volume_pct = (num * 100.0).round().clamp(0.0, 100.0) as u8;
             }
         }
-    } else if let Ok(out) = Command::new("pactl")
-        .env("LC_ALL", "C")
-        .args(["get-sink-volume", "@DEFAULT_SINK@"])
-        .output()
-    {
+    } else if let Some(out) = cmd_out("pactl", &["get-sink-volume", "@DEFAULT_SINK@"]) {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
             if let Some(pct) = txt
@@ -1244,11 +1268,7 @@ fn query_audio_only(st: &mut AudioNetStatus) {
                 st.volume_pct = pct.min(100);
             }
         }
-        if let Ok(mout) = Command::new("pactl")
-            .env("LC_ALL", "C")
-            .args(["get-sink-mute", "@DEFAULT_SINK@"])
-            .output()
-        {
+        if let Some(mout) = cmd_out("pactl", &["get-sink-mute", "@DEFAULT_SINK@"]) {
             if mout.status.success() {
                 st.muted = String::from_utf8_lossy(&mout.stdout).contains("yes");
             }
@@ -1260,11 +1280,7 @@ fn query_audio_net() -> AudioNetStatus {
     let mut st = AudioNetStatus::default();
     query_audio_only(&mut st);
 
-    if let Ok(out) = Command::new("nmcli")
-        .env("LC_ALL", "C")
-        .args(["-t", "-f", "TYPE,STATE,CONNECTION", "device"])
-        .output()
-    {
+    if let Some(out) = cmd_out("nmcli", &["-t", "-f", "TYPE,STATE,CONNECTION", "device"]) {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
             let mut eth_found: Option<String> = None;
@@ -1304,11 +1320,7 @@ fn query_audio_net() -> AudioNetStatus {
         }
     }
 
-    if let Ok(out) = Command::new("nmcli")
-        .env("LC_ALL", "C")
-        .args(["radio", "wifi"])
-        .output()
-    {
+    if let Some(out) = cmd_out("nmcli", &["radio", "wifi"]) {
         if out.status.success() {
             st.wifi_enabled = String::from_utf8_lossy(&out.stdout).trim() == "enabled";
         }
@@ -1318,35 +1330,17 @@ fn query_audio_net() -> AudioNetStatus {
 
 fn apply_volume(pct: u8) {
     let frac = format!("{:.2}", pct as f32 / 100.0);
-    if Command::new("wpctl")
-        .env("LC_ALL", "C")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &frac])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
+    if cmd_ok("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &frac]) {
         return;
     }
-    let _ = Command::new("pactl")
-        .env("LC_ALL", "C")
-        .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{pct}%")])
-        .status();
+    let _ = cmd_ok("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &format!("{pct}%")]);
 }
 
 fn apply_toggle_mute() {
-    if Command::new("wpctl")
-        .env("LC_ALL", "C")
-        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
+    if cmd_ok("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]) {
         return;
     }
-    let _ = Command::new("pactl")
-        .env("LC_ALL", "C")
-        .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
-        .status();
+    let _ = cmd_ok("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"]);
 }
 
 #[cfg(test)]
