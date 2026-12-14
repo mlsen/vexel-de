@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -102,11 +103,13 @@ struct ViewApp {
     images: Vec<PathBuf>,
     index: usize,
     prefetcher: ImagePrefetcher,
-    current_img: Option<DecodedImage>,
+    /// Shared with the prefetch LRU and the undo stack: switching images or pushing an
+    /// undo step never deep-copies the (potentially hundreds of MB) RGBA buffer.
+    current_img: Option<Arc<DecodedImage>>,
     loading: bool,
     error_msg: Option<String>,
     modified: bool,
-    undo_stack: Vec<DecodedImage>,
+    undo_stack: Vec<Arc<DecodedImage>>,
     pending_action: Option<PendingAction>,
     fullscreen: bool,
 
@@ -251,7 +254,7 @@ impl ViewApp {
     fn push_undo(&mut self) {
         const MAX_UNDO_BYTES: usize = 256 * 1024 * 1024;
         if let Some(ref img) = self.current_img {
-            self.undo_stack.push(img.clone());
+            self.undo_stack.push(Arc::clone(img));
             let mut total: usize = self.undo_stack.iter().map(|i| i.rgba.len()).sum();
             while self.undo_stack.len() > 1 && (self.undo_stack.len() > 16 || total > MAX_UNDO_BYTES) {
                 let removed = self.undo_stack.remove(0);
@@ -451,7 +454,7 @@ impl ViewApp {
         self.exif_tags = parse_basic_exif(&path);
 
         if let Some(cached) = self.prefetcher.get_cached(&path) {
-            self.current_img = Some((*cached).clone());
+            self.current_img = Some(cached);
             self.bump_img_gen();
             self.loading = false;
             if self.app_cfg.auto_fit {
@@ -466,7 +469,8 @@ impl ViewApp {
         if sync_fallback {
             match decode_image_file(&path) {
                 Ok(img) => {
-                    self.prefetcher.update_cached(img.clone());
+                    let img = Arc::new(img);
+                    self.prefetcher.update_cached(Arc::clone(&img));
                     self.current_img = Some(img);
                     self.bump_img_gen();
                     self.loading = false;
@@ -571,7 +575,7 @@ impl ViewApp {
         let cropped = self
             .current_img
             .as_mut()
-            .map(|img| img.crop(cx, cy, cw, ch))
+            .map(|img| Arc::make_mut(img).crop(cx, cy, cw, ch))
             .unwrap_or(false);
         if cropped {
             self.bump_img_gen();
@@ -697,7 +701,7 @@ impl ViewApp {
         }
         self.push_undo();
         if let Some(ref mut img) = self.current_img {
-            img.rotate_90_cw();
+            Arc::make_mut(img).rotate_90_cw();
             self.bump_img_gen();
             self.modified = true;
             if self.auto_fit {
@@ -716,7 +720,7 @@ impl ViewApp {
         }
         self.push_undo();
         if let Some(ref mut img) = self.current_img {
-            img.rotate_90_ccw();
+            Arc::make_mut(img).rotate_90_ccw();
             self.bump_img_gen();
             self.modified = true;
             if self.auto_fit {
@@ -735,7 +739,7 @@ impl ViewApp {
         }
         self.push_undo();
         if let Some(ref mut img) = self.current_img {
-            img.flip_horizontal();
+            Arc::make_mut(img).flip_horizontal();
             self.bump_img_gen();
             self.modified = true;
             self.dirty = true;
@@ -749,7 +753,7 @@ impl ViewApp {
         }
         self.push_undo();
         if let Some(ref mut img) = self.current_img {
-            img.flip_vertical();
+            Arc::make_mut(img).flip_vertical();
             self.bump_img_gen();
             self.modified = true;
             self.dirty = true;
@@ -772,9 +776,11 @@ impl ViewApp {
         let path = img.path.clone();
         match img.save_to(&path) {
             Ok(new_size) => {
-                img.file_size = new_size;
-                let updated = img.clone();
-                self.prefetcher.update_cached(updated);
+                // Drop the LRU's reference first so `make_mut` doesn't copy the pixels just
+                // to update the file size.
+                self.prefetcher.invalidate(&path);
+                Arc::make_mut(img).file_size = new_size;
+                self.prefetcher.update_cached(Arc::clone(img));
                 self.bump_img_gen();
                 self.modified = false;
                 let fname = path
@@ -814,7 +820,7 @@ impl ViewApp {
                 self.loading = false;
                 match res {
                     Ok(img) => {
-                        self.current_img = Some((*img).clone());
+                        self.current_img = Some(img);
                         self.bump_img_gen();
                         self.error_msg = None;
                         self.fit_to_window();
@@ -922,7 +928,7 @@ impl ViewApp {
                 canvas,
                 &mut self.text_engine,
                 &self.theme,
-                self.current_img.as_ref(),
+                self.current_img.as_deref(),
                 self.img_generation,
                 self.theme_generation,
                 self.error_msg.as_deref(),
@@ -1296,7 +1302,7 @@ impl PointerHandler for ViewApp {
                         if let (Some((x0, y0, x1, y1)), Some((ix, iy)), Some(img)) = (
                             self.crop_rect,
                             self.screen_to_img_coords(event.position.0, event.position.1),
-                            self.current_img.as_ref(),
+                            self.current_img.as_deref(),
                         ) {
                             let max_w = img.width as f64;
                             let max_h = img.height as f64;
@@ -1612,6 +1618,7 @@ fn resolve_initial_target(arg: &str) -> PathBuf {
 }
 
 fn main() {
+    vexel_ui::mem::tune_allocator();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

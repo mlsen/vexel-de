@@ -19,7 +19,8 @@ pub struct DecodedImage {
 
 impl DecodedImage {
     pub fn from_dynamic(path: PathBuf, file_size: u64, format_label: String, img: DynamicImage) -> Self {
-        let rgba_img = img.to_rgba8();
+        // `into_rgba8` reuses the buffer for RGBA sources and frees the source early otherwise.
+        let rgba_img = img.into_rgba8();
         let (width, height) = rgba_img.dimensions();
         Self {
             path,
@@ -252,7 +253,7 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     limits.max_image_height = Some(MAX_VIEW_DIM);
     limits.max_alloc = Some(1024 * 1024 * 1024);
     reader.limits(limits);
-    let mut img = reader
+    let img = reader
         .decode()
         .map_err(|e| format!("Dekodieren fehlgeschlagen: {e}"))?;
     // Apply EXIF Orientation (tag 0x0112) so portrait smartphone JPEGs display upright!
@@ -261,22 +262,29 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         .find(|(k, _)| k == "Ausrichtung")
         .and_then(|(_, v)| v.parse::<u16>().ok())
         .unwrap_or(1);
-    img = match orientation {
-        2 => img.fliph(),
-        3 => img.rotate180(),
-        4 => img.flipv(),
-        5 => img.rotate90().fliph(),
-        6 => img.rotate90(),
-        7 => img.rotate270().fliph(),
-        8 => img.rotate270(),
-        _ => img,
-    };
-    Ok(DecodedImage::from_dynamic(
-        path.to_path_buf(),
-        file_size,
-        fmt_lbl,
-        img,
-    ))
+    let mut decoded = DecodedImage::from_dynamic(path.to_path_buf(), file_size, fmt_lbl, img);
+    // Orientation fix-up on the final RGBA buffer: flips (and 180° = both flips) run in place,
+    // only 90° rotations need a second buffer.
+    match orientation {
+        2 => decoded.flip_horizontal(),
+        3 => {
+            decoded.flip_horizontal();
+            decoded.flip_vertical();
+        }
+        4 => decoded.flip_vertical(),
+        5 => {
+            decoded.rotate_90_cw();
+            decoded.flip_horizontal();
+        }
+        6 => decoded.rotate_90_cw(),
+        7 => {
+            decoded.rotate_90_ccw();
+            decoded.flip_horizontal();
+        }
+        8 => decoded.rotate_90_ccw(),
+        _ => {}
+    }
+    Ok(decoded)
 }
 
 /// Extracts basic EXIF metadata (Camera Make/Model, DateTime, Software, Orientation) from JPEG APP1 headers.
@@ -464,9 +472,9 @@ impl ImagePrefetcher {
         self.lru.retain(|p| p != path);
     }
 
-    pub fn update_cached(&mut self, img: DecodedImage) {
+    pub fn update_cached(&mut self, img: Arc<DecodedImage>) {
         let path = img.path.clone();
-        self.insert(path, Arc::new(img));
+        self.insert(path, img);
     }
 
     pub fn request_prefetch(&mut self, path: &Path) {
