@@ -2886,7 +2886,12 @@ fn main() {
             app.sync_theme_from_wm();
         }
 
-        if app.dirty && app.can_draw_now() {
+        // Honour synchronized output (DEC 2026): don't present a half-drawn TUI frame.
+        let sync_hold = app
+            .tabs
+            .get(app.active_tab)
+            .is_some_and(|t| t.panes.iter().any(|p| p.grid.sync_update_pending()));
+        if app.dirty && app.can_draw_now() && !sync_hold {
             app.draw(&qh);
         }
 
@@ -2912,7 +2917,11 @@ fn main() {
                 }
             }
 
-            let base_ms = if app.dirty && app.frame_pending_since.is_some() { 16 } else { 500 };
+            let base_ms = if app.dirty && (app.frame_pending_since.is_some() || sync_hold) {
+                16
+            } else {
+                500
+            };
             let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };
             if ret > 0 {

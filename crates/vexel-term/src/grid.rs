@@ -100,6 +100,8 @@ pub struct TerminalGrid {
     pub alt_scroll: bool,
     /// Synchronized Output (`?2026h`/`?2026l`)
     pub synchronized_output: bool,
+    /// When DEC mode 2026 (synchronized output) was last enabled.
+    pub synchronized_since: Option<std::time::Instant>,
     /// Focus in/out reporting (`?1004h`)
     pub focus_reporting: bool,
     /// Optional DECSCUSR cursor style override (`CSI Ps SP q`: 1/2=Block, 3/4=Underline, 5/6=Beam)
@@ -110,7 +112,20 @@ pub struct TerminalGrid {
     pub selection: Option<(GridPos, GridPos)>,
 }
 
+/// Upper bound for holding back frames during a synchronized update, so a TUI that crashes
+/// mid-update can't freeze the display.
+pub const SYNC_OUTPUT_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(150);
+
 impl TerminalGrid {
+    /// `true` while an application is inside a synchronized update (DEC mode 2026) that has not
+    /// exceeded [`SYNC_OUTPUT_MAX_HOLD`]: drawing now would show a half-updated screen.
+    pub fn sync_update_pending(&self) -> bool {
+        self.synchronized_output
+            && self
+                .synchronized_since
+                .is_some_and(|t| t.elapsed() < SYNC_OUTPUT_MAX_HOLD)
+    }
+
     pub fn new(cols: usize, rows: usize) -> Self {
         let cols = cols.max(10);
         let rows = rows.max(2);
@@ -141,6 +156,7 @@ impl TerminalGrid {
             mouse_sgr: false,
             alt_scroll: true,
             synchronized_output: false,
+            synchronized_since: None,
             focus_reporting: false,
             cursor_shape_override: None,
             bell_count: 0,
@@ -727,7 +743,10 @@ impl Perform for TerminalGrid {
                             }
                         }
                         2004 => self.bracketed_paste = enable,
-                        2026 => self.synchronized_output = enable,
+                        2026 => {
+                            self.synchronized_output = enable;
+                            self.synchronized_since = enable.then(std::time::Instant::now);
+                        }
                         _ => {}
                     }
                 }
