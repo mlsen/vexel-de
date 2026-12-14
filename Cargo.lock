@@ -3175,6 +3175,7 @@ name = "vexel-ui"
 version = "0.1.0"
 dependencies = [
  "cosmic-text",
+ "libc",
  "png 0.17.16",
  "resvg",
  "serde_json",

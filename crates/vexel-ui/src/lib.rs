@@ -1,6 +1,7 @@
 pub mod canvas;
 pub mod color;
 pub mod icons;
+pub mod mem;
 pub mod repeat;
 pub mod settings_modal;
 pub mod text;

@@ -136,6 +136,9 @@ impl PolkitAgent {
                         res
                     }),
                 );
+                // Dialog surface, fonts & glyph caches are dropped now: return the pages so the
+                // idle agent goes back to its ~2-3 MiB footprint.
+                vexel_ui::mem::trim();
                 let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
                 guard.0 = Some(outcome);
                 if let Some(waker) = guard.1.take() {
@@ -207,6 +210,7 @@ fn register_with_authority(conn: &Connection) -> Result<(), String> {
 }
 
 fn main() {
+    vexel_ui::mem::tune_allocator();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

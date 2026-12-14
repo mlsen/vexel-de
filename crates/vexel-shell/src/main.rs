@@ -731,6 +731,8 @@ impl ShellApp {
                 bar.taskbar.launcher_open = false;
                 bar.dirty = true;
             }
+            // The start menu / launcher canvas + shm pool are several MiB: give them back.
+            vexel_ui::mem::trim();
         }
     }
 
@@ -798,6 +800,7 @@ impl ShellApp {
                 bar.taskbar.quick_settings_open = false;
                 bar.dirty = true;
             }
+            vexel_ui::mem::trim();
         }
     }
 
@@ -861,6 +864,7 @@ impl ShellApp {
                 bar.taskbar.calendar_open = false;
                 bar.dirty = true;
             }
+            vexel_ui::mem::trim();
         }
     }
 
@@ -4475,6 +4479,7 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
 }
 
 fn main() {
+    vexel_ui::mem::tune_allocator();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
