@@ -3511,4 +3511,237 @@ impl SettingsRenderer {
         );
         self.track_bottom(cy + bh + 12.0 * s);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_welcome(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        st: &UiState<'_>,
+        c_bg: Color,
+        c_surface: Color,
+        c_border: Color,
+        c_accent: Color,
+        c_accent_txt: Color,
+        c_text: Color,
+        c_text_sec: Color,
+        c_muted: Color,
+        c_ok: Color,
+        c_err: Color,
+    ) {
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+        let de = vexel_i18n::current_locale()
+            .to_ascii_lowercase()
+            .starts_with("de");
+
+        let mut cy = self.draw_page_header(
+            canvas,
+            text,
+            s,
+            x,
+            y,
+            w,
+            if de { "Willkommen bei VEXEL" } else { "Welcome to VEXEL" },
+            if de {
+                "Kurzübersicht für den schnellen Einstieg: Theme wählen, Shortcuts kennenlernen & loslegen."
+            } else {
+                "Quick start guide: pick your theme, learn the key power-user shortcuts, and dive in."
+            },
+            ui_font,
+            c_text,
+            c_text_sec,
+        );
+        cy += 8.0 * s;
+
+        // 1. Quick Theme Picker Row
+        cy = self.draw_section_header(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            if de { "1. Erscheinungsbild wählen" } else { "1. Choose Your Theme" },
+            ui_font,
+            c_accent,
+            c_border,
+        );
+        let gap = 8.0 * s;
+        let count = st.themes.len().clamp(1, 4);
+        let card_w = (w - gap * (count as f32 - 1.0)) / count as f32;
+        let card_h = 46.0 * s;
+        for (idx, tc) in st.themes.iter().take(4).enumerate() {
+            let cx_i = x + idx as f32 * (card_w + gap);
+            let active = tc.id == st.config.theme;
+            let hit = SettingsHit::SelectTheme(idx);
+            let hov = st.hovered == Some(&hit);
+            let bg = if active {
+                c_accent.with_alpha(30)
+            } else if hov {
+                c_surface.with_alpha(230)
+            } else {
+                c_surface
+            };
+            canvas.fill_rounded_rect(cx_i, cy, card_w, card_h, 8.0 * s, bg);
+            canvas.stroke_rounded_rect(
+                cx_i,
+                cy,
+                card_w,
+                card_h,
+                8.0 * s,
+                if active { 1.5 * s } else { 1.0 },
+                if active { c_accent } else { c_border },
+            );
+            let sw = Color::from_hex_or(&tc.theme.colors.accent, c_accent);
+            canvas.fill_rounded_rect(cx_i + 10.0 * s, cy + 15.0 * s, 14.0 * s, 14.0 * s, 7.0 * s, sw);
+            text.draw_text_ellipsized(
+                canvas,
+                tc.name,
+                (cx_i + 30.0 * s) as i32,
+                cy as i32,
+                (card_w - 38.0 * s).max(20.0) as i32,
+                card_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    monospace: false,
+                    size: 12.0 * s,
+                    bold: active,
+                    color: c_text,
+                    align: TextAlign::Left,
+                },
+            );
+            self.push_hit(cx_i, cy, card_w, card_h, hit);
+        }
+        cy += card_h + 18.0 * s;
+
+        // 2. Essential Shortcuts Cheat-Sheet
+        cy = self.draw_section_header(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            if de { "2. Die wichtigsten Tastenkürzel" } else { "2. Essential Keyboard Shortcuts" },
+            ui_font,
+            c_accent,
+            c_border,
+        );
+        let shortcuts: [(&str, &str, &str); 6] = [
+            (
+                "Super (Tippen)",
+                "Startmenü öffnen",
+                "Open Start Menu (tap Super)",
+            ),
+            (
+                "Super + Space",
+                "Quick Launcher (Apps, Rechner, @ Fenster, > Befehle)",
+                "Quick Launcher (apps, calc, @ windows, > commands)",
+            ),
+            (
+                "Super + ← / → / ↑",
+                "Aero-Snap (50/50 Split, Quadranten, Maximieren)",
+                "Aero-Snap (50/50 split, quadrants, maximize)",
+            ),
+            (
+                "Super + V",
+                "Zwischenablage-Verlauf (Text & Bilder)",
+                "Clipboard History (text & images)",
+            ),
+            (
+                "Super + Shift + S",
+                "Screenshot, Anmerkungen, OCR (T) & Aufnahme (M)",
+                "Screenshot, annotations, OCR (T) & record (M)",
+            ),
+            (
+                "Alt + Tab · Super + Ctrl + ←/→",
+                "Live-Fensterwechsel & Virtuelle Desktops",
+                "Live Window Switcher & Virtual Desktops",
+            ),
+        ];
+        let row_h = 34.0 * s;
+        let key_col_w = 210.0 * s;
+        for (combo, desc_de, desc_en) in shortcuts {
+            canvas.fill_rounded_rect(x, cy, key_col_w - 10.0 * s, row_h - 6.0 * s, 5.0 * s, c_surface);
+            canvas.stroke_rounded_rect(x, cy, key_col_w - 10.0 * s, row_h - 6.0 * s, 5.0 * s, 1.0, c_border);
+            text.draw_text_ellipsized(
+                canvas,
+                combo,
+                (x + 8.0 * s) as i32,
+                cy as i32,
+                (key_col_w - 26.0 * s) as i32,
+                (row_h - 6.0 * s) as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 11.2 * s,
+                    bold: true,
+                    color: c_accent,
+                    align: TextAlign::Left,
+                },
+            );
+            text.draw_text_ellipsized(
+                canvas,
+                if de { desc_de } else { desc_en },
+                (x + key_col_w) as i32,
+                cy as i32,
+                (w - key_col_w).max(60.0) as i32,
+                (row_h - 6.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    monospace: false,
+                    size: 12.0 * s,
+                    bold: false,
+                    color: c_text,
+                    align: TextAlign::Left,
+                },
+            );
+            cy += row_h;
+        }
+
+        // 3. Quick Actions & Done button
+        cy += 14.0 * s;
+        let bh = 32.0 * s;
+        let mut bx = x;
+        let btns: [(&str, SettingsHit, f32, ActionBtnStyle); 4] = [
+            (
+                if de { "Loslegen ✓" } else { "Get Started ✓" },
+                SettingsHit::DismissWelcome,
+                138.0 * s,
+                ActionBtnStyle::Primary,
+            ),
+            (
+                if de { "Netzwerk & WLAN" } else { "Network & Wi-Fi" },
+                SettingsHit::Nav(crate::ui::SettingsPage::Network),
+                142.0 * s,
+                ActionBtnStyle::Secondary,
+            ),
+            (
+                if de { "Anzeigen & Nachtlicht" } else { "Displays & Night Light" },
+                SettingsHit::Nav(crate::ui::SettingsPage::Displays),
+                164.0 * s,
+                ActionBtnStyle::Secondary,
+            ),
+            (
+                "VEXEL Store",
+                SettingsHit::LaunchStore,
+                118.0 * s,
+                ActionBtnStyle::Secondary,
+            ),
+        ];
+        for (lbl, hit, bw, style) in btns {
+            let hov = st.hovered == Some(&hit);
+            self.draw_action_btn(
+                canvas, text, s, bx, cy, bw, bh, lbl, style, hov, hit, c_bg, c_surface, c_border,
+                c_accent, c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err, ui_font,
+            );
+            bx += bw + 10.0 * s;
+        }
+        self.track_bottom(cy + bh + 16.0 * s);
+    }
 }

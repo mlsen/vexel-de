@@ -40,6 +40,7 @@ pub enum SettingsPage {
     Printers,
     Disks,
     System,
+    Welcome,
 }
 
 impl SettingsPage {
@@ -59,6 +60,7 @@ impl SettingsPage {
             "printers" | "printer" | "print" | "cups" => Self::Printers,
             "disks" | "disk" | "storage" | "drives" => Self::Disks,
             "system" | "about" | "language" | "locale" | "region" => Self::System,
+            "welcome" | "guide" | "tour" | "quickstart" => Self::Welcome,
             _ => Self::Appearance,
         }
     }
@@ -264,6 +266,8 @@ pub enum SettingsHit {
     ToggleManagedScreenRec,
     ApplyManagedNix,
     EnrollTpm2,
+    DismissWelcome,
+    LaunchStore,
     // Footer & Design B Overlays / Sliders
     SaveAndApply,
     ToggleDropdown(DropdownId),
@@ -638,6 +642,10 @@ impl SettingsRenderer {
             ),
             SettingsPage::System => self.render_system(
                 canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
+                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+            ),
+            SettingsPage::Welcome => self.render_welcome(
+                canvas, text, s, cx, cy, cw, st, c_bg, c_surface, c_border, c_accent,
                 c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
             ),
         }
@@ -1121,7 +1129,7 @@ pub(crate) fn describe_window_rule(rule: &WindowRule) -> String {
 pub(crate) fn filtered_nav_entries(
     search_query: &str,
 ) -> Vec<(SettingsPage, &'static str, String, &'static str)> {
-    let nav_items: [(SettingsPage, &str, String, &str); 15] = [
+    let nav_items: [(SettingsPage, &str, String, &str); 16] = [
         (SettingsPage::Appearance, "TH", vexel_i18n::t("settings.nav_appearance"), "appearance theme wallpaper scale color dark light design"),
         (SettingsPage::Fonts, "FN", vexel_i18n::t("settings.nav_fonts"), "fonts font typography sans mono schrift"),
         (SettingsPage::Displays, "DP", vexel_i18n::t("settings.nav_displays"), "displays display monitor screen vrr night light scale resolution rotation"),
@@ -1137,6 +1145,7 @@ pub(crate) fn filtered_nav_entries(
         (SettingsPage::Printers, "PR", vexel_i18n::t("settings.nav_printers"), "printers printer drucker cups print queue scan"),
         (SettingsPage::Disks, "DK", vexel_i18n::t("settings.nav_disks"), "disks storage laufwerke datenträger usb mount eject"),
         (SettingsPage::System, "SY", vexel_i18n::t("settings.nav_system"), "system language locale lock reload defaults sprache"),
+        (SettingsPage::Welcome, "HI", vexel_i18n::t("settings.nav_welcome"), "welcome guide tour shortcuts quickstart willkommen hilfe"),
     ];
     let q_lower = search_query.trim().to_ascii_lowercase();
     nav_items
@@ -1202,6 +1211,7 @@ mod tests {
             SettingsPage::Printers,
             SettingsPage::Disks,
             SettingsPage::System,
+            SettingsPage::Welcome,
         ];
 
         for page in all_pages {

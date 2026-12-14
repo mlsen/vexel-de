@@ -1352,5 +1352,13 @@ pub fn draw_sidebar_icon(
                 canvas.fill_rounded_rect(x + sz * pos - t, ly - t, t * 2.4, t * 3.0, 1.0, col);
             }
         }
+        SettingsPage::Welcome => {
+            // Minimalist sparkle / compass star
+            let cx = x + sz * 0.5;
+            let cy = y + sz * 0.5;
+            canvas.fill_rect(cx - t * 0.5, y + sz * 0.14, t, sz * 0.72, col);
+            canvas.fill_rect(x + sz * 0.14, cy - t * 0.5, sz * 0.72, t, col);
+            canvas.fill_rounded_rect(cx - t * 1.4, cy - t * 1.4, t * 2.8, t * 2.8, t, col);
+        }
     }
 }

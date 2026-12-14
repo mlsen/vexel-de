@@ -79,6 +79,9 @@ const BTN_LEFT: u32 = 0x110;
 fn parse_page_arg() -> Option<String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if arg == "--welcome" {
+            return Some("welcome".to_string());
+        }
         let val = if arg == "--page" {
             args.next()
         } else {
@@ -1507,6 +1510,16 @@ impl SettingsApp {
             }
             SettingsHit::EnrollTpm2 => {
                 ipc_spawn("vexel-term -e sudo vexel-tpm2-enroll --with-recovery-key");
+            }
+            SettingsHit::DismissWelcome => {
+                if let Some(dir) = self.config_path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                    let _ = std::fs::write(dir.join(".welcome-done"), "1\n");
+                }
+                self.exit = true;
+            }
+            SettingsHit::LaunchStore => {
+                ipc_spawn("vexel-store");
             }
             SettingsHit::OpenConfigDir => {
                 let dir = self

@@ -273,6 +273,25 @@ impl VexelState {
             }
         }
 
+        // Launch the first-boot Welcome Guide once on fresh installed desktops (skip Live-ISO & greeter)
+        let is_live_iso = std::path::Path::new("/etc/vexel-os/offline-inputs").exists()
+            || std::path::Path::new("/iso").exists();
+        if !self.is_greeter_mode() && self.apply_host_theme_sync && !is_live_iso {
+            if let Some(cfg_dir) = self
+                .config_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(PathBuf::from)
+            {
+                let done_marker = cfg_dir.join(".welcome-done");
+                if !done_marker.exists() {
+                    let _ = fs::create_dir_all(&cfg_dir);
+                    let _ = fs::write(&done_marker, "shown\n");
+                    self.spawn_command("vexel-settings --welcome");
+                }
+            }
+        }
+
         for raw in &self.config.autostart {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
