@@ -1,0 +1,469 @@
+use super::*;
+
+impl VexelState {
+    pub fn list_window_infos(&self) -> Vec<WindowInfo> {
+        let focused = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
+
+        let mut list: Vec<WindowInfo> = self
+            .space
+            .elements()
+            .filter_map(|win| {
+                let toplevel = win.toplevel()?;
+                let surface = toplevel.wl_surface();
+                let key = Self::surface_key(surface);
+                let meta = self.window_meta.get(&key);
+                let (title, app_id) = Self::window_title_and_app_id(win);
+                let minimized = meta.map(|m| m.minimized).unwrap_or(false);
+                let output_name = self
+                    .output_for_window(win)
+                    .map(|o| o.name())
+                    .unwrap_or_else(|| "winit-0".to_string());
+
+                let loc = self.space.element_location(win).unwrap_or_default();
+                let geo = win.geometry();
+                let tb_h = if self.window_has_ssd(win) {
+                    self.theme.geometry.titlebar_height.max(26) as i32
+                } else {
+                    0
+                };
+                Some(WindowInfo {
+                    id: meta.map(|m| m.id).unwrap_or_else(|| key.protocol_id() as u64),
+                    app_id,
+                    title,
+                    output: output_name,
+                    desktop: meta.map(|m| m.desktop.clamp(1, 9)).unwrap_or(1),
+                    focused: !minimized && focused.as_ref().map(|s| s == surface).unwrap_or(false),
+                    minimized,
+                    sticky: meta.map(|m| m.sticky).unwrap_or(false),
+                    snap: meta.and_then(|m| m.snap),
+                    x: loc.x,
+                    y: loc.y - tb_h,
+                    width: geo.size.w.max(0),
+                    height: (geo.size.h + tb_h).max(0),
+                })
+            })
+            .collect();
+
+        list.sort_by_key(|w| w.id);
+        list
+    }
+
+    pub fn list_layer_surface_infos(&self) -> Vec<LayerSurfaceInfo> {
+        let mut out = Vec::new();
+        let layers = [
+            (Layer::Background, "background"),
+            (Layer::Bottom, "bottom"),
+            (Layer::Top, "top"),
+            (Layer::Overlay, "overlay"),
+        ];
+        for output in &self.outputs {
+            let out_name = output.name();
+            let out_geo = self.output_geometry_or_default(Some(output));
+            let map = layer_map_for_output(output);
+            for (layer_kind, layer_name) in layers {
+                for layer in map.layers_on(layer_kind) {
+                    let geo = map.layer_geometry(layer).unwrap_or_default();
+                    let exclusive_zone = match layer.cached_state().exclusive_zone {
+                        ExclusiveZone::Exclusive(px) => px as i32,
+                        ExclusiveZone::Neutral => 0,
+                        ExclusiveZone::DontCare => -1,
+                    };
+                    out.push(LayerSurfaceInfo {
+                        output: out_name.clone(),
+                        namespace: layer.namespace().to_string(),
+                        layer: layer_name.to_string(),
+                        x: out_geo.loc.x + geo.loc.x,
+                        y: out_geo.loc.y + geo.loc.y,
+                        width: geo.size.w,
+                        height: geo.size.h,
+                        exclusive_zone,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Compositor PSS in KiB, re-read from `/proc/self/smaps_rollup` at most every 2 s.
+    pub fn current_pss_kib(&self) -> u64 {
+        static LAST_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+        let now_ms = self.start_time.elapsed().as_millis() as u64 + 1;
+        let last = LAST_SAMPLE_MS.load(Ordering::Relaxed);
+        if last == 0 || now_ms.saturating_sub(last) >= 2000 {
+            LAST_SAMPLE_MS.store(now_ms, Ordering::Relaxed);
+            let kib = read_self_pss_kib();
+            if kib > 0 {
+                self.wm_pss_kib.store(kib, Ordering::Relaxed);
+            }
+        }
+        self.wm_pss_kib.load(Ordering::Relaxed)
+    }
+
+    pub fn debug_snapshot(&mut self) -> DebugSnapshot {
+        let windows = self.list_window_infos();
+        let focused_window_id = windows.iter().find(|w| w.focused).map(|w| w.id);
+        let stats = SystemStats {
+            wm_pss_kib: self.current_pss_kib(),
+            active_theme: self.theme.meta.id.clone(),
+            ui_scale: self.theme.typography.ui_scale,
+            window_count: self.space.elements().count(),
+        };
+        let locale = LocaleStateInfo {
+            configured: vexel_i18n::configured_locale(),
+            active: vexel_i18n::current_locale(),
+        };
+        DebugSnapshot {
+            compositor: "vexel-wm".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            uptime_ms: self.start_time.elapsed().as_millis() as u64,
+            wayland_socket: self.socket_name.clone(),
+            ipc_socket: vexel_protocol::ipc::default_socket_path()
+                .display()
+                .to_string(),
+            xwayland_display: self.xwayland_display.clone(),
+            greeter_mode: self.is_greeter_mode(),
+            session_locked: self.session_lock.is_some(),
+            dpms_off: self.dpms_off,
+            lid_closed: self.lid_closed,
+            damage_generation: self.damage_generation,
+            pointer_x: self.pointer_location.x,
+            pointer_y: self.pointer_location.y,
+            focused_window_id,
+            window_mru: self.window_mru.clone(),
+            dev_bin_dir: self.dev_bin_dir.as_ref().map(|p| p.display().to_string()),
+            shell_pid: self.shell_child.as_ref().map(|c| c.id()),
+            stats,
+            desktops: self.desktop_state_info(),
+            locale,
+            keyboard_layout: self.keyboard_layout_info(),
+            night_light: self.night_light_info(),
+            outputs: self.list_output_infos(),
+            windows,
+            layer_surfaces: self.list_layer_surface_infos(),
+        }
+    }
+
+    pub fn handle_ipc_request(&mut self, req: IpcRequest) -> IpcResponse {
+        if !matches!(
+            req.call,
+            IpcMethod::Ping
+                | IpcMethod::GetStats
+                | IpcMethod::GetTheme
+                | IpcMethod::ListWindows
+                | IpcMethod::ListOutputs
+                | IpcMethod::GetDesktops
+                | IpcMethod::GetKeyboardLayout
+                | IpcMethod::GetNightLight
+                | IpcMethod::GetLocale
+                | IpcMethod::DebugDump
+        ) {
+            self.mark_dirty();
+        }
+        match req.call {
+            IpcMethod::Ping => IpcResponse::ok(
+                req.id,
+                json!({
+                    "pong": true,
+                    "compositor": "vexel-wm",
+                    "outputs": self.outputs.iter().map(|o| o.name()).collect::<Vec<_>>(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                }),
+            ),
+            IpcMethod::GetStats => {
+                let stats = SystemStats {
+                    wm_pss_kib: self.current_pss_kib(),
+                    active_theme: self.theme.meta.id.clone(),
+                    ui_scale: self.theme.typography.ui_scale,
+                    window_count: self.space.elements().count(),
+                };
+                IpcResponse::ok(req.id, serde_json::to_value(stats).unwrap())
+            }
+            IpcMethod::GetTheme => {
+                IpcResponse::ok(req.id, serde_json::to_value(&self.theme).unwrap())
+            }
+            IpcMethod::ListWindows => {
+                IpcResponse::ok(req.id, serde_json::to_value(self.list_window_infos()).unwrap())
+            }
+            IpcMethod::ListOutputs => {
+                IpcResponse::ok(req.id, serde_json::to_value(self.list_output_infos()).unwrap())
+            }
+            IpcMethod::GetDesktops => {
+                IpcResponse::ok(req.id, serde_json::to_value(self.desktop_state_info()).unwrap())
+            }
+            IpcMethod::SwitchDesktop { desktop } => {
+                self.switch_desktop(desktop);
+                IpcResponse::ok(req.id, serde_json::to_value(self.desktop_state_info()).unwrap())
+            }
+            IpcMethod::MoveWindowToDesktop { id, desktop } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    self.move_window_to_desktop(&win, desktop);
+                    IpcResponse::ok(req.id, json!({ "id": id, "desktop": desktop.clamp(1, 9) }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::ToggleWindowSticky { id } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    self.toggle_window_sticky(&win);
+                    IpcResponse::ok(req.id, json!({ "id": id, "sticky": self.window_is_sticky(&win) }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::GetKeyboardLayout => {
+                let info = self.keyboard_layout_info();
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
+            IpcMethod::SwitchKeyboardLayout => {
+                let info = self.switch_keyboard_layout();
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
+            IpcMethod::GetNightLight => {
+                IpcResponse::ok(req.id, serde_json::to_value(self.night_light_info()).unwrap())
+            }
+            IpcMethod::SetNightLight { enabled, temp_k } => {
+                let info = self.set_night_light(enabled, temp_k);
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
+            IpcMethod::SetVrr { mode } => {
+                let info = self.set_vrr_mode(mode);
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
+            IpcMethod::FocusWindow { id } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    self.focus_window(&win, serial);
+                    IpcResponse::ok(req.id, json!({ "focused": id }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::MinimizeWindow { id } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    self.minimize_window(&win);
+                    IpcResponse::ok(req.id, json!({ "minimized": id }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::ToggleWindow { id } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    let is_min = self.window_is_minimized(&win);
+                    let is_focused = self.focused_window().as_ref() == Some(&win);
+                    if !is_min && is_focused {
+                        self.minimize_window(&win);
+                        IpcResponse::ok(req.id, json!({ "id": id, "action": "minimized" }))
+                    } else {
+                        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                        self.focus_window(&win, serial);
+                        IpcResponse::ok(req.id, json!({ "id": id, "action": "focused" }))
+                    }
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::CloseWindow { id } => {
+                if let Some(win) = self.find_window_by_id(id) {
+                    if let Some(toplevel) = win.toplevel() {
+                        toplevel.send_close();
+                        let _ = self.display_handle.flush_clients();
+                    }
+                    IpcResponse::ok(req.id, json!({ "closed": id }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("window {id} not found"))
+                }
+            }
+            IpcMethod::ShowDesktop => {
+                self.show_desktop_toggle();
+                IpcResponse::ok(req.id, json!({ "ok": true }))
+            }
+            IpcMethod::SetTheme { name } => match self.load_theme(&name) {
+                Ok(display_name) => {
+                    info!(theme = %name, "switched active theme via IPC");
+                    IpcResponse::ok(req.id, json!({ "theme": name, "name": display_name }))
+                }
+                Err(msg) => IpcResponse::err(req.id, -32602, msg),
+            },
+            IpcMethod::GetLocale => {
+                let info = LocaleStateInfo {
+                    configured: vexel_i18n::configured_locale(),
+                    active: vexel_i18n::current_locale(),
+                };
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
+            IpcMethod::SetLocale { locale } => {
+                let trimmed = locale.trim();
+                self.config.locale = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                let active = vexel_i18n::set_locale(trimmed);
+                info!(configured = %vexel_i18n::configured_locale(), active = %active, "switched active locale via IPC");
+                self.notify_shell(&format!("locale_changed {}", vexel_i18n::configured_locale()));
+                let info = LocaleStateInfo {
+                    configured: vexel_i18n::configured_locale(),
+                    active,
+                };
+                IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
+            }
+            IpcMethod::SetScale { scale } => {
+                if !scale.is_finite() || !(0.5..=3.0).contains(&scale) {
+                    return IpcResponse::err(req.id, -32602, "scale must be between 0.5 and 3.0");
+                }
+                self.apply_output_scale(scale);
+                let primary_geo = self.output_geometry_or_default(self.primary_output().as_ref());
+                info!(scale, "updated fractional output & UI scale via IPC");
+                IpcResponse::ok(
+                    req.id,
+                    json!({
+                        "ui_scale": scale,
+                        "logical_width": primary_geo.size.w,
+                        "logical_height": primary_geo.size.h,
+                    }),
+                )
+            }
+            IpcMethod::SetOutputScale { name, scale } => {
+                if !scale.is_finite() || !(0.5..=3.0).contains(&scale) {
+                    return IpcResponse::err(req.id, -32602, "scale must be between 0.5 and 3.0");
+                }
+                if self.apply_single_output_scale(&name, scale) {
+                    info!(output = %name, scale, "updated per-output scale via IPC");
+                    IpcResponse::ok(req.id, json!({ "output": name, "scale": scale }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("output '{name}' not found"))
+                }
+            }
+            IpcMethod::SetOutputConfig {
+                name,
+                x,
+                y,
+                transform,
+                primary,
+                width,
+                height,
+                refresh_mhz,
+            } => {
+                if self.apply_output_config(&name, x, y, transform, primary, width, height, refresh_mhz) {
+                    info!(output = %name, ?x, ?y, ?transform, ?primary, "updated output config via IPC");
+                    IpcResponse::ok(req.id, json!({ "output": name, "applied": true }))
+                } else {
+                    IpcResponse::err(req.id, -32004, format!("output '{name}' not found"))
+                }
+            }
+            IpcMethod::SnapFocused { zone } => {
+                if let Some(win) = self.focused_window() {
+                    self.snap_window(&win, zone);
+                    IpcResponse::ok(req.id, json!({ "snapped": true, "zone": zone }))
+                } else {
+                    IpcResponse::err(req.id, -32001, "no focused window")
+                }
+            }
+            IpcMethod::Spawn { command } => {
+                if self.is_greeter_mode() {
+                    return IpcResponse::err(req.id, -32003, "disabled in greeter mode");
+                }
+                self.spawn_command(&command);
+                IpcResponse::ok(req.id, json!({ "spawned": command }))
+            }
+            IpcMethod::CaptureScreen { path } => {
+                self.pending_screenshot = Some(PathBuf::from(&path));
+                self.mark_dirty();
+                IpcResponse::ok(req.id, json!({ "queued": path }))
+            }
+            IpcMethod::SetClipboard { text, png_path } => {
+                use smithay::wayland::selection::data_device::set_data_device_selection;
+                use crate::handlers::ServerClipboardData;
+
+                if let Some(txt) = text {
+                    let bytes = txt.into_bytes();
+                    set_data_device_selection(
+                        &self.display_handle,
+                        &self.seat,
+                        vec![
+                            "text/plain;charset=utf-8".to_string(),
+                            "UTF8_STRING".to_string(),
+                            "text/plain".to_string(),
+                        ],
+                        ServerClipboardData { bytes },
+                    );
+                    IpcResponse::ok(req.id, json!({ "ok": true }))
+                } else if let Some(path) = png_path {
+                    const MAX_CLIPBOARD_PNG_BYTES: u64 = 16 * 1024 * 1024;
+                    match std::fs::metadata(&path) {
+                        Ok(meta) if meta.len() > MAX_CLIPBOARD_PNG_BYTES => IpcResponse::err(
+                            req.id,
+                            -32602,
+                            "png_path exceeds 16 MiB clipboard limit",
+                        ),
+                        Ok(_) => match std::fs::read(&path) {
+                            Ok(bytes) => {
+                                set_data_device_selection(
+                                    &self.display_handle,
+                                    &self.seat,
+                                    vec!["image/png".to_string()],
+                                    ServerClipboardData { bytes },
+                                );
+                                IpcResponse::ok(req.id, json!({ "ok": true }))
+                            }
+                            Err(e) => IpcResponse::err(req.id, -32000, format!("read png failed: {e}")),
+                        },
+                        Err(e) => IpcResponse::err(req.id, -32000, format!("stat png failed: {e}")),
+                    }
+                } else {
+                    IpcResponse::err(req.id, -32602, "missing text or png_path")
+                }
+            }
+            IpcMethod::RestartShell { bin } => {
+                if self.is_greeter_mode() {
+                    return IpcResponse::err(req.id, -32003, "disabled in greeter mode");
+                }
+                match self.restart_shell(bin.as_deref()) {
+                    Ok(path) => IpcResponse::ok(req.id, json!({ "restarted": true, "bin": path })),
+                    Err(msg) => IpcResponse::err(req.id, -32000, msg),
+                }
+            }
+            IpcMethod::SetDevBinDir { dir } => {
+                if self.is_greeter_mode() {
+                    return IpcResponse::err(req.id, -32003, "disabled in greeter mode");
+                }
+                match dir {
+                    Some(ref raw) if !raw.trim().is_empty() => {
+                        let p = PathBuf::from(raw.trim());
+                        if !p.is_dir() {
+                            return IpcResponse::err(
+                                req.id,
+                                -32602,
+                                format!("directory does not exist: {}", p.display()),
+                            );
+                        }
+                        self.dev_bin_dir = Some(p.clone());
+                        info!(dir = %p.display(), "updated VEXEL dev binary override directory");
+                        IpcResponse::ok(req.id, json!({ "dev_bin_dir": p.display().to_string() }))
+                    }
+                    _ => {
+                        self.dev_bin_dir = None;
+                        info!("cleared VEXEL dev binary override directory");
+                        IpcResponse::ok(req.id, json!({ "dev_bin_dir": null }))
+                    }
+                }
+            }
+            IpcMethod::DebugDump => {
+                IpcResponse::ok(req.id, serde_json::to_value(self.debug_snapshot()).unwrap())
+            }
+            IpcMethod::Reload => match self.reload_config_and_theme() {
+                Ok(()) => IpcResponse::ok(
+                    req.id,
+                    json!({
+                        "reloaded": true,
+                        "theme": self.theme.meta.id,
+                        "ui_scale": self.theme.typography.ui_scale,
+                        "keybinds": self.config.keybinds.len(),
+                    }),
+                ),
+                Err(msg) => IpcResponse::err(req.id, -32000, msg),
+            },
+        }
+    }
+
+}

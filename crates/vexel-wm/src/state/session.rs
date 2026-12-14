@@ -1,0 +1,728 @@
+use super::*;
+
+impl VexelState {
+    pub fn resolve_first_party_bin(&self, program: &str) -> PathBuf {
+        if let Some(ref dev_dir) = self.dev_bin_dir {
+            let candidate = dev_dir.join(program);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        if let Some(sibling) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join(program)))
+            .filter(|p| p.is_file())
+        {
+            return sibling;
+        }
+        PathBuf::from(program)
+    }
+
+    fn apply_session_env(&self, cmd: &mut Command) {
+        cmd.env("WAYLAND_DISPLAY", &self.socket_name);
+        if let Some(ref disp) = self.xwayland_display {
+            cmd.env("DISPLAY", disp);
+        } else {
+            cmd.env_remove("DISPLAY");
+        }
+        // Ensure Nix user profile bin directories are on PATH even when the very first
+        // package was installed via `vexel-store` after session login.
+        if let Ok(home) = std::env::var("HOME") {
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            let mut extra: Vec<String> = Vec::new();
+            for rel in [".nix-profile/bin", ".local/state/nix/profiles/profile/bin"] {
+                let p = PathBuf::from(&home).join(rel);
+                if p.is_dir() {
+                    let s = p.to_string_lossy().into_owned();
+                    if !cur_path.split(':').any(|part| part == s) {
+                        extra.push(s);
+                    }
+                }
+            }
+            if !extra.is_empty() {
+                if cur_path.is_empty() {
+                    cmd.env("PATH", extra.join(":"));
+                } else {
+                    cmd.env("PATH", format!("{}:{cur_path}", extra.join(":")));
+                }
+            }
+        }
+    }
+
+    fn spawn_shell_process(&mut self, override_bin: Option<&str>) -> Result<String, String> {
+        // Terminate any previously tracked shell process before launching the replacement
+        if let Some(mut old) = self.shell_child.take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+
+        let bin = match override_bin {
+            Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+            _ => self.resolve_first_party_bin("vexel-shell"),
+        };
+
+        let mut cmd = Command::new(&bin);
+        self.apply_session_env(&mut cmd);
+        match cmd.spawn() {
+            Ok(child) => {
+                let resolved = bin.display().to_string();
+                info!(path = %resolved, pid = child.id(), "spawned vexel-shell");
+                self.shell_child = Some(child);
+                Ok(resolved)
+            }
+            Err(err) => {
+                warn!(path = %bin.display(), error = %err, "failed to spawn vexel-shell");
+                Err(format!("failed to spawn {}: {err}", bin.display()))
+            }
+        }
+    }
+
+    pub fn spawn_shell_if_enabled(&mut self) {
+        if let Some(cmd_line) = self.greeter_cmd.clone() {
+            self.spawn_greeter_process(&cmd_line);
+            return;
+        }
+        if self.apply_host_theme_sync {
+            self.bootstrap_session_daemons();
+        }
+        // Sync GTK/Qt/xdg-desktop-portal color-scheme AFTER session env is exported to systemd/D-Bus
+        self.spawn_theme_sync();
+        if !self.auto_spawn_shell {
+            return;
+        }
+        if let Err(err) = self.spawn_shell_process(None) {
+            info!(error = %err, "vexel-shell binary not found — run `cargo build` to enable auto-spawned taskbar");
+        }
+    }
+
+    fn spawn_greeter_process(&mut self, cmd_line: &str) {
+        let Some((program, args)) = crate::autostart::parse_desktop_exec(cmd_line) else {
+            error!(command = %cmd_line, "invalid --greeter command line — exiting compositor");
+            self.request_exit();
+            return;
+        };
+
+        let bin = if program.starts_with("vexel-") && !program.contains('/') {
+            self.resolve_first_party_bin(&program)
+        } else {
+            PathBuf::from(&program)
+        };
+
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args);
+        cmd.env("XDG_CURRENT_DESKTOP", "VEXEL");
+        cmd.env("XDG_SESSION_TYPE", "wayland");
+        self.apply_session_env(&mut cmd);
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let pid = child.id();
+                self.greeter_pid = Some(pid);
+                info!(bin = %bin.display(), pid, "spawned greeter process");
+
+                let (tx, rx) = calloop_channel::channel::<()>();
+                if let Err(err) = self.loop_handle.insert_source(rx, |evt, _, state| {
+                    if matches!(evt, calloop_channel::Event::Msg(()) | calloop_channel::Event::Closed) {
+                        state.greeter_pid = None;
+                        state.request_exit();
+                    }
+                }) {
+                    warn!(error = %err, "failed to register greeter exit channel");
+                }
+
+                let _ = std::thread::Builder::new()
+                    .name("vexel-greeter-wait".into())
+                    .spawn(move || {
+                        match child.wait() {
+                            Ok(status) => info!(pid, status = %status, "greeter process exited — shutting down compositor"),
+                            Err(err) => warn!(pid, error = %err, "failed waiting on greeter process — shutting down compositor"),
+                        }
+                        let _ = tx.send(());
+                    });
+            }
+            Err(err) => {
+                error!(bin = %bin.display(), error = %err, "failed to spawn greeter process — exiting compositor");
+                self.request_exit();
+            }
+        }
+    }
+
+    pub fn restart_shell(&mut self, override_bin: Option<&str>) -> Result<String, String> {
+        self.spawn_shell_process(override_bin)
+    }
+
+    fn pick_free_x11_display() -> String {
+        for n in 0..16 {
+            let sock = PathBuf::from(format!("/tmp/.X11-unix/X{n}"));
+            let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
+            if !sock.exists() && !lock.exists() {
+                return format!(":{n}");
+            }
+        }
+        ":0".to_string()
+    }
+
+    fn bootstrap_session_daemons(&mut self) {
+        std::env::set_var("XDG_CURRENT_DESKTOP", "VEXEL");
+        std::env::set_var("XDG_SESSION_TYPE", "wayland");
+
+        // 1. Auto-start xwayland-satellite first and briefly wait for its X11 socket
+        let x_disp = Self::pick_free_x11_display();
+        let x_num = x_disp.trim_start_matches(':');
+        if let Ok(child) = Command::new("xwayland-satellite")
+            .arg(&x_disp)
+            .env("WAYLAND_DISPLAY", &self.socket_name)
+            .spawn()
+        {
+            let x_sock = PathBuf::from(format!("/tmp/.X11-unix/X{x_num}"));
+            for _ in 0..20 {
+                if x_sock.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::env::set_var("DISPLAY", &x_disp);
+            self.xwayland_display = Some(x_disp.clone());
+            self.xwayland_child = Some(child);
+            info!(display = %x_disp, "auto-started xwayland-satellite bridge");
+        }
+
+        // 2. Export full Wayland (+ XWayland, cursor, Qt/Ozone/Mozilla) session variables to systemd/D-Bus
+        let mut dbus_args = vec![
+            "--systemd",
+            "WAYLAND_DISPLAY",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_TYPE",
+            "VEXEL_SESSION_BACKEND",
+            "XDG_DATA_DIRS",
+            "XCURSOR_THEME",
+            "XCURSOR_SIZE",
+            "QT_QPA_PLATFORM",
+            "QT_QPA_PLATFORMTHEME",
+            "NIXOS_OZONE_WL",
+            "MOZ_ENABLE_WAYLAND",
+        ];
+        if self.xwayland_display.is_some() {
+            dbus_args.push("DISPLAY");
+        }
+        if std::env::var_os("SSH_AUTH_SOCK").is_some() {
+            dbus_args.push("SSH_AUTH_SOCK");
+        }
+        let mut dbus_cmd = Command::new("dbus-update-activation-environment");
+        dbus_cmd.args(&dbus_args);
+        self.apply_session_env(&mut dbus_cmd);
+        let _ = dbus_cmd.status();
+
+        // Restart already-running portals in the background so hot-reloading WM never leaves
+        // xdg-desktop-portal-wlr/gtk bound to a dead Wayland socket.
+        let _ = Command::new("systemctl")
+            .args([
+                "--user",
+                "try-restart",
+                "xdg-desktop-portal-wlr.service",
+                "xdg-desktop-portal-gtk.service",
+                "xdg-desktop-portal.service",
+            ])
+            .spawn();
+
+        // 3. Auto-start native PolicyKit agent (dev_bin_dir -> sibling -> PATH)
+        let polkit_bin = self.resolve_first_party_bin("vexel-polkit");
+        let mut polkit_cmd = Command::new(&polkit_bin);
+        self.apply_session_env(&mut polkit_cmd);
+        if let Ok(child) = polkit_cmd.spawn() {
+            self.polkit_child = Some(child);
+            info!(bin = %polkit_bin.display(), "auto-started vexel-polkit authentication agent");
+        }
+
+        // 4. Run XDG autostart (.desktop) and vexel.kdl `autostart { spawn "..."; }` once per login session
+        self.run_session_autostart();
+    }
+
+    fn run_session_autostart(&self) {
+        // Guard against re-spawning autostart apps when vexel-wm hot-restarts in the same login session
+        let marker = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .map(|d| d.join("vexel-autostart.done"));
+        if let Some(ref m) = marker {
+            if m.exists() {
+                info!(marker = %m.display(), "skipping session autostart (already ran in this session)");
+                return;
+            }
+            let _ = fs::write(m, format!("{}\n", std::process::id()));
+        }
+
+        for entry in crate::autostart::discover_xdg_autostart() {
+            let mut cmd = Command::new(&entry.program);
+            cmd.args(&entry.args);
+            self.apply_session_env(&mut cmd);
+            match cmd.spawn() {
+                Ok(child) => {
+                    self.track_child(child);
+                    info!(
+                        desktop = %entry.desktop_file,
+                        program = %entry.program,
+                        "launched XDG autostart app"
+                    );
+                }
+                Err(err) => warn!(
+                    desktop = %entry.desktop_file,
+                    program = %entry.program,
+                    error = %err,
+                    "failed to launch XDG autostart app"
+                ),
+            }
+        }
+
+        for raw in &self.config.autostart {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((prog, args)) = crate::autostart::parse_desktop_exec(trimmed) {
+                let mut cmd = Command::new(&prog);
+                cmd.args(&args);
+                self.apply_session_env(&mut cmd);
+                match cmd.spawn() {
+                    Ok(child) => {
+                        self.track_child(child);
+                        info!(command = trimmed, "launched vexel.kdl autostart app");
+                    }
+                    Err(err) => warn!(
+                        command = trimmed,
+                        error = %err,
+                        "failed to launch vexel.kdl autostart app"
+                    ),
+                }
+            }
+        }
+    }
+
+    pub fn notify_shell(&self, cmd: &str) {
+        if cmd == "theme_changed" || cmd.starts_with("locale_changed") {
+            Self::touch_appearance_stamp();
+        }
+        let _ = self.shell_notify_tx.try_send(cmd.to_string());
+    }
+
+    /// Rewrites `<ipc-socket>.state/appearance` so apps watching it with inotify
+    /// (`vexel_ui::AppearanceWatcher`) re-query theme/locale only when they really changed.
+    fn touch_appearance_stamp() {
+        use std::os::unix::fs::PermissionsExt;
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = vexel_protocol::ipc::wm_state_dir();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let gen = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let _ = std::fs::write(
+            dir.join(vexel_protocol::ipc::APPEARANCE_STAMP_FILE),
+            gen.to_string(),
+        );
+    }
+
+    pub fn spawn_command(&self, cmd: &str) {
+        let Some((program, args)) = crate::autostart::parse_desktop_exec(cmd) else {
+            return;
+        };
+        // Resolve first-party VEXEL binaries via dev_bin_dir -> sibling -> PATH
+        let resolved = if program.starts_with("vexel-") {
+            self.resolve_first_party_bin(&program)
+        } else {
+            PathBuf::from(&program)
+        };
+        let mut command = Command::new(&resolved);
+        command.args(&args);
+        self.apply_session_env(&mut command);
+        if let Some(ref loc) = self.config.locale {
+            let trimmed = loc.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                command.env("VEXEL_LOCALE", trimmed);
+            } else {
+                command.env_remove("VEXEL_LOCALE");
+            }
+        } else {
+            command.env_remove("VEXEL_LOCALE");
+        }
+        match command.spawn() {
+            Ok(child) => {
+                self.track_child(child);
+                info!(command = cmd, resolved = %resolved.display(), wayland_display = %self.socket_name, "spawned Wayland app");
+            }
+            Err(err) => warn!(command = cmd, error = %err, "failed to spawn app"),
+        }
+    }
+
+    pub fn load_theme(&mut self, name: &str) -> Result<String, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || trimmed.contains('\0')
+        {
+            return Err(format!("invalid theme name: {name:?}"));
+        }
+        let filename = if trimmed.ends_with(".toml") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.toml")
+        };
+        let path = self.themes_dir.join(&filename);
+        let mut theme = Theme::from_file(&path)
+            .map_err(|e| format!("failed to load theme from {}: {e}", path.display()))?;
+        self.config.apply_to_theme(&mut theme);
+        let display_name = theme.meta.name.clone();
+        self.theme = theme;
+        self.title_cache.clear();
+        self.alt_tab_cache = None;
+        self.spawn_theme_sync();
+        self.notify_shell("theme_changed");
+        Ok(display_name)
+    }
+
+    /// Applies the effective XCursor theme to `XCURSOR_THEME` so `CursorAtlas` and newly spawned
+    /// Wayland/XWayland clients immediately pick up Bibata / Catppuccin / Adwaita cursor switches.
+    pub fn apply_cursor_theme(&self) {
+        let preferred = self
+            .theme
+            .effective_cursor_theme(self.config.cursor_theme.as_deref());
+        let resolved = vexel_protocol::select_installed_cursor_theme(&preferred)
+            .unwrap_or(preferred);
+        let current = std::env::var("XCURSOR_THEME").unwrap_or_default();
+        if current != resolved {
+            std::env::set_var("XCURSOR_THEME", &resolved);
+            crate::cursors::notify_cursor_theme_changed();
+            if self.apply_host_theme_sync {
+                let mut cmd = Command::new("dbus-update-activation-environment");
+                cmd.args(["--systemd", "XCURSOR_THEME"]);
+                if let Ok(child) = cmd.spawn() {
+                    self.track_child(child);
+                }
+            }
+            info!(cursor_theme = %resolved, "updated active XCursor theme");
+        }
+    }
+
+    /// Queues GTK/Qt/Portal theme sync on the serialized background worker so theme switches stay instant.
+    pub fn spawn_theme_sync(&self) {
+        self.apply_cursor_theme();
+        let _ = self.theme_sync_tx.try_send((
+            self.theme.clone(),
+            self.config.color_scheme,
+            self.config.cursor_theme.clone(),
+            self.apply_host_theme_sync,
+        ));
+    }
+
+    pub fn apply_pointer_config_to_device(cfg: &PointerConfig, device: &mut LibinputDevice) {
+        let is_touchpad = device.config_tap_finger_count() > 0;
+        let name_lower = device.name().to_ascii_lowercase();
+        let is_trackpoint =
+            !is_touchpad && (name_lower.contains("trackpoint") || name_lower.contains("pointing stick"));
+
+        if is_touchpad {
+            let _ = device.config_tap_set_enabled(cfg.tap_to_click);
+            let _ = device.config_tap_set_drag_enabled(cfg.tap_to_click);
+            if device.config_dwt_is_available() {
+                let _ = device.config_dwt_set_enabled(cfg.disable_while_typing);
+            }
+            if device.config_click_methods().contains(&ClickMethod::Clickfinger) {
+                let _ = device.config_click_set_method(ClickMethod::Clickfinger);
+            }
+            if device.config_scroll_has_natural_scroll() {
+                let _ = device.config_scroll_set_natural_scroll_enabled(cfg.natural_scroll);
+            }
+            if device.config_accel_is_available() {
+                // Keep adaptive accel on touchpads even when gaming mice request Flat accel
+                let _ = device.config_accel_set_profile(AccelProfile::Adaptive);
+                let _ = device.config_accel_set_speed(cfg.accel_speed.clamp(-1.0, 1.0));
+            }
+        } else if is_trackpoint {
+            // Enable classic ThinkPad middle-button TrackPoint scrolling out of the box!
+            if device.config_scroll_methods().contains(&ScrollMethod::OnButtonDown) {
+                let _ = device.config_scroll_set_method(ScrollMethod::OnButtonDown);
+            }
+            if device.config_accel_is_available() {
+                let _ = device.config_accel_set_profile(AccelProfile::Adaptive);
+                let _ = device.config_accel_set_speed(cfg.accel_speed.clamp(-1.0, 1.0));
+            }
+        } else {
+            // External mouse: never invert scroll wheel just because laptop touchpad uses natural scroll
+            if device.config_scroll_has_natural_scroll() {
+                let _ = device.config_scroll_set_natural_scroll_enabled(cfg.mouse_natural_scroll);
+            }
+            if device.config_accel_is_available() {
+                let profile = if cfg.flat_accel {
+                    AccelProfile::Flat
+                } else {
+                    AccelProfile::Adaptive
+                };
+                let _ = device.config_accel_set_profile(profile);
+                let _ = device.config_accel_set_speed(cfg.accel_speed.clamp(-1.0, 1.0));
+            }
+        }
+    }
+
+    pub fn apply_input_config(&mut self) {
+        let kb_cfg = self.config.input.keyboard.clone();
+        let delay = kb_cfg.repeat_delay.clamp(100, 1000);
+        let rate = kb_cfg.repeat_rate.clamp(5, 100);
+        if let Some(kb) = self.seat.get_keyboard() {
+            let xkb_cfg = XkbConfig {
+                rules: "",
+                model: kb_cfg.model.as_str(),
+                layout: kb_cfg.layout.as_str(),
+                variant: kb_cfg.variant.as_str(),
+                options: if kb_cfg.options.is_empty() {
+                    None
+                } else {
+                    Some(kb_cfg.options.clone())
+                },
+            };
+            if let Err(err) = kb.set_xkb_config(self, xkb_cfg) {
+                warn!(layout = %kb_cfg.layout, error = ?err, "failed to apply XKB layout config");
+            }
+            kb.change_repeat_info(rate, delay);
+        }
+        let ptr_cfg = self.config.input.pointer.clone();
+        for dev in &mut self.libinput_devices {
+            Self::apply_pointer_config_to_device(&ptr_cfg, dev);
+        }
+        self.notify_shell("layout_changed");
+    }
+
+    pub fn keyboard_layout_info(&mut self) -> KeyboardLayoutInfo {
+        let configured: Vec<String> = self
+            .config
+            .input
+            .keyboard
+            .layout
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let (active_idx, xkb_names) = if let Some(kb) = self.seat.get_keyboard() {
+            kb.with_xkb_state(self, |ctx| {
+                let xkb = ctx.xkb().lock().unwrap();
+                let active = xkb.active_layout().0 as usize;
+                let names: Vec<String> = xkb
+                    .layouts()
+                    .map(|l| xkb.layout_name(l).to_string())
+                    .collect();
+                (active, names)
+            })
+        } else {
+            (0, Vec::new())
+        };
+
+        let layouts = if !configured.is_empty() {
+            configured
+        } else if !xkb_names.is_empty() {
+            xkb_names
+        } else {
+            vec!["us".to_string()]
+        };
+        let active_index = active_idx.min(layouts.len().saturating_sub(1));
+        let active_short = layouts
+            .get(active_index)
+            .map(|s| {
+                let code: String = s
+                    .chars()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .take(2)
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                if code.is_empty() { "US".to_string() } else { code }
+            })
+            .unwrap_or_else(|| "US".to_string());
+
+        KeyboardLayoutInfo {
+            layouts,
+            active_index,
+            active_short,
+        }
+    }
+
+    pub fn switch_keyboard_layout(&mut self) -> KeyboardLayoutInfo {
+        if let Some(kb) = self.seat.get_keyboard() {
+            kb.with_xkb_state(self, |mut ctx| {
+                ctx.cycle_next_layout();
+            });
+        }
+        let info = self.keyboard_layout_info();
+        info!(layout = %info.active_short, index = info.active_index, "switched XKB keyboard layout");
+        self.notify_shell("layout_changed");
+        self.notify_shell(&format!("osd layout {}", info.active_short));
+        self.mark_dirty();
+        info
+    }
+
+    pub fn night_light_info(&self) -> NightLightInfo {
+        NightLightInfo {
+            enabled: self.night_light_enabled,
+            temp_k: self.night_light_temp_k,
+            vrr: self.vrr_mode,
+        }
+    }
+
+    pub fn set_night_light(&mut self, enabled: bool, temp_k: Option<u32>) -> NightLightInfo {
+        self.night_light_enabled = enabled;
+        if let Some(k) = temp_k {
+            self.night_light_temp_k = k.clamp(2500, 6500);
+        }
+        self.night_light_dirty = true;
+        self.notify_shell("nightlight_changed");
+        self.mark_dirty();
+        self.night_light_info()
+    }
+
+    pub fn set_vrr_mode(&mut self, mode: VrrMode) -> NightLightInfo {
+        self.vrr_mode = mode;
+        self.vrr_dirty = true;
+        self.mark_dirty();
+        self.night_light_info()
+    }
+
+    pub fn window_is_fullscreen(&self, window: &Window) -> bool {
+        Self::window_key(window)
+            .and_then(|k| self.window_meta.get(&k))
+            .map(|m| m.fullscreen_saved_ssd.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn desired_vrr_for_output(&self, output_name: &str) -> bool {
+        match self.vrr_mode {
+            VrrMode::Off => false,
+            VrrMode::Always => true,
+            // Only enable adaptive sync on outputs actively displaying a true Fullscreen window
+            // (prevents VRR flicker when maximizing browsers/terminals on 144Hz VA/OLED panels).
+            VrrMode::OnDemand => self.space.elements().any(|w| {
+                self.window_is_visible(w)
+                    && self.window_is_fullscreen(w)
+                    && self
+                        .output_for_window(w)
+                        .map(|o| o.name() == output_name)
+                        .unwrap_or(false)
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn desired_vrr_enabled(&self) -> bool {
+        match self.vrr_mode {
+            VrrMode::Off => false,
+            VrrMode::Always => true,
+            VrrMode::OnDemand => self
+                .space
+                .elements()
+                .any(|w| self.window_is_visible(w) && self.window_is_fullscreen(w)),
+        }
+    }
+
+    pub fn reload_config_and_theme(&mut self) -> Result<(), String> {
+        let prev_theme = self.config.theme.clone();
+        let prev_wallpaper = self.config.wallpaper.clone();
+        let prev_scale = self.config.ui_scale;
+        let prev_output_scales = self.config.output_scales.clone();
+        let prev_input = self.config.input.clone();
+
+        // Prefer ~/.config/vexel/vexel.kdl if the user saved one via vexel-settings!
+        if let Ok(home) = std::env::var("HOME") {
+            let user_cfg = PathBuf::from(home).join(".config/vexel/vexel.kdl");
+            if user_cfg.exists() {
+                self.config_path = Some(user_cfg);
+            }
+        }
+        if let Some(path) = &self.config_path {
+            match VexelConfig::from_file(path) {
+                Ok(cfg) => {
+                    info!(path = %path.display(), binds = cfg.keybinds.len(), "reloaded vexel.kdl");
+                    self.config = cfg;
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to reload vexel.kdl");
+                    return Err(format!("config reload failed: {err}"));
+                }
+            }
+        }
+        let theme_id = self.config.theme.clone();
+        self.load_theme(&theme_id)?;
+
+        let scale_changed = self.config.ui_scale != prev_scale
+            || self.config.output_scales != prev_output_scales;
+        if scale_changed {
+            let scale = self.config.ui_scale.unwrap_or(self.theme.typography.ui_scale);
+            self.apply_output_scale(scale);
+            let overrides: Vec<(String, f32)> = self
+                .config
+                .output_scales
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            for (name, out_scale) in overrides {
+                let _ = self.apply_single_output_scale(&name, out_scale);
+            }
+        }
+
+        if self.config.theme != prev_theme || self.config.wallpaper != prev_wallpaper {
+            self.wallpaper_cache.clear();
+            self.blurred_wallpaper_cache.clear();
+        }
+
+        self.desktop_count = self.config.desktops.clamp(1, 9).max(self.active_desktop);
+        self.night_light_enabled = self.config.night_light_enabled;
+        self.night_light_temp_k = self.config.night_light_temp_k.clamp(2500, 6500);
+        self.night_light_dirty = true;
+        self.vrr_mode = self.config.vrr;
+        self.vrr_dirty = true;
+        let loc_spec = self.config.locale.as_deref().unwrap_or("auto");
+        vexel_i18n::set_locale(loc_spec);
+        if self.config.input != prev_input {
+            self.apply_input_config();
+        }
+        self.relayout_outputs();
+        self.notify_shell("reload_config");
+        self.notify_shell(&format!("locale_changed {}", vexel_i18n::configured_locale()));
+        self.mark_dirty();
+        Ok(())
+    }
+
+    pub fn touch_activity(&mut self) {
+        self.last_user_activity = Instant::now();
+        if self.dpms_off {
+            self.dpms_off = false;
+            self.dpms_dirty = true;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn check_idle_lock(&mut self) {
+        if self.is_greeter_mode() {
+            return;
+        }
+        if self.has_active_idle_inhibitor() {
+            self.last_user_activity = Instant::now();
+            return;
+        }
+        // Automatically power off monitors (DPMS) 30s after idle while screen is locked
+        // to save ThinkPad battery and protect OLED panels.
+        if self.is_screen_locked() {
+            if !self.dpms_off && self.last_user_activity.elapsed() >= Duration::from_secs(30) {
+                info!("screen locked and idle for 30s — powering off displays (DPMS)");
+                self.dpms_off = true;
+                self.dpms_dirty = true;
+            }
+            return;
+        }
+        let Some(secs) = self.config.idle_lock_secs.filter(|&s| s >= 15) else {
+            return;
+        };
+        if self.last_user_activity.elapsed() >= std::time::Duration::from_secs(secs) {
+            info!(idle_secs = secs, "idle timeout reached — launching vexel-lock");
+            self.last_user_activity = Instant::now();
+            self.spawn_command("vexel-lock");
+        }
+    }
+
+}

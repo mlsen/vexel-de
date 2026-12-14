@@ -17,8 +17,8 @@ Ein leichtgewichtiges, modernes Wayland Desktop Environment für Linux im klassi
   - Startmenü, Quick Launcher (Apps, Live-Rechner, `@` Fenster, `>` Commands), Quick Settings, D-Bus-Notification-Toasts & Hardware-OSD-Pille für Lautstärke/Helligkeit (`XF86Audio*` / `XF86MonBrightness*`).
   - Native `ext-session-lock-v1`-Bildschirmsperre (`vexel-lock`), Polkit-Agent (`vexel-polkit`), Clipboard-History (`vexel-clip`, `Super+V`), Snipping-Tool (`vexel-shot`, `Super+Shift+S`).
 
-- **7 Mitgelieferte Themes (`themes/*.toml`):**
-  - *Slate Carbon*, *Frosted Fluent* (mit echtem Backdrop-Blur), *Crisp Daylight*, *Catppuccin Latte*, *Frappé*, *Macchiato*, *Mocha* — inkl. automatischer GTK/Qt/Portal-Synchronisation.
+- **4 Mitgelieferte Catppuccin-Themes (`themes/*.toml`):**
+  - *Catppuccin Frappé* (Standard), *Macchiato*, *Mocha* & *Latte* — inkl. automatischer GTK/Qt/Portal/Starship-Synchronisation.
 
 - **Native First-Party Core-Apps (`vexel-ui`):**
   - **`vexel-files`:** Tabs, Dual-Pane (`F3`), Listen- & Icon-Ansicht mit asynchronen Thumbnails, SMB/NFS-Netzwerkfreigaben, Freedesktop-Papierkorb, rekursive Suche (`Ctrl+Shift+F`), Archiv-Entpacken/`.tar.gz`-Packen (`Ctrl+E`) & Maus-Drag-and-Drop.
