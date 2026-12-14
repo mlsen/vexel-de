@@ -193,6 +193,11 @@ in
       pkgs.libnotify
       pkgs.playerctl
       pkgs.xdg-user-dirs
+      # `pactl` client only (the PulseAudio daemon stays disabled; PipeWire's pulse server
+      # answers). VEXEL uses it for device/stream control in Settings & Quick Settings and
+      # `pactl subscribe` for event-driven volume updates; NixOS' PipeWire module doesn't
+      # install it.
+      pkgs.pulseaudio
     ] ++ lib.optionals cfg.enableXWayland [
       pkgs.xwayland-satellite
     ] ++ lib.optionals cfg.enablePortals [
