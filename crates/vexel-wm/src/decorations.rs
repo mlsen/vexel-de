@@ -23,8 +23,8 @@ use vexel_protocol::{Appearance, SnapZone, Theme};
 use vexel_ui::{render_theme_wallpaper, Canvas, Color, TextAlign, TextStyle};
 
 use crate::state::{
-    parse_hex_rgba, AltTabCache, AltTabCacheKey, TitleCacheKey, TitlebarBtn, TitlebarTextCache,
-    VexelState, WallpaperCacheKey,
+    parse_hex_rgba, AltTabCache, AltTabCacheKey, DecodedWallpaper, TitleCacheKey, TitlebarBtn,
+    TitlebarTextCache, VexelState, WallpaperCacheKey,
 };
 
 render_elements! {
@@ -279,6 +279,57 @@ fn load_custom_wallpaper_canvas(path: &str, w: u32, h: u32) -> Option<Canvas> {
     Some(canvas)
 }
 
+/// Starts (once per key) decoding a custom wallpaper on a worker thread; the result is
+/// delivered to `state.wallpaper_decoded` through the event loop, which then redraws.
+fn request_wallpaper_decode(state: &mut VexelState, key: WallpaperCacheKey, need_blur: bool) {
+    if !state.wallpaper_decode_pending.insert(key.clone()) {
+        return;
+    }
+    let blur_radius = state.theme.effects.blur_radius;
+    let (tx, rx) = smithay::reexports::calloop::channel::channel::<(
+        WallpaperCacheKey,
+        Option<DecodedWallpaper>,
+    )>();
+    let inserted = state.loop_handle.insert_source(rx, |evt, _, state| {
+        if let smithay::reexports::calloop::channel::Event::Msg((key, decoded)) = evt {
+            state.wallpaper_decode_pending.remove(&key);
+            // Bound orphaned results (theme/scale changed while decoding).
+            if state.wallpaper_decoded.len() > 4 {
+                state.wallpaper_decoded.clear();
+            }
+            state.wallpaper_decoded.insert(key, decoded);
+            state.mark_dirty();
+        }
+    });
+    if let Err(err) = inserted {
+        tracing::warn!(error = %err, "failed to register wallpaper decode channel");
+        state.wallpaper_decode_pending.remove(&key);
+        state.wallpaper_decoded.insert(key, None);
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("vexel-wallpaper".into())
+        .spawn(move || {
+            let decoded = load_custom_wallpaper_canvas(
+                &key.wallpaper_path,
+                key.width.max(1) as u32,
+                key.height.max(1) as u32,
+            )
+            .map(|canvas| {
+                let blurred = if need_blur {
+                    canvas.blur_downsampled(blur_radius)
+                } else {
+                    None
+                };
+                DecodedWallpaper { canvas, blurred }
+            });
+            let _ = tx.send((key, decoded));
+        });
+    if spawned.is_err() {
+        tracing::warn!("failed to spawn wallpaper decode thread");
+    }
+}
+
 fn wallpaper_px_scale(scale: Scale<f64>) -> f64 {
     scale.x.clamp(0.5, 4.0)
 }
@@ -338,8 +389,22 @@ pub fn push_wallpaper(
             let fb_bg = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(14, 17, 23, 255));
             let fb_acc =
                 Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+            // Custom images are decoded/scaled/blurred on a worker thread (a 24 MP JPEG takes
+            // hundreds of ms and ~100 MB of temporary RGBA); until then only the clear color
+            // shows instead of stalling every output's frame.
+            let mut precomputed_blur: Option<Canvas> = None;
             let custom_canvas = if !wp_path.is_empty() {
-                load_custom_wallpaper_canvas(&wp_path, w as u32, h as u32)
+                match state.wallpaper_decoded.remove(&key) {
+                    Some(Some(decoded)) => {
+                        precomputed_blur = decoded.blurred;
+                        Some(decoded.canvas)
+                    }
+                    Some(None) => None,
+                    None => {
+                        request_wallpaper_decode(state, key, need_blur);
+                        return;
+                    }
+                }
             } else {
                 None
             };
@@ -358,7 +423,10 @@ pub fn push_wallpaper(
                     if state.blurred_wallpaper_cache.len() > 6 {
                         state.blurred_wallpaper_cache.clear();
                     }
-                    if let Some(blurred) = canvas.blur_downsampled(state.theme.effects.blur_radius) {
+                    let blurred = precomputed_blur
+                        .take()
+                        .or_else(|| canvas.blur_downsampled(state.theme.effects.blur_radius));
+                    if let Some(blurred) = blurred {
                         state.blurred_wallpaper_cache.insert(key.clone(), blurred);
                     }
                 }
@@ -380,6 +448,12 @@ pub fn push_wallpaper(
                     Err(err) => tracing::warn!(error = ?err, "failed to upload wallpaper texture"),
                 }
             }
+        } else if !has_blur && !wp_path.is_empty() {
+            // Theme switched to Frosted Fluent while a custom wallpaper was cached: re-decode
+            // it asynchronously (the worker also produces the blurred variant).
+            state.wallpaper_cache.remove(&key);
+            request_wallpaper_decode(state, key, true);
+            return;
         } else if !has_blur {
             // Theme switched to Frosted Fluent while wallpaper_cache already had an entry
             let fb_bg = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(14, 17, 23, 255));

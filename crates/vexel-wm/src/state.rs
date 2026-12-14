@@ -200,6 +200,12 @@ pub struct AltTabCache {
     pub shadows: [SolidColorBuffer; 4],
 }
 
+/// Result of a background wallpaper decode (scaled to cover the output, plus optional blur).
+pub struct DecodedWallpaper {
+    pub canvas: vexel_ui::Canvas,
+    pub blurred: Option<vexel_ui::Canvas>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WallpaperCacheKey {
     pub width: i32,
@@ -317,6 +323,10 @@ pub struct VexelState {
     pub seam_buffers: Vec<SolidColorBuffer>,
     pub wallpaper_cache: HashMap<WallpaperCacheKey, TextureBuffer<GlesTexture>>,
     pub blurred_wallpaper_cache: HashMap<WallpaperCacheKey, vexel_ui::Canvas>,
+    /// Custom wallpapers currently being decoded off the render thread.
+    pub wallpaper_decode_pending: std::collections::HashSet<WallpaperCacheKey>,
+    /// Finished decodes waiting for GPU upload: `None` = decode failed (use theme wallpaper).
+    pub wallpaper_decoded: HashMap<WallpaperCacheKey, Option<DecodedWallpaper>>,
 
     /// Active Aero-Snap preview target `(output_name, zone)`.
     pub snap_preview: Option<(String, SnapZone)>,
@@ -432,22 +442,9 @@ impl VexelState {
         }
         seat.add_pointer();
 
+        // PSS is sampled lazily when a client asks for stats (see `current_pss_kib`) instead
+        // of by a thread that woke every 3 s and walked all VMAs under mmap_lock forever.
         let wm_pss_kib = Arc::new(AtomicU64::new(read_self_pss_kib()));
-        {
-            let weak_pss = Arc::downgrade(&wm_pss_kib);
-            let _ = std::thread::Builder::new()
-                .name("vexel-pss-sampler".into())
-                .spawn(move || loop {
-                    std::thread::sleep(Duration::from_secs(3));
-                    let Some(arc) = weak_pss.upgrade() else {
-                        break;
-                    };
-                    let kib = read_self_pss_kib();
-                    if kib > 0 {
-                        arc.store(kib, Ordering::Relaxed);
-                    }
-                });
-        }
 
         let (shell_notify_tx, shell_notify_rx) = mpsc::sync_channel::<String>(32);
         let _ = std::thread::Builder::new()
@@ -588,6 +585,8 @@ impl VexelState {
             seam_buffers: Vec::new(),
             wallpaper_cache: HashMap::new(),
             blurred_wallpaper_cache: HashMap::new(),
+            wallpaper_decode_pending: std::collections::HashSet::new(),
+            wallpaper_decoded: HashMap::new(),
             snap_preview: None,
             last_titlebar_click: None,
             pressed_titlebar_btn: None,
@@ -3270,11 +3269,26 @@ impl VexelState {
         out
     }
 
+    /// Compositor PSS in KiB, re-read from `/proc/self/smaps_rollup` at most every 2 s.
+    pub fn current_pss_kib(&self) -> u64 {
+        static LAST_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+        let now_ms = self.start_time.elapsed().as_millis() as u64 + 1;
+        let last = LAST_SAMPLE_MS.load(Ordering::Relaxed);
+        if last == 0 || now_ms.saturating_sub(last) >= 2000 {
+            LAST_SAMPLE_MS.store(now_ms, Ordering::Relaxed);
+            let kib = read_self_pss_kib();
+            if kib > 0 {
+                self.wm_pss_kib.store(kib, Ordering::Relaxed);
+            }
+        }
+        self.wm_pss_kib.load(Ordering::Relaxed)
+    }
+
     pub fn debug_snapshot(&mut self) -> DebugSnapshot {
         let windows = self.list_window_infos();
         let focused_window_id = windows.iter().find(|w| w.focused).map(|w| w.id);
         let stats = SystemStats {
-            wm_pss_kib: self.wm_pss_kib.load(Ordering::Relaxed),
+            wm_pss_kib: self.current_pss_kib(),
             active_theme: self.theme.meta.id.clone(),
             ui_scale: self.theme.typography.ui_scale,
             window_count: self.space.elements().count(),
@@ -3342,7 +3356,7 @@ impl VexelState {
             ),
             IpcMethod::GetStats => {
                 let stats = SystemStats {
-                    wm_pss_kib: self.wm_pss_kib.load(Ordering::Relaxed),
+                    wm_pss_kib: self.current_pss_kib(),
                     active_theme: self.theme.meta.id.clone(),
                     ui_scale: self.theme.typography.ui_scale,
                     window_count: self.space.elements().count(),
