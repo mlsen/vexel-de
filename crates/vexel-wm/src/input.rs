@@ -779,6 +779,7 @@ fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::Poin
     }
 
     update_pointer_hover(state, pos, serial);
+    state.position_dragged_toplevel(pos);
     let under = state.surface_under(pos);
 
     pointer.motion(
@@ -846,6 +847,7 @@ fn handle_pointer_motion_abs<I: InputBackend>(
 
     let serial = SERIAL_COUNTER.next_serial();
     update_pointer_hover(state, pos, serial);
+    state.position_dragged_toplevel(pos);
     let under = state.surface_under(pos);
 
     if let Some(pointer) = state.seat.get_pointer() {
@@ -899,6 +901,9 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
 
     // Trigger titlebar buttons (Close / Maximize / Minimize) on Release only if still over the same button!
     if button_state == ButtonState::Released && button == BTN_LEFT {
+        if state.active_toplevel_drag.is_some() {
+            state.finish_toplevel_drag();
+        }
         if let Some((pressed_key, pressed_btn)) = state.pressed_titlebar_btn.take() {
             let pos = pointer.current_location();
             match (pressed_btn, hit_test(state, pos)) {

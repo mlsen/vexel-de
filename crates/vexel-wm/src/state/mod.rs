@@ -46,8 +46,12 @@ use smithay::{
         },
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufGlobal, DmabufState},
+        drm_syncobj::DrmSyncobjState,
+        foreign_toplevel_list::{ForeignToplevelHandle, ForeignToplevelListState},
         fractional_scale::{with_fractional_scale, FractionalScaleManagerState},
         idle_inhibit::IdleInhibitManagerState,
+        idle_notify::IdleNotifierState,
+        input_method::{InputMethodManagerState, PopupSurface as ImPopupSurface},
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
         presentation::PresentationState,
@@ -66,7 +70,9 @@ use smithay::{
             },
         },
         shm::ShmState,
+        text_input::TextInputManagerState,
         viewporter::ViewporterState,
+        xdg_activation::XdgActivationState,
     },
 };
 use tracing::{error, info, warn};
@@ -77,6 +83,7 @@ use vexel_protocol::{
 };
 use vexel_ui::TextEngine;
 
+use crate::protocols::{register_extra_protocols, ActiveToplevelDrag};
 use crate::screencopy::{register_screencopy_global, PendingScreencopy};
 
 #[derive(Default)]
@@ -105,6 +112,9 @@ pub struct WindowMeta {
     /// Deferred atomic move applied on the exact wl_surface.commit that acks `serial`!
     pub pending_location: Option<(smithay::utils::Serial, Point<i32, Logical>, Instant)>,
     pub last_acked_serial: Option<smithay::utils::Serial>,
+    pub foreign_handle: Option<ForeignToplevelHandle>,
+    pub last_foreign_title: String,
+    pub last_foreign_app_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +268,14 @@ pub struct VexelState {
     pub pointer_constraints_state: PointerConstraintsState,
     #[allow(dead_code)]
     pub presentation_state: PresentationState,
+    pub xdg_activation_state: XdgActivationState,
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
+    pub idle_notifier_state: IdleNotifierState<VexelState>,
+    pub foreign_toplevel_list: ForeignToplevelListState,
+    pub im_popups: Vec<ImPopupSurface>,
+    pub tearing_surfaces: HashSet<WindowKey>,
+    pub tearing_control_bound: HashSet<WindowKey>,
+    pub active_toplevel_drag: Option<ActiveToplevelDrag>,
     pub popups: PopupManager,
 
     pub seat: Seat<VexelState>,
@@ -418,6 +436,12 @@ impl VexelState {
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
         let presentation_state = PresentationState::new::<Self>(&dh, libc::CLOCK_MONOTONIC as u32);
+        let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
+        let idle_notifier_state = IdleNotifierState::new(&dh, loop_handle.clone());
+        let foreign_toplevel_list = ForeignToplevelListState::new::<Self>(&dh);
+        TextInputManagerState::new::<Self>(&dh);
+        InputMethodManagerState::new::<Self, _>(&dh, |_| true);
+        register_extra_protocols(&dh);
         let desktop_count = config.desktops.clamp(1, 9);
         let night_light_enabled = config.night_light_enabled;
         let night_light_temp_k = config.night_light_temp_k.clamp(2500, 6500);
@@ -540,6 +564,14 @@ impl VexelState {
             relative_pointer_state,
             pointer_constraints_state,
             presentation_state,
+            xdg_activation_state,
+            drm_syncobj_state: None,
+            idle_notifier_state,
+            foreign_toplevel_list,
+            im_popups: Vec::new(),
+            tearing_surfaces: HashSet::new(),
+            tearing_control_bound: HashSet::new(),
+            active_toplevel_drag: None,
             popups: PopupManager::default(),
             seat,
             pointer_location: Point::from((0.0, 0.0)),
@@ -2259,6 +2291,9 @@ impl VexelState {
                 fullscreen_saved_ssd: None,
                 pending_location: None,
                 last_acked_serial: None,
+                foreign_handle: None,
+                last_foreign_title: String::new(),
+                last_foreign_app_id: String::new(),
             }
         });
 
@@ -2470,6 +2505,19 @@ impl VexelState {
         let id = self.next_window_id;
         self.next_window_id += 1;
 
+        let (init_title, init_app_id) = with_states(surface.wl_surface(), |states| {
+            let d = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .map(|m| m.lock().unwrap());
+            let title = d.as_ref().and_then(|s| s.title.clone()).unwrap_or_default();
+            let app_id = d.as_ref().and_then(|s| s.app_id.clone()).unwrap_or_default();
+            (title, app_id)
+        });
+        let foreign_handle = self
+            .foreign_toplevel_list
+            .new_toplevel::<Self>(&init_title, &init_app_id);
+
         // Per the Wayland xdg-shell / xdg-decoration spec, clients that do NOT bind
         // `zxdg_toplevel_decoration_v1` (e.g. Firefox, GTK3/GTK4/libadwaita, Chromium CSD)
         // draw their own Client-Side Decorations. Clients that support SSD bind
@@ -2490,6 +2538,9 @@ impl VexelState {
                 fullscreen_saved_ssd: None,
                 pending_location: None,
                 last_acked_serial: None,
+                foreign_handle: Some(foreign_handle),
+                last_foreign_title: init_title,
+                last_foreign_app_id: init_app_id,
             },
         );
 
@@ -2627,13 +2678,45 @@ impl VexelState {
 
             self.apply_window_rules_if_needed(&window);
 
+            // Sync ext-foreign-toplevel-list-v1 metadata when title or app_id changes
+            let key = Self::surface_key(surface);
+            let (cur_title, cur_app_id) = Self::window_title_and_app_id(&window);
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                let mut changed = false;
+                if meta.last_foreign_title != cur_title {
+                    meta.last_foreign_title = cur_title.clone();
+                    if let Some(ref handle) = meta.foreign_handle {
+                        handle.send_title(&cur_title);
+                    }
+                    changed = true;
+                }
+                if meta.last_foreign_app_id != cur_app_id {
+                    meta.last_foreign_app_id = cur_app_id.clone();
+                    if let Some(ref handle) = meta.foreign_handle {
+                        handle.send_app_id(&cur_app_id);
+                    }
+                    changed = true;
+                }
+                if changed {
+                    if let Some(ref handle) = meta.foreign_handle {
+                        handle.send_done();
+                    }
+                }
+            }
+            if self
+                .active_toplevel_drag
+                .as_ref()
+                .is_some_and(|d| !d.ended && d.surface_key.as_ref() == Some(&key))
+            {
+                self.position_dragged_toplevel(self.pointer_location);
+            }
+
             with_states(surface, |states| {
                 let _guard = states.cached_state.get::<SurfaceCachedState>();
             });
 
             // On first real non-zero geometry commit: center transient dialogs over parent,
             // fulfill deferred `center=true` rules, and clamp floating windows into work area.
-            let key = Self::surface_key(surface);
             let geo_size = window.geometry().size;
             if geo_size.w > 0 && geo_size.h > 0 {
                 let (needs_clamp, wants_center, is_snapped) = self
@@ -3097,5 +3180,24 @@ mod tests {
         assert_eq!(snap.compositor, "vexel-wm");
         assert!(!snap.outputs.is_empty());
         assert_eq!(snap.desktops.active, 1);
+    }
+
+    #[test]
+    fn new_wayland_protocols_initialize_cleanly() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        // Idle notify + activity touch must work without panicking
+        state.touch_activity();
+        // Tearing query on an output with no fullscreen tearing window returns false
+        assert!(!state.output_wants_tearing("TEST-1"));
+        // Toplevel drag finish with no active drag is a safe no-op
+        state.finish_toplevel_drag();
+        assert!(state.active_toplevel_drag.is_none());
+        // Foreign toplevel list accepts creating and closing handles cleanly
+        let handle = state
+            .foreign_toplevel_list
+            .new_toplevel::<VexelState>("Test", "org.vexel.test");
+        handle.send_title("Updated");
+        handle.send_done();
+        handle.send_closed();
     }
 }

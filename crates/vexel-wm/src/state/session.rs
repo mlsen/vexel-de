@@ -690,6 +690,7 @@ impl VexelState {
 
     pub fn touch_activity(&mut self) {
         self.last_user_activity = Instant::now();
+        self.idle_notifier_state.notify_activity(&self.seat);
         if self.dpms_off {
             self.dpms_off = false;
             self.dpms_dirty = true;

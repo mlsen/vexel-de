@@ -1,10 +1,13 @@
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_cursor_shape, delegate_data_control, delegate_data_device,
-    delegate_dmabuf, delegate_fractional_scale, delegate_idle_inhibit, delegate_layer_shell,
-    delegate_output, delegate_pointer_constraints, delegate_presentation,
-    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_session_lock,
-    delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_dmabuf, delegate_drm_syncobj, delegate_foreign_toplevel_list,
+    delegate_fractional_scale, delegate_idle_inhibit, delegate_idle_notify,
+    delegate_input_method_manager, delegate_layer_shell, delegate_output,
+    delegate_pointer_constraints, delegate_presentation, delegate_primary_selection,
+    delegate_relative_pointer, delegate_seat, delegate_session_lock, delegate_shm,
+    delegate_text_input_manager, delegate_viewporter, delegate_xdg_activation,
+    delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
         find_popup_root_surface, layer_map_for_output, LayerSurface as DesktopLayerSurface,
         PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
@@ -28,12 +31,16 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            get_parent, is_sync_subsurface, with_states, CompositorClientState, CompositorHandler,
-            CompositorState,
+            add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
+            CompositorClientState, CompositorHandler, CompositorState,
         },
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
+        foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState},
         fractional_scale::{with_fractional_scale, FractionalScaleHandler},
         idle_inhibit::IdleInhibitHandler,
+        idle_notify::{IdleNotifierHandler, IdleNotifierState},
+        input_method::{InputMethodHandler, PopupSurface as ImPopupSurface},
         output::OutputHandler,
         pointer_constraints::{with_pointer_constraint, PointerConstraint, PointerConstraintsHandler},
         selection::{
@@ -60,6 +67,10 @@ use smithay::{
         },
         shm::{ShmHandler, ShmState},
         tablet_manager::TabletSeatHandler,
+        text_input::TextInputSeat,
+        xdg_activation::{
+            XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+        },
     },
 };
 use tracing::{info, warn};
@@ -75,6 +86,36 @@ impl CompositorHandler for VexelState {
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
         &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        add_pre_commit_hook::<Self, _>(surface, move |state, dh, surface| {
+            let acquire = with_states(surface, |states| {
+                states
+                    .cached_state
+                    .get::<DrmSyncobjCachedState>()
+                    .pending()
+                    .acquire_point
+                    .clone()
+            });
+            if let Some(acquire_point) = acquire {
+                if let Ok((blocker, source)) = acquire_point.generate_blocker() {
+                    let surface_weak = surface.downgrade();
+                    let dh_clone = dh.clone();
+                    let _ = state.loop_handle.insert_source(source, move |_, _, state| {
+                        if let Ok(surf) = surface_weak.upgrade() {
+                            if let Ok(client) = dh_clone.get_client(surf.id()) {
+                                if let Some(data) = client.get_data::<ClientState>() {
+                                    data.compositor_state.blocker_cleared(state, &dh_clone);
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                    add_blocker(surface, blocker);
+                }
+            }
+        });
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -217,6 +258,7 @@ impl SeatHandler for VexelState {
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client.clone());
         set_primary_focus(dh, seat, client);
+        seat.text_input().set_focus(focused.cloned());
     }
 }
 
@@ -441,8 +483,21 @@ impl PointerConstraintsHandler for VexelState {
     }
 }
 
-impl ClientDndGrabHandler for VexelState {}
-impl ServerDndGrabHandler for VexelState {}
+impl ClientDndGrabHandler for VexelState {
+    fn dropped(
+        &mut self,
+        _target: Option<WlSurface>,
+        _validated: bool,
+        _seat: Seat<Self>,
+    ) {
+        self.finish_toplevel_drag();
+    }
+}
+impl ServerDndGrabHandler for VexelState {
+    fn dropped(&mut self, _seat: Seat<Self>) {
+        self.finish_toplevel_drag();
+    }
+}
 
 impl OutputHandler for VexelState {}
 
@@ -826,6 +881,9 @@ impl XdgShellHandler for VexelState {
         self.mark_dirty();
         let key = Self::surface_key(surface.wl_surface());
         if let Some(meta) = self.window_meta.remove(&key) {
+            if let Some(handle) = meta.foreign_handle {
+                handle.send_closed();
+            }
             self.window_mru.retain(|&id| id != meta.id);
             self.alt_tab_thumbs.remove(&meta.id);
             if let Some(ref mut at) = self.alt_tab {
@@ -841,6 +899,16 @@ impl XdgShellHandler for VexelState {
         self.title_cache.remove(&key);
         self.chrome_cache.remove(&key);
         self.window_anims.remove(&key);
+        self.tearing_surfaces.remove(&key);
+        self.tearing_control_bound.remove(&key);
+        if self
+            .active_toplevel_drag
+            .as_ref()
+            .and_then(|d| d.surface_key.as_ref())
+            == Some(&key)
+        {
+            self.active_toplevel_drag = None;
+        }
         if self.pressed_titlebar_btn.as_ref().map(|(k, _)| k) == Some(&key) {
             self.pressed_titlebar_btn = None;
         }
@@ -1032,10 +1100,93 @@ impl IdleInhibitHandler for VexelState {
         if !self.idle_inhibitors.iter().any(|s| s == &surface) {
             self.idle_inhibitors.push(surface);
         }
+        self.idle_notifier_state.set_is_inhibited(true);
     }
 
     fn uninhibit(&mut self, surface: WlSurface) {
         self.idle_inhibitors.retain(|s| s != &surface);
+        let inhibited = self.has_active_idle_inhibitor();
+        self.idle_notifier_state.set_is_inhibited(inhibited);
+    }
+}
+
+impl IdleNotifierHandler for VexelState {
+    fn idle_notifier_state(&mut self) -> &mut IdleNotifierState<Self> {
+        &mut self.idle_notifier_state
+    }
+}
+
+impl XdgActivationHandler for VexelState {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.xdg_activation_state
+    }
+
+    fn request_activation(
+        &mut self,
+        _token: XdgActivationToken,
+        token_data: XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        if self.is_screen_locked() || token_data.timestamp.elapsed().as_secs() > 15 {
+            return;
+        }
+        let target = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t.wl_surface() == &surface).unwrap_or(false))
+            .cloned();
+        if let Some(window) = target {
+            let key = Self::surface_key(&surface);
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                meta.minimized = false;
+                if !meta.sticky && meta.desktop != self.active_desktop {
+                    let target_desktop = meta.desktop;
+                    self.switch_desktop(target_desktop);
+                }
+            }
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            self.focus_window(&window, serial);
+            self.mark_dirty();
+        }
+    }
+}
+
+impl DrmSyncobjHandler for VexelState {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.drm_syncobj_state.as_mut()
+    }
+}
+
+impl ForeignToplevelListHandler for VexelState {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.foreign_toplevel_list
+    }
+}
+
+impl InputMethodHandler for VexelState {
+    fn new_popup(&mut self, surface: ImPopupSurface) {
+        self.im_popups.push(surface);
+        self.mark_dirty();
+    }
+
+    fn dismiss_popup(&mut self, surface: ImPopupSurface) {
+        self.im_popups.retain(|p| p != &surface);
+        self.mark_dirty();
+    }
+
+    fn popup_repositioned(&mut self, _: ImPopupSurface) {
+        self.mark_dirty();
+    }
+
+    fn parent_geometry(&self, parent: &WlSurface) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+        let loc = self.surface_origin(parent).unwrap_or_default();
+        let size = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t.wl_surface() == parent).unwrap_or(false))
+            .map(|w| w.geometry().size)
+            .unwrap_or_else(|| (800, 600).into());
+        smithay::utils::Rectangle::new(loc, size)
     }
 }
 
@@ -1076,10 +1227,16 @@ impl TabletSeatHandler for VexelState {}
 delegate_compositor!(VexelState);
 delegate_shm!(VexelState);
 delegate_dmabuf!(VexelState);
+delegate_drm_syncobj!(VexelState);
 delegate_seat!(VexelState);
 delegate_cursor_shape!(VexelState);
 delegate_session_lock!(VexelState);
 delegate_idle_inhibit!(VexelState);
+delegate_idle_notify!(VexelState);
+delegate_foreign_toplevel_list!(VexelState);
+delegate_xdg_activation!(VexelState);
+delegate_text_input_manager!(VexelState);
+delegate_input_method_manager!(VexelState);
 delegate_data_device!(VexelState);
 delegate_primary_selection!(VexelState);
 delegate_data_control!(VexelState);

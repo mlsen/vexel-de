@@ -565,6 +565,17 @@ pub fn run_drm_backend(
         info!(formats = format_count, "advertised zwp-linux-dmabuf-v1 global with SCANOUT tranche (DRM/GBM)");
     }
 
+    // Advertise linux-drm-syncobj-v1 (Explicit Sync) whenever the kernel DRM device supports syncobj eventfd
+    if smithay::wayland::drm_syncobj::supports_syncobj_eventfd(drm.device_fd()) {
+        state.drm_syncobj_state = Some(
+            smithay::wayland::drm_syncobj::DrmSyncobjState::new::<VexelState>(
+                &state.display_handle,
+                drm.device_fd().clone(),
+            ),
+        );
+        info!("advertised wp-linux-drm-syncobj-v1 (Explicit Sync)");
+    }
+
     // Set up libinput for keyboard & mouse (both relative & QEMU tablet absolute!)
     let mut libinput_ctx =
         Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
@@ -989,7 +1000,9 @@ pub fn run_drm_backend(
         state.vrr_dirty = false;
         let mut any_vrr = false;
         for s in &mut surfaces {
-            let want_vrr = s.vrr_capable && state.desired_vrr_for_output(&s.output.name());
+            let wants_tearing = state.output_wants_tearing(&s.output.name());
+            let want_vrr =
+                !wants_tearing && s.vrr_capable && state.desired_vrr_for_output(&s.output.name());
             any_vrr |= want_vrr;
             if s.vrr_capable && (vrr_forced || want_vrr != s.last_vrr_active) {
                 s.last_vrr_active = want_vrr;
