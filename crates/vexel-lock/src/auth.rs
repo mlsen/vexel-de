@@ -1,14 +1,25 @@
 use std::env;
 use std::ffi::CStr;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum AuthResult {
     Success,
     Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FingerprintEvent {
+    Ready,
+    Matched,
+    Retry(String),
 }
 
 pub fn current_username() -> String {
@@ -119,9 +130,114 @@ pub fn verify_password(username: &str, password: &str, demo_password: Option<&st
     }
 }
 
+/// Returns true if `fprintd-list <user>` output shows at least one enrolled finger.
+pub fn parse_fprintd_list_has_prints(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("- ") && !t.eq_ignore_ascii_case("- none")
+    })
+}
+
+/// Checks whether the given user has at least one enrolled fingerprint in `fprintd`.
+pub fn has_enrolled_fingerprints(username: &str) -> bool {
+    let Ok(out) = Command::new("fprintd-list")
+        .arg(username)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && parse_fprintd_list_has_prints(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parse a single stdout line from `fprintd-verify`.
+pub fn parse_fprintd_verify_line(line: &str) -> Option<FingerprintEvent> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("verify-match") {
+        Some(FingerprintEvent::Matched)
+    } else if lower.contains("verify-no-match")
+        || lower.contains("verify-retry-scan")
+        || lower.contains("verify-swipe-too-short")
+        || lower.contains("verify-finger-not-centered")
+        || lower.contains("verify-remove-and-retry")
+    {
+        Some(FingerprintEvent::Retry(vexel_i18n::t("lock.fprint_retry")))
+    } else {
+        None
+    }
+}
+
+/// Spawns a background `fprintd-verify` loop if the user has enrolled fingerprints.
+/// Terminates promptly when `stop` is set to `true` (e.g. password unlock or exit).
+pub fn spawn_fingerprint_verifier(
+    username: String,
+    stop: Arc<AtomicBool>,
+    tx: Sender<FingerprintEvent>,
+) -> Option<JoinHandle<()>> {
+    if !has_enrolled_fingerprints(&username) {
+        return None;
+    }
+    let _ = tx.send(FingerprintEvent::Ready);
+    thread::Builder::new()
+        .name("vexel-lock-fprint".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let Ok(mut child) = Command::new("fprintd-verify")
+                    .arg(&username)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                else {
+                    break;
+                };
+                if let Some(stdout) = child.stdout.take() {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if stop.load(Ordering::Acquire) {
+                            let _ = child.kill();
+                            break;
+                        }
+                        if let Some(ev) = parse_fprintd_verify_line(&line) {
+                            let matched = ev == FingerprintEvent::Matched;
+                            let _ = tx.send(ev);
+                            if matched {
+                                let _ = child.wait();
+                                return;
+                            }
+                        }
+                    }
+                }
+                let _ = child.wait();
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(450));
+            }
+        })
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_fprintd_list_and_verify_lines() {
+        let enrolled = "found 1 devices\nDevice at /net/reactivated/Fprint/Device/0\nUsing device /net/reactivated/Fprint/Device/0\nFingerprints for user ml on Synaptics:\n - right-index-finger\n";
+        assert!(parse_fprintd_list_has_prints(enrolled));
+        assert!(!parse_fprintd_list_has_prints("User ml has no fingers enrolled.\n"));
+        assert_eq!(
+            parse_fprintd_verify_line("Verify result: verify-match (done)"),
+            Some(FingerprintEvent::Matched)
+        );
+        assert!(matches!(
+            parse_fprintd_verify_line("Verify result: verify-no-match (not done)"),
+            Some(FingerprintEvent::Retry(_))
+        ));
+        assert_eq!(parse_fprintd_verify_line("Using device ..."), None);
+    }
 
     #[test]
     fn demo_password_auth_works() {

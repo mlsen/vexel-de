@@ -51,6 +51,8 @@ wrong_password = "Falsches Passwort"
 no_chkpwd = "Kein unix_chkpwd gefunden (starte mit --demo-password zum Testen)"
 auth_helper_error = "Auth-Helper Fehler: {error}"
 auth_error = "Auth-Fehler: {error}"
+fprint_prompt = "Finger auf den Sensor legen oder Passwort eingeben"
+fprint_retry = "Fingerabdruck nicht erkannt — bitte erneut versuchen"
 
 [polkit]
 title = "Authentifizierung erforderlich"

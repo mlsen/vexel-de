@@ -3,7 +3,9 @@ mod auth;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,7 +48,10 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::auth::{current_hostname, current_username, verify_password, AuthResult};
+use crate::auth::{
+    current_hostname, current_username, spawn_fingerprint_verifier, verify_password, AuthResult,
+    FingerprintEvent,
+};
 
 const BTN_LEFT: u32 = 0x110;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
@@ -107,6 +112,9 @@ struct LockApp {
     checking: bool,
     checking_since: Option<Instant>,
     auth_rx: Option<Receiver<AuthResult>>,
+    fprint_rx: Option<Receiver<FingerprintEvent>>,
+    fprint_stop: Arc<AtomicBool>,
+    fprint_hint: String,
     error_msg: String,
     error_until: Option<Instant>,
     error_shake_start: Option<Instant>,
@@ -640,7 +648,7 @@ impl LockApp {
             );
             unlock_btn_rect = Some((inp_x, btn_y, inp_w, btn_h));
 
-            // Error line below button
+            // Error or biometric status line below button
             if !self.error_msg.is_empty() {
                 self.text_engine.draw_text_ellipsized(
                     &mut canvas,
@@ -654,6 +662,23 @@ impl LockApp {
                         size: 11.5 * scale,
                         bold: true,
                         color: c_err,
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+            } else if !self.fprint_hint.is_empty() {
+                self.text_engine.draw_text_ellipsized(
+                    &mut canvas,
+                    &self.fprint_hint,
+                    (card_x + 14.0 * scale) as i32,
+                    (btn_y + btn_h + 8.0 * scale) as i32,
+                    (card_w - 28.0 * scale) as i32,
+                    (22.0 * scale) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.0 * scale,
+                        bold: false,
+                        color: c_muted,
                         align: TextAlign::Center,
                         ..Default::default()
                     },
@@ -1099,6 +1124,15 @@ fn main() {
     };
     let (clock_hm, clock_date) = current_clock_strings();
 
+    let username = current_username();
+    let fprint_stop = Arc::new(AtomicBool::new(false));
+    let fprint_rx = if demo_password.is_none() {
+        let (ftx, frx) = mpsc::channel();
+        spawn_fingerprint_verifier(username.clone(), fprint_stop.clone(), ftx).map(|_| frx)
+    } else {
+        None
+    };
+
     let mut app = LockApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -1112,7 +1146,7 @@ fn main() {
         surfaces: Vec::new(),
         active_surface_idx: 0,
         theme,
-        username: current_username(),
+        username,
         hostname: current_hostname(),
         demo_password,
 
@@ -1124,6 +1158,9 @@ fn main() {
         checking: false,
         checking_since: None,
         auth_rx: None,
+        fprint_rx,
+        fprint_stop,
+        fprint_hint: String::new(),
         error_msg: String::new(),
         error_until: None,
         error_shake_start: None,
@@ -1183,6 +1220,43 @@ fn main() {
             }
         }
 
+        // Poll concurrent fprintd biometric verification
+        let mut fprint_unlocked = false;
+        let mut fprint_dirty = false;
+        if let Some(ref rx) = app.fprint_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    FingerprintEvent::Ready => {
+                        app.fprint_hint = vexel_i18n::t("lock.fprint_prompt");
+                        fprint_dirty = true;
+                    }
+                    FingerprintEvent::Matched => {
+                        info!("vexel-lock unlocked via fprintd fingerprint");
+                        fprint_unlocked = true;
+                        break;
+                    }
+                    FingerprintEvent::Retry(msg) => {
+                        app.error_msg = msg;
+                        app.error_until = Some(Instant::now() + Duration::from_secs(3));
+                        app.error_shake_start = Some(Instant::now());
+                        fprint_dirty = true;
+                    }
+                }
+            }
+        }
+        if fprint_dirty {
+            app.mark_primary_dirty();
+        }
+        if fprint_unlocked {
+            app.fprint_stop.store(true, Ordering::Release);
+            if let Some(lock) = app.session_lock.take() {
+                lock.unlock();
+                let _ = event_queue.roundtrip(&mut app);
+            }
+            app.unlocked = true;
+            break;
+        }
+
         // Check async auth result
         if let Some(rx) = &app.auth_rx {
             match rx.try_recv() {
@@ -1193,6 +1267,7 @@ fn main() {
                     match res {
                         AuthResult::Success => {
                             info!("vexel-lock unlocked successfully");
+                            app.fprint_stop.store(true, Ordering::Release);
                             if let Some(lock) = app.session_lock.take() {
                                 lock.unlock();
                                 let _ = event_queue.roundtrip(&mut app);

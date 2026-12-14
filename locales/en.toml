@@ -51,6 +51,8 @@ wrong_password = "Incorrect password"
 no_chkpwd = "unix_chkpwd not found (run with --demo-password for testing)"
 auth_helper_error = "Auth helper error: {error}"
 auth_error = "Auth error: {error}"
+fprint_prompt = "Place your finger on the reader or enter password"
+fprint_retry = "Fingerprint not recognized — please try again"
 
 [polkit]
 title = "Authentication Required"
