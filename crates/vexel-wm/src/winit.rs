@@ -582,6 +582,15 @@ pub fn run_winit_backend(
             for output in &state.outputs {
                 let out_geo = state.output_geometry_or_default(Some(output));
                 state.space.elements().for_each(|window| {
+                    if !state.window_is_visible(window) {
+                        window.send_frame(
+                            output,
+                            elapsed,
+                            Some(crate::drm::HIDDEN_FRAME_THROTTLE),
+                            |_, _| None,
+                        );
+                        return;
+                    }
                     let overlaps = state
                         .space
                         .element_bbox(window)
@@ -602,6 +611,15 @@ pub fn run_winit_backend(
             for output in &state.outputs {
                 let out_geo = state.output_geometry_or_default(Some(output));
                 state.space.elements().for_each(|window| {
+                    if !state.window_is_visible(window) {
+                        window.send_frame(
+                            output,
+                            elapsed,
+                            Some(crate::drm::HIDDEN_FRAME_THROTTLE),
+                            |_, _| None,
+                        );
+                        return;
+                    }
                     let overlaps = state
                         .space
                         .element_bbox(window)

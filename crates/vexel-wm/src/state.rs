@@ -13,7 +13,10 @@ use serde_json::json;
 use smithay::{
     backend::{
         allocator::Format as DrmFormat,
-        renderer::element::{memory::MemoryRenderBuffer, solid::SolidColorBuffer},
+        renderer::{
+            element::{memory::MemoryRenderBuffer, solid::SolidColorBuffer, texture::TextureBuffer},
+            gles::GlesTexture,
+        },
     },
     desktop::{layer_map_for_output, PopupKind, PopupManager, Space, Window, WindowSurfaceType},
     input::{
@@ -160,7 +163,7 @@ pub struct WindowAnim {
 
 pub struct TitlebarTextCache {
     pub key: TitleCacheKey,
-    pub buffer: MemoryRenderBuffer,
+    pub buffer: TextureBuffer<GlesTexture>,
 }
 
 /// Persistent `SolidColorBuffer` pool per window so Smithay's `OutputDamageTracker` sees
@@ -312,7 +315,7 @@ pub struct VexelState {
     pub alt_tab_cache: Option<AltTabCache>,
     pub snap_preview_buffers: SnapPreviewBuffers,
     pub seam_buffers: Vec<SolidColorBuffer>,
-    pub wallpaper_cache: HashMap<WallpaperCacheKey, MemoryRenderBuffer>,
+    pub wallpaper_cache: HashMap<WallpaperCacheKey, TextureBuffer<GlesTexture>>,
     pub blurred_wallpaper_cache: HashMap<WallpaperCacheKey, vexel_ui::Canvas>,
 
     /// Active Aero-Snap preview target `(output_name, zone)`.
@@ -626,9 +629,18 @@ impl VexelState {
 
     pub fn mark_dirty(&mut self) {
         self.damage_generation = self.damage_generation.wrapping_add(1);
-        for out in &self.outputs {
-            let entry = self.output_damage_gen.entry(out.name()).or_insert(0);
-            *entry = entry.wrapping_add(1);
+        // Hot path (every key/pointer event): no per-output String clones. Outputs without an
+        // entry fall back to the global `damage_generation` (see `output_damage_generation`),
+        // which was just bumped, so they are dirty as well.
+        for gen in self.output_damage_gen.values_mut() {
+            *gen = gen.wrapping_add(1);
+        }
+        // Rare path (new output): create its entry once so later per-output marks on other
+        // outputs no longer make it look dirty through the global fallback.
+        if self.output_damage_gen.len() < self.outputs.len() {
+            for out in &self.outputs {
+                self.output_damage_gen.entry(out.name()).or_insert(self.damage_generation);
+            }
         }
     }
 

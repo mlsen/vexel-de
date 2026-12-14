@@ -125,6 +125,9 @@ fn take_output_presentation_feedback(
     let out_geo = state.space.output_geometry(output);
     let multi = state.outputs.len() > 1;
     state.space.elements().for_each(|window| {
+        if !state.window_is_visible(window) {
+            return;
+        }
         if multi {
             if let (Some(og), Some(wloc)) = (out_geo, state.space.element_location(window)) {
                 let wgeo = Rectangle::new(wloc, window.geometry().size);
@@ -173,10 +176,19 @@ fn apply_crtc_vrr(drm: &DrmDevice, crtc: crtc::Handle, enable: bool) {
     }
 }
 
+/// Frame-callback throttle for windows that are minimized or on another virtual desktop.
+pub(crate) const HIDDEN_FRAME_THROTTLE: Duration = Duration::from_secs(1);
+
 fn send_output_frames(state: &VexelState, output: &Output, elapsed: Duration) {
     let out_geo = state.space.output_geometry(output);
     let multi = state.outputs.len() > 1;
     state.space.elements().for_each(|window| {
+        if !state.window_is_visible(window) {
+            // Minimized / other-desktop windows: no scan-out output, throttled to ~1 Hz so
+            // clients blocking on frame callbacks (games, video players) still make progress.
+            window.send_frame(output, elapsed, Some(HIDDEN_FRAME_THROTTLE), |_, _| None);
+            return;
+        }
         if multi {
             if let (Some(og), Some(wloc)) = (out_geo, state.space.element_location(window)) {
                 let wgeo = Rectangle::new(wloc, window.geometry().size);
@@ -1024,6 +1036,7 @@ pub fn run_drm_backend(
                         used_crtcs.remove(&removed.crtc);
                         state.space.unmap_output(&removed.output);
                         state.outputs.retain(|o| o != &removed.output);
+                        state.output_damage_gen.remove(&removed.output.name());
                         state.display_handle.remove_global::<VexelState>(removed.global);
                         layout_changed = true;
                     } else {
@@ -1358,8 +1371,12 @@ pub fn run_drm_backend(
                 .pending_screencopies
                 .iter()
                 .any(|r| !r.send_damage && (r.output_name == out_name || r.output_name == "unknown"));
+            // Periodic full repaints on virtual/software DRM are only needed while something
+            // changed since the last full redraw; a static screen stays at 0 FPS.
             let need_full_refresh = s.force_full_frames > 0
-                || (force_full_redraw && s.last_full_redraw.elapsed() >= Duration::from_millis(500));
+                || (force_full_redraw
+                    && state.damage_generation != s.last_damage_gen
+                    && s.last_full_redraw.elapsed() >= Duration::from_millis(500));
             if out_gen == s.last_rendered_gen
                 && !animating
                 && state.pending_screenshot.is_none()

@@ -7,9 +7,10 @@ use smithay::{
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 solid::{SolidColorBuffer, SolidColorRenderElement},
                 surface::WaylandSurfaceRenderElement,
+                texture::{TextureBuffer, TextureRenderElement},
                 AsRenderElements, Kind,
             },
-            gles::{GlesRenderbuffer, GlesRenderer},
+            gles::{GlesRenderbuffer, GlesRenderer, GlesTexture},
             Bind, ExportMem, Offscreen,
         },
     },
@@ -30,6 +31,7 @@ render_elements! {
     pub VexelRenderElement<=GlesRenderer>;
     Surface = WaylandSurfaceRenderElement<GlesRenderer>,
     Memory = MemoryRenderBufferRenderElement<GlesRenderer>,
+    Texture = TextureRenderElement<GlesTexture>,
     Solid = SolidColorRenderElement,
 }
 
@@ -277,6 +279,19 @@ fn load_custom_wallpaper_canvas(path: &str, w: u32, h: u32) -> Option<Canvas> {
     Some(canvas)
 }
 
+fn wallpaper_px_scale(scale: Scale<f64>) -> f64 {
+    scale.x.clamp(0.5, 4.0)
+}
+
+/// Physical pixel size of the cached wallpaper (and its blurred variant) for an output.
+fn wallpaper_px_size(logical: Size<i32, Logical>, scale: Scale<f64>) -> (i32, i32) {
+    let px = wallpaper_px_scale(scale);
+    (
+        ((logical.w.max(1) as f64 * px).ceil() as i32).min(7680),
+        ((logical.h.max(1) as f64 * px).ceil() as i32).min(4320),
+    )
+}
+
 /// Renders (and caches) either the configured custom image wallpaper or the procedural theme wallpaper
 /// at crisp HiDPI physical resolution (scaled up to 2x for sharp 4K/Retina displays).
 pub fn push_wallpaper(
@@ -287,9 +302,10 @@ pub fn push_wallpaper(
     logical_size: Size<i32, Logical>,
     scale: Scale<f64>,
 ) {
-    let buf_scale: i32 = if scale.x > 1.05 { 2 } else { 1 };
-    let w = (logical_size.w.max(1) * buf_scale).min(5120);
-    let h = (logical_size.h.max(1) * buf_scale).min(2880);
+    // Render at the exact physical output resolution (not a blanket 2x for any scale > 1),
+    // so e.g. 1.25x outputs don't allocate a ~2.5x oversized wallpaper texture.
+    let px_scale = wallpaper_px_scale(scale);
+    let (w, h) = wallpaper_px_size(logical_size, scale);
     let wp_path_str = state.config.wallpaper.as_deref().unwrap_or("");
     let theme_id_str = state.theme.meta.id.as_str();
     let need_blur = state.theme.effects.blur_radius > 0;
@@ -334,7 +350,7 @@ pub fn push_wallpaper(
                     &state.theme.meta.id,
                     fb_bg,
                     fb_acc,
-                    buf_scale as f32,
+                    px_scale as f32,
                 )
             });
             if let Some(canvas) = canvas {
@@ -346,15 +362,23 @@ pub fn push_wallpaper(
                         state.blurred_wallpaper_cache.insert(key.clone(), blurred);
                     }
                 }
-                let mem = MemoryRenderBuffer::from_slice(
+                // Upload once to the GPU and drop the CPU pixels (a 4K wallpaper would
+                // otherwise keep ~33 MB of RGBA resident in the compositor).
+                match TextureBuffer::from_memory(
+                    renderer,
                     canvas.as_rgba_bytes(),
                     Fourcc::Xbgr8888,
                     (w, h),
-                    buf_scale,
+                    false,
+                    1,
                     Transform::Normal,
                     Some(vec![Rectangle::from_size((w, h).into())]),
-                );
-                state.wallpaper_cache.insert(key, mem);
+                ) {
+                    Ok(tex) => {
+                        state.wallpaper_cache.insert(key, tex);
+                    }
+                    Err(err) => tracing::warn!(error = ?err, "failed to upload wallpaper texture"),
+                }
             }
         } else if !has_blur {
             // Theme switched to Frosted Fluent while wallpaper_cache already had an entry
@@ -373,7 +397,7 @@ pub fn push_wallpaper(
                     &state.theme.meta.id,
                     fb_bg,
                     fb_acc,
-                    buf_scale as f32,
+                    px_scale as f32,
                 )
             }) {
                 if let Some(blurred) = canvas.blur_downsampled(state.theme.effects.blur_radius) {
@@ -386,17 +410,14 @@ pub fn push_wallpaper(
     if let Some((_, buf)) = state.wallpaper_cache.iter().find(|(k, _)| {
         k.width == w && k.height == h && k.theme_id == theme_id_str && k.wallpaper_path == wp_path_str
     }) {
-        if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
+        out.push(VexelRenderElement::Texture(TextureRenderElement::from_texture_buffer(
             loc.to_f64().to_physical(scale),
             buf,
             None,
             None,
             Some(logical_size),
             Kind::Unspecified,
-        ) {
-            out.push(VexelRenderElement::Memory(elem));
-        }
+        )));
     }
 }
 
@@ -550,14 +571,16 @@ pub fn push_window_chrome(
 
     // 1. Full cached 2x HiDPI Mockup titlebar (rounded top corners, Fluent glass, app badge, title, buttons!)
     if let Some(ref win_key) = win_key {
-        const BUF_SCALE: i32 = 2;
+        // Rasterize at the output's (ceil'd) scale instead of a fixed 2x: on 1.0x outputs
+        // this cuts titlebar pixels (CPU raster + GPU texture) by 4x.
+        let tb_scale: i32 = (scale.x.ceil() as i32).clamp(1, 3);
         let tb_w = layout.titlebar.size.w.max(24);
         let tb_h = layout.titlebar.size.h.max(20);
         let canvas_loc = chrome_geo.canvas_rect.loc;
         let canvas_w = chrome_geo.canvas_rect.size.w;
         let canvas_h = chrome_geo.canvas_rect.size.h;
-        let buf_w = (canvas_w * BUF_SCALE) as u32;
-        let buf_h = (canvas_h * BUF_SCALE) as u32;
+        let buf_w = (canvas_w * tb_scale) as u32;
+        let buf_h = (canvas_h * tb_scale) as u32;
 
         let pressed_btn: u8 = match state.pressed_titlebar_btn.as_ref() {
             Some((pk, TitlebarBtn::Minimize)) if pk == win_key && hover_btn == 1 => 1,
@@ -571,7 +594,7 @@ pub fn push_window_chrome(
         } else {
             (0, 0)
         };
-        let scale_milli = (BUF_SCALE as u32) * 1000;
+        let scale_milli = (tb_scale as u32) * 1000;
 
         // Zero-allocation cache hit check against borrowed window title/app_id strings
         let needs_rebuild = match state.title_cache.get(win_key) {
@@ -642,13 +665,13 @@ pub fn push_window_chrome(
                 blur_pos_q,
             };
             if let Some(mut canvas) = Canvas::new(buf_w, buf_h) {
-                let s = BUF_SCALE as f32;
+                let s = tb_scale as f32;
                 let w = buf_w as f32;
                 let h = buf_h as f32;
-                let pad_x = (border_pad * BUF_SCALE) as f32;
-                let pad_y = (border_pad * BUF_SCALE) as f32;
-                let inner_w = (tb_w * BUF_SCALE) as f32;
-                let inner_h = (tb_h * BUF_SCALE) as f32;
+                let pad_x = (border_pad * tb_scale) as f32;
+                let pad_y = (border_pad * tb_scale) as f32;
+                let inner_w = (tb_w * tb_scale) as f32;
+                let inner_h = (tb_h * tb_scale) as f32;
                 canvas.clear(Color::TRANSPARENT);
 
                 let tb_hex = if is_focused {
@@ -693,9 +716,7 @@ pub fn push_window_chrome(
                     (border_col[3] * 255.0).round() as u8,
                 );
                 let out_logical = state.output_geometry_or_default(state.output_for_window(window).as_ref());
-                let wp_buf_scale: i32 = if scale.x > 1.05 { 2 } else { 1 };
-                let target_wp_w = (out_logical.size.w.max(1) * wp_buf_scale).min(5120);
-                let target_wp_h = (out_logical.size.h.max(1) * wp_buf_scale).min(2880);
+                let (target_wp_w, target_wp_h) = wallpaper_px_size(out_logical.size, scale);
                 let blurred_match = if is_fluent {
                     state
                         .blurred_wallpaper_cache
@@ -810,7 +831,7 @@ pub fn push_window_chrome(
                 let title_x = (badge_x + badge_w + 8.0 * s).round() as i32;
                 let min_rel_x =
                     (pad_x + (layout.min_btn.loc.x - layout.titlebar.loc.x) as f32 * s).round() as i32;
-                let title_w = (min_rel_x - 8 * BUF_SCALE - title_x).max(0);
+                let title_w = (min_rel_x - 8 * tb_scale - title_x).max(0);
                 if title_w > 16 {
                     let ui_family = state.theme.typography.ui_font.clone();
                     let font_size = (state.theme.typography.base_size * 0.94 * s).clamp(16.0, 40.0);
@@ -910,36 +931,40 @@ pub fn push_window_chrome(
                 draw_btn(&mut canvas, layout.max_btn, 2);
                 draw_btn(&mut canvas, layout.close_btn, 3);
 
-                let mem_buf = MemoryRenderBuffer::from_slice(
+                // GPU upload only; the CPU canvas is dropped right after.
+                match TextureBuffer::from_memory(
+                    renderer,
                     canvas.as_rgba_bytes(),
                     Fourcc::Abgr8888,
                     (buf_w as i32, buf_h as i32),
-                    BUF_SCALE,
+                    false,
+                    tb_scale,
                     Transform::Normal,
                     None,
-                );
-                state.title_cache.insert(
-                    win_key.clone(),
-                    TitlebarTextCache {
-                        key: cache_key,
-                        buffer: mem_buf,
-                    },
-                );
+                ) {
+                    Ok(tex) => {
+                        state.title_cache.insert(
+                            win_key.clone(),
+                            TitlebarTextCache {
+                                key: cache_key,
+                                buffer: tex,
+                            },
+                        );
+                    }
+                    Err(err) => tracing::warn!(error = ?err, "failed to upload titlebar texture"),
+                }
             }
         }
 
         if let Some(cached) = state.title_cache.get(win_key) {
-            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
+            out.push(VexelRenderElement::Texture(TextureRenderElement::from_texture_buffer(
                 canvas_loc.to_physical_precise_round::<_, i32>(scale).to_f64(),
                 &cached.buffer,
                 None,
                 None,
                 None,
                 Kind::Unspecified,
-            ) {
-                out.push(VexelRenderElement::Memory(elem));
-            }
+            )));
         }
     }
 
@@ -1208,9 +1233,7 @@ pub fn push_alt_tab_overlay(
         let radius = (state.theme.geometry.popover_radius as f32 * s).max(10.0);
 
         canvas.clear(Color::TRANSPARENT);
-        let wp_buf_scale: i32 = if scale.x > 1.05 { 2 } else { 1 };
-        let target_wp_w = (out_geo.size.w.max(1) * wp_buf_scale).min(5120);
-        let target_wp_h = (out_geo.size.h.max(1) * wp_buf_scale).min(2880);
+        let (target_wp_w, target_wp_h) = wallpaper_px_size(out_geo.size, scale);
         let blurred_at = if is_fluent {
             state
                 .blurred_wallpaper_cache

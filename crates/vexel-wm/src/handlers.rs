@@ -80,10 +80,23 @@ impl CompositorHandler for VexelState {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         let mut dirty_outputs: Vec<String> = Vec::new();
+        // Commits of minimized / other-desktop windows must not trigger output redraws,
+        // otherwise a hidden video or browser keeps the compositor rendering every vblank.
+        let mut hidden_window_commit = false;
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
                 root = parent;
+            }
+            // Resolve xdg-popups to their parent toplevel so popup commits only damage
+            // the outputs the owning window is on (instead of every output).
+            if let Some(popup) = self.popups.find_popup(&root) {
+                if let Ok(mut popup_root) = find_popup_root_surface(&popup) {
+                    while let Some(parent) = get_parent(&popup_root) {
+                        popup_root = parent;
+                    }
+                    root = popup_root;
+                }
             }
             if let Some(window) = self
                 .space
@@ -92,7 +105,9 @@ impl CompositorHandler for VexelState {
                 .cloned()
             {
                 window.on_commit();
-                if let Some(wloc) = self.space.element_location(&window) {
+                if !self.window_is_visible(&window) {
+                    hidden_window_commit = true;
+                } else if let Some(wloc) = self.space.element_location(&window) {
                     let wgeo = smithay::utils::Rectangle::new(wloc, window.geometry().size);
                     for out in &self.outputs {
                         if let Some(og) = self.space.output_geometry(out) {
@@ -158,7 +173,9 @@ impl CompositorHandler for VexelState {
         self.popups.commit(surface);
         self.handle_xdg_commit(surface);
         if dirty_outputs.is_empty() {
-            self.mark_dirty();
+            if !hidden_window_commit {
+                self.mark_dirty();
+            }
         } else {
             for name in dirty_outputs {
                 self.mark_output_dirty(&name);
