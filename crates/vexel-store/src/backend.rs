@@ -1118,7 +1118,36 @@ fn is_known_unfree_attr(attr: &str) -> bool {
     )
 }
 
+fn apply_managed_nix_streaming(
+    cfg: &vexel_protocol::VexelManagedConfig,
+    evt_tx: &Sender<WorkerEvent>,
+) -> Result<(), String> {
+    let nix_content = cfg.to_nix_string()?;
+    let tmp = std::env::temp_dir().join(format!("vexel-store-managed-{}.nix", std::process::id()));
+    fs::write(&tmp, &nix_content).map_err(|e| format!("Failed to stage vexel-managed.nix: {e}"))?;
+    let tmp_str = tmp.display().to_string();
+    let script =
+        "install -m 0644 \"$1\" /etc/nixos/vexel-managed.nix && nixos-rebuild switch --flake /etc/nixos";
+    let res = match privileged_sh_cmd(script, &[&tmp_str]) {
+        Ok(cmd) => run_cmd_streaming_both(cmd, evt_tx),
+        Err(e) => Err(e),
+    };
+    let _ = fs::remove_file(&tmp);
+    res
+}
+
 fn run_nix_profile_add(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
+    if vexel_protocol::is_vexel_os_managed_available() {
+        let mut cfg = vexel_protocol::VexelManagedConfig::load_default();
+        cfg.add_package(attr)?;
+        if is_known_unfree_attr(attr) {
+            cfg.allow_unfree = Some(true);
+        }
+        let _ = evt_tx.send(WorkerEvent::TaskLog(format!(
+            "Declarative VEXEL OS mode: adding '{attr}' to /etc/nixos/vexel-managed.nix…"
+        )));
+        return apply_managed_nix_streaming(&cfg, evt_tx);
+    }
     let flake_ref = format!("nixpkgs#{attr}");
     let allow_unfree = is_known_unfree_attr(attr);
     let add_args: Vec<&str> = if allow_unfree {
@@ -1140,14 +1169,25 @@ fn run_nix_profile_add(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), S
     }
 }
 
-/// Removes a package from the user's Nix profile and verifies against a fresh
-/// `nix profile list --json`. If Nix exited 0 without removing the element (e.g. legacy
-/// index/selector mismatch warning), retries with the freshly resolved key or attr.
+/// Removes a package from the user's Nix profile (or declaratively from `/etc/nixos/vexel-managed.nix` on VEXEL OS).
 fn run_nix_profile_remove(
     element_key: &str,
     attr: &str,
     evt_tx: &Sender<WorkerEvent>,
 ) -> (Result<(), String>, Vec<InstalledProfilePkg>) {
+    if element_key.starts_with("managed:")
+        || (vexel_protocol::is_vexel_os_managed_available()
+            && vexel_protocol::VexelManagedConfig::load_default().has_package(attr))
+    {
+        let mut cfg = vexel_protocol::VexelManagedConfig::load_default();
+        cfg.remove_package(attr);
+        let _ = evt_tx.send(WorkerEvent::TaskLog(format!(
+            "Declarative VEXEL OS mode: removing '{attr}' from /etc/nixos/vexel-managed.nix…"
+        )));
+        let res = apply_managed_nix_streaming(&cfg, evt_tx);
+        let list = query_profile_list();
+        return (res, list);
+    }
     let mut res = run_nix_streaming(&["profile", "remove", element_key], evt_tx);
     let mut list = query_profile_list();
     let is_still_there = |pkgs: &[InstalledProfilePkg]| -> Option<InstalledProfilePkg> {
@@ -1661,16 +1701,30 @@ pub fn parse_nix_profile_list_json(raw: &str) -> Vec<InstalledProfilePkg> {
 }
 
 fn query_profile_list() -> Vec<InstalledProfilePkg> {
-    let Ok(mut cmd) = nix_base_cmd() else {
-        return Vec::new();
+    let mut list = match nix_base_cmd().and_then(|mut cmd| {
+        cmd.args(["profile", "list", "--json"])
+            .output()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(out) if out.status.success() => {
+            parse_nix_profile_list_json(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => Vec::new(),
     };
-    let Ok(out) = cmd.args(["profile", "list", "--json"]).output() else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
+    if vexel_protocol::is_vexel_os_managed_available() {
+        let managed = vexel_protocol::VexelManagedConfig::load_default();
+        for attr in managed.packages {
+            if !list.iter().any(|p| p.attr.eq_ignore_ascii_case(&attr)) {
+                list.push(InstalledProfilePkg {
+                    element_key: format!("managed:{attr}"),
+                    attr,
+                    store_path: "/etc/nixos/vexel-managed.nix".to_string(),
+                    active: true,
+                });
+            }
+        }
     }
-    parse_nix_profile_list_json(&String::from_utf8_lossy(&out.stdout))
+    list
 }
 
 /// Converts a Unix timestamp (seconds since 1970-01-01 UTC) into `YYYY-MM-DD`.

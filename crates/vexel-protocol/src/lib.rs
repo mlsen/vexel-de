@@ -1,6 +1,7 @@
 pub mod apps;
 pub mod config;
 pub mod ipc;
+pub mod managed_nix;
 pub mod qmp;
 pub mod sys;
 pub mod theme;
@@ -16,6 +17,10 @@ pub use config::{
     ConfigError, CursorStyle, FontConfig, InputConfig, Keybind, KeyboardConfig,
     KeyboardLayoutVisibility, Modifiers, OutputConfig, PointerConfig, TaskbarConfig,
     TerminalConfig, UpdatesConfig, VexelConfig, WindowRule,
+};
+pub use managed_nix::{
+    apply_managed_nix, is_vexel_os_managed_available, validate_managed_pkg_attr,
+    validate_managed_theme, VexelManagedConfig, VEXEL_MANAGED_NIX_PATH,
 };
 pub use ipc::{
     decode_vxsh_rgba, DebugSnapshot, DesktopStateInfo, IpcError, IpcMethod, IpcRequest,

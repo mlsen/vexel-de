@@ -250,6 +250,20 @@ pub enum SettingsHit {
     ReloadWm,
     ResetDefaults,
     OpenConfigDir,
+    // VEXEL OS Declarative System (vexel-managed.nix)
+    ToggleManagedThemeSync,
+    ToggleManagedDev,
+    ToggleManagedGaming,
+    ToggleManagedFlatpak,
+    ToggleManagedSnapshots,
+    ToggleManagedTpm2,
+    ToggleManagedSecureBoot,
+    ToggleManagedHibernation,
+    ToggleManagedFingerprint,
+    ToggleManagedOcr,
+    ToggleManagedScreenRec,
+    ApplyManagedNix,
+    EnrollTpm2,
     // Footer & Design B Overlays / Sliders
     SaveAndApply,
     ToggleDropdown(DropdownId),
@@ -288,6 +302,10 @@ pub struct UiState<'a> {
     pub power: &'a PowerPageState,
     pub time: &'a TimePageState,
     pub tools: &'a ToolsPageState,
+    pub managed_nix: &'a vexel_protocol::VexelManagedConfig,
+    pub managed_nix_available: bool,
+    pub managed_nix_dirty: bool,
+    pub managed_nix_busy: bool,
     // Installed system fonts
     pub ui_fonts: &'a [String],
     pub mono_fonts: &'a [String],
@@ -1156,6 +1174,7 @@ mod tests {
         let power = PowerPageState::default();
         let time = TimePageState::default();
         let tools = ToolsPageState::default();
+        let managed_nix = vexel_protocol::VexelManagedConfig::default();
         let ui_fonts = vec!["Inter".to_string(), "Noto Sans".to_string()];
         let mono_fonts = vec!["JetBrains Mono".to_string(), "Fira Code".to_string()];
         let cfg_path = Path::new("/tmp/vexel.kdl");
@@ -1204,6 +1223,10 @@ mod tests {
                 power: &power,
                 time: &time,
                 tools: &tools,
+                managed_nix: &managed_nix,
+                managed_nix_available: true,
+                managed_nix_dirty: false,
+                managed_nix_busy: false,
                 ui_fonts: &ui_fonts,
                 mono_fonts: &mono_fonts,
                 ui_font_page: 0,

@@ -1,0 +1,408 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+pub const VEXEL_MANAGED_NIX_PATH: &str = "/etc/nixos/vexel-managed.nix";
+const STATE_COMMENT_PREFIX: &str = "# vexel-managed-state: ";
+
+const ALLOWED_THEMES: &[&str] = &[
+    "catppuccin-frappe",
+    "catppuccin-macchiato",
+    "catppuccin-mocha",
+    "catppuccin-latte",
+];
+
+/// Declarative VEXEL OS overrides managed safely in `/etc/nixos/vexel-managed.nix`
+/// by `vexel-settings` and `vexel-store`, without ever touching `/etc/nixos/configuration.nix`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VexelManagedConfig {
+    /// Syncs greeter & Plymouth theme (`vexelOs.theme`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_dev: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_gaming: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flatpak: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshots: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm2: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure_boot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hibernation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_recording: Option<bool>,
+    /// Declarative system packages installed via `vexel-store` (`environment.systemPackages`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_unfree: Option<bool>,
+}
+
+pub fn validate_managed_pkg_attr(attr: &str) -> Result<(), String> {
+    let s = attr.trim();
+    if s.is_empty()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("Invalid nixpkgs attribute name: '{s}'"));
+    }
+    Ok(())
+}
+
+pub fn validate_managed_theme(theme: &str) -> Result<(), String> {
+    if ALLOWED_THEMES.contains(&theme.trim()) {
+        Ok(())
+    } else {
+        Err(format!("Unsupported VEXEL OS theme ID: '{theme}'"))
+    }
+}
+
+/// Returns true when running on a VEXEL OS NixOS flake install with `/etc/nixos/vexel-managed.nix`.
+pub fn is_vexel_os_managed_available() -> bool {
+    Path::new("/etc/nixos/flake.nix").is_file() && Path::new(VEXEL_MANAGED_NIX_PATH).is_file()
+}
+
+impl VexelManagedConfig {
+    pub fn load_default() -> Self {
+        Self::load_from_path(Path::new(VEXEL_MANAGED_NIX_PATH)).unwrap_or_default()
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse_nix(&content)
+    }
+
+    /// Parse a `vexel-managed.nix` file (reads structured state comment when present, otherwise
+    /// parses hand-edited Nix attribute lines best-effort).
+    pub fn parse_nix(content: &str) -> Result<Self, String> {
+        for line in content.lines() {
+            if let Some(json_str) = line.trim().strip_prefix(STATE_COMMENT_PREFIX) {
+                if let Ok(mut parsed) = serde_json::from_str::<Self>(json_str) {
+                    parsed.normalize();
+                    return Ok(parsed);
+                }
+            }
+        }
+        // Fallback parser for hand-edited or legacy empty vexel-managed.nix
+        let mut cfg = Self::default();
+        let mut in_pkgs = false;
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            if line.starts_with("environment.systemPackages") && line.contains('[') {
+                in_pkgs = true;
+                continue;
+            }
+            if in_pkgs {
+                if line.starts_with("];") || line == "]" {
+                    in_pkgs = false;
+                } else if validate_managed_pkg_attr(line).is_ok() {
+                    cfg.packages.push(line.to_string());
+                }
+                continue;
+            }
+            let parse_bool = |s: &str| -> Option<bool> {
+                if s.contains("true;") {
+                    Some(true)
+                } else if s.contains("false;") {
+                    Some(false)
+                } else {
+                    None
+                }
+            };
+            if line.starts_with("theme =") {
+                if let Some(start) = line.find('"') {
+                    let rest = &line[start + 1..];
+                    if let Some(end) = rest.find('"') {
+                        let th = &rest[..end];
+                        if validate_managed_theme(th).is_ok() {
+                            cfg.theme = Some(th.to_string());
+                        }
+                    }
+                }
+            } else if line.starts_with("profiles.dev.enable") {
+                cfg.profile_dev = parse_bool(line);
+            } else if line.starts_with("profiles.gaming.enable") {
+                cfg.profile_gaming = parse_bool(line);
+            } else if line.starts_with("profiles.desktop.flatpak") {
+                cfg.flatpak = parse_bool(line);
+            } else if line.starts_with("snapshots.enable") {
+                cfg.snapshots = parse_bool(line);
+            } else if line.starts_with("security.tpm2.enable") {
+                cfg.tpm2 = parse_bool(line);
+            } else if line.starts_with("security.secureBoot.enable") {
+                cfg.secure_boot = parse_bool(line);
+            } else if line.starts_with("hibernation.enable") {
+                cfg.hibernation = parse_bool(line);
+            } else if line.starts_with("hardware.fingerprint") {
+                cfg.fingerprint = parse_bool(line);
+            } else if line.starts_with("enableOcr") {
+                cfg.ocr = parse_bool(line);
+            } else if line.starts_with("enableScreenRecording") {
+                cfg.screen_recording = parse_bool(line);
+            } else if line.starts_with("nixpkgs.config.allowUnfree") {
+                cfg.allow_unfree = parse_bool(line);
+            }
+        }
+        cfg.normalize();
+        Ok(cfg)
+    }
+
+    pub fn normalize(&mut self) {
+        self.packages.retain(|p| validate_managed_pkg_attr(p).is_ok());
+        for p in &mut self.packages {
+            *p = p.trim().to_string();
+        }
+        self.packages.sort();
+        self.packages.dedup();
+    }
+
+    pub fn add_package(&mut self, attr: &str) -> Result<bool, String> {
+        validate_managed_pkg_attr(attr)?;
+        let clean = attr.trim().to_string();
+        if self.packages.iter().any(|p| p == &clean) {
+            return Ok(false);
+        }
+        self.packages.push(clean);
+        self.normalize();
+        Ok(true)
+    }
+
+    pub fn remove_package(&mut self, attr: &str) -> bool {
+        let before = self.packages.len();
+        let target = attr.trim();
+        self.packages.retain(|p| p != target);
+        self.packages.len() != before
+    }
+
+    pub fn has_package(&self, attr: &str) -> bool {
+        let target = attr.trim();
+        self.packages.iter().any(|p| p == target)
+    }
+
+    /// Render a clean, valid, deterministic NixOS module for `/etc/nixos/vexel-managed.nix`.
+    pub fn to_nix_string(&self) -> Result<String, String> {
+        let mut clean = self.clone();
+        clean.normalize();
+        if let Some(ref th) = clean.theme {
+            validate_managed_theme(th)?;
+        }
+        for p in &clean.packages {
+            validate_managed_pkg_attr(p)?;
+        }
+
+        let state_json = serde_json::to_string(&clean)
+            .map_err(|e| format!("Failed to serialize vexel-managed state: {e}"))?;
+
+        let mut vexel_os_lines = Vec::new();
+        if let Some(ref th) = clean.theme {
+            vexel_os_lines.push(format!("    theme = lib.mkForce \"{th}\";"));
+        }
+        if let Some(v) = clean.profile_dev {
+            vexel_os_lines.push(format!("    profiles.dev.enable = lib.mkForce {v};"));
+        }
+        if let Some(v) = clean.profile_gaming {
+            vexel_os_lines.push(format!("    profiles.gaming.enable = lib.mkForce {v};"));
+        }
+        if let Some(v) = clean.flatpak {
+            vexel_os_lines.push(format!("    profiles.desktop.flatpak = lib.mkForce {v};"));
+        }
+        if let Some(v) = clean.snapshots {
+            vexel_os_lines.push(format!("    snapshots.enable = lib.mkForce {v};"));
+        }
+        if let Some(v) = clean.tpm2 {
+            vexel_os_lines.push(format!("    security.tpm2.enable = lib.mkForce {v};"));
+        }
+        if let Some(v) = clean.secure_boot {
+            vexel_os_lines.push(format!("    security.secureBoot.enable = lib.mkForce {v};"));
+        }
+        if let Some(v) = clean.hibernation {
+            vexel_os_lines.push(format!("    hibernation.enable = lib.mkForce {v};"));
+        }
+        if let Some(v) = clean.fingerprint {
+            vexel_os_lines.push(format!("    hardware.fingerprint = lib.mkForce {v};"));
+        }
+
+        let mut vexel_de_lines = Vec::new();
+        if let Some(v) = clean.ocr {
+            vexel_de_lines.push(format!("    enableOcr = lib.mkForce {v};"));
+        }
+        if let Some(v) = clean.screen_recording {
+            vexel_de_lines.push(format!("    enableScreenRecording = lib.mkForce {v};"));
+        }
+
+        let needs_lib = !vexel_os_lines.is_empty()
+            || !vexel_de_lines.is_empty()
+            || clean.allow_unfree.is_some();
+        let needs_pkgs = !clean.packages.is_empty();
+        let args = match (needs_lib, needs_pkgs) {
+            (true, true) => "{ lib, pkgs, ... }:",
+            (true, false) => "{ lib, ... }:",
+            (false, true) => "{ pkgs, ... }:",
+            (false, false) => "{ ... }:",
+        };
+
+        let mut out = String::new();
+        out.push_str("# Managed declaratively by VEXEL Settings & VEXEL Store.\n");
+        out.push_str("# Rollback-safe via NixOS generations; never modifies configuration.nix.\n");
+        out.push_str(STATE_COMMENT_PREFIX);
+        out.push_str(&state_json);
+        out.push('\n');
+        out.push_str(args);
+        out.push_str("\n{\n");
+
+        if !vexel_os_lines.is_empty() {
+            out.push_str("  vexelOs = {\n");
+            for l in &vexel_os_lines {
+                out.push_str(l);
+                out.push('\n');
+            }
+            out.push_str("  };\n");
+        }
+
+        if !vexel_de_lines.is_empty() {
+            if !vexel_os_lines.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("  programs.vexel = {\n");
+            for l in &vexel_de_lines {
+                out.push_str(l);
+                out.push('\n');
+            }
+            out.push_str("  };\n");
+        }
+
+        if let Some(unfree) = clean.allow_unfree {
+            if !vexel_os_lines.is_empty() || !vexel_de_lines.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "  nixpkgs.config.allowUnfree = lib.mkForce {unfree};\n"
+            ));
+        }
+
+        if !clean.packages.is_empty() {
+            if !vexel_os_lines.is_empty()
+                || !vexel_de_lines.is_empty()
+                || clean.allow_unfree.is_some()
+            {
+                out.push('\n');
+            }
+            out.push_str("  environment.systemPackages = with pkgs; [\n");
+            for p in &clean.packages {
+                out.push_str(&format!("    {p}\n"));
+            }
+            out.push_str("  ];\n");
+        }
+
+        out.push_str("}\n");
+        Ok(out)
+    }
+}
+
+/// Atomically install `vexel-managed.nix` and optionally run `nixos-rebuild switch --flake /etc/nixos`.
+pub fn apply_managed_nix(cfg: &VexelManagedConfig, rebuild: bool) -> Result<String, String> {
+    let nix_content = cfg.to_nix_string()?;
+    let tmp = std::env::temp_dir().join(format!("vexel-managed-{}.nix", std::process::id()));
+    fs::write(&tmp, &nix_content).map_err(|e| format!("Failed to stage vexel-managed.nix: {e}"))?;
+
+    let script = if rebuild {
+        "install -m 0644 \"$1\" /etc/nixos/vexel-managed.nix && nixos-rebuild switch --flake /etc/nixos"
+    } else {
+        "install -m 0644 \"$1\" /etc/nixos/vexel-managed.nix"
+    };
+
+    let out = Command::new("pkexec")
+        .args(["sh", "-c", script, "vexel-managed-apply", &tmp.display().to_string()])
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_file(&tmp);
+
+    match out {
+        Ok(o) if o.status.success() => Ok(if rebuild {
+            "VEXEL OS system configuration applied".to_string()
+        } else {
+            "Saved /etc/nixos/vexel-managed.nix".to_string()
+        }),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                "Failed to apply /etc/nixos/vexel-managed.nix".to_string()
+            } else {
+                err
+            })
+        }
+        Err(e) => Err(format!("Failed to invoke pkexec: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_managed_nix_with_all_options_and_packages() {
+        let mut cfg = VexelManagedConfig {
+            theme: Some("catppuccin-mocha".into()),
+            profile_dev: Some(true),
+            profile_gaming: Some(false),
+            flatpak: Some(true),
+            snapshots: Some(true),
+            tpm2: Some(true),
+            secure_boot: Some(false),
+            hibernation: Some(true),
+            fingerprint: Some(true),
+            ocr: Some(true),
+            screen_recording: Some(true),
+            packages: vec!["vlc".into(), "ripgrep".into(), "vlc".into()],
+            allow_unfree: Some(true),
+        };
+        assert!(cfg.add_package("htop").unwrap());
+        assert!(!cfg.add_package("htop").unwrap());
+
+        let nix = cfg.to_nix_string().expect("render valid nix");
+        assert!(nix.contains("{ lib, pkgs, ... }:"));
+        assert!(nix.contains("theme = lib.mkForce \"catppuccin-mocha\";"));
+        assert!(nix.contains("snapshots.enable = lib.mkForce true;"));
+        assert!(nix.contains("security.tpm2.enable = lib.mkForce true;"));
+        assert!(nix.contains("enableOcr = lib.mkForce true;"));
+        assert!(nix.contains("    htop\n"));
+        assert!(nix.contains("    ripgrep\n"));
+        assert!(nix.contains("    vlc\n"));
+
+        let parsed = VexelManagedConfig::parse_nix(&nix).expect("parse roundtrip");
+        assert_eq!(parsed.theme.as_deref(), Some("catppuccin-mocha"));
+        assert_eq!(parsed.packages, vec!["htop", "ripgrep", "vlc"]);
+        assert_eq!(parsed.snapshots, Some(true));
+        assert_eq!(parsed.ocr, Some(true));
+
+        // Verify fallback parser works even if state comment header is stripped
+        let without_header: String = nix
+            .lines()
+            .filter(|l| !l.starts_with(STATE_COMMENT_PREFIX))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed_fallback = VexelManagedConfig::parse_nix(&without_header).expect("fallback parse");
+        assert_eq!(parsed_fallback, parsed);
+    }
+
+    #[test]
+    fn rejects_invalid_package_attributes_and_themes() {
+        let mut cfg = VexelManagedConfig::default();
+        assert!(cfg.add_package("vlc; rm -rf /").is_err());
+        assert!(validate_managed_theme("unknown-theme").is_err());
+    }
+}

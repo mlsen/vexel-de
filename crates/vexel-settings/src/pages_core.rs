@@ -3237,6 +3237,195 @@ impl SettingsRenderer {
         }
 
         // Actions Row
+        // Section: VEXEL OS Declarative System (/etc/nixos/vexel-managed.nix)
+        cy += 18.0 * s;
+        cy = self.draw_section_header(
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            &vexel_i18n::t("settings.system.managed_hdr"),
+            ui_font,
+            c_accent,
+            c_border,
+        );
+        if !st.managed_nix_available {
+            self.draw_row_info(
+                canvas,
+                text,
+                s,
+                x,
+                cy,
+                w,
+                40.0 * s,
+                &vexel_i18n::t("settings.system.managed_unavailable"),
+                None,
+                ui_font,
+                c_muted,
+                c_muted,
+            );
+            cy += 42.0 * s;
+        } else {
+            let m = st.managed_nix;
+            let theme_synced = m.theme.as_deref() == Some(st.config.theme.as_str());
+            let toggles: [(&str, &str, bool, SettingsHit); 11] = [
+                (
+                    "settings.system.managed_theme",
+                    "settings.system.managed_theme_desc",
+                    theme_synced,
+                    SettingsHit::ToggleManagedThemeSync,
+                ),
+                (
+                    "settings.system.managed_dev",
+                    "settings.system.managed_dev_desc",
+                    m.profile_dev.unwrap_or(false),
+                    SettingsHit::ToggleManagedDev,
+                ),
+                (
+                    "settings.system.managed_gaming",
+                    "settings.system.managed_gaming_desc",
+                    m.profile_gaming.unwrap_or(false),
+                    SettingsHit::ToggleManagedGaming,
+                ),
+                (
+                    "settings.system.managed_flatpak",
+                    "settings.system.managed_flatpak_desc",
+                    m.flatpak.unwrap_or(false),
+                    SettingsHit::ToggleManagedFlatpak,
+                ),
+                (
+                    "settings.system.managed_snapshots",
+                    "settings.system.managed_snapshots_desc",
+                    m.snapshots.unwrap_or(false),
+                    SettingsHit::ToggleManagedSnapshots,
+                ),
+                (
+                    "settings.system.managed_tpm2",
+                    "settings.system.managed_tpm2_desc",
+                    m.tpm2.unwrap_or(false),
+                    SettingsHit::ToggleManagedTpm2,
+                ),
+                (
+                    "settings.system.managed_secureboot",
+                    "settings.system.managed_secureboot_desc",
+                    m.secure_boot.unwrap_or(false),
+                    SettingsHit::ToggleManagedSecureBoot,
+                ),
+                (
+                    "settings.system.managed_hibernation",
+                    "settings.system.managed_hibernation_desc",
+                    m.hibernation.unwrap_or(false),
+                    SettingsHit::ToggleManagedHibernation,
+                ),
+                (
+                    "settings.system.managed_fingerprint",
+                    "settings.system.managed_fingerprint_desc",
+                    m.fingerprint.unwrap_or(false),
+                    SettingsHit::ToggleManagedFingerprint,
+                ),
+                (
+                    "settings.system.managed_ocr",
+                    "settings.system.managed_ocr_desc",
+                    m.ocr.unwrap_or(false),
+                    SettingsHit::ToggleManagedOcr,
+                ),
+                (
+                    "settings.system.managed_rec",
+                    "settings.system.managed_rec_desc",
+                    m.screen_recording.unwrap_or(false),
+                    SettingsHit::ToggleManagedScreenRec,
+                ),
+            ];
+            for (title_k, desc_k, val, hit) in toggles {
+                cy = self.draw_switch_row(
+                    canvas,
+                    text,
+                    s,
+                    x,
+                    cy,
+                    w,
+                    &vexel_i18n::t(title_k),
+                    Some(&vexel_i18n::t(desc_k)),
+                    val,
+                    hit,
+                    st.hovered,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_muted,
+                    ui_font,
+                );
+            }
+
+            cy += 10.0 * s;
+            let mbh = 30.0 * s;
+            let apply_hit = SettingsHit::ApplyManagedNix;
+            let apply_lbl = if st.managed_nix_busy {
+                vexel_i18n::t("settings.system.managed_applying")
+            } else {
+                vexel_i18n::t("settings.system.managed_apply")
+            };
+            self.draw_action_btn(
+                canvas,
+                text,
+                s,
+                x,
+                cy,
+                250.0 * s,
+                mbh,
+                &apply_lbl,
+                if st.managed_nix_dirty && !st.managed_nix_busy {
+                    ActionBtnStyle::Primary
+                } else {
+                    ActionBtnStyle::Secondary
+                },
+                st.hovered == Some(&apply_hit),
+                apply_hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                ui_font,
+            );
+            let tpm_hit = SettingsHit::EnrollTpm2;
+            self.draw_action_btn(
+                canvas,
+                text,
+                s,
+                x + 260.0 * s,
+                cy,
+                190.0 * s,
+                mbh,
+                &vexel_i18n::t("settings.system.managed_tpm_enroll"),
+                ActionBtnStyle::Secondary,
+                st.hovered == Some(&tpm_hit),
+                tpm_hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                ui_font,
+            );
+            cy += mbh + 6.0 * s;
+        }
+
         cy += 16.0 * s;
         let bh = 30.0 * s;
         let mut bx = x;

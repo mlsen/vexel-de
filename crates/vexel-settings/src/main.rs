@@ -142,6 +142,11 @@ struct SettingsApp {
     time_worker: TimeWorker,
     tools_state: ToolsPageState,
     tools_worker: ToolsWorker,
+    managed_nix: vexel_protocol::VexelManagedConfig,
+    managed_nix_available: bool,
+    managed_nix_dirty: bool,
+    managed_nix_busy: bool,
+    managed_nix_rx: Option<Receiver<Result<String, String>>>,
 
     // Discovered installed fonts & pagination (loaded lazily on Fonts page)
     fonts_loaded: bool,
@@ -1415,6 +1420,94 @@ impl SettingsApp {
                     &[("error", &e)],
                 )),
             },
+            SettingsHit::ToggleManagedThemeSync => {
+                if self.managed_nix.theme.as_deref() == Some(self.config.theme.as_str()) {
+                    self.managed_nix.theme = None;
+                } else {
+                    self.managed_nix.theme = Some(self.config.theme.clone());
+                }
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedDev => {
+                let next = !self.managed_nix.profile_dev.unwrap_or(false);
+                self.managed_nix.profile_dev = Some(next);
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedGaming => {
+                let next = !self.managed_nix.profile_gaming.unwrap_or(false);
+                self.managed_nix.profile_gaming = Some(next);
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedFlatpak => {
+                let next = !self.managed_nix.flatpak.unwrap_or(false);
+                self.managed_nix.flatpak = Some(next);
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedSnapshots => {
+                let next = !self.managed_nix.snapshots.unwrap_or(false);
+                self.managed_nix.snapshots = Some(next);
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedTpm2 => {
+                let next = !self.managed_nix.tpm2.unwrap_or(false);
+                self.managed_nix.tpm2 = Some(next);
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedSecureBoot => {
+                let next = !self.managed_nix.secure_boot.unwrap_or(false);
+                self.managed_nix.secure_boot = Some(next);
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedHibernation => {
+                let next = !self.managed_nix.hibernation.unwrap_or(false);
+                self.managed_nix.hibernation = Some(next);
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedFingerprint => {
+                let next = !self.managed_nix.fingerprint.unwrap_or(false);
+                self.managed_nix.fingerprint = Some(next);
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedOcr => {
+                let next = !self.managed_nix.ocr.unwrap_or(false);
+                self.managed_nix.ocr = Some(next);
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedScreenRec => {
+                let next = !self.managed_nix.screen_recording.unwrap_or(false);
+                self.managed_nix.screen_recording = Some(next);
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ApplyManagedNix => {
+                if self.managed_nix_available && !self.managed_nix_busy {
+                    let cfg = self.managed_nix.clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.managed_nix_busy = true;
+                    self.managed_nix_rx = Some(rx);
+                    self.set_status(vexel_i18n::t("settings.system.managed_applying"));
+                    let _ = std::thread::Builder::new()
+                        .name("vexel-managed-apply".into())
+                        .spawn(move || {
+                            let res = vexel_protocol::apply_managed_nix(&cfg, true);
+                            let _ = tx.send(res);
+                        });
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::EnrollTpm2 => {
+                ipc_spawn("vexel-term -e sudo vexel-tpm2-enroll --with-recovery-key");
+            }
             SettingsHit::OpenConfigDir => {
                 let dir = self
                     .config_path
@@ -1559,6 +1652,10 @@ impl SettingsApp {
             power: &self.power_state,
             time: &self.time_state,
             tools: &self.tools_state,
+            managed_nix: &self.managed_nix,
+            managed_nix_available: self.managed_nix_available,
+            managed_nix_dirty: self.managed_nix_dirty,
+            managed_nix_busy: self.managed_nix_busy,
             ui_fonts: &self.ui_fonts,
             mono_fonts: &self.mono_fonts,
             ui_font_page: self.ui_font_page,
@@ -1740,6 +1837,11 @@ fn main() {
         time_worker: TimeWorker::spawn(),
         tools_state: ToolsPageState::default(),
         tools_worker: ToolsWorker::spawn(),
+        managed_nix: vexel_protocol::VexelManagedConfig::load_default(),
+        managed_nix_available: vexel_protocol::is_vexel_os_managed_available(),
+        managed_nix_dirty: false,
+        managed_nix_busy: false,
+        managed_nix_rx: None,
 
         fonts_loaded: needs_fonts_now,
         ui_fonts,
@@ -2034,6 +2136,22 @@ fn main() {
                     app.tools_state.disks_loading = false;
                     app.set_status(err);
                 }
+            }
+        }
+        if let Some(ref rx) = app.managed_nix_rx {
+            if let Ok(res) = rx.try_recv() {
+                app.managed_nix_busy = false;
+                app.managed_nix_rx = None;
+                match res {
+                    Ok(msg) => {
+                        app.managed_nix_dirty = false;
+                        app.set_status(msg);
+                    }
+                    Err(err) => {
+                        app.set_status(err);
+                    }
+                }
+                app.mark_dirty();
             }
         }
 
