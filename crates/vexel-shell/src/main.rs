@@ -191,6 +191,8 @@ struct ActiveTooltip {
     dirty: bool,
     canvas: Option<Canvas>,
     label: String,
+    window_id: Option<u64>,
+    thumbnail: Option<(u32, u32, Vec<u8>)>,
 }
 
 struct ActiveOsd {
@@ -951,6 +953,38 @@ impl ShellApp {
         target_output: Option<&wl_output::WlOutput>,
         qh: &QueueHandle<Self>,
     ) {
+        self.show_tooltip_inner(label, None, None, anchor_x, target_output, qh);
+    }
+
+    fn show_window_preview_tooltip(
+        &mut self,
+        window_id: u64,
+        label: String,
+        minimized: bool,
+        anchor_x: i32,
+        target_output: Option<&wl_output::WlOutput>,
+        qh: &QueueHandle<Self>,
+    ) {
+        if self.tooltip.as_ref().and_then(|t| t.window_id) == Some(window_id) {
+            return;
+        }
+        let thumb = if minimized {
+            None
+        } else {
+            ipc_client::capture_window_thumbnail(window_id)
+        };
+        self.show_tooltip_inner(label, Some(window_id), thumb, anchor_x, target_output, qh);
+    }
+
+    fn show_tooltip_inner(
+        &mut self,
+        label: String,
+        window_id: Option<u64>,
+        thumbnail: Option<(u32, u32, Vec<u8>)>,
+        anchor_x: i32,
+        target_output: Option<&wl_output::WlOutput>,
+        qh: &QueueHandle<Self>,
+    ) {
         if label.trim().is_empty()
             || self.popup_menu.is_some()
             || self.overlay.is_some()
@@ -960,13 +994,24 @@ impl ShellApp {
             self.hide_tooltip();
             return;
         }
-        if self.tooltip.as_ref().map(|t| t.label.as_str()) == Some(label.as_str()) {
+        if window_id.is_none()
+            && self.tooltip.as_ref().map(|t| t.label.as_str()) == Some(label.as_str())
+        {
             return;
         }
         self.hide_tooltip();
 
-        let tw = vexel_ui::scale_logical_u32(((label.chars().count() as u32) * 7 + 22).clamp(64, 320));
-        let th: u32 = vexel_ui::scale_logical_u32(26);
+        let (tw, th) = if thumbnail.is_some() {
+            (
+                vexel_ui::scale_logical_u32(236),
+                vexel_ui::scale_logical_u32(164),
+            )
+        } else {
+            (
+                vexel_ui::scale_logical_u32(((label.chars().count() as u32) * 7 + 22).clamp(64, 320)),
+                vexel_ui::scale_logical_u32(26),
+            )
+        };
         let (out_w, _) = self.output_logical_size(target_output);
         let bar_h = self.theme.geometry.taskbar_height.max(32) as i32;
         let max_left = (out_w - tw as i32 - 8).max(8);
@@ -1004,6 +1049,8 @@ impl ShellApp {
             dirty: true,
             canvas: None,
             label,
+            window_id,
+            thumbnail,
         });
     }
 
@@ -1860,11 +1907,16 @@ impl ShellApp {
             tt.canvas = Canvas::new(phys_w, phys_h);
         }
         if let Some(ref mut canvas) = tt.canvas {
+            let thumb_ref = tt
+                .thumbnail
+                .as_ref()
+                .map(|(w, h, bytes)| (*w, *h, bytes.as_slice()));
             render_tooltip(
                 canvas,
                 &mut self.text_engine,
                 &self.theme,
                 &tt.label,
+                thumb_ref,
                 buf_scale as f32,
             );
             canvas.write_wl_shm_argb8888(shm_canvas);

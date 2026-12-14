@@ -302,6 +302,8 @@ pub enum IpcMethod {
     SnapFocused { zone: SnapZone },
     Spawn { command: String },
     CaptureScreen { path: String },
+    /// Capture a downscaled live RGBA thumbnail (`VXSH` format) for a single window (e.g. taskbar hover preview)
+    CaptureWindowThumbnail { id: u64, path: String },
     SetClipboard { text: Option<String>, png_path: Option<String> },
     /// Hot-restart vexel-shell (optionally using a specific binary path for rapid UI dev iteration)
     RestartShell { bin: Option<String> },

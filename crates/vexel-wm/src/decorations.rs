@@ -1151,6 +1151,76 @@ fn push_border_frame(
     push_solid_cached(out, &mut buffers[3], Rectangle::new((r.loc.x + r.size.w, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
 }
 
+/// Captures an offscreen live RGBA thumbnail (`<= max_w x max_h`) for a single visible window.
+pub fn capture_window_rgba_thumb(
+    renderer: &mut GlesRenderer,
+    state: &VexelState,
+    id: u64,
+    max_w: f64,
+    max_h: f64,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let window = state.find_window_by_id(id)?;
+    if state.window_is_minimized(&window) {
+        return None;
+    }
+    let geo = window.geometry();
+    if geo.size.w <= 0 || geo.size.h <= 0 {
+        return None;
+    }
+    let scale_f = (max_w / geo.size.w as f64)
+        .min(max_h / geo.size.h as f64)
+        .clamp(0.05, 1.0);
+    let tw = ((geo.size.w as f64 * scale_f).round() as i32).clamp(24, max_w as i32);
+    let th = ((geo.size.h as f64 * scale_f).round() as i32).clamp(16, max_h as i32);
+    let scale = Scale::from(scale_f);
+
+    let render_loc = Point::<i32, Logical>::from((-geo.loc.x, -geo.loc.y))
+        .to_physical_precise_round(scale);
+    let elems = window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
+    if elems.is_empty() {
+        return None;
+    }
+
+    let mut rbuf: GlesRenderbuffer =
+        Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, (tw, th).into())
+            .ok()?;
+    let mut fb = renderer.bind(&mut rbuf).ok()?;
+    let mut tracker = OutputDamageTracker::new((tw, th), scale, Transform::Normal);
+    tracker
+        .render_output(renderer, &mut fb, 0, &elems, state.bg_clear_color())
+        .ok()?;
+    let region = Rectangle::from_size((tw, th).into());
+    let mapping = renderer
+        .copy_framebuffer(&fb, region, Fourcc::Abgr8888)
+        .ok()?;
+    let pixels = renderer.map_texture(&mapping).ok()?;
+    let expected = (tw as usize) * (th as usize) * 4;
+    if pixels.len() >= expected {
+        Some((tw as u32, th as u32, pixels[..expected].to_vec()))
+    } else {
+        None
+    }
+}
+
+/// Fulfills a queued `CaptureWindowThumbnail` IPC request by writing a `VXSH` file atomically.
+pub fn fulfill_pending_window_thumb(renderer: &mut GlesRenderer, state: &mut VexelState) {
+    let Some((id, path)) = state.pending_window_thumb.take() else {
+        return;
+    };
+    let Some((tw, th, rgba)) = capture_window_rgba_thumb(renderer, state, id, 224.0, 132.0) else {
+        return;
+    };
+    let mut out = Vec::with_capacity(12 + rgba.len());
+    out.extend_from_slice(b"VXSH");
+    out.extend_from_slice(&tw.to_le_bytes());
+    out.extend_from_slice(&th.to_le_bytes());
+    out.extend_from_slice(&rgba);
+    let tmp = path.with_extension("vxsh.tmp");
+    if std::fs::write(&tmp, &out).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 /// Captures offscreen live RGBA thumbnails (`<= 224x132`) for visible windows in the active Alt+Tab switcher.
 pub fn capture_missing_alt_tab_thumbs(renderer: &mut GlesRenderer, state: &mut VexelState) {
     let Some(ref at) = state.alt_tab else {
@@ -1166,61 +1236,11 @@ pub fn capture_missing_alt_tab_thumbs(renderer: &mut GlesRenderer, state: &mut V
         return;
     }
 
-    const MAX_W: f64 = 224.0;
-    const MAX_H: f64 = 132.0;
-    let bg_clear = state.bg_clear_color();
-
     for id in needed {
         // Mark as attempted so failed/empty windows never retry GLES offscreen allocation every frame
         state.alt_tab_thumbs.insert(id, None);
-        let Some(window) = state.find_window_by_id(id) else {
-            continue;
-        };
-        let geo = window.geometry();
-        if geo.size.w <= 0 || geo.size.h <= 0 {
-            continue;
-        }
-        let scale_f = (MAX_W / geo.size.w as f64)
-            .min(MAX_H / geo.size.h as f64)
-            .clamp(0.05, 1.0);
-        let tw = ((geo.size.w as f64 * scale_f).round() as i32).clamp(24, MAX_W as i32);
-        let th = ((geo.size.h as f64 * scale_f).round() as i32).clamp(16, MAX_H as i32);
-        let scale = Scale::from(scale_f);
-
-        let render_loc = Point::<i32, Logical>::from((-geo.loc.x, -geo.loc.y))
-            .to_physical_precise_round(scale);
-        let elems = window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
-        if elems.is_empty() {
-            continue;
-        }
-
-        let Ok(mut rbuf): Result<GlesRenderbuffer, _> =
-            Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, (tw, th).into())
-        else {
-            continue;
-        };
-        let Ok(mut fb) = renderer.bind(&mut rbuf) else {
-            continue;
-        };
-        let mut tracker = OutputDamageTracker::new((tw, th), scale, Transform::Normal);
-        if tracker
-            .render_output(renderer, &mut fb, 0, &elems, bg_clear)
-            .is_err()
-        {
-            continue;
-        }
-        let region = Rectangle::from_size((tw, th).into());
-        let Ok(mapping) = renderer.copy_framebuffer(&fb, region, Fourcc::Abgr8888) else {
-            continue;
-        };
-        let Ok(pixels) = renderer.map_texture(&mapping) else {
-            continue;
-        };
-        let expected = (tw as usize) * (th as usize) * 4;
-        if pixels.len() >= expected {
-            state
-                .alt_tab_thumbs
-                .insert(id, Some((tw as u32, th as u32, pixels[..expected].to_vec())));
+        if let Some(thumb) = capture_window_rgba_thumb(renderer, state, id, 224.0, 132.0) {
+            state.alt_tab_thumbs.insert(id, Some(thumb));
         }
     }
 }

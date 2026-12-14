@@ -1650,8 +1650,16 @@ impl PointerHandler for ShellApp {
                                             } else {
                                                 win.app_id.clone()
                                             };
+                                            let minimized = win.minimized;
                                             let ax = event.position.0.round() as i32;
-                                            self.show_tooltip(lbl, ax, Some(&bar_out), qh);
+                                            self.show_window_preview_tooltip(
+                                                id,
+                                                lbl,
+                                                minimized,
+                                                ax,
+                                                Some(&bar_out),
+                                                qh,
+                                            );
                                         }
                                     }
                                     _ => {

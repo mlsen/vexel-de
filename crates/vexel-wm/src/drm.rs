@@ -52,7 +52,7 @@ use smithay::{
 use tracing::{error, info, warn};
 
 use crate::cursors::CursorAtlas;
-use crate::decorations::capture_missing_alt_tab_thumbs;
+use crate::decorations::{capture_missing_alt_tab_thumbs, fulfill_pending_window_thumb};
 use crate::input::{process_input_event, release_all_pressed_keys};
 use crate::screencopy::fulfill_screencopies_offscreen;
 use crate::state::{build_gamma_lut, VexelState};
@@ -1334,6 +1334,7 @@ pub fn run_drm_backend(
         // Capture live window thumbnails once when Alt+Tab switcher is active
         if state.alt_tab.is_some() {
             capture_missing_alt_tab_thumbs(&mut renderer, state);
+            fulfill_pending_window_thumb(&mut renderer, state);
         }
 
         // Render each output that is ready for a new frame

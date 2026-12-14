@@ -379,6 +379,8 @@ pub struct VexelState {
     pub last_user_activity: Instant,
     /// When set via `CaptureScreen` IPC, next rendered frame writes a raw RGBA dump to this path.
     pub pending_screenshot: Option<PathBuf>,
+    /// When set via `CaptureWindowThumbnail` IPC, next render pass writes a downscaled `VXSH` thumbnail.
+    pub pending_window_thumb: Option<(u64, PathBuf)>,
     /// Queued VT switch (1..=12) triggered by Ctrl+Alt+F1..F12 on bare-metal DRM/KMS.
     pub pending_vt_switch: Option<i32>,
     /// Active XWayland DISPLAY (e.g. `:0`) managed by `xwayland-satellite` on DRM sessions.
@@ -638,6 +640,7 @@ impl VexelState {
             output_damage_gen: HashMap::new(),
             last_user_activity: Instant::now(),
             pending_screenshot: None,
+            pending_window_thumb: None,
             pending_vt_switch: None,
             xwayland_display: None,
             shell_child: None,

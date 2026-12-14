@@ -348,12 +348,14 @@ fn sanitize_entries(entries: Vec<PopupMenuEntry>) -> Vec<PopupMenuEntry> {
     out
 }
 
-/// Renders a crisp floating tooltip pill (e.g. for hovered tray icons or pinned apps).
+/// Renders a crisp floating tooltip pill — or, when `thumb` is present, a Windows-style
+/// live window preview card (title header + aspect-preserved RGBA window thumbnail).
 pub fn render_tooltip(
     canvas: &mut Canvas,
     text: &mut TextEngine,
     theme: &Theme,
     label: &str,
+    thumb: Option<(u32, u32, &[u8])>,
     buf_scale: f32,
 ) {
     let w = canvas.width() as i32;
@@ -370,27 +372,68 @@ pub fn render_tooltip(
     };
     let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
     let ui_font = theme.typography.ui_font.clone();
-    let radius = (5.0 * s).clamp(4.0, 9.0);
+    let radius = (6.0 * s).clamp(4.0, 10.0);
 
     canvas.clear(Color::TRANSPARENT);
     canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg);
     canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.0 * s).max(1.0), border);
-    text.draw_text_ellipsized(
-        canvas,
-        label,
-        (8.0 * s) as i32,
-        0,
-        (w - (16.0 * s) as i32).max(12),
-        h,
-        TextStyle {
-            font_family: Some(&ui_font),
-            monospace: false,
-            size: (11.2 * s).clamp(10.0, 32.0),
-            bold: false,
-            color: text_pri,
-            align: TextAlign::Center,
-        },
-    );
+
+    if let Some((tw, th, rgba)) = thumb {
+        let pad = (8.0 * s).round() as i32;
+        let hdr_h = (24.0 * s).round() as i32;
+        text.draw_text_ellipsized(
+            canvas,
+            label,
+            pad,
+            (2.0 * s) as i32,
+            (w - pad * 2).max(12),
+            hdr_h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: (11.2 * s).clamp(10.0, 30.0),
+                bold: true,
+                color: text_pri,
+                align: TextAlign::Left,
+            },
+        );
+        let box_x = pad;
+        let box_y = hdr_h + (4.0 * s) as i32;
+        let box_w = (w - pad * 2).max(16);
+        let box_h = (h - box_y - pad).max(16);
+        let scale = (box_w as f32 / tw.max(1) as f32).min(box_h as f32 / th.max(1) as f32);
+        let draw_w = ((tw as f32 * scale).round() as i32).clamp(8, box_w);
+        let draw_h = ((th as f32 * scale).round() as i32).clamp(8, box_h);
+        let draw_x = box_x + (box_w - draw_w) / 2;
+        let draw_y = box_y + (box_h - draw_h) / 2;
+        canvas.draw_rgba_scaled(rgba, tw, th, draw_x, draw_y, draw_w, draw_h);
+        canvas.stroke_rounded_rect(
+            draw_x as f32,
+            draw_y as f32,
+            draw_w as f32,
+            draw_h as f32,
+            (3.0 * s).clamp(2.0, 6.0),
+            (1.0 * s).max(1.0),
+            border,
+        );
+    } else {
+        text.draw_text_ellipsized(
+            canvas,
+            label,
+            (8.0 * s) as i32,
+            0,
+            (w - (16.0 * s) as i32).max(12),
+            h,
+            TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: (11.2 * s).clamp(10.0, 32.0),
+                bold: false,
+                color: text_pri,
+                align: TextAlign::Center,
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -423,5 +466,25 @@ mod tests {
         ]);
         assert_eq!(menu.entries.len(), 3);
         assert!(matches!(menu.entries[1], PopupMenuEntry::Separator));
+    }
+
+    #[test]
+    fn renders_window_preview_tooltip_with_thumbnail() {
+        let theme = Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml"))
+            .expect("bundled theme");
+        let mut canvas = Canvas::new(236, 164).expect("canvas");
+        let mut text = TextEngine::new();
+        let thumb = vec![120u8; 64 * 40 * 4];
+        render_tooltip(
+            &mut canvas,
+            &mut text,
+            &theme,
+            "VEXEL Terminal",
+            Some((64, 40, &thumb)),
+            1.0,
+        );
+        // Thumbnail region should have non-zero painted pixels
+        let center_off = ((100 * 236 + 118) * 4) as usize;
+        assert!(canvas.as_rgba_bytes()[center_off + 3] > 0);
     }
 }

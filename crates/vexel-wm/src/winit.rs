@@ -28,8 +28,9 @@ use smithay::{
 use tracing::{error, info};
 
 use crate::decorations::{
-    capture_missing_alt_tab_thumbs, push_alt_tab_overlay, push_monitor_seam, push_snap_divider,
-    push_snap_preview, push_snap_preview_at, push_wallpaper, push_window_chrome, VexelRenderElement,
+    capture_missing_alt_tab_thumbs, fulfill_pending_window_thumb, push_alt_tab_overlay,
+    push_monitor_seam, push_snap_divider, push_snap_preview, push_snap_preview_at, push_wallpaper,
+    push_window_chrome, VexelRenderElement,
 };
 use crate::input::{process_input_event, release_all_pressed_keys};
 use crate::screencopy::fulfill_screencopies_from_framebuffer;
@@ -505,6 +506,7 @@ pub fn run_winit_backend(
 
             if state.alt_tab.is_some() {
                 capture_missing_alt_tab_thumbs(backend.renderer(), state);
+                fulfill_pending_window_thumb(backend.renderer(), state);
             }
 
             let mut submitted_damage: Option<Vec<Rectangle<i32, smithay::utils::Physical>>> = None;

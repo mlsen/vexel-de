@@ -371,6 +371,11 @@ impl VexelState {
                 self.mark_dirty();
                 IpcResponse::ok(req.id, json!({ "queued": path }))
             }
+            IpcMethod::CaptureWindowThumbnail { id, path } => {
+                self.pending_window_thumb = Some((id, PathBuf::from(&path)));
+                self.mark_dirty();
+                IpcResponse::ok(req.id, json!({ "queued": path, "id": id }))
+            }
             IpcMethod::SetClipboard { text, png_path } => {
                 use smithay::wayland::selection::data_device::set_data_device_selection;
                 use crate::handlers::ServerClipboardData;
