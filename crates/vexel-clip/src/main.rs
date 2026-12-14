@@ -868,6 +868,7 @@ fn ingest_from_stdin(is_png: bool) {
     if std::io::stdin().read_to_end(&mut buf).is_err() || buf.is_empty() {
         return;
     }
+    let _lock = store::lock_store();
     let mut store = ClipStore::load();
     let changed = if is_png {
         store.push_png(&buf)

@@ -149,8 +149,47 @@ pub fn volatile_store_path() -> PathBuf {
     PathBuf::from("/tmp").join(format!("vexel-clipboard{}.json", current_uid_suffix()))
 }
 
-pub fn active_store_path() -> PathBuf {
+/// `clip.kdl`, re-parsed only when its mtime changes. A single `--ingest-*` run used to parse
+/// the KDL file three times; the long-running picker still sees settings changes.
+fn clip_cfg() -> ClipAppConfig {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(Option<SystemTime>, ClipAppConfig)>> = Mutex::new(None);
+    let mtime = vexel_protocol::app_config_path("clip")
+        .and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_mtime, cfg)) = guard.as_ref() {
+        if *cached_mtime == mtime {
+            return cfg.clone();
+        }
+    }
     let cfg = ClipAppConfig::load();
+    *guard = Some((mtime, cfg.clone()));
+    cfg
+}
+
+/// Exclusive advisory lock serializing read-modify-write cycles on the history file.
+/// The WM may run several `vexel-clip --ingest-*` processes concurrently; without the lock
+/// they could each load the same old history and the last writer would drop the others'
+/// entries. Released when the returned file is dropped.
+pub fn lock_store() -> Option<fs::File> {
+    use std::os::fd::AsRawFd;
+    let path = volatile_store_path().with_extension("lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .ok()?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return None;
+    }
+    Some(file)
+}
+
+pub fn active_store_path() -> PathBuf {
+    let cfg = clip_cfg();
     if cfg.persist_history {
         store_path()
     } else {
@@ -159,7 +198,7 @@ pub fn active_store_path() -> PathBuf {
 }
 
 pub fn images_dir() -> PathBuf {
-    let cfg = ClipAppConfig::load();
+    let cfg = clip_cfg();
     if cfg.persist_history {
         state_dir().join("clip-imgs")
     } else if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
@@ -202,7 +241,7 @@ impl ClipStore {
     }
 
     pub fn save(&self) {
-        let cfg = ClipAppConfig::load();
+        let cfg = clip_cfg();
         let path = if cfg.persist_history {
             let _ = fs::remove_file(volatile_store_path());
             store_path()
@@ -216,7 +255,9 @@ impl ClipStore {
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
+        // Compact JSON: the file is rewritten on every copy and can hold up to
+        // 500 x 512 KiB of text, so pretty-printing only cost time and disk.
+        if let Ok(json) = serde_json::to_string(self) {
             let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
             if write_private_file(&tmp, json.as_bytes()).is_ok()
                 && fs::rename(&tmp, &path).is_err()
@@ -347,7 +388,7 @@ impl ClipStore {
     }
 
     fn trim_and_sort(&mut self) {
-        let limit = ClipAppConfig::load().max_history.clamp(10, 500);
+        let limit = clip_cfg().max_history.clamp(10, 500);
         self.sort_entries();
         while self.entries.len() > limit {
             if let Some(idx) = self.entries.iter().rposition(|e| !e.pinned) {
