@@ -819,7 +819,9 @@ pub fn run_drm_backend(
         return Err("no usable connected DRM displays found".to_string());
     }
 
-    state.relayout_outputs();
+    if !state.apply_matching_output_profile() {
+        state.relayout_outputs();
+    }
     let primary_geo = state.output_geometry_or_default(state.primary_output().as_ref());
     state.pointer_location = (
         primary_geo.size.w as f64 * 0.5,
@@ -1303,7 +1305,9 @@ pub fn run_drm_backend(
             }
 
             if layout_changed {
-                state.relayout_outputs();
+                if !state.apply_matching_output_profile() {
+                    state.relayout_outputs();
+                }
                 state.clamp_windows_to_outputs();
                 // Keep pointer inside valid output bounds after unplugging a display
                 if let Some(primary) = state.primary_output() {

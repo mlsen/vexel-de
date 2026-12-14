@@ -877,6 +877,7 @@ impl VexelState {
             layer.layer_surface().send_pending_configure();
         }
         self.relayout_outputs();
+        self.snapshot_current_output_profile();
         self.title_cache.clear();
         self.wallpaper_cache.clear();
         self.blurred_wallpaper_cache.clear();
@@ -942,6 +943,7 @@ impl VexelState {
         }
 
         self.relayout_outputs();
+        self.snapshot_current_output_profile();
         self.title_cache.clear();
         self.wallpaper_cache.clear();
         self.blurred_wallpaper_cache.clear();
@@ -952,6 +954,99 @@ impl VexelState {
         self.notify_shell("theme_changed");
         self.mark_dirty();
         true
+    }
+
+    /// Compute `(full_fingerprint, connector_only_fingerprint)` for currently connected monitors.
+    pub fn active_output_profile_keys(&self) -> (String, String) {
+        let pairs: Vec<(String, String)> = self
+            .outputs
+            .iter()
+            .map(|o| (o.name(), o.physical_properties().model))
+            .collect();
+        let names: Vec<String> = pairs.iter().map(|(n, _)| n.clone()).collect();
+        (
+            vexel_protocol::output_profile_key(&pairs),
+            vexel_protocol::output_profile_key_connectors(&names),
+        )
+    }
+
+    /// If `config.output_profiles` has a saved layout for the currently connected monitor set
+    /// (docked vs. undocked), apply its scales/positions/transforms/primary flag automatically.
+    pub fn apply_matching_output_profile(&mut self) -> bool {
+        if self.outputs.is_empty() || self.config.output_profiles.is_empty() {
+            return false;
+        }
+        let (full_key, conn_key) = self.active_output_profile_keys();
+        let Some(profile) = self
+            .config
+            .output_profiles
+            .get(&full_key)
+            .or_else(|| self.config.output_profiles.get(&conn_key))
+            .cloned()
+        else {
+            return false;
+        };
+        info!(
+            profile = %full_key,
+            outputs = profile.len(),
+            "restoring matching monitor profile"
+        );
+        for (name, ocfg) in profile {
+            if let Some(scale) = ocfg.scale {
+                let s = scale.clamp(0.5, 3.0);
+                self.config.output_scales.insert(name.clone(), s);
+                if let Some(out) = self.outputs.iter().find(|o| o.name() == name) {
+                    out.change_current_state(
+                        None,
+                        None,
+                        Some(smithay::output::Scale::Fractional(s as f64)),
+                        None,
+                    );
+                }
+            }
+            self.config.outputs.insert(name, ocfg);
+        }
+        self.relayout_outputs();
+        self.title_cache.clear();
+        self.wallpaper_cache.clear();
+        self.blurred_wallpaper_cache.clear();
+        self.alt_tab_cache = None;
+        self.clamp_windows_to_outputs();
+        self.pointer_location =
+            self.clamp_pointer_to_outputs(self.pointer_location, self.pointer_location);
+        self.notify_shell("theme_changed");
+        self.mark_dirty();
+        true
+    }
+
+    /// Snapshot the current connected monitors' configuration into `config.output_profiles`
+    /// so unplugging/re-docking automatically restores this arrangement.
+    pub fn snapshot_current_output_profile(&mut self) {
+        if self.outputs.is_empty() {
+            return;
+        }
+        let (full_key, _) = self.active_output_profile_keys();
+        if full_key.is_empty() {
+            return;
+        }
+        let mut snapshot: HashMap<String, vexel_protocol::OutputConfig> = HashMap::new();
+        let primary_name = self.primary_output().map(|o| o.name());
+        for out in &self.outputs {
+            let name = out.name();
+            let geo = self.output_geometry_or_default(Some(out));
+            let mut ocfg = self.config.outputs.get(&name).cloned().unwrap_or_default();
+            ocfg.scale = Some(out.current_scale().fractional_scale() as f32);
+            ocfg.x = Some(geo.loc.x);
+            ocfg.y = Some(geo.loc.y);
+            ocfg.primary = primary_name.as_deref() == Some(name.as_str());
+            snapshot.insert(name, ocfg);
+        }
+        self.config.output_profiles.insert(full_key, snapshot);
+        if let Some(ref path) = self.config_path {
+            if let Err(err) = self.config.save_to_file(path) {
+                warn!(path = %path.display(), error = %err, "failed to persist monitor profile");
+            }
+        }
     }
 
     pub fn list_output_infos(&self) -> Vec<vexel_protocol::OutputInfo> {

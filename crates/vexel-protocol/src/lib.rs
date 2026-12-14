@@ -12,9 +12,10 @@ pub use apps::{
     TermProfile, ViewAppConfig,
 };
 pub use config::{
-    BindAction, ColorSchemePreference, ConfigError, CursorStyle, FontConfig, InputConfig, Keybind,
-    KeyboardConfig, KeyboardLayoutVisibility, Modifiers, OutputConfig, PointerConfig,
-    TaskbarConfig, TerminalConfig, UpdatesConfig, VexelConfig, WindowRule,
+    output_profile_key, output_profile_key_connectors, BindAction, ColorSchemePreference,
+    ConfigError, CursorStyle, FontConfig, InputConfig, Keybind, KeyboardConfig,
+    KeyboardLayoutVisibility, Modifiers, OutputConfig, PointerConfig, TaskbarConfig,
+    TerminalConfig, UpdatesConfig, VexelConfig, WindowRule,
 };
 pub use ipc::{
     decode_vxsh_rgba, DebugSnapshot, DesktopStateInfo, IpcError, IpcMethod, IpcRequest,

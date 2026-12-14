@@ -487,6 +487,10 @@ pub struct VexelConfig {
     pub output_scales: HashMap<String, f32>,
     #[serde(default)]
     pub outputs: HashMap<String, OutputConfig>,
+    /// Named/fingerprinted monitor profiles (e.g. `"DP-1@Dell+eDP-1"` or `"eDP-1"`) automatically
+    /// restored on DRM hotplug when the matching set of monitors is connected.
+    #[serde(default)]
+    pub output_profiles: HashMap<String, HashMap<String, OutputConfig>>,
     #[serde(default)]
     pub taskbar: TaskbarConfig,
     #[serde(default)]
@@ -532,6 +536,7 @@ impl Default for VexelConfig {
             ui_scale: Some(1.15),
             output_scales: HashMap::new(),
             outputs: HashMap::new(),
+            output_profiles: HashMap::new(),
             taskbar: TaskbarConfig::default(),
             updates: UpdatesConfig::default(),
             pinned_apps: vec![
@@ -1271,60 +1276,61 @@ impl VexelConfig {
                         continue;
                     };
                     if let Some(out_children) = node.children() {
-                        let mut ocfg = cfg.outputs.get(name).cloned().unwrap_or_default();
-                        if let Some(scale_node) = out_children.get("scale") {
-                            if let Some(v) = scale_node.entries().first().map(|e| e.value()) {
-                                let scale = v
-                                    .as_f64()
-                                    .map(|f| f as f32)
-                                    .or_else(|| v.as_i64().map(|i| i as f32))
-                                    .ok_or_else(|| {
-                                        ConfigError::Invalid(format!(
-                                            "output \"{name}\" scale must be a number"
-                                        ))
-                                    })?;
-                                if !(0.5..=3.0).contains(&scale) {
-                                    return Err(ConfigError::Invalid(format!(
-                                        "output \"{name}\" scale {scale} out of range 0.5..=3.0"
-                                    )));
-                                }
-                                cfg.output_scales.insert(name.to_string(), scale);
-                                ocfg.scale = Some(scale);
-                            }
-                        }
-                        if let Some(x_node) = out_children.get("x") {
-                            if let Some(v) = x_node.entries().first().and_then(|e| e.value().as_i64()) {
-                                ocfg.x = Some(v.clamp(-16384, 16384) as i32);
-                            }
-                        }
-                        if let Some(y_node) = out_children.get("y") {
-                            if let Some(v) = y_node.entries().first().and_then(|e| e.value().as_i64()) {
-                                ocfg.y = Some(v.clamp(-16384, 16384) as i32);
-                            }
-                        }
-                        if let Some(tr_node) = out_children.get("transform") {
-                            if let Some(v) = tr_node.entries().first().and_then(|e| e.value().as_string()) {
-                                ocfg.transform = OutputTransform::from_kdl_str(v);
-                            }
-                        }
-                        if let Some(p_node) = out_children.get("primary") {
-                            if let Some(b) = p_node.entries().first().and_then(|e| e.value().as_bool()) {
-                                ocfg.primary = b;
-                            }
-                        }
-                        if let Some(m_node) = out_children.get("mode") {
-                            if let Some(v) = m_node.entries().first().and_then(|e| e.value().as_string()) {
-                                let trimmed = v.trim();
-                                if !trimmed.is_empty() {
-                                    ocfg.mode = Some(trimmed.to_string());
-                                }
-                            }
+                        let base = cfg.outputs.get(name).cloned().unwrap_or_default();
+                        let ocfg = parse_output_config_children(out_children, name, base)?;
+                        if let Some(scale) = ocfg.scale {
+                            cfg.output_scales.insert(name.to_string(), scale);
                         }
                         if ocfg != OutputConfig::default() {
                             cfg.outputs.insert(name.to_string(), ocfg);
                         }
                     }
                 }
+            }
+        }
+
+        for node in doc.nodes() {
+            if node.name().value() != "output-profile" {
+                continue;
+            }
+            let Some(profile_key) = node
+                .entries()
+                .first()
+                .and_then(|e| e.value().as_string())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(children) = node.children() else {
+                continue;
+            };
+            let mut prof_map = cfg
+                .output_profiles
+                .remove(profile_key)
+                .unwrap_or_default();
+            for out_node in children.nodes() {
+                if out_node.name().value() != "output" {
+                    continue;
+                }
+                let Some(name) = out_node
+                    .entries()
+                    .first()
+                    .and_then(|e| e.value().as_string())
+                else {
+                    continue;
+                };
+                if let Some(out_children) = out_node.children() {
+                    let base = prof_map.get(name).cloned().unwrap_or_default();
+                    let ocfg = parse_output_config_children(out_children, name, base)?;
+                    if ocfg != OutputConfig::default() {
+                        prof_map.insert(name.to_string(), ocfg);
+                    }
+                }
+            }
+            if !prof_map.is_empty() {
+                cfg.output_profiles
+                    .insert(profile_key.to_string(), prof_map);
             }
         }
 
@@ -1626,36 +1632,36 @@ impl VexelConfig {
             let mut entries: Vec<(&String, &OutputConfig)> = merged_outputs.iter().collect();
             entries.sort_by(|a, b| a.0.cmp(b.0));
             for (name, ocfg) in entries {
-                let mut parts = Vec::new();
-                if let Some(scale) = ocfg.scale {
-                    parts.push(format!("scale {:.2}", scale.clamp(0.5, 3.0)));
-                }
-                if let Some(x) = ocfg.x {
-                    parts.push(format!("x {x}"));
-                }
-                if let Some(y) = ocfg.y {
-                    parts.push(format!("y {y}"));
-                }
-                if ocfg.transform != OutputTransform::Normal {
-                    parts.push(format!("transform \"{}\"", ocfg.transform.as_str()));
-                }
-                if ocfg.primary {
-                    parts.push("primary true".to_string());
-                }
-                if let Some(ref mode) = ocfg.mode {
-                    if !mode.trim().is_empty() {
-                        parts.push(format!("mode \"{}\"", escape_kdl_str(mode.trim())));
-                    }
-                }
-                if !parts.is_empty() {
-                    out.push_str(&format!(
-                        "    output \"{}\" {{ {}; }}\n",
-                        escape_kdl_str(name),
-                        parts.join("; ")
-                    ));
+                if let Some(line) = format_output_entry_kdl(name, ocfg) {
+                    out.push_str(&line);
                 }
             }
             out.push_str("}\n\n");
+        }
+
+        if !self.output_profiles.is_empty() {
+            let mut prof_keys: Vec<&String> = self.output_profiles.keys().collect();
+            prof_keys.sort();
+            for pkey in prof_keys {
+                let Some(pmap) = self.output_profiles.get(pkey) else {
+                    continue;
+                };
+                let mut entries: Vec<(&String, &OutputConfig)> = pmap
+                    .iter()
+                    .filter(|(_, v)| *v != &OutputConfig::default())
+                    .collect();
+                if entries.is_empty() {
+                    continue;
+                }
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                out.push_str(&format!("output-profile \"{}\" {{\n", escape_kdl_str(pkey)));
+                for (name, ocfg) in entries {
+                    if let Some(line) = format_output_entry_kdl(name, ocfg) {
+                        out.push_str(&line);
+                    }
+                }
+                out.push_str("}\n\n");
+            }
         }
 
         out.push_str("keybinds {\n");
@@ -1885,6 +1891,121 @@ fn parse_action(node: &kdl::KdlNode) -> Result<BindAction, ConfigError> {
     }
 }
 
+/// Build a canonical profile key for a set of connected `(connector, model)` pairs,
+/// e.g. `"DP-1@U2723QE+eDP-1@BOE"`. Used to auto-restore docked vs. undocked monitor layouts.
+pub fn output_profile_key(outputs: &[(String, String)]) -> String {
+    let mut parts: Vec<String> = outputs
+        .iter()
+        .map(|(name, model)| {
+            let clean_model: String = model
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .collect();
+            if clean_model.is_empty() || clean_model.eq_ignore_ascii_case("unknown") {
+                name.trim().to_string()
+            } else {
+                format!("{}@{}", name.trim(), clean_model)
+            }
+        })
+        .collect();
+    parts.sort();
+    parts.join("+")
+}
+
+/// Fallback profile key using only sorted connector names (e.g. `"DP-1+eDP-1"`).
+pub fn output_profile_key_connectors(names: &[String]) -> String {
+    let mut parts: Vec<String> = names.iter().map(|s| s.trim().to_string()).collect();
+    parts.sort();
+    parts.join("+")
+}
+
+fn parse_output_config_children(
+    out_children: &kdl::KdlDocument,
+    name: &str,
+    mut ocfg: OutputConfig,
+) -> Result<OutputConfig, ConfigError> {
+    if let Some(scale_node) = out_children.get("scale") {
+        if let Some(v) = scale_node.entries().first().map(|e| e.value()) {
+            let scale = v
+                .as_f64()
+                .map(|f| f as f32)
+                .or_else(|| v.as_i64().map(|i| i as f32))
+                .ok_or_else(|| {
+                    ConfigError::Invalid(format!("output \"{name}\" scale must be a number"))
+                })?;
+            if !(0.5..=3.0).contains(&scale) {
+                return Err(ConfigError::Invalid(format!(
+                    "output \"{name}\" scale {scale} out of range 0.5..=3.0"
+                )));
+            }
+            ocfg.scale = Some(scale);
+        }
+    }
+    if let Some(x_node) = out_children.get("x") {
+        if let Some(v) = x_node.entries().first().and_then(|e| e.value().as_i64()) {
+            ocfg.x = Some(v.clamp(-16384, 16384) as i32);
+        }
+    }
+    if let Some(y_node) = out_children.get("y") {
+        if let Some(v) = y_node.entries().first().and_then(|e| e.value().as_i64()) {
+            ocfg.y = Some(v.clamp(-16384, 16384) as i32);
+        }
+    }
+    if let Some(tr_node) = out_children.get("transform") {
+        if let Some(v) = tr_node.entries().first().and_then(|e| e.value().as_string()) {
+            ocfg.transform = OutputTransform::from_kdl_str(v);
+        }
+    }
+    if let Some(p_node) = out_children.get("primary") {
+        if let Some(b) = p_node.entries().first().and_then(|e| e.value().as_bool()) {
+            ocfg.primary = b;
+        }
+    }
+    if let Some(m_node) = out_children.get("mode") {
+        if let Some(v) = m_node.entries().first().and_then(|e| e.value().as_string()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                ocfg.mode = Some(trimmed.to_string());
+            }
+        }
+    }
+    Ok(ocfg)
+}
+
+fn format_output_entry_kdl(name: &str, ocfg: &OutputConfig) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(scale) = ocfg.scale {
+        parts.push(format!("scale {:.2}", scale.clamp(0.5, 3.0)));
+    }
+    if let Some(x) = ocfg.x {
+        parts.push(format!("x {x}"));
+    }
+    if let Some(y) = ocfg.y {
+        parts.push(format!("y {y}"));
+    }
+    if ocfg.transform != OutputTransform::Normal {
+        parts.push(format!("transform \"{}\"", ocfg.transform.as_str()));
+    }
+    if ocfg.primary {
+        parts.push("primary true".to_string());
+    }
+    if let Some(ref mode) = ocfg.mode {
+        if !mode.trim().is_empty() {
+            parts.push(format!("mode \"{}\"", escape_kdl_str(mode.trim())));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "    output \"{}\" {{ {}; }}\n",
+            escape_kdl_str(name),
+            parts.join("; ")
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2030,5 +2151,49 @@ mod tests {
                 .any(|kb| matches!(kb.action, BindAction::SetTheme(_))),
             "default keybinds should not include theme-switching hotkeys"
         );
+    }
+
+    #[test]
+    fn output_profiles_round_trip_and_fingerprint_deterministically() {
+        let key = output_profile_key(&[
+            ("eDP-1".into(), "BOE 0x095F".into()),
+            ("DP-1".into(), "DELL U2723QE".into()),
+        ]);
+        assert_eq!(key, "DP-1@DELLU2723QE+eDP-1@BOE0x095F");
+        assert_eq!(
+            output_profile_key_connectors(&["eDP-1".into(), "DP-1".into()]),
+            "DP-1+eDP-1"
+        );
+
+        let mut cfg = VexelConfig::default();
+        let mut docked = HashMap::new();
+        docked.insert(
+            "DP-1".into(),
+            OutputConfig {
+                scale: Some(1.5),
+                x: Some(0),
+                y: Some(0),
+                transform: OutputTransform::Normal,
+                primary: true,
+                mode: Some("3840x2160@60".into()),
+            },
+        );
+        docked.insert(
+            "eDP-1".into(),
+            OutputConfig {
+                scale: Some(1.25),
+                x: Some(2560),
+                y: Some(360),
+                transform: OutputTransform::Normal,
+                primary: false,
+                mode: None,
+            },
+        );
+        cfg.output_profiles.insert(key.clone(), docked.clone());
+
+        let kdl = cfg.to_kdl_string();
+        assert!(kdl.contains(&format!("output-profile \"{key}\"")));
+        let parsed = VexelConfig::from_kdl_str(&kdl).expect("roundtrip output-profile");
+        assert_eq!(parsed.output_profiles.get(&key), Some(&docked));
     }
 }

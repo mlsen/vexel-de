@@ -139,6 +139,18 @@ in
       description = "Enable periodic lightweight background update checks (systemd user timer calling vexel-store --check-updates --notify).";
     };
 
+    enableOcr = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Install tesseract for local text extraction (OCR) inside vexel-shot.";
+    };
+
+    enableScreenRecording = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Install wf-recorder for hardware-accelerated Wayland region screen recording inside vexel-shot.";
+    };
+
     enableThemeSyncTools = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -210,6 +222,10 @@ in
       pkgs.brightnessctl
     ] ++ lib.optionals cfg.enableAutoMount [
       pkgs.udiskie
+    ] ++ lib.optionals cfg.enableOcr [
+      pkgs.tesseract
+    ] ++ lib.optionals cfg.enableScreenRecording [
+      pkgs.wf-recorder
     ] ++ lib.optionals cfg.enableThemeSyncTools [
       pkgs.glib
       pkgs.dconf

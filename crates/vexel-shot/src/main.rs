@@ -38,10 +38,11 @@ use wayland_client::{
 };
 
 use crate::capture::{
-    copy_png_to_clipboard, default_screenshot_path_in, encode_cropped_png,
-    focused_window_selection, open_in_viewer, query_wm_outputs, query_wm_theme, query_wm_windows,
-    render_annotations, request_wm_capture, save_png_file, spawn_via_wm, Annotation, CapturedFrame,
-    ToolKind,
+    copy_png_to_clipboard, copy_text_to_clipboard, default_screenshot_path_in, encode_cropped_png,
+    focused_window_selection, is_recording_active, open_in_viewer, query_wm_outputs,
+    query_wm_theme, query_wm_windows, render_annotations, request_wm_capture,
+    run_ffmpeg_record_worker, run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording,
+    stop_active_recording, Annotation, CapturedFrame, ToolKind,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -73,6 +74,8 @@ enum ShotHit {
     DelayedRecapture,
     Copy,
     Save,
+    Ocr,
+    Record,
     OpenViewer,
     Cancel,
 }
@@ -270,6 +273,56 @@ impl ShotApp {
         if open_viewer {
             if let Some(p) = saved_path {
                 open_in_viewer(&p);
+            }
+        }
+        self.exit = true;
+    }
+
+    fn finish_ocr(&mut self) {
+        let (x, y, w, h) = self.normalized_selection();
+        let Ok(png) = encode_cropped_png(&self.frame, x, y, w, h, &[]) else {
+            error!("failed to encode PNG for OCR");
+            self.exit = true;
+            return;
+        };
+        match run_ocr_on_png(&png) {
+            Ok(txt) if !txt.is_empty() => {
+                let _ = copy_text_to_clipboard(&txt);
+                let preview: String = txt.lines().next().unwrap_or(&txt).chars().take(80).collect();
+                vexel_ui::send_desktop_notification(
+                    "VEXEL Shot OCR",
+                    &vexel_i18n::t("shot.ocr_copied"),
+                    &preview,
+                );
+            }
+            Ok(_) => {
+                vexel_ui::send_desktop_notification(
+                    "VEXEL Shot OCR",
+                    &vexel_i18n::t("shot.ocr_empty"),
+                    &format!("{w} × {h} px"),
+                );
+            }
+            Err(err) => {
+                vexel_ui::send_desktop_notification("VEXEL Shot OCR", &err, "");
+            }
+        }
+        self.exit = true;
+    }
+
+    fn start_recording_selection(&mut self) {
+        let (x, y, w, h) = self.normalized_selection();
+        match start_region_recording(x, y, w, h, self.app_cfg.save_dir.as_deref()) {
+            Ok(path) => {
+                info!(path = %path.display(), x, y, w, h, "started region screen recording");
+                vexel_ui::send_desktop_notification(
+                    "VEXEL Shot",
+                    &vexel_i18n::t("shot.rec_started"),
+                    &path.display().to_string(),
+                );
+            }
+            Err(err) => {
+                error!(error = %err, "failed to start screen recording");
+                vexel_ui::send_desktop_notification("VEXEL Shot", &err, "");
             }
         }
         self.exit = true;
@@ -555,7 +608,7 @@ impl ShotApp {
 
         // 4. Floating Snipping Toolbar (adaptive: flips to bottom-center if selection overlaps top!)
         let tb_h = 40.0 * s;
-        let tb_w = (920.0 * s).min(w - 24.0 * s);
+        let tb_w = (1060.0 * s).min(w - 24.0 * s);
         let tb_x = (w - tb_w) * 0.5;
         let top_overlapped = self
             .selection
@@ -661,6 +714,8 @@ impl ShotApp {
         let actions = [
             (ShotHit::Cancel, "Esc".to_string(), 38.0 * s, Color::rgba(0, 0, 0, 60), c_text),
             (ShotHit::OpenViewer, "View".to_string(), 46.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (ShotHit::Record, vexel_i18n::t("shot.btn_record"), 48.0 * s, Color::rgba(220, 60, 72, 210), Color::rgba(255, 255, 255, 255)),
+            (ShotHit::Ocr, vexel_i18n::t("shot.btn_ocr"), 44.0 * s, Color::rgba(0, 0, 0, 60), c_text),
             (ShotHit::Save, vexel_i18n::t("shot.btn_save"), 70.0 * s, c_ok.with_alpha(215), Color::rgba(12, 16, 22, 255)),
             (ShotHit::Copy, vexel_i18n::t("shot.btn_copy"), 66.0 * s, c_accent, c_accent_txt),
             (ShotHit::DelayedRecapture, format!("{}s", self.app_cfg.delay_secs), 34.0 * s, Color::rgba(0, 0, 0, 60), c_text),
@@ -932,6 +987,8 @@ impl KeyboardHandler for ShotApp {
                 self.dirty = true;
             }
             Keysym::o | Keysym::O => self.finish_capture(false, true, true),
+            Keysym::t | Keysym::T => self.finish_ocr(),
+            Keysym::m | Keysym::M => self.start_recording_selection(),
             _ => {}
         }
     }
@@ -1088,6 +1145,8 @@ impl PointerHandler for ShotApp {
                             }
                             ShotHit::Copy => self.finish_capture(true, false, false),
                             ShotHit::Save => self.finish_capture(false, true, false),
+                            ShotHit::Ocr => self.finish_ocr(),
+                            ShotHit::Record => self.start_recording_selection(),
                             ShotHit::OpenViewer => self.finish_capture(false, true, true),
                             ShotHit::Cancel => self.exit = true,
                         }
@@ -1188,6 +1247,33 @@ fn main() {
     vexel_i18n::init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--record-worker") && args.len() >= 6 {
+        let rx = args[1].parse::<u32>().unwrap_or(0);
+        let ry = args[2].parse::<u32>().unwrap_or(0);
+        let rw = args[3].parse::<u32>().unwrap_or(640);
+        let rh = args[4].parse::<u32>().unwrap_or(480);
+        let out = std::path::PathBuf::from(&args[5]);
+        if let Err(err) = run_ffmpeg_record_worker(rx, ry, rw, rh, &out) {
+            error!(error = %err, "record worker failed");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let stop_only = args.iter().any(|a| a == "--stop");
+    if stop_only || is_recording_active().is_some() {
+        if let Some(path) = stop_active_recording() {
+            info!(path = %path, "stopped active screen recording");
+            vexel_ui::send_desktop_notification(
+                "VEXEL Shot",
+                &vexel_i18n::tf("shot.rec_stopped", &[("path", &path)]),
+                "",
+            );
+            return;
+        }
+        if stop_only {
+            return;
+        }
+    }
     let full_only = args.iter().any(|a| a == "--full");
     let mut delay_secs: u64 = 0;
     let mut i = 0;
