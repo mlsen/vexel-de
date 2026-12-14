@@ -10,9 +10,12 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    # Splits the build into a dependency-only derivation (~400 crates, reused as long as
+    # Cargo.lock is unchanged) and the VEXEL crates themselves.
+    crane.url = "github:ipetkov/crane";
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, crane }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
@@ -223,42 +226,44 @@ HELP
             zstd
             unzip
           ];
-        in
-        pkgs.rustPlatform.buildRustPackage {
-          pname = "vexel-de";
-          version = "0.1.0";
-          # Only what the build needs: edits to README/ARCHITECTURE/mockups/nix modules no
-          # longer change the source hash and trigger a full workspace rebuild.
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              ./Cargo.toml
-              ./Cargo.lock
-              ./crates
-              ./themes
-              ./locales
-              ./config
+          craneLib = crane.mkLib pkgs;
+          commonArgs = {
+            pname = "vexel-de";
+            version = "0.1.0";
+            # Only what the build needs: edits to README/ARCHITECTURE/mockups/nix modules no
+            # longer change the source hash and trigger a full workspace rebuild.
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./crates
+                ./themes
+                ./locales
+                ./config
+              ];
+            };
+
+            FONTCONFIG_FILE = "${fontsConf}";
+            XDG_CACHE_HOME = "/tmp/vexel-build-cache";
+
+            nativeBuildInputs = with pkgs; [
+              pkg-config
+              clang
+              wayland-scanner
+              makeWrapper
+              addDriverRunpath
             ];
+
+            buildInputs = runtimeLibs ++ (with pkgs; [
+              wayland-protocols
+            ]);
           };
-
-          cargoLock = {
-            lockFile = ./Cargo.lock;
-          };
-
-          FONTCONFIG_FILE = "${fontsConf}";
-          XDG_CACHE_HOME = "/tmp/vexel-build-cache";
-
-          nativeBuildInputs = with pkgs; [
-            pkg-config
-            clang
-            wayland-scanner
-            makeWrapper
-            addDriverRunpath
-          ];
-
-          buildInputs = runtimeLibs ++ (with pkgs; [
-            wayland-protocols
-          ]);
+          # Compiled once per Cargo.lock; VEXEL-only changes reuse it (locally and via Cachix).
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        in
+        craneLib.buildPackage (commonArgs // {
+          inherit cargoArtifacts;
 
           preCheck = ''
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}"
@@ -421,7 +426,7 @@ HELP
             platforms = platforms.linux;
             mainProgram = "vexel-wm";
           };
-        };
+        });
     in
     {
       overlays = {
@@ -443,6 +448,11 @@ HELP
         base // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           iso = self.nixosConfigurations.vexel-iso.config.system.build.isoImage;
         });
+
+      # `nix flake check`: builds the workspace (crane runs `cargo test` in its check phase).
+      checks = forAllSystems (pkgs: {
+        vexel-de = self.packages.${pkgs.stdenv.hostPlatform.system}.vexel-de;
+      });
 
       devShells = forAllSystems (pkgs:
         let
