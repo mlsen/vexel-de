@@ -11,4 +11,6 @@ serde_json.workspace = true
 vexel-protocol.workspace = true
 png = "0.17"
 libc = "0.2"
+# Only to size the global pool cosmic-text uses for font pre-loading (see text.rs).
+rayon = "1"
 resvg = { version = "0.45", default-features = false }

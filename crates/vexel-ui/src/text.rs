@@ -486,6 +486,15 @@ fn build_font_system() -> FontSystem {
         db.push_face_info(info);
     }
 
+    // cosmic-text pre-loads fonts on rayon's *global* pool, which otherwise spawns one
+    // never-exiting worker per CPU core in every VEXEL process (16 idle threads on a 16-core
+    // machine). The few faces left to pre-load don't need that; ignore the error if the pool
+    // was already initialized.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .thread_name(|_| "vexel-font-load".into())
+        .build_global();
+
     FontSystem::new_with_locale_and_db(system_locale(), db)
 }
 

@@ -3179,6 +3179,7 @@ dependencies = [
  "cosmic-text",
  "libc",
  "png 0.17.16",
+ "rayon",
  "resvg",
  "serde_json",
  "tiny-skia",
