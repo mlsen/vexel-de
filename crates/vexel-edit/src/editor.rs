@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -52,11 +53,16 @@ impl VimMode {
     }
 }
 
+/// Undo state. Lines are shared (`Arc<str>`) with the previous snapshot wherever they are
+/// unchanged, so a snapshot costs one pointer per line plus only the lines that actually
+/// changed, instead of a deep copy of the whole buffer.
 #[derive(Debug, Clone)]
 struct UndoSnapshot {
-    lines: Vec<String>,
+    lines: Vec<Arc<str>>,
     row: usize,
     col: usize,
+    /// Approximate unique memory of this snapshot (pointer array + newly allocated lines).
+    cost: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -83,8 +89,12 @@ pub struct EditorBuffer {
     pub trim_trailing_whitespace: bool,
     pub git_marks: HashMap<usize, GitLineMark>,
 
-    undo_stack: Vec<UndoSnapshot>,
+    undo_stack: VecDeque<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
+    /// Sum of `cost` over `undo_stack`.
+    undo_bytes: usize,
+    /// Lines of the most recent snapshot, used to share unchanged lines with the next one.
+    shared_lines: Vec<Arc<str>>,
     saved_undo_depth: Option<usize>,
     last_cua_undo: Option<(std::time::Instant, usize)>,
 }
@@ -111,8 +121,10 @@ impl EditorBuffer {
             show_numbers: true,
             trim_trailing_whitespace: false,
             git_marks: HashMap::new(),
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
+            undo_bytes: 0,
+            shared_lines: Vec::new(),
             saved_undo_depth: Some(0),
             last_cua_undo: None,
         }
@@ -268,25 +280,68 @@ impl EditorBuffer {
                 self.saved_undo_depth = None;
             }
         }
-        self.undo_stack.push(UndoSnapshot {
-            lines: self.lines.clone(),
-            row: self.row,
-            col: self.col,
-        });
-        const MAX_UNDO_BYTES: usize = 32 * 1024 * 1024;
-        let snapshot_bytes = |s: &UndoSnapshot| -> usize {
-            s.lines.iter().map(|l| l.len() + 24).sum::<usize>() + 48
-        };
-        let mut total_bytes: usize = self.undo_stack.iter().map(snapshot_bytes).sum();
-        while self.undo_stack.len() > 200
-            || (self.undo_stack.len() > 8 && total_bytes > MAX_UNDO_BYTES)
-        {
-            let removed = self.undo_stack.remove(0);
-            total_bytes = total_bytes.saturating_sub(snapshot_bytes(&removed));
-            self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(1));
-        }
+        let snap = self.make_snapshot();
+        self.push_undo_snapshot(snap);
         self.redo_stack.clear();
         self.last_cua_undo = None;
+    }
+
+    fn push_undo_snapshot(&mut self, snap: UndoSnapshot) {
+        const MAX_UNDO_BYTES: usize = 32 * 1024 * 1024;
+        self.undo_bytes += snap.cost;
+        self.undo_stack.push_back(snap);
+        while self.undo_stack.len() > 200
+            || (self.undo_stack.len() > 8 && self.undo_bytes > MAX_UNDO_BYTES)
+        {
+            let Some(removed) = self.undo_stack.pop_front() else {
+                break;
+            };
+            self.undo_bytes = self.undo_bytes.saturating_sub(removed.cost);
+            self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(1));
+        }
+    }
+
+    fn pop_undo_snapshot(&mut self) -> Option<UndoSnapshot> {
+        let snap = self.undo_stack.pop_back()?;
+        self.undo_bytes = self.undo_bytes.saturating_sub(snap.cost);
+        Some(snap)
+    }
+
+    /// Snapshot of the current buffer that shares every line equal to the previous snapshot's
+    /// common prefix/suffix (typical edits touch a handful of lines).
+    fn make_snapshot(&mut self) -> UndoSnapshot {
+        let prev = &self.shared_lines;
+        let (n, m) = (self.lines.len(), prev.len());
+        let mut pre = 0;
+        while pre < n && pre < m && *prev[pre] == *self.lines[pre] {
+            pre += 1;
+        }
+        let mut suf = 0;
+        while suf < n - pre && suf < m - pre && *prev[m - 1 - suf] == *self.lines[n - 1 - suf] {
+            suf += 1;
+        }
+        let mut lines: Vec<Arc<str>> = Vec::with_capacity(n);
+        lines.extend_from_slice(&prev[..pre]);
+        let mut new_bytes = 0usize;
+        for l in &self.lines[pre..n - suf] {
+            new_bytes += l.len() + 16;
+            lines.push(Arc::from(l.as_str()));
+        }
+        lines.extend_from_slice(&prev[m - suf..]);
+        self.shared_lines = lines.clone();
+        UndoSnapshot {
+            cost: n * std::mem::size_of::<Arc<str>>() + new_bytes + 64,
+            lines,
+            row: self.row,
+            col: self.col,
+        }
+    }
+
+    fn restore_snapshot(&mut self, snap: UndoSnapshot) {
+        self.lines = snap.lines.iter().map(|l| l.to_string()).collect();
+        self.row = snap.row;
+        self.col = snap.col;
+        self.shared_lines = snap.lines;
     }
 
     /// Coalesced undo snapshot for CUA character-by-character typing: groups rapid typing on
@@ -305,17 +360,12 @@ impl EditorBuffer {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.pop_undo_snapshot() else {
             return false;
         };
-        self.redo_stack.push(UndoSnapshot {
-            lines: self.lines.clone(),
-            row: self.row,
-            col: self.col,
-        });
-        self.lines = prev.lines;
-        self.row = prev.row;
-        self.col = prev.col;
+        let cur = self.make_snapshot();
+        self.redo_stack.push(cur);
+        self.restore_snapshot(prev);
         self.visual_anchor = None;
         self.modified = self.saved_undo_depth != Some(self.undo_stack.len());
         self.clamp_cursor();
@@ -326,14 +376,9 @@ impl EditorBuffer {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(UndoSnapshot {
-            lines: self.lines.clone(),
-            row: self.row,
-            col: self.col,
-        });
-        self.lines = next.lines;
-        self.row = next.row;
-        self.col = next.col;
+        let cur = self.make_snapshot();
+        self.push_undo_snapshot(cur);
+        self.restore_snapshot(next);
         self.visual_anchor = None;
         self.modified = self.saved_undo_depth != Some(self.undo_stack.len());
         self.clamp_cursor();
@@ -398,24 +443,27 @@ impl EditorBuffer {
         (c0, c1)
     }
 
+    /// `(current, total)` search matches. Called on every frame while searching, so it scans
+    /// the raw bytes case-insensitively instead of allocating a lowercase copy of every line.
     pub fn search_match_stats(&self) -> (usize, usize) {
         let q = self.search_query.to_ascii_lowercase();
+        let q = q.as_bytes();
         if q.is_empty() {
             return (0, 0);
         }
         let mut total = 0usize;
         let mut current = 0usize;
         for (r, line) in self.lines.iter().enumerate() {
-            let lower = line.to_ascii_lowercase();
+            let bytes = line.as_bytes();
             let mut offset = 0usize;
-            while let Some(pos) = lower[offset..].find(&q) {
+            while let Some(abs_b) = find_ascii_ci(bytes, q, offset) {
                 total += 1;
-                let abs_b = offset + pos;
-                let char_col = lower[..abs_b].chars().count();
-                if r < self.row || (r == self.row && char_col <= self.col) {
+                if r < self.row
+                    || (r == self.row && line[..abs_b].chars().count() <= self.col)
+                {
                     current = total;
                 }
-                offset = abs_b + q.len().max(1);
+                offset = abs_b + q.len();
             }
         }
         (current, total)
@@ -1113,10 +1161,70 @@ pub fn read_wayland_clipboard() -> Option<String> {
     vexel_ui::read_clipboard_text()
 }
 
+/// Byte offset of the first ASCII-case-insensitive match of `needle_lower` (already lowercase)
+/// in `hay` at or after `from`. Matches start on char boundaries because the needle's first
+/// byte is never a UTF-8 continuation byte.
+fn find_ascii_ci(hay: &[u8], needle_lower: &[u8], from: usize) -> Option<usize> {
+    if needle_lower.is_empty() || hay.len() < needle_lower.len() || from > hay.len() - needle_lower.len() {
+        return None;
+    }
+    (from..=hay.len() - needle_lower.len()).find(|&i| {
+        hay[i..i + needle_lower.len()]
+            .iter()
+            .zip(needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::syntax::tokenize_line;
+
+    #[test]
+    fn search_stats_case_insensitive_without_allocation() {
+        let mut buf = EditorBuffer::new_empty();
+        buf.lines = vec!["Foo foo FOO".into(), "äfoo".into(), "bar".into()];
+        buf.search_query = "foo".into();
+        buf.row = 1;
+        buf.col = 1;
+        assert_eq!(buf.search_match_stats(), (4, 4));
+        buf.row = 0;
+        buf.col = 4;
+        assert_eq!(buf.search_match_stats(), (2, 4));
+        assert_eq!(find_ascii_ci(b"abc", b"abcd", 0), None);
+    }
+
+    #[test]
+    fn undo_snapshots_share_unchanged_lines() {
+        let mut buf = EditorBuffer::new_empty();
+        buf.lines = (0..10_000).map(|i| format!("line {i} with some text")).collect();
+        let original = buf.lines.clone();
+
+        buf.push_undo();
+        buf.lines[5_000].push_str(" edited");
+        buf.push_undo();
+        buf.lines.insert(10, "inserted".into());
+        let final_lines = buf.lines.clone();
+
+        // Second snapshot only allocated the one changed line; everything else is shared.
+        let (a, b) = (&buf.undo_stack[0], &buf.undo_stack[1]);
+        assert!(Arc::ptr_eq(&a.lines[0], &b.lines[0]));
+        assert!(Arc::ptr_eq(&a.lines[9_999], &b.lines[9_999]));
+        assert!(!Arc::ptr_eq(&a.lines[5_000], &b.lines[5_000]));
+        assert!(b.cost < 10_000 * 24, "cost {} should be ~pointer array only", b.cost);
+
+        assert!(buf.undo());
+        assert_eq!(buf.lines[5_000], "line 5000 with some text edited");
+        assert_eq!(buf.lines.len(), 10_000);
+        assert!(buf.undo());
+        assert_eq!(buf.lines, original);
+        assert!(!buf.undo());
+        assert!(buf.redo());
+        assert!(buf.redo());
+        assert_eq!(buf.lines, final_lines);
+        assert!(!buf.redo());
+    }
 
     #[test]
     fn vim_editing_motions_undo_and_syntax() {
