@@ -181,7 +181,9 @@ struct I18nState {
     configured: String,
     active_code: String,
     raw_locale_tag: String,
-    active: Catalog,
+    /// `None` when the active locale *is* English: lookups then use `fallback` directly instead
+    /// of a second parsed copy of en.toml (~1000 strings) per process.
+    active_override: Option<Catalog>,
     fallback: Catalog,
 }
 
@@ -196,6 +198,11 @@ impl I18nState {
         let mut active = None;
         let mut active_code = "en".to_string();
         for cand in &candidates {
+            if cand == "en" {
+                // English is the fallback catalog itself: don't parse/store it twice.
+                active_code = fallback.meta.code.clone();
+                break;
+            }
             if let Some(cat) = load_catalog(cand) {
                 active_code = cat.meta.code.clone();
                 active = Some(cat);
@@ -203,20 +210,23 @@ impl I18nState {
             }
         }
 
-        let active = active.unwrap_or_else(|| fallback.clone());
         Self {
             configured,
             active_code,
             raw_locale_tag: raw_tag,
-            active,
+            active_override: active,
             fallback,
         }
     }
 
+    fn active(&self) -> &Catalog {
+        self.active_override.as_ref().unwrap_or(&self.fallback)
+    }
+
     fn lookup(&self, key: &str) -> Option<&str> {
-        self.active
-            .strings
-            .get(key)
+        self.active_override
+            .as_ref()
+            .and_then(|a| a.strings.get(key))
             .or_else(|| self.fallback.strings.get(key))
             .map(String::as_str)
     }
@@ -292,18 +302,21 @@ impl I18nState {
         let mut active = None;
         let mut active_code = "en".to_string();
         for cand in &candidates {
+            if cand == "en" {
+                active_code = fallback.meta.code.clone();
+                break;
+            }
             if let Some(cat) = load_catalog(cand) {
                 active_code = cat.meta.code.clone();
                 active = Some(cat);
                 break;
             }
         }
-        let active = active.unwrap_or_else(|| fallback.clone());
         Self {
             configured,
             active_code,
             raw_locale_tag: raw_tag,
-            active,
+            active_override: active,
             fallback,
         }
     }
@@ -329,7 +342,7 @@ pub fn configured_locale() -> String {
 pub fn current_meta() -> LocaleMeta {
     state_lock()
         .read()
-        .map(|s| s.active.meta.clone())
+        .map(|s| s.active().meta.clone())
         .unwrap_or_default()
 }
 
@@ -494,7 +507,7 @@ pub fn month_name(month: u32) -> String {
     state_lock()
         .read()
         .ok()
-        .and_then(|s| s.active.meta.months.get(month.saturating_sub(1) as usize).cloned())
+        .and_then(|s| s.active().meta.months.get(month.saturating_sub(1) as usize).cloned())
         .unwrap_or_else(|| format!("{month:02}"))
 }
 
@@ -504,7 +517,7 @@ pub fn month_short(month: u32) -> String {
         .read()
         .ok()
         .and_then(|s| {
-            s.active
+            s.active()
                 .meta
                 .months_short
                 .get(month.saturating_sub(1) as usize)
@@ -518,7 +531,7 @@ pub fn weekday_name(weekday_mon0: u32) -> String {
     state_lock()
         .read()
         .ok()
-        .and_then(|s| s.active.meta.weekdays.get((weekday_mon0 % 7) as usize).cloned())
+        .and_then(|s| s.active().meta.weekdays.get((weekday_mon0 % 7) as usize).cloned())
         .unwrap_or_default()
 }
 
@@ -528,7 +541,7 @@ pub fn weekday_short(weekday_mon0: u32) -> String {
         .read()
         .ok()
         .and_then(|s| {
-            s.active
+            s.active()
                 .meta
                 .weekdays_short
                 .get((weekday_mon0 % 7) as usize)
@@ -541,7 +554,7 @@ pub fn weekday_short(weekday_mon0: u32) -> String {
 pub fn weekdays_short() -> [String; 7] {
     state_lock()
         .read()
-        .map(|s| s.active.meta.weekdays_short.clone())
+        .map(|s| s.active().meta.weekdays_short.clone())
         .unwrap_or_else(|_| LocaleMeta::default().weekdays_short)
 }
 
@@ -549,14 +562,14 @@ pub fn weekdays_short() -> [String; 7] {
 pub fn first_day_of_week() -> u8 {
     state_lock()
         .read()
-        .map(|s| s.active.meta.first_day_of_week)
+        .map(|s| s.active().meta.first_day_of_week)
         .unwrap_or(0)
 }
 
 /// Formats a numeric date using the active locale's `date_format` (e.g. `12.12.2026` or `2026-12-12`).
 pub fn format_date(year: i32, month: u32, day: u32) -> String {
     if let Ok(s) = state_lock().read() {
-        let meta = &s.active.meta;
+        let meta = &s.active().meta;
         return apply_date_template(&meta.date_format, meta, year, month, day, None);
     }
     let meta = LocaleMeta::default();
@@ -566,7 +579,7 @@ pub fn format_date(year: i32, month: u32, day: u32) -> String {
 /// Formats a short date using `short_date_format`.
 pub fn format_short_date(year: i32, month: u32, day: u32) -> String {
     if let Ok(s) = state_lock().read() {
-        let meta = &s.active.meta;
+        let meta = &s.active().meta;
         return apply_date_template(&meta.short_date_format, meta, year, month, day, None);
     }
     let meta = LocaleMeta::default();
@@ -577,7 +590,7 @@ pub fn format_short_date(year: i32, month: u32, day: u32) -> String {
 /// `weekday_mon0`: `0` = Monday .. `6` = Sunday.
 pub fn format_long_date(year: i32, month: u32, day: u32, weekday_mon0: u32) -> String {
     if let Ok(s) = state_lock().read() {
-        let meta = &s.active.meta;
+        let meta = &s.active().meta;
         return apply_date_template(&meta.long_date_format, meta, year, month, day, Some(weekday_mon0));
     }
     let meta = LocaleMeta::default();
@@ -602,7 +615,7 @@ fn format_time_with(time_24h: bool, hour: u32, minute: u32) -> String {
 pub fn format_time(hour: u32, minute: u32) -> String {
     let time_24h = state_lock()
         .read()
-        .map(|s| s.active.meta.time_24h)
+        .map(|s| s.active().meta.time_24h)
         .unwrap_or(true);
     format_time_with(time_24h, hour, minute)
 }
@@ -610,7 +623,7 @@ pub fn format_time(hour: u32, minute: u32) -> String {
 /// Formats date + time together (e.g. for file modification timestamps).
 pub fn format_datetime(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> String {
     if let Ok(s) = state_lock().read() {
-        let meta = &s.active.meta;
+        let meta = &s.active().meta;
         let d = apply_date_template(&meta.date_format, meta, year, month, day, None);
         let t = format_time_with(meta.time_24h, hour, minute);
         return format!("{d} {t}");
@@ -622,7 +635,7 @@ pub fn format_datetime(year: i32, month: u32, day: u32, hour: u32, minute: u32) 
 pub fn format_decimal(value: f64, decimals: usize) -> String {
     let s = format!("{value:.decimals$}");
     if let Ok(guard) = state_lock().read() {
-        let sep = guard.active.meta.decimal_sep.as_str();
+        let sep = guard.active().meta.decimal_sep.as_str();
         if sep == "." {
             return s;
         }
