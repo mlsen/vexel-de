@@ -306,35 +306,6 @@ fn find_surface_for_toplevel(state: &VexelState, toplevel: &XdgToplevel) -> Opti
 }
 
 impl VexelState {
-    /// Returns true if the focused fullscreen window on `output_name` requested async tearing.
-    pub fn output_wants_tearing(&self, output_name: &str) -> bool {
-        if self.tearing_surfaces.is_empty() {
-            return false;
-        }
-        let Some(out) = self.output_by_name(output_name) else {
-            return false;
-        };
-        let Some(out_geo) = self.space.output_geometry(&out) else {
-            return false;
-        };
-        self.space.elements().rev().any(|win| {
-            if !self.window_is_visible(win) || !self.window_is_fullscreen(win) {
-                return false;
-            }
-            let Some(toplevel) = win.toplevel() else {
-                return false;
-            };
-            let key = Self::surface_key(toplevel.wl_surface());
-            if !self.tearing_surfaces.contains(&key) {
-                return false;
-            }
-            self.space
-                .element_location(win)
-                .map(|loc| out_geo.overlaps(smithay::utils::Rectangle::new(loc, win.geometry().size)))
-                .unwrap_or(false)
-        })
-    }
-
     /// Move any window currently attached to an active `xdg-toplevel-drag-v1` to follow `pointer`.
     pub fn position_dragged_toplevel(&mut self, pointer: Point<f64, Logical>) {
         let Some(drag) = self.active_toplevel_drag.as_ref() else {

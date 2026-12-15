@@ -273,6 +273,8 @@ pub struct VexelState {
     pub idle_notifier_state: IdleNotifierState<VexelState>,
     pub foreign_toplevel_list: ForeignToplevelListState,
     pub im_popups: Vec<ImPopupSurface>,
+    /// Surfaces whose `wp_tearing_control_v1` hint is `async`. Only recorded: smithay 0.7's
+    /// DrmCompositor has no async page flips, so every frame is still presented with vsync.
     pub tearing_surfaces: HashSet<WindowKey>,
     pub tearing_control_bound: HashSet<WindowKey>,
     pub active_toplevel_drag: Option<ActiveToplevelDrag>,
@@ -3285,8 +3287,6 @@ mod tests {
         let (_event_loop, _display, mut state) = make_test_state();
         // Idle notify + activity touch must work without panicking
         state.touch_activity();
-        // Tearing query on an output with no fullscreen tearing window returns false
-        assert!(!state.output_wants_tearing("TEST-1"));
         // Toplevel drag finish with no active drag is a safe no-op
         state.finish_toplevel_drag();
         assert!(state.active_toplevel_drag.is_none());

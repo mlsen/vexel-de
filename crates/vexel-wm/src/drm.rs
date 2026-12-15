@@ -1002,9 +1002,7 @@ pub fn run_drm_backend(
         state.vrr_dirty = false;
         let mut any_vrr = false;
         for s in &mut surfaces {
-            let wants_tearing = state.output_wants_tearing(&s.output.name());
-            let want_vrr =
-                !wants_tearing && s.vrr_capable && state.desired_vrr_for_output(&s.output.name());
+            let want_vrr = s.vrr_capable && state.desired_vrr_for_output(&s.output.name());
             any_vrr |= want_vrr;
             if s.vrr_capable && (vrr_forced || want_vrr != s.last_vrr_active) {
                 s.last_vrr_active = want_vrr;
