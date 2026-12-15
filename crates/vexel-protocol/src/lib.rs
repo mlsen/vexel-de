@@ -8,7 +8,8 @@ pub mod theme;
 pub mod theme_sync;
 
 pub use apps::{
-    app_config_dir, app_config_display_path, app_config_path, file_mtime, ClipAppConfig,
+    app_config_dir, app_config_display_path, app_config_path, file_mtime, mark_welcome_done,
+    welcome_done_marker_path, ClipAppConfig,
     EditAppConfig, FilesAppConfig, PaneFocusKeys, PaneResizeKeys, ShotAppConfig, TermAppConfig,
     TermProfile, ViewAppConfig,
 };

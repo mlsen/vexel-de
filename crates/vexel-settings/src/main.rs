@@ -1518,11 +1518,17 @@ impl SettingsApp {
                 ipc_spawn("vexel-term -e sudo vexel-tpm2-enroll --with-recovery-key");
             }
             SettingsHit::DismissWelcome => {
-                if let Some(dir) = self.config_path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                    let _ = std::fs::write(dir.join(".welcome-done"), "1\n");
+                if let Err(err) = vexel_protocol::mark_welcome_done() {
+                    warn!(%err, "failed to write welcome marker");
                 }
-                self.exit = true;
+                // Persist the theme picked on the welcome page; stay open if saving failed so
+                // the error in the status line is visible.
+                if self.unsaved {
+                    self.save_and_apply();
+                }
+                if !self.unsaved {
+                    self.exit = true;
+                }
             }
             SettingsHit::LaunchStore => {
                 ipc_spawn("vexel-store");

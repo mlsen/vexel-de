@@ -277,17 +277,14 @@ impl VexelState {
         let is_live_iso = std::path::Path::new("/etc/vexel-os/offline-inputs").exists()
             || std::path::Path::new("/iso").exists();
         if !self.is_greeter_mode() && self.apply_host_theme_sync && !is_live_iso {
-            if let Some(cfg_dir) = self
-                .config_path
-                .as_ref()
-                .and_then(|p| p.parent())
-                .map(PathBuf::from)
-            {
-                let done_marker = cfg_dir.join(".welcome-done");
-                if !done_marker.exists() {
-                    let _ = fs::create_dir_all(&cfg_dir);
-                    let _ = fs::write(&done_marker, "shown\n");
-                    self.spawn_command("vexel-settings --welcome");
+            if let Some(marker) = vexel_protocol::welcome_done_marker_path() {
+                if !marker.exists() {
+                    // Record "shown" before launching so the guide appears only once even if
+                    // the user closes it without pressing Dismiss.
+                    match vexel_protocol::mark_welcome_done() {
+                        Ok(()) => self.spawn_command("vexel-settings --welcome"),
+                        Err(err) => warn!(%err, "cannot write welcome marker; skipping welcome guide"),
+                    }
                 }
             }
         }

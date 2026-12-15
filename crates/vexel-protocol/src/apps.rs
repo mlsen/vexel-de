@@ -19,6 +19,31 @@ pub fn app_config_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config/vexel/apps"))
 }
 
+/// Marker file recording that the first-login Welcome Guide was shown
+/// (`$XDG_STATE_HOME/vexel/welcome-done`, default `~/.local/state/vexel/welcome-done`).
+/// Shared by `vexel-wm` (which launches the guide once) and `vexel-settings` (Dismiss).
+pub fn welcome_done_marker_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("vexel/welcome-done"));
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".local/state/vexel/welcome-done"))
+}
+
+/// Create the Welcome Guide marker (and its parent directory).
+pub fn mark_welcome_done() -> std::io::Result<()> {
+    let path = welcome_done_marker_path().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "HOME / XDG_STATE_HOME not set")
+    })?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, "1\n")
+}
+
 /// Returns the KDL config path for a specific VEXEL app (`~/.config/vexel/apps/<app>.kdl`).
 pub fn app_config_path(app: &str) -> Option<PathBuf> {
     Some(app_config_dir()?.join(format!("{app}.kdl")))
