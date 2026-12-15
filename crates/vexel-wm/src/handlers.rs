@@ -10,7 +10,7 @@ use smithay::{
     delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
         find_popup_root_surface, layer_map_for_output, LayerSurface as DesktopLayerSurface,
-        PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
+        PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
     },
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
@@ -1165,12 +1165,19 @@ impl ForeignToplevelListHandler for VexelState {
 
 impl InputMethodHandler for VexelState {
     fn new_popup(&mut self, surface: ImPopupSurface) {
-        self.im_popups.push(surface);
+        // Tracked in the PopupManager so the candidate window is rendered with its parent
+        // toplevel (smithay's Window::render_elements draws tracked popups, positioned at the
+        // text-input cursor rectangle).
+        if let Err(err) = self.popups.track_popup(PopupKind::from(surface)) {
+            warn!(?err, "failed to track input-method popup");
+        }
         self.mark_dirty();
     }
 
     fn dismiss_popup(&mut self, surface: ImPopupSurface) {
-        self.im_popups.retain(|p| p != &surface);
+        if let Some(parent) = surface.get_parent().map(|p| p.surface.clone()) {
+            let _ = PopupManager::dismiss_popup(&parent, &PopupKind::from(surface));
+        }
         self.mark_dirty();
     }
 

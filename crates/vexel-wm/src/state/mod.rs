@@ -51,7 +51,7 @@ use smithay::{
         fractional_scale::{with_fractional_scale, FractionalScaleManagerState},
         idle_inhibit::IdleInhibitManagerState,
         idle_notify::IdleNotifierState,
-        input_method::{InputMethodManagerState, PopupSurface as ImPopupSurface},
+        input_method::InputMethodManagerState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
         presentation::PresentationState,
@@ -272,7 +272,6 @@ pub struct VexelState {
     pub drm_syncobj_state: Option<DrmSyncobjState>,
     pub idle_notifier_state: IdleNotifierState<VexelState>,
     pub foreign_toplevel_list: ForeignToplevelListState,
-    pub im_popups: Vec<ImPopupSurface>,
     /// Surfaces whose `wp_tearing_control_v1` hint is `async`. Only recorded: smithay 0.7's
     /// DrmCompositor has no async page flips, so every frame is still presented with vsync.
     pub tearing_surfaces: HashSet<WindowKey>,
@@ -572,7 +571,6 @@ impl VexelState {
             drm_syncobj_state: None,
             idle_notifier_state,
             foreign_toplevel_list,
-            im_popups: Vec::new(),
             tearing_surfaces: HashSet::new(),
             tearing_control_bound: HashSet::new(),
             active_toplevel_drag: None,
