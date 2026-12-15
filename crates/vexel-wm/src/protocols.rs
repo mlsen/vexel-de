@@ -161,24 +161,25 @@ impl Dispatch<XdgToplevelDragManagerV1, ()> for VexelState {
         match request {
             xdg_toplevel_drag_manager_v1::Request::GetXdgToplevelDrag { id, data_source } => {
                 let ds_id = data_source.id();
-                if state
-                    .active_toplevel_drag
-                    .as_ref()
-                    .is_some_and(|d| d.data_source_id == ds_id && !d.ended)
-                {
+                if state.toplevel_drags.contains_key(&ds_id) {
                     resource.post_error(
                         xdg_toplevel_drag_manager_v1::Error::InvalidSource,
-                        "data_source is already used for an active xdg_toplevel_drag",
+                        "data_source is already used for an xdg_toplevel_drag",
                     );
                     return;
                 }
-                state.active_toplevel_drag = Some(ActiveToplevelDrag {
-                    data_source_id: ds_id.clone(),
-                    surface_key: None,
-                    x_offset: 0,
-                    y_offset: 0,
-                    ended: false,
-                });
+                // Only registered here; it becomes active once a DnD grab actually
+                // starts with this data source (ClientDndGrabHandler::started).
+                state.toplevel_drags.insert(
+                    ds_id.clone(),
+                    ActiveToplevelDrag {
+                        data_source_id: ds_id.clone(),
+                        surface_key: None,
+                        x_offset: 0,
+                        y_offset: 0,
+                        ended: false,
+                    },
+                );
                 data_init.init(
                     id,
                     ToplevelDragData {
@@ -225,14 +226,19 @@ impl Dispatch<XdgToplevelDragV1, ToplevelDragData> for VexelState {
                         }
                         *guard = Some(surface.downgrade());
                     }
+                    if let Some(entry) = state.toplevel_drags.get_mut(&data.data_source_id) {
+                        entry.surface_key = Some(key.clone());
+                        entry.x_offset = x_offset;
+                        entry.y_offset = y_offset;
+                    }
                     if let Some(ref mut drag) = state.active_toplevel_drag {
                         if drag.data_source_id == data.data_source_id {
                             drag.surface_key = Some(key);
                             drag.x_offset = x_offset;
                             drag.y_offset = y_offset;
+                            state.position_dragged_toplevel(state.pointer_location);
                         }
                     }
-                    state.position_dragged_toplevel(state.pointer_location);
                 } else {
                     warn!("xdg_toplevel_drag.attach called for unknown xdg_toplevel");
                 }
@@ -254,13 +260,7 @@ impl Dispatch<XdgToplevelDragV1, ToplevelDragData> for VexelState {
                         }
                     }
                 }
-                if state
-                    .active_toplevel_drag
-                    .as_ref()
-                    .is_some_and(|d| d.data_source_id == data.data_source_id)
-                {
-                    state.active_toplevel_drag = None;
-                }
+                state.forget_toplevel_drag(&data.data_source_id);
             }
             _ => {}
         }
@@ -272,13 +272,7 @@ impl Dispatch<XdgToplevelDragV1, ToplevelDragData> for VexelState {
         _resource: &XdgToplevelDragV1,
         data: &ToplevelDragData,
     ) {
-        if state
-            .active_toplevel_drag
-            .as_ref()
-            .is_some_and(|d| d.data_source_id == data.data_source_id)
-        {
-            state.active_toplevel_drag = None;
-        }
+        state.forget_toplevel_drag(&data.data_source_id);
     }
 }
 
@@ -306,6 +300,39 @@ fn find_surface_for_toplevel(state: &VexelState, toplevel: &XdgToplevel) -> Opti
 }
 
 impl VexelState {
+    /// A DnD grab started: activate the toplevel drag registered for its data source, if any.
+    pub fn start_toplevel_drag(&mut self, source: Option<&WlDataSource>) {
+        let Some(source) = source else {
+            return;
+        };
+        if let Some(entry) = self.toplevel_drags.get(&source.id()) {
+            let mut drag = entry.clone();
+            drag.ended = false;
+            self.active_toplevel_drag = Some(drag);
+            self.position_dragged_toplevel(self.pointer_location);
+        }
+    }
+
+    /// Drop all state of the toplevel drag bound to `data_source_id`.
+    pub fn forget_toplevel_drag(&mut self, data_source_id: &ObjectId) {
+        self.toplevel_drags.remove(data_source_id);
+        if self
+            .active_toplevel_drag
+            .as_ref()
+            .is_some_and(|d| &d.data_source_id == data_source_id)
+        {
+            self.active_toplevel_drag = None;
+        }
+    }
+
+    /// Surface key of the window that is currently being dragged (excluded from hit-testing).
+    pub fn dragged_toplevel_key(&self) -> Option<&WindowKey> {
+        self.active_toplevel_drag
+            .as_ref()
+            .filter(|d| !d.ended)
+            .and_then(|d| d.surface_key.as_ref())
+    }
+
     /// Move any window currently attached to an active `xdg-toplevel-drag-v1` to follow `pointer`.
     pub fn position_dragged_toplevel(&mut self, pointer: Point<f64, Logical>) {
         let Some(drag) = self.active_toplevel_drag.as_ref() else {
@@ -335,11 +362,11 @@ impl VexelState {
         }
     }
 
-    /// Mark an active `xdg-toplevel-drag-v1` as ended (on drop / cancel / button release).
+    /// End the active `xdg-toplevel-drag-v1` (on drop / cancel / button release).
     pub fn finish_toplevel_drag(&mut self) {
-        if let Some(ref mut drag) = self.active_toplevel_drag {
-            drag.ended = true;
-            if let Some(ref key) = drag.surface_key.clone() {
+        if let Some(drag) = self.active_toplevel_drag.take() {
+            self.toplevel_drags.remove(&drag.data_source_id);
+            if let Some(ref key) = drag.surface_key {
                 let win = self
                     .space
                     .elements()

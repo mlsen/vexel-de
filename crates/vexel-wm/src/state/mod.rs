@@ -288,6 +288,9 @@ pub struct VexelState {
     /// DrmCompositor has no async page flips, so every frame is still presented with vsync.
     pub tearing_surfaces: HashSet<WindowKey>,
     pub tearing_control_bound: HashSet<WindowKey>,
+    /// Toplevel drags registered per wl_data_source, waiting for their DnD grab.
+    pub toplevel_drags: HashMap<ObjectId, ActiveToplevelDrag>,
+    /// The toplevel drag whose DnD grab is currently running.
     pub active_toplevel_drag: Option<ActiveToplevelDrag>,
     pub popups: PopupManager,
 
@@ -587,6 +590,7 @@ impl VexelState {
             foreign_toplevel_list,
             tearing_surfaces: HashSet::new(),
             tearing_control_bound: HashSet::new(),
+            toplevel_drags: HashMap::new(),
             active_toplevel_drag: None,
             popups: PopupManager::default(),
             seat,
@@ -1588,8 +1592,14 @@ impl VexelState {
         }
 
         let pt = Point::from((pos.x.round() as i32, pos.y.round() as i32));
+        // A window attached to an xdg-toplevel-drag sits under the cursor; skip it so
+        // drop targets below it receive the DnD motion/drop.
+        let dragged = self.dragged_toplevel_key();
         for window in self.space.elements().rev() {
             if !self.window_is_visible(window) {
+                continue;
+            }
+            if dragged.is_some() && Self::window_key(window).as_ref() == dragged {
                 continue;
             }
             if let Some(location) = self.space.element_location(window) {

@@ -508,6 +508,15 @@ impl PointerConstraintsHandler for VexelState {
 }
 
 impl ClientDndGrabHandler for VexelState {
+    fn started(
+        &mut self,
+        source: Option<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>,
+        _icon: Option<WlSurface>,
+        _seat: Seat<Self>,
+    ) {
+        self.start_toplevel_drag(source.as_ref());
+    }
+
     fn dropped(
         &mut self,
         _target: Option<WlSurface>,
@@ -925,6 +934,11 @@ impl XdgShellHandler for VexelState {
         self.window_anims.remove(&key);
         self.tearing_surfaces.remove(&key);
         self.tearing_control_bound.remove(&key);
+        for drag in self.toplevel_drags.values_mut() {
+            if drag.surface_key.as_ref() == Some(&key) {
+                drag.surface_key = None;
+            }
+        }
         if self
             .active_toplevel_drag
             .as_ref()
