@@ -1140,18 +1140,57 @@ impl IdleNotifierHandler for VexelState {
     }
 }
 
+/// How long an xdg-activation token stays usable after it was issued.
+const ACTIVATION_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A token's input serial must not predate the moment the requesting client gained
+/// focus: older serials belong to an earlier focus period (or are forged).
+pub(crate) fn activation_serial_valid(serial: Serial, last_enter: Option<Serial>) -> bool {
+    last_enter.is_some_and(|enter| serial.is_no_older_than(&enter))
+}
+
 impl XdgActivationHandler for VexelState {
     fn activation_state(&mut self) -> &mut XdgActivationState {
         &mut self.xdg_activation_state
     }
 
+    /// Only tokens requested in response to a recent input event of the client that
+    /// currently has keyboard or pointer focus are kept; others can never activate.
+    fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        self.xdg_activation_state
+            .retain_tokens(|_, d| d.timestamp.elapsed() < ACTIVATION_TOKEN_TTL);
+        let Some((serial, wl_seat)) = data.serial.as_ref() else {
+            return false;
+        };
+        let Some(seat) = Seat::<Self>::from_resource(wl_seat) else {
+            return false;
+        };
+        let Some(requester) = data.client_id.as_ref() else {
+            return false;
+        };
+        let owns = |focus: Option<WlSurface>| {
+            focus
+                .and_then(|s| s.client())
+                .is_some_and(|c| &c.id() == requester)
+        };
+        let keyboard_ok = seat.get_keyboard().is_some_and(|kb| {
+            owns(kb.current_focus()) && activation_serial_valid(*serial, kb.last_enter())
+        });
+        let pointer_ok = seat.get_pointer().is_some_and(|ptr| {
+            owns(ptr.current_focus()) && activation_serial_valid(*serial, ptr.last_enter())
+        });
+        keyboard_ok || pointer_ok
+    }
+
     fn request_activation(
         &mut self,
-        _token: XdgActivationToken,
+        token: XdgActivationToken,
         token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
-        if self.is_screen_locked() || token_data.timestamp.elapsed().as_secs() > 15 {
+        // Single use: a token can never steal focus twice.
+        self.xdg_activation_state.remove_token(&token);
+        if self.is_screen_locked() || token_data.timestamp.elapsed() >= ACTIVATION_TOKEN_TTL {
             return;
         }
         let target = self
@@ -1295,5 +1334,22 @@ pub fn make_move_grab(
         drag_started: false,
         pending_unsnap: false,
         from_titlebar: true,
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::activation_serial_valid;
+    use smithay::utils::Serial;
+
+    #[test]
+    fn serial_must_be_from_current_focus_period() {
+        let enter = Serial::from(100);
+        assert!(activation_serial_valid(Serial::from(100), Some(enter)));
+        assert!(activation_serial_valid(Serial::from(150), Some(enter)));
+        assert!(!activation_serial_valid(Serial::from(99), Some(enter)));
+        assert!(!activation_serial_valid(Serial::from(150), None));
+        // Serial wrap-around: a serial just after u32::MAX is newer than one before it.
+        assert!(activation_serial_valid(Serial::from(5), Some(Serial::from(u32::MAX - 5))));
     }
 }
