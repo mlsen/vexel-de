@@ -89,7 +89,7 @@ pub fn request_wm_capture() -> Result<CapturedFrame, String> {
 
     let sock = default_socket_path();
     let mut stream = UnixStream::connect(&sock)
-        .map_err(|e| format!("vexel-wm IPC nicht erreichbar: {e}"))?;
+        .map_err(|e| vexel_i18n::tf("shot.err_ipc", &[("error", &e.to_string())]))?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
 
@@ -117,7 +117,7 @@ pub fn request_wm_capture() -> Result<CapturedFrame, String> {
         }
         thread::sleep(Duration::from_millis(8));
     }
-    Err("Timeout beim Warten auf vexel-wm Frame-Capture".into())
+    Err(vexel_i18n::t("shot.err_capture_timeout"))
 }
 
 pub fn query_wm_theme() -> Option<Theme> {
@@ -684,7 +684,7 @@ pub fn run_ocr_on_png(png_bytes: &[u8]) -> Result<String, String> {
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 return Err(if stderr.is_empty() {
-                    "tesseract failed".to_string()
+                    vexel_i18n::t("shot.ocr_failed")
                 } else {
                     stderr
                 });
@@ -697,16 +697,64 @@ pub fn run_ocr_on_png(png_bytes: &[u8]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-pub fn recording_pid_path() -> PathBuf {
-    let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(runtime).join("vexel-shot-recording.pid")
+/// Pidfile of a running region recording. Only under `$XDG_RUNTIME_DIR` (private to the
+/// user); without it recording is unavailable rather than falling back to `/tmp`.
+pub fn recording_pid_path() -> Option<PathBuf> {
+    let runtime = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(runtime).join("vexel-shot-recording.pid"))
 }
 
+/// Recorder binaries we start and are therefore allowed to signal.
+const RECORDERS: [&str; 2] = ["wf-recorder", "wl-screenrec"];
+
 /// Format an even-dimension region geometry string `"X,Y WxH"` for `wf-recorder` / `wl-screenrec`.
-pub fn format_even_region_geometry(x: u32, y: u32, w: u32, h: u32) -> (u32, u32, u32, u32, String) {
+pub fn format_even_region_geometry(x: i32, y: i32, w: u32, h: u32) -> (i32, i32, u32, u32, String) {
     let ew = (w.max(2) / 2) * 2;
     let eh = (h.max(2) / 2) * 2;
     (x, y, ew, eh, format!("{x},{y} {ew}x{eh}"))
+}
+
+/// Converts a selection in the captured frame's physical pixels into global logical
+/// compositor coordinates, which is what `wf-recorder -g` expects.
+///
+/// The frame is the dump of one output; it is identified by its physical size
+/// (primary output first on ties).
+pub fn frame_selection_to_global_logical(
+    sel: (u32, u32, u32, u32),
+    frame_w: u32,
+    frame_h: u32,
+    outputs: &[OutputInfo],
+) -> (i32, i32, u32, u32) {
+    let (x, y, w, h) = sel;
+    let matches = |o: &&OutputInfo| {
+        let (pw, ph) = (o.width.max(0) as u32, o.height.max(0) as u32);
+        (pw == frame_w && ph == frame_h) || (pw == frame_h && ph == frame_w)
+    };
+    let out = outputs
+        .iter()
+        .filter(matches)
+        .find(|o| o.primary)
+        .or_else(|| outputs.iter().find(matches))
+        .or_else(|| outputs.iter().find(|o| o.primary))
+        .or_else(|| outputs.first());
+    let Some(o) = out else {
+        return (x as i32, y as i32, w, h);
+    };
+    let sx = if o.logical_width > 0 {
+        frame_w as f64 / o.logical_width as f64
+    } else {
+        f64::from(o.scale.max(0.5))
+    };
+    let sy = if o.logical_height > 0 {
+        frame_h as f64 / o.logical_height as f64
+    } else {
+        f64::from(o.scale.max(0.5))
+    };
+    let gx = o.x + (x as f64 / sx).round() as i32;
+    let gy = o.y + (y as f64 / sy).round() as i32;
+    let gw = ((w as f64 / sx).round() as u32).max(2);
+    let gh = ((h as f64 / sy).round() as u32).max(2);
+    (gx, gy, gw, gh)
 }
 
 pub fn default_recording_path(save_dir: Option<&str>) -> PathBuf {
@@ -730,151 +778,106 @@ pub fn default_recording_path(save_dir: Option<&str>) -> PathBuf {
     base.join(format!("vexel-rec-{ts}.mp4"))
 }
 
-pub fn is_recording_active() -> Option<(u32, String)> {
-    let raw = fs::read_to_string(recording_pid_path()).ok()?;
+/// Parses `"<pid>\n<output path>\n"`.
+pub fn parse_recording_pidfile(raw: &str) -> Option<(u32, String)> {
     let mut lines = raw.lines();
     let pid: u32 = lines.next()?.trim().parse().ok()?;
+    if pid <= 1 {
+        return None;
+    }
     let path = lines.next().unwrap_or_default().trim().to_string();
-    if Path::new(&format!("/proc/{pid}")).exists() {
-        Some((pid, path))
-    } else {
-        let _ = fs::remove_file(recording_pid_path());
-        None
+    Some((pid, path))
+}
+
+/// True if `pid` is alive and is one of our recorder binaries (guards against PID reuse).
+fn pid_is_recorder(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|comm| RECORDERS.contains(&comm.trim()))
+        .unwrap_or(false)
+}
+
+/// Returns the running recording, removing a stale pidfile if the recorder is gone.
+pub fn is_recording_active() -> Option<(u32, String)> {
+    let pid_path = recording_pid_path()?;
+    let raw = fs::read_to_string(&pid_path).ok()?;
+    match parse_recording_pidfile(&raw) {
+        Some((pid, path)) if pid_is_recorder(pid) => Some((pid, path)),
+        _ => {
+            let _ = fs::remove_file(&pid_path);
+            None
+        }
     }
 }
 
 pub fn stop_active_recording() -> Option<String> {
     let (pid, path) = is_recording_active()?;
-    let _ = fs::remove_file(recording_pid_path());
-    let _ = Command::new("kill")
-        .args(["-INT", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    if let Some(pid_path) = recording_pid_path() {
+        let _ = fs::remove_file(pid_path);
+    }
+    // SIGINT lets the recorder finalize the MP4 container.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGINT);
+    }
     Some(path)
 }
 
 fn command_in_path(bin: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    use std::os::unix::fs::PermissionsExt;
+    env::var_os("PATH").is_some_and(|paths| {
+        env::split_paths(&paths).any(|dir| {
+            fs::metadata(dir.join(bin))
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        })
+    })
 }
 
-/// Start recording the given screen region in a detached background process.
+fn write_pidfile(pid_path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = fs::remove_file(pid_path);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(pid_path)?;
+    f.write_all(contents.as_bytes())
+}
+
+/// Start recording the given region (global logical coordinates) in a detached recorder.
 pub fn start_region_recording(
-    x: u32,
-    y: u32,
+    x: i32,
+    y: i32,
     w: u32,
     h: u32,
     save_dir: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let (rx, ry, rw, rh, geom) = format_even_region_geometry(x, y, w, h);
+    let pid_path = recording_pid_path().ok_or_else(|| vexel_i18n::t("shot.rec_no_runtime_dir"))?;
+    let (_, _, _, _, geom) = format_even_region_geometry(x, y, w, h);
     let out_path = default_recording_path(save_dir);
     let out_str = out_path.display().to_string();
 
-    let child = if command_in_path("wf-recorder") {
-        Command::new("wf-recorder")
-            .args(["-g", &geom, "-f", &out_str])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    } else if command_in_path("wl-screenrec") {
-        Command::new("wl-screenrec")
-            .args(["-g", &geom, "-f", &out_str])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    } else if command_in_path("ffmpeg") {
-        let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("vexel-shot"));
-        Command::new(exe)
-            .args([
-                "--record-worker",
-                &rx.to_string(),
-                &ry.to_string(),
-                &rw.to_string(),
-                &rh.to_string(),
-                &out_str,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    } else {
-        return Err(vexel_i18n::t("shot.rec_missing"));
-    }
-    .map_err(|e| format!("Failed to launch screen recorder: {e}"))?;
-
-    let pid = child.id();
-    let _ = fs::write(recording_pid_path(), format!("{pid}\n{out_str}\n"));
-    Ok(out_path)
-}
-
-/// Fallback screencopy-IPC -> ffmpeg recording loop (used when `wf-recorder`/`wl-screenrec` are absent).
-pub fn run_ffmpeg_record_worker(x: u32, y: u32, w: u32, h: u32, out_path: &Path) -> Result<(), String> {
-    let pid_file = recording_pid_path();
-    let (_, _, ew, eh, _) = format_even_region_geometry(x, y, w, h);
-    let mut ff = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pixel_format",
-            "rgba",
-            "-video_size",
-            &format!("{ew}x{eh}"),
-            "-framerate",
-            "15",
-            "-i",
-            "pipe:0",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            &out_path.display().to_string(),
-        ])
-        .stdin(Stdio::piped())
+    let recorder = RECORDERS
+        .into_iter()
+        .find(|bin| command_in_path(bin))
+        .ok_or_else(|| vexel_i18n::t("shot.rec_missing"))?;
+    let child = Command::new(recorder)
+        .args(["-g", &geom, "-f", &out_str])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
+        .map_err(|e| vexel_i18n::tf("shot.rec_launch_failed", &[("error", &e.to_string())]))?;
 
-    let mut stdin = ff.stdin.take().ok_or_else(|| "ffmpeg stdin missing".to_string())?;
-    let mut crop_buf = vec![0u8; (ew * eh * 4) as usize];
-    let frame_interval = Duration::from_millis(66);
-
-    while pid_file.exists() {
-        let tick = std::time::Instant::now();
-        if let Ok(frame) = request_wm_capture() {
-            let cx = x.min(frame.width.saturating_sub(ew));
-            let cy = y.min(frame.height.saturating_sub(eh));
-            let copy_w = ew.min(frame.width.saturating_sub(cx));
-            let copy_h = eh.min(frame.height.saturating_sub(cy));
-            crop_buf.fill(0);
-            for row in 0..copy_h {
-                let src = (((cy + row) * frame.width + cx) * 4) as usize;
-                let dst = (row * ew * 4) as usize;
-                let len = (copy_w * 4) as usize;
-                if src + len <= frame.rgba.len() && dst + len <= crop_buf.len() {
-                    crop_buf[dst..dst + len].copy_from_slice(&frame.rgba[src..src + len]);
-                }
-            }
-            if stdin.write_all(&crop_buf).is_err() {
-                break;
-            }
+    let pid = child.id();
+    if let Err(e) = write_pidfile(&pid_path, &format!("{pid}\n{out_str}\n")) {
+        // Without a pidfile the recording could never be stopped from the shortcut.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGINT);
         }
-        if let Some(rem) = frame_interval.checked_sub(tick.elapsed()) {
-            std::thread::sleep(rem);
-        }
+        return Err(vexel_i18n::tf("shot.rec_launch_failed", &[("error", &e.to_string())]));
     }
-    drop(stdin);
-    let _ = ff.wait();
-    Ok(())
+    Ok(out_path)
 }
 
 #[cfg(test)]
@@ -886,6 +889,45 @@ mod tests {
         let (x, y, w, h, geom) = format_even_region_geometry(10, 20, 301, 205);
         assert_eq!((x, y, w, h), (10, 20, 300, 204));
         assert_eq!(geom, "10,20 300x204");
+    }
+
+    fn out(name: &str, w: i32, h: i32, lw: i32, lh: i32, x: i32, primary: bool) -> OutputInfo {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "width": w, "height": h, "logical_width": lw, "logical_height": lh,
+            "x": x, "y": 0, "scale": w as f32 / lw as f32, "refresh_mhz": 60000, "primary": primary
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn converts_frame_selection_to_global_logical_coordinates() {
+        // Laptop 2880x1800 @2x left, external 1920x1080 @1x to its right.
+        let outs = vec![
+            out("eDP-1", 2880, 1800, 1440, 900, 0, true),
+            out("DP-1", 1920, 1080, 1920, 1080, 1440, false),
+        ];
+        // Selection on the laptop frame: physical -> logical (halved).
+        assert_eq!(
+            frame_selection_to_global_logical((200, 100, 800, 400), 2880, 1800, &outs),
+            (100, 50, 400, 200)
+        );
+        // Selection on the external frame: shifted by its position.
+        assert_eq!(
+            frame_selection_to_global_logical((10, 20, 300, 200), 1920, 1080, &outs),
+            (1450, 20, 300, 200)
+        );
+    }
+
+    #[test]
+    fn pidfile_parsing_rejects_garbage_and_init() {
+        assert_eq!(
+            parse_recording_pidfile("4242\n/home/u/Videos/a.mp4\n"),
+            Some((4242, "/home/u/Videos/a.mp4".into()))
+        );
+        assert_eq!(parse_recording_pidfile("1\nx\n"), None);
+        assert_eq!(parse_recording_pidfile("abc\n"), None);
+        // Our own test process is not a recorder, so it must never be signalled.
+        assert!(!pid_is_recorder(std::process::id()));
     }
 
     #[test]

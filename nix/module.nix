@@ -223,7 +223,8 @@ in
     ] ++ lib.optionals cfg.enableAutoMount [
       pkgs.udiskie
     ] ++ lib.optionals cfg.enableOcr [
-      pkgs.tesseract
+      # Only the two languages vexel-shot uses (deu+eng) instead of all ~120 traineddata.
+      (pkgs.tesseract.override { enableLanguages = [ "eng" "deu" ]; })
     ] ++ lib.optionals cfg.enableScreenRecording [
       pkgs.wf-recorder
     ] ++ lib.optionals cfg.enableThemeSyncTools [

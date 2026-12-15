@@ -41,7 +41,7 @@ use crate::capture::{
     copy_png_to_clipboard, copy_text_to_clipboard, default_screenshot_path_in, encode_cropped_png,
     focused_window_selection, is_recording_active, open_in_viewer, query_wm_outputs,
     query_wm_theme, query_wm_windows, render_annotations, request_wm_capture,
-    run_ffmpeg_record_worker, run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording,
+    frame_selection_to_global_logical, run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording,
     stop_active_recording, Annotation, CapturedFrame, ToolKind,
 };
 
@@ -290,27 +290,30 @@ impl ShotApp {
                 let _ = copy_text_to_clipboard(&txt);
                 let preview: String = txt.lines().next().unwrap_or(&txt).chars().take(80).collect();
                 vexel_ui::send_desktop_notification(
-                    "VEXEL Shot OCR",
+                    &vexel_i18n::t("shot.ocr_title"),
                     &vexel_i18n::t("shot.ocr_copied"),
                     &preview,
                 );
             }
             Ok(_) => {
                 vexel_ui::send_desktop_notification(
-                    "VEXEL Shot OCR",
+                    &vexel_i18n::t("shot.ocr_title"),
                     &vexel_i18n::t("shot.ocr_empty"),
                     &format!("{w} × {h} px"),
                 );
             }
             Err(err) => {
-                vexel_ui::send_desktop_notification("VEXEL Shot OCR", &err, "");
+                vexel_ui::send_desktop_notification(&vexel_i18n::t("shot.ocr_title"), &err, "");
             }
         }
         self.exit = true;
     }
 
     fn start_recording_selection(&mut self) {
-        let (x, y, w, h) = self.normalized_selection();
+        let sel = self.normalized_selection();
+        let outputs = query_wm_outputs();
+        let (x, y, w, h) =
+            frame_selection_to_global_logical(sel, self.frame.width, self.frame.height, &outputs);
         match start_region_recording(x, y, w, h, self.app_cfg.save_dir.as_deref()) {
             Ok(path) => {
                 info!(path = %path.display(), x, y, w, h, "started region screen recording");
@@ -1247,18 +1250,6 @@ fn main() {
     vexel_i18n::init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--record-worker") && args.len() >= 6 {
-        let rx = args[1].parse::<u32>().unwrap_or(0);
-        let ry = args[2].parse::<u32>().unwrap_or(0);
-        let rw = args[3].parse::<u32>().unwrap_or(640);
-        let rh = args[4].parse::<u32>().unwrap_or(480);
-        let out = std::path::PathBuf::from(&args[5]);
-        if let Err(err) = run_ffmpeg_record_worker(rx, ry, rw, rh, &out) {
-            error!(error = %err, "record worker failed");
-            std::process::exit(1);
-        }
-        return;
-    }
     let stop_only = args.iter().any(|a| a == "--stop");
     if stop_only || is_recording_active().is_some() {
         if let Some(path) = stop_active_recording() {
