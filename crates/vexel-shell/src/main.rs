@@ -195,6 +195,16 @@ struct ActiveTooltip {
     thumbnail: Option<(u32, u32, Vec<u8>)>,
 }
 
+/// A taskbar hover preview whose thumbnail the WM has not delivered yet.
+struct PendingThumb {
+    window_id: u64,
+    path: std::path::PathBuf,
+    deadline: Instant,
+    label: String,
+    anchor_x: i32,
+    output: Option<wl_output::WlOutput>,
+}
+
 struct ActiveOsd {
     layer: LayerSurface,
     pool: SlotPool,
@@ -253,6 +263,7 @@ struct ShellApp {
     popup_menu: Option<ActivePopupMenu>,
     /// Lightweight Hover Tooltip Pill (Tray icons / Pinned apps)
     tooltip: Option<ActiveTooltip>,
+    pending_thumb: Option<PendingThumb>,
     /// Floating Volume / Brightness Hardware OSD Pill (auto-hides after 1.6s)
     osd: Option<ActiveOsd>,
     notifications: NotificationStore,
@@ -968,12 +979,47 @@ impl ShellApp {
         if self.tooltip.as_ref().and_then(|t| t.window_id) == Some(window_id) {
             return;
         }
-        let thumb = if minimized {
-            None
-        } else {
-            ipc_client::capture_window_thumbnail(window_id)
+        // Show the plain label right away; the thumbnail is swapped in by
+        // `poll_pending_thumb` once the WM has rendered it (never block the shell loop).
+        self.show_tooltip_inner(label.clone(), Some(window_id), None, anchor_x, target_output, qh);
+        if minimized || self.tooltip.is_none() {
+            return;
+        }
+        if let Some(path) = ipc_client::request_window_thumbnail(window_id) {
+            self.pending_thumb = Some(PendingThumb {
+                window_id,
+                path,
+                deadline: Instant::now() + Duration::from_millis(400),
+                label,
+                anchor_x,
+                output: target_output.cloned(),
+            });
+        }
+    }
+
+    /// Swap a delivered window thumbnail into the hover tooltip; gives up after the deadline.
+    fn poll_pending_thumb(&mut self, qh: &QueueHandle<Self>) {
+        let Some(pending) = self.pending_thumb.as_ref() else {
+            return;
         };
-        self.show_tooltip_inner(label, Some(window_id), thumb, anchor_x, target_output, qh);
+        if self.tooltip.as_ref().and_then(|t| t.window_id) != Some(pending.window_id) {
+            self.cancel_pending_thumb();
+            return;
+        }
+        if let Some(thumb) = ipc_client::read_window_thumbnail(&pending.path) {
+            let Some(p) = self.pending_thumb.take() else {
+                return;
+            };
+            self.show_tooltip_inner(p.label, Some(p.window_id), Some(thumb), p.anchor_x, p.output.as_ref(), qh);
+        } else if Instant::now() >= pending.deadline {
+            self.cancel_pending_thumb();
+        }
+    }
+
+    fn cancel_pending_thumb(&mut self) {
+        if let Some(p) = self.pending_thumb.take() {
+            let _ = std::fs::remove_file(&p.path);
+        }
     }
 
     fn show_tooltip_inner(
@@ -1056,6 +1102,7 @@ impl ShellApp {
 
     fn hide_tooltip(&mut self) {
         self.tooltip = None;
+        self.cancel_pending_thumb();
     }
 
     fn execute_popup_action(&mut self, action: PopupMenuAction, qh: &QueueHandle<Self>) {
@@ -2690,6 +2737,7 @@ fn main() {
         toast_stack: None,
         popup_menu: None,
         tooltip: None,
+        pending_thumb: None,
         osd: None,
         notifications: NotificationStore::new(),
         notify_daemon,
@@ -2755,6 +2803,7 @@ fn main() {
         // WM pushes windows_changed/theme_changed/layout_changed over vexel-shell.sock;
         // clock, telemetry and the rare fallback polls run on their own deadlines.
         app.periodic_tick();
+        app.poll_pending_thumb(&qh);
         app.draw_dirty(&qh);
 
         if conn.flush().is_err() || app.exit {
@@ -2802,6 +2851,9 @@ fn main() {
             if app.toast_stack.is_some() {
                 let since = app.last_toast_tick.elapsed().as_millis() as i32;
                 idle_ms = idle_ms.min((500 - since).max(10));
+            }
+            if app.pending_thumb.is_some() {
+                idle_ms = idle_ms.min(8);
             }
             if let Some(osd) = &app.osd {
                 let left = osd.expires_at.saturating_duration_since(Instant::now()).as_millis() as i32;

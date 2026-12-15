@@ -506,8 +506,9 @@ pub fn run_winit_backend(
 
             if state.alt_tab.is_some() {
                 capture_missing_alt_tab_thumbs(backend.renderer(), state);
-                fulfill_pending_window_thumb(backend.renderer(), state);
             }
+            // Taskbar hover previews request single thumbnails outside Alt+Tab.
+            fulfill_pending_window_thumb(backend.renderer(), state);
 
             let mut submitted_damage: Option<Vec<Rectangle<i32, smithay::utils::Physical>>> = None;
             {

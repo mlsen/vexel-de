@@ -1334,8 +1334,9 @@ pub fn run_drm_backend(
         // Capture live window thumbnails once when Alt+Tab switcher is active
         if state.alt_tab.is_some() {
             capture_missing_alt_tab_thumbs(&mut renderer, state);
-            fulfill_pending_window_thumb(&mut renderer, state);
         }
+        // Taskbar hover previews request single thumbnails outside Alt+Tab.
+        fulfill_pending_window_thumb(&mut renderer, state);
 
         // Render each output that is ready for a new frame
         let clear_color = state.bg_clear_color();

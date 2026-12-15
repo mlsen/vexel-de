@@ -121,9 +121,11 @@ pub fn spawn(command: &str) {
     });
 }
 
-/// Request a live downscaled RGBA window thumbnail (`<= 224x132`) from `vexel-wm`.
-pub fn capture_window_thumbnail(id: u64) -> Option<(u32, u32, Vec<u8>)> {
-    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+/// Ask `vexel-wm` to render a downscaled RGBA window thumbnail (`<= 224x132`) into a file.
+/// Returns immediately with the file path; the WM writes it on its next frame.
+/// Poll it with [`read_window_thumbnail`].
+pub fn request_window_thumbnail(id: u64) -> Option<std::path::PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
     let path = std::path::PathBuf::from(runtime).join(format!("vexel-thumb-{id}.vxsh"));
     let _ = fs::remove_file(&path);
     call_ipc(IpcMethod::CaptureWindowThumbnail {
@@ -131,18 +133,15 @@ pub fn capture_window_thumbnail(id: u64) -> Option<(u32, u32, Vec<u8>)> {
         path: path.display().to_string(),
     })
     .ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(75);
-    while std::time::Instant::now() < deadline {
-        if let Ok(bytes) = fs::read(&path) {
-            if let Ok((w, h, rgba)) = vexel_protocol::decode_vxsh_rgba(&bytes) {
-                let _ = fs::remove_file(&path);
-                return Some((w, h, rgba.to_vec()));
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    let _ = fs::remove_file(&path);
-    None
+    Some(path)
+}
+
+/// Non-blocking: returns the thumbnail once the WM has written it (and removes the file).
+pub fn read_window_thumbnail(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = fs::read(path).ok()?;
+    let (w, h, rgba) = vexel_protocol::decode_vxsh_rgba(&bytes).ok()?;
+    let _ = fs::remove_file(path);
+    Some((w, h, rgba.to_vec()))
 }
 
 pub fn read_self_pss_kib() -> u64 {
