@@ -439,7 +439,7 @@ impl DiskApp {
             DiskHit::CreateSnapshot => {
                 self.cleanup_busy = Some((vexel_i18n::t("disk.snap.loading"), Instant::now()));
                 self.worker
-                    .send(WorkerCmd::CreateSnapshot("Manual VEXEL snapshot".to_string()));
+                    .send(WorkerCmd::CreateSnapshot(String::new()));
                 self.dirty = true;
             }
             DiskHit::OpenSnapshot(path) => {

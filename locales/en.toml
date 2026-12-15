@@ -1253,6 +1253,11 @@ cleanup = "Cleanup"
 snapshots = "Snapshots"
 
 [disk.snap]
+default_desc = "Manual VEXEL snapshot"
+create_failed = "Could not create snapshot"
+delete_failed = "Could not delete snapshot"
+list_failed = "Could not read snapshots"
+no_permission = "No permission: snapshots are available to members of the wheel group only."
 title = "Btrfs /home Snapshots"
 subtitle = "Periodic & manual backups of your home directory — open any snapshot to recover files."
 btn_create = "+ Create Snapshot"

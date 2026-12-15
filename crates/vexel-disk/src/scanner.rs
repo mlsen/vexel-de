@@ -1507,10 +1507,14 @@ fn execute_cleanup(kind: CleanupKind) -> Result<String, String> {
 }
 
 /// Parse `snapper -c home --jsonout list` output into sorted (newest-first) snapshots.
+#[cfg(test)]
 pub fn parse_snapper_json(raw: &str) -> Vec<HomeSnapshot> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Vec::new();
-    };
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map(|v| parse_snapper_value(&v))
+        .unwrap_or_default()
+}
+
+fn parse_snapper_value(val: &serde_json::Value) -> Vec<HomeSnapshot> {
     let arr = val
         .get("home")
         .and_then(|v| v.as_array())
@@ -1558,98 +1562,76 @@ pub fn parse_snapper_json(raw: &str) -> Vec<HomeSnapshot> {
     out
 }
 
-pub fn list_home_snapshots() -> Result<Vec<HomeSnapshot>, String> {
-    if let Ok(out) = Command::new("snapper")
-        .args(["-c", "home", "--jsonout", "list"])
+/// Runs `snapper -c home …` as the calling user. vexel-os sets `ALLOW_GROUPS = wheel`
+/// and `SYNC_ACL`, so no privilege escalation (and no password prompt) is needed.
+fn snapper_home(args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("snapper")
+        .args(["-c", "home"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
         .output()
-    {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return Ok(parse_snapper_json(&stdout));
-        }
+        .map_err(|e| e.to_string())
+}
+
+/// Turns a failed snapper call into a translated, user-facing message with the
+/// tool's own explanation appended.
+fn snapper_error(fallback_key: &str, out: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("no permission") || lower.contains("permission denied") {
+        return vexel_i18n::t("disk.snap.no_permission");
     }
-    let snap_dir = Path::new("/home/.snapshots");
-    if !snap_dir.is_dir() {
+    let base = vexel_i18n::t(fallback_key);
+    if err.is_empty() {
+        base
+    } else {
+        format!("{base}: {err}")
+    }
+}
+
+/// `Ok(empty)` only when snapshots are not set up (no snapper, no `home` config);
+/// every other failure is reported instead of looking like "no snapshots".
+pub fn list_home_snapshots() -> Result<Vec<HomeSnapshot>, String> {
+    let out = match snapper_home(&["--jsonout", "list"]) {
+        Ok(out) => out,
+        Err(_) => return Ok(Vec::new()),
+    };
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let val: serde_json::Value = serde_json::from_str(&stdout)
+            .map_err(|e| format!("{}: {e}", vexel_i18n::t("disk.snap.list_failed")))?;
+        return Ok(parse_snapper_value(&val));
+    }
+    let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    if err.contains("unknown config") || err.contains("config 'home' not found") {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(snap_dir) {
-        for entry in rd.flatten() {
-            let Ok(id) = entry.file_name().to_string_lossy().parse::<u64>() else {
-                continue;
-            };
-            if id == 0 {
-                continue;
-            }
-            let xml = fs::read_to_string(entry.path().join("info.xml")).unwrap_or_default();
-            let extract = |tag: &str| -> String {
-                let open = format!("<{tag}>");
-                let close = format!("</{tag}>");
-                xml.find(&open)
-                    .and_then(|s| {
-                        let rest = &xml[s + open.len()..];
-                        rest.find(&close).map(|e| rest[..e].trim().to_string())
-                    })
-                    .unwrap_or_default()
-            };
-            out.push(HomeSnapshot {
-                id,
-                date: extract("date"),
-                description: extract("description"),
-                cleanup: extract("cleanup"),
-                path: entry.path().join("snapshot"),
-            });
-        }
-    }
-    out.sort_by_key(|a| std::cmp::Reverse(a.id));
-    Ok(out)
+    Err(snapper_error("disk.snap.list_failed", &out))
 }
 
 pub fn create_home_snapshot(description: &str) -> Result<String, String> {
+    let default_desc = vexel_i18n::t("disk.snap.default_desc");
     let desc = if description.trim().is_empty() {
-        "Manual VEXEL snapshot"
+        default_desc.as_str()
     } else {
         description.trim()
     };
-    let out = Command::new("pkexec")
-        .args([
-            "snapper",
-            "-c",
-            "home",
-            "create",
-            "--description",
-            desc,
-            "--cleanup-algorithm",
-            "number",
-        ])
-        .output()
-        .map_err(|e| format!("Failed to run snapper: {e}"))?;
+    let out = snapper_home(&["create", "--description", desc, "--cleanup-algorithm", "number"])
+        .map_err(|e| format!("{}: {e}", vexel_i18n::t("disk.snap.create_failed")))?;
     if out.status.success() {
         Ok(vexel_i18n::t("disk.snap.created"))
     } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() {
-            "Snapshot creation failed".to_string()
-        } else {
-            err
-        })
+        Err(snapper_error("disk.snap.create_failed", &out))
     }
 }
 
 pub fn delete_home_snapshot(id: u64) -> Result<String, String> {
-    let out = Command::new("pkexec")
-        .args(["snapper", "-c", "home", "delete", &id.to_string()])
-        .output()
-        .map_err(|e| format!("Failed to delete snapshot: {e}"))?;
+    let out = snapper_home(&["delete", &id.to_string()])
+        .map_err(|e| format!("{}: {e}", vexel_i18n::t("disk.snap.delete_failed")))?;
     if out.status.success() {
         Ok(vexel_i18n::tf("disk.snap.deleted", &[("id", &id.to_string())]))
     } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() {
-            "Snapshot deletion failed".to_string()
-        } else {
-            err
-        })
+        Err(snapper_error("disk.snap.delete_failed", &out))
     }
 }
 
