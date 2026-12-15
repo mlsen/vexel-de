@@ -2,10 +2,11 @@ use std::env;
 use std::ffi::CStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,8 @@ pub enum FingerprintEvent {
     Ready,
     Matched,
     Retry(String),
+    /// Fingerprint is off for this lock (attempts used up or reader failing): password only.
+    Unavailable(String),
 }
 
 pub fn current_username() -> String {
@@ -139,6 +142,7 @@ pub fn parse_fprintd_list_has_prints(stdout: &str) -> bool {
 }
 
 /// Checks whether the given user has at least one enrolled fingerprint in `fprintd`.
+/// May block for a long time if fprintd is slow to activate: only call it off the UI thread.
 pub fn has_enrolled_fingerprints(username: &str) -> bool {
     let Ok(out) = Command::new("fprintd-list")
         .arg(username)
@@ -151,72 +155,214 @@ pub fn has_enrolled_fingerprints(username: &str) -> bool {
     out.status.success() && parse_fprintd_list_has_prints(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Outcome of one `fprintd-verify` output line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyLine {
+    /// Finger matched an enrolled print.
+    Match,
+    /// A finished attempt that did not match (counts against the attempt limit).
+    NoMatch,
+    /// Bad scan (too short, not centered, ...): try again, does not count.
+    RetryScan,
+}
+
 /// Parse a single stdout line from `fprintd-verify`.
-pub fn parse_fprintd_verify_line(line: &str) -> Option<FingerprintEvent> {
+pub fn parse_fprintd_verify_line(line: &str) -> Option<VerifyLine> {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("verify-match") {
-        Some(FingerprintEvent::Matched)
-    } else if lower.contains("verify-no-match")
-        || lower.contains("verify-retry-scan")
+    if lower.contains("verify-no-match") {
+        Some(VerifyLine::NoMatch)
+    } else if lower.contains("verify-match") {
+        Some(VerifyLine::Match)
+    } else if lower.contains("verify-retry-scan")
         || lower.contains("verify-swipe-too-short")
         || lower.contains("verify-finger-not-centered")
         || lower.contains("verify-remove-and-retry")
     {
-        Some(FingerprintEvent::Retry(vexel_i18n::t("lock.fprint_retry")))
+        Some(VerifyLine::RetryScan)
     } else {
         None
     }
 }
 
-/// Spawns a background `fprintd-verify` loop if the user has enrolled fingerprints.
-/// Terminates promptly when `stop` is set to `true` (e.g. password unlock or exit).
-pub fn spawn_fingerprint_verifier(
-    username: String,
+/// Non-matching fingers before falling back to password only (pam_fprintd uses 3 too).
+pub const MAX_FINGERPRINT_ATTEMPTS: u32 = 3;
+/// Consecutive runs without any verify result (device busy/unplugged, fprintd missing)
+/// before giving up.
+const MAX_FINGERPRINT_ERRORS: u32 = 4;
+
+/// Background fingerprint verification. The `fprintd-verify` child is killed when the
+/// verifier is stopped or dropped, so it never keeps the reader claimed after unlocking.
+pub struct FingerprintVerifier {
     stop: Arc<AtomicBool>,
-    tx: Sender<FingerprintEvent>,
-) -> Option<JoinHandle<()>> {
-    if !has_enrolled_fingerprints(&username) {
-        return None;
+    child: Arc<Mutex<Option<Child>>>,
+    _thread: Option<JoinHandle<()>>,
+}
+
+impl FingerprintVerifier {
+    /// Starts the verifier thread. The enrolled-prints check runs inside that thread, so a
+    /// slow fprintd can never delay locking the screen.
+    pub fn spawn(username: String, tx: Sender<FingerprintEvent>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let thread = {
+            let stop = stop.clone();
+            let child = child.clone();
+            thread::Builder::new()
+                .name("vexel-lock-fprint".into())
+                .spawn(move || run_verifier(&username, &stop, &child, &tx))
+                .ok()
+        };
+        Self {
+            stop,
+            child,
+            _thread: thread,
+        }
+    }
+
+    /// Stops verification and kills a running `fprintd-verify` (releasing the device).
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(c) = guard.as_mut() {
+                let _ = c.kill();
+            }
+        }
+    }
+}
+
+impl Drop for FingerprintVerifier {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_fprintd_verify(username: &str) -> std::io::Result<Child> {
+    let mut cmd = Command::new("fprintd-verify");
+    cmd.arg(username)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // Backstop: the kernel terminates the child if this (spawning) thread dies, e.g. on
+    // a crash of vexel-lock, so the reader is never left claimed.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) {
+    let deadline = Instant::now() + total;
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(100)));
+    }
+}
+
+fn run_verifier(
+    username: &str,
+    stop: &AtomicBool,
+    child_slot: &Mutex<Option<Child>>,
+    tx: &Sender<FingerprintEvent>,
+) {
+    if !has_enrolled_fingerprints(username) || stop.load(Ordering::Acquire) {
+        return;
     }
     let _ = tx.send(FingerprintEvent::Ready);
-    thread::Builder::new()
-        .name("vexel-lock-fprint".into())
-        .spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                let Ok(mut child) = Command::new("fprintd-verify")
-                    .arg(&username)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                else {
-                    break;
-                };
-                if let Some(stdout) = child.stdout.take() {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if stop.load(Ordering::Acquire) {
-                            let _ = child.kill();
-                            break;
-                        }
-                        if let Some(ev) = parse_fprintd_verify_line(&line) {
-                            let matched = ev == FingerprintEvent::Matched;
-                            let _ = tx.send(ev);
-                            if matched {
-                                let _ = child.wait();
-                                return;
-                            }
-                        }
-                    }
-                }
-                let _ = child.wait();
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(450));
+    let mut no_matches = 0u32;
+    let mut errors = 0u32;
+    while !stop.load(Ordering::Acquire) {
+        let mut child = match spawn_fprintd_verify(username) {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = tx.send(FingerprintEvent::Unavailable(vexel_i18n::t(
+                    "lock.fprint_unavailable",
+                )));
+                return;
             }
-        })
-        .ok()
+        };
+        let stdout = child.stdout.take();
+        if let Ok(mut guard) = child_slot.lock() {
+            *guard = Some(child);
+        }
+        // stop() may have run between the check above and storing the child.
+        if stop.load(Ordering::Acquire) {
+            if let Ok(mut guard) = child_slot.lock() {
+                if let Some(c) = guard.as_mut() {
+                    let _ = c.kill();
+                }
+            }
+        }
+
+        let mut got_result = false;
+        let mut matched = false;
+        if let Some(stdout) = stdout {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                match parse_fprintd_verify_line(&line) {
+                    Some(VerifyLine::Match) => {
+                        got_result = true;
+                        matched = true;
+                        break;
+                    }
+                    Some(VerifyLine::NoMatch) => {
+                        got_result = true;
+                        no_matches += 1;
+                        break;
+                    }
+                    Some(VerifyLine::RetryScan) => {
+                        got_result = true;
+                        let _ = tx.send(FingerprintEvent::Retry(vexel_i18n::t(
+                            "lock.fprint_retry_scan",
+                        )));
+                    }
+                    None => {}
+                }
+            }
+        }
+        // Reap the child (killing it first if we left the read loop early).
+        if let Ok(mut guard) = child_slot.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        if matched {
+            let _ = tx.send(FingerprintEvent::Matched);
+            return;
+        }
+        if no_matches >= MAX_FINGERPRINT_ATTEMPTS {
+            let _ = tx.send(FingerprintEvent::Unavailable(vexel_i18n::t(
+                "lock.fprint_exhausted",
+            )));
+            return;
+        }
+        if got_result {
+            errors = 0;
+            let _ = tx.send(FingerprintEvent::Retry(vexel_i18n::t("lock.fprint_retry")));
+            sleep_unless_stopped(stop, Duration::from_millis(450));
+        } else {
+            // No verify result at all: device busy, unplugged or fprintd failing.
+            errors += 1;
+            if errors >= MAX_FINGERPRINT_ERRORS {
+                let _ = tx.send(FingerprintEvent::Unavailable(vexel_i18n::t(
+                    "lock.fprint_unavailable",
+                )));
+                return;
+            }
+            sleep_unless_stopped(stop, Duration::from_secs(2u64 << errors));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -230,12 +376,16 @@ mod tests {
         assert!(!parse_fprintd_list_has_prints("User ml has no fingers enrolled.\n"));
         assert_eq!(
             parse_fprintd_verify_line("Verify result: verify-match (done)"),
-            Some(FingerprintEvent::Matched)
+            Some(VerifyLine::Match)
         );
-        assert!(matches!(
-            parse_fprintd_verify_line("Verify result: verify-no-match (not done)"),
-            Some(FingerprintEvent::Retry(_))
-        ));
+        assert_eq!(
+            parse_fprintd_verify_line("Verify result: verify-no-match (done)"),
+            Some(VerifyLine::NoMatch)
+        );
+        assert_eq!(
+            parse_fprintd_verify_line("Verify result: verify-swipe-too-short (not done)"),
+            Some(VerifyLine::RetryScan)
+        );
         assert_eq!(parse_fprintd_verify_line("Using device ..."), None);
     }
 

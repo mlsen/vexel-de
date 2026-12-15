@@ -53,6 +53,9 @@ auth_helper_error = "Auth-Helper Fehler: {error}"
 auth_error = "Auth-Fehler: {error}"
 fprint_prompt = "Finger auf den Sensor legen oder Passwort eingeben"
 fprint_retry = "Fingerabdruck nicht erkannt — bitte erneut versuchen"
+fprint_retry_scan = "Scan unklar — Finger bitte erneut auflegen"
+fprint_exhausted = "Fingerabdruck nach 3 Versuchen gesperrt — bitte Passwort eingeben"
+fprint_unavailable = "Fingerabdrucksensor nicht verfügbar — bitte Passwort eingeben"
 
 [polkit]
 title = "Authentifizierung erforderlich"

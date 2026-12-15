@@ -3,9 +3,7 @@ mod auth;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,7 +47,7 @@ use wayland_client::{
 };
 
 use crate::auth::{
-    current_hostname, current_username, spawn_fingerprint_verifier, verify_password, AuthResult,
+    current_hostname, current_username, verify_password, AuthResult, FingerprintVerifier,
     FingerprintEvent,
 };
 
@@ -113,7 +111,7 @@ struct LockApp {
     checking_since: Option<Instant>,
     auth_rx: Option<Receiver<AuthResult>>,
     fprint_rx: Option<Receiver<FingerprintEvent>>,
-    fprint_stop: Arc<AtomicBool>,
+    fprint: Option<FingerprintVerifier>,
     fprint_hint: String,
     error_msg: String,
     error_until: Option<Instant>,
@@ -1124,13 +1122,19 @@ fn main() {
     };
     let (clock_hm, clock_date) = current_clock_strings();
 
+    // Send the lock request now, before anything that could take time (fprintd may need
+    // seconds to activate): the screen must be locked first, also at lock-before-suspend.
+    if let Err(e) = conn.flush() {
+        error!("failed to flush session lock request: {e}");
+    }
+
     let username = current_username();
-    let fprint_stop = Arc::new(AtomicBool::new(false));
-    let fprint_rx = if demo_password.is_none() {
+    // The verifier checks for enrolled prints on its own thread, never on this one.
+    let (fprint, fprint_rx) = if demo_password.is_none() {
         let (ftx, frx) = mpsc::channel();
-        spawn_fingerprint_verifier(username.clone(), fprint_stop.clone(), ftx).map(|_| frx)
+        (Some(FingerprintVerifier::spawn(username.clone(), ftx)), Some(frx))
     } else {
-        None
+        (None, None)
     };
 
     let mut app = LockApp {
@@ -1159,7 +1163,7 @@ fn main() {
         checking_since: None,
         auth_rx: None,
         fprint_rx,
-        fprint_stop,
+        fprint,
         fprint_hint: String::new(),
         error_msg: String::new(),
         error_until: None,
@@ -1241,6 +1245,12 @@ fn main() {
                         app.error_shake_start = Some(Instant::now());
                         fprint_dirty = true;
                     }
+                    FingerprintEvent::Unavailable(msg) => {
+                        // Password only from now on; keep the reason visible.
+                        app.fprint_hint = msg;
+                        app.fprint = None;
+                        fprint_dirty = true;
+                    }
                 }
             }
         }
@@ -1248,7 +1258,7 @@ fn main() {
             app.mark_primary_dirty();
         }
         if fprint_unlocked {
-            app.fprint_stop.store(true, Ordering::Release);
+            app.fprint = None;
             if let Some(lock) = app.session_lock.take() {
                 lock.unlock();
                 let _ = event_queue.roundtrip(&mut app);
@@ -1267,7 +1277,8 @@ fn main() {
                     match res {
                         AuthResult::Success => {
                             info!("vexel-lock unlocked successfully");
-                            app.fprint_stop.store(true, Ordering::Release);
+                            // Dropping the verifier kills fprintd-verify and frees the reader.
+                            app.fprint = None;
                             if let Some(lock) = app.session_lock.take() {
                                 lock.unlock();
                                 let _ = event_queue.roundtrip(&mut app);

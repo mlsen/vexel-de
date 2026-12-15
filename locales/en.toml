@@ -53,6 +53,9 @@ auth_helper_error = "Auth helper error: {error}"
 auth_error = "Auth error: {error}"
 fprint_prompt = "Place your finger on the reader or enter password"
 fprint_retry = "Fingerprint not recognized — please try again"
+fprint_retry_scan = "Scan unclear — please place your finger again"
+fprint_exhausted = "Fingerprint locked after 3 attempts — please enter your password"
+fprint_unavailable = "Fingerprint reader not available — please enter your password"
 
 [polkit]
 title = "Authentication Required"
