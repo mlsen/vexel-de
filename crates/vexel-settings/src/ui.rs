@@ -683,56 +683,10 @@ impl SettingsRenderer {
         canvas.fill_rect_fast(0, 0, sb_w as i32, body_h as i32, c_title);
         canvas.fill_rect_fast(sb_w as i32 - 1, 0, 1, body_h as i32, c_border);
 
-        text.draw_text(
-            canvas,
-            "VEXEL DE",
-            (16.0 * s) as i32,
-            (12.0 * s) as i32,
-            (sb_w - 32.0 * s) as i32,
-            (20.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 14.5 * s,
-                bold: true,
-                color: c_text,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-        let subtitle_lbl = vexel_i18n::t("settings.subtitle");
-        text.draw_text(
-            canvas,
-            &subtitle_lbl,
-            (16.0 * s) as i32,
-            (31.0 * s) as i32,
-            (sb_w - 32.0 * s) as i32,
-            (15.0 * s) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 10.5 * s,
-                color: c_muted,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
-        );
-
-        // Quick Settings Search Box in Sidebar
+        // Sidebar header + search box are painted *after* the nav list (see below), so
+        // partially scrolled-out entries can never bleed over them.
         let search_y = 50.0 * s;
         let search_h = 26.0 * s;
-        let search_ph = vexel_i18n::t("common.search");
-        self.search_input_draw = Some(search_input.render(
-            canvas,
-            text,
-            10.0 * s,
-            search_y,
-            sb_w - 20.0 * s,
-            search_h,
-            s,
-            st.theme,
-            &search_ph,
-            11.0 * s,
-            None,
-        ));
 
         let filtered_nav = filtered_nav_entries(st.search_query);
 
@@ -831,6 +785,65 @@ impl SettingsRenderer {
             let thumb_y = nav_top + (avail_nav_h - thumb_h) * scroll_frac;
             canvas.fill_rounded_rect(track_x, thumb_y, 2.5 * s, thumb_h, 1.5 * s, c_border);
         }
+
+        // Clip the scrolled nav list: repaint the header band above it and the footer band
+        // below it, then draw header, search box and summary on top.
+        canvas.fill_rect_fast(0, 0, sb_w as i32 - 1, nav_top.floor() as i32, c_title);
+        canvas.fill_rect_fast(
+            0,
+            nav_bottom.ceil() as i32,
+            sb_w as i32 - 1,
+            (body_h - nav_bottom).max(0.0).ceil() as i32,
+            c_title,
+        );
+        text.draw_text(
+            canvas,
+            "VEXEL DE",
+            (16.0 * s) as i32,
+            (12.0 * s) as i32,
+            (sb_w - 32.0 * s) as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 14.5 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        let subtitle_lbl = vexel_i18n::t("settings.subtitle");
+        text.draw_text(
+            canvas,
+            &subtitle_lbl,
+            (16.0 * s) as i32,
+            (31.0 * s) as i32,
+            (sb_w - 32.0 * s) as i32,
+            (15.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 10.5 * s,
+                color: c_muted,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+
+        // Quick Settings Search Box in Sidebar
+        let search_ph = vexel_i18n::t("common.search");
+        self.search_input_draw = Some(search_input.render(
+            canvas,
+            text,
+            10.0 * s,
+            search_y,
+            sb_w - 20.0 * s,
+            search_h,
+            s,
+            st.theme,
+            &search_ph,
+            11.0 * s,
+            None,
+        ));
 
         // Sidebar bottom quick summary
         if let Some(stats) = st.stats {
