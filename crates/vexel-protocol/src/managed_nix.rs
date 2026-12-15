@@ -313,36 +313,246 @@ impl VexelManagedConfig {
     }
 }
 
-/// Atomically install `vexel-managed.nix` and optionally run `nixos-rebuild switch --flake /etc/nixos`.
-pub fn apply_managed_nix(cfg: &VexelManagedConfig, rebuild: bool) -> Result<String, String> {
-    let nix_content = cfg.to_nix_string()?;
-    let tmp = std::env::temp_dir().join(format!("vexel-managed-{}.nix", std::process::id()));
-    fs::write(&tmp, &nix_content).map_err(|e| format!("Failed to stage vexel-managed.nix: {e}"))?;
+/// Root-side apply script shared by `vexel-settings` and `vexel-store`.
+///
+/// Arguments: `$1` staged new file, `$2` staged copy of the content the caller based its edit
+/// on (empty string = the file must not exist yet), `$3` `1` to run `nixos-rebuild switch`.
+/// Refuses to write when the live file changed since it was read, replaces it atomically
+/// (`mv` within `/etc/nixos`) and restores the previous file when the rebuild fails.
+pub const MANAGED_APPLY_SCRIPT: &str = r#"set -eu
+export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
+src="$1"
+expected="$2"
+rebuild="$3"
+target=/etc/nixos/vexel-managed.nix
+if [ -n "$expected" ]; then
+  if ! cmp -s "$expected" "$target"; then
+    echo "/etc/nixos/vexel-managed.nix was changed in the meantime; reopen and try again." >&2
+    exit 3
+  fi
+elif [ -e "$target" ]; then
+  echo "/etc/nixos/vexel-managed.nix was created in the meantime; reopen and try again." >&2
+  exit 3
+fi
+backup=""
+if [ -e "$target" ]; then
+  backup=$(mktemp /etc/nixos/.vexel-managed.nix.bak.XXXXXX)
+  cp -p "$target" "$backup"
+fi
+new=$(mktemp /etc/nixos/.vexel-managed.nix.new.XXXXXX)
+trap 'rm -f "$new"' EXIT
+cat "$src" > "$new"
+chmod 0644 "$new"
+mv -f "$new" "$target"
+if [ "$rebuild" = 1 ]; then
+  echo "==> nixos-rebuild switch --flake /etc/nixos"
+  if ! nixos-rebuild switch --flake /etc/nixos; then
+    if [ -n "$backup" ]; then mv -f "$backup" "$target"; else rm -f "$target"; fi
+    echo "nixos-rebuild failed; the previous /etc/nixos/vexel-managed.nix was restored." >&2
+    exit 1
+  fi
+fi
+if [ -n "$backup" ]; then rm -f "$backup"; fi
+"#;
 
-    let script = if rebuild {
-        "install -m 0644 \"$1\" /etc/nixos/vexel-managed.nix && nixos-rebuild switch --flake /etc/nixos"
+/// True when `content` is exactly what VEXEL itself writes: either the installer's empty
+/// placeholder module or a file rendered by [`VexelManagedConfig::to_nix_string`].
+/// Anything else was edited by hand and must not be overwritten silently.
+pub fn is_managed_nix_pristine(content: &str) -> bool {
+    let body: String = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("")
+        .split_whitespace()
+        .collect();
+    if body == "{...}:{}" {
+        return true;
+    }
+    if !content.lines().any(|l| l.trim().starts_with(STATE_COMMENT_PREFIX)) {
+        return false;
+    }
+    match VexelManagedConfig::parse_nix(content).and_then(|c| c.to_nix_string()) {
+        Ok(rendered) => rendered.trim_end() == content.trim_end(),
+        Err(_) => false,
+    }
+}
+
+/// Read the live `vexel-managed.nix` for an edit: returns the raw content (None when absent)
+/// and the parsed state. Fails when the file was edited by hand.
+pub fn read_managed_nix_for_edit() -> Result<(Option<String>, VexelManagedConfig), String> {
+    match fs::read_to_string(VEXEL_MANAGED_NIX_PATH) {
+        Ok(content) => {
+            if !is_managed_nix_pristine(&content) {
+                return Err(format!(
+                    "{VEXEL_MANAGED_NIX_PATH} was edited by hand; VEXEL will not overwrite it. \
+                     Move your changes to configuration.nix or reset the file to the installer default."
+                ));
+            }
+            let cfg = VexelManagedConfig::parse_nix(&content)?;
+            Ok((Some(content), cfg))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok((None, VexelManagedConfig::default()))
+        }
+        Err(e) => Err(format!("{VEXEL_MANAGED_NIX_PATH}: {e}")),
+    }
+}
+
+/// Files staged with mode 0600 under `$XDG_RUNTIME_DIR` for [`MANAGED_APPLY_SCRIPT`];
+/// removed on drop.
+pub struct StagedManagedApply {
+    new_file: std::path::PathBuf,
+    expected_file: Option<std::path::PathBuf>,
+}
+
+impl StagedManagedApply {
+    pub fn new(cfg: &VexelManagedConfig, expected: Option<&str>) -> Result<Self, String> {
+        let nix_content = cfg.to_nix_string()?;
+        let new_file = write_private_temp("new", &nix_content)?;
+        let mut staged = Self {
+            new_file,
+            expected_file: None,
+        };
+        if let Some(exp) = expected {
+            staged.expected_file = Some(write_private_temp("expected", exp)?);
+        }
+        Ok(staged)
+    }
+
+    /// Positional arguments for [`MANAGED_APPLY_SCRIPT`].
+    pub fn script_args(&self, rebuild: bool) -> [String; 3] {
+        [
+            self.new_file.display().to_string(),
+            self.expected_file
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            if rebuild { "1".into() } else { "0".into() },
+        ]
+    }
+}
+
+impl Drop for StagedManagedApply {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.new_file);
+        if let Some(ref p) = self.expected_file {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn write_private_temp(kind: &str, content: &str) -> Result<std::path::PathBuf, String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| "XDG_RUNTIME_DIR is not set; cannot stage vexel-managed.nix".to_string())?;
+    let mut rnd = [0u8; 8];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut rnd))
+        .map_err(|e| format!("Failed to read /dev/urandom: {e}"))?;
+    let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let path = dir.join(format!("vexel-managed-{kind}-{suffix}.nix"));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("Failed to stage vexel-managed.nix: {e}"))?;
+    f.write_all(content.as_bytes())
+        .map_err(|e| format!("Failed to stage vexel-managed.nix: {e}"))?;
+    Ok(path)
+}
+
+impl VexelManagedConfig {
+    /// Three-way merge: take every field the user changed between `base` (what the editor
+    /// loaded) and `self` (the edited state) and apply it on top of `current` (the live file),
+    /// so concurrent edits from another app (e.g. packages added in VEXEL Store) survive.
+    pub fn merged_onto(&self, base: &Self, current: &Self) -> Self {
+        fn pick<T: Clone + PartialEq>(edited: &T, base: &T, current: &T) -> T {
+            if edited != base {
+                edited.clone()
+            } else {
+                current.clone()
+            }
+        }
+        let mut packages: Vec<String> = current
+            .packages
+            .iter()
+            .filter(|p| !(base.packages.contains(p) && !self.packages.contains(p)))
+            .cloned()
+            .collect();
+        for p in &self.packages {
+            if !base.packages.contains(p) && !packages.contains(p) {
+                packages.push(p.clone());
+            }
+        }
+        let mut out = Self {
+            theme: pick(&self.theme, &base.theme, &current.theme),
+            profile_dev: pick(&self.profile_dev, &base.profile_dev, &current.profile_dev),
+            profile_gaming: pick(&self.profile_gaming, &base.profile_gaming, &current.profile_gaming),
+            flatpak: pick(&self.flatpak, &base.flatpak, &current.flatpak),
+            snapshots: pick(&self.snapshots, &base.snapshots, &current.snapshots),
+            tpm2: pick(&self.tpm2, &base.tpm2, &current.tpm2),
+            secure_boot: pick(&self.secure_boot, &base.secure_boot, &current.secure_boot),
+            hibernation: pick(&self.hibernation, &base.hibernation, &current.hibernation),
+            fingerprint: pick(&self.fingerprint, &base.fingerprint, &current.fingerprint),
+            ocr: pick(&self.ocr, &base.ocr, &current.ocr),
+            screen_recording: pick(
+                &self.screen_recording,
+                &base.screen_recording,
+                &current.screen_recording,
+            ),
+            packages,
+            allow_unfree: pick(&self.allow_unfree, &base.allow_unfree, &current.allow_unfree),
+        };
+        out.normalize();
+        out
+    }
+}
+
+/// Apply the user's edits (`edited` relative to `base`) onto the live `vexel-managed.nix`
+/// and optionally run `nixos-rebuild switch --flake /etc/nixos`. Returns the status text and
+/// the state that is now on disk.
+pub fn apply_managed_nix(
+    base: &VexelManagedConfig,
+    edited: &VexelManagedConfig,
+    rebuild: bool,
+) -> Result<(String, VexelManagedConfig), String> {
+    let (current_raw, current) = read_managed_nix_for_edit()?;
+    let merged = edited.merged_onto(base, &current);
+    let staged = StagedManagedApply::new(&merged, current_raw.as_deref())?;
+    let pkexec = if Path::new("/run/wrappers/bin/pkexec").exists() {
+        "/run/wrappers/bin/pkexec"
     } else {
-        "install -m 0644 \"$1\" /etc/nixos/vexel-managed.nix"
+        "pkexec"
     };
-
-    let out = Command::new("pkexec")
-        .args(["sh", "-c", script, "vexel-managed-apply", &tmp.display().to_string()])
+    let out = Command::new(pkexec)
+        .args(["sh", "-c", MANAGED_APPLY_SCRIPT, "vexel-managed-apply"])
+        .args(staged.script_args(rebuild))
         .stdin(Stdio::null())
         .output();
-    let _ = fs::remove_file(&tmp);
+    drop(staged);
 
     match out {
-        Ok(o) if o.status.success() => Ok(if rebuild {
-            "VEXEL OS system configuration applied".to_string()
-        } else {
-            "Saved /etc/nixos/vexel-managed.nix".to_string()
-        }),
+        Ok(o) if o.status.success() => Ok((
+            if rebuild {
+                "VEXEL OS system configuration applied".to_string()
+            } else {
+                "Saved /etc/nixos/vexel-managed.nix".to_string()
+            },
+            merged,
+        )),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
             Err(if err.is_empty() {
                 "Failed to apply /etc/nixos/vexel-managed.nix".to_string()
             } else {
-                err
+                err.lines().last().unwrap_or_default().to_string()
             })
         }
         Err(e) => Err(format!("Failed to invoke pkexec: {e}")),
@@ -404,5 +614,45 @@ mod tests {
         let mut cfg = VexelManagedConfig::default();
         assert!(cfg.add_package("vlc; rm -rf /").is_err());
         assert!(validate_managed_theme("unknown-theme").is_err());
+    }
+
+    #[test]
+    fn pristine_detection_accepts_rendered_and_placeholder_only() {
+        let placeholder = "# Reserved for declarative GUI overrides from vexel-settings and vexel-store.\n{ ... }:\n{\n}\n";
+        assert!(is_managed_nix_pristine(placeholder));
+        let cfg = VexelManagedConfig {
+            snapshots: Some(true),
+            packages: vec!["vlc".into()],
+            ..Default::default()
+        };
+        let rendered = cfg.to_nix_string().unwrap();
+        assert!(is_managed_nix_pristine(&rendered));
+        let edited = rendered.replace("    vlc\n", "    vlc\n    gimp\n");
+        assert!(!is_managed_nix_pristine(&edited));
+        assert!(!is_managed_nix_pristine("{ ... }:\n{\n  services.foo.enable = true;\n}\n"));
+    }
+
+    #[test]
+    fn merge_keeps_concurrent_package_additions() {
+        let base = VexelManagedConfig {
+            packages: vec!["vlc".into()],
+            ..Default::default()
+        };
+        let mut edited = base.clone();
+        edited.snapshots = Some(true);
+        let current = VexelManagedConfig {
+            packages: vec!["gimp".into(), "vlc".into()],
+            profile_dev: Some(true),
+            ..Default::default()
+        };
+        let merged = edited.merged_onto(&base, &current);
+        assert_eq!(merged.snapshots, Some(true));
+        assert_eq!(merged.profile_dev, Some(true));
+        assert_eq!(merged.packages, vec!["gimp", "vlc"]);
+
+        let mut removed = base.clone();
+        removed.remove_package("vlc");
+        let merged = removed.merged_onto(&base, &current);
+        assert_eq!(merged.packages, vec!["gimp"]);
     }
 }

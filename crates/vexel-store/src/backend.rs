@@ -1118,35 +1118,39 @@ fn is_known_unfree_attr(attr: &str) -> bool {
     )
 }
 
-fn apply_managed_nix_streaming(
-    cfg: &vexel_protocol::VexelManagedConfig,
+/// Re-read the live `vexel-managed.nix`, apply `edit` to it and install it with a rebuild.
+/// Reading at apply time keeps concurrent changes from VEXEL Settings intact; the root
+/// script refuses to write if the file changed between this read and the write.
+fn update_managed_nix_streaming(
+    edit: impl FnOnce(&mut vexel_protocol::VexelManagedConfig) -> Result<(), String>,
     evt_tx: &Sender<WorkerEvent>,
 ) -> Result<(), String> {
-    let nix_content = cfg.to_nix_string()?;
-    let tmp = std::env::temp_dir().join(format!("vexel-store-managed-{}.nix", std::process::id()));
-    fs::write(&tmp, &nix_content).map_err(|e| format!("Failed to stage vexel-managed.nix: {e}"))?;
-    let tmp_str = tmp.display().to_string();
-    let script =
-        "install -m 0644 \"$1\" /etc/nixos/vexel-managed.nix && nixos-rebuild switch --flake /etc/nixos";
-    let res = match privileged_sh_cmd(script, &[&tmp_str]) {
+    let (current_raw, mut cfg) = vexel_protocol::read_managed_nix_for_edit()?;
+    edit(&mut cfg)?;
+    let staged = vexel_protocol::StagedManagedApply::new(&cfg, current_raw.as_deref())?;
+    let args = staged.script_args(true);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match privileged_sh_cmd(vexel_protocol::MANAGED_APPLY_SCRIPT, &arg_refs) {
         Ok(cmd) => run_cmd_streaming_both(cmd, evt_tx),
         Err(e) => Err(e),
-    };
-    let _ = fs::remove_file(&tmp);
-    res
+    }
 }
 
 fn run_nix_profile_add(attr: &str, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
     if vexel_protocol::is_vexel_os_managed_available() {
-        let mut cfg = vexel_protocol::VexelManagedConfig::load_default();
-        cfg.add_package(attr)?;
-        if is_known_unfree_attr(attr) {
-            cfg.allow_unfree = Some(true);
-        }
         let _ = evt_tx.send(WorkerEvent::TaskLog(format!(
             "Declarative VEXEL OS mode: adding '{attr}' to /etc/nixos/vexel-managed.nix…"
         )));
-        return apply_managed_nix_streaming(&cfg, evt_tx);
+        return update_managed_nix_streaming(
+            |cfg| {
+                cfg.add_package(attr)?;
+                if is_known_unfree_attr(attr) {
+                    cfg.allow_unfree = Some(true);
+                }
+                Ok(())
+            },
+            evt_tx,
+        );
     }
     let flake_ref = format!("nixpkgs#{attr}");
     let allow_unfree = is_known_unfree_attr(attr);
@@ -1179,12 +1183,16 @@ fn run_nix_profile_remove(
         || (vexel_protocol::is_vexel_os_managed_available()
             && vexel_protocol::VexelManagedConfig::load_default().has_package(attr))
     {
-        let mut cfg = vexel_protocol::VexelManagedConfig::load_default();
-        cfg.remove_package(attr);
         let _ = evt_tx.send(WorkerEvent::TaskLog(format!(
             "Declarative VEXEL OS mode: removing '{attr}' from /etc/nixos/vexel-managed.nix…"
         )));
-        let res = apply_managed_nix_streaming(&cfg, evt_tx);
+        let res = update_managed_nix_streaming(
+            |cfg| {
+                cfg.remove_package(attr);
+                Ok(())
+            },
+            evt_tx,
+        );
         let list = query_profile_list();
         return (res, list);
     }

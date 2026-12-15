@@ -19,8 +19,9 @@ pub use config::{
     TerminalConfig, UpdatesConfig, VexelConfig, WindowRule,
 };
 pub use managed_nix::{
-    apply_managed_nix, is_vexel_os_managed_available, validate_managed_pkg_attr,
-    validate_managed_theme, VexelManagedConfig, VEXEL_MANAGED_NIX_PATH,
+    apply_managed_nix, is_managed_nix_pristine, is_vexel_os_managed_available,
+    read_managed_nix_for_edit, validate_managed_pkg_attr, validate_managed_theme,
+    StagedManagedApply, VexelManagedConfig, MANAGED_APPLY_SCRIPT, VEXEL_MANAGED_NIX_PATH,
 };
 pub use ipc::{
     decode_vxsh_rgba, DebugSnapshot, DesktopStateInfo, IpcError, IpcMethod, IpcRequest,

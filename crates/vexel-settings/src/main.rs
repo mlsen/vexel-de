@@ -100,6 +100,8 @@ fn parse_initial_page(page_arg: Option<&str>) -> SettingsPage {
         .unwrap_or(SettingsPage::Appearance)
 }
 
+type ManagedApplyResult = Result<(String, vexel_protocol::VexelManagedConfig), String>;
+
 struct SettingsApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -146,10 +148,13 @@ struct SettingsApp {
     tools_state: ToolsPageState,
     tools_worker: ToolsWorker,
     managed_nix: vexel_protocol::VexelManagedConfig,
+    /// State of `vexel-managed.nix` when it was last read; Apply merges only the user's
+    /// changes relative to this onto the live file.
+    managed_nix_base: vexel_protocol::VexelManagedConfig,
     managed_nix_available: bool,
     managed_nix_dirty: bool,
     managed_nix_busy: bool,
-    managed_nix_rx: Option<Receiver<Result<String, String>>>,
+    managed_nix_rx: Option<Receiver<ManagedApplyResult>>,
 
     // Discovered installed fonts & pagination (loaded lazily on Fonts page)
     fonts_loaded: bool,
@@ -1494,6 +1499,7 @@ impl SettingsApp {
             }
             SettingsHit::ApplyManagedNix => {
                 if self.managed_nix_available && !self.managed_nix_busy {
+                    let base = self.managed_nix_base.clone();
                     let cfg = self.managed_nix.clone();
                     let (tx, rx) = mpsc::channel();
                     self.managed_nix_busy = true;
@@ -1502,7 +1508,7 @@ impl SettingsApp {
                     let _ = std::thread::Builder::new()
                         .name("vexel-managed-apply".into())
                         .spawn(move || {
-                            let res = vexel_protocol::apply_managed_nix(&cfg, true);
+                            let res = vexel_protocol::apply_managed_nix(&base, &cfg, true);
                             let _ = tx.send(res);
                         });
                     self.mark_dirty();
@@ -1807,6 +1813,7 @@ fn main() {
     let mut new_cmd_input = TextInput::new();
     new_cmd_input.focused = false;
 
+    let managed_nix_initial = vexel_protocol::VexelManagedConfig::load_default();
     let mut app = SettingsApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -1850,7 +1857,8 @@ fn main() {
         time_worker: TimeWorker::spawn(),
         tools_state: ToolsPageState::default(),
         tools_worker: ToolsWorker::spawn(),
-        managed_nix: vexel_protocol::VexelManagedConfig::load_default(),
+        managed_nix: managed_nix_initial.clone(),
+        managed_nix_base: managed_nix_initial,
         managed_nix_available: vexel_protocol::is_vexel_os_managed_available(),
         managed_nix_dirty: false,
         managed_nix_busy: false,
@@ -2156,8 +2164,10 @@ fn main() {
                 app.managed_nix_busy = false;
                 app.managed_nix_rx = None;
                 match res {
-                    Ok(msg) => {
+                    Ok((msg, applied)) => {
                         app.managed_nix_dirty = false;
+                        app.managed_nix = applied.clone();
+                        app.managed_nix_base = applied;
                         app.set_status(msg);
                     }
                     Err(err) => {
