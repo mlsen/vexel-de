@@ -364,6 +364,7 @@ impl VexelState {
         }
         match command.spawn() {
             Ok(child) => {
+                move_into_app_scope(&program, child.id());
                 self.track_child(child);
                 info!(command = cmd, resolved = %resolved.display(), wayland_display = %self.socket_name, "spawned Wayland app");
             }
@@ -761,4 +762,99 @@ impl VexelState {
         }
     }
 
+}
+
+/// Systemd unit name for a launched app: `app-vexel-<name>-<pid>.scope`.
+/// Only `[A-Za-z0-9:_.-]` are valid in unit names; everything else becomes `_`, and the
+/// name part is capped so the unit stays far below systemd's 255-byte limit.
+pub(crate) fn app_scope_unit_name(program: &str, pid: u32) -> String {
+    let base = std::path::Path::new(program)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut name: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if name.is_empty() || name.chars().all(|c| c == '_' || c == '.') {
+        name = "app".into();
+    }
+    format!("app-vexel-{name}-{pid}.scope")
+}
+
+/// Moves a freshly spawned app into its own transient user scope, so systemd-oomd (and
+/// `systemctl --user`) can act on a single app instead of the whole session scope.
+/// Runs on a short-lived thread; failure is only logged and never affects the launch.
+fn move_into_app_scope(program: &str, pid: u32) {
+    let unit = app_scope_unit_name(program, pid);
+    let spawned = std::thread::Builder::new()
+        .name("vexel-app-scope".into())
+        .spawn(move || {
+            let out = Command::new("busctl")
+                .args([
+                    "--user",
+                    "--quiet",
+                    "call",
+                    "org.freedesktop.systemd1",
+                    "/org/freedesktop/systemd1",
+                    "org.freedesktop.systemd1.Manager",
+                    "StartTransientUnit",
+                    "ssa(sv)a(sa(sv))",
+                    &unit,
+                    "fail",
+                    "2",
+                    "PIDs",
+                    "au",
+                    "1",
+                    &pid.to_string(),
+                    "CollectMode",
+                    "s",
+                    "inactive-or-failed",
+                    "0",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output();
+            match out {
+                Ok(o) if o.status.success() => tracing::debug!(unit = %unit, "moved app into its own scope"),
+                Ok(o) => tracing::debug!(
+                    unit = %unit,
+                    error = %String::from_utf8_lossy(&o.stderr).trim(),
+                    "could not create app scope"
+                ),
+                Err(e) => tracing::debug!(unit = %unit, error = %e, "busctl unavailable, app stays in session scope"),
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "could not start app scope thread");
+    }
+}
+
+#[cfg(test)]
+mod app_scope_tests {
+    use super::app_scope_unit_name;
+
+    #[test]
+    fn app_scope_names_are_valid_systemd_unit_names() {
+        assert_eq!(app_scope_unit_name("firefox", 42), "app-vexel-firefox-42.scope");
+        assert_eq!(
+            app_scope_unit_name("/nix/store/abc-foo/bin/vexel-files", 7),
+            "app-vexel-vexel-files-7.scope"
+        );
+        assert_eq!(app_scope_unit_name("my app (beta)", 1), "app-vexel-my_app__beta_-1.scope");
+        assert_eq!(app_scope_unit_name("", 9), "app-vexel-app-9.scope");
+        assert_eq!(app_scope_unit_name("äöü", 3), "app-vexel-app-3.scope");
+        let long = app_scope_unit_name(&"x".repeat(500), u32::MAX);
+        assert!(long.len() < 100);
+        let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '-');
+        assert!(app_scope_unit_name("we!rd$name\\x", 5).chars().all(valid));
+    }
 }
