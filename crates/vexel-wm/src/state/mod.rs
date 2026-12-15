@@ -920,11 +920,15 @@ impl VexelState {
             Some(smithay::output::Scale::Fractional(scale_f64)),
             None,
         );
-        let mut map = layer_map_for_output(&output);
-        map.arrange();
-        for layer in map.layers() {
-            Self::set_surface_tree_preferred_scale(layer.wl_surface(), scale_f64);
-            layer.layer_surface().send_pending_configure();
+        {
+            // The guard must be dropped before `relayout_outputs`, which locks the same
+            // per-output layer map again (std Mutex: self-deadlock, the whole WM froze).
+            let mut map = layer_map_for_output(&output);
+            map.arrange();
+            for layer in map.layers() {
+                Self::set_surface_tree_preferred_scale(layer.wl_surface(), scale_f64);
+                layer.layer_surface().send_pending_configure();
+            }
         }
         self.relayout_outputs();
         self.title_cache.clear();
@@ -1136,13 +1140,10 @@ impl VexelState {
             ocfg.x = Some(geo.loc.x);
             ocfg.y = Some(geo.loc.y);
             ocfg.primary = primary_name.as_deref() == Some(name.as_str());
-            if let Some(mode) = out.current_mode() {
-                ocfg.mode = Some(vexel_protocol::output_profiles::format_output_mode(
-                    mode.size.w,
-                    mode.size.h,
-                    mode.refresh,
-                ));
-            }
+            // Only a mode the user picked (Settings / vexel.kdl / an earlier profile) is
+            // remembered. Recording whatever the monitor runs would pin it: a VM could no
+            // longer follow its window size, and auto-DPI would scale for a stale size.
+            ocfg.mode = self.config.outputs.get(&name).and_then(|c| c.mode.clone());
             snapshot.insert(name, ocfg);
         }
         if self.learned_profiles.profiles.get(&full_key) == Some(&snapshot) {
@@ -3399,6 +3400,25 @@ mod tests {
         assert_eq!(snap.compositor, "vexel-wm");
         assert!(!snap.outputs.is_empty());
         assert_eq!(snap.desktops.active, 1);
+    }
+
+    #[test]
+    fn single_output_scale_does_not_deadlock_on_layer_map() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        // Used to hold the layer-map lock while relayout_outputs locked it again.
+        assert!(state.apply_single_output_scale("TEST-1", 1.5));
+        assert_eq!(state.outputs[0].current_scale().fractional_scale(), 1.5);
+        assert_eq!(state.theme.typography.ui_scale, 1.5);
+    }
+
+    #[test]
+    fn theme_switch_keeps_live_output_scale() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        // Auto-DPI picked 1.75 while vexel.kdl only carries the fallback `ui { scale }`.
+        state.config.ui_scale = Some(1.25);
+        state.theme.typography.ui_scale = 1.75;
+        state.load_theme("catppuccin-mocha").unwrap();
+        assert_eq!(state.theme.typography.ui_scale, 1.75);
     }
 
     #[test]

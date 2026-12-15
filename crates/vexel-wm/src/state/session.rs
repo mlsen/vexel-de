@@ -391,6 +391,13 @@ impl VexelState {
         let mut theme = Theme::from_file(&path)
             .map_err(|e| format!("failed to load theme from {}: {e}", path.display()))?;
         self.config.apply_to_theme(&mut theme);
+        // `ui { scale }` is only the fallback when no output reports a DPI; the live scale
+        // comes from the outputs (auto-DPI, per-output overrides, Super+7..0). A theme
+        // switch must not reset e.g. an auto-detected 1.75 to the config's 1.25; scale
+        // changes in vexel.kdl are applied by `reload_config_and_theme` afterwards.
+        if !self.outputs.is_empty() {
+            theme.typography.ui_scale = self.theme.typography.ui_scale;
+        }
         let display_name = theme.meta.name.clone();
         self.theme = theme;
         self.title_cache.clear();
