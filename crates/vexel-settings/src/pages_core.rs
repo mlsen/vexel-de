@@ -3270,7 +3270,7 @@ impl SettingsRenderer {
         } else {
             let m = st.managed_nix;
             let theme_synced = m.theme.as_deref() == Some(st.config.theme.as_str());
-            let toggles: [(&str, &str, bool, SettingsHit); 11] = [
+            let toggles: [(&str, &str, bool, SettingsHit); 10] = [
                 (
                     "settings.system.managed_theme",
                     "settings.system.managed_theme_desc",
@@ -3308,12 +3308,6 @@ impl SettingsRenderer {
                     SettingsHit::ToggleManagedTpm2,
                 ),
                 (
-                    "settings.system.managed_secureboot",
-                    "settings.system.managed_secureboot_desc",
-                    m.secure_boot.unwrap_or(false),
-                    SettingsHit::ToggleManagedSecureBoot,
-                ),
-                (
                     "settings.system.managed_hibernation",
                     "settings.system.managed_hibernation_desc",
                     m.hibernation.unwrap_or(false),
@@ -3338,7 +3332,17 @@ impl SettingsRenderer {
                     SettingsHit::ToggleManagedScreenRec,
                 ),
             ];
-            for (title_k, desc_k, val, hit) in toggles {
+            // VEXEL OS only ships sbctl tooling (no signed boot chain yet), so the Secure Boot
+            // row is shown only to users whose vexel-managed.nix already sets it.
+            let secure_boot_row = m.secure_boot.map(|v| {
+                (
+                    "settings.system.managed_secureboot",
+                    "settings.system.managed_secureboot_desc",
+                    v,
+                    SettingsHit::ToggleManagedSecureBoot,
+                )
+            });
+            for (title_k, desc_k, val, hit) in toggles.into_iter().chain(secure_boot_row) {
                 cy = self.draw_switch_row(
                     canvas,
                     text,
