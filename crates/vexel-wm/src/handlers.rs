@@ -126,7 +126,7 @@ impl CompositorHandler for VexelState {
                 if let Ok((blocker, source)) = acquire_point.generate_blocker() {
                     let surface_weak = surface.downgrade();
                     let dh_clone = dh.clone();
-                    let _ = state.loop_handle.insert_source(source, move |_, _, state| {
+                    let res = state.loop_handle.insert_source(source, move |_, _, state| {
                         if let Ok(surf) = surface_weak.upgrade() {
                             if let Ok(client) = dh_clone.get_client(surf.id()) {
                                 if let Some(data) = client.get_data::<ClientState>() {
@@ -136,7 +136,12 @@ impl CompositorHandler for VexelState {
                         }
                         Ok(())
                     });
-                    add_blocker(surface, blocker);
+                    // Without a registered source nobody would ever clear the blocker
+                    // and the surface would stay frozen forever.
+                    match res {
+                        Ok(_) => add_blocker(surface, blocker),
+                        Err(err) => warn!(error = %err, "failed to watch explicit-sync acquire point"),
+                    }
                 }
             }
         });
@@ -661,6 +666,14 @@ impl WlrLayerShellHandler for VexelState {
 }
 
 impl XdgShellHandler for VexelState {
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        self.sync_foreign_toplevel_metadata(surface.wl_surface());
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.sync_foreign_toplevel_metadata(surface.wl_surface());
+    }
+
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
     }

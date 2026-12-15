@@ -1,5 +1,8 @@
 use super::*;
 
+/// Minimum interval between ext-idle-notify activity resets.
+const IDLE_NOTIFY_THROTTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
 impl VexelState {
     pub fn resolve_first_party_bin(&self, program: &str) -> PathBuf {
         if let Some(ref dev_dir) = self.dev_bin_dir {
@@ -711,8 +714,18 @@ impl VexelState {
     }
 
     pub fn touch_activity(&mut self) {
-        self.last_user_activity = Instant::now();
-        self.idle_notifier_state.notify_activity(&self.seat);
+        let now = Instant::now();
+        self.last_user_activity = now;
+        // Called for every input event (1 kHz mice): resetting every idle timer each
+        // time is wasted work. The first event after a pause always goes through, so
+        // idle clients are woken immediately.
+        if self
+            .last_idle_notify
+            .is_none_or(|t| now.duration_since(t) >= IDLE_NOTIFY_THROTTLE)
+        {
+            self.last_idle_notify = Some(now);
+            self.idle_notifier_state.notify_activity(&self.seat);
+        }
         if self.dpms_off {
             self.dpms_off = false;
             self.dpms_dirty = true;

@@ -405,6 +405,8 @@ pub struct VexelState {
     pub output_damage_gen: HashMap<String, u64>,
     /// Timestamp of last user keyboard/pointer activity for optional Idle Auto-Lock.
     pub last_user_activity: Instant,
+    /// Last time ext-idle-notify was told about activity (throttled, see `touch_activity`).
+    pub last_idle_notify: Option<Instant>,
     /// When set via `CaptureScreen` IPC, next rendered frame writes a raw RGBA dump to this path.
     pub pending_screenshot: Option<PathBuf>,
     /// When set via `CaptureWindowThumbnail` IPC, next render pass writes a downscaled `VXSH` thumbnail.
@@ -683,6 +685,7 @@ impl VexelState {
             damage_generation: 1,
             output_damage_gen: HashMap::new(),
             last_user_activity: Instant::now(),
+            last_idle_notify: None,
             pending_screenshot: None,
             pending_window_thumb: None,
             pending_vt_switch: None,
@@ -2858,6 +2861,43 @@ impl VexelState {
         self.notify_shell("windows_changed");
     }
 
+    /// Push title / app_id changes to ext-foreign-toplevel-list clients. Driven by the
+    /// xdg_toplevel set_title / set_app_id hooks instead of every surface commit.
+    pub fn sync_foreign_toplevel_metadata(&mut self, surface: &WlSurface) {
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t.wl_surface() == surface).unwrap_or(false))
+            .cloned()
+        else {
+            return;
+        };
+        let key = Self::surface_key(surface);
+        let (cur_title, cur_app_id) = Self::window_title_and_app_id(&window);
+        if let Some(meta) = self.window_meta.get_mut(&key) {
+            let mut changed = false;
+            if meta.last_foreign_title != cur_title {
+                meta.last_foreign_title = cur_title.clone();
+                if let Some(ref handle) = meta.foreign_handle {
+                    handle.send_title(&cur_title);
+                }
+                changed = true;
+            }
+            if meta.last_foreign_app_id != cur_app_id {
+                meta.last_foreign_app_id = cur_app_id.clone();
+                if let Some(ref handle) = meta.foreign_handle {
+                    handle.send_app_id(&cur_app_id);
+                }
+                changed = true;
+            }
+            if changed {
+                if let Some(ref handle) = meta.foreign_handle {
+                    handle.send_done();
+                }
+            }
+        }
+    }
+
     pub fn handle_xdg_commit(&mut self, surface: &WlSurface) {
         let window = self
             .space
@@ -2881,31 +2921,7 @@ impl VexelState {
 
             self.apply_window_rules_if_needed(&window);
 
-            // Sync ext-foreign-toplevel-list-v1 metadata when title or app_id changes
             let key = Self::surface_key(surface);
-            let (cur_title, cur_app_id) = Self::window_title_and_app_id(&window);
-            if let Some(meta) = self.window_meta.get_mut(&key) {
-                let mut changed = false;
-                if meta.last_foreign_title != cur_title {
-                    meta.last_foreign_title = cur_title.clone();
-                    if let Some(ref handle) = meta.foreign_handle {
-                        handle.send_title(&cur_title);
-                    }
-                    changed = true;
-                }
-                if meta.last_foreign_app_id != cur_app_id {
-                    meta.last_foreign_app_id = cur_app_id.clone();
-                    if let Some(ref handle) = meta.foreign_handle {
-                        handle.send_app_id(&cur_app_id);
-                    }
-                    changed = true;
-                }
-                if changed {
-                    if let Some(ref handle) = meta.foreign_handle {
-                        handle.send_done();
-                    }
-                }
-            }
             if self
                 .active_toplevel_drag
                 .as_ref()
