@@ -654,7 +654,13 @@ impl VexelState {
             match VexelConfig::from_file(path) {
                 Ok(cfg) => {
                     info!(path = %path.display(), binds = cfg.keybinds.len(), "reloaded vexel.kdl");
+                    self.explicit_outputs = cfg.outputs.clone();
+                    self.explicit_output_scales = cfg.output_scales.clone();
                     self.config = cfg;
+                    // Re-apply the current monitor profile on top of the new explicit
+                    // values, so a reload neither forgets nor re-learns it.
+                    self.merge_output_profile_into_config();
+                    self.output_modes_dirty = true;
                 }
                 Err(err) => {
                     warn!(error = %err, "failed to reload vexel.kdl");

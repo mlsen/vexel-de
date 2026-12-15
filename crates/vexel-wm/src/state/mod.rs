@@ -338,7 +338,19 @@ pub struct VexelState {
     pub desktop_slide_anim: Option<(Instant, i8)>,
 
     pub config_path: Option<PathBuf>,
+    /// Effective config: `vexel.kdl` plus the matching monitor profile merged into
+    /// `outputs` / `output_scales`. Never written back to disk by the WM.
     pub config: VexelConfig,
+    /// `outputs {}` / `output_scales` exactly as the user wrote them in `vexel.kdl`.
+    pub explicit_outputs: HashMap<String, vexel_protocol::OutputConfig>,
+    pub explicit_output_scales: HashMap<String, f32>,
+    /// Auto-learned docked/undocked layouts (`$XDG_STATE_HOME/vexel/output-profiles.json`).
+    pub learned_profiles: vexel_protocol::output_profiles::LearnedOutputProfiles,
+    pub learned_profiles_path: Option<PathBuf>,
+    /// Pending debounced write of the learned profile for the current monitor set.
+    pub profile_snapshot_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// Output modes in `config.outputs` changed; the DRM backend applies them via modeset.
+    pub output_modes_dirty: bool,
     pub themes_dir: PathBuf,
     pub theme: Theme,
     pub socket_name: String,
@@ -556,6 +568,11 @@ impl VexelState {
                 }
             });
 
+        let learned_profiles_path = if cfg!(test) {
+            None
+        } else {
+            vexel_protocol::output_profiles::LearnedOutputProfiles::default_path()
+        };
         Self {
             start_time: Instant::now(),
             display_handle: dh,
@@ -623,6 +640,15 @@ impl VexelState {
             window_anims: HashMap::new(),
             desktop_slide_anim: None,
             config_path,
+            explicit_outputs: config.outputs.clone(),
+            explicit_output_scales: config.output_scales.clone(),
+            learned_profiles: learned_profiles_path
+                .as_deref()
+                .map(vexel_protocol::output_profiles::LearnedOutputProfiles::load)
+                .unwrap_or_default(),
+            learned_profiles_path,
+            profile_snapshot_timer: None,
+            output_modes_dirty: true,
             config,
             themes_dir,
             theme,
@@ -898,7 +924,6 @@ impl VexelState {
             layer.layer_surface().send_pending_configure();
         }
         self.relayout_outputs();
-        self.snapshot_current_output_profile();
         self.title_cache.clear();
         self.wallpaper_cache.clear();
         self.blurred_wallpaper_cache.clear();
@@ -928,43 +953,43 @@ impl VexelState {
         height: Option<i32>,
         refresh_mhz: Option<i32>,
     ) -> bool {
-        let Some(output) = self.outputs.iter().find(|o| o.name() == name).cloned() else {
+        if !self.outputs.iter().any(|o| o.name() == name) {
             return false;
-        };
-        if primary == Some(true) {
-            for ocfg in self.config.outputs.values_mut() {
-                ocfg.primary = false;
+        }
+        // Settings sends explicit user choices: they are both explicit config (what
+        // vexel-settings writes to vexel.kdl) and part of the effective config.
+        for outputs in [&mut self.explicit_outputs, &mut self.config.outputs] {
+            if primary == Some(true) {
+                for ocfg in outputs.values_mut() {
+                    ocfg.primary = false;
+                }
+            }
+            let entry = outputs.entry(name.to_string()).or_default();
+            if let Some(nx) = x {
+                entry.x = Some(nx.clamp(-16384, 16384));
+            }
+            if let Some(ny) = y {
+                entry.y = Some(ny.clamp(-16384, 16384));
+            }
+            if let Some(tr) = transform {
+                entry.transform = tr;
+            }
+            if let Some(pr) = primary {
+                entry.primary = pr;
+            }
+            if let (Some(w), Some(h)) = (width, height) {
+                entry.mode = Some(match refresh_mhz {
+                    Some(hz) => vexel_protocol::output_profiles::format_output_mode(w, h, hz),
+                    None => format!("{w}x{h}"),
+                });
             }
         }
-        let entry = self.config.outputs.entry(name.to_string()).or_default();
-        if let Some(nx) = x {
-            entry.x = Some(nx.clamp(-16384, 16384));
-        }
-        if let Some(ny) = y {
-            entry.y = Some(ny.clamp(-16384, 16384));
-        }
-        if let Some(tr) = transform {
-            entry.transform = tr;
-        }
-        if let Some(pr) = primary {
-            entry.primary = pr;
-        }
-        if let (Some(w), Some(h)) = (width, height) {
-            let hz = refresh_mhz.unwrap_or(60_000);
-            let target_mode = output
-                .modes()
-                .into_iter()
-                .find(|m| m.size.w == w && m.size.h == h && (m.refresh - hz).abs() <= 1000)
-                .unwrap_or(smithay::output::Mode {
-                    size: (w.max(320), h.max(200)).into(),
-                    refresh: hz.max(24_000),
-                });
-            output.change_current_state(Some(target_mode), None, None, None);
-            entry.mode = Some(format!("{w}x{h}@{:.0}", hz as f32 / 1000.0));
+        if width.is_some() && height.is_some() {
+            // The DRM backend performs the real modeset on its next iteration.
+            self.output_modes_dirty = true;
         }
 
         self.relayout_outputs();
-        self.snapshot_current_output_profile();
         self.title_cache.clear();
         self.wallpaper_cache.clear();
         self.blurred_wallpaper_cache.clear();
@@ -991,41 +1016,69 @@ impl VexelState {
         )
     }
 
-    /// If `config.output_profiles` has a saved layout for the currently connected monitor set
-    /// (docked vs. undocked), apply its scales/positions/transforms/primary flag automatically.
-    pub fn apply_matching_output_profile(&mut self) -> bool {
-        if self.outputs.is_empty() || self.config.output_profiles.is_empty() {
-            return false;
+    /// Rebuild the effective `config.outputs` / `config.output_scales` from the explicit
+    /// `vexel.kdl` values plus the profile matching the connected monitors: a profile
+    /// written in `vexel.kdl` (`output-profile`) first, else an auto-learned one.
+    /// Explicit fields always win. Returns the applied profile key, if any.
+    pub fn merge_output_profile_into_config(&mut self) -> Option<String> {
+        self.config.outputs = self.explicit_outputs.clone();
+        self.config.output_scales = self.explicit_output_scales.clone();
+        if self.outputs.is_empty() {
+            return None;
         }
         let (full_key, conn_key) = self.active_output_profile_keys();
-        let Some(profile) = self
+        let profile = self
             .config
             .output_profiles
             .get(&full_key)
             .or_else(|| self.config.output_profiles.get(&conn_key))
-            .cloned()
-        else {
+            .or_else(|| self.learned_profiles.lookup(&full_key, &conn_key))?
+            .clone();
+        let key = full_key;
+        let explicit_primary = self.explicit_outputs.values().any(|o| o.primary);
+        for out in &self.outputs {
+            let name = out.name();
+            let learned = profile.get(&name);
+            let mut merged = vexel_protocol::output_profiles::merge_output_config(
+                self.explicit_outputs.get(&name),
+                learned,
+            );
+            if !explicit_primary {
+                merged.primary = learned.is_some_and(|l| l.primary);
+            }
+            if let Some(scale) = merged.scale {
+                self.config
+                    .output_scales
+                    .entry(name.clone())
+                    .or_insert(scale.clamp(0.5, 3.0));
+            }
+            if merged != vexel_protocol::OutputConfig::default() {
+                self.config.outputs.insert(name, merged);
+            }
+        }
+        Some(key)
+    }
+
+    /// Hotplug: apply the matching monitor profile (scales, positions, transforms,
+    /// primary, modes). Returns `true` if a profile matched and the layout was applied.
+    pub fn apply_matching_output_profile(&mut self) -> bool {
+        let applied = self.merge_output_profile_into_config();
+        self.output_modes_dirty = true;
+        let Some(key) = applied else {
             return false;
         };
-        info!(
-            profile = %full_key,
-            outputs = profile.len(),
-            "restoring matching monitor profile"
-        );
-        for (name, ocfg) in profile {
-            if let Some(scale) = ocfg.scale {
-                let s = scale.clamp(0.5, 3.0);
-                self.config.output_scales.insert(name.clone(), s);
-                if let Some(out) = self.outputs.iter().find(|o| o.name() == name) {
-                    out.change_current_state(
-                        None,
-                        None,
-                        Some(smithay::output::Scale::Fractional(s as f64)),
-                        None,
-                    );
-                }
-            }
-            self.config.outputs.insert(name, ocfg);
+        info!(profile = %key, "restoring matching monitor profile");
+        let scales: Vec<(String, f32)> = self
+            .outputs
+            .iter()
+            .filter_map(|o| {
+                let want = *self.config.output_scales.get(&o.name())?;
+                let cur = o.current_scale().fractional_scale() as f32;
+                ((want - cur).abs() > 1e-3).then(|| (o.name(), want))
+            })
+            .collect();
+        for (name, scale) in scales {
+            self.apply_single_output_scale(&name, scale);
         }
         self.relayout_outputs();
         self.title_cache.clear();
@@ -1040,12 +1093,32 @@ impl VexelState {
         true
     }
 
-    /// Snapshot the current connected monitors' configuration into `config.output_profiles`
-    /// so unplugging/re-docking automatically restores this arrangement.
+    /// The user changed scale/position/mode: remember this arrangement for the current
+    /// monitor set, debounced so key repeat or slider drags write the file only once.
+    pub fn schedule_output_profile_snapshot(&mut self) {
+        if self.profile_snapshot_timer.is_some() || self.learned_profiles_path.is_none() {
+            return;
+        }
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_secs(2));
+        match self.loop_handle.insert_source(timer, |_, _, state| {
+            state.profile_snapshot_timer = None;
+            state.snapshot_current_output_profile();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        }) {
+            Ok(token) => self.profile_snapshot_timer = Some(token),
+            Err(err) => warn!(error = %err, "failed to schedule monitor profile snapshot"),
+        }
+    }
+
+    /// Store the current arrangement as the learned profile for the connected monitors
+    /// in the state file (atomic write). `vexel.kdl` is never touched.
     pub fn snapshot_current_output_profile(&mut self) {
         if self.outputs.is_empty() {
             return;
         }
+        let Some(path) = self.learned_profiles_path.clone() else {
+            return;
+        };
         let (full_key, _) = self.active_output_profile_keys();
         if full_key.is_empty() {
             return;
@@ -1060,13 +1133,21 @@ impl VexelState {
             ocfg.x = Some(geo.loc.x);
             ocfg.y = Some(geo.loc.y);
             ocfg.primary = primary_name.as_deref() == Some(name.as_str());
+            if let Some(mode) = out.current_mode() {
+                ocfg.mode = Some(vexel_protocol::output_profiles::format_output_mode(
+                    mode.size.w,
+                    mode.size.h,
+                    mode.refresh,
+                ));
+            }
             snapshot.insert(name, ocfg);
         }
-        self.config.output_profiles.insert(full_key, snapshot);
-        if let Some(ref path) = self.config_path {
-            if let Err(err) = self.config.save_to_file(path) {
-                warn!(path = %path.display(), error = %err, "failed to persist monitor profile");
-            }
+        if self.learned_profiles.profiles.get(&full_key) == Some(&snapshot) {
+            return;
+        }
+        self.learned_profiles.profiles.insert(full_key, snapshot);
+        if let Err(err) = self.learned_profiles.save_atomic(&path) {
+            warn!(path = %path.display(), error = %err, "failed to persist monitor profile");
         }
     }
 
@@ -3302,6 +3383,49 @@ mod tests {
         assert_eq!(snap.compositor, "vexel-wm");
         assert!(!snap.outputs.is_empty());
         assert_eq!(snap.desktops.active, 1);
+    }
+
+    #[test]
+    fn explicit_output_config_wins_over_learned_profile() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        assert!(state.learned_profiles_path.is_none(), "tests must never write the state file");
+        let name = state.outputs[0].name();
+        let (full_key, _) = state.active_output_profile_keys();
+
+        // Nothing learned: effective config equals the explicit one.
+        assert_eq!(state.merge_output_profile_into_config(), None);
+
+        state.explicit_outputs.insert(
+            name.clone(),
+            vexel_protocol::OutputConfig { scale: Some(1.25), ..Default::default() },
+        );
+        state.explicit_output_scales.insert(name.clone(), 1.25);
+        let mut learned = HashMap::new();
+        learned.insert(
+            name.clone(),
+            vexel_protocol::OutputConfig {
+                scale: Some(2.0),
+                x: Some(100),
+                y: Some(50),
+                primary: true,
+                mode: Some("1920x1080@60".into()),
+                ..Default::default()
+            },
+        );
+        state.learned_profiles.profiles.insert(full_key.clone(), learned);
+
+        assert_eq!(state.merge_output_profile_into_config(), Some(full_key));
+        let eff = state.config.outputs.get(&name).unwrap();
+        assert_eq!(eff.scale, Some(1.25), "explicit scale wins");
+        assert_eq!((eff.x, eff.y), (Some(100), Some(50)), "learned position fills the gap");
+        assert_eq!(eff.mode.as_deref(), Some("1920x1080@60"));
+        assert!(eff.primary);
+        assert_eq!(state.config.output_scales.get(&name), Some(&1.25));
+        // The explicit copy is never polluted by learned values.
+        assert_eq!(state.explicit_outputs.get(&name).unwrap().x, None);
+
+        // Snapshots are a no-op without a state file path (never vexel.kdl).
+        state.snapshot_current_output_profile();
     }
 
     #[test]

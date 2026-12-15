@@ -2,6 +2,7 @@ pub mod apps;
 pub mod config;
 pub mod ipc;
 pub mod managed_nix;
+pub mod output_profiles;
 pub mod qmp;
 pub mod sys;
 pub mod theme;

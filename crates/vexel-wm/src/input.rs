@@ -544,6 +544,7 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
         BindAction::SetScale(scale) => {
             if scale.is_finite() && (0.5..=3.0).contains(&scale) {
                 state.apply_output_scale(scale);
+                state.schedule_output_profile_snapshot();
                 info!(scale, "updated fractional output & UI scale via keybind");
             }
         }

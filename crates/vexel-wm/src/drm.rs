@@ -221,6 +221,34 @@ fn parse_preferred_mode_env() -> Option<(u16, u16)> {
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
+/// Find the connector mode matching a configured `"WxH[@Hz]"` string: same size,
+/// closest refresh rate (highest if none was given), progressive modes preferred.
+fn match_configured_drm_mode(modes: &[DrmMode], wanted: &str) -> Option<DrmMode> {
+    let (w, h, refresh) = vexel_protocol::output_profiles::parse_output_mode(wanted)?;
+    let same_size = modes
+        .iter()
+        .copied()
+        .filter(|m| m.size() == (w as u16, h as u16));
+    match refresh {
+        Some(hz) => same_size.min_by_key(|m| {
+            (
+                m.flags().contains(ModeFlags::INTERLACE),
+                (mode_refresh_mhz(m) - hz).abs(),
+            )
+        }),
+        None => same_size.max_by_key(|m| {
+            (!m.flags().contains(ModeFlags::INTERLACE), mode_refresh_mhz(m))
+        }),
+    }
+}
+
+/// Mode configured for `output_name` (explicit `vexel.kdl` entry or matching monitor
+/// profile), if the connector offers it.
+fn configured_drm_mode(state: &VexelState, output_name: &str, modes: &[DrmMode]) -> Option<DrmMode> {
+    let wanted = state.config.outputs.get(output_name)?.mode.as_deref()?;
+    match_configured_drm_mode(modes, wanted)
+}
+
 fn mode_refresh_mhz(mode: &DrmMode) -> i32 {
     let htotal = mode.hsync().2 as u64;
     let vtotal = mode.vsync().2 as u64;
@@ -1062,7 +1090,10 @@ pub fn run_drm_backend(
                     let Ok(conn_info) = drm.get_connector(s.connector, true) else {
                         continue;
                     };
-                    let Some(pref_mode) = pick_best_drm_mode(conn_info.modes(), preferred_env_mode)
+                    // A configured mode (vexel.kdl / monitor profile) beats the preferred one.
+                    let Some(pref_mode) =
+                        configured_drm_mode(state, &s.output.name(), conn_info.modes())
+                            .or_else(|| pick_best_drm_mode(conn_info.modes(), preferred_env_mode))
                     else {
                         continue;
                     };
@@ -1325,6 +1356,56 @@ pub fn run_drm_backend(
                             .into();
                     }
                 }
+                state.mark_dirty();
+            }
+        }
+
+        // Apply configured output modes (vexel.kdl, monitor profiles, Settings) with a real
+        // modeset. Scale and position are handled by the regular relayout.
+        if std::mem::take(&mut state.output_modes_dirty) {
+            let mut mode_changed = false;
+            for s in &mut surfaces {
+                let name = s.output.name();
+                let Ok(conn_info) = drm.get_connector(s.connector, false) else {
+                    continue;
+                };
+                let Some(target) = configured_drm_mode(state, &name, conn_info.modes()) else {
+                    continue;
+                };
+                if target.size() == s.current_drm_mode.size()
+                    && mode_refresh_mhz(&target) == mode_refresh_mhz(&s.current_drm_mode)
+                {
+                    continue;
+                }
+                match s.compositor.use_mode(target) {
+                    Ok(()) => {
+                        let (nw, nh) = target.size();
+                        s.current_drm_mode = target;
+                        s.phys_size = (nw as i32, nh as i32).into();
+                        s.output.change_current_state(
+                            Some(OutputMode {
+                                size: (nw as i32, nh as i32).into(),
+                                refresh: mode_refresh_mhz(&target),
+                            }),
+                            None,
+                            None,
+                            None,
+                        );
+                        s.compositor.reset_buffer_ages();
+                        s.force_full_frames = 4;
+                        s.waiting_vblank = false;
+                        mode_changed = true;
+                        info!(output = %name, width = nw, height = nh, refresh_mhz = mode_refresh_mhz(&target), "applied configured output mode");
+                    }
+                    Err(err) => warn!(output = %name, error = %err, "failed to apply configured output mode"),
+                }
+            }
+            if mode_changed {
+                state.relayout_outputs();
+                state.clamp_windows_to_outputs();
+                state.pointer_location =
+                    state.clamp_pointer_to_outputs(state.pointer_location, state.pointer_location);
+                state.notify_shell("theme_changed");
                 state.mark_dirty();
             }
         }
