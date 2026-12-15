@@ -50,6 +50,10 @@ pub fn register_screencopy_global(dh: &DisplayHandle) {
 }
 
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for VexelState {
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        crate::state::client_is_trusted(&client)
+    }
+
     fn bind(
         _state: &mut Self,
         _handle: &DisplayHandle,

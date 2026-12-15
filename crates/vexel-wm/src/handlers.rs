@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_cursor_shape, delegate_data_control, delegate_data_device,
@@ -5,7 +7,7 @@ use smithay::{
     delegate_fractional_scale, delegate_idle_inhibit, delegate_idle_notify,
     delegate_input_method_manager, delegate_layer_shell, delegate_output,
     delegate_pointer_constraints, delegate_presentation, delegate_primary_selection,
-    delegate_relative_pointer, delegate_seat, delegate_session_lock, delegate_shm,
+    delegate_relative_pointer, delegate_seat, delegate_security_context, delegate_session_lock, delegate_shm,
     delegate_text_input_manager, delegate_viewporter, delegate_xdg_activation,
     delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
@@ -54,6 +56,9 @@ use smithay::{
             wlr_data_control::{DataControlHandler, DataControlState},
             SelectionHandler, SelectionSource, SelectionTarget,
         },
+        security_context::{
+            SecurityContext, SecurityContextHandler, SecurityContextListenerSource,
+        },
         session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker},
         shell::{
             wlr_layer::{
@@ -78,6 +83,25 @@ use vexel_protocol::SnapZone;
 
 use crate::grabs::MoveSurfaceGrab;
 use crate::state::{ActiveSessionLock, ClientState, VexelState};
+
+impl SecurityContextHandler for VexelState {
+    /// A sandbox (e.g. Flatpak) created a restricted listening socket: every client
+    /// connecting through it is tagged with the context and filtered from privileged globals.
+    fn context_created(&mut self, source: SecurityContextListenerSource, context: SecurityContext) {
+        let res = self.loop_handle.insert_source(source, move |client_stream, _, state| {
+            let client_state = Arc::new(ClientState {
+                security_context: Some(context.clone()),
+                ..ClientState::default()
+            });
+            if let Err(err) = state.display_handle.insert_client(client_stream, client_state) {
+                warn!(error = %err, "failed to insert sandboxed Wayland client");
+            }
+        });
+        if let Err(err) = res {
+            warn!(error = %err, "failed to register security-context listener");
+        }
+    }
+}
 
 impl CompositorHandler for VexelState {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -1238,6 +1262,7 @@ delegate_drm_syncobj!(VexelState);
 delegate_seat!(VexelState);
 delegate_cursor_shape!(VexelState);
 delegate_session_lock!(VexelState);
+delegate_security_context!(VexelState);
 delegate_idle_inhibit!(VexelState);
 delegate_idle_notify!(VexelState);
 delegate_foreign_toplevel_list!(VexelState);

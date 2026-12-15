@@ -35,7 +35,7 @@ use smithay::{
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
             protocol::wl_surface::WlSurface,
-            Display, DisplayHandle, Resource,
+            Client, Display, DisplayHandle, Resource,
         },
     },
     utils::{IsAlive, Logical, Point, Rectangle, Serial, Size},
@@ -52,6 +52,7 @@ use smithay::{
         idle_inhibit::IdleInhibitManagerState,
         idle_notify::IdleNotifierState,
         input_method::InputMethodManagerState,
+        security_context::SecurityContextState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
         presentation::PresentationState,
@@ -89,6 +90,17 @@ use crate::screencopy::{register_screencopy_global, PendingScreencopy};
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// Set for clients that connected through a wp_security_context_v1 listener
+    /// (Flatpak and other sandboxes). Such clients never see privileged globals.
+    pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
+}
+
+/// `true` for ordinary session clients, `false` for sandboxed ones. Used as the
+/// global filter for every protocol that exposes other clients' data or input.
+pub fn client_is_trusted(client: &Client) -> bool {
+    client
+        .get_data::<ClientState>()
+        .is_none_or(|data| data.security_context.is_none())
 }
 
 impl ClientData for ClientState {
@@ -430,20 +442,22 @@ impl VexelState {
         register_screencopy_global(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
-        let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
+        let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, client_is_trusted);
         let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
-        let data_control_state = DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
+        let data_control_state = DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), client_is_trusted);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
         let presentation_state = PresentationState::new::<Self>(&dh, libc::CLOCK_MONOTONIC as u32);
         let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
         let idle_notifier_state = IdleNotifierState::new(&dh, loop_handle.clone());
-        let foreign_toplevel_list = ForeignToplevelListState::new::<Self>(&dh);
+        let foreign_toplevel_list =
+            ForeignToplevelListState::new_with_filter::<Self>(&dh, client_is_trusted);
         TextInputManagerState::new::<Self>(&dh);
-        InputMethodManagerState::new::<Self, _>(&dh, |_| true);
+        InputMethodManagerState::new::<Self, _>(&dh, client_is_trusted);
+        SecurityContextState::new::<Self, _>(&dh, client_is_trusted);
         register_extra_protocols(&dh);
         let desktop_count = config.desktops.clamp(1, 9);
         let night_light_enabled = config.night_light_enabled;
