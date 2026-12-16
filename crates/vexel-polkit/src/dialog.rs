@@ -79,7 +79,7 @@ struct PromptApp {
 
     layer: LayerSurface,
     pool: SlotPool,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     done: Option<PromptOutcome>,
@@ -169,10 +169,8 @@ impl PromptApp {
         if !self.configured {
             return;
         }
-        let buf_scale = self.buf_scale.clamp(1, 3);
-        let phys_w = DIALOG_W * buf_scale;
-        let phys_h = DIALOG_H * buf_scale;
-        let s = vexel_ui::ui_layout_scale(buf_scale as f32);
+        let (phys_w, phys_h) = self.scale.buffer_size(DIALOG_W, DIALOG_H);
+        let s = vexel_ui::ui_layout_scale(self.scale.factor() as f32);
         let w = phys_w as f32;
         let h = phys_h as f32;
 
@@ -488,7 +486,7 @@ impl PromptApp {
         ) {
             canvas.write_wl_shm_argb8888(shm_slice);
             let wl_surf = self.layer.wl_surface();
-            wl_surf.set_buffer_scale(buf_scale as i32);
+            self.scale.apply(wl_surf, DIALOG_W, DIALOG_H);
             let _ = buffer.attach_to(wl_surf);
             wl_surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
             wl_surf.commit();
@@ -539,6 +537,7 @@ pub fn show_auth_prompt(
     };
 
     let wl_surface = compositor_state.create_surface(&qh);
+    let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&wl_surface, &qh);
     let layer = layer_shell.create_layer_surface(
         &qh,
         wl_surface,
@@ -563,7 +562,7 @@ pub fn show_auth_prompt(
         layer_shell,
         layer,
         pool,
-        buf_scale: 1,
+        scale,
         configured: false,
         dirty: true,
         done: None,
@@ -689,9 +688,7 @@ pub fn show_auth_prompt(
 
 impl CompositorHandler for PromptApp {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
-        let next = new_factor.clamp(1, 3) as u32;
-        if self.buf_scale != next {
-            self.buf_scale = next;
+        if self.scale.set_integer_scale(new_factor) {
             self.dirty = true;
         }
     }
@@ -806,7 +803,7 @@ impl KeyboardHandler for PromptApp {
 
 impl PointerHandler for PromptApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
-        let bs = self.buf_scale.clamp(1, 3) as f64;
+        let bs = self.scale.factor();
         for ev in events {
             let px = (ev.position.0 * bs) as f32;
             let py = (ev.position.1 * bs) as f32;
@@ -848,6 +845,13 @@ impl ShmHandler for PromptApp {
 }
 
 delegate_compositor!(PromptApp);
+vexel_ui::delegate_fractional_scale!(PromptApp);
+
+impl vexel_ui::FractionalScaleHandler for PromptApp {
+    fn fractional_scale_changed(&mut self, _surface: &wl_surface::WlSurface, _factor: f64) {
+        self.dirty = true;
+    }
+}
 delegate_output!(PromptApp);
 delegate_shm!(PromptApp);
 delegate_seat!(PromptApp);

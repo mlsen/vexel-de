@@ -72,9 +72,7 @@ impl CompositorHandler for SettingsApp {
         _: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        let next = new_factor.clamp(1, 3) as u32;
-        if self.buf_scale != next {
-            self.buf_scale = next;
+        if self.scale.set_integer_scale(new_factor) {
             self.mark_dirty();
         }
     }
@@ -653,10 +651,10 @@ impl PointerHandler for SettingsApp {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let bs = self.buf_scale.clamp(1, 3);
+        let bs = self.scale.factor();
         for ev in events {
-            let px = (ev.position.0 * bs as f64) as f32;
-            let py = (ev.position.1 * bs as f64) as f32;
+            let px = (ev.position.0 * bs) as f32;
+            let py = (ev.position.1 * bs) as f32;
 
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -962,6 +960,13 @@ impl ShmHandler for SettingsApp {
 }
 
 delegate_compositor!(SettingsApp);
+vexel_ui::delegate_fractional_scale!(SettingsApp);
+
+impl vexel_ui::FractionalScaleHandler for SettingsApp {
+    fn fractional_scale_changed(&mut self, _surface: &wl_surface::WlSurface, _factor: f64) {
+        self.mark_dirty();
+    }
+}
 delegate_output!(SettingsApp);
 delegate_shm!(SettingsApp);
 delegate_seat!(SettingsApp);

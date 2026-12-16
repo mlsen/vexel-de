@@ -75,7 +75,7 @@ struct EditApp {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -1283,9 +1283,8 @@ impl EditApp {
         if !self.configured || self.width < 16 || self.height < 16 {
             return;
         }
-        let buf_scale = self.buf_scale.clamp(1, 3);
-        let phys_w = self.width * buf_scale;
-        let phys_h = self.height * buf_scale;
+        let (phys_w, phys_h) = self.scale.buffer_size(self.width, self.height);
+        let factor = self.scale.factor() as f32;
         let need_new = self
             .canvas
             .as_ref()
@@ -1328,7 +1327,7 @@ impl EditApp {
             canvas,
             &mut self.text_engine,
             &self.theme,
-            buf_scale as f32,
+            factor,
             self.font_pt,
             &self.tabs,
             self.active_tab,
@@ -1355,7 +1354,7 @@ impl EditApp {
                 &mut self.text_engine,
                 phys_w as f32,
                 phys_h as f32,
-                ui_layout_scale(buf_scale as f32),
+                ui_layout_scale(factor),
                 &self.theme,
                 &title,
                 &subtitle,
@@ -1378,7 +1377,7 @@ impl EditApp {
         canvas.write_wl_shm_argb8888(shm_slice);
 
         let surf = self.window.wl_surface();
-        surf.set_buffer_scale(buf_scale as i32);
+        self.scale.apply(surf, self.width, self.height);
         let _ = buffer.attach_to(surf);
         surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surf.frame(qh, surf.clone());
@@ -1432,9 +1431,7 @@ fn query_wm_theme() -> Option<Theme> {
 
 impl CompositorHandler for EditApp {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
-        let next = new_factor.clamp(1, 3) as u32;
-        if self.buf_scale != next {
-            self.buf_scale = next;
+        if self.scale.set_integer_scale(new_factor) {
             self.dirty = true;
         }
     }
@@ -1510,10 +1507,10 @@ impl KeyboardHandler for EditApp {
 
 impl PointerHandler for EditApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
-        let bs = self.buf_scale.clamp(1, 3);
+        let bs = self.scale.factor();
         for ev in events {
-            let px = (ev.position.0 * bs as f64) as f32;
-            let py = (ev.position.1 * bs as f64) as f32;
+            let px = (ev.position.0 * bs) as f32;
+            let py = (ev.position.1 * bs) as f32;
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.last_pointer_px = (px, py);
@@ -1825,6 +1822,13 @@ impl ShmHandler for EditApp {
 }
 
 delegate_compositor!(EditApp);
+vexel_ui::delegate_fractional_scale!(EditApp);
+
+impl vexel_ui::FractionalScaleHandler for EditApp {
+    fn fractional_scale_changed(&mut self, _surface: &wl_surface::WlSurface, _factor: f64) {
+        self.dirty = true;
+    }
+}
 delegate_output!(EditApp);
 delegate_shm!(EditApp);
 delegate_seat!(EditApp);
@@ -1898,6 +1902,7 @@ fn main() {
     let pool = SlotPool::new(1100 * 700 * 4 * 4, &shm).expect("shm pool");
 
     let surface = compositor_state.create_surface(&qh);
+    let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&surface, &qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title(vexel_i18n::t("edit.window_title"));
     window.set_app_id("vexel-edit");
@@ -1933,7 +1938,7 @@ fn main() {
         pool,
         width: 980,
         height: 660,
-        buf_scale: 1,
+        scale,
         configured: false,
         dirty: true,
         exit: false,

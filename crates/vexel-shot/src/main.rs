@@ -102,7 +102,7 @@ struct ShotApp {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -148,9 +148,8 @@ struct ShotApp {
 
 impl ShotApp {
     fn phys_to_frame(&self, px: f32, py: f32) -> (f32, f32) {
-        let bs = self.buf_scale.clamp(1, 3);
-        let pw = (self.width * bs).max(1) as f32;
-        let ph = (self.height * bs).max(1) as f32;
+        let (pw, ph) = self.scale.buffer_size(self.width, self.height);
+        let (pw, ph) = (pw as f32, ph as f32);
         let fx = (px / pw * self.frame.width as f32).clamp(0.0, self.frame.width as f32);
         let fy = (py / ph * self.frame.height as f32).clamp(0.0, self.frame.height as f32);
         (fx, fy)
@@ -449,10 +448,8 @@ impl ShotApp {
         }
         self.hits.clear();
 
-        let buf_scale = self.buf_scale.clamp(1, 3);
-        let phys_w = self.width * buf_scale;
-        let phys_h = self.height * buf_scale;
-        let s = buf_scale as f32;
+        let (phys_w, phys_h) = self.scale.buffer_size(self.width, self.height);
+        let s = self.scale.factor() as f32;
         let w = phys_w as f32;
         let h = phys_h as f32;
 
@@ -766,7 +763,7 @@ impl ShotApp {
                 &mut self.text_engine,
                 phys_w as f32,
                 phys_h as f32,
-                ui_layout_scale(buf_scale as f32),
+                ui_layout_scale(s),
                 &self.theme,
                 &title,
                 &subtitle,
@@ -797,7 +794,7 @@ impl ShotApp {
             let copy_len = shm_slice.len().min(self.shm_argb.len());
             shm_slice[..copy_len].copy_from_slice(&self.shm_argb[..copy_len]);
             let wl_surf = self.layer.wl_surface();
-            wl_surf.set_buffer_scale(buf_scale as i32);
+            self.scale.apply(wl_surf, self.width, self.height);
             let _ = buffer.attach_to(wl_surf);
             if full_swizzle || dirty_rects.is_empty() {
                 wl_surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
@@ -823,9 +820,7 @@ impl ShotApp {
 
 impl CompositorHandler for ShotApp {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
-        let next = new_factor.clamp(1, 3) as u32;
-        if self.buf_scale != next {
-            self.buf_scale = next;
+        if self.scale.set_integer_scale(new_factor) {
             self.base_dirty = true;
             self.shm_full_dirty = true;
             self.dirty = true;
@@ -1004,10 +999,10 @@ impl KeyboardHandler for ShotApp {
 
 impl PointerHandler for ShotApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
-        let bs = self.buf_scale.clamp(1, 3);
+        let bs = self.scale.factor();
         for ev in events {
-            let px = (ev.position.0 * bs as f64) as f32;
-            let py = (ev.position.1 * bs as f64) as f32;
+            let px = (ev.position.0 * bs) as f32;
+            let py = (ev.position.1 * bs) as f32;
             self.cursor_phys = (px, py);
 
             match ev.kind {
@@ -1226,6 +1221,15 @@ impl ShmHandler for ShotApp {
 }
 
 delegate_compositor!(ShotApp);
+vexel_ui::delegate_fractional_scale!(ShotApp);
+
+impl vexel_ui::FractionalScaleHandler for ShotApp {
+    fn fractional_scale_changed(&mut self, _surface: &wl_surface::WlSurface, _factor: f64) {
+        self.base_dirty = true;
+        self.shm_full_dirty = true;
+        self.dirty = true;
+    }
+}
 delegate_output!(ShotApp);
 delegate_shm!(ShotApp);
 delegate_seat!(ShotApp);
@@ -1330,6 +1334,7 @@ fn main() {
     let pool = SlotPool::new(1920 * 1080 * 4 * 2, &shm).expect("failed to create shm pool");
 
     let wl_surface = compositor_state.create_surface(&qh);
+    let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&wl_surface, &qh);
     let layer = layer_shell.create_layer_surface(
         &qh,
         wl_surface,
@@ -1359,7 +1364,7 @@ fn main() {
         pool,
         width: 1280,
         height: 720,
-        buf_scale: 1,
+        scale,
         configured: false,
         dirty: true,
         exit: false,

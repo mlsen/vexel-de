@@ -74,7 +74,7 @@ struct LockSurface {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -94,6 +94,7 @@ struct LockApp {
     session_lock_state: SessionLockState,
     session_lock: Option<SessionLock>,
     layer_shell: Option<LayerShell>,
+    fractional_scaling: vexel_ui::FractionalScaling,
 
     surfaces: Vec<LockSurface>,
     active_surface_idx: usize,
@@ -156,6 +157,7 @@ impl LockApp {
             return;
         }
         let wl_surface = self.compositor_state.create_surface(qh);
+        let mut scale = self.fractional_scaling.surface(&wl_surface, qh);
         let kind = if let Some(ref lock) = self.session_lock {
             let surf = lock.create_lock_surface(wl_surface, &output, qh);
             LockSurfaceKind::SessionLock(surf)
@@ -177,11 +179,9 @@ impl LockApp {
             return;
         };
 
-        let buf_scale = self
-            .output_state
-            .info(&output)
-            .map(|i| i.scale_factor.clamp(1, 3) as u32)
-            .unwrap_or(1);
+        if let Some(info) = self.output_state.info(&output) {
+            scale.set_integer_scale(info.scale_factor);
+        }
 
         let Ok(pool) = SlotPool::new(1920 * 1080 * 4, &self.shm) else {
             warn!("failed to create shm pool for lock surface");
@@ -194,7 +194,7 @@ impl LockApp {
             pool,
             width: 1280,
             height: 720,
-            buf_scale,
+            scale,
             configured: false,
             dirty: true,
             canvas: None,
@@ -248,17 +248,16 @@ impl LockApp {
 
     fn render_surface(&mut self, idx: usize) {
         let primary = idx == self.active_surface_idx.min(self.surfaces.len().saturating_sub(1));
-        let (w_log, h_log, buf_scale) = {
+        let (w_log, h_log, phys_w, phys_h, factor) = {
             let s = &self.surfaces[idx];
             if !s.configured || s.width < 16 || s.height < 16 {
                 return;
             }
-            (s.width, s.height, s.buf_scale.clamp(1, 3))
+            let (pw, ph) = s.scale.buffer_size(s.width, s.height);
+            (s.width, s.height, pw, ph, s.scale.factor())
         };
 
-        let phys_w = w_log * buf_scale;
-        let phys_h = h_log * buf_scale;
-        let scale = vexel_ui::ui_layout_scale(buf_scale as f32);
+        let scale = vexel_ui::ui_layout_scale(factor as f32);
 
         let need_new = self.surfaces[idx]
             .canvas
@@ -715,7 +714,7 @@ impl LockApp {
         ) {
             canvas.write_wl_shm_argb8888(shm_slice);
             let wl_surf = surf_slot.kind.wl_surface();
-            wl_surf.set_buffer_scale(buf_scale as i32);
+            surf_slot.scale.apply(wl_surf, w_log, h_log);
             let _ = buffer.attach_to(wl_surf);
             wl_surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
             wl_surf.commit();
@@ -779,10 +778,8 @@ impl CompositorHandler for LockApp {
         surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        let scale = new_factor.clamp(1, 3) as u32;
         for s in &mut self.surfaces {
-            if s.kind.wl_surface() == surface && s.buf_scale != scale {
-                s.buf_scale = scale;
+            if s.kind.wl_surface() == surface && s.scale.set_integer_scale(new_factor) {
                 s.dirty = true;
             }
         }
@@ -1006,9 +1003,9 @@ impl PointerHandler for LockApp {
                 continue;
             }
             let primary = &self.surfaces[active_idx];
-            let buf_scale = primary.buf_scale.clamp(1, 3) as f64;
-            let px = (ev.position.0 * buf_scale) as f32;
-            let py = (ev.position.1 * buf_scale) as f32;
+            let factor = primary.scale.factor();
+            let px = (ev.position.0 * factor) as f32;
+            let py = (ev.position.1 * factor) as f32;
             let over_btn = primary
                 .unlock_btn_rect
                 .map(|(x, y, w, h)| px >= x && px <= x + w && py >= y && py <= y + h)
@@ -1060,6 +1057,17 @@ impl ShmHandler for LockApp {
 }
 
 delegate_compositor!(LockApp);
+vexel_ui::delegate_fractional_scale!(LockApp);
+
+impl vexel_ui::FractionalScaleHandler for LockApp {
+    fn fractional_scale_changed(&mut self, surface: &wl_surface::WlSurface, _factor: f64) {
+        for s in &mut self.surfaces {
+            if s.kind.wl_surface() == surface {
+                s.dirty = true;
+            }
+        }
+    }
+}
 delegate_output!(LockApp);
 delegate_session_lock!(LockApp);
 delegate_shm!(LockApp);
@@ -1101,6 +1109,7 @@ fn main() {
     let qh = event_queue.handle();
 
     let compositor_state = CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
+    let fractional_scaling = vexel_ui::FractionalScaling::bind(&globals, &qh);
     // Bind shm and load theme BEFORE acquiring ext-session-lock-v1 so any startup error
     // cannot leave the compositor permanently locked!
     let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
@@ -1146,6 +1155,7 @@ fn main() {
         session_lock_state,
         session_lock,
         layer_shell,
+        fractional_scaling,
 
         surfaces: Vec::new(),
         active_surface_idx: 0,

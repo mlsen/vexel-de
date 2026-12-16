@@ -79,7 +79,7 @@ struct ClipApp {
 
     layer: LayerSurface,
     pool: SlotPool,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -340,10 +340,9 @@ impl ClipApp {
         }
         self.hits.clear();
 
-        let buf_scale = self.buf_scale.clamp(1, 3);
-        let phys_w = POPUP_W * buf_scale;
-        let phys_h = POPUP_H * buf_scale;
-        let s = vexel_ui::ui_layout_scale(buf_scale as f32);
+        let (phys_w, phys_h) = self.scale.buffer_size(POPUP_W, POPUP_H);
+        let factor = self.scale.factor() as f32;
+        let s = vexel_ui::ui_layout_scale(factor);
         let w = phys_w as f32;
         let h = phys_h as f32;
 
@@ -820,7 +819,7 @@ impl ClipApp {
                 &mut self.text_engine,
                 phys_w as f32,
                 phys_h as f32,
-                ui_layout_scale(buf_scale as f32),
+                ui_layout_scale(factor),
                 &self.theme,
                 &title,
                 &subtitle,
@@ -839,7 +838,7 @@ impl ClipApp {
         ) {
             canvas.write_wl_shm_argb8888(shm_slice);
             let wl_surf = self.layer.wl_surface();
-            wl_surf.set_buffer_scale(buf_scale as i32);
+            self.scale.apply(wl_surf, POPUP_W, POPUP_H);
             let _ = buffer.attach_to(wl_surf);
             wl_surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
             wl_surf.commit();
@@ -883,9 +882,7 @@ fn ingest_from_stdin(is_png: bool) {
 
 impl CompositorHandler for ClipApp {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
-        let next = new_factor.clamp(1, 3) as u32;
-        if self.buf_scale != next {
-            self.buf_scale = next;
+        if self.scale.set_integer_scale(new_factor) {
             self.dirty = true;
         }
     }
@@ -1022,10 +1019,10 @@ impl KeyboardHandler for ClipApp {
 
 impl PointerHandler for ClipApp {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
-        let bs = self.buf_scale.clamp(1, 3);
+        let bs = self.scale.factor();
         for ev in events {
-            let px = (ev.position.0 * bs as f64) as f32;
-            let py = (ev.position.1 * bs as f64) as f32;
+            let px = (ev.position.0 * bs) as f32;
+            let py = (ev.position.1 * bs) as f32;
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     if self.settings_modal.open {
@@ -1140,6 +1137,13 @@ impl ShmHandler for ClipApp {
 }
 
 delegate_compositor!(ClipApp);
+vexel_ui::delegate_fractional_scale!(ClipApp);
+
+impl vexel_ui::FractionalScaleHandler for ClipApp {
+    fn fractional_scale_changed(&mut self, _surface: &wl_surface::WlSurface, _factor: f64) {
+        self.dirty = true;
+    }
+}
 delegate_output!(ClipApp);
 delegate_shm!(ClipApp);
 delegate_seat!(ClipApp);
@@ -1192,6 +1196,7 @@ fn main() {
     let pool = SlotPool::new((POPUP_W * POPUP_H * 4 * 4) as usize, &shm).expect("shm pool");
 
     let wl_surface = compositor_state.create_surface(&qh);
+    let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&wl_surface, &qh);
     let layer = layer_shell.create_layer_surface(
         &qh,
         wl_surface,
@@ -1216,7 +1221,7 @@ fn main() {
         layer_shell,
         layer,
         pool,
-        buf_scale: 1,
+        scale,
         configured: false,
         dirty: true,
         exit: false,

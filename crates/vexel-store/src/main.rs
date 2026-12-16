@@ -84,7 +84,7 @@ struct StoreApp {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -746,9 +746,7 @@ impl StoreApp {
     }
 
     fn render(&mut self, qh: &QueueHandle<Self>) {
-        let buf_scale = self.buf_scale.clamp(1, 3);
-        let bw = (self.width * buf_scale).max(1);
-        let bh = (self.height * buf_scale).max(1);
+        let (bw, bh) = self.scale.buffer_size(self.width, self.height);
 
         let needs_new = self
             .canvas
@@ -849,7 +847,7 @@ impl StoreApp {
             &mut self.text_engine,
             &mut self.search_input,
             &view,
-            buf_scale as f32,
+            self.scale.factor() as f32,
         );
 
         let stride = (bw * 4) as i32;
@@ -859,7 +857,7 @@ impl StoreApp {
         {
             canvas.write_wl_shm_argb8888(shm_slice);
             let surface = self.window.wl_surface();
-            surface.set_buffer_scale(buf_scale as i32);
+            self.scale.apply(surface, self.width, self.height);
             let _ = buffer.attach_to(surface);
             surface.damage_buffer(0, 0, bw as i32, bh as i32);
             surface.frame(qh, surface.clone());
@@ -893,9 +891,7 @@ fn keysym_to_input_key(sym: Keysym) -> InputKey {
 
 impl CompositorHandler for StoreApp {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
-        let next = new_factor.clamp(1, 3) as u32;
-        if self.buf_scale != next {
-            self.buf_scale = next;
+        if self.scale.set_integer_scale(new_factor) {
             self.dirty = true;
         }
     }
@@ -1228,6 +1224,13 @@ impl ShmHandler for StoreApp {
 }
 
 delegate_compositor!(StoreApp);
+vexel_ui::delegate_fractional_scale!(StoreApp);
+
+impl vexel_ui::FractionalScaleHandler for StoreApp {
+    fn fractional_scale_changed(&mut self, _surface: &wl_surface::WlSurface, _factor: f64) {
+        self.dirty = true;
+    }
+}
 delegate_output!(StoreApp);
 delegate_shm!(StoreApp);
 delegate_seat!(StoreApp);
@@ -1343,6 +1346,7 @@ fn main() {
     let pool = SlotPool::new(1120 * 700 * 4 * 4, &shm).expect("failed to create shm pool");
 
     let surface = compositor_state.create_surface(&qh);
+    let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&surface, &qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title(vexel_i18n::t("store.window_title"));
     window.set_app_id("vexel-store");
@@ -1367,7 +1371,7 @@ fn main() {
         pool,
         width: 1020,
         height: 640,
-        buf_scale: 1,
+        scale,
         configured: false,
         dirty: true,
         exit: false,

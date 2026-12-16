@@ -460,7 +460,7 @@ struct FilesApp {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     frame_pending_since: Option<Instant>,
@@ -2227,9 +2227,8 @@ impl FilesApp {
         if !self.configured || self.width == 0 || self.height == 0 {
             return;
         }
-        let buf_scale = self.buf_scale.clamp(1, 3);
-        let phys_w = self.width * buf_scale;
-        let phys_h = self.height * buf_scale;
+        let (phys_w, phys_h) = self.scale.buffer_size(self.width, self.height);
+        let factor = self.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
 
         let is_busy = self.is_busy();
@@ -2405,7 +2404,7 @@ impl FilesApp {
                 confirm_view,
                 self.dragging_scrollbar.map(|(p, _)| p),
                 busy_elapsed,
-                buf_scale as f32,
+                factor,
             );
             if self.settings_modal.open {
                 let title = vexel_i18n::t("ux.files_set_title");
@@ -2417,7 +2416,7 @@ impl FilesApp {
                     &mut self.text_engine,
                     phys_w as f32,
                     phys_h as f32,
-                    ui_layout_scale(buf_scale as f32),
+                    ui_layout_scale(factor),
                     &self.theme,
                     &title,
                     &subtitle,
@@ -2438,7 +2437,7 @@ impl FilesApp {
         }
 
         let surface = self.window.wl_surface();
-        surface.set_buffer_scale(buf_scale as i32);
+        self.scale.apply(surface, self.width, self.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if let Err(err) = buffer.attach_to(surface) {
@@ -2459,9 +2458,7 @@ impl CompositorHandler for FilesApp {
         _: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        let next = new_factor.clamp(1, 3) as u32;
-        if self.buf_scale != next {
-            self.buf_scale = next;
+        if self.scale.set_integer_scale(new_factor) {
             self.dirty = true;
         }
     }
@@ -2736,7 +2733,7 @@ impl KeyboardHandler for FilesApp {
                 Some(self.tab().active().selected)
             };
             let (ax, ay) = if let Some(r) = self.renderer.pane_rects[p_idx] {
-                let s = self.renderer.render_scale.max(1.0) as f64;
+                let s = self.renderer.render_scale as f64;
                 ((r.x as f64 + r.w as f64 * 0.35) / s, (r.y as f64 + 80.0) / s)
             } else {
                 (260.0, 140.0)
@@ -3598,6 +3595,13 @@ impl ShmHandler for FilesApp {
 }
 
 delegate_compositor!(FilesApp);
+vexel_ui::delegate_fractional_scale!(FilesApp);
+
+impl vexel_ui::FractionalScaleHandler for FilesApp {
+    fn fractional_scale_changed(&mut self, _surface: &wl_surface::WlSurface, _factor: f64) {
+        self.dirty = true;
+    }
+}
 delegate_output!(FilesApp);
 delegate_shm!(FilesApp);
 delegate_seat!(FilesApp);
@@ -3738,6 +3742,7 @@ fn main() {
     let init_w: u32 = 1080;
     let init_h: u32 = 660;
     let surface = compositor_state.create_surface(&qh);
+    let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&surface, &qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title("VEXEL Files");
     window.set_app_id("vexel-files");
@@ -3771,7 +3776,7 @@ fn main() {
         pool,
         width: init_w,
         height: init_h,
-        buf_scale: 1,
+        scale,
         configured: false,
         dirty: true,
         frame_pending_since: None,

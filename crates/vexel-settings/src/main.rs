@@ -116,7 +116,7 @@ struct SettingsApp {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -1641,9 +1641,8 @@ impl SettingsApp {
         }
         self.sync_unsaved();
 
-        let buf_scale = self.buf_scale.clamp(1, 3);
-        let phys_w = self.width * buf_scale;
-        let phys_h = self.height * buf_scale;
+        let (phys_w, phys_h) = self.scale.buffer_size(self.width, self.height);
+        let scale = self.scale.factor() as f32;
 
         let new_combo = self.new_combo_display();
 
@@ -1716,7 +1715,7 @@ impl SettingsApp {
         self.renderer.render(
             canvas,
             &mut self.text_engine,
-            buf_scale as f32,
+            scale,
             &ui_state,
             &mut self.search_input,
             &mut self.new_cmd_input,
@@ -1737,7 +1736,7 @@ impl SettingsApp {
         canvas.write_wl_shm_argb8888(shm_slice);
 
         let surf = self.window.wl_surface();
-        surf.set_buffer_scale(buf_scale as i32);
+        self.scale.apply(surf, self.width, self.height);
         let _ = buffer.attach_to(surf);
         if let Some((dx, dy, dw, dh)) = self.hover_damage_only.take() {
             let cx = dx.clamp(0, phys_w as i32);
@@ -1792,6 +1791,7 @@ fn main() {
     let pool = SlotPool::new(1080 * 680 * 4 * 4, &shm).expect("failed to create shm pool");
 
     let surface = compositor_state.create_surface(&qh);
+    let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&surface, &qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title(vexel_i18n::t("settings.window_title"));
     window.set_app_id("vexel-settings");
@@ -1844,7 +1844,7 @@ fn main() {
         pool,
         width: 960,
         height: 620,
-        buf_scale: 1,
+        scale,
         configured: false,
         dirty: true,
         exit: false,
