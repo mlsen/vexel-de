@@ -434,6 +434,18 @@ fn read_meminfo() -> (u64, u64, u64, u64, u64) {
     (total, used, buffers + cached, swap_total, swap_used)
 }
 
+/// Processes whose death ends the desktop session (compositor, shell, Xwayland, init).
+pub fn is_session_critical(pid: i32, name: &str) -> bool {
+    const SESSION: [&str; 5] = [
+        "vexel-wm",
+        "vexel-shell",
+        "Xwayland",
+        "xwayland-satellite",
+        "systemd",
+    ];
+    pid <= 1 || SESSION.contains(&name)
+}
+
 /// Process name for display and matching. Nix `makeWrapper` binaries run as
 /// `.vexel-wm-wrapped` (kernel comm truncated to `.vexel-wm-wrapp`) but keep the
 /// real name in argv[0]: prefer that basename when the comm is its hidden wrapper.
@@ -544,6 +556,15 @@ fn read_kernel_release() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_critical_processes() {
+        assert!(is_session_critical(1, "systemd"));
+        assert!(is_session_critical(1706, "vexel-wm"));
+        assert!(is_session_critical(2549, "vexel-shell"));
+        assert!(!is_session_critical(7441, "vexel-taskmgr"));
+        assert!(!is_session_critical(4242, "firefox"));
+    }
 
     #[test]
     fn display_name_unwraps_nix_wrappers() {

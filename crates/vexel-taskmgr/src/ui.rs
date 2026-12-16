@@ -58,13 +58,23 @@ pub struct RenderState<'a> {
     pub filter_focused: bool,
     pub paused_refresh: bool,
     pub dragging_scrollbar: bool,
-    pub confirm_kill: Option<(i32, &'a str)>,
+    pub confirm_kill: Option<ConfirmSignal<'a>>,
     pub selected_pid: Option<i32>,
     pub services: &'a [UserServiceInfo],
     pub selected_service: Option<usize>,
     pub scroll_row: usize,
     pub hovered: Option<TaskMgrHit>,
     pub status_msg: &'a str,
+}
+
+/// A signal waiting for the user's confirmation in the modal.
+#[derive(Debug, Clone, Copy)]
+pub struct ConfirmSignal<'a> {
+    pub pid: i32,
+    pub name: &'a str,
+    pub signal: &'a str,
+    /// Target keeps the session alive: warn that ending it logs the user out
+    pub session_critical: bool,
 }
 
 pub struct TaskMgrRenderer {
@@ -455,14 +465,25 @@ impl TaskMgrRenderer {
             );
         }
 
-        // 4. SIGKILL Confirmation Modal
-        if let Some((pid, name)) = st.confirm_kill {
-            let title = vexel_i18n::t("ux.confirm_kill_title");
-            let msg = vexel_i18n::tf(
-                "ux.confirm_kill_msg",
-                &[("name", name), ("pid", &pid.to_string())],
-            );
-            let ok_lbl = vexel_i18n::t("ux.btn_kill");
+        // 4. Signal confirmation modal (SIGKILL, or any signal to a session process)
+        if let Some(c) = st.confirm_kill {
+            let pid = c.pid.to_string();
+            let (title, msg, ok_lbl) = if c.session_critical {
+                (
+                    vexel_i18n::t("ux.confirm_session_title"),
+                    vexel_i18n::tf(
+                        "ux.confirm_session_msg",
+                        &[("name", c.name), ("pid", &pid), ("signal", c.signal)],
+                    ),
+                    vexel_i18n::t("ux.btn_end_session"),
+                )
+            } else {
+                (
+                    vexel_i18n::t("ux.confirm_kill_title"),
+                    vexel_i18n::tf("ux.confirm_kill_msg", &[("name", c.name), ("pid", &pid)]),
+                    vexel_i18n::t("ux.btn_kill"),
+                )
+            };
             let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
             let rects = draw_confirm_modal(
                 canvas,

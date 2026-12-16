@@ -45,7 +45,7 @@ use crate::metrics::{
     control_user_service, list_user_services, send_signal, sort_processes, MetricsSampler,
     ProcEntry, ProcSortCol, SystemSnapshot, UserServiceInfo,
 };
-use crate::ui::{RenderState, TaskMgrHit, TaskMgrRenderer, TaskMgrTab};
+use crate::ui::{ConfirmSignal, RenderState, TaskMgrHit, TaskMgrRenderer, TaskMgrTab};
 
 const BTN_LEFT: u32 = 0x110;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(1000);
@@ -100,7 +100,8 @@ struct TaskMgrApp {
     filter_input: TextInput,
     filter_focused: bool,
     paused_refresh: bool,
-    pending_kill: Option<(i32, String)>,
+    /// Signal awaiting confirmation: (pid, name, signal number, signal name)
+    pending_kill: Option<(i32, String, i32, String)>,
     dragging_scrollbar: Option<f32>,
     selected_pid: Option<i32>,
     services: Vec<UserServiceInfo>,
@@ -209,21 +210,21 @@ impl TaskMgrApp {
             .find(|p| p.pid == pid)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| format!("PID {pid}"));
-        self.pending_kill = Some((pid, proc_name));
+        self.pending_kill = Some((pid, proc_name, libc::SIGKILL, "SIGKILL".to_string()));
         self.renderer.hovered_confirm = None;
         self.dirty = true;
     }
 
     fn execute_pending_kill(&mut self) {
-        let Some((pid, proc_name)) = self.pending_kill.take() else {
+        let Some((pid, proc_name, sig, sig_name)) = self.pending_kill.take() else {
             return;
         };
-        match send_signal(pid, libc::SIGKILL) {
+        match send_signal(pid, sig) {
             Ok(()) => {
                 self.set_status(vexel_i18n::tf(
                     "taskmgr.status_signal_sent",
                     &[
-                        ("signal", "SIGKILL"),
+                        ("signal", &sig_name),
                         ("name", &proc_name),
                         ("pid", &pid.to_string()),
                     ],
@@ -318,6 +319,14 @@ impl TaskMgrApp {
             .find(|p| p.pid == pid)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| format!("PID {pid}"));
+
+        // A stray `k` or Del must not take the whole session down: ask first
+        if metrics::is_session_critical(pid, &proc_name) {
+            self.pending_kill = Some((pid, proc_name, sig, sig_name.to_string()));
+            self.renderer.hovered_confirm = None;
+            self.dirty = true;
+            return;
+        }
 
         match send_signal(pid, sig) {
             Ok(()) => {
@@ -526,7 +535,12 @@ impl TaskMgrApp {
         let confirm_kill = self
             .pending_kill
             .as_ref()
-            .map(|(pid, name)| (*pid, name.as_str()));
+            .map(|(pid, name, _, sig_name)| ConfirmSignal {
+                pid: *pid,
+                name: name.as_str(),
+                signal: sig_name.as_str(),
+                session_critical: metrics::is_session_critical(*pid, name),
+            });
 
         let state = RenderState {
             theme: &self.theme,
