@@ -253,7 +253,7 @@ struct TermApp {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     focused: bool,
     dirty: bool,
@@ -329,13 +329,18 @@ impl TermApp {
         self.tabs.get(self.active_tab).and_then(TabSession::active_pane)
     }
 
+    /// The buffer size `draw` renders into; pane layout and grid sizes must
+    /// be computed from exactly this.
+    fn phys_size(&self) -> (u32, u32) {
+        self.scale.buffer_size(self.width, self.height)
+    }
+
     fn sync_tab_sizes(&mut self, idx: usize) {
         let Some(tab) = self.tabs.get(idx) else {
             return;
         };
-        let buf_scale = self.buf_scale.clamp(1, 3) as f32;
-        let w = self.width.max(320);
-        let h = self.height.max(200);
+        let buf_scale = self.scale.factor() as f32;
+        let (w, h) = self.phys_size();
         self.renderer.ensure_font_metrics(
             &mut self.text_engine,
             &self.theme,
@@ -369,9 +374,8 @@ impl TermApp {
     }
 
     fn spawn_new_tab(&mut self, command: Option<&[String]>) {
-        let buf_scale = self.buf_scale.clamp(1, 3) as f32;
-        let w = self.width.max(320);
-        let h = self.height.max(200);
+        let buf_scale = self.scale.factor() as f32;
+        let (w, h) = self.phys_size();
         self.renderer.ensure_font_metrics(
             &mut self.text_engine,
             &self.theme,
@@ -403,9 +407,8 @@ impl TermApp {
     }
 
     fn split_active_pane(&mut self, axis: SplitAxis) {
-        let buf_scale = self.buf_scale.clamp(1, 3) as f32;
-        let w = self.width.max(320);
-        let h = self.height.max(200);
+        let buf_scale = self.scale.factor() as f32;
+        let (w, h) = self.phys_size();
         self.renderer.ensure_font_metrics(
             &mut self.text_engine,
             &self.theme,
@@ -476,9 +479,8 @@ impl TermApp {
         if tab.panes.len() <= 1 {
             return;
         }
-        let w = self.width.max(320);
-        let h = self.height.max(200);
-        let (layouts, _) = TermRenderer::compute_layout_for_tree(&tab.tree, w, h, self.buf_scale.clamp(1, 3) as f32);
+        let (w, h) = self.phys_size();
+        let (layouts, _) = TermRenderer::compute_layout_for_tree(&tab.tree, w, h, self.scale.factor() as f32);
         if let Some(next_id) = find_neighbor(&layouts, tab.active_pane, dir) {
             if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
                 tab_mut.active_pane = next_id;
@@ -1269,9 +1271,8 @@ impl TermApp {
         if !self.configured || self.width == 0 || self.height == 0 || !self.can_draw_now() {
             return;
         }
-        let buf_scale = self.buf_scale.clamp(1, 3);
-        let phys_w = self.width * buf_scale;
-        let phys_h = self.height * buf_scale;
+        let (phys_w, phys_h) = self.phys_size();
+        let buf_scale = self.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
         let shm_fmt = if self.term_cfg.opacity < 0.999 {
             wl_shm::Format::Argb8888
@@ -1362,7 +1363,7 @@ impl TermApp {
                     self.font_pt,
                     &self.app_cfg.active_profile,
                     self.focused,
-                    buf_scale as f32,
+                    buf_scale,
                 );
             }
             if self.settings_modal.open {
@@ -1375,7 +1376,7 @@ impl TermApp {
                     &mut self.text_engine,
                     phys_w as f32,
                     phys_h as f32,
-                    ui_layout_scale(buf_scale as f32),
+                    ui_layout_scale(buf_scale),
                     &self.theme,
                     &title,
                     &subtitle,
@@ -1388,7 +1389,7 @@ impl TermApp {
         }
 
         let surface = self.window.wl_surface();
-        surface.set_buffer_scale(buf_scale as i32);
+        self.scale.apply(surface, self.width, self.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if let Err(err) = buffer.attach_to(surface) {
@@ -1403,9 +1404,7 @@ impl TermApp {
 
 impl CompositorHandler for TermApp {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
-        let next = new_factor.clamp(1, 3) as u32;
-        if self.buf_scale != next {
-            self.buf_scale = next;
+        if self.scale.set_integer_scale(new_factor) {
             self.sync_all_tab_sizes();
         }
     }
@@ -2408,6 +2407,14 @@ impl ShmHandler for TermApp {
 }
 
 delegate_compositor!(TermApp);
+vexel_ui::delegate_fractional_scale!(TermApp);
+
+impl vexel_ui::FractionalScaleHandler for TermApp {
+    fn fractional_scale_changed(&mut self, _surface: &wl_surface::WlSurface, _factor: f64) {
+        // Same as an integer scale change: new cell metrics, grid sizes, PTY sizes.
+        self.sync_all_tab_sizes();
+    }
+}
 delegate_output!(TermApp);
 delegate_shm!(TermApp);
 delegate_seat!(TermApp);
@@ -2720,6 +2727,7 @@ fn main() {
     let init_w: u32 = 960;
     let init_h: u32 = 600;
     let surface = compositor_state.create_surface(&qh);
+    let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&surface, &qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title("vexel-term");
     window.set_app_id("vexel-term");
@@ -2741,7 +2749,7 @@ fn main() {
         pool,
         width: init_w,
         height: init_h,
-        buf_scale: 1,
+        scale,
         configured: false,
         focused: true,
         dirty: true,

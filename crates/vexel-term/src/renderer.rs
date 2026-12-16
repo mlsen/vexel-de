@@ -183,9 +183,10 @@ impl TermRenderer {
             .max(2.0) as i32
     }
 
-    pub fn content_bounds_phys(logical_w: u32, logical_h: u32, buf_scale: f32) -> PaneRect {
-        let phys_w = (logical_w as f32 * buf_scale).round() as i32;
-        let phys_h = (logical_h as f32 * buf_scale).round() as i32;
+    /// `phys_w`×`phys_h` is the buffer size the window renders into.
+    pub fn content_bounds_phys(phys_w: u32, phys_h: u32, buf_scale: f32) -> PaneRect {
+        let phys_w = phys_w as i32;
+        let phys_h = phys_h as i32;
         let tab_h = (TABBAR_HEIGHT_LOGICAL as f32 * vexel_ui::ui_layout_scale(buf_scale)).round() as i32;
         PaneRect {
             x: 0,
@@ -217,11 +218,11 @@ impl TermRenderer {
 
     pub fn compute_layout_for_tree(
         tree: &SplitNode,
-        logical_w: u32,
-        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
         buf_scale: f32,
     ) -> (Vec<PaneLayout>, Vec<DividerLayout>) {
-        let bounds = Self::content_bounds_phys(logical_w, logical_h, buf_scale);
+        let bounds = Self::content_bounds_phys(phys_w, phys_h, buf_scale);
         let div_px = Self::divider_px(buf_scale);
         let mut panes = Vec::new();
         let mut dividers = Vec::new();
