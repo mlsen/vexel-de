@@ -289,6 +289,45 @@ HELP
             DesktopNames=VEXEL
             EOF
 
+            # xdg-desktop-portal backend (FileChooser via vexel-files): D-Bus activated through
+            # a systemd user unit like xdg-desktop-portal-gtk. NixOS picks up all three once the
+            # package is in xdg.portal.extraPortals (nix/module.nix).
+            mkdir -p $out/share/xdg-desktop-portal/portals $out/share/dbus-1/services $out/lib/systemd/user
+            cat > $out/share/xdg-desktop-portal/portals/vexel.portal <<EOF
+            [portal]
+            DBusName=org.freedesktop.impl.portal.desktop.vexel
+            Interfaces=org.freedesktop.impl.portal.FileChooser;
+            UseIn=vexel
+            EOF
+
+            cat > $out/share/dbus-1/services/org.freedesktop.impl.portal.desktop.vexel.service <<EOF
+            [D-BUS Service]
+            Name=org.freedesktop.impl.portal.desktop.vexel
+            Exec=$out/bin/xdg-desktop-portal-vexel
+            SystemdService=xdg-desktop-portal-vexel.service
+            EOF
+
+            cat > $out/lib/systemd/user/xdg-desktop-portal-vexel.service <<EOF
+            [Unit]
+            Description=Portal service (VEXEL implementation)
+            PartOf=graphical-session.target
+            After=graphical-session.target
+
+            [Service]
+            Type=dbus
+            BusName=org.freedesktop.impl.portal.desktop.vexel
+            ExecStart=$out/bin/xdg-desktop-portal-vexel
+            EOF
+
+            # Same choice as xdg.portal.config.vexel in nix/module.nix, for setups without it.
+            cat > $out/share/xdg-desktop-portal/vexel-portals.conf <<EOF
+            [preferred]
+            default=gtk
+            org.freedesktop.impl.portal.FileChooser=vexel;gtk
+            org.freedesktop.impl.portal.Screenshot=wlr
+            org.freedesktop.impl.portal.ScreenCast=wlr
+            EOF
+
             cat > $out/share/applications/vexel-term.desktop <<EOF
             [Desktop Entry]
             Name=VEXEL Terminal

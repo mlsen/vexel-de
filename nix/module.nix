@@ -106,7 +106,7 @@ in
     enablePortals = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Enable xdg-desktop-portal (GTK + WLR) for file dialogs, dark-mode sync, and screensharing.";
+      description = "Enable xdg-desktop-portal (VEXEL file chooser, GTK + WLR) for file dialogs, dark-mode sync, and screensharing.";
     };
 
     enablePolkit = lib.mkOption {
@@ -452,14 +452,19 @@ in
 
     xdg.portal = lib.mkIf cfg.enablePortals {
       enable = true;
-      extraPortals = with pkgs; [
+      extraPortals = [
+        # xdg-desktop-portal-vexel: .portal file, D-Bus service + systemd user unit.
+        cfg.package
+      ] ++ (with pkgs; [
         xdg-desktop-portal-gtk
         xdg-desktop-portal-wlr
-      ];
+      ]);
       config = {
         common.default = [ "gtk" ];
         vexel = {
           default = [ "gtk" ];
+          # vexel-files as picker; GTK only where no vexel.portal is installed.
+          "org.freedesktop.impl.portal.FileChooser" = [ "vexel" "gtk" ];
           "org.freedesktop.impl.portal.Screenshot" = [ "wlr" ];
           "org.freedesktop.impl.portal.ScreenCast" = [ "wlr" ];
         } // lib.optionalAttrs (cfg.sshAgent == "gnome-keyring") {
