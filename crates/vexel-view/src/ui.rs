@@ -1053,7 +1053,9 @@ fn draw_toolbar(
             font_family: Some(&pal.ui_font),
             monospace: false,
             size: pal.small_sz,
-            bold: highlight || accent_fill,
+            // Measure bold whatever the state, so toggling highlight does not
+            // change the width and shift the buttons to the left.
+            bold: true,
             color: pal.text_pri,
             align: TextAlign::Center,
         };
@@ -1130,9 +1132,10 @@ fn draw_toolbar(
     let crop_lbl = vexel_i18n::t("view.btn_crop");
     push_btn(&mut rx, &copy_lbl, ViewHit::SaveCopy, false, false, has_img);
     push_btn(&mut rx, &save_lbl, ViewHit::Save, false, modified, has_img);
-    if modified {
-        push_btn(&mut rx, &reset_lbl, ViewHit::ResetEdits, true, false, has_img);
-    }
+    // Always laid out (disabled until there is an edit): showing it only when
+    // modified shifted every button to its left, so a click aimed at "1:1"
+    // right after an edit hit "Reset" and threw the edit away.
+    push_btn(&mut rx, &reset_lbl, ViewHit::ResetEdits, modified, false, has_img && modified);
     rx -= (4.0 * s).round() as i32;
     push_btn(&mut rx, "1:1", ViewHit::Zoom100, false, false, has_img);
     push_btn(&mut rx, &fit_lbl, ViewHit::Fit, false, false, has_img);
