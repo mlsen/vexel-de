@@ -75,6 +75,7 @@ use smithay::{
         text_input::TextInputManagerState,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
+        xdg_foreign::XdgForeignState,
     },
 };
 use tracing::{error, info, warn};
@@ -285,6 +286,9 @@ pub struct VexelState {
     pub drm_syncobj_state: Option<DrmSyncobjState>,
     pub idle_notifier_state: IdleNotifierState<VexelState>,
     pub foreign_toplevel_list: ForeignToplevelListState,
+    /// xdg-foreign: apps export their window, the file chooser portal's
+    /// picker imports it and becomes a dialog of that window.
+    pub xdg_foreign: XdgForeignState,
     /// Surfaces whose `wp_tearing_control_v1` hint is `async`. Only recorded: smithay 0.7's
     /// DrmCompositor has no async page flips, so every frame is still presented with vsync.
     pub tearing_surfaces: HashSet<WindowKey>,
@@ -477,6 +481,7 @@ impl VexelState {
         let idle_notifier_state = IdleNotifierState::new(&dh, loop_handle.clone());
         let foreign_toplevel_list =
             ForeignToplevelListState::new_with_filter::<Self>(&dh, client_is_trusted);
+        let xdg_foreign = XdgForeignState::new::<Self>(&dh);
         TextInputManagerState::new::<Self>(&dh);
         InputMethodManagerState::new::<Self, _>(&dh, client_is_trusted);
         SecurityContextState::new::<Self, _>(&dh, client_is_trusted);
@@ -612,6 +617,7 @@ impl VexelState {
             drm_syncobj_state: None,
             idle_notifier_state,
             foreign_toplevel_list,
+            xdg_foreign,
             tearing_surfaces: HashSet::new(),
             tearing_control_bound: HashSet::new(),
             toplevel_drags: HashMap::new(),
@@ -2276,6 +2282,7 @@ impl VexelState {
             }
         }
         self.space.raise_element(window, true);
+        self.raise_transient_children(window, 0);
         if let Some(toplevel) = window.toplevel() {
             if let Some(kb) = self.seat.get_keyboard() {
                 kb.set_focus(self, Some(toplevel.wl_surface().clone()), serial);
@@ -2283,6 +2290,27 @@ impl VexelState {
         }
         self.refresh_toplevel_activation();
         self.notify_shell("windows_changed");
+    }
+
+    /// Keeps dialogs (`xdg_toplevel.set_parent`, also via xdg-foreign) above
+    /// the window they belong to when that window is raised.
+    pub fn raise_transient_children(&mut self, parent: &Window, depth: u8) {
+        let Some(pwl) = parent.toplevel().map(|t| t.wl_surface().clone()) else {
+            return;
+        };
+        if depth > 8 {
+            return;
+        }
+        let children: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| w.toplevel().and_then(|t| t.parent()).as_ref() == Some(&pwl))
+            .cloned()
+            .collect();
+        for child in children {
+            self.space.raise_element(&child, false);
+            self.raise_transient_children(&child, depth + 1);
+        }
     }
 
     pub fn open_or_step_alt_tab(&mut self, reverse: bool, hold_logo: bool) {

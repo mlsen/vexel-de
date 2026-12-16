@@ -7,6 +7,7 @@ mod dir_watch;
 mod dnd;
 mod drives;
 mod fileops;
+mod foreign;
 mod fs_ops;
 mod git;
 mod mime;
@@ -136,7 +137,8 @@ struct Cli {
     /// `ID|LABEL|DEFAULT|optid=optlabel;...` (repeatable)
     #[arg(long, requires = "choose")]
     choice: Vec<String>,
-    /// Portal parent window handle (accepted, not used yet).
+    /// Portal parent window (`wayland:HANDLE` from xdg-foreign): the picker
+    /// becomes a dialog of that window.
     #[arg(long, requires = "choose")]
     parent_window: Option<String>,
 }
@@ -636,6 +638,9 @@ struct FilesApp {
     chooser_name: TextInput,
     chooser_name_focus: bool,
     chooser_accepted: bool,
+    /// xdg-foreign link to the portal caller's window (kept alive).
+    _parent_import:
+        Option<wayland_protocols::xdg::foreign::zv2::client::zxdg_imported_v2::ZxdgImportedV2>,
     /// Recursive search looks into file contents instead of names (Tab toggles).
     search_content: bool,
     /// Content search runs after typing pauses.
@@ -5438,6 +5443,12 @@ fn main() {
     window.set_title("VEXEL Files");
     window.set_app_id("vexel-files");
     window.set_min_size(Some((540, 320)));
+    // Before the first commit, so the compositor places the picker over the app.
+    let parent_import = cli
+        .parent_window
+        .as_deref()
+        .and_then(foreign::wayland_handle)
+        .and_then(|h| foreign::set_parent(&globals, &qh, window.wl_surface(), h));
     window.commit();
 
     let pool = SlotPool::new((init_w * init_h * 4 * 4) as usize, &shm)
@@ -5522,6 +5533,7 @@ fn main() {
         chooser_name: TextInput::new(),
         chooser_name_focus: false,
         chooser_accepted: false,
+        _parent_import: None,
         search_content: false,
         content_due: None,
         content_cancel: None,
@@ -5573,6 +5585,7 @@ fn main() {
                 .map(|n| n.to_string_lossy().into_owned())
         });
         let save = o.save;
+        app._parent_import = parent_import;
         app.chooser = Some(o);
         if save {
             app.set_chooser_name(&name.unwrap_or_default());

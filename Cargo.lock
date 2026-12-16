@@ -3145,6 +3145,7 @@ dependencies = [
  "vexel-protocol",
  "vexel-ui",
  "wayland-client",
+ "wayland-protocols",
  "zbus",
 ]
 

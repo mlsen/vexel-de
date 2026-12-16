@@ -22,4 +22,5 @@ vexel-i18n.workspace = true
 vexel-protocol.workspace = true
 vexel-ui.workspace = true
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 zbus = "5"

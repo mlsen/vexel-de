@@ -9,7 +9,7 @@ use smithay::{
     delegate_pointer_constraints, delegate_presentation, delegate_primary_selection,
     delegate_relative_pointer, delegate_seat, delegate_security_context, delegate_session_lock,
     delegate_shm, delegate_text_input_manager, delegate_viewporter, delegate_xdg_activation,
-    delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_xdg_decoration, delegate_xdg_foreign, delegate_xdg_shell,
     desktop::{
         find_popup_root_surface, layer_map_for_output, LayerSurface as DesktopLayerSurface,
         PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
@@ -77,6 +77,7 @@ use smithay::{
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
         },
+        xdg_foreign::{XdgForeignHandler, XdgForeignState},
     },
 };
 use tracing::{info, warn};
@@ -1271,6 +1272,12 @@ impl DrmSyncobjHandler for VexelState {
     }
 }
 
+impl XdgForeignHandler for VexelState {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.xdg_foreign
+    }
+}
+
 impl ForeignToplevelListHandler for VexelState {
     fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
         &mut self.foreign_toplevel_list
@@ -1363,6 +1370,7 @@ delegate_security_context!(VexelState);
 delegate_idle_inhibit!(VexelState);
 delegate_idle_notify!(VexelState);
 delegate_foreign_toplevel_list!(VexelState);
+delegate_xdg_foreign!(VexelState);
 delegate_xdg_activation!(VexelState);
 delegate_text_input_manager!(VexelState);
 delegate_input_method_manager!(VexelState);
