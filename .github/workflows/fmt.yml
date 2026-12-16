@@ -1,0 +1,25 @@
+name: rustfmt
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: fmt-vexel-de-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fmt:
+    name: cargo fmt --check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      # Same rustfmt as the dev shell (both from the flake's nixpkgs).
+      - name: Check formatting
+        run: nix build .#checks.x86_64-linux.fmt --no-link -L

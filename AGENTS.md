@@ -6,11 +6,13 @@
 - **Push only when requested** by the user, unless explicitly agreed otherwise.
 
 ## Verification & Dev Loop
-- **Tests & Clippy (run inside Nix dev shell):**
+- **Format, Tests & Clippy (run inside Nix dev shell):**
   ```bash
+  nix develop --command cargo fmt --all
   nix develop --command cargo test --workspace
   nix develop --command cargo clippy --workspace --all-targets -- -D warnings
   ```
+  CI fails on unformatted code (`.github/workflows/fmt.yml` runs `nix build .#checks.x86_64-linux.fmt`).
 - **Nested compositor testing:**
   ```bash
   nix develop --command cargo run -p vexel-wm

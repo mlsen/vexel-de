@@ -452,6 +452,26 @@ HELP
       # `nix flake check`: builds the workspace (crane runs `cargo test` in its check phase).
       checks = forAllSystems (pkgs: {
         vexel-de = self.packages.${pkgs.stdenv.hostPlatform.system}.vexel-de;
+
+        # `cargo fmt --check` with the dev shell's rustfmt (both from nixpkgs). Needs only the
+        # sources, no dependencies: `nix build .#checks.x86_64-linux.fmt`.
+        fmt = pkgs.runCommand "vexel-de-fmt-check"
+          {
+            nativeBuildInputs = [ pkgs.cargo pkgs.rustfmt ];
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
+            };
+          }
+          ''
+            export CARGO_HOME="$TMPDIR/cargo" CARGO_NET_OFFLINE=true
+            cd "$src"
+            cargo fmt --all --check || {
+              echo "Not rustfmt-formatted: run 'cargo fmt --all' in the dev shell." >&2
+              exit 1
+            }
+            touch "$out"
+          '';
       });
 
       devShells = forAllSystems (pkgs:
