@@ -81,6 +81,21 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// `.git` is a folder in a normal clone; in linked worktrees and submodules
+/// it is a file `gitdir: <path>` (relative paths count from the work tree).
+pub fn resolve_git_dir(dot_git: &Path) -> Option<PathBuf> {
+    if dot_git.is_dir() {
+        return Some(dot_git.to_path_buf());
+    }
+    let text = std::fs::read_to_string(dot_git).ok()?;
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let path = dot_git.parent()?.join(target);
+    path.is_dir().then_some(path)
+}
+
 fn git_available() -> bool {
     static HAVE: OnceLock<bool> = OnceLock::new();
     *HAVE.get_or_init(|| crate::mime::find_program("git").is_some())
@@ -89,8 +104,8 @@ fn git_available() -> bool {
 /// A running (or finished) `git status` for one folder.
 pub struct GitJob {
     pub dir: PathBuf,
-    /// The repository's `.git` folder (watched so `git add` / `commit` in a
-    /// terminal update the badges); None for worktrees with a `.git` file.
+    /// The work tree's git folder, where its index and HEAD live (watched so
+    /// `git add` / `commit` in a terminal update the badges).
     pub git_dir: Option<PathBuf>,
     result: Arc<OnceLock<Option<GitView>>>,
     /// Shown until `result` is in (previous result for the same folder).
@@ -116,7 +131,7 @@ impl GitJob {
             let view = run_status(&run_dir).map(|out| parse(&out, &prefix));
             let _ = cell.set(view);
         });
-        let git_dir = Some(root.join(".git")).filter(|g| g.is_dir());
+        let git_dir = resolve_git_dir(&root.join(".git"));
         Some(Arc::new(GitJob {
             dir: dir.to_path_buf(),
             git_dir,
@@ -340,6 +355,25 @@ mod tests {
     }
 
     #[test]
+    fn resolves_gitdir_files() {
+        let tmp = std::env::temp_dir().join(format!("vexel-gitdir-{}", std::process::id()));
+        let wt = tmp.join("wt");
+        let real = tmp.join("main/.git/worktrees/wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../main/.git/worktrees/wt\n").unwrap();
+        assert_eq!(
+            resolve_git_dir(&wt.join(".git")),
+            Some(wt.join("../main/.git/worktrees/wt"))
+        );
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", real.display())).unwrap();
+        assert_eq!(resolve_git_dir(&wt.join(".git")), Some(real.clone()));
+        std::fs::write(wt.join(".git"), "gitdir: /does/not/exist\n").unwrap();
+        assert_eq!(resolve_git_dir(&wt.join(".git")), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn finds_repo_root_and_runs_git() {
         let tmp = std::env::temp_dir().join(format!("vexel-git-{}", std::process::id()));
         let sub = tmp.join("sub");
@@ -359,6 +393,7 @@ mod tests {
         std::fs::write(tmp.join(".gitignore"), "*.log\n").unwrap();
         std::fs::write(sub.join("y.log"), "y").unwrap();
         assert_eq!(repo_root(&sub).as_deref(), Some(tmp.as_path()));
+        assert_eq!(resolve_git_dir(&tmp.join(".git")), Some(tmp.join(".git")));
         let job = GitJob::start(&sub, None).unwrap();
         let t = Instant::now();
         while !job.take_ready() && t.elapsed() < TIMEOUT {
