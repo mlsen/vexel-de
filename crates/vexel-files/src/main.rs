@@ -1,3 +1,4 @@
+mod dir_watch;
 mod fs_ops;
 mod network;
 mod thumbs;
@@ -251,6 +252,33 @@ impl PaneState {
         }
     }
 
+    /// Re-reads the directory after an outside change, keeping the selected
+    /// entries (by name) so a refresh does not drop a multi-selection.
+    fn reload_keep_selection(&mut self, show_hidden: bool) {
+        let selected: HashSet<String> = self
+            .selected_set
+            .iter()
+            .filter_map(|&i| self.entries.get(i).map(|e| e.name.clone()))
+            .collect();
+        let anchor = self
+            .selection_anchor
+            .and_then(|i| self.entries.get(i).map(|e| e.name.clone()));
+        self.reload(show_hidden);
+        if selected.len() > 1 {
+            self.selected_set = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| selected.contains(&e.name))
+                .map(|(i, _)| i)
+                .collect();
+            self.selected_set.insert(self.selected);
+            if let Some(name) = anchor {
+                self.selection_anchor = self.entries.iter().position(|e| e.name == name);
+            }
+        }
+    }
+
     /// Re-applies filter / sort / hidden visibility to the cached listing (no filesystem I/O).
     /// Falls back to [`Self::reload`] if the cache does not belong to the current directory.
     fn refilter(&mut self, show_hidden: bool) {
@@ -479,6 +507,8 @@ struct FilesApp {
     /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
     appearance: vexel_ui::AppearanceWatcher,
     last_mounts_poll: Instant,
+    /// inotify on the directories shown in the panes.
+    dir_watch: dir_watch::DirWatcher,
 
     text_engine: TextEngine,
     renderer: FilesRenderer,
@@ -3784,6 +3814,7 @@ fn main() {
         last_title: "VEXEL Files".to_string(),
         appearance: vexel_ui::AppearanceWatcher::new(),
         last_mounts_poll: Instant::now(),
+        dir_watch: dir_watch::DirWatcher::new(),
         text_engine: TextEngine::new(),
         renderer: FilesRenderer::new(),
         canvas: None,
@@ -3856,6 +3887,21 @@ fn main() {
 
         if app.appearance.changed() {
             app.sync_theme_from_wm();
+        }
+
+        app.dir_watch
+            .set_dirs(app.tabs.iter().flat_map(|t| t.panes.iter().map(|p| p.dir.as_path())));
+        for dir in app.dir_watch.take_changed() {
+            let show = app.show_hidden;
+            for tab in &mut app.tabs {
+                for pane in tab.panes.iter_mut().filter(|p| p.dir == dir) {
+                    pane.reload_keep_selection(show);
+                }
+            }
+            if app.tab().active().dir == dir {
+                app.refresh_free_space();
+            }
+            app.dirty = true;
         }
 
         if app.last_mounts_poll.elapsed() >= Duration::from_secs(5) {
