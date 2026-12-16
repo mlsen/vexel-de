@@ -242,6 +242,7 @@ pub enum UiHit {
     NetDialogToggleSave,
     NetDialogSubmit,
     NetDialogCancel,
+    CancelJobs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +454,7 @@ impl FilesRenderer {
         confirm_modal: Option<ConfirmModalView<'_>>,
         dragging_scrollbar: Option<usize>,
         busy_elapsed_secs: Option<f32>,
+        job_status: Option<(&str, f32)>,
         buf_scale: f32,
     ) {
         self.hit_zones.clear();
@@ -1148,7 +1150,9 @@ impl FilesRenderer {
         canvas.fill_rect_fast(0, status_y, w, status_h, bar_bg);
         canvas.fill_rect_fast(0, status_y, w, line_t, border);
 
-        let left_status = if !status_msg.is_empty() {
+        let left_status = if let Some((label, _)) = job_status {
+            label.to_string()
+        } else if !status_msg.is_empty() {
             status_msg.to_string()
         } else if let Some(p) = panes.get(active_pane) {
             let dirs = p.entries.iter().filter(|e| e.is_dir).count();
@@ -1216,6 +1220,50 @@ impl FilesRenderer {
                 accent,
             );
             status_left_x += (18.0 * s).round() as i32;
+        }
+        if let Some((_, frac)) = job_status {
+            // Progress along the top edge of the status bar + a cancel button.
+            let bar_h = (3.0 * s).round().max(2.0) as i32;
+            canvas.fill_rect_fast(0, status_y, w, bar_h, border);
+            canvas.fill_rect_fast(
+                0,
+                status_y,
+                ((w as f32) * frac.clamp(0.0, 1.0)).round() as i32,
+                bar_h,
+                accent,
+            );
+            let cancel_lbl = vexel_i18n::t("common.cancel");
+            let cancel_style = TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: (small_sz * 0.86).max(9.0),
+                bold: true,
+                color: err_col,
+                align: TextAlign::Center,
+            };
+            let cw = text.measure_width(&cancel_lbl, cancel_style).ceil() as i32
+                + (16.0 * s).round() as i32;
+            let cr = Rect {
+                x: status_left_x,
+                y: status_y + (4.0 * s).round() as i32,
+                w: cw,
+                h: status_h - (7.0 * s).round() as i32,
+            };
+            canvas.fill_rounded_rect(
+                cr.x as f32,
+                cr.y as f32,
+                cr.w as f32,
+                cr.h as f32,
+                r_sm,
+                err_col.with_alpha(if self.hovered == Some(UiHit::CancelJobs) {
+                    60
+                } else {
+                    28
+                }),
+            );
+            text.draw_text(canvas, &cancel_lbl, cr.x, cr.y, cr.w, cr.h, cancel_style);
+            self.hit_zones.push((cr, UiHit::CancelJobs));
+            status_left_x += cw + (8.0 * s).round() as i32;
         }
         text.draw_text_ellipsized(
             canvas,

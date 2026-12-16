@@ -1,10 +1,15 @@
+#[allow(dead_code)] // Removed once every dialog kind uses the shared rows.
+mod app_dialogs;
+#[allow(dead_code)]
+mod dialogs;
 mod dir_watch;
+mod fileops;
 mod fs_ops;
 mod network;
 mod thumbs;
 mod ui;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -52,11 +57,10 @@ use wayland_client::{
 };
 
 use crate::fs_ops::{
-    compress_to_tar_gz, copy_recursive, discover_sidebar_places, extract_archive,
-    filter_and_sort_entries, format_size, free_space_bytes, home_dir, is_archive_path, move_entry,
-    move_to_trash, open_in_editor, open_terminal_in, open_with_default_app, permanent_delete,
-    restore_from_trash, scan_directory, search_recursive, unique_dest_path, FileEntry,
-    SidebarPlace, SortColumn,
+    compress_to_tar_gz, discover_sidebar_places, extract_archive, filter_and_sort_entries,
+    format_size, free_space_bytes, home_dir, is_archive_path, move_entry, move_to_trash,
+    open_in_editor, open_terminal_in, open_with_default_app, permanent_delete, restore_from_trash,
+    scan_directory, search_recursive, FileEntry, SidebarPlace, SortColumn,
 };
 use crate::network::{
     discover_network_mounts, find_network_mount_for_path, load_bookmarks, parse_network_uri,
@@ -105,14 +109,6 @@ enum UndoOp {
 }
 
 enum FileOpEvent {
-    BatchDone {
-        dirs: Vec<PathBuf>,
-        verb: String,
-        count: usize,
-        first_name: Option<String>,
-        undo: Option<UndoOp>,
-        errors: Vec<String>,
-    },
     SearchDone {
         gen: u64,
         root: PathBuf,
@@ -501,7 +497,14 @@ struct FilesApp {
     archive_in_flight: usize,
     fileop_tx: Sender<FileOpEvent>,
     fileop_rx: Receiver<FileOpEvent>,
-    fileops_in_flight: usize,
+    job_tx: Sender<fileops::JobEvent>,
+    job_rx: Receiver<fileops::JobEvent>,
+    jobs: Vec<fileops::JobHandle>,
+    next_job_id: u64,
+    pending_conflicts: VecDeque<fileops::ConflictQuestion>,
+    dialog: Option<app_dialogs::DialogState>,
+    dialog_layout: dialogs::DialogLayout,
+    dialog_hover: Option<dialogs::DlgHit>,
     search_gen: u64,
     search_in_flight: bool,
     busy_since: Instant,
@@ -626,7 +629,7 @@ impl FilesApp {
     fn is_busy(&self) -> bool {
         self.net_busy
             || self.archive_in_flight > 0
-            || self.fileops_in_flight > 0
+            || !self.jobs.is_empty()
             || self.search_in_flight
     }
 
@@ -692,104 +695,128 @@ impl FilesApp {
         if sources.is_empty() {
             return;
         }
-        let first_name = sources
-            .first()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned());
-        self.fileops_in_flight += 1;
-        self.status_msg = format!("{verb} ({})…", sources.len());
+        self.next_job_id += 1;
+        if self.jobs.is_empty() {
+            self.busy_since = Instant::now();
+        }
+        let job = fileops::spawn_job(
+            self.next_job_id,
+            fileops::JobSpec {
+                sources,
+                dst_dir,
+                is_move,
+            },
+            verb,
+            self.job_tx.clone(),
+        );
+        self.jobs.push(job);
+        self.status_msg.clear();
         self.status_msg_until = None;
         self.dirty = true;
-
-        let tx = self.fileop_tx.clone();
-        let _ = std::thread::Builder::new()
-            .name("vexel-fileop".into())
-            .spawn(move || {
-                let mut moved_pairs = Vec::new();
-                let mut dirs = vec![dst_dir.clone()];
-                let mut errors = Vec::new();
-                let mut ok_count = 0usize;
-                for src in sources {
-                    if src == dst_dir || dst_dir.starts_with(&src) {
-                        errors.push(vexel_i18n::t("files.status.cannot_move_into_self"));
-                        continue;
-                    }
-                    if is_move && src.parent() == Some(dst_dir.as_path()) {
-                        continue;
-                    }
-                    let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned())
-                    else {
-                        continue;
-                    };
-                    if let Some(p) = src.parent() {
-                        let pb = p.to_path_buf();
-                        if !dirs.contains(&pb) {
-                            dirs.push(pb);
-                        }
-                    }
-                    let dst = unique_dest_path(&dst_dir, &name);
-                    let res = if is_move {
-                        move_entry(&src, &dst)
-                    } else {
-                        copy_recursive(&src, &dst)
-                    };
-                    match res {
-                        Ok(()) => {
-                            ok_count += 1;
-                            if is_move {
-                                moved_pairs.push((dst, src));
-                            }
-                        }
-                        Err(e) => errors.push(e.to_string()),
-                    }
-                }
-                let undo = if is_move && !moved_pairs.is_empty() {
-                    Some(UndoOp::Move(moved_pairs))
-                } else {
-                    None
-                };
-                let _ = tx.send(FileOpEvent::BatchDone {
-                    dirs,
-                    verb,
-                    count: ok_count,
-                    first_name,
-                    undo,
-                    errors,
-                });
-            });
     }
 
-    fn drain_fileop_events(&mut self) {
-        while let Ok(ev) = self.fileop_rx.try_recv() {
+    fn cancel_jobs(&mut self) {
+        for job in &self.jobs {
+            job.cancel();
+        }
+        self.pending_conflicts.clear();
+        if matches!(
+            self.dialog.as_ref().map(|d| &d.kind),
+            Some(app_dialogs::DialogKind::Conflict { .. })
+        ) {
+            self.dialog = None;
+            self.dialog_layout = Default::default();
+        }
+        self.dirty = true;
+    }
+
+    fn drain_job_events(&mut self) {
+        while let Ok(ev) = self.job_rx.try_recv() {
             match ev {
-                FileOpEvent::BatchDone {
-                    dirs,
-                    verb,
-                    count,
-                    first_name,
-                    undo,
-                    errors,
-                } => {
-                    self.fileops_in_flight = self.fileops_in_flight.saturating_sub(1);
-                    if let Some(u) = undo {
-                        self.push_undo(u);
+                fileops::JobEvent::Progress { job_id, progress } => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+                        job.progress = progress;
+                        self.dirty = true;
                     }
-                    for dir in dirs {
-                        self.reload_panes_in_dir(&dir);
+                }
+                fileops::JobEvent::Conflict(q) => {
+                    self.pending_conflicts.push_back(q);
+                    self.show_next_conflict();
+                }
+                fileops::JobEvent::Done(res) => {
+                    let Some(pos) = self.jobs.iter().position(|j| j.id == res.job_id) else {
+                        continue;
+                    };
+                    let job = self.jobs.remove(pos);
+                    self.pending_conflicts.retain(|q| q.job_id != res.job_id);
+                    if !res.moved.is_empty() {
+                        self.push_undo(UndoOp::Move(res.moved));
                     }
-                    if let Some(err) = errors.first() {
+                    for dir in &res.dirs {
+                        self.reload_panes_in_dir(dir);
+                    }
+                    let verb = job.verb;
+                    if res.cancelled {
+                        self.set_status(vexel_i18n::tf(
+                            "files.ops.cancelled",
+                            &[("count", &res.count.to_string())],
+                        ));
+                    } else if let Some(err) = res.errors.first() {
                         self.set_status(vexel_i18n::tf("files.status.error", &[("error", err)]));
-                    } else if count == 1 {
-                        if let Some(name) = first_name {
+                    } else if res.count == 1 {
+                        if let Some(name) = res.first_name {
                             self.select_entry_by_name(&name);
                             self.set_status(format!("{verb}: {name}"));
                         } else {
                             self.set_status(verb);
                         }
-                    } else if count > 1 {
-                        self.set_status(format!("{verb}: {count}"));
+                    } else if res.count > 1 {
+                        self.set_status(format!("{verb}: {}", res.count));
                     }
                 }
+            }
+        }
+    }
+
+    /// Progress line + fraction for the status bar while copy / move jobs run.
+    fn job_status(&self) -> Option<(String, f32)> {
+        let job = self.jobs.first()?;
+        let p = &job.progress;
+        let mut label = format!(
+            "{} {}/{}",
+            job.verb,
+            p.done_items.min(p.total_items),
+            p.total_items
+        );
+        if p.total_bytes > 0 {
+            label.push_str(&format!(
+                " · {} / {}",
+                format_size(p.done_bytes),
+                format_size(p.total_bytes)
+            ));
+            let rate = job.rate();
+            if rate > 0.0 {
+                label.push_str(&format!(" · {}/s", format_size(rate as u64)));
+            }
+            if let Some(eta) = job.eta() {
+                label.push_str(&format!(
+                    " · {}",
+                    vexel_i18n::tf("files.ops.eta", &[("time", &format_eta(eta))])
+                ));
+            }
+        }
+        if !p.current.is_empty() {
+            label.push_str(&format!(" · {}", p.current));
+        }
+        if self.jobs.len() > 1 {
+            label.push_str(&format!(" (+{})", self.jobs.len() - 1));
+        }
+        Some((label, p.fraction()))
+    }
+
+    fn drain_fileop_events(&mut self) {
+        while let Ok(ev) = self.fileop_rx.try_recv() {
+            match ev {
                 FileOpEvent::SearchDone {
                     gen,
                     root,
@@ -2422,6 +2449,7 @@ impl FilesApp {
             None
         };
 
+        let job_status = self.job_status();
         let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
             phys_w as i32,
             phys_h as i32,
@@ -2593,8 +2621,23 @@ impl FilesApp {
                 confirm_view,
                 self.dragging_scrollbar.map(|(p, _)| p),
                 busy_elapsed,
+                job_status.as_ref().map(|(l, f)| (l.as_str(), *f)),
                 factor,
             );
+            if let Some(state) = self.dialog.as_mut() {
+                let view = state.kind.view();
+                self.dialog_layout = dialogs::render_dialog(
+                    canvas,
+                    &mut self.text_engine,
+                    &self.theme,
+                    ui_layout_scale(factor),
+                    &view,
+                    &mut state.inputs,
+                    self.dialog_hover,
+                );
+            } else {
+                self.dialog_layout = Default::default();
+            }
             if self.settings_modal.open {
                 let title = vexel_i18n::t("ux.files_set_title");
                 let subtitle = app_config_display_path("files");
@@ -2796,7 +2839,25 @@ impl KeyboardHandler for FilesApp {
         let shift = self.modifiers.shift;
         let alt = self.modifiers.alt;
 
-        // 0. Permanent Delete Confirmation Modal
+        // 0. Generic dialogs (conflicts, properties, ...) take every key.
+        if self.dialog.is_some() {
+            self.dialog_key(event.keysym, event.utf8.as_deref());
+            if self.dialog.is_some()
+                && !matches!(
+                    event.keysym,
+                    Keysym::Escape | Keysym::Return | Keysym::KP_Enter | Keysym::Tab
+                )
+            {
+                self.key_repeater
+                    .on_press((event.raw_code, event.keysym, event.utf8));
+            }
+            if self.dirty {
+                self.draw(qh);
+            }
+            return;
+        }
+
+        // 0a. Permanent Delete Confirmation Modal
         if self.pending_delete.is_some() {
             match event.keysym {
                 Keysym::Escape => {
@@ -3217,6 +3278,18 @@ impl PointerHandler for FilesApp {
                     let px_f = (event.position.0 * self.renderer.render_scale as f64) as f32;
                     let py_f = (event.position.1 * self.renderer.render_scale as f64) as f32;
 
+                    if self.dialog.is_some() {
+                        let hov = self
+                            .dialog_layout
+                            .hit(px_f as f64, py_f as f64)
+                            .filter(|h| *h != dialogs::DlgHit::Inside);
+                        if hov != self.dialog_hover {
+                            self.dialog_hover = hov;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+
                     if self.pending_delete.is_some() {
                         let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
                             if ok.contains(px_f, py_f) {
@@ -3290,7 +3363,10 @@ impl PointerHandler for FilesApp {
                 PointerEventKind::Press {
                     button: BTN_SIDE, ..
                 } => {
-                    if self.pending_delete.is_none() && self.net_dialog.is_none() {
+                    if self.pending_delete.is_none()
+                        && self.net_dialog.is_none()
+                        && self.dialog.is_none()
+                    {
                         let show = self.show_hidden;
                         self.thumbs.bump_generation();
                         self.tab_mut().active_mut().go_back(show);
@@ -3301,7 +3377,10 @@ impl PointerHandler for FilesApp {
                 PointerEventKind::Press {
                     button: BTN_EXTRA, ..
                 } => {
-                    if self.pending_delete.is_none() && self.net_dialog.is_none() {
+                    if self.pending_delete.is_none()
+                        && self.net_dialog.is_none()
+                        && self.dialog.is_none()
+                    {
                         let show = self.show_hidden;
                         self.thumbs.bump_generation();
                         self.tab_mut().active_mut().go_forward(show);
@@ -3312,7 +3391,10 @@ impl PointerHandler for FilesApp {
                 PointerEventKind::Press {
                     button: BTN_MIDDLE, ..
                 } => {
-                    if self.pending_delete.is_some() || self.net_dialog.is_some() {
+                    if self.pending_delete.is_some()
+                        || self.net_dialog.is_some()
+                        || self.dialog.is_some()
+                    {
                         continue;
                     }
                     self.close_context_menu();
@@ -3338,7 +3420,10 @@ impl PointerHandler for FilesApp {
                 PointerEventKind::Press {
                     button: BTN_RIGHT, ..
                 } => {
-                    if self.pending_delete.is_some() || self.net_dialog.is_some() {
+                    if self.pending_delete.is_some()
+                        || self.net_dialog.is_some()
+                        || self.dialog.is_some()
+                    {
                         continue;
                     }
                     self.close_context_menu();
@@ -3374,6 +3459,12 @@ impl PointerHandler for FilesApp {
                 } => {
                     let px_f = (event.position.0 * self.renderer.render_scale as f64) as f32;
                     let py_f = (event.position.1 * self.renderer.render_scale as f64) as f32;
+
+                    if self.dialog.is_some() {
+                        let hit = self.dialog_layout.hit(px_f as f64, py_f as f64);
+                        self.dialog_click(hit);
+                        continue;
+                    }
 
                     if self.pending_delete.is_some() {
                         if let Some((ok, cancel)) = self.renderer.confirm_rects {
@@ -3610,6 +3701,7 @@ impl PointerHandler for FilesApp {
                         Some(UiHit::OpenNetworkDialog) => {
                             self.open_network_dialog(NetworkDialogState::new(NetworkProtocol::Smb));
                         }
+                        Some(UiHit::CancelJobs) => self.cancel_jobs(),
                         Some(UiHit::SortBy(p_idx, col)) => {
                             let tab = self.tab_mut();
                             tab.active_pane = p_idx;
@@ -3721,6 +3813,19 @@ impl PointerHandler for FilesApp {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.dialog.is_some() {
+                        let steps = if vertical.discrete != 0 {
+                            vertical.discrete
+                        } else if vertical.absolute.abs() > 0.1 {
+                            vertical.absolute.signum() as i32
+                        } else {
+                            0
+                        };
+                        if steps != 0 {
+                            self.dialog_scroll(steps);
+                        }
+                        continue;
+                    }
                     if self.net_dialog.is_some() {
                         continue;
                     }
@@ -3833,7 +3938,18 @@ impl ProvidesRegistryState for FilesApp {
     registry_handlers![OutputState, SeatState];
 }
 
-fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
+fn format_eta(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        format!("{}:{:02} h", secs / 3600, (secs / 60) % 60)
+    } else if secs >= 60 {
+        format!("{}:{:02} min", secs / 60, secs % 60)
+    } else {
+        format!("{secs} s")
+    }
+}
+
+pub(crate) fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
     match sym {
         Keysym::Left => InputKey::Left,
         Keysym::Right => InputKey::Right,
@@ -3952,6 +4068,7 @@ fn main() {
     let (net_tx, net_rx) = mpsc::channel::<NetworkEvent>();
     let (archive_tx, archive_rx) = mpsc::channel::<ArchiveEvent>();
     let (fileop_tx, fileop_rx) = mpsc::channel::<FileOpEvent>();
+    let (job_tx, job_rx) = mpsc::channel::<fileops::JobEvent>();
 
     let init_w: u32 = 1080;
     let init_h: u32 = 660;
@@ -4015,7 +4132,14 @@ fn main() {
         archive_in_flight: 0,
         fileop_tx,
         fileop_rx,
-        fileops_in_flight: 0,
+        job_tx,
+        job_rx,
+        jobs: Vec::new(),
+        next_job_id: 0,
+        pending_conflicts: VecDeque::new(),
+        dialog: None,
+        dialog_layout: Default::default(),
+        dialog_hover: None,
         search_gen: 0,
         search_in_flight: false,
         busy_since: Instant::now(),
@@ -4072,6 +4196,7 @@ fn main() {
         app.drain_network_events();
         app.drain_archive_events();
         app.drain_fileop_events();
+        app.drain_job_events();
 
         if app.is_busy() && last_busy_redraw.elapsed() >= Duration::from_millis(60) {
             last_busy_redraw = Instant::now();
@@ -4079,7 +4204,9 @@ fn main() {
         }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
-            if app.net_dialog.is_some() {
+            if app.dialog.is_some() {
+                app.dialog_key(sym, utf8.as_deref());
+            } else if app.net_dialog.is_some() {
                 app.apply_net_dialog_key(sym, utf8.as_deref());
             } else if app.input_mode != InputMode::None {
                 if matches!(

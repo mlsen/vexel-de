@@ -901,6 +901,21 @@ smb_tools_missing = "Weder GVFS noch pkexec verfügbar (cifs-utils + polkit ben�
 nfs_tools_missing = "NFS-Mount benötigt nfs-utils + polkit (oder gvfs)."
 unmount_failed = "Aushängen fehlgeschlagen: {error}"
 
+[files.ops]
+conflict_title = "Datei existiert bereits"
+conflict_dir_title = "Ordner existiert bereits"
+conflict_msg = "„{name}“ gibt es in {dir} schon."
+existing = "Vorhanden"
+incoming = "Neu"
+apply_all = "Für alle weiteren Konflikte übernehmen"
+skip = "Überspringen"
+keep_both = "Beide behalten"
+replace = "Ersetzen"
+merge = "Zusammenführen"
+cancelled = "Abgebrochen ({count} erledigt)"
+eta = "noch {time}"
+conflict_from = "Neue Version aus {dir}"
+
 [clip]
 title = "Zwischenablage"
 clear = "Leeren"

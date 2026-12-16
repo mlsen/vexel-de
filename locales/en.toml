@@ -901,6 +901,21 @@ smb_tools_missing = "Neither GVFS nor pkexec available (cifs-utils + polkit requ
 nfs_tools_missing = "NFS mount requires nfs-utils + polkit (or gvfs)."
 unmount_failed = "Unmount failed: {error}"
 
+[files.ops]
+conflict_title = "File already exists"
+conflict_dir_title = "Folder already exists"
+conflict_msg = "\"{name}\" already exists in {dir}."
+existing = "Existing"
+incoming = "Incoming"
+apply_all = "Apply to all further conflicts"
+skip = "Skip"
+keep_both = "Keep both"
+replace = "Replace"
+merge = "Merge"
+cancelled = "Cancelled ({count} done)"
+eta = "{time} left"
+conflict_from = "Incoming version from {dir}"
+
 [clip]
 title = "Clipboard"
 clear = "Clear"
