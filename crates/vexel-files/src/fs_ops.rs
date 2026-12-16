@@ -990,17 +990,21 @@ pub fn compress_to_tar_gz(src: &Path, dest_dir: &Path) -> Result<PathBuf, String
 }
 
 /// Fast depth-bounded recursive filename search across subfolders (skips `.git`, `target`, `node_modules`).
+/// Stops early once `cancel` is set (new input or the search was closed).
 pub fn search_recursive(
     root: &Path,
     query: &str,
     show_hidden: bool,
     max_results: usize,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Vec<FileEntry> {
+    use std::sync::atomic::Ordering;
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return Vec::new();
     }
     let mut results = Vec::new();
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         dir: &Path,
         root: &Path,
@@ -1009,39 +1013,36 @@ pub fn search_recursive(
         depth: usize,
         max_results: usize,
         out: &mut Vec<FileEntry>,
+        cancel: &std::sync::atomic::AtomicBool,
     ) {
-        if depth > 6 || out.len() >= max_results {
+        if depth > 6 || out.len() >= max_results || cancel.load(Ordering::Relaxed) {
             return;
         }
         let Ok(rd) = fs::read_dir(dir) else {
             return;
         };
         for entry in rd.flatten() {
-            if out.len() >= max_results {
+            if out.len() >= max_results || cancel.load(Ordering::Relaxed) {
                 break;
             }
             let raw_name = entry.file_name().to_string_lossy().into_owned();
             if !show_hidden && raw_name.starts_with('.') {
                 continue;
             }
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path).ok();
-            let is_symlink = meta
-                .as_ref()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
-            let target_meta = if is_symlink {
-                fs::metadata(&path).ok()
-            } else {
-                meta
-            };
-            let is_dir = target_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-
-            if is_dir && matches!(raw_name.as_str(), ".git" | "target" | "node_modules") {
+            // The type comes with readdir on most filesystems: only hits need a stat.
+            let ftype = entry.file_type().ok();
+            let is_symlink = ftype.is_some_and(|t| t.is_symlink());
+            let real_dir = ftype.is_some_and(|t| t.is_dir());
+            if real_dir && matches!(raw_name.as_str(), ".git" | "target" | "node_modules") {
                 continue;
             }
+            let path = entry.path();
 
             if raw_name.to_ascii_lowercase().contains(q) {
+                let target_meta = fs::metadata(&path)
+                    .or_else(|_| fs::symlink_metadata(&path))
+                    .ok();
+                let is_dir = target_meta.as_ref().is_some_and(|m| m.is_dir());
                 let is_exec = target_meta
                     .as_ref()
                     .map(|m| !is_dir && (m.permissions().mode() & 0o111) != 0)
@@ -1079,12 +1080,30 @@ pub fn search_recursive(
                 });
             }
 
-            if is_dir && !is_symlink {
-                walk(&path, root, q, show_hidden, depth + 1, max_results, out);
+            if real_dir {
+                walk(
+                    &path,
+                    root,
+                    q,
+                    show_hidden,
+                    depth + 1,
+                    max_results,
+                    out,
+                    cancel,
+                );
             }
         }
     }
-    walk(root, root, &q, show_hidden, 0, max_results, &mut results);
+    walk(
+        root,
+        root,
+        &q,
+        show_hidden,
+        0,
+        max_results,
+        &mut results,
+        cancel,
+    );
     results.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
@@ -1140,7 +1159,13 @@ mod tests {
         fs::write(&sample, "hello archive").unwrap();
 
         // Recursive search finds nested file
-        let found = search_recursive(&tmp, "needle", false, 20);
+        let found = search_recursive(
+            &tmp,
+            "needle",
+            false,
+            20,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
         assert_eq!(found.len(), 1);
         assert!(found[0].name.ends_with("needle_report.txt"));
 

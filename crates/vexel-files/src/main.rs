@@ -646,6 +646,8 @@ struct FilesApp {
     /// Content search runs after typing pauses.
     content_due: Option<Instant>,
     content_cancel: Option<Arc<AtomicBool>>,
+    /// Cancels the running recursive name search (new input, Esc, leaving the folder).
+    name_search_cancel: Option<Arc<AtomicBool>>,
     busy_since: Instant,
 
     input_mode: InputMode,
@@ -1388,6 +1390,10 @@ impl FilesApp {
     }
 
     fn navigate_active(&mut self, target: PathBuf) {
+        // A name search belongs to the folder it started in.
+        if let Some(c) = self.name_search_cancel.take() {
+            c.store(true, AtomicOrdering::Relaxed);
+        }
         let show = self.show_hidden;
         let (vis, cols) = self.active_pane_dims();
         self.thumbs.bump_generation();
@@ -3259,14 +3265,17 @@ impl FilesApp {
         self.dirty = true;
     }
 
+    /// Stops a running content or name search (both run on background threads).
     fn cancel_content_search(&mut self) {
         if let Some(c) = self.content_cancel.take() {
+            c.store(true, AtomicOrdering::Relaxed);
+        }
+        if let Some(c) = self.name_search_cancel.take() {
             c.store(true, AtomicOrdering::Relaxed);
         }
         self.content_due = None;
     }
 
-    /// Starts the content search once typing has paused (called from the main loop).
     /// Redraws when a pane's `git status` has come in.
     fn poll_git(&mut self) {
         let ready = self
@@ -3283,6 +3292,7 @@ impl FilesApp {
         }
     }
 
+    /// Starts the content search once typing has paused (called from the main loop).
     fn poll_content_search(&mut self) {
         if !self.content_due.is_some_and(|t| Instant::now() >= t) {
             return;
@@ -3351,10 +3361,15 @@ impl FilesApp {
             let root = self.tab().active().dir.clone();
             self.search_in_flight = true;
             let tx = self.fileop_tx.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.name_search_cancel = Some(cancel.clone());
             let _ = std::thread::Builder::new()
                 .name("vexel-search".into())
                 .spawn(move || {
-                    let hits = search_recursive(&root, &q, show, 300);
+                    let hits = search_recursive(&root, &q, show, 300, &cancel);
+                    if cancel.load(AtomicOrdering::Relaxed) {
+                        return;
+                    }
                     let _ = tx.send(FileOpEvent::SearchDone {
                         gen,
                         root,
@@ -5537,6 +5552,7 @@ fn main() {
         search_content: false,
         content_due: None,
         content_cancel: None,
+        name_search_cancel: None,
         busy_since: Instant::now(),
         input_mode: InputMode::None,
         input: TextInput::new(),
