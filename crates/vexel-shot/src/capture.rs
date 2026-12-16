@@ -324,6 +324,57 @@ pub fn default_screenshot_path_in(custom_dir: Option<&str>) -> PathBuf {
 }
 
 /// Draws all annotations onto `canvas`, translating from source coordinates by `(ox, oy)` and scaling by `scale`.
+/// Screen area `(x, y, w, h)` in canvas pixels that `ann` paints when rendered with
+/// [`render_annotations`] at offset `(ox, oy)` and scale `(sx, sy)`, padded for strokes and
+/// arrowheads. Lets the overlay repaint only this area while an annotation is being drawn.
+pub fn annotation_bounds(
+    ann: &Annotation,
+    ox: f32,
+    oy: f32,
+    sx: f32,
+    sy: f32,
+) -> Option<(i32, i32, i32, i32)> {
+    let stroke = (3.0 * sx.min(sy)).max(2.0);
+    let (min_x, min_y, max_x, max_y, pad) = match ann {
+        Annotation::Rect { x0, y0, x1, y1, .. } | Annotation::Highlight { x0, y0, x1, y1, .. } => (
+            x0.min(*x1),
+            y0.min(*y1),
+            x0.max(*x1),
+            y0.max(*y1),
+            stroke + 2.0,
+        ),
+        Annotation::Blur { x0, y0, x1, y1, .. } => {
+            (x0.min(*x1), y0.min(*y1), x0.max(*x1), y0.max(*y1), 2.0)
+        }
+        Annotation::Arrow { x0, y0, x1, y1, .. } => {
+            let head = (14.0 * sx.min(sy)).clamp(10.0, 26.0);
+            (
+                x0.min(*x1),
+                y0.min(*y1),
+                x0.max(*x1),
+                y0.max(*y1),
+                head + stroke + 2.0,
+            )
+        }
+        Annotation::Freehand { points, .. } => {
+            let first = points.first()?;
+            let (mut a, mut b, mut c, mut d) = (first.0, first.1, first.0, first.1);
+            for &(px, py) in points {
+                a = a.min(px);
+                b = b.min(py);
+                c = c.max(px);
+                d = d.max(py);
+            }
+            (a, b, c, d, stroke + 2.0)
+        }
+    };
+    let x0 = ((min_x - ox) * sx - pad).floor() as i32;
+    let y0 = ((min_y - oy) * sy - pad).floor() as i32;
+    let x1 = ((max_x - ox) * sx + pad).ceil() as i32;
+    let y1 = ((max_y - oy) * sy + pad).ceil() as i32;
+    Some((x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)))
+}
+
 pub fn render_annotations(
     canvas: &mut Canvas,
     annotations: &[Annotation],
@@ -378,7 +429,7 @@ pub fn render_annotations(
                 let ay0 = (*y0 - oy) * sy;
                 let ax1 = (*x1 - ox) * sx;
                 let ay1 = (*y1 - oy) * sy;
-                draw_thick_line(canvas, ax0, ay0, ax1, ay1, stroke, *color);
+                canvas.draw_line_aa(ax0, ay0, ax1, ay1, stroke, *color);
 
                 // Arrowhead wings
                 let dx = ax1 - ax0;
@@ -394,23 +445,15 @@ pub fn render_annotations(
                     let ly = ay1 - head * (ux * sin_a + uy * cos_a);
                     let rx = ax1 - head * (ux * cos_a + uy * sin_a);
                     let ry = ay1 - head * (-ux * sin_a + uy * cos_a);
-                    draw_thick_line(canvas, ax1, ay1, lx, ly, stroke, *color);
-                    draw_thick_line(canvas, ax1, ay1, rx, ry, stroke, *color);
+                    canvas.draw_polyline_aa(&[(lx, ly), (ax1, ay1), (rx, ry)], stroke, *color);
                 }
             }
             Annotation::Freehand { points, color } => {
-                for pair in points.windows(2) {
-                    let (p0, p1) = (pair[0], pair[1]);
-                    draw_thick_line(
-                        canvas,
-                        (p0.0 - ox) * sx,
-                        (p0.1 - oy) * sy,
-                        (p1.0 - ox) * sx,
-                        (p1.1 - oy) * sy,
-                        stroke,
-                        *color,
-                    );
-                }
+                let pts: Vec<(f32, f32)> = points
+                    .iter()
+                    .map(|&(px, py)| ((px - ox) * sx, (py - oy) * sy))
+                    .collect();
+                canvas.draw_polyline_aa(&pts, stroke, *color);
             }
             Annotation::Blur {
                 x0,
@@ -496,28 +539,6 @@ pub fn apply_pixelate_rect(
             bx = bx_end;
         }
         by = by_end;
-    }
-}
-
-fn draw_thick_line(
-    canvas: &mut Canvas,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    thickness: f32,
-    color: Color,
-) {
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
-    let r = (thickness * 0.5).max(1.0);
-    let d = (r * 2.0).round() as i32;
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let px = (x0 + dx * t - r).round() as i32;
-        let py = (y0 + dy * t - r).round() as i32;
-        canvas.fill_rect_fast(px, py, d, d, color);
     }
 }
 
@@ -920,6 +941,66 @@ pub fn start_region_recording(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every pixel an annotation paints must lie inside `annotation_bounds`, or the overlay
+    /// leaves trails behind while it is being drawn.
+    #[test]
+    fn annotation_bounds_cover_painted_pixels() {
+        let red = Color::rgba(230, 40, 40, 255);
+        let anns = [
+            Annotation::Arrow {
+                x0: 40.0,
+                y0: 150.0,
+                x1: 160.0,
+                y1: 60.0,
+                color: red,
+            },
+            Annotation::Arrow {
+                x0: 160.0,
+                y0: 100.0,
+                x1: 50.0,
+                y1: 100.0,
+                color: red,
+            },
+            Annotation::Rect {
+                x0: 30.0,
+                y0: 30.0,
+                x1: 120.0,
+                y1: 90.0,
+                color: red,
+            },
+            Annotation::Highlight {
+                x0: 70.0,
+                y0: 40.0,
+                x1: 20.0,
+                y1: 140.0,
+                color: red,
+            },
+            Annotation::Freehand {
+                points: vec![(20.0, 20.0), (90.0, 160.0), (170.0, 30.0)],
+                color: red,
+            },
+        ];
+        for (sx, sy) in [(1.0, 1.0), (1.5, 1.5), (2.0, 2.0)] {
+            for ann in &anns {
+                let mut canvas = Canvas::new(400, 400).unwrap();
+                render_annotations(&mut canvas, std::slice::from_ref(ann), 0.0, 0.0, sx, sy);
+                let (bx, by, bw, bh) = annotation_bounds(ann, 0.0, 0.0, sx, sy).unwrap();
+                let data = canvas.as_rgba_bytes();
+                for y in 0..400i32 {
+                    for x in 0..400i32 {
+                        let a = data[((y * 400 + x) * 4 + 3) as usize];
+                        let inside = x >= bx && x < bx + bw && y >= by && y < by + bh;
+                        assert!(
+                            a == 0 || inside,
+                            "{ann:?} at scale {sx} painted ({x},{y}) outside {:?}",
+                            (bx, by, bw, bh)
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn formats_even_region_geometry_for_video_codecs() {

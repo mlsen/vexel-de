@@ -174,6 +174,37 @@ impl Canvas {
             .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 
+    /// Draws an anti-aliased open polyline through `points` with round caps and joins, as one
+    /// path so overlapping segments of translucent colours don't darken at the joints.
+    pub fn draw_polyline_aa(&mut self, points: &[(f32, f32)], stroke_width: f32, color: Color) {
+        if points.is_empty() || stroke_width <= 0.0 || color.a == 0 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(points[0].0, points[0].1);
+        if points.len() == 1 {
+            // A single click still leaves a dot: a zero-length segment with round caps.
+            pb.line_to(points[0].0 + 0.01, points[0].1);
+        }
+        for &(x, y) in &points[1..] {
+            pb.line_to(x, y);
+        }
+        let Some(path) = pb.finish() else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(color.to_tiny_skia());
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: stroke_width,
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Stroke::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
     /// Draws an anti-aliased circular arc (angles in radians, 0 = right, increasing clockwise).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_arc(

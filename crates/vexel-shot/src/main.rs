@@ -38,14 +38,16 @@ use wayland_client::{
 };
 
 use crate::capture::{
-    copy_png_to_clipboard, copy_text_to_clipboard, default_screenshot_path_in, encode_cropped_png,
-    focused_window_selection, frame_selection_to_global_logical, is_recording_active,
-    open_in_viewer, query_wm_outputs, query_wm_theme, query_wm_windows, render_annotations,
-    request_wm_capture, run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording,
-    stop_active_recording, Annotation, CapturedFrame, ToolKind,
+    annotation_bounds, copy_png_to_clipboard, copy_text_to_clipboard, default_screenshot_path_in,
+    encode_cropped_png, focused_window_selection, frame_selection_to_global_logical,
+    is_recording_active, open_in_viewer, query_wm_outputs, query_wm_theme, query_wm_windows,
+    render_annotations, request_wm_capture, run_ocr_on_png, save_png_file, spawn_via_wm,
+    start_region_recording, stop_active_recording, Annotation, CapturedFrame, ToolKind,
 };
 
 const BTN_LEFT: u32 = 0x110;
+/// Shade laid over everything outside the selection.
+const DIM_COLOR: Color = Color::rgba(8, 10, 15, 128);
 const BTN_RIGHT: u32 = 0x111;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,11 +164,16 @@ struct ShotApp {
 
     text_engine: TextEngine,
     canvas: Option<Canvas>,
+    /// The screenshot scaled to the surface once per size: undo rebuilds from it without rescaling.
+    base_scaled: Option<Canvas>,
     /// Pre-scaled screenshot + committed annotations (rebuilt only on resize or annotation change).
     base_bright: Option<Canvas>,
     /// Pre-dimmed copy of `base_bright` for instant selection dragging.
     base_dimmed: Option<Canvas>,
     base_dirty: bool,
+    /// The last entry of `annotations` was just committed: paint it into the bases in place
+    /// instead of rebuilding them.
+    base_append: bool,
     /// Persistent ARGB8888 backing buffer updated incrementally in dirty rects.
     shm_argb: Vec<u8>,
     shm_full_dirty: bool,
@@ -174,7 +181,10 @@ struct ShotApp {
     prev_badge_box: Option<(i32, i32, i32, i32)>,
     prev_crosshair: Option<(i32, i32)>,
     prev_toolbar_box: Option<(i32, i32, i32, i32)>,
-    had_active_draw: bool,
+    /// Area the in-progress annotation painted last frame.
+    prev_ann_box: Option<(i32, i32, i32, i32)>,
+    /// Selection in canvas pixels as of the last frame.
+    prev_sel_rect: Option<(i32, i32, i32, i32)>,
     frame_pending: bool,
     last_commit: Instant,
     pointer: Option<wl_pointer::WlPointer>,
@@ -433,66 +443,82 @@ impl ShotApp {
         None
     }
 
+    /// Brings the cached base layers up to date. Returns true when they were rebuilt as a
+    /// whole, so the frame must be repainted in full.
     fn ensure_base_buffers(&mut self, phys_w: u32, phys_h: u32) -> bool {
         let size_changed = self
             .canvas
             .as_ref()
             .map(|c| c.width() != phys_w || c.height() != phys_h)
             .unwrap_or(true);
-        if !size_changed && !self.base_dirty {
-            return false;
+        if size_changed {
+            let (Some(mut scaled), Some(bright), Some(dimmed), Some(canvas)) = (
+                Canvas::new(phys_w, phys_h),
+                Canvas::new(phys_w, phys_h),
+                Canvas::new(phys_w, phys_h),
+                Canvas::new(phys_w, phys_h),
+            ) else {
+                return false;
+            };
+            // Scale the frozen screenshot once per surface size, not per frame or annotation.
+            scaled.draw_rgba_scaled(
+                &self.frame.rgba,
+                self.frame.width,
+                self.frame.height,
+                0,
+                0,
+                phys_w as i32,
+                phys_h as i32,
+            );
+            self.base_scaled = Some(scaled);
+            self.base_bright = Some(bright);
+            self.base_dimmed = Some(dimmed);
+            self.canvas = Some(canvas);
+            self.shm_argb
+                .resize((phys_w as usize) * (phys_h as usize) * 4, 0);
+            self.base_dirty = true;
         }
-
-        let Some(mut bright) = Canvas::new(phys_w, phys_h) else {
-            return false;
-        };
-        let Some(mut dimmed) = Canvas::new(phys_w, phys_h) else {
-            return false;
-        };
-        let Some(mut canvas) = Canvas::new(phys_w, phys_h) else {
-            return false;
-        };
-
-        // 1. Scale the frozen screenshot ONCE (not on every mouse-move frame!)
-        bright.draw_rgba_scaled(
-            &self.frame.rgba,
-            self.frame.width,
-            self.frame.height,
-            0,
-            0,
-            phys_w as i32,
-            phys_h as i32,
-        );
 
         let sx = phys_w as f32 / self.frame.width.max(1) as f32;
         let sy = phys_h as f32 / self.frame.height.max(1) as f32;
-        render_annotations(&mut bright, &self.annotations, 0.0, 0.0, sx, sy);
+        let (Some(scaled), Some(bright), Some(dimmed)) = (
+            self.base_scaled.as_ref(),
+            self.base_bright.as_mut(),
+            self.base_dimmed.as_mut(),
+        ) else {
+            return false;
+        };
 
-        dimmed.copy_from(&bright);
-        dimmed.fill_rect_fast(
-            0,
-            0,
-            phys_w as i32,
-            phys_h as i32,
-            Color::rgba(8, 10, 15, 128),
-        );
+        if self.base_dirty {
+            bright.copy_from(scaled);
+            render_annotations(bright, &self.annotations, 0.0, 0.0, sx, sy);
+            dimmed.copy_from(bright);
+            dimmed.fill_rect_fast(0, 0, phys_w as i32, phys_h as i32, DIM_COLOR);
+            self.base_dirty = false;
+            self.base_append = false;
+            self.prev_sel_box = None;
+            self.prev_badge_box = None;
+            self.prev_crosshair = None;
+            self.prev_toolbar_box = None;
+            self.prev_ann_box = None;
+            return true;
+        }
 
-        canvas.copy_from(&dimmed);
-
-        self.shm_argb
-            .resize((phys_w as usize) * (phys_h as usize) * 4, 0);
-        canvas.write_wl_shm_argb8888(&mut self.shm_argb);
-
-        self.base_bright = Some(bright);
-        self.base_dimmed = Some(dimmed);
-        self.canvas = Some(canvas);
-        self.base_dirty = false;
-        self.shm_full_dirty = true;
-        self.prev_sel_box = None;
-        self.prev_badge_box = None;
-        self.prev_crosshair = None;
-        self.prev_toolbar_box = None;
-        true
+        if self.base_append {
+            self.base_append = false;
+            if let Some(last) = self.annotations.last() {
+                // Painting on top gives the same pixels as a rebuild: annotations are drawn in
+                // order, and a pixelate area only reads what is already below it.
+                render_annotations(bright, std::slice::from_ref(last), 0.0, 0.0, sx, sy);
+                if let Some((x, y, w, h)) = annotation_bounds(last, 0.0, 0.0, sx, sy) {
+                    dimmed.copy_rect_from(bright, x, y, w, h);
+                    dimmed.fill_rect_fast(x, y, w, h, DIM_COLOR);
+                    // The next frame restores this area from the updated bases.
+                    self.prev_ann_box = union_rect(self.prev_ann_box, Some((x, y, w, h)));
+                }
+            }
+        }
+        false
     }
 
     fn render(&mut self, qh: &QueueHandle<Self>) {
@@ -533,49 +559,65 @@ impl ShotApp {
         let sx = w / self.frame.width.max(1) as f32;
         let sy = h / self.frame.height.max(1) as f32;
 
-        let mut dirty_rects: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(8);
-        let mut full_swizzle = rebuilt || self.shm_full_dirty;
+        let mut dirty_rects: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(12);
+        // A full repaint also clears whatever the settings modal drew last frame.
+        let full = rebuilt || self.shm_full_dirty || self.settings_modal.open;
+        let mut full_swizzle = full;
 
-        let cur_active_draw = self.active_draw.is_some();
-        if cur_active_draw || self.had_active_draw {
-            // Fast path when live-drawing an annotation: memcpy pre-dimmed base instead of rescaling
-            canvas.copy_from(base_dimmed);
-            full_swizzle = true;
-        } else if !rebuilt {
-            // Restore only previously overlaid regions from pre-dimmed base via fast row memcpy
-            if let Some((rx, ry, rw, rh)) = self.prev_sel_box.take() {
-                canvas.copy_rect_from(base_dimmed, rx, ry, rw, rh);
-                dirty_rects.push((rx, ry, rw, rh));
-            }
-            if let Some((rx, ry, rw, rh)) = self.prev_badge_box.take() {
-                canvas.copy_rect_from(base_dimmed, rx, ry, rw, rh);
-                dirty_rects.push((rx, ry, rw, rh));
-            }
-            if let Some((cx, cy)) = self.prev_crosshair.take() {
-                let v_rect = (cx - 1, 0, 3, phys_h as i32);
-                let h_rect = (0, cy - 1, phys_w as i32, 3);
-                canvas.copy_rect_from(base_dimmed, v_rect.0, v_rect.1, v_rect.2, v_rect.3);
-                canvas.copy_rect_from(base_dimmed, h_rect.0, h_rect.1, h_rect.2, h_rect.3);
-                dirty_rects.push(v_rect);
-                dirty_rects.push(h_rect);
-            }
-            if let Some((rx, ry, rw, rh)) = self.prev_toolbar_box.take() {
-                canvas.copy_rect_from(base_dimmed, rx, ry, rw, rh);
-                dirty_rects.push((rx, ry, rw, rh));
-            }
-        }
-        self.had_active_draw = cur_active_draw;
-
-        // 2. Reveal bright selection rectangle via direct row memcpy + crisp 4-edge border
-        if let Some((fx0, fy0, fx1, fy1)) = self.selection {
+        let sel_rect = self.selection.map(|(fx0, fy0, fx1, fy1)| {
             let x0 = (fx0.min(fx1) * sx).round() as i32;
             let y0 = (fy0.min(fy1) * sy).round() as i32;
             let x1 = (fx0.max(fx1) * sx).round() as i32;
             let y1 = (fy0.max(fy1) * sy).round() as i32;
-            let rw = (x1 - x0).max(1);
-            let rh = (y1 - y0).max(1);
+            (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
+        });
+        let sel_changed = full || sel_rect != self.prev_sel_rect;
+        self.prev_sel_rect = sel_rect;
+        let cur_ann_box = self
+            .active_draw
+            .as_ref()
+            .and_then(|a| annotation_bounds(a, 0.0, 0.0, sx, sy));
 
-            canvas.copy_rect_from(base_bright, x0, y0, rw, rh);
+        if full {
+            canvas.copy_from(base_dimmed);
+        } else {
+            // Restore only what last frame's overlays covered, plus the in-progress
+            // annotation's area: dimmed outside the selection, bright inside it.
+            let mut restore: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(10);
+            if sel_changed {
+                restore.extend(self.prev_sel_box.take());
+            } else if let Some(sel_box) = self.prev_sel_box {
+                // Same selection: only its frame and handles get redrawn.
+                restore.extend(frame_strips(sel_box, sel_rect));
+            }
+            restore.extend(self.prev_badge_box.take());
+            if let Some((cx, cy)) = self.prev_crosshair.take() {
+                restore.push((cx - 1, 0, 3, phys_h as i32));
+                restore.push((0, cy - 1, phys_w as i32, 3));
+            }
+            restore.extend(self.prev_toolbar_box.take());
+            restore.extend(self.prev_ann_box.take());
+            restore.extend(cur_ann_box);
+            for &(rx, ry, rw, rh) in &restore {
+                canvas.copy_rect_from(base_dimmed, rx, ry, rw, rh);
+                if let Some((ix, iy, iw, ih)) =
+                    sel_rect.and_then(|s| intersect_rect((rx, ry, rw, rh), s))
+                {
+                    canvas.copy_rect_from(base_bright, ix, iy, iw, ih);
+                }
+                dirty_rects.push((rx, ry, rw, rh));
+            }
+        }
+        self.prev_ann_box = cur_ann_box;
+
+        // 2. Reveal bright selection rectangle via direct row memcpy + crisp 4-edge border
+        if let (Some((fx0, fy0, fx1, fy1)), Some((x0, y0, rw, rh))) = (self.selection, sel_rect) {
+            let x1 = x0 + rw;
+            let y1 = y0 + rh;
+
+            if sel_changed {
+                canvas.copy_rect_from(base_bright, x0, y0, rw, rh);
+            }
 
             if let Some(ref cur) = self.active_draw {
                 render_annotations(canvas, std::slice::from_ref(cur), 0.0, 0.0, sx, sy);
@@ -609,7 +651,9 @@ impl ShotApp {
             let pad_h = half + bt + 2;
             let sel_box = (x0 - pad_h, y0 - pad_h, rw + pad_h * 2, rh + pad_h * 2);
             self.prev_sel_box = Some(sel_box);
-            dirty_rects.push(sel_box);
+            if sel_changed {
+                dirty_rects.push(sel_box);
+            }
 
             // Dimension badge above selection
             let dim_lbl = format!(
@@ -1135,14 +1179,14 @@ impl KeyboardHandler for ShotApp {
             Keysym::z | Keysym::Z if ctrl && shift => {
                 if let Some(ann) = self.redo_stack.pop() {
                     self.annotations.push(ann);
-                    self.base_dirty = true;
+                    self.base_append = true;
                     self.dirty = true;
                 }
             }
             Keysym::y | Keysym::Y if ctrl => {
                 if let Some(ann) = self.redo_stack.pop() {
                     self.annotations.push(ann);
-                    self.base_dirty = true;
+                    self.base_append = true;
                     self.dirty = true;
                 }
             }
@@ -1477,7 +1521,7 @@ impl PointerHandler for ShotApp {
                         if valid {
                             self.annotations.push(ann);
                             self.redo_stack.clear();
-                            self.base_dirty = true;
+                            self.base_append = true;
                         }
                         self.dirty = true;
                     }
@@ -1517,6 +1561,50 @@ impl ProvidesRegistryState for ShotApp {
         &mut self.registry_state
     }
     registry_handlers![OutputState, SeatState];
+}
+
+type Rect = (i32, i32, i32, i32);
+
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = (a.0 + a.2).min(b.0 + b.2);
+    let y1 = (a.1 + a.3).min(b.1 + b.3);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+fn union_rect(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let x0 = a.0.min(b.0);
+            let y0 = a.1.min(b.1);
+            let x1 = (a.0 + a.2).max(b.0 + b.2);
+            let y1 = (a.1 + a.3).max(b.1 + b.3);
+            Some((x0, y0, x1 - x0, y1 - y0))
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+/// The four strips of `sel_box` (the selection padded by `pad` on each side) that hold the
+/// selection frame and its handles, leaving out the selection's inside.
+fn frame_strips(sel_box: Rect, sel: Option<Rect>) -> Vec<Rect> {
+    let (bx, by, bw, bh) = sel_box;
+    let Some((sx, sy, sw, sh)) = sel else {
+        return vec![sel_box];
+    };
+    let pad = (sx - bx).max(0);
+    let band = pad * 2;
+    if band * 2 >= sw.min(sh) {
+        // A small selection: its frame strips would cover it anyway.
+        return vec![sel_box];
+    }
+    vec![
+        (bx, by, bw, band),
+        (bx, sy + sh - pad, bw, band),
+        (bx, by + band, band, bh - band * 2),
+        (sx + sw - pad, by + band, band, bh - band * 2),
+    ]
 }
 
 fn main() {
@@ -1659,16 +1747,19 @@ fn main() {
 
         text_engine: TextEngine::new(),
         canvas: None,
+        base_scaled: None,
         base_bright: None,
         base_dimmed: None,
         base_dirty: true,
+        base_append: false,
         shm_argb: Vec::new(),
         shm_full_dirty: true,
         prev_sel_box: None,
         prev_badge_box: None,
         prev_crosshair: None,
         prev_toolbar_box: None,
-        had_active_draw: false,
+        prev_ann_box: None,
+        prev_sel_rect: None,
         frame_pending: false,
         last_commit: Instant::now() - Duration::from_secs(1),
         pointer: None,
