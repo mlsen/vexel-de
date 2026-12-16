@@ -139,6 +139,16 @@ enum VmAction {
         #[arg(long)]
         hold_ms: Option<u64>,
     },
+    /// Press and hold keys (released by `vm key-up`), e.g. `vm key-down alt` then `vm key tab`
+    KeyDown {
+        #[arg(required = true, num_args = 1..)]
+        keys: Vec<String>,
+    },
+    /// Release keys pressed with `vm key-down`
+    KeyUp {
+        #[arg(required = true, num_args = 1..)]
+        keys: Vec<String>,
+    },
     /// Move the pointer to pixel (X, Y) of the VM display
     Move {
         x: u32,
@@ -557,6 +567,18 @@ fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), St
                 }))
                 .unwrap()
             );
+            Ok(())
+        }
+        VmAction::KeyDown { keys } => {
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            vexel_protocol::qmp::qmp_key_event(&sock, &keys, true)?;
+            print_json(serde_json::json!({ "pressed": keys }));
+            Ok(())
+        }
+        VmAction::KeyUp { keys } => {
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            vexel_protocol::qmp::qmp_key_event(&sock, &keys, false)?;
+            print_json(serde_json::json!({ "released": keys }));
             Ok(())
         }
         VmAction::Move { x, y, size } => {

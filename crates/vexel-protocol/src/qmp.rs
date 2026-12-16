@@ -285,6 +285,20 @@ pub fn qmp_pointer_scroll(socket: &Path, steps: i32, horizontal: bool) -> Result
     Ok(())
 }
 
+/// Press (`down = true`) or release keys without the automatic release of `send-key`,
+/// e.g. hold Alt across several Tab presses.
+pub fn qmp_key_event(socket: &Path, keys: &[String], down: bool) -> Result<(), String> {
+    for key in keys {
+        let qcode = normalize_qcode(key);
+        send_input_events(
+            socket,
+            vec![json!({ "type": "key", "data": { "down": down, "key": { "type": "qcode", "data": qcode } } })],
+        )?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 /// Translate one character into QEMU QKeyCodes for a US / US-altgr-intl guest layout.
 pub fn char_to_qcodes(c: char) -> Option<Vec<&'static str>> {
     const LETTERS: [&str; 26] = [
