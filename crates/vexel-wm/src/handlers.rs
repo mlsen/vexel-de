@@ -337,105 +337,12 @@ impl SelectionHandler for VexelState {
             return;
         };
 
-        // Open OS pipe with O_CLOEXEC so concurrently spawned children never inherit the write end.
-        let mut fds = [0i32; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return;
-        }
-        use std::os::fd::{FromRawFd, OwnedFd};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static ACTIVE_CLIP_INGESTS: AtomicUsize = AtomicUsize::new(0);
-        if ACTIVE_CLIP_INGESTS.load(Ordering::Acquire) >= 4 {
-            unsafe {
-                libc::close(fds[0]);
-                libc::close(fds[1]);
-            }
-            return;
-        }
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-
-        if request_data_device_client_selection(&seat, chosen_mime, write_fd).is_err() {
-            return;
-        }
-
-        let clip_bin = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("vexel-clip")))
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| std::path::PathBuf::from("vexel-clip"));
-
-        ACTIVE_CLIP_INGESTS.fetch_add(1, Ordering::AcqRel);
-        if std::thread::Builder::new()
-            .name("vexel-clip-ingest".into())
-            .spawn(move || {
-                struct IngestGuard;
-                impl Drop for IngestGuard {
-                    fn drop(&mut self) {
-                        ACTIVE_CLIP_INGESTS.fetch_sub(1, Ordering::AcqRel);
-                    }
-                }
-                let _guard = IngestGuard;
-                use std::io::{ErrorKind, Read, Write};
-                use std::os::fd::AsRawFd;
-                let mut reader = std::fs::File::from(read_fd);
-                let fd = reader.as_raw_fd();
-                unsafe {
-                    let flags = libc::fcntl(fd, libc::F_GETFL);
-                    if flags >= 0 {
-                        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                    }
-                }
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 8192];
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
-                let max_bytes: usize = 8 * 1024 * 1024;
-                loop {
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    let mut pfd = libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    let rc = unsafe { libc::poll(&mut pfd, 1, remaining.as_millis().min(500) as i32) };
-                    if rc <= 0 {
-                        break;
-                    }
-                    match reader.read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let take = n.min(max_bytes.saturating_sub(buf.len()));
-                            buf.extend_from_slice(&tmp[..take]);
-                            if buf.len() >= max_bytes {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
-                        Err(_) => break,
-                    }
-                }
-                if !buf.is_empty() {
-                    if let Ok(mut child) = std::process::Command::new(&clip_bin)
-                        .arg(ingest_flag)
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(&buf);
-                        }
-                        let _ = child.wait();
-                    }
-                }
-            })
-            .is_err()
-        {
-            ACTIVE_CLIP_INGESTS.fetch_sub(1, Ordering::AcqRel);
-        }
+        // smithay calls new_selection *before* it stores the new source on the seat, so
+        // requesting the seat's selection here would read the previous one (history lagged
+        // one copy behind). Ingest once the request has been handled.
+        self.loop_handle.insert_idle(move |_| {
+            ingest_clipboard_selection(&seat, chosen_mime, ingest_flag);
+        });
     }
 
     fn send_selection(
@@ -454,6 +361,110 @@ impl SelectionHandler for VexelState {
                 let mut writer = std::fs::File::from(fd);
                 let _ = writer.write_all(&bytes);
             });
+    }
+}
+
+/// Read the seat's current clipboard selection as `mime` and hand it to `vexel-clip`
+/// (`--ingest-text` / `--ingest-png`) on a worker thread.
+fn ingest_clipboard_selection(seat: &Seat<VexelState>, chosen_mime: String, ingest_flag: &'static str) {
+    // Open OS pipe with O_CLOEXEC so concurrently spawned children never inherit the write end.
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return;
+    }
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACTIVE_CLIP_INGESTS: AtomicUsize = AtomicUsize::new(0);
+    if ACTIVE_CLIP_INGESTS.load(Ordering::Acquire) >= 4 {
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return;
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    if request_data_device_client_selection(seat, chosen_mime, write_fd).is_err() {
+        return;
+    }
+
+    let clip_bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("vexel-clip")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from("vexel-clip"));
+
+    ACTIVE_CLIP_INGESTS.fetch_add(1, Ordering::AcqRel);
+    if std::thread::Builder::new()
+        .name("vexel-clip-ingest".into())
+        .spawn(move || {
+            struct IngestGuard;
+            impl Drop for IngestGuard {
+                fn drop(&mut self) {
+                    ACTIVE_CLIP_INGESTS.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _guard = IngestGuard;
+            use std::io::{ErrorKind, Read, Write};
+            use std::os::fd::AsRawFd;
+            let mut reader = std::fs::File::from(read_fd);
+            let fd = reader.as_raw_fd();
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+            let max_bytes: usize = 8 * 1024 * 1024;
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, remaining.as_millis().min(500) as i32) };
+                if rc <= 0 {
+                    break;
+                }
+                match reader.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let take = n.min(max_bytes.saturating_sub(buf.len()));
+                        buf.extend_from_slice(&tmp[..take]);
+                        if buf.len() >= max_bytes {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                    Err(_) => break,
+                }
+            }
+            if !buf.is_empty() {
+                if let Ok(mut child) = std::process::Command::new(&clip_bin)
+                    .arg(ingest_flag)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&buf);
+                    }
+                    let _ = child.wait();
+                }
+            }
+        })
+        .is_err()
+    {
+        ACTIVE_CLIP_INGESTS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
