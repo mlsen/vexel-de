@@ -874,7 +874,10 @@ impl SettingsRenderer {
             (dd_x - x - 16.0 * s).max(100.0 * s),
             row_h,
             header,
-            Some(&format!("{effective} · {} installiert", fonts.len())),
+            Some(&vexel_i18n::tf(
+                "settings.fonts.installed_count",
+                &[("font", effective), ("count", &fonts.len().to_string())],
+            )),
             ui_font,
             c_text,
             c_muted,
@@ -1922,7 +1925,7 @@ impl SettingsRenderer {
             cy,
             w,
             clean_label(&tap_lbl),
-            Some(&vexel_i18n::t("settings.input.pointer_desc")),
+            Some(&vexel_i18n::t("settings.input.tap_desc")),
             ptr.tap_to_click,
             SettingsHit::ToggleTapToClick,
             st.hovered,
@@ -1945,7 +1948,7 @@ impl SettingsRenderer {
             cy,
             w,
             clean_label(&nat_lbl),
-            None,
+            Some(&vexel_i18n::t("settings.input.natural_desc")),
             ptr.natural_scroll,
             SettingsHit::ToggleNaturalScroll,
             st.hovered,
@@ -1994,7 +1997,7 @@ impl SettingsRenderer {
             (tabs_left - x - 16.0 * s).max(100.0 * s),
             row_h,
             clean_label(&p_adap),
-            None,
+            Some(&vexel_i18n::t("settings.input.profile_desc")),
             ui_font,
             c_text,
             c_muted,
@@ -3638,8 +3641,8 @@ impl SettingsRenderer {
         );
         let shortcuts: [(&str, &str, &str); 6] = [
             (
-                "Super (Tippen)",
-                "Startmenü öffnen",
+                "Super",
+                "Startmenü öffnen (Super antippen)",
                 "Open Start Menu (tap Super)",
             ),
             (
