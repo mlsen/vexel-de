@@ -3312,7 +3312,7 @@ impl FilesRenderer {
         // =====================================================================
         // 9. VISUAL DRAG-AND-DROP GHOST PILL
         // =====================================================================
-        if let Some(drag) = drag_visual {
+        if let Some(drag) = drag_visual.filter(|d| !d.label.is_empty()) {
             let prefix = if drag.is_copy { "+ " } else { "→ " };
             let ghost_txt = if drag.count > 1 {
                 format!("{prefix}{} (+{})", drag.label, drag.count - 1)

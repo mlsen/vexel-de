@@ -3,6 +3,7 @@ mod app_dialogs;
 #[allow(dead_code)]
 mod dialogs;
 mod dir_watch;
+mod dnd;
 mod fileops;
 mod fs_ops;
 mod mime;
@@ -22,8 +23,13 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    data_device_manager::{
+        data_device::DataDevice, data_offer::DragOffer, data_source::CopyPasteSource,
+        data_source::DragSource, DataDeviceManagerState,
+    },
+    delegate_compositor, delegate_data_device, delegate_keyboard, delegate_output,
+    delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_xdg_window,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -506,6 +512,17 @@ struct FilesApp {
     dialog: Option<app_dialogs::DialogState>,
     dialog_layout: dialogs::DialogLayout,
     dialog_hover: Option<dialogs::DlgHit>,
+    qh: QueueHandle<FilesApp>,
+    data_device_manager: Option<DataDeviceManagerState>,
+    data_device: Option<DataDevice>,
+    drag_out: Option<DragSource>,
+    copy_source: Option<(CopyPasteSource, Vec<PathBuf>, bool)>,
+    dnd_in: Option<dnd::DndIn>,
+    dnd_tx: Sender<dnd::DndEvent>,
+    dnd_rx: Receiver<dnd::DndEvent>,
+    pending_drop_offer: Option<DragOffer>,
+    last_pointer_serial: u32,
+    last_key_serial: u32,
     search_gen: u64,
     search_in_flight: bool,
     busy_since: Instant,
@@ -1208,10 +1225,13 @@ impl FilesApp {
     }
 
     fn paste_clipboard(&mut self) {
+        let dst_dir = self.tab().active().dir.clone();
         let Some(op) = self.clipboard.clone() else {
+            if !self.paste_from_wayland(dst_dir) {
+                self.set_status(vexel_i18n::t("files.status.clipboard_empty"));
+            }
             return;
         };
-        let dst_dir = self.tab().active().dir.clone();
         let (sources, is_cut) = match op {
             FileClipOp::Copy(paths) => (paths, false),
             FileClipOp::Cut(paths) => (paths, true),
@@ -1497,7 +1517,7 @@ impl FilesApp {
             }
         };
 
-        let has_clip = self.clipboard.is_some();
+        let has_clip = self.clipboard.is_some() || self.wayland_clipboard_has_files();
         let is_remote =
             find_network_mount_for_path(&self.tab().active().dir, &self.net_mounts).is_some();
         let item = |action: ContextAction,
@@ -1790,6 +1810,8 @@ impl FilesApp {
         } else {
             format!("{} items", entries.len())
         };
+        let qh = self.qh.clone();
+        self.publish_clipboard(&qh, paths.clone(), is_cut);
         if is_cut {
             self.clipboard = Some(FileClipOp::Cut(paths));
             self.set_status(vexel_i18n::tf("files.status.cut", &[("name", &label)]));
@@ -2324,6 +2346,31 @@ impl FilesApp {
         }
     }
 
+    /// Folder a drop at `(x, y)` goes to: a folder row, the sidebar / breadcrumbs, or the
+    /// pane's own folder. For drags out of a pane (`src_pane`), dropping on empty space
+    /// of the same pane does nothing.
+    fn drop_target_dir(&self, x: f64, y: f64, src_pane: Option<usize>) -> Option<PathBuf> {
+        match self.renderer.hit_test(x, y) {
+            Some(UiHit::Sidebar(p)) | Some(UiHit::Breadcrumb(p)) => Some(p),
+            Some(UiHit::PaneRow(dp, dr)) => self
+                .tab()
+                .panes
+                .get(dp)
+                .and_then(|p| p.entries.get(dr))
+                .filter(|e| e.is_dir)
+                .map(|e| e.path.clone())
+                .or_else(|| (src_pane != Some(dp)).then(|| self.tab().panes[dp].dir.clone())),
+            Some(UiHit::PaneArea(dp)) if src_pane != Some(dp) => {
+                Some(self.tab().panes[dp].dir.clone())
+            }
+            _ => self
+                .renderer
+                .pane_under(x, y)
+                .filter(|dp| src_pane != Some(*dp))
+                .map(|dp| self.tab().panes[dp].dir.clone()),
+        }
+    }
+
     fn complete_drag_drop(
         &mut self,
         _src_pane: usize,
@@ -2567,13 +2614,28 @@ impl FilesApp {
                     None
                 }
             });
-        let drag_visual = drag_label_owned.as_ref().map(|(lbl, count)| DragVisual {
-            label: lbl.as_str(),
-            count: *count,
-            x: self.last_pointer_pos.0,
-            y: self.last_pointer_pos.1,
-            is_copy: self.modifiers.ctrl,
-        });
+        let drag_visual = drag_label_owned
+            .as_ref()
+            .map(|(lbl, count)| DragVisual {
+                label: lbl.as_str(),
+                count: *count,
+                x: self.last_pointer_pos.0,
+                y: self.last_pointer_pos.1,
+                is_copy: self.modifiers.ctrl,
+            })
+            .or_else(|| {
+                // Drags from other apps: highlight drop targets, no ghost pill.
+                self.dnd_in
+                    .as_ref()
+                    .filter(|d| d.accepts && !d.own)
+                    .map(|_| DragVisual {
+                        label: "",
+                        count: 0,
+                        x: self.last_pointer_pos.0,
+                        y: self.last_pointer_pos.1,
+                        is_copy: !self.modifiers.shift,
+                    })
+            });
 
         let confirm_strings: Option<(String, String, String, String)> =
             self.pending_delete.as_ref().map(|paths| {
@@ -2799,6 +2861,11 @@ impl SeatHandler for FilesApp {
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
         }
+        if self.data_device.is_none() {
+            if let Some(mgr) = self.data_device_manager.as_ref() {
+                self.data_device = Some(mgr.get_data_device(qh, &seat));
+            }
+        }
         if cap == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
         }
@@ -2853,9 +2920,10 @@ impl KeyboardHandler for FilesApp {
         _: &Connection,
         qh: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        serial: u32,
         event: KeyEvent,
     ) {
+        self.last_key_serial = serial;
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
         let alt = self.modifiers.alt;
@@ -3288,14 +3356,27 @@ impl PointerHandler for FilesApp {
     fn pointer_frame(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
         for event in events {
+            if let PointerEventKind::Press { serial, .. } = event.kind {
+                self.last_pointer_serial = serial;
+            }
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.last_pointer_pos = event.position;
+                    if self.drag_out.is_none() {
+                        if let Some((_, _, press)) = self.drag_source.as_ref() {
+                            let dist =
+                                (event.position.0 - press.0).hypot(event.position.1 - press.1);
+                            if dist >= 10.0 && self.start_wayland_drag(qh) {
+                                self.dirty = true;
+                                continue;
+                            }
+                        }
+                    }
                     let px_f = (event.position.0 * self.renderer.render_scale as f64) as f32;
                     let py_f = (event.position.1 * self.renderer.render_scale as f64) as f32;
 
@@ -3804,28 +3885,11 @@ impl PointerHandler for FilesApp {
                         let dist =
                             (event.position.0 - press_pos.0).hypot(event.position.1 - press_pos.1);
                         if dist >= 10.0 {
-                            let target_dir =
-                                match self.renderer.hit_test(event.position.0, event.position.1) {
-                                    Some(UiHit::Sidebar(p)) | Some(UiHit::Breadcrumb(p)) => Some(p),
-                                    Some(UiHit::PaneRow(dp, dr)) => self
-                                        .tab()
-                                        .panes
-                                        .get(dp)
-                                        .and_then(|p| p.entries.get(dr))
-                                        .filter(|e| e.is_dir)
-                                        .map(|e| e.path.clone())
-                                        .or_else(|| {
-                                            if dp != src_pane {
-                                                Some(self.tab().panes[dp].dir.clone())
-                                            } else {
-                                                None
-                                            }
-                                        }),
-                                    Some(UiHit::PaneArea(dp)) if dp != src_pane => {
-                                        Some(self.tab().panes[dp].dir.clone())
-                                    }
-                                    _ => None,
-                                };
+                            let target_dir = self.drop_target_dir(
+                                event.position.0,
+                                event.position.1,
+                                Some(src_pane),
+                            );
                             if let Some(dst_dir) = target_dir {
                                 let is_copy = self.modifiers.ctrl;
                                 self.complete_drag_drop(src_pane, src_paths, dst_dir, is_copy);
@@ -3951,6 +4015,7 @@ delegate_keyboard!(FilesApp);
 delegate_xdg_shell!(FilesApp);
 delegate_xdg_window!(FilesApp);
 delegate_registry!(FilesApp);
+delegate_data_device!(FilesApp);
 
 impl ProvidesRegistryState for FilesApp {
     fn registry(&mut self) -> &mut RegistryState {
@@ -4090,6 +4155,7 @@ fn main() {
     let (archive_tx, archive_rx) = mpsc::channel::<ArchiveEvent>();
     let (fileop_tx, fileop_rx) = mpsc::channel::<FileOpEvent>();
     let (job_tx, job_rx) = mpsc::channel::<fileops::JobEvent>();
+    let (dnd_tx, dnd_rx) = mpsc::channel::<dnd::DndEvent>();
 
     let init_w: u32 = 1080;
     let init_h: u32 = 660;
@@ -4161,6 +4227,17 @@ fn main() {
         dialog: None,
         dialog_layout: Default::default(),
         dialog_hover: None,
+        qh: qh.clone(),
+        data_device_manager: DataDeviceManagerState::bind(&globals, &qh).ok(),
+        data_device: None,
+        drag_out: None,
+        copy_source: None,
+        dnd_in: None,
+        dnd_tx,
+        dnd_rx,
+        pending_drop_offer: None,
+        last_pointer_serial: 0,
+        last_key_serial: 0,
         search_gen: 0,
         search_in_flight: false,
         busy_since: Instant::now(),
@@ -4218,6 +4295,7 @@ fn main() {
         app.drain_archive_events();
         app.drain_fileop_events();
         app.drain_job_events();
+        app.drain_dnd_events();
 
         if app.is_busy() && last_busy_redraw.elapsed() >= Duration::from_millis(60) {
             last_busy_redraw = Instant::now();

@@ -889,6 +889,7 @@ archive_created = "Archive created: {name}"
 cannot_move_into_self = "Cannot move folder into itself"
 dnd_error = "Drag & Drop error: {error}"
 bookmark_removed = "Bookmark removed: {label}"
+clipboard_empty = "The clipboard has no files"
 
 [files.err]
 invalid_filename = "Invalid filename"

@@ -889,6 +889,7 @@ archive_created = "Archiv erstellt: {name}"
 cannot_move_into_self = "Kann Ordner nicht in sich selbst verschieben"
 dnd_error = "Drag & Drop Fehler: {error}"
 bookmark_removed = "Lesezeichen entfernt: {label}"
+clipboard_empty = "Zwischenablage enthält keine Dateien"
 
 [files.err]
 invalid_filename = "Ungültiger Dateiname"
