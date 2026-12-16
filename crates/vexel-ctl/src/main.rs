@@ -50,7 +50,7 @@ enum Command {
     /// Spawn a command inside the running VEXEL Wayland session
     Spawn {
         /// Command string to execute (passed to vexel-wm's launcher)
-        #[arg(required = true, num_args = 1..)]
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
     /// Capture a compositor screenshot directly to a PNG file (headless/CLI-friendly)
