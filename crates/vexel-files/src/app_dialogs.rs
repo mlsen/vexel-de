@@ -30,6 +30,11 @@ pub const BTN_REPLACE: u32 = 4;
 pub const TOGGLE_APPLY_ALL: u32 = 1;
 pub const TOGGLE_SHOW_ALL: u32 = 2;
 pub const TOGGLE_REMEMBER: u32 = 3;
+pub const TOGGLE_EXEC: u32 = 4;
+
+pub const BTN_HASH: u32 = 10;
+pub const BTN_COPY_HASH: u32 = 11;
+pub const BTN_OPEN_WITH: u32 = 12;
 
 pub const LIST_MAIN: u32 = 1;
 
@@ -155,7 +160,263 @@ pub enum PromptAction {
     RenameBookmark(PathBuf),
 }
 
+/// Properties of one or more files / folders.
+pub struct PropsDlg {
+    pub paths: Vec<PathBuf>,
+    meta: Option<std::fs::Metadata>,
+    link_target: Option<PathBuf>,
+    mime: String,
+    mime_desc: String,
+    default_app: Option<String>,
+    measure: Option<crate::props::Measure>,
+    hash: Option<crate::props::HashJob>,
+    pub error: Option<String>,
+}
+
+impl PropsDlg {
+    pub fn new(paths: Vec<PathBuf>) -> Self {
+        let single = (paths.len() == 1).then(|| paths[0].clone());
+        let meta = single
+            .as_ref()
+            .and_then(|p| std::fs::symlink_metadata(p).ok());
+        let link_target = single
+            .as_ref()
+            .filter(|_| meta.as_ref().is_some_and(|m| m.file_type().is_symlink()))
+            .and_then(|p| std::fs::read_link(p).ok());
+        let db = mime::MimeDb::global();
+        let mime = single
+            .as_ref()
+            .map(|p| db.type_for_path(p))
+            .unwrap_or_default();
+        let mime_desc = db.describe(&mime).unwrap_or_else(|| mime.clone());
+        let is_dir = single.as_ref().is_some_and(|p| p.is_dir());
+        let default_app = (single.is_some() && !is_dir)
+            .then(|| mime::default_app(&mime).map(|a| a.name.clone()))
+            .flatten();
+        let needs_measure = single.is_none() || is_dir;
+        Self {
+            measure: needs_measure.then(|| crate::props::Measure::spawn(paths.clone())),
+            paths,
+            meta,
+            link_target,
+            mime,
+            mime_desc,
+            default_app,
+            hash: None,
+            error: None,
+        }
+    }
+
+    /// Whether the dialog still waits for background work (keeps redrawing).
+    pub fn busy(&self) -> bool {
+        self.measure.as_ref().is_some_and(|m| !m.snapshot().done)
+            || self.hash.as_ref().is_some_and(|h| h.result().is_none())
+    }
+
+    fn is_file(&self) -> bool {
+        self.paths.len() == 1 && self.meta.as_ref().is_some_and(|m| !m.is_dir())
+    }
+
+    fn can_chmod(&self) -> bool {
+        self.meta.as_ref().is_some_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.is_file()
+                && (m.uid() == crate::props::current_uid() || crate::props::current_uid() == 0)
+        })
+    }
+}
+
+fn size_line(st: &crate::props::DirStats) -> String {
+    let mut s = vexel_i18n::tf(
+        "files.props.size_tree",
+        &[
+            ("size", &format_size(st.bytes)),
+            ("files", &st.files.to_string()),
+            ("dirs", &st.dirs.to_string()),
+        ],
+    );
+    if !st.done {
+        s.push_str(" …");
+    }
+    if st.errors > 0 {
+        s.push_str(&vexel_i18n::tf(
+            "files.props.unreadable",
+            &[("count", &st.errors.to_string())],
+        ));
+    }
+    s
+}
+
+fn props_view(d: &PropsDlg) -> DialogView<'static> {
+    use std::os::unix::fs::MetadataExt;
+    let t = |k: &str| vexel_i18n::t(k);
+    let mut rows = Vec::new();
+    let mut buttons = Vec::new();
+    if d.paths.len() == 1 {
+        let p = &d.paths[0];
+        rows.push(DlgRow::Text(file_name(p), Tone::Heading));
+        if let Some(e) = &d.error {
+            rows.push(DlgRow::Text(e.clone(), Tone::Error));
+        }
+        let Some(meta) = &d.meta else {
+            rows.push(DlgRow::Text(t("files.props.unreadable_one"), Tone::Error));
+            return DialogView {
+                title: t("files.props.title"),
+                rows,
+                buttons: vec![DlgButton::new(BTN_OK, t("common.close"), BtnKind::Primary)],
+                width: 500.0,
+            };
+        };
+        rows.push(DlgRow::Field(
+            t("files.props.kind"),
+            format!("{} ({})", d.mime_desc, d.mime),
+        ));
+        rows.push(DlgRow::Field(
+            t("files.props.location"),
+            p.parent().map(crate::trash::tilde).unwrap_or_default(),
+        ));
+        if let Some(target) = &d.link_target {
+            rows.push(DlgRow::Field(
+                t("files.props.link_target"),
+                target.display().to_string(),
+            ));
+        }
+        let size = match d.measure.as_ref() {
+            Some(m) => size_line(&m.snapshot()),
+            None => format!(
+                "{} ({} {})",
+                format_size(meta.len()),
+                group_digits(meta.len()),
+                t("files.props.bytes")
+            ),
+        };
+        rows.push(DlgRow::Field(t("files.props.size"), size));
+        rows.push(DlgRow::Separator);
+        rows.push(DlgRow::Field(
+            t("files.props.modified"),
+            format_timestamp(meta.mtime()),
+        ));
+        rows.push(DlgRow::Field(
+            t("files.props.accessed"),
+            format_timestamp(meta.atime()),
+        ));
+        rows.push(DlgRow::Field(
+            t("files.props.changed"),
+            format_timestamp(meta.ctime()),
+        ));
+        rows.push(DlgRow::Separator);
+        rows.push(DlgRow::Field(
+            t("files.props.owner"),
+            format!(
+                "{} · {}",
+                crate::props::user_name(meta.uid()),
+                crate::props::group_name(meta.gid())
+            ),
+        ));
+        rows.push(DlgRow::Field(
+            t("files.props.perms"),
+            format!(
+                "{} ({:o})",
+                crate::props::mode_string(meta.mode()),
+                meta.mode() & 0o7777
+            ),
+        ));
+        if d.can_chmod() {
+            rows.push(DlgRow::Toggle {
+                id: TOGGLE_EXEC,
+                label: t("files.props.executable"),
+                value: crate::props::is_executable(meta.mode()),
+            });
+        }
+        if d.is_file() {
+            rows.push(DlgRow::Field(
+                t("files.props.opens_with"),
+                d.default_app.clone().unwrap_or_else(|| "—".into()),
+            ));
+            rows.push(DlgRow::Separator);
+            match d.hash.as_ref() {
+                None => buttons.push(DlgButton::new(
+                    BTN_HASH,
+                    t("files.props.hash_btn"),
+                    BtnKind::Normal,
+                )),
+                Some(h) => match h.result() {
+                    None => {
+                        rows.push(DlgRow::Text(t("files.props.hashing"), Tone::Muted));
+                        rows.push(DlgRow::Progress(h.fraction()));
+                    }
+                    Some(Ok(hex)) => {
+                        rows.push(DlgRow::Text("SHA-256".into(), Tone::Muted));
+                        rows.push(DlgRow::Text(hex, Tone::Mono));
+                        buttons.push(DlgButton::new(
+                            BTN_COPY_HASH,
+                            t("files.props.copy_hash"),
+                            BtnKind::Normal,
+                        ));
+                    }
+                    Some(Err(e)) => rows.push(DlgRow::Text(e, Tone::Error)),
+                },
+            }
+            buttons.push(DlgButton::new(
+                BTN_OPEN_WITH,
+                t("files.ctx.open_with"),
+                BtnKind::Normal,
+            ));
+        }
+    } else {
+        rows.push(DlgRow::Text(
+            vexel_i18n::tf(
+                "files.props.n_items",
+                &[("count", &d.paths.len().to_string())],
+            ),
+            Tone::Heading,
+        ));
+        let parents: std::collections::HashSet<_> =
+            d.paths.iter().filter_map(|p| p.parent()).collect();
+        if parents.len() == 1 {
+            if let Some(dir) = parents.into_iter().next() {
+                rows.push(DlgRow::Field(
+                    t("files.props.location"),
+                    crate::trash::tilde(dir),
+                ));
+            }
+        }
+        if let Some(m) = d.measure.as_ref() {
+            rows.push(DlgRow::Field(
+                t("files.props.size"),
+                size_line(&m.snapshot()),
+            ));
+        }
+    }
+    buttons.push(DlgButton::new(BTN_OK, t("common.close"), BtnKind::Primary));
+    DialogView {
+        title: t("files.props.title"),
+        rows,
+        buttons,
+        width: 540.0,
+    }
+}
+
+/// `1234567` -> `1.234.567` (German) / `1,234,567`.
+pub fn group_digits(n: u64) -> String {
+    let sep = if vexel_i18n::t("files.props.bytes") == "Bytes" {
+        '.'
+    } else {
+        ','
+    };
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub enum DialogKind {
+    Props(Box<PropsDlg>),
     /// One text field + OK.
     Prompt {
         title: String,
@@ -253,6 +514,7 @@ fn parent_display(p: &std::path::Path) -> String {
 impl DialogKind {
     pub fn view(&self) -> DialogView<'_> {
         match self {
+            DialogKind::Props(d) => props_view(d),
             DialogKind::Prompt {
                 title, label, ok, ..
             } => DialogView {
@@ -498,6 +760,7 @@ impl FilesApp {
         };
         self.dirty = true;
         let next = match &state.kind {
+            DialogKind::Props(_) => self.props_event(state, ev),
             DialogKind::Prompt { action, .. } => match ev {
                 DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => None,
                 DlgEvent::Submit | DlgEvent::Button(BTN_OK) => {
@@ -556,6 +819,69 @@ impl FilesApp {
             self.pending_conflicts.retain(|p| p.job_id != job_id);
         }
         None
+    }
+
+    fn props_event(&mut self, mut state: DialogState, ev: DlgEvent) -> Option<DialogState> {
+        let DialogKind::Props(d) = &mut state.kind else {
+            return Some(state);
+        };
+        match ev {
+            DlgEvent::Cancel | DlgEvent::Submit | DlgEvent::Button(BTN_OK) => return None,
+            DlgEvent::Button(BTN_HASH) => {
+                d.hash = Some(crate::props::HashJob::spawn(d.paths[0].clone()));
+            }
+            DlgEvent::Button(BTN_COPY_HASH) => {
+                if let Some(Ok(hex)) = d.hash.as_ref().and_then(|h| h.result()) {
+                    self.copy_text(&hex);
+                }
+            }
+            DlgEvent::Button(BTN_OPEN_WITH) => {
+                let paths = d.paths.clone();
+                self.dialog_layout = Default::default();
+                self.open_dialog(
+                    DialogState::new(DialogKind::OpenWith(OpenWithDlg::new(paths)))
+                        .with_inputs(&[""]),
+                );
+                return self.dialog.take();
+            }
+            DlgEvent::Toggle(TOGGLE_EXEC) => {
+                let exec = d
+                    .meta
+                    .as_ref()
+                    .map(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        !crate::props::is_executable(m.mode())
+                    })
+                    .unwrap_or(false);
+                match crate::props::set_executable(&d.paths[0], exec) {
+                    Ok(_) => {
+                        d.meta = std::fs::symlink_metadata(&d.paths[0]).ok();
+                        d.error = None;
+                        if let Some(dir) = d.paths[0].parent() {
+                            let dir = dir.to_path_buf();
+                            self.reload_panes_in_dir(&dir);
+                        }
+                    }
+                    Err(e) => d.error = Some(e.to_string()),
+                }
+            }
+            _ => {}
+        }
+        Some(state)
+    }
+
+    pub(crate) fn properties_dialog(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.open_dialog(DialogState::new(DialogKind::Props(Box::new(
+            PropsDlg::new(paths),
+        ))));
+    }
+
+    /// Whether an open dialog waits for background work.
+    pub(crate) fn dialog_busy(&self) -> bool {
+        matches!(self.dialog.as_ref().map(|d| &d.kind), Some(DialogKind::Props(p)) if p.busy())
     }
 
     fn open_with_event(&mut self, mut state: DialogState, ev: DlgEvent) -> Option<DialogState> {

@@ -54,6 +54,7 @@ pub enum ContextAction {
     EmptyTrash,
     AddBookmark,
     RemoveBookmark,
+    Properties,
     RenameBookmark,
     NewFolder,
     NewFile,

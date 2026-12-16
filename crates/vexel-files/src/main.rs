@@ -10,6 +10,7 @@ mod fileops;
 mod fs_ops;
 mod mime;
 mod network;
+mod props;
 mod thumbs;
 mod trash;
 mod ui;
@@ -663,6 +664,19 @@ impl FilesApp {
             || self.archive_in_flight > 0
             || !self.jobs.is_empty()
             || self.search_in_flight
+            || self.dialog_busy()
+    }
+
+    /// Copies text to the clipboard and says so in the status bar.
+    pub(crate) fn copy_text(&mut self, text: &str) {
+        if set_wm_clipboard_text(text) {
+            self.set_status(vexel_i18n::t("files.props.copied"));
+        } else {
+            self.set_status(vexel_i18n::tf(
+                "files.status.clipboard_unavailable",
+                &[("path", text)],
+            ));
+        }
     }
 
     fn push_undo(&mut self, op: UndoOp) {
@@ -1735,6 +1749,14 @@ impl FilesApp {
                 true,
                 false,
             ));
+            v.push(ContextMenuEntry::Separator);
+            v.push(item(
+                ContextAction::Properties,
+                &vexel_i18n::t("files.props.menu"),
+                "Ctrl+I",
+                true,
+                false,
+            ));
             v
         } else {
             self.context_target = None;
@@ -1834,6 +1856,14 @@ impl FilesApp {
                     ContextAction::Refresh,
                     &vexel_i18n::t("files.ctx.refresh"),
                     "Ctrl+R",
+                    true,
+                    false,
+                ),
+                ContextMenuEntry::Separator,
+                item(
+                    ContextAction::Properties,
+                    &vexel_i18n::t("files.props.menu_folder"),
+                    "",
                     true,
                     false,
                 ),
@@ -2337,6 +2367,26 @@ impl FilesApp {
                 self.refilter_active_tab();
             }
             ContextAction::Restore => self.restore_selected(),
+            ContextAction::Properties => {
+                let paths = match target {
+                    Some(p) => {
+                        let sel: Vec<PathBuf> = self
+                            .tab()
+                            .active()
+                            .selected_entries()
+                            .into_iter()
+                            .map(|e| e.path)
+                            .collect();
+                        if sel.contains(&p) {
+                            sel
+                        } else {
+                            vec![p]
+                        }
+                    }
+                    None => vec![self.tab().active().dir.clone()],
+                };
+                self.properties_dialog(paths);
+            }
             ContextAction::AddBookmark => {
                 let dir = target
                     .filter(|p| p.is_dir())
@@ -3617,6 +3667,16 @@ impl KeyboardHandler for FilesApp {
                     let dir = self.tab().active().dir.clone();
                     self.bookmark_dir(dir);
                 }
+                Keysym::i | Keysym::I => {
+                    let paths: Vec<PathBuf> = self
+                        .tab()
+                        .active()
+                        .selected_entries()
+                        .into_iter()
+                        .map(|e| e.path)
+                        .collect();
+                    self.properties_dialog(paths);
+                }
                 Keysym::t | Keysym::T => self.new_tab(),
                 Keysym::w | Keysym::W => self.close_tab(self.active_tab),
                 Keysym::Tab => {
@@ -4750,6 +4810,7 @@ fn main() {
     info!("vexel-files ready (list + icon grid + async thumbnails + SMB/NFS + dual-pane)");
 
     let mut last_busy_redraw = Instant::now();
+    let mut was_busy = false;
     while !app.exit {
         if let Err(err) = event_queue.dispatch_pending(&mut app) {
             error!(error = %err, "Wayland dispatch error");
@@ -4769,10 +4830,14 @@ fn main() {
         app.drain_dnd_events();
         app.drain_drive_events();
 
-        if app.is_busy() && last_busy_redraw.elapsed() >= Duration::from_millis(60) {
+        let busy = app.is_busy();
+        if (busy && last_busy_redraw.elapsed() >= Duration::from_millis(60)) || (was_busy && !busy)
+        {
+            // One more frame when background work ends, so its final state shows.
             last_busy_redraw = Instant::now();
             app.dirty = true;
         }
+        was_busy = busy;
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             if app.dialog.is_some() {
