@@ -1,5 +1,6 @@
 #[allow(dead_code)] // Removed once every dialog kind uses the shared rows.
 mod app_dialogs;
+mod bookmarks;
 #[allow(dead_code)]
 mod dialogs;
 mod dir_watch;
@@ -1608,6 +1609,13 @@ impl FilesApp {
                     true,
                     false,
                 ));
+                v.push(item(
+                    ContextAction::AddBookmark,
+                    &vexel_i18n::t("files.bookmarks.add"),
+                    "",
+                    true,
+                    false,
+                ));
             } else {
                 v.push(item(
                     ContextAction::OpenWith,
@@ -1771,6 +1779,13 @@ impl FilesApp {
                     false,
                 ),
                 item(
+                    ContextAction::AddBookmark,
+                    &vexel_i18n::t("files.bookmarks.add_current"),
+                    "Ctrl+D",
+                    true,
+                    false,
+                ),
+                item(
                     ContextAction::Paste,
                     &vexel_i18n::t("files.ctx.paste"),
                     "Ctrl+V",
@@ -1838,6 +1853,14 @@ impl FilesApp {
     /// Sidebar places plus UDisks2 volumes (which replace the plain mount entries).
     fn compose_places(&self) -> Vec<SidebarPlace> {
         let mut places = discover_sidebar_places();
+        for b in bookmarks::load() {
+            places.push(SidebarPlace {
+                kind: PlaceKind::Bookmark {
+                    missing: !b.path.is_dir(),
+                },
+                ..SidebarPlace::new(b.display_name(), "BM", b.path)
+            });
+        }
         places.retain(|p| {
             !self
                 .drives
@@ -2002,6 +2025,28 @@ impl FilesApp {
             true,
             false,
         )];
+        if let PlaceKind::Bookmark { .. } = place.kind {
+            entries.push(ContextMenuEntry::Separator);
+            entries.push(item(
+                ContextAction::RenameBookmark,
+                vexel_i18n::t("files.bookmarks.rename"),
+                true,
+                false,
+            ));
+            entries.push(item(
+                ContextAction::RemoveBookmark,
+                vexel_i18n::t("files.bookmarks.remove"),
+                true,
+                true,
+            ));
+        } else if matches!(place.kind, PlaceKind::Standard) && place.path.is_dir() {
+            entries.push(item(
+                ContextAction::AddBookmark,
+                vexel_i18n::t("files.bookmarks.add"),
+                true,
+                false,
+            ));
+        }
         if place.kind == PlaceKind::Trash {
             entries.push(ContextMenuEntry::Separator);
             entries.push(item(
@@ -2019,6 +2064,37 @@ impl FilesApp {
             selected: None,
         });
         self.dirty = true;
+    }
+
+    fn bookmark_dir(&mut self, dir: PathBuf) {
+        let name = app_dialogs::file_name(&dir);
+        match bookmarks::add(&dir) {
+            Ok(true) => {
+                self.set_status(vexel_i18n::tf("files.bookmarks.added", &[("name", &name)]))
+            }
+            Ok(false) => {
+                self.set_status(vexel_i18n::tf("files.bookmarks.exists", &[("name", &name)]))
+            }
+            Err(e) => self.set_status(vexel_i18n::tf(
+                "files.status.error",
+                &[("error", &e.to_string())],
+            )),
+        }
+        self.refresh_mounts();
+    }
+
+    pub(crate) fn prompted(&mut self, action: app_dialogs::PromptAction, text: String) {
+        match action {
+            app_dialogs::PromptAction::RenameBookmark(path) => {
+                if let Err(e) = bookmarks::rename(&path, &text) {
+                    self.set_status(vexel_i18n::tf(
+                        "files.status.error",
+                        &[("error", &e.to_string())],
+                    ));
+                }
+                self.refresh_mounts();
+            }
+        }
     }
 
     fn request_empty_trash(&mut self) {
@@ -2261,6 +2337,43 @@ impl FilesApp {
                 self.refilter_active_tab();
             }
             ContextAction::Restore => self.restore_selected(),
+            ContextAction::AddBookmark => {
+                let dir = target
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| self.tab().active().dir.clone());
+                self.bookmark_dir(dir);
+            }
+            ContextAction::RemoveBookmark => {
+                if let Some(p) = target {
+                    match bookmarks::remove(&p) {
+                        Ok(()) => self.set_status(vexel_i18n::tf(
+                            "files.bookmarks.removed",
+                            &[("name", &app_dialogs::file_name(&p))],
+                        )),
+                        Err(e) => self.set_status(vexel_i18n::tf(
+                            "files.status.error",
+                            &[("error", &e.to_string())],
+                        )),
+                    }
+                    self.refresh_mounts();
+                }
+            }
+            ContextAction::RenameBookmark => {
+                if let Some(p) = target {
+                    let current = bookmarks::load()
+                        .into_iter()
+                        .find(|b| b.path == p)
+                        .map(|b| b.display_name())
+                        .unwrap_or_default();
+                    self.prompt_dialog(
+                        vexel_i18n::t("files.bookmarks.rename_title"),
+                        vexel_i18n::t("files.bookmarks.rename_label"),
+                        &current,
+                        vexel_i18n::t("files.ctx.rename"),
+                        app_dialogs::PromptAction::RenameBookmark(p),
+                    );
+                }
+            }
             ContextAction::EmptyTrash => self.request_empty_trash(),
             ContextAction::Refresh => {
                 self.thumbs.clear();
@@ -3499,6 +3612,10 @@ impl KeyboardHandler for FilesApp {
                 }
                 Keysym::k | Keysym::K => {
                     self.open_network_dialog(NetworkDialogState::new(NetworkProtocol::Smb));
+                }
+                Keysym::d | Keysym::D => {
+                    let dir = self.tab().active().dir.clone();
+                    self.bookmark_dir(dir);
                 }
                 Keysym::t | Keysym::T => self.new_tab(),
                 Keysym::w | Keysym::W => self.close_tab(self.active_tab),

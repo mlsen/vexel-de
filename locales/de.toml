@@ -953,6 +953,17 @@ ejecting = "{name} wird ausgeworfen …"
 ejected = "{name} kann jetzt entfernt werden"
 unmounted = "{name} ausgehängt"
 
+[files.bookmarks]
+add = "Zu Lesezeichen hinzufügen"
+add_current = "Ordner als Lesezeichen"
+added = "Lesezeichen „{name}“ angelegt"
+exists = "„{name}“ ist schon ein Lesezeichen"
+removed = "Lesezeichen „{name}“ entfernt"
+remove = "Lesezeichen entfernen"
+rename = "Lesezeichen umbenennen …"
+rename_title = "Lesezeichen umbenennen"
+rename_label = "Anzeigename (leer = Ordnername)"
+
 [clip]
 title = "Zwischenablage"
 clear = "Leeren"

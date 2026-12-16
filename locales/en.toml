@@ -953,6 +953,17 @@ ejecting = "Ejecting {name} …"
 ejected = "{name} can be removed now"
 unmounted = "Unmounted {name}"
 
+[files.bookmarks]
+add = "Add to bookmarks"
+add_current = "Bookmark this folder"
+added = "Bookmarked \"{name}\""
+exists = "\"{name}\" is already bookmarked"
+removed = "Removed bookmark \"{name}\""
+remove = "Remove bookmark"
+rename = "Rename bookmark …"
+rename_title = "Rename bookmark"
+rename_label = "Display name (empty = folder name)"
+
 [clip]
 title = "Clipboard"
 clear = "Clear"

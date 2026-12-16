@@ -150,7 +150,19 @@ pub enum ConfirmAction {
     EmptyTrash,
 }
 
+#[derive(Debug, Clone)]
+pub enum PromptAction {
+    RenameBookmark(PathBuf),
+}
+
 pub enum DialogKind {
+    /// One text field + OK.
+    Prompt {
+        title: String,
+        label: String,
+        ok: String,
+        action: PromptAction,
+    },
     Confirm {
         title: String,
         message: String,
@@ -241,6 +253,21 @@ fn parent_display(p: &std::path::Path) -> String {
 impl DialogKind {
     pub fn view(&self) -> DialogView<'_> {
         match self {
+            DialogKind::Prompt {
+                title, label, ok, ..
+            } => DialogView {
+                title: title.clone(),
+                rows: vec![DlgRow::Input {
+                    label: label.clone(),
+                    slot: 0,
+                    placeholder: String::new(),
+                }],
+                buttons: vec![
+                    DlgButton::new(BTN_CANCEL, vexel_i18n::t("common.cancel"), BtnKind::Normal),
+                    DlgButton::new(BTN_OK, ok.clone(), BtnKind::Primary),
+                ],
+                width: 420.0,
+            },
             DialogKind::Confirm {
                 title, message, ok, ..
             } => DialogView {
@@ -436,6 +463,25 @@ impl FilesApp {
         }));
     }
 
+    pub(crate) fn prompt_dialog(
+        &mut self,
+        title: String,
+        label: String,
+        initial: &str,
+        ok: String,
+        action: PromptAction,
+    ) {
+        self.open_dialog(
+            DialogState::new(DialogKind::Prompt {
+                title,
+                label,
+                ok,
+                action,
+            })
+            .with_inputs(&[initial]),
+        );
+    }
+
     pub(crate) fn open_with_dialog(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -452,6 +498,16 @@ impl FilesApp {
         };
         self.dirty = true;
         let next = match &state.kind {
+            DialogKind::Prompt { action, .. } => match ev {
+                DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => None,
+                DlgEvent::Submit | DlgEvent::Button(BTN_OK) => {
+                    let (action, text) = (action.clone(), state.input_text(0).to_string());
+                    self.dialog_layout = Default::default();
+                    self.prompted(action, text);
+                    None
+                }
+                _ => Some(state),
+            },
             DialogKind::Confirm { action, .. } => match ev {
                 DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => None,
                 DlgEvent::Submit | DlgEvent::Button(BTN_OK) => {

@@ -78,6 +78,9 @@ pub struct FileEntry {
 pub enum PlaceKind {
     Standard,
     Trash,
+    Bookmark {
+        missing: bool,
+    },
     /// Index into the app's UDisks2 volume list.
     Drive {
         idx: usize,
@@ -91,6 +94,7 @@ impl PlaceKind {
     pub fn group(self) -> u8 {
         match self {
             PlaceKind::Standard | PlaceKind::Trash => 0,
+            PlaceKind::Bookmark { .. } => 1,
             PlaceKind::Drive { .. } => 2,
         }
     }

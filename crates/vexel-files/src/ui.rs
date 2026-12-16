@@ -52,6 +52,9 @@ pub enum ContextAction {
     PermanentDelete,
     Restore,
     EmptyTrash,
+    AddBookmark,
+    RemoveBookmark,
+    RenameBookmark,
     NewFolder,
     NewFile,
     OpenTerminal,
@@ -1395,6 +1398,9 @@ impl FilesRenderer {
                         (mounted || can_eject).then_some(UiHit::EjectDrive(idx)),
                         !mounted,
                     ),
+                    PlaceKind::Bookmark { missing } => {
+                        (UiHit::Sidebar(place.path.clone()), None, missing)
+                    }
                     _ => (UiHit::Sidebar(place.path.clone()), None, false),
                 };
                 let is_drop_hov = drag_visual.is_some() && self.hovered.as_ref() == Some(&hit);
