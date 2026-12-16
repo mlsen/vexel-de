@@ -264,6 +264,10 @@ pub enum SettingsHit {
     ToggleManagedFingerprint,
     ToggleManagedOcr,
     ToggleManagedScreenRec,
+    /// Kernel series id from `MANAGED_KERNELS`, or `None` for the NixOS default.
+    SetManagedKernel(Option<String>),
+    /// Service id from `MANAGED_SERVICES`.
+    ToggleManagedService(&'static str),
     ApplyManagedNix,
     EnrollTpm2,
     DismissWelcome,

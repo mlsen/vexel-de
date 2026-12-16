@@ -1571,6 +1571,25 @@ impl SettingsApp {
                 self.managed_nix_dirty = true;
                 self.mark_dirty();
             }
+            SettingsHit::SetManagedKernel(kernel) => {
+                self.managed_nix.kernel = kernel;
+                self.open_dropdown = None;
+                self.managed_nix_dirty = true;
+                self.mark_dirty();
+            }
+            SettingsHit::ToggleManagedService(id) => {
+                if let Some(svc) = vexel_protocol::managed_service(id) {
+                    let on = self
+                        .managed_nix
+                        .services
+                        .get(id)
+                        .copied()
+                        .unwrap_or_else(|| vexel_protocol::managed_service_active_in_system(svc));
+                    self.managed_nix.services.insert(id.to_string(), !on);
+                    self.managed_nix_dirty = true;
+                    self.mark_dirty();
+                }
+            }
             SettingsHit::ApplyManagedNix => {
                 if self.managed_nix_available && !self.managed_nix_busy {
                     let base = self.managed_nix_base.clone();

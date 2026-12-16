@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -6,6 +7,68 @@ use serde::{Deserialize, Serialize};
 
 pub const VEXEL_MANAGED_NIX_PATH: &str = "/etc/nixos/vexel-managed.nix";
 const STATE_COMMENT_PREFIX: &str = "# vexel-managed-state: ";
+
+/// A system service that VEXEL Settings can switch on or off in `vexel-managed.nix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedService {
+    /// Key in the state comment and in [`VexelManagedConfig::services`].
+    pub id: &'static str,
+    /// NixOS option set to `true`/`false`.
+    pub nix_option: &'static str,
+    /// systemd unit the option installs: tells whether the running system has it on.
+    pub unit: &'static str,
+}
+
+/// Services offered on the System page. Only these ids are ever written, so the state
+/// comment can't smuggle arbitrary Nix into the file.
+pub const MANAGED_SERVICES: &[ManagedService] = &[
+    ManagedService {
+        id: "ssh",
+        nix_option: "services.openssh.enable",
+        unit: "sshd.service",
+    },
+    ManagedService {
+        id: "printing",
+        nix_option: "services.printing.enable",
+        unit: "cups.service",
+    },
+    ManagedService {
+        id: "tailscale",
+        nix_option: "services.tailscale.enable",
+        unit: "tailscaled.service",
+    },
+    ManagedService {
+        id: "fwupd",
+        nix_option: "services.fwupd.enable",
+        unit: "fwupd.service",
+    },
+];
+
+pub fn managed_service(id: &str) -> Option<&'static ManagedService> {
+    MANAGED_SERVICES.iter().find(|s| s.id == id)
+}
+
+/// Whether the running system has `svc` enabled: NixOS links every unit it installs into
+/// `/etc/systemd/system`.
+pub fn managed_service_active_in_system(svc: &ManagedService) -> bool {
+    Path::new("/etc/systemd/system").join(svc.unit).exists()
+}
+
+/// Kernel series selectable on the System page: `(id, nixpkgs kernel package set)`.
+/// No entry in `vexel-managed.nix` means the NixOS default (`linuxPackages`, the current
+/// LTS series).
+pub const MANAGED_KERNELS: &[(&str, &str)] = &[
+    ("latest", "linuxPackages_latest"),
+    ("zen", "linuxPackages_zen"),
+];
+
+pub fn validate_managed_kernel(id: &str) -> Result<&'static str, String> {
+    MANAGED_KERNELS
+        .iter()
+        .find(|(k, _)| *k == id.trim())
+        .map(|(_, attr)| *attr)
+        .ok_or_else(|| format!("Unsupported kernel series: '{id}'"))
+}
 
 const ALLOWED_THEMES: &[&str] = &[
     "catppuccin-frappe",
@@ -46,6 +109,12 @@ pub struct VexelManagedConfig {
     pub packages: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_unfree: Option<bool>,
+    /// Kernel series id from [`MANAGED_KERNELS`] (`boot.kernelPackages`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<String>,
+    /// Service id from [`MANAGED_SERVICES`] → enabled.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, bool>,
 }
 
 pub fn validate_managed_pkg_attr(attr: &str) -> Result<(), String> {
@@ -155,6 +224,23 @@ impl VexelManagedConfig {
                 cfg.screen_recording = parse_bool(line);
             } else if line.starts_with("nixpkgs.config.allowUnfree") {
                 cfg.allow_unfree = parse_bool(line);
+            } else if line.starts_with("boot.kernelPackages") {
+                cfg.kernel = MANAGED_KERNELS
+                    .iter()
+                    .find(|(_, attr)| {
+                        line.trim_end_matches(';')
+                            .rsplit("pkgs.")
+                            .next()
+                            .is_some_and(|a| a.trim() == *attr)
+                    })
+                    .map(|(id, _)| id.to_string());
+            } else if let Some(svc) = MANAGED_SERVICES
+                .iter()
+                .find(|svc| line.starts_with(&format!("{} ", svc.nix_option)))
+            {
+                if let Some(v) = parse_bool(line) {
+                    cfg.services.insert(svc.id.to_string(), v);
+                }
             }
         }
         cfg.normalize();
@@ -162,6 +248,14 @@ impl VexelManagedConfig {
     }
 
     pub fn normalize(&mut self) {
+        self.services.retain(|id, _| managed_service(id).is_some());
+        if self
+            .kernel
+            .as_deref()
+            .is_some_and(|k| validate_managed_kernel(k).is_err())
+        {
+            self.kernel = None;
+        }
         self.packages
             .retain(|p| validate_managed_pkg_attr(p).is_ok());
         for p in &mut self.packages {
@@ -245,10 +339,26 @@ impl VexelManagedConfig {
             vexel_de_lines.push(format!("    enableScreenRecording = lib.mkForce {v};"));
         }
 
+        let kernel_attr = clean
+            .kernel
+            .as_deref()
+            .map(validate_managed_kernel)
+            .transpose()?;
+        let mut system_lines = Vec::new();
+        if let Some(attr) = kernel_attr {
+            system_lines.push(format!("  boot.kernelPackages = lib.mkForce pkgs.{attr};"));
+        }
+        for svc in MANAGED_SERVICES {
+            if let Some(v) = clean.services.get(svc.id) {
+                system_lines.push(format!("  {} = lib.mkForce {v};", svc.nix_option));
+            }
+        }
+
         let needs_lib = !vexel_os_lines.is_empty()
             || !vexel_de_lines.is_empty()
+            || !system_lines.is_empty()
             || clean.allow_unfree.is_some();
-        let needs_pkgs = !clean.packages.is_empty();
+        let needs_pkgs = !clean.packages.is_empty() || kernel_attr.is_some();
         let args = match (needs_lib, needs_pkgs) {
             (true, true) => "{ lib, pkgs, ... }:",
             (true, false) => "{ lib, ... }:",
@@ -286,8 +396,19 @@ impl VexelManagedConfig {
             out.push_str("  };\n");
         }
 
-        if let Some(unfree) = clean.allow_unfree {
+        if !system_lines.is_empty() {
             if !vexel_os_lines.is_empty() || !vexel_de_lines.is_empty() {
+                out.push('\n');
+            }
+            for l in &system_lines {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+
+        if let Some(unfree) = clean.allow_unfree {
+            if !vexel_os_lines.is_empty() || !vexel_de_lines.is_empty() || !system_lines.is_empty()
+            {
                 out.push('\n');
             }
             out.push_str(&format!(
@@ -298,6 +419,7 @@ impl VexelManagedConfig {
         if !clean.packages.is_empty() {
             if !vexel_os_lines.is_empty()
                 || !vexel_de_lines.is_empty()
+                || !system_lines.is_empty()
                 || clean.allow_unfree.is_some()
             {
                 out.push('\n');
@@ -521,7 +643,20 @@ impl VexelManagedConfig {
                 &base.allow_unfree,
                 &current.allow_unfree,
             ),
+            kernel: pick(&self.kernel, &base.kernel, &current.kernel),
+            services: current.services.clone(),
         };
+        // Per service, like packages: keep the other app's changes to services this edit
+        // left alone.
+        for svc in MANAGED_SERVICES {
+            let edited = self.services.get(svc.id);
+            if edited != base.services.get(svc.id) {
+                match edited {
+                    Some(v) => out.services.insert(svc.id.to_string(), *v),
+                    None => out.services.remove(svc.id),
+                };
+            }
+        }
         out.normalize();
         out
     }
@@ -576,6 +711,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kernel_and_services_only_from_allowlists() {
+        // A tampered state comment must not get unknown services or kernels into the file.
+        let nix = concat!(
+            "# vexel-managed-state: ",
+            r#"{"kernel":"pkgs.evil","services":{"ssh":true,"x.y.z\nrm":true}}"#,
+            "\n{ ... }:\n{\n}\n"
+        );
+        let cfg = VexelManagedConfig::parse_nix(nix).unwrap();
+        assert_eq!(cfg.kernel, None);
+        assert_eq!(cfg.services, [("ssh".to_string(), true)].into());
+
+        let only_kernel = VexelManagedConfig {
+            kernel: Some("latest".into()),
+            ..Default::default()
+        };
+        let out = only_kernel.to_nix_string().unwrap();
+        assert!(out.contains("{ lib, pkgs, ... }:"), "{out}");
+        assert!(out.contains("boot.kernelPackages = lib.mkForce pkgs.linuxPackages_latest;"));
+        let unknown = VexelManagedConfig {
+            kernel: Some("hardened".into()),
+            ..Default::default()
+        };
+        assert!(!unknown.to_nix_string().unwrap().contains("kernelPackages"));
+    }
+
+    #[test]
     fn roundtrips_managed_nix_with_all_options_and_packages() {
         let mut cfg = VexelManagedConfig {
             theme: Some("catppuccin-mocha".into()),
@@ -591,6 +752,8 @@ mod tests {
             screen_recording: Some(true),
             packages: vec!["vlc".into(), "ripgrep".into(), "vlc".into()],
             allow_unfree: Some(true),
+            kernel: Some("zen".into()),
+            services: [("ssh".to_string(), true), ("printing".to_string(), false)].into(),
         };
         assert!(cfg.add_package("htop").unwrap());
         assert!(!cfg.add_package("htop").unwrap());
@@ -604,6 +767,9 @@ mod tests {
         assert!(nix.contains("    htop\n"));
         assert!(nix.contains("    ripgrep\n"));
         assert!(nix.contains("    vlc\n"));
+        assert!(nix.contains("  boot.kernelPackages = lib.mkForce pkgs.linuxPackages_zen;\n"));
+        assert!(nix.contains("  services.openssh.enable = lib.mkForce true;\n"));
+        assert!(nix.contains("  services.printing.enable = lib.mkForce false;\n"));
 
         let parsed = VexelManagedConfig::parse_nix(&nix).expect("parse roundtrip");
         assert_eq!(parsed.theme.as_deref(), Some("catppuccin-mocha"));

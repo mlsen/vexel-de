@@ -15,6 +15,7 @@ pub enum DropdownId {
     UpdateInterval,
     Timezone,
     Locale,
+    Kernel,
     DefaultApp(usize),
     NewKeybindKind,
 }

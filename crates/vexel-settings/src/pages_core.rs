@@ -3402,6 +3402,124 @@ impl SettingsRenderer {
                 );
             }
 
+            // Kernel series (boot.kernelPackages)
+            cy += 10.0 * s;
+            let row_h = 54.0 * s;
+            let kernel_label =
+                |id: &str| vexel_i18n::t(&format!("settings.system.managed_kernel_{id}"));
+            let mut kernel_items = vec![DropdownItem {
+                label: vexel_i18n::t("settings.system.managed_kernel_default"),
+                sub: None,
+                selected: m.kernel.is_none(),
+                hit: SettingsHit::SetManagedKernel(None),
+            }];
+            for (id, _) in vexel_protocol::MANAGED_KERNELS {
+                kernel_items.push(DropdownItem {
+                    label: kernel_label(id),
+                    sub: None,
+                    selected: m.kernel.as_deref() == Some(*id),
+                    hit: SettingsHit::SetManagedKernel(Some(id.to_string())),
+                });
+            }
+            let kernel_disp = m
+                .kernel
+                .as_deref()
+                .map(kernel_label)
+                .unwrap_or_else(|| vexel_i18n::t("settings.system.managed_kernel_default"));
+            let dd_w = 260.0 * s;
+            let dd_h = 28.0 * s;
+            let dd_x = x + w - dd_w;
+            let dd_y = cy + (row_h - dd_h) * 0.5;
+            let dd_hit = SettingsHit::ToggleDropdown(DropdownId::Kernel);
+            self.draw_select_field(
+                canvas,
+                text,
+                s,
+                dd_x,
+                dd_y,
+                dd_w,
+                dd_h,
+                DropdownId::Kernel,
+                &kernel_disp,
+                st.open_dropdown == Some(DropdownId::Kernel),
+                st.hovered == Some(&dd_hit),
+                false,
+                kernel_items,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_text,
+                c_muted,
+                ui_font,
+            );
+            let kernel_desc = vexel_i18n::tf(
+                "settings.system.managed_kernel_desc",
+                &[("running", &st.host.kernel)],
+            );
+            self.draw_row_info(
+                canvas,
+                text,
+                s,
+                x,
+                cy,
+                (dd_x - x - 16.0 * s).max(100.0 * s),
+                row_h,
+                &vexel_i18n::t("settings.system.managed_kernel"),
+                Some(&kernel_desc),
+                ui_font,
+                c_text,
+                c_muted,
+            );
+            cy += row_h;
+            self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
+
+            // System services: the file's setting, else what the running system has.
+            cy += 18.0 * s;
+            cy = self.draw_section_header(
+                canvas,
+                text,
+                s,
+                x,
+                cy,
+                w,
+                &vexel_i18n::t("settings.system.managed_services_hdr"),
+                ui_font,
+                c_accent,
+                c_border,
+            );
+            for svc in vexel_protocol::MANAGED_SERVICES {
+                let on = m
+                    .services
+                    .get(svc.id)
+                    .copied()
+                    .unwrap_or_else(|| vexel_protocol::managed_service_active_in_system(svc));
+                cy = self.draw_switch_row(
+                    canvas,
+                    text,
+                    s,
+                    x,
+                    cy,
+                    w,
+                    &vexel_i18n::t(&format!("settings.system.managed_svc_{}", svc.id)),
+                    Some(&vexel_i18n::t(&format!(
+                        "settings.system.managed_svc_{}_desc",
+                        svc.id
+                    ))),
+                    on,
+                    SettingsHit::ToggleManagedService(svc.id),
+                    st.hovered,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_muted,
+                    ui_font,
+                );
+            }
+
             cy += 10.0 * s;
             let mbh = 30.0 * s;
             let apply_hit = SettingsHit::ApplyManagedNix;
