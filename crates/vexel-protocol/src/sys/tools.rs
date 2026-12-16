@@ -257,34 +257,34 @@ fn json_bool(v: Option<&Value>) -> bool {
         .unwrap_or(false)
 }
 
+/// The volume on `node` (a partition, or a filesystem on a whole disk), if it
+/// is a partition or carries a filesystem or mount.
+fn volume_entry(node: &Value, removable: bool) -> Option<DiskPartition> {
+    let str_of = |key: &str| node.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let kind = str_of("type");
+    let fstype = str_of("fstype");
+    let mountpoint = str_of("mountpoint");
+    if fstype.is_empty() && mountpoint.is_empty() && kind != "part" {
+        return None;
+    }
+    Some(DiskPartition {
+        name: str_of("name"),
+        path: str_of("path"),
+        label: str_of("label"),
+        fstype,
+        size_bytes: json_u64(node.get("size")).unwrap_or(0),
+        fsused_bytes: json_u64(node.get("fsused")),
+        fssize_bytes: json_u64(node.get("fssize")),
+        mountpoint,
+        removable,
+    })
+}
+
 fn collect_partitions(node: &Value, removable_parent: bool, out: &mut Vec<DiskPartition>) {
     if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
         for ch in children {
-            let kind = ch.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let fstype = ch
-                .get("fstype")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let mp = ch
-                .get("mountpoint")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
             let rm = removable_parent || json_bool(ch.get("rm"));
-            if !fstype.is_empty() || !mp.is_empty() || kind == "part" {
-                out.push(DiskPartition {
-                    name: ch.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    path: ch.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    label: ch.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    fstype,
-                    size_bytes: json_u64(ch.get("size")).unwrap_or(0),
-                    fsused_bytes: json_u64(ch.get("fsused")),
-                    fssize_bytes: json_u64(ch.get("fssize")),
-                    mountpoint: mp,
-                    removable: rm,
-                });
-            }
+            out.extend(volume_entry(ch, rm));
             collect_partitions(ch, rm, out);
         }
     }
@@ -305,7 +305,8 @@ pub fn parse_lsblk_json(json_str: &str) -> DisksSnapshot {
             continue;
         }
         let rm = json_bool(d.get("rm"));
-        let mut partitions = Vec::new();
+        // A filesystem straight on the disk (no partition table, e.g. VM disks).
+        let mut partitions: Vec<DiskPartition> = volume_entry(d, rm).into_iter().collect();
         collect_partitions(d, rm, &mut partitions);
         snap.devices.push(DiskDevice {
             name: name.to_string(),
@@ -577,5 +578,21 @@ mod tests {
         assert_eq!(snap.devices[0].partitions.len(), 1);
         assert_eq!(snap.devices[0].partitions[0].mountpoint, "/");
         assert_eq!(snap.devices[0].partitions[0].fstype, "btrfs");
+    }
+
+    #[test]
+    fn filesystem_on_whole_disk_is_listed() {
+        let raw = r#"{"blockdevices": [
+            {"name": "vda", "path": "/dev/vda", "model": null, "size": 8589934592, "rm": false,
+             "tran": null, "fstype": "ext4", "label": "nixos", "mountpoint": "/",
+             "fsused": 4000000000, "fssize": 8400000000, "type": "disk"},
+            {"name": "vdb", "path": "/dev/vdb", "size": 1073741824, "rm": false, "type": "disk"}
+        ]}"#;
+        let snap = parse_lsblk_json(raw);
+        assert_eq!(snap.devices.len(), 2);
+        let vda = &snap.devices[0].partitions;
+        assert_eq!(vda.len(), 1);
+        assert_eq!((vda[0].path.as_str(), vda[0].mountpoint.as_str(), vda[0].fstype.as_str()), ("/dev/vda", "/", "ext4"));
+        assert!(snap.devices[1].partitions.is_empty(), "blank disk has no volume");
     }
 }
