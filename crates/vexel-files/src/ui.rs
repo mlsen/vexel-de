@@ -292,6 +292,7 @@ pub struct PaneView<'a> {
     pub view_mode: ViewMode,
     pub network_proto: Option<NetworkProtocol>,
     pub banner: Option<&'a PaneBanner>,
+    pub git: Option<&'a crate::git::GitView>,
 }
 
 /// Strip above a pane's list for special folders (trash, search results, ...).
@@ -1270,7 +1271,12 @@ impl FilesRenderer {
                     ("size", &format_size(total_sz)),
                 ],
             );
-            format!("{net_tag}{counts}{sel_info}")
+            let git_tag = p
+                .git
+                .filter(|g| !g.branch.is_empty())
+                .map(|g| format!("  ·  git {}", g.branch_label()))
+                .unwrap_or_default();
+            format!("{net_tag}{counts}{sel_info}{git_tag}")
         } else {
             String::new()
         };
@@ -2675,13 +2681,51 @@ impl FilesRenderer {
 
                     // Name
                     let nx = bx + slot_w + (8.0 * s).round() as i32;
-                    let nw = (px + (10.0 * s).round() as i32 + name_w - nx).max(40);
+                    let mut nw = (px + (10.0 * s).round() as i32 + name_w - nx).max(40);
+                    let git_mark = pane.git.and_then(|g| g.mark(&entry.name));
+                    if let Some(m) = git_mark.filter(|m| *m != crate::git::Mark::Ignored) {
+                        let gw = (16.0 * s).round() as i32;
+                        let gx = nx + nw - gw;
+                        let gh = badge_h.min(gw);
+                        let col = git_color(m, accent, warn_col, ok_col, err_col, info_col);
+                        canvas.fill_rounded_rect(
+                            gx as f32,
+                            (ry + (row_h - gh) / 2) as f32,
+                            gw as f32,
+                            gh as f32,
+                            (3.0 * s).clamp(2.0, 5.0),
+                            col.with_alpha(if is_light { 40 } else { 48 }),
+                        );
+                        text.draw_text(
+                            canvas,
+                            m.letter(),
+                            gx,
+                            ry + (row_h - gh) / 2,
+                            gw,
+                            gh,
+                            TextStyle {
+                                font_family: Some(&mono_font),
+                                monospace: true,
+                                size: (small_sz * 0.8).max(8.5),
+                                bold: true,
+                                color: col,
+                                align: TextAlign::Center,
+                            },
+                        );
+                        nw = (nw - gw - (6.0 * s).round() as i32).max(40);
+                    }
                     let display_name = if entry.is_symlink {
                         format!("{} ↗", entry.name)
                     } else {
                         entry.name.clone()
                     };
-                    let name_col = if entry.is_hidden { text_sec } else { text_pri };
+                    let name_col = if git_mark == Some(crate::git::Mark::Ignored) {
+                        text_mut
+                    } else if entry.is_hidden {
+                        text_sec
+                    } else {
+                        text_pri
+                    };
                     let name_style = TextStyle {
                         font_family: Some(&ui_font),
                         monospace: false,
@@ -3039,6 +3083,42 @@ impl FilesRenderer {
                             );
                         }
 
+                        let tile_mark = pane.git.and_then(|g| g.mark(&entry.name));
+                        if let Some(m) = tile_mark.filter(|m| *m != crate::git::Mark::Ignored) {
+                            let d = (16.0 * s).round() as i32;
+                            let gx = tile_r.x + tile_r.w - d - (4.0 * s).round() as i32;
+                            let gy = tile_r.y + (4.0 * s).round() as i32;
+                            let col = git_color(m, accent, warn_col, ok_col, err_col, info_col);
+                            canvas.fill_rounded_rect(
+                                gx as f32,
+                                gy as f32,
+                                d as f32,
+                                d as f32,
+                                d as f32 / 2.0,
+                                col,
+                            );
+                            text.draw_text(
+                                canvas,
+                                m.letter(),
+                                gx,
+                                gy,
+                                d,
+                                d,
+                                TextStyle {
+                                    font_family: Some(&mono_font),
+                                    monospace: true,
+                                    size: (lbl_sz * 0.8).max(8.5),
+                                    bold: true,
+                                    color: if is_light {
+                                        Color::rgba(255, 255, 255, 255)
+                                    } else {
+                                        Color::rgba(24, 24, 37, 255)
+                                    },
+                                    align: TextAlign::Center,
+                                },
+                            );
+                        }
+
                         // 2-line centered filename
                         let text_x = tx_tile + (5.0 * s).round() as i32;
                         let text_w = (tile_w - (10.0 * s).round() as i32).max(20);
@@ -3048,7 +3128,13 @@ impl FilesRenderer {
                             monospace: false,
                             size: lbl_sz,
                             bold: entry.is_dir || is_sel,
-                            color: if entry.is_hidden { text_sec } else { text_pri },
+                            color: if tile_mark == Some(crate::git::Mark::Ignored) {
+                                text_mut
+                            } else if entry.is_hidden {
+                                text_sec
+                            } else {
+                                text_pri
+                            },
                             align: TextAlign::Center,
                         };
                         let (line1, line2) =
@@ -4290,6 +4376,25 @@ fn wrap_filename_two_lines(
         format!("{}…", &rest[..fit_byte])
     };
     (line1, Some(line2))
+}
+
+fn git_color(
+    m: crate::git::Mark,
+    accent: Color,
+    warn: Color,
+    ok: Color,
+    err: Color,
+    info: Color,
+) -> Color {
+    use crate::git::Mark;
+    match m {
+        Mark::Modified => warn,
+        Mark::Added => ok,
+        Mark::Untracked => info,
+        Mark::Renamed => accent,
+        Mark::Deleted | Mark::Conflict => err,
+        Mark::Ignored => info,
+    }
 }
 
 #[cfg(test)]

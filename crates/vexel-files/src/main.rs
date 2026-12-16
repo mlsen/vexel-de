@@ -10,6 +10,7 @@ mod dnd;
 mod drives;
 mod fileops;
 mod fs_ops;
+mod git;
 mod mime;
 mod network;
 mod preview;
@@ -222,6 +223,8 @@ struct PaneState {
     filter: String,
     error: Option<String>,
     view_mode: ViewMode,
+    /// `git status` of `dir` when it is inside a work tree.
+    git: Option<Arc<git::GitJob>>,
 }
 
 impl PaneState {
@@ -248,6 +251,7 @@ impl PaneState {
             filter: String::new(),
             error: None,
             view_mode,
+            git: None,
         };
         p.reload(show_hidden);
         p
@@ -328,6 +332,11 @@ impl PaneState {
 
     /// Re-reads the directory from disk (navigation, refresh, after file operations).
     fn reload(&mut self, show_hidden: bool) {
+        self.git = if recent::is_recent(&self.dir) || trash::is_trash_files_dir(&self.dir) {
+            None
+        } else {
+            git::GitJob::start(&self.dir, self.git.as_ref())
+        };
         if recent::is_recent(&self.dir) {
             self.scanned = recent::entries(true);
             self.scanned_dir = Some(self.dir.clone());
@@ -3255,6 +3264,22 @@ impl FilesApp {
     }
 
     /// Starts the content search once typing has paused (called from the main loop).
+    /// Redraws when a pane's `git status` has come in.
+    fn poll_git(&mut self) {
+        let ready = self
+            .tabs
+            .iter()
+            .flat_map(|t| t.panes.iter())
+            .filter_map(|p| p.git.as_ref())
+            // Not `any`: every finished job must be marked as announced.
+            .filter(|g| g.take_ready())
+            .count()
+            > 0;
+        if ready {
+            self.dirty = true;
+        }
+    }
+
     fn poll_content_search(&mut self) {
         if !self.content_due.is_some_and(|t| Instant::now() >= t) {
             return;
@@ -3713,6 +3738,7 @@ impl FilesApp {
                 view_mode: tab.panes[0].view_mode,
                 network_proto: proto0,
                 banner: banners[0].as_ref(),
+                git: tab.panes[0].git.as_ref().and_then(|g| g.view()),
             },
             PaneView {
                 dir: &tab.panes[1].dir,
@@ -3727,6 +3753,7 @@ impl FilesApp {
                 view_mode: tab.panes[1].view_mode,
                 network_proto: proto1,
                 banner: banners[1].as_ref(),
+                git: tab.panes[1].git.as_ref().and_then(|g| g.view()),
             },
         ];
 
@@ -5622,16 +5649,25 @@ fn main() {
         }
 
         app.poll_content_search();
-        app.dir_watch.set_dirs(
-            app.tabs
-                .iter()
-                .flat_map(|t| t.panes.iter().map(|p| p.dir.as_path())),
-        );
+        app.poll_git();
+        app.dir_watch.set_dirs(app.tabs.iter().flat_map(|t| {
+            t.panes.iter().flat_map(|p| {
+                let git_dir = p.git.as_ref().and_then(|g| g.git_dir.as_deref());
+                std::iter::once(p.dir.as_path()).chain(git_dir)
+            })
+        }));
         for dir in app.dir_watch.take_changed() {
             let show = app.show_hidden;
             for tab in &mut app.tabs {
-                for pane in tab.panes.iter_mut().filter(|p| p.dir == dir) {
-                    pane.reload_keep_selection(show);
+                for pane in tab.panes.iter_mut() {
+                    if pane.dir == dir {
+                        pane.reload_keep_selection(show);
+                    } else if pane.git.as_ref().and_then(|g| g.git_dir.as_deref())
+                        == Some(dir.as_path())
+                    {
+                        // Index or HEAD changed (git add / commit / checkout).
+                        pane.git = git::GitJob::start(&pane.dir, pane.git.as_ref());
+                    }
                 }
             }
             if app.tab().active().dir == dir {
