@@ -411,6 +411,54 @@ impl KeyboardHandler for SettingsApp {
             return;
         }
 
+        // 2b'. Users page form fields
+        if let Some(field) = self.users_state.focused {
+            match sym {
+                Keysym::Escape => {
+                    self.handle_click(SettingsHit::UsersCancel, 0.0);
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.handle_click(SettingsHit::UsersSubmit, 0.0);
+                    if self.users_state.error.is_some() {
+                        // Invalid input: stay in the field to fix it.
+                        self.users_state.focused = Some(field);
+                    }
+                }
+                Keysym::Tab | Keysym::ISO_Left_Tab => {
+                    let fields = self.users_state.fields();
+                    if let Some(i) = fields.iter().position(|&f| f == field) {
+                        let back = self.modifiers.shift || sym == Keysym::ISO_Left_Tab;
+                        let n = fields.len();
+                        let next = if back { (i + n - 1) % n } else { (i + 1) % n };
+                        self.users_state.focused = Some(fields[next]);
+                    }
+                    self.mark_dirty();
+                }
+                Keysym::BackSpace => {
+                    self.users_state.field_mut(field).pop();
+                    self.users_state.after_edit(field);
+                    self.mark_dirty();
+                }
+                _ => {
+                    if let Some(ref utf8) = event.utf8 {
+                        let target = self.users_state.field_mut(field);
+                        let mut changed = false;
+                        for ch in utf8.chars() {
+                            if !ch.is_control() && target.chars().count() < 128 {
+                                target.push(ch);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.users_state.after_edit(field);
+                            self.mark_dirty();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         // 2c. Inline Date/Time text input (Manual time / Timezone filter)
         if let Some(field) = self.time_state.focused_field {
             match sym {

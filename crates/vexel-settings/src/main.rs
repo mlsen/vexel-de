@@ -7,7 +7,9 @@ mod pages_net;
 mod pages_power;
 mod pages_time;
 mod pages_tools;
+mod pages_users;
 mod ui;
+mod users;
 mod wayland_handlers;
 
 use std::io::{BufRead, BufReader, Write};
@@ -69,6 +71,7 @@ use crate::pages_net::{NetPageState, NetTextField};
 use crate::pages_power::PowerPageState;
 use crate::pages_time::{TimePageState, TimeTextField};
 use crate::pages_tools::ToolsPageState;
+use crate::pages_users::{UserForm, UsersPageState};
 use crate::ui::{
     filtered_nav_pages, NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState,
     SIDEBAR_W,
@@ -151,6 +154,9 @@ struct SettingsApp {
     time_worker: TimeWorker,
     tools_state: ToolsPageState,
     tools_worker: ToolsWorker,
+    users_state: UsersPageState,
+    /// Result of the AccountsService call running on a worker thread: status text or error.
+    users_rx: Option<Receiver<Result<String, String>>>,
     managed_nix: vexel_protocol::VexelManagedConfig,
     /// State of `vexel-managed.nix` when it was last read; Apply merges only the user's
     /// changes relative to this onto the live file.
@@ -239,6 +245,37 @@ impl SettingsApp {
             }
         }
         self.dirty = true;
+    }
+
+    /// Runs an AccountsService change off the UI thread; polkit may ask for a password.
+    fn start_user_op(&mut self, op: users::UserOp) {
+        if self.users_state.busy {
+            return;
+        }
+        let done = match &op {
+            users::UserOp::Create { name, .. } => {
+                vexel_i18n::tf("settings.users.done_create", &[("name", name)])
+            }
+            users::UserOp::SetPassword { .. } => vexel_i18n::t("settings.users.done_password"),
+            users::UserOp::SetRealName { .. } => vexel_i18n::t("settings.users.done_rename"),
+            users::UserOp::SetAdmin { name, admin: true } => {
+                vexel_i18n::tf("settings.users.done_admin", &[("name", name)])
+            }
+            users::UserOp::SetAdmin { name, admin: false } => {
+                vexel_i18n::tf("settings.users.done_standard", &[("name", name)])
+            }
+            users::UserOp::Delete { .. } => vexel_i18n::t("settings.users.done_delete"),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.users_state.busy = true;
+        self.users_state.error = None;
+        self.users_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("vexel-users-op".into())
+            .spawn(move || {
+                let _ = tx.send(users::run_op(&op).map(|()| done));
+            });
+        self.mark_dirty();
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -331,6 +368,10 @@ impl SettingsApp {
         self.net_state.focused_field = None;
         self.time_state.focused_field = None;
         self.tools_state.autostart_focused = false;
+        self.users_state.focused = None;
+        if p == SettingsPage::Users {
+            self.users_state.users = users::list_users();
+        }
         if p == SettingsPage::Fonts {
             self.ensure_fonts_loaded();
         } else if p == SettingsPage::Displays {
@@ -454,6 +495,9 @@ impl SettingsApp {
         }
         if !matches!(hit, SettingsHit::AutostartFocusInput) {
             self.tools_state.autostart_focused = false;
+        }
+        if !matches!(hit, SettingsHit::UsersFocus(_)) {
+            self.users_state.focused = None;
         }
         self.search_input.focused = false;
         if !matches!(
@@ -1204,6 +1248,41 @@ impl SettingsApp {
                     self.mark_dirty();
                 }
             }
+            SettingsHit::UsersOpen(form) => {
+                if !self.users_state.busy {
+                    self.users_state.users = users::list_users();
+                    self.users_state.open(form);
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::UsersFocus(field) => {
+                self.users_state.focused = Some(field);
+                self.mark_dirty();
+            }
+            SettingsHit::UsersToggleNewAdmin => {
+                self.users_state.new_admin = !self.users_state.new_admin;
+                self.mark_dirty();
+            }
+            SettingsHit::UsersToggleRemoveFiles => {
+                self.users_state.remove_files = !self.users_state.remove_files;
+                self.mark_dirty();
+            }
+            SettingsHit::UsersCancel => {
+                if !self.users_state.busy {
+                    self.users_state.close();
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::UsersSubmit => match self.users_state.build_op() {
+                Ok(op) => self.start_user_op(op),
+                Err(err) => {
+                    self.users_state.error = Some(err);
+                    self.mark_dirty();
+                }
+            },
+            SettingsHit::UsersSetAdmin(name, admin) => {
+                self.start_user_op(users::UserOp::SetAdmin { name, admin });
+            }
             SettingsHit::AutostartFocusInput => {
                 self.tools_state.autostart_focused = true;
                 self.mark_dirty();
@@ -1770,6 +1849,7 @@ impl SettingsApp {
             power: &self.power_state,
             time: &self.time_state,
             tools: &self.tools_state,
+            users: &self.users_state,
             managed_nix: &self.managed_nix,
             managed_nix_available: self.managed_nix_available,
             managed_nix_dirty: self.managed_nix_dirty,
@@ -1958,6 +2038,8 @@ fn main() {
         time_state: TimePageState::default(),
         time_worker: TimeWorker::spawn(),
         tools_state: ToolsPageState::default(),
+        users_state: UsersPageState::default(),
+        users_rx: None,
         tools_worker: ToolsWorker::spawn(),
         managed_nix: managed_nix_initial.clone(),
         managed_nix_base: managed_nix_initial,
@@ -2022,6 +2104,8 @@ fn main() {
     app.bt_worker.refresh();
     app.tools_state.printers_loading = true;
     app.tools_worker.refresh_printers(false);
+    // Two small files: cheap enough to read up front.
+    app.users_state.users = users::list_users();
 
     if app.page == SettingsPage::Audio {
         app.audio_state.loading = true;
@@ -2057,6 +2141,7 @@ fn main() {
                 && app.net_state.focused_field.is_none()
                 && app.time_state.focused_field.is_none()
                 && !app.tools_state.autostart_focused
+                && app.users_state.focused.is_none()
             {
                 let delta = if sym == Keysym::Down { 1 } else { -1 };
                 app.step_sidebar_page(delta, false);
@@ -2259,6 +2344,25 @@ fn main() {
                     app.tools_state.disks_loading = false;
                     app.set_status(err);
                 }
+            }
+        }
+        if let Some(ref rx) = app.users_rx {
+            if let Ok(res) = rx.try_recv() {
+                app.users_rx = None;
+                app.users_state.busy = false;
+                app.users_state.users = users::list_users();
+                match res {
+                    Ok(msg) => {
+                        app.users_state.close();
+                        app.set_status(msg);
+                    }
+                    // Keep the form (and what was typed) so the user can retry.
+                    Err(err) if app.users_state.form != UserForm::None => {
+                        app.users_state.error = Some(err);
+                    }
+                    Err(err) => app.set_status(err),
+                }
+                app.mark_dirty();
             }
         }
         if let Some(ref rx) = app.managed_nix_rx {

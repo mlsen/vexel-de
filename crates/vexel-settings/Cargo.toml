@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 libc = "0.2"
+serde.workspace = true
 serde_json.workspace = true
+sha-crypt = { version = "0.6.0", features = ["getrandom"] }
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
 toml.workspace = true
 tracing.workspace = true
@@ -15,3 +17,4 @@ vexel-i18n.workspace = true
 vexel-protocol.workspace = true
 vexel-ui.workspace = true
 wayland-client = "0.31"
+zbus = "5"

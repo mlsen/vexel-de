@@ -1419,6 +1419,28 @@ pub fn draw_sidebar_icon(
             canvas.fill_rect(x + 2.0, y + sz * 0.56, sz - 4.0, t, col);
             canvas.fill_rect(x + sz * 0.68, y + sz * 0.66, t * 1.4, t * 1.2, col);
         }
+        SettingsPage::Users => {
+            // Head + shoulders
+            let hd = sz * 0.36;
+            canvas.stroke_rounded_rect(
+                x + (sz - hd) * 0.5,
+                y + sz * 0.10,
+                hd,
+                hd,
+                hd * 0.5,
+                t,
+                col,
+            );
+            canvas.stroke_rounded_rect(
+                x + sz * 0.14,
+                y + sz * 0.56,
+                sz * 0.72,
+                sz * 0.40,
+                sz * 0.20,
+                t,
+                col,
+            );
+        }
         SettingsPage::System => {
             // Minimalist sliders/gear mark (3 horizontal lines with ticks)
             for (i, pos) in [0.30f32, 0.65, 0.42].iter().enumerate() {

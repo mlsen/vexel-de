@@ -19,6 +19,7 @@ use crate::pages_net::{NetPageState, NetTextField};
 use crate::pages_power::PowerPageState;
 use crate::pages_time::{TimePageState, TimeTextField};
 use crate::pages_tools::ToolsPageState;
+use crate::pages_users::{UserField, UserForm, UsersPageState};
 
 pub const SIDEBAR_W: f32 = 204.0;
 pub const FOOTER_H: f32 = 44.0;
@@ -39,6 +40,7 @@ pub enum SettingsPage {
     Apps,
     Printers,
     Disks,
+    Users,
     System,
     Welcome,
 }
@@ -59,6 +61,7 @@ impl SettingsPage {
             "apps" | "autostart" | "defaults" | "mime" => Self::Apps,
             "printers" | "printer" | "print" | "cups" => Self::Printers,
             "disks" | "disk" | "storage" | "drives" => Self::Disks,
+            "users" | "user" | "accounts" | "account" | "benutzer" => Self::Users,
             "system" | "about" | "language" | "locale" | "region" => Self::System,
             "welcome" | "guide" | "tour" | "quickstart" => Self::Welcome,
             _ => Self::Appearance,
@@ -241,6 +244,15 @@ pub enum SettingsHit {
     DisksRefresh,
     DiskToggleMount(String, bool),
     DiskEject(String),
+    // Users
+    UsersOpen(UserForm),
+    UsersFocus(UserField),
+    /// Login name, new admin state.
+    UsersSetAdmin(String, bool),
+    UsersToggleNewAdmin,
+    UsersToggleRemoveFiles,
+    UsersSubmit,
+    UsersCancel,
     // System & Language
     SetLocale(String),
     SetIdleLock(u64), // 0 = off, else seconds
@@ -310,6 +322,7 @@ pub struct UiState<'a> {
     pub power: &'a PowerPageState,
     pub time: &'a TimePageState,
     pub tools: &'a ToolsPageState,
+    pub users: &'a UsersPageState,
     pub managed_nix: &'a vexel_protocol::VexelManagedConfig,
     pub managed_nix_available: bool,
     pub managed_nix_dirty: bool,
@@ -871,6 +884,26 @@ impl SettingsRenderer {
                 c_ok,
                 c_warn,
             ),
+            SettingsPage::Users => self.render_users(
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+            ),
             SettingsPage::System => self.render_system(
                 canvas,
                 text,
@@ -1420,7 +1453,7 @@ pub(crate) fn describe_window_rule(rule: &WindowRule) -> String {
 pub(crate) fn filtered_nav_entries(
     search_query: &str,
 ) -> Vec<(SettingsPage, &'static str, String, &'static str)> {
-    let nav_items: [(SettingsPage, &str, String, &str); 16] = [
+    let nav_items: [(SettingsPage, &str, String, &str); 17] = [
         (
             SettingsPage::Appearance,
             "TH",
@@ -1506,6 +1539,12 @@ pub(crate) fn filtered_nav_entries(
             "disks storage laufwerke datenträger usb mount eject",
         ),
         (
+            SettingsPage::Users,
+            "US",
+            vexel_i18n::t("settings.nav_users"),
+            "users accounts benutzer konten password passwort admin login",
+        ),
+        (
             SettingsPage::System,
             "SY",
             vexel_i18n::t("settings.nav_system"),
@@ -1554,6 +1593,16 @@ mod tests {
         let power = PowerPageState::default();
         let time = TimePageState::default();
         let tools = ToolsPageState::default();
+        let mut users = UsersPageState {
+            users: crate::users::parse_users(
+                "ml:x:1000:100:Marius:/home/ml:/bin/sh\nanna:x:1001:100::/home/anna:/bin/sh\n",
+                "wheel:x:1:ml\n",
+                "ml",
+                "ml",
+            ),
+            ..Default::default()
+        };
+        users.open(UserForm::NewUser);
         let managed_nix = vexel_protocol::VexelManagedConfig::default();
         let ui_fonts = vec!["Inter".to_string(), "Noto Sans".to_string()];
         let mono_fonts = vec!["JetBrains Mono".to_string(), "Fira Code".to_string()];
@@ -1581,6 +1630,7 @@ mod tests {
             SettingsPage::Apps,
             SettingsPage::Printers,
             SettingsPage::Disks,
+            SettingsPage::Users,
             SettingsPage::System,
             SettingsPage::Welcome,
         ];
@@ -1604,6 +1654,7 @@ mod tests {
                 power: &power,
                 time: &time,
                 tools: &tools,
+                users: &users,
                 managed_nix: &managed_nix,
                 managed_nix_available: true,
                 managed_nix_dirty: false,

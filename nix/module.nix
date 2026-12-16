@@ -311,6 +311,8 @@ in
 
     services.gvfs.enable = lib.mkIf cfg.enableNetworkShares true;
     services.udisks2.enable = lib.mkDefault true;
+    # Users page in VEXEL Settings creates/changes accounts through AccountsService.
+    services.accounts-daemon.enable = lib.mkDefault true;
 
     # Ensure standard XDG user directories (~/Downloads, ~/Documents, ~/Pictures, ...) exist on first login
     systemd.user.services.vexel-xdg-user-dirs = {
