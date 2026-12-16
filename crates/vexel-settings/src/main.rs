@@ -127,6 +127,8 @@ struct SettingsApp {
     config_path: PathBuf,
     config_load_error: Option<String>,
     unsaved: bool,
+    /// The config as last loaded or saved, to tell whether changes were undone.
+    saved_kdl: String,
     page: SettingsPage,
 
     outputs: Vec<OutputInfo>,
@@ -274,6 +276,7 @@ impl SettingsApp {
         match self.config.save_to_file(&self.config_path) {
             Ok(()) => {
                 self.unsaved = false;
+                self.saved_kdl = self.config.to_kdl_string();
                 match ipc_reload() {
                     Ok(()) => {
                         self.refresh_wm_state();
@@ -414,7 +417,15 @@ impl SettingsApp {
         }
     }
 
+    /// Clears `unsaved` once the edits are undone (switching the theme and back).
+    fn sync_unsaved(&mut self) {
+        if self.unsaved && self.config.to_kdl_string() == self.saved_kdl {
+            self.unsaved = false;
+        }
+    }
+
     fn request_exit(&mut self) {
+        self.sync_unsaved();
         if self.unsaved {
             self.confirm_discard = true;
             self.renderer.hovered_confirm = None;
@@ -1628,6 +1639,7 @@ impl SettingsApp {
         if !self.configured || self.width < 16 || self.height < 16 {
             return;
         }
+        self.sync_unsaved();
 
         let buf_scale = self.buf_scale.clamp(1, 3);
         let phys_w = self.width * buf_scale;
@@ -1839,6 +1851,7 @@ fn main() {
 
         theme,
         themes: bundled_theme_choices(),
+        saved_kdl: config.to_kdl_string(),
         config,
         config_path,
         config_load_error,
