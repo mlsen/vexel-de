@@ -137,15 +137,30 @@ pub struct NixSystemInfo {
 pub enum WorkerCmd {
     RefreshInstalled,
     RefreshSystemInfo,
-    CheckUpdates { force: bool, notify: bool },
+    CheckUpdates {
+        force: bool,
+        notify: bool,
+    },
     Search(String),
     Install(String),
-    Remove { element_key: String, attr: String },
+    Remove {
+        element_key: String,
+        attr: String,
+    },
     RunOnce(String),
     UpgradeAll,
     GarbageCollect,
-    SystemUpdate { boot_only: bool },
+    SystemUpdate {
+        boot_only: bool,
+    },
     SystemRollback,
+    CheckFirmware,
+    RefreshFirmware,
+    InstallFirmware {
+        device_id: String,
+        name: String,
+        needs_reboot: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +168,7 @@ pub enum WorkerEvent {
     InstalledLoaded(Vec<InstalledProfilePkg>),
     SystemInfoLoaded(NixSystemInfo),
     UpdatesChecked(crate::updates::UpdateCheckReport),
+    FirmwareChecked(crate::firmware::FirmwareStatus),
     SearchResults {
         results: Vec<PackageEntry>,
         used_fallback: bool,
@@ -207,6 +223,12 @@ impl StoreWorker {
                 );
                 let sys = query_nix_system_info(installed.len());
                 send_evt(&evt_tx, &wake_tx, WorkerEvent::SystemInfoLoaded(sys));
+                // Local metadata only: cheap, and fwupd is D-Bus activated on demand.
+                send_evt(
+                    &evt_tx,
+                    &wake_tx,
+                    WorkerEvent::FirmwareChecked(crate::firmware::check_firmware_updates()),
+                );
 
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
@@ -255,6 +277,13 @@ impl StoreWorker {
                                 (true, vexel_i18n::t("store.updates.up_to_date"))
                             };
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::UpdatesChecked(rep));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::FirmwareChecked(
+                                    crate::firmware::check_firmware_updates(),
+                                ),
+                            );
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskFinished { ok, message });
                         }
                         WorkerCmd::Search(query) => {
@@ -609,6 +638,84 @@ impl StoreWorker {
                                 WorkerEvent::SystemInfoLoaded(query_nix_system_info(list.len())),
                             );
                         }
+                        WorkerCmd::CheckFirmware => {
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::FirmwareChecked(
+                                    crate::firmware::check_firmware_updates(),
+                                ),
+                            );
+                        }
+                        WorkerCmd::RefreshFirmware => {
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::TaskStarted(vexel_i18n::t("store.fw.refreshing")),
+                            );
+                            let res = crate::firmware::refresh_metadata(&evt_tx);
+                            let status = crate::firmware::check_firmware_updates();
+                            let count = status.updates().len();
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::FirmwareChecked(status));
+                            let (ok, message) = match res {
+                                Ok(()) => (
+                                    true,
+                                    if count == 0 {
+                                        vexel_i18n::t("store.fw.none")
+                                    } else {
+                                        vexel_i18n::tf(
+                                            "store.fw.found",
+                                            &[("count", &count.to_string())],
+                                        )
+                                    },
+                                ),
+                                Err(err) => (
+                                    false,
+                                    vexel_i18n::tf("store.status.action_err", &[("error", &err)]),
+                                ),
+                            };
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskFinished { ok, message });
+                        }
+                        WorkerCmd::InstallFirmware {
+                            device_id,
+                            name,
+                            needs_reboot,
+                        } => {
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::TaskStarted(vexel_i18n::tf(
+                                    "store.fw.installing",
+                                    &[("device", &name)],
+                                )),
+                            );
+                            let res = crate::firmware::install_update(&device_id, &evt_tx);
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::FirmwareChecked(
+                                    crate::firmware::check_firmware_updates(),
+                                ),
+                            );
+                            let (ok, message) = match res {
+                                Ok(()) if needs_reboot => (
+                                    true,
+                                    vexel_i18n::tf(
+                                        "store.fw.install_ok_reboot",
+                                        &[("device", &name)],
+                                    ),
+                                ),
+                                Ok(()) => (
+                                    true,
+                                    vexel_i18n::tf("store.fw.install_ok", &[("device", &name)]),
+                                ),
+                                Err(err) => (
+                                    false,
+                                    vexel_i18n::tf("store.status.action_err", &[("error", &err)]),
+                                ),
+                            };
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskFinished { ok, message });
+                        }
                     }
                 }
             });
@@ -754,7 +861,10 @@ fn is_repair_privilege_err(err: &str) -> bool {
         || low.contains("operation not permitted")
 }
 
-fn run_cmd_streaming_both(mut cmd: Command, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
+pub(crate) fn run_cmd_streaming_both(
+    mut cmd: Command,
+    evt_tx: &Sender<WorkerEvent>,
+) -> Result<(), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

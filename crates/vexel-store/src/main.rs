@@ -1,4 +1,5 @@
 mod backend;
+mod firmware;
 mod ui;
 mod updates;
 
@@ -62,6 +63,7 @@ enum PendingConfirm {
         boot_only: bool,
     },
     SystemRollback,
+    InstallFirmware(firmware::FirmwareUpdate),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -102,6 +104,7 @@ struct StoreApp {
     sys_bins: HashSet<String>,
     sys_info: NixSystemInfo,
     update_report: Option<updates::UpdateCheckReport>,
+    firmware: firmware::FirmwareStatus,
     last_search_fallback: bool,
 
     visible_packages: Vec<PackageEntry>,
@@ -324,6 +327,13 @@ impl StoreApp {
             PendingConfirm::SystemRollback => {
                 self.worker.send(WorkerCmd::SystemRollback);
             }
+            PendingConfirm::InstallFirmware(upd) => {
+                self.worker.send(WorkerCmd::InstallFirmware {
+                    device_id: upd.device_id,
+                    name: upd.name,
+                    needs_reboot: upd.needs_reboot,
+                });
+            }
         }
         self.dirty = true;
     }
@@ -349,6 +359,7 @@ impl StoreApp {
                 self.scroll_row = 0;
                 if tab == StoreTab::System {
                     self.worker.send(WorkerCmd::RefreshSystemInfo);
+                    self.worker.send(WorkerCmd::CheckFirmware);
                 }
                 self.rebuild_visible_packages();
             }
@@ -515,6 +526,26 @@ impl StoreApp {
                 self.hovered = None;
                 self.dirty = true;
             }
+            StoreHit::FirmwareRefresh => {
+                if self.busy_label.is_some() {
+                    return;
+                }
+                self.clear_status();
+                self.clear_logs();
+                self.busy_label = Some(vexel_i18n::t("store.fw.refreshing"));
+                self.dirty = true;
+                self.worker.send(WorkerCmd::RefreshFirmware);
+            }
+            StoreHit::FirmwareInstall(idx) => {
+                if self.busy_label.is_some() {
+                    return;
+                }
+                if let Some(upd) = self.firmware.updates().get(idx) {
+                    self.pending_confirm = Some(PendingConfirm::InstallFirmware(upd.clone()));
+                    self.hovered = None;
+                    self.dirty = true;
+                }
+            }
             StoreHit::DismissStatus => {
                 self.clear_status();
             }
@@ -540,6 +571,11 @@ impl StoreApp {
                 }
                 WorkerEvent::UpdatesChecked(rep) => {
                     self.update_report = Some(rep);
+                    self.dirty = true;
+                }
+                WorkerEvent::FirmwareChecked(status) => {
+                    self.firmware = status;
+                    self.hovered = None;
                     self.dirty = true;
                 }
                 WorkerEvent::SearchResults {
@@ -803,6 +839,24 @@ impl StoreApp {
                     vexel_i18n::t("ux.btn_cancel"),
                     true,
                 ),
+                PendingConfirm::InstallFirmware(upd) => (
+                    vexel_i18n::t("store.fw.confirm_title"),
+                    vexel_i18n::tf(
+                        if upd.needs_reboot {
+                            "store.fw.confirm_msg_reboot"
+                        } else {
+                            "store.fw.confirm_msg"
+                        },
+                        &[
+                            ("device", &upd.name),
+                            ("from", &upd.current_version),
+                            ("to", &upd.new_version),
+                        ],
+                    ),
+                    vexel_i18n::t("store.fw.btn_install"),
+                    vexel_i18n::t("ux.btn_cancel"),
+                    false,
+                ),
             });
         let modal = modal_strings
             .as_ref()
@@ -829,6 +883,7 @@ impl StoreApp {
             hovered: self.hovered.as_ref(),
             sys_info: &self.sys_info,
             update_report: self.update_report.as_ref(),
+            firmware: &self.firmware,
             busy_label: self.busy_label.as_deref(),
             busy_elapsed_secs,
             logs: &self.logs,
@@ -1449,6 +1504,7 @@ fn main() {
         sys_bins,
         sys_info: NixSystemInfo::default(),
         update_report: updates::load_cached_report(),
+        firmware: firmware::FirmwareStatus::Unknown,
         last_search_fallback: false,
 
         visible_packages: Vec::new(),

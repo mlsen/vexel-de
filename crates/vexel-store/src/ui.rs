@@ -5,6 +5,7 @@ use vexel_ui::{
 };
 
 use crate::backend::{Category, NixOsConfigMode, NixSystemInfo, PackageEntry};
+use crate::firmware::FirmwareStatus;
 use crate::updates::UpdateCheckReport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +70,9 @@ pub enum StoreHit {
     CheckUpdates,
     UpgradeAll,
     GarbageCollect,
+    FirmwareRefresh,
+    /// Index into the firmware update list.
+    FirmwareInstall(usize),
     DismissStatus,
     ModalConfirm,
     ModalCancel,
@@ -92,6 +96,7 @@ pub struct RenderView<'a> {
     pub hovered: Option<&'a StoreHit>,
     pub sys_info: &'a NixSystemInfo,
     pub update_report: Option<&'a UpdateCheckReport>,
+    pub firmware: &'a FirmwareStatus,
     pub busy_label: Option<&'a str>,
     pub busy_elapsed_secs: f32,
     pub logs: &'a [String],
@@ -1515,6 +1520,276 @@ impl StoreRenderer {
         }
     }
 
+    /// Firmware panel of the System tab; returns its height.
+    #[allow(clippy::too_many_arguments)]
+    fn render_firmware_panel(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        view: &RenderView<'_>,
+        x: i32,
+        y: i32,
+        w: i32,
+        max_h: i32,
+        s: f32,
+        rad: f32,
+        colors: [Color; 11],
+        ui_font: &str,
+        sub_sz: f32,
+        tiny_sz: f32,
+    ) -> i32 {
+        const MAX_ROWS: usize = 3;
+        let [surface, bg_inner, border, accent, accent_txt, ok_col, err_col, hover_bg, text_pri, text_sec, text_mut] =
+            colors;
+        let px = |v: f32| (v * s).round() as i32;
+        let busy = view.busy_label.is_some();
+        let updates = view.firmware.updates();
+        let panel_pad = px(10.0);
+        let hdr_h = px(26.0);
+        let row_h = px(44.0);
+        let more_line_h = px(20.0);
+        // At least one row, more as the window's height allows; the header already says how
+        // many there are, so the "+N more" line only shows when there's room for it.
+        let avail = max_h - panel_pad * 2 - hdr_h;
+        let fit = (avail / row_h.max(1)).max(1) as usize;
+        let shown = updates.len().min(MAX_ROWS).min(fit);
+        let more = updates.len() - shown;
+        let more_h = if more > 0 && avail - shown as i32 * row_h >= more_line_h {
+            more_line_h
+        } else {
+            0
+        };
+        let panel_h = panel_pad * 2 + hdr_h + shown as i32 * row_h + more_h;
+        let has_updates = shown > 0;
+        canvas.fill_rounded_rect(
+            x as f32,
+            y as f32,
+            w as f32,
+            panel_h as f32,
+            rad,
+            if has_updates {
+                accent.with_alpha(20)
+            } else {
+                surface
+            },
+        );
+        canvas.stroke_rounded_rect(
+            x as f32,
+            y as f32,
+            w as f32,
+            panel_h as f32,
+            rad,
+            1.0,
+            if has_updates { accent } else { border },
+        );
+
+        let ix = x + panel_pad;
+        let iw = w - panel_pad * 2;
+        let hy = y + panel_pad;
+        let style = |size: f32, bold: bool, color: Color, align: TextAlign| TextStyle {
+            font_family: Some(ui_font),
+            monospace: false,
+            size,
+            bold,
+            color,
+            align,
+        };
+
+        // Header: title, status, refresh button
+        let title = vexel_i18n::t("store.fw.section");
+        let title_w = px(150.0).min(iw / 3);
+        text.draw_text(
+            canvas,
+            &title,
+            ix,
+            hy,
+            title_w,
+            hdr_h,
+            style(sub_sz, true, text_pri, TextAlign::Left),
+        );
+
+        let can_refresh = !busy && !matches!(view.firmware, FirmwareStatus::Unavailable);
+        let btn_w = px(170.0);
+        let btn_h = px(24.0);
+        let ref_rect = HitRect {
+            x: ix + iw - btn_w,
+            y: hy + (hdr_h - btn_h) / 2,
+            w: btn_w,
+            h: btn_h,
+        };
+        if !matches!(view.firmware, FirmwareStatus::Unavailable) {
+            let hov = can_refresh && view.hovered == Some(&StoreHit::FirmwareRefresh);
+            canvas.fill_rounded_rect(
+                ref_rect.x as f32,
+                ref_rect.y as f32,
+                ref_rect.w as f32,
+                ref_rect.h as f32,
+                rad,
+                if hov { hover_bg } else { bg_inner },
+            );
+            canvas.stroke_rounded_rect(
+                ref_rect.x as f32,
+                ref_rect.y as f32,
+                ref_rect.w as f32,
+                ref_rect.h as f32,
+                rad,
+                1.0,
+                if hov { accent } else { border },
+            );
+            text.draw_text(
+                canvas,
+                &vexel_i18n::t("store.fw.btn_refresh"),
+                ref_rect.x,
+                ref_rect.y,
+                ref_rect.w,
+                ref_rect.h,
+                style(
+                    tiny_sz,
+                    true,
+                    if can_refresh { text_pri } else { text_mut },
+                    TextAlign::Center,
+                ),
+            );
+            if can_refresh {
+                self.hit_zones.push((ref_rect, StoreHit::FirmwareRefresh));
+            }
+        }
+
+        let (status, status_col) = match view.firmware {
+            FirmwareStatus::Unknown => (vexel_i18n::t("store.fw.not_checked"), text_sec),
+            FirmwareStatus::Unavailable => (vexel_i18n::t("store.fw.unavailable"), text_mut),
+            FirmwareStatus::Error(e) => {
+                (vexel_i18n::tf("store.fw.error", &[("error", e)]), err_col)
+            }
+            FirmwareStatus::Ready(list) if list.is_empty() => {
+                (vexel_i18n::t("store.fw.none"), ok_col)
+            }
+            FirmwareStatus::Ready(list) => (
+                vexel_i18n::tf("store.fw.found", &[("count", &list.len().to_string())]),
+                accent,
+            ),
+        };
+        let status_x = ix + title_w + px(8.0);
+        let status_right = if matches!(view.firmware, FirmwareStatus::Unavailable) {
+            ix + iw
+        } else {
+            ref_rect.x - px(8.0)
+        };
+        text.draw_text_ellipsized(
+            canvas,
+            &status,
+            status_x,
+            hy,
+            (status_right - status_x).max(40),
+            hdr_h,
+            style(tiny_sz, has_updates, status_col, TextAlign::Left),
+        );
+
+        // One row per device: name, versions + summary, reboot hint, install button
+        let mut ry = hy + hdr_h;
+        for (idx, upd) in updates.iter().take(shown).enumerate() {
+            canvas.fill_rect_fast(ix, ry, iw, 1, border);
+            let inst_w = px(110.0);
+            let inst_h = px(26.0);
+            let inst_rect = HitRect {
+                x: ix + iw - inst_w,
+                y: ry + (row_h - inst_h) / 2,
+                w: inst_w,
+                h: inst_h,
+            };
+            let hit = StoreHit::FirmwareInstall(idx);
+            let hov = !busy && view.hovered == Some(&hit);
+            canvas.fill_rounded_rect(
+                inst_rect.x as f32,
+                inst_rect.y as f32,
+                inst_rect.w as f32,
+                inst_rect.h as f32,
+                rad,
+                if busy {
+                    bg_inner
+                } else if hov {
+                    accent.with_alpha(230)
+                } else {
+                    accent
+                },
+            );
+            text.draw_text(
+                canvas,
+                &vexel_i18n::t("store.fw.btn_install"),
+                inst_rect.x,
+                inst_rect.y,
+                inst_rect.w,
+                inst_rect.h,
+                style(
+                    tiny_sz,
+                    true,
+                    if busy { text_mut } else { accent_txt },
+                    TextAlign::Center,
+                ),
+            );
+            if !busy {
+                self.hit_zones.push((inst_rect, hit));
+            }
+
+            let mut text_right = inst_rect.x - px(10.0);
+            if upd.needs_reboot {
+                let badge_w = px(120.0);
+                text.draw_text_ellipsized(
+                    canvas,
+                    &vexel_i18n::t("store.fw.needs_reboot"),
+                    text_right - badge_w,
+                    ry,
+                    badge_w,
+                    row_h,
+                    style(tiny_sz, false, text_sec, TextAlign::Right),
+                );
+                text_right -= badge_w + px(8.0);
+            }
+            let text_w = (text_right - ix).max(60);
+            let name = if upd.vendor.is_empty() || upd.name.starts_with(&upd.vendor) {
+                upd.name.clone()
+            } else {
+                format!("{} {}", upd.vendor, upd.name)
+            };
+            text.draw_text_ellipsized(
+                canvas,
+                &name,
+                ix,
+                ry + px(4.0),
+                text_w,
+                px(20.0),
+                style(sub_sz * 0.94, true, text_pri, TextAlign::Left),
+            );
+            let mut detail = format!("{} → {}", upd.current_version, upd.new_version);
+            if !upd.summary.is_empty() {
+                detail.push_str(" · ");
+                detail.push_str(&upd.summary);
+            }
+            text.draw_text_ellipsized(
+                canvas,
+                &detail,
+                ix,
+                ry + px(22.0),
+                text_w,
+                px(18.0),
+                style(tiny_sz, false, text_sec, TextAlign::Left),
+            );
+            ry += row_h;
+        }
+        if more_h > 0 {
+            text.draw_text_ellipsized(
+                canvas,
+                &vexel_i18n::tf("store.fw.more", &[("count", &more.to_string())]),
+                ix,
+                ry,
+                iw,
+                more_h,
+                style(tiny_sz, false, text_mut, TextAlign::Left),
+            );
+        }
+        panel_h
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_system_tab(
         &mut self,
@@ -2157,6 +2432,30 @@ impl StoreRenderer {
             self.hit_zones.push((gc_rect, StoreHit::GarbageCollect));
         }
         y += btn_h + (12.0 * s).round() as i32;
+
+        // Firmware updates (fwupd)
+        // Leave the output log room for a few lines below the panel (the footer covers the
+        // bottom of this area).
+        let fw_max_h = y0 + h - pad - y - (190.0 * s).round() as i32;
+        y += self.render_firmware_panel(
+            canvas,
+            text,
+            view,
+            x0 + pad,
+            y,
+            inner_w,
+            fw_max_h,
+            s,
+            rad,
+            [
+                surface, bg_inner, border, accent, accent_txt, ok_col, err_col, hover_bg, text_pri,
+                text_sec, text_mut,
+            ],
+            ui_font,
+            sub_sz,
+            tiny_sz,
+        );
+        y += (12.0 * s).round() as i32;
 
         // Nix Output Log Panel (scrollable + copyable)
         let hdr_h = (22.0 * s).round() as i32;
