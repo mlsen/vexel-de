@@ -12,7 +12,9 @@ mod mime;
 mod network;
 mod preview;
 mod props;
+mod recent;
 mod rename;
+mod search;
 mod thumbs;
 mod trash;
 mod ui;
@@ -24,7 +26,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -262,6 +266,12 @@ impl PaneState {
 
     /// Re-reads the directory from disk (navigation, refresh, after file operations).
     fn reload(&mut self, show_hidden: bool) {
+        if recent::is_recent(&self.dir) {
+            self.scanned = recent::entries(true);
+            self.scanned_dir = Some(self.dir.clone());
+            self.apply_view(show_hidden);
+            return;
+        }
         match scan_directory(&self.dir) {
             Ok(mut all) => {
                 if trash::is_trash_files_dir(&self.dir) {
@@ -331,6 +341,11 @@ impl PaneState {
             self.sort_asc,
         );
         self.entries = list;
+        if recent::is_recent(&self.dir) {
+            // Most recently used first, whatever the column sort says.
+            self.entries
+                .sort_by_key(|e| std::cmp::Reverse(e.modified_secs));
+        }
         self.error = None;
         self.selected_set.clear();
         if let Some(name) = prev_name {
@@ -351,7 +366,7 @@ impl PaneState {
     }
 
     fn navigate(&mut self, target: PathBuf, show_hidden: bool) {
-        if !target.is_dir() {
+        if !target.is_dir() && !recent::is_recent(&target) {
             return;
         }
         if target != self.dir {
@@ -423,6 +438,9 @@ impl PaneState {
     }
 
     fn tab_title(&self) -> String {
+        if recent::is_recent(&self.dir) {
+            return vexel_i18n::t("files.place_recent");
+        }
         self.dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -547,6 +565,11 @@ struct FilesApp {
     panel_preview: Option<PanelCache>,
     search_gen: u64,
     search_in_flight: bool,
+    /// Recursive search looks into file contents instead of names (Tab toggles).
+    search_content: bool,
+    /// Content search runs after typing pauses.
+    content_due: Option<Instant>,
+    content_cancel: Option<Arc<AtomicBool>>,
     busy_since: Instant,
 
     input_mode: InputMode,
@@ -1336,10 +1359,16 @@ impl FilesApp {
             self.navigate_active(entry.path);
         } else {
             match open_with_default_app(&entry.path) {
-                Ok(app) => self.set_status(vexel_i18n::tf(
-                    "files.open_with.opened_name",
-                    &[("name", &entry.name), ("app", &app)],
-                )),
+                Ok(app) => {
+                    recent::add(&entry.path);
+                    if recent::is_recent(&self.tab().active().dir) {
+                        self.reload_active_tab();
+                    }
+                    self.set_status(vexel_i18n::tf(
+                        "files.open_with.opened_name",
+                        &[("name", &entry.name), ("app", &app)],
+                    ))
+                }
                 Err(e) => self.set_status(vexel_i18n::tf("files.status.error", &[("error", &e)])),
             }
         }
@@ -1396,6 +1425,10 @@ impl FilesApp {
 
     fn paste_clipboard(&mut self) {
         let dst_dir = self.tab().active().dir.clone();
+        if recent::is_recent(&dst_dir) {
+            self.set_status(vexel_i18n::t("files.recent.readonly"));
+            return;
+        }
         let Some(op) = self.clipboard.clone() else {
             if !self.paste_from_wayland(dst_dir) {
                 self.set_status(vexel_i18n::t("files.status.clipboard_empty"));
@@ -1840,6 +1873,26 @@ impl FilesApp {
                 true,
                 false,
             ));
+            // Search hits and recent files live elsewhere than the shown folder.
+            let in_results = entry.path.parent() != Some(self.tab().active().dir.as_path());
+            if in_results {
+                v.push(item(
+                    ContextAction::OpenLocation,
+                    &vexel_i18n::t("files.recent.open_location"),
+                    "",
+                    true,
+                    false,
+                ));
+            }
+            if recent::is_recent(&self.tab().active().dir) {
+                v.push(item(
+                    ContextAction::RemoveRecent,
+                    &vexel_i18n::t("files.recent.remove"),
+                    "",
+                    true,
+                    false,
+                ));
+            }
             v.push(item(
                 ContextAction::CopyPath,
                 &vexel_i18n::t("files.ctx.copy_path"),
@@ -1949,6 +2002,13 @@ impl FilesApp {
                     false,
                 ),
                 item(
+                    ContextAction::ContentSearch,
+                    &vexel_i18n::t("files.search.ctx_content"),
+                    "",
+                    !recent::is_recent(&self.tab().active().dir),
+                    false,
+                ),
+                item(
                     ContextAction::AddBookmark,
                     &vexel_i18n::t("files.bookmarks.add_current"),
                     "Ctrl+D",
@@ -2031,6 +2091,14 @@ impl FilesApp {
     /// Sidebar places plus UDisks2 volumes (which replace the plain mount entries).
     fn compose_places(&self) -> Vec<SidebarPlace> {
         let mut places = discover_sidebar_places();
+        places.insert(
+            1.min(places.len()),
+            SidebarPlace::new(
+                vexel_i18n::t("files.place_recent"),
+                "RC",
+                recent::recent_dir(),
+            ),
+        );
         for b in bookmarks::load() {
             places.push(SidebarPlace {
                 kind: PlaceKind::Bookmark {
@@ -2217,6 +2285,14 @@ impl FilesApp {
                 true,
                 true,
             ));
+        } else if recent::is_recent(&place.path) {
+            entries.push(ContextMenuEntry::Separator);
+            entries.push(item(
+                ContextAction::ClearRecent,
+                vexel_i18n::t("files.recent.clear"),
+                true,
+                true,
+            ));
         } else if matches!(place.kind, PlaceKind::Standard) && place.path.is_dir() {
             entries.push(item(
                 ContextAction::AddBookmark,
@@ -2295,6 +2371,16 @@ impl FilesApp {
 
     pub(crate) fn confirmed(&mut self, action: app_dialogs::ConfirmAction) {
         match action {
+            app_dialogs::ConfirmAction::ClearRecent => {
+                let paths: Vec<PathBuf> = recent::load().into_iter().map(|i| i.path).collect();
+                if let Err(e) = recent::remove(&paths) {
+                    self.set_status(vexel_i18n::tf(
+                        "files.status.error",
+                        &[("error", &e.to_string())],
+                    ));
+                }
+                self.reload_all_panes();
+            }
             app_dialogs::ConfirmAction::EmptyTrash => {
                 let (n, err) = trash::empty_all();
                 self.reload_all_panes();
@@ -2458,8 +2544,51 @@ impl FilesApp {
             ContextAction::ExtractArchive => self.extract_selected_archive(),
             ContextAction::CompressTarGz => self.compress_selected_tar_gz(),
             ContextAction::RecursiveSearch => {
+                self.search_content = false;
                 self.start_input_mode(InputMode::RecursiveSearch, "");
             }
+            ContextAction::ContentSearch => {
+                self.search_content = true;
+                self.start_input_mode(InputMode::RecursiveSearch, "");
+                self.set_status(vexel_i18n::t("files.search.content_on"));
+            }
+            ContextAction::OpenLocation => {
+                if let Some(p) = target {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                    if let Some(dir) = p.parent() {
+                        self.cancel_content_search();
+                        self.search_gen = self.search_gen.wrapping_add(1);
+                        self.input_mode = InputMode::None;
+                        self.input.clear();
+                        self.navigate_active(dir.to_path_buf());
+                        if let Some(name) = name {
+                            self.select_entry_by_name(&name);
+                        }
+                    }
+                }
+            }
+            ContextAction::RemoveRecent => {
+                let paths: Vec<PathBuf> = self
+                    .tab()
+                    .active()
+                    .selected_entries()
+                    .into_iter()
+                    .map(|e| e.path)
+                    .collect();
+                if let Err(e) = recent::remove(&paths) {
+                    self.set_status(vexel_i18n::tf(
+                        "files.status.error",
+                        &[("error", &e.to_string())],
+                    ));
+                }
+                self.reload_active_tab();
+            }
+            ContextAction::ClearRecent => self.confirm_dialog(
+                vexel_i18n::t("files.recent.clear"),
+                vexel_i18n::t("files.recent.clear_msg"),
+                vexel_i18n::t("files.recent.clear_ok"),
+                app_dialogs::ConfirmAction::ClearRecent,
+            ),
             ContextAction::Trash => self.trash_selected(),
             ContextAction::PermanentDelete => self.request_permanent_delete_selected(),
             ContextAction::NewFolder => {
@@ -2801,7 +2930,11 @@ impl FilesApp {
                         .get(self.tab().active().selected)
                         .cloned()
                     {
-                        let dst = self.tab().active().dir.join(&text);
+                        let dst = entry
+                            .path
+                            .parent()
+                            .map(|p| p.join(&text))
+                            .unwrap_or_else(|| self.tab().active().dir.join(&text));
                         match fs::rename(&entry.path, &dst) {
                             Ok(()) => {
                                 self.push_undo(UndoOp::Rename {
@@ -2831,15 +2964,78 @@ impl FilesApp {
         self.dirty = true;
     }
 
+    fn cancel_content_search(&mut self) {
+        if let Some(c) = self.content_cancel.take() {
+            c.store(true, AtomicOrdering::Relaxed);
+        }
+        self.content_due = None;
+    }
+
+    /// Starts the content search once typing has paused (called from the main loop).
+    fn poll_content_search(&mut self) {
+        if !self.content_due.is_some_and(|t| Instant::now() >= t) {
+            return;
+        }
+        self.content_due = None;
+        let q = self.input.text().trim().to_string();
+        if q.is_empty() || self.input_mode != InputMode::RecursiveSearch {
+            self.search_in_flight = false;
+            return;
+        }
+        let gen = self.search_gen;
+        let root = self.tab().active().dir.clone();
+        let show = self.show_hidden;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.content_cancel = Some(cancel.clone());
+        let tx = self.fileop_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("vexel-content-search".into())
+            .spawn(move || {
+                let hits = search::content_search(&root, &q, show, 300, &cancel)
+                    .into_iter()
+                    .filter_map(|h| {
+                        let rel = h
+                            .path
+                            .strip_prefix(&root)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| h.path.to_string_lossy().into_owned());
+                        let mut e = fs_ops::entry_for_path(&h.path, rel)?;
+                        e.note = Some(format!("{}: {}", h.line, h.text));
+                        Some(e)
+                    })
+                    .collect();
+                let _ = tx.send(FileOpEvent::SearchDone {
+                    gen,
+                    root,
+                    query: q,
+                    hits,
+                });
+            });
+    }
+
+    fn toggle_search_content(&mut self) {
+        self.search_content = !self.search_content;
+        self.set_status(if self.search_content {
+            vexel_i18n::t("files.search.content_on")
+        } else {
+            vexel_i18n::t("files.search.name_on")
+        });
+        self.run_recursive_search();
+    }
+
     fn run_recursive_search(&mut self) {
         let q = self.input.text().trim().to_string();
         let show = self.show_hidden;
         self.search_gen = self.search_gen.wrapping_add(1);
         let gen = self.search_gen;
+        self.cancel_content_search();
         if q.is_empty() {
             self.search_in_flight = false;
             let p = self.tab_mut().active_mut();
             p.refilter(show);
+        } else if self.search_content {
+            self.search_in_flight = true;
+            self.content_due = Some(Instant::now() + Duration::from_millis(400));
         } else {
             let root = self.tab().active().dir.clone();
             self.search_in_flight = true;
@@ -2990,6 +3186,11 @@ impl FilesApp {
     /// pane's own folder. For drags out of a pane (`src_pane`), dropping on empty space
     /// of the same pane does nothing.
     fn drop_target_dir(&self, x: f64, y: f64, src_pane: Option<usize>) -> Option<PathBuf> {
+        self.drop_target_inner(x, y, src_pane)
+            .filter(|p| !recent::is_recent(p))
+    }
+
+    fn drop_target_inner(&self, x: f64, y: f64, src_pane: Option<usize>) -> Option<PathBuf> {
         match self.renderer.hit_test(x, y) {
             Some(UiHit::Sidebar(p)) | Some(UiHit::Breadcrumb(p)) => Some(p),
             Some(UiHit::PaneRow(dp, dr)) => self
@@ -3158,6 +3359,7 @@ impl FilesApp {
         };
 
         self.update_preview_panel();
+        self.renderer.search_content = self.search_content;
         let job_status = self.job_status();
         let banners = [self.pane_banner(0), self.pane_banner(1)];
         let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
@@ -3743,6 +3945,7 @@ impl KeyboardHandler for FilesApp {
                         InputMode::Filter | InputMode::RecursiveSearch
                     ) {
                         let show = self.show_hidden;
+                        self.cancel_content_search();
                         self.search_gen = self.search_gen.wrapping_add(1);
                         self.search_in_flight = false;
                         self.tab_mut().active_mut().filter.clear();
@@ -3756,6 +3959,10 @@ impl KeyboardHandler for FilesApp {
                 Keysym::Return | Keysym::KP_Enter => {
                     self.key_repeater.clear();
                     self.submit_input_mode();
+                }
+                Keysym::Tab if self.input_mode == InputMode::RecursiveSearch => {
+                    self.toggle_search_content();
+                    self.dirty = true;
                 }
                 _ => {
                     if self.apply_input_mode_key(event.keysym, event.utf8.as_deref()) {
@@ -3836,6 +4043,7 @@ impl KeyboardHandler for FilesApp {
                 }
                 Keysym::f | Keysym::F => {
                     if shift {
+                        self.search_content = false;
                         self.start_input_mode(InputMode::RecursiveSearch, "");
                     } else {
                         let cur_f = self.tab().active().filter.clone();
@@ -4922,6 +5130,9 @@ fn main() {
         panel_preview: None,
         search_gen: 0,
         search_in_flight: false,
+        search_content: false,
+        content_due: None,
+        content_cancel: None,
         busy_since: Instant::now(),
         input_mode: InputMode::None,
         input: TextInput::new(),
@@ -5026,6 +5237,7 @@ fn main() {
             app.sync_theme_from_wm();
         }
 
+        app.poll_content_search();
         app.dir_watch.set_dirs(
             app.tabs
                 .iter()

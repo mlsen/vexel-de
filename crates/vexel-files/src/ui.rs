@@ -36,6 +36,10 @@ impl Rect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextAction {
     Open,
+    ContentSearch,
+    OpenLocation,
+    RemoveRecent,
+    ClearRecent,
     OpenWith,
     OpenInNewTab,
     OpenInEditor,
@@ -322,6 +326,8 @@ pub struct PreviewPanelData {
 }
 
 pub struct FilesRenderer {
+    /// Recursive search looks into contents (changes the input prompt).
+    pub search_content: bool,
     /// Set by the app before `render` when the preview panel is on.
     pub preview_panel: Option<PreviewPanelData>,
     pub hit_zones: Vec<(Rect, UiHit)>,
@@ -346,6 +352,7 @@ pub struct FilesRenderer {
 impl FilesRenderer {
     pub fn new() -> Self {
         Self {
+            search_content: false,
             preview_panel: None,
             hit_zones: Vec::new(),
             ctx_hit_zones: Vec::new(),
@@ -1022,7 +1029,14 @@ impl FilesRenderer {
             // Render clickable breadcrumb segments
             let mut segs: Vec<(String, PathBuf)> = Vec::new();
             let mut accum = PathBuf::new();
-            for comp in active_p.dir.components() {
+            let is_recent = crate::recent::is_recent(active_p.dir);
+            if is_recent {
+                segs.push((
+                    vexel_i18n::t("files.place_recent"),
+                    active_p.dir.to_path_buf(),
+                ));
+            }
+            for comp in active_p.dir.components().filter(|_| !is_recent) {
                 accum.push(comp.as_os_str());
                 let lbl = match comp {
                     std::path::Component::RootDir => "/".to_string(),
@@ -1130,6 +1144,9 @@ impl FilesRenderer {
             canvas.fill_rect_fast(0, body_y + bar_h - line_t, w, line_t, accent);
             let prompt = match input_mode {
                 InputMode::Filter => vexel_i18n::t("files.input_filter"),
+                InputMode::RecursiveSearch if self.search_content => {
+                    vexel_i18n::t("files.search.input_content")
+                }
                 InputMode::RecursiveSearch => vexel_i18n::t("files.input_search"),
                 InputMode::NewFolder => vexel_i18n::t("files.input_new_folder"),
                 InputMode::NewFile => vexel_i18n::t("files.input_new_file"),

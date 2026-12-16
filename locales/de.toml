@@ -800,6 +800,7 @@ place_pictures = "Bilder"
 place_code = "Code"
 place_root = "Dateisystem /"
 place_trash = "Papierkorb"
+place_recent = "Zuletzt verwendet"
 
 [files.kind]
 dir = "Ordner"
@@ -1025,6 +1026,20 @@ p_exists = "existiert schon"
 unchanged = "unverändert"
 ok = "Umbenennen"
 done = "{count} Einträge umbenannt"
+
+[files.recent]
+readonly = "In „Zuletzt verwendet“ kann nichts abgelegt werden"
+open_location = "Speicherort öffnen"
+remove = "Aus „Zuletzt verwendet“ entfernen"
+clear = "Verlauf leeren"
+clear_msg = "Die Liste der zuletzt verwendeten Dateien wird für alle Programme geleert. Die Dateien selbst bleiben erhalten."
+clear_ok = "Leeren"
+
+[files.search]
+input_content = "Inhalt:"
+content_on = "Suche im Dateiinhalt · Tab: nach Namen suchen"
+name_on = "Suche nach Namen · Tab: im Inhalt suchen"
+ctx_content = "In Dateiinhalten suchen …"
 
 [clip]
 title = "Zwischenablage"

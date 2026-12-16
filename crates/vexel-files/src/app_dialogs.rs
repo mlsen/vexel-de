@@ -160,6 +160,7 @@ impl OpenWithDlg {
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
     EmptyTrash,
+    ClearRecent,
 }
 
 #[derive(Debug, Clone)]

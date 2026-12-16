@@ -800,6 +800,7 @@ place_pictures = "Pictures"
 place_code = "Code"
 place_root = "Filesystem /"
 place_trash = "Trash"
+place_recent = "Recent"
 
 [files.kind]
 dir = "Folder"
@@ -1025,6 +1026,20 @@ p_exists = "already exists"
 unchanged = "unchanged"
 ok = "Rename"
 done = "Renamed {count} items"
+
+[files.recent]
+readonly = "Nothing can be put into Recent"
+open_location = "Open file location"
+remove = "Remove from Recent"
+clear = "Clear history"
+clear_msg = "The list of recently used files is cleared for all apps. The files themselves stay."
+clear_ok = "Clear"
+
+[files.search]
+input_content = "Content:"
+content_on = "Searching file contents · Tab: search names"
+name_on = "Searching names · Tab: search contents"
+ctx_content = "Search file contents …"
 
 [clip]
 title = "Clipboard"

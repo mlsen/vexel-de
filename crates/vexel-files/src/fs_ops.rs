@@ -329,6 +329,44 @@ pub fn scan_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
     Ok(entries)
 }
 
+/// A listing entry for one path (search results, recent files); `name` is what the
+/// list shows, e.g. a path relative to the search root.
+pub fn entry_for_path(path: &Path, name: String) -> Option<FileEntry> {
+    let lmeta = fs::symlink_metadata(path).ok()?;
+    let is_symlink = lmeta.file_type().is_symlink();
+    let meta = if is_symlink {
+        fs::metadata(path).unwrap_or(lmeta)
+    } else {
+        lmeta
+    };
+    let is_dir = meta.is_dir();
+    let is_exec = !is_dir && meta.permissions().mode() & 0o111 != 0;
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let base = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (kind, ext_badge) = classify_entry(&base, is_dir, is_exec);
+    Some(FileEntry {
+        name,
+        path: path.to_path_buf(),
+        is_dir,
+        is_hidden: base.starts_with('.'),
+        is_symlink,
+        size: if is_dir { 0 } else { meta.len() },
+        modified_secs,
+        modified_str: format_timestamp(modified_secs),
+        kind,
+        ext_badge,
+        note: None,
+    })
+}
+
 /// ASCII case-insensitive ordering without allocating lowercase copies
 /// (same result as comparing `to_ascii_lowercase()` strings).
 fn cmp_name_ci(a: &str, b: &str) -> std::cmp::Ordering {
