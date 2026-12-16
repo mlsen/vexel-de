@@ -4,6 +4,7 @@ mod app_dialogs;
 mod dialogs;
 mod dir_watch;
 mod dnd;
+mod drives;
 mod fileops;
 mod fs_ops;
 mod mime;
@@ -530,6 +531,11 @@ struct FilesApp {
     pending_drop_offer: Option<DragOffer>,
     last_pointer_serial: u32,
     last_key_serial: u32,
+    drives: Vec<drives::Volume>,
+    drive_tx: Sender<drives::DriveEvent>,
+    drive_rx: Receiver<drives::DriveEvent>,
+    /// Block object whose mount was started by a click (open it when mounted).
+    open_after_mount: Option<String>,
     search_gen: u64,
     search_in_flight: bool,
     busy_since: Instant,
@@ -893,7 +899,7 @@ impl FilesApp {
 
     fn refresh_mounts(&mut self) {
         let next_mounts = discover_network_mounts();
-        let next_places = discover_sidebar_places();
+        let next_places = self.compose_places();
         if next_mounts != self.net_mounts {
             self.net_mounts = next_mounts;
             self.dirty = true;
@@ -1827,6 +1833,119 @@ impl FilesApp {
         });
         self.refresh_free_space();
         self.dirty = true;
+    }
+
+    /// Sidebar places plus UDisks2 volumes (which replace the plain mount entries).
+    fn compose_places(&self) -> Vec<SidebarPlace> {
+        let mut places = discover_sidebar_places();
+        places.retain(|p| {
+            !self
+                .drives
+                .iter()
+                .any(|d| d.mount_point.as_ref() == Some(&p.path))
+        });
+        for (idx, d) in self.drives.iter().enumerate() {
+            let mounted = d.mount_point.is_some();
+            places.push(SidebarPlace {
+                kind: PlaceKind::Drive {
+                    idx,
+                    mounted,
+                    can_eject: d.can_eject,
+                },
+                detail: (!mounted).then(|| format_size(d.size)),
+                ..SidebarPlace::new(
+                    d.label.clone(),
+                    if d.can_eject { "USB" } else { "DR" },
+                    d.mount_point.clone().unwrap_or_default(),
+                )
+            });
+        }
+        places
+    }
+
+    fn mount_drive(&mut self, idx: usize) {
+        let Some(vol) = self.drives.get(idx).cloned() else {
+            return;
+        };
+        if let Some(mp) = vol.mount_point {
+            self.navigate_active(mp);
+            return;
+        }
+        self.open_after_mount = Some(vol.block.clone());
+        self.set_status(vexel_i18n::tf(
+            "files.drives.mounting",
+            &[("name", &vol.label)],
+        ));
+        drives::mount(vol, self.drive_tx.clone());
+    }
+
+    fn eject_drive(&mut self, idx: usize) {
+        let Some(vol) = self.drives.get(idx).cloned() else {
+            return;
+        };
+        // Leave the volume first so nothing of ours keeps it busy.
+        let mounts: Vec<PathBuf> = self
+            .drives
+            .iter()
+            .filter(|d| d.drive == vol.drive || d.block == vol.block)
+            .filter_map(|d| d.mount_point.clone())
+            .collect();
+        let home = home_dir();
+        let show = self.show_hidden;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                if mounts.iter().any(|m| pane.dir.starts_with(m)) {
+                    pane.navigate(home.clone(), show);
+                }
+            }
+        }
+        self.dirty = true;
+        self.set_status(vexel_i18n::tf(
+            "files.drives.ejecting",
+            &[("name", &vol.label)],
+        ));
+        let all = self.drives.clone();
+        drives::unmount(vol.clone(), vol.can_eject, all, self.drive_tx.clone());
+    }
+
+    fn drain_drive_events(&mut self) {
+        while let Ok(ev) = self.drive_rx.try_recv() {
+            match ev {
+                drives::DriveEvent::List(list) => {
+                    if let Some(block) = self.open_after_mount.clone() {
+                        if let Some(mp) = list
+                            .iter()
+                            .find(|v| v.block == block)
+                            .and_then(|v| v.mount_point.clone())
+                        {
+                            self.open_after_mount = None;
+                            self.navigate_active(mp);
+                        }
+                    }
+                    self.drives = list;
+                    self.places = self.compose_places();
+                    self.dirty = true;
+                }
+                drives::DriveEvent::Mounted { label, path } => {
+                    if self.open_after_mount.take().is_some() {
+                        self.navigate_active(path);
+                    }
+                    self.set_status(vexel_i18n::tf("files.drives.mounted", &[("name", &label)]));
+                }
+                drives::DriveEvent::Unmounted { label, ejected } => {
+                    let key = if ejected {
+                        "files.drives.ejected"
+                    } else {
+                        "files.drives.unmounted"
+                    };
+                    self.set_status(vexel_i18n::tf(key, &[("name", &label)]));
+                }
+                drives::DriveEvent::Failed(e) => {
+                    self.open_after_mount = None;
+                    self.set_status(vexel_i18n::tf("files.status.error", &[("error", &e)]));
+                }
+            }
+        }
     }
 
     fn in_trash(&self) -> bool {
@@ -4031,6 +4150,8 @@ impl PointerHandler for FilesApp {
                         }
                         Some(UiHit::CancelJobs) => self.cancel_jobs(),
                         Some(UiHit::Banner(p_idx, id)) => self.banner_action(p_idx, id),
+                        Some(UiHit::MountDrive(idx)) => self.mount_drive(idx),
+                        Some(UiHit::EjectDrive(idx)) => self.eject_drive(idx),
                         Some(UiHit::SortBy(p_idx, col)) => {
                             let tab = self.tab_mut();
                             tab.active_pane = p_idx;
@@ -4383,6 +4504,8 @@ fn main() {
     let (fileop_tx, fileop_rx) = mpsc::channel::<FileOpEvent>();
     let (job_tx, job_rx) = mpsc::channel::<fileops::JobEvent>();
     let (dnd_tx, dnd_rx) = mpsc::channel::<dnd::DndEvent>();
+    let (drive_tx, drive_rx) = mpsc::channel::<drives::DriveEvent>();
+    drives::spawn_watcher(drive_tx.clone());
 
     let init_w: u32 = 1080;
     let init_h: u32 = 660;
@@ -4465,6 +4588,10 @@ fn main() {
         pending_drop_offer: None,
         last_pointer_serial: 0,
         last_key_serial: 0,
+        drives: Vec::new(),
+        drive_tx,
+        drive_rx,
+        open_after_mount: None,
         search_gen: 0,
         search_in_flight: false,
         busy_since: Instant::now(),
@@ -4523,6 +4650,7 @@ fn main() {
         app.drain_fileop_events();
         app.drain_job_events();
         app.drain_dnd_events();
+        app.drain_drive_events();
 
         if app.is_busy() && last_busy_redraw.elapsed() >= Duration::from_millis(60) {
             last_busy_redraw = Instant::now();

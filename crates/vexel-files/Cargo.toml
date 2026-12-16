@@ -18,3 +18,4 @@ vexel-i18n.workspace = true
 vexel-protocol.workspace = true
 vexel-ui.workspace = true
 wayland-client = "0.31"
+zbus = "5"

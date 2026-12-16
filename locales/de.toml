@@ -946,6 +946,13 @@ err_no_info = "Ursprungsort unbekannt (keine .trashinfo)"
 banner_one = "Papierkorb · 1 Element"
 empty_msg_one = "1 Element wird endgültig gelöscht. Das lässt sich nicht rückgängig machen."
 
+[files.drives]
+mounting = "{name} wird eingehängt …"
+mounted = "{name} eingehängt"
+ejecting = "{name} wird ausgeworfen …"
+ejected = "{name} kann jetzt entfernt werden"
+unmounted = "{name} ausgehängt"
+
 [clip]
 title = "Zwischenablage"
 clear = "Leeren"

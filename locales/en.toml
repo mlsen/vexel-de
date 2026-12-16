@@ -946,6 +946,13 @@ err_no_info = "Original location unknown (no .trashinfo)"
 banner_one = "Trash · 1 item"
 empty_msg_one = "1 item will be deleted for good. This cannot be undone."
 
+[files.drives]
+mounting = "Mounting {name} …"
+mounted = "Mounted {name}"
+ejecting = "Ejecting {name} …"
+ejected = "{name} can be removed now"
+unmounted = "Unmounted {name}"
+
 [clip]
 title = "Clipboard"
 clear = "Clear"

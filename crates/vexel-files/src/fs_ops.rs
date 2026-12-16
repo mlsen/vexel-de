@@ -78,6 +78,22 @@ pub struct FileEntry {
 pub enum PlaceKind {
     Standard,
     Trash,
+    /// Index into the app's UDisks2 volume list.
+    Drive {
+        idx: usize,
+        mounted: bool,
+        can_eject: bool,
+    },
+}
+
+impl PlaceKind {
+    /// Sidebar group (a thin divider separates groups).
+    pub fn group(self) -> u8 {
+        match self {
+            PlaceKind::Standard | PlaceKind::Trash => 0,
+            PlaceKind::Drive { .. } => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

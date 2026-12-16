@@ -7,7 +7,7 @@ use vexel_ui::{
     TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
 };
 
-use crate::fs_ops::{format_size, EntryKind, FileEntry, SidebarPlace, SortColumn};
+use crate::fs_ops::{format_size, EntryKind, FileEntry, PlaceKind, SidebarPlace, SortColumn};
 use crate::network::{NetworkBookmark, NetworkMount, NetworkProtocol};
 use crate::thumbs::{is_thumbnailable_name, ThumbBitmap, ThumbKey, ThumbnailCache};
 
@@ -246,6 +246,8 @@ pub enum UiHit {
     NetDialogSubmit,
     NetDialogCancel,
     CancelJobs,
+    MountDrive(usize),
+    EjectDrive(usize),
     /// Button of a pane banner: `(pane, button id)`.
     Banner(usize, u32),
 }
@@ -1354,7 +1356,21 @@ impl FilesRenderer {
             let net_reserve = (120.0 * s).round() as i32;
             let places_limit_y = (status_y - net_reserve).max(sy + item_h * 2);
 
+            let mut prev_group = None;
             for place in places {
+                let group = place.kind.group();
+                if prev_group.is_some_and(|g| g != group) {
+                    sy += (4.0 * s).round() as i32;
+                    canvas.fill_rect_fast(
+                        (12.0 * s).round() as i32,
+                        sy,
+                        sidebar_w - (24.0 * s).round() as i32,
+                        line_t,
+                        border,
+                    );
+                    sy += (6.0 * s).round() as i32;
+                }
+                prev_group = Some(group);
                 if sy + item_h > places_limit_y {
                     break;
                 }
@@ -1364,8 +1380,23 @@ impl FilesRenderer {
                     w: sidebar_w - (12.0 * s).round() as i32,
                     h: item_h,
                 };
-                let is_cur = active_dir == Some(&place.path);
-                let hit = UiHit::Sidebar(place.path.clone());
+                let is_cur = !place.path.as_os_str().is_empty() && active_dir == Some(&place.path);
+                let (hit, side_hit, dim) = match place.kind {
+                    PlaceKind::Drive {
+                        idx,
+                        mounted,
+                        can_eject,
+                    } => (
+                        if mounted {
+                            UiHit::Sidebar(place.path.clone())
+                        } else {
+                            UiHit::MountDrive(idx)
+                        },
+                        (mounted || can_eject).then_some(UiHit::EjectDrive(idx)),
+                        !mounted,
+                    ),
+                    _ => (UiHit::Sidebar(place.path.clone()), None, false),
+                };
                 let is_drop_hov = drag_visual.is_some() && self.hovered.as_ref() == Some(&hit);
                 if is_drop_hov {
                     canvas.fill_rounded_rect(
@@ -1422,6 +1453,46 @@ impl FilesRenderer {
                     },
                 );
                 let mut label_w = r.w - badge_s - (20.0 * s).round() as i32;
+                let mut right_edge = r.x + r.w - (8.0 * s).round() as i32;
+                if let Some(side) = side_hit {
+                    let ew = (22.0 * s).round() as i32;
+                    let er = Rect {
+                        x: r.x + r.w - ew - (3.0 * s).round() as i32,
+                        y: r.y + (3.0 * s).round() as i32,
+                        w: ew,
+                        h: (r.h - (6.0 * s).round() as i32).max(14),
+                    };
+                    let hov = self.hovered.as_ref() == Some(&side);
+                    if hov {
+                        canvas.fill_rounded_rect(
+                            er.x as f32,
+                            er.y as f32,
+                            er.w as f32,
+                            er.h as f32,
+                            r_sm,
+                            err_col.with_alpha(45),
+                        );
+                    }
+                    text.draw_text(
+                        canvas,
+                        "⏏",
+                        er.x,
+                        er.y,
+                        er.w,
+                        er.h,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: (small_sz * 0.88).max(9.0),
+                            bold: false,
+                            color: if hov { err_col } else { text_mut },
+                            align: TextAlign::Center,
+                        },
+                    );
+                    self.hit_zones.push((er, side));
+                    label_w -= ew;
+                    right_edge = er.x - (4.0 * s).round() as i32;
+                }
                 if let Some(detail) = place.detail.as_deref() {
                     let dstyle = TextStyle {
                         font_family: Some(&mono_font),
@@ -1432,15 +1503,7 @@ impl FilesRenderer {
                         align: TextAlign::Right,
                     };
                     let dw = text.measure_width(detail, dstyle).ceil() as i32;
-                    text.draw_text(
-                        canvas,
-                        detail,
-                        r.x + r.w - dw - (8.0 * s).round() as i32,
-                        r.y,
-                        dw,
-                        r.h,
-                        dstyle,
-                    );
+                    text.draw_text(canvas, detail, right_edge - dw, r.y, dw, r.h, dstyle);
                     label_w -= dw + (6.0 * s).round() as i32;
                 }
                 text.draw_text_ellipsized(
@@ -1455,7 +1518,13 @@ impl FilesRenderer {
                         monospace: false,
                         size: small_sz,
                         bold: is_cur,
-                        color: if is_cur { text_pri } else { text_sec },
+                        color: if is_cur {
+                            text_pri
+                        } else if dim {
+                            text_mut
+                        } else {
+                            text_sec
+                        },
                         align: TextAlign::Left,
                     },
                 );
