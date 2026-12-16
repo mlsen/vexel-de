@@ -239,8 +239,12 @@ fn parse_point(raw: &str) -> Result<(u32, u32), String> {
         .split_once([',', 'x'])
         .ok_or_else(|| format!("invalid point {raw:?}, expected X,Y"))?;
     Ok((
-        x.trim().parse().map_err(|_| format!("invalid x in {raw:?}"))?,
-        y.trim().parse().map_err(|_| format!("invalid y in {raw:?}"))?,
+        x.trim()
+            .parse()
+            .map_err(|_| format!("invalid x in {raw:?}"))?,
+        y.trim()
+            .parse()
+            .map_err(|_| format!("invalid y in {raw:?}"))?,
     ))
 }
 
@@ -386,8 +390,12 @@ impl From<CliSnapZone> for SnapZone {
 
 fn send_request(method: IpcMethod) -> Result<IpcResponse, String> {
     let socket = default_socket_path();
-    let mut stream = UnixStream::connect(&socket)
-        .map_err(|e| format!("could not connect to {} ({e}) — is vexel-wm running?", socket.display()))?;
+    let mut stream = UnixStream::connect(&socket).map_err(|e| {
+        format!(
+            "could not connect to {} ({e}) — is vexel-wm running?",
+            socket.display()
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
 
@@ -405,8 +413,12 @@ fn send_request(method: IpcMethod) -> Result<IpcResponse, String> {
 
 fn send_shell_command(cmd: &str) -> Result<(), String> {
     let socket = default_shell_socket_path();
-    let mut stream = UnixStream::connect(&socket)
-        .map_err(|e| format!("could not connect to {} ({e}) — is vexel-shell running?", socket.display()))?;
+    let mut stream = UnixStream::connect(&socket).map_err(|e| {
+        format!(
+            "could not connect to {} ({e}) — is vexel-shell running?",
+            socket.display()
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
     writeln!(stream, "{cmd}").map_err(|e| e.to_string())?;
@@ -418,7 +430,8 @@ fn capture_screenshot_png(dest: &Path, timeout_ms: u64) -> Result<(u32, u32, u64
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "/tmp".to_string());
-    let dump_path = PathBuf::from(runtime).join(format!("vexel-ctl-shot-{}.vxsh", std::process::id()));
+    let dump_path =
+        PathBuf::from(runtime).join(format!("vexel-ctl-shot-{}.vxsh", std::process::id()));
     let _ = fs::remove_file(&dump_path);
 
     let resp = send_request(IpcMethod::CaptureScreen {
@@ -431,7 +444,8 @@ fn capture_screenshot_png(dest: &Path, timeout_ms: u64) -> Result<(u32, u32, u64
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
     let raw = loop {
         if dump_path.exists() {
-            let data = fs::read(&dump_path).map_err(|e| format!("failed to read capture dump: {e}"))?;
+            let data =
+                fs::read(&dump_path).map_err(|e| format!("failed to read capture dump: {e}"))?;
             let _ = fs::remove_file(&dump_path);
             break data;
         }
@@ -447,7 +461,8 @@ fn capture_screenshot_png(dest: &Path, timeout_ms: u64) -> Result<(u32, u32, u64
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create directory: {e}"))?;
     }
-    let file = fs::File::create(dest).map_err(|e| format!("failed to create {}: {e}", dest.display()))?;
+    let file =
+        fs::File::create(dest).map_err(|e| format!("failed to create {}: {e}", dest.display()))?;
     let writer = BufWriter::new(file);
     let mut encoder = png::Encoder::new(writer, width, height);
     encoder.set_color(png::ColorType::Rgba);
@@ -503,8 +518,7 @@ fn capture_vm_screenshot_png(socket: &Path, dest: &Path) -> Result<(u64, String)
 fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), String> {
     match action {
         VmAction::Serial { lines } => {
-            let (path, tail) =
-                vexel_protocol::qmp::read_serial_log_tail(socket.as_deref(), lines)?;
+            let (path, tail) = vexel_protocol::qmp::read_serial_log_tail(socket.as_deref(), lines)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -532,14 +546,18 @@ fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), St
         VmAction::Screenshot { path } => {
             let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
             let dest = path.unwrap_or_else(|| {
-                PathBuf::from(format!("/tmp/vexel-vm-screenshot-{}.png", std::process::id()))
+                PathBuf::from(format!(
+                    "/tmp/vexel-vm-screenshot-{}.png",
+                    std::process::id()
+                ))
             });
             let (bytes, mode) = match capture_vm_screenshot_png(&sock, &dest) {
                 Ok(res) => res,
                 Err(qmp_err) => {
-                    let png = vexel_protocol::qmp::vm_ssh_screenshot_png(&sock).map_err(|ssh_err| {
-                        format!("QMP screendump failed ({qmp_err}); {ssh_err}")
-                    })?;
+                    let png =
+                        vexel_protocol::qmp::vm_ssh_screenshot_png(&sock).map_err(|ssh_err| {
+                            format!("QMP screendump failed ({qmp_err}); {ssh_err}")
+                        })?;
                     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
                         fs::create_dir_all(parent)
                             .map_err(|e| format!("failed creating directory: {e}"))?;
@@ -588,7 +606,13 @@ fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), St
             print_json(serde_json::json!({ "moved": [x, y], "display": [size.0, size.1] }));
             Ok(())
         }
-        VmAction::Click { x, y, button, count, size } => {
+        VmAction::Click {
+            x,
+            y,
+            button,
+            count,
+            size,
+        } => {
             let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
             let size = size.resolve(&sock)?;
             let button = vexel_protocol::qmp::normalize_button(&button)?;
@@ -603,7 +627,15 @@ fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), St
             }));
             Ok(())
         }
-        VmAction::Drag { x1, y1, x2, y2, button, steps, size } => {
+        VmAction::Drag {
+            x1,
+            y1,
+            x2,
+            y2,
+            button,
+            steps,
+            size,
+        } => {
             let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
             let size = size.resolve(&sock)?;
             let button = vexel_protocol::qmp::normalize_button(&button)?;
@@ -628,7 +660,12 @@ fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), St
             }));
             Ok(())
         }
-        VmAction::Scroll { steps, at, horizontal, size } => {
+        VmAction::Scroll {
+            steps,
+            at,
+            horizontal,
+            size,
+        } => {
             let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
             if let Some(raw) = at {
                 let (x, y) = parse_point(&raw)?;
@@ -756,7 +793,10 @@ fn main() {
                         eprintln!("IPC error ({}): {}", err.code, err.message);
                         std::process::exit(1);
                     }
-                    match resp.result.and_then(|v| serde_json::from_value::<vexel_protocol::Theme>(v).ok()) {
+                    match resp
+                        .result
+                        .and_then(|v| serde_json::from_value::<vexel_protocol::Theme>(v).ok())
+                    {
                         Some(t) => t,
                         None => {
                             eprintln!("Error: invalid theme payload from vexel-wm");
@@ -772,7 +812,9 @@ fn main() {
             let pref = if let Some(raw) = scheme {
                 vexel_protocol::ColorSchemePreference::from_kdl_str(&raw)
             } else {
-                vexel_protocol::VexelConfig::load_layered().config.color_scheme
+                vexel_protocol::VexelConfig::load_layered()
+                    .config
+                    .color_scheme
             };
             match vexel_protocol::sync_theme_with_scheme(&theme, pref, host) {
                 Ok(report) => {

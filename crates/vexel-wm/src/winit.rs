@@ -16,11 +16,7 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
-        winit::{
-            dpi::LogicalSize,
-            platform::pump_events::PumpStatus,
-            window::WindowAttributes,
-        },
+        winit::{dpi::LogicalSize, platform::pump_events::PumpStatus, window::WindowAttributes},
     },
     utils::{Logical, Point, Rectangle, Scale, Size, Transform},
     wayland::shell::wlr_layer::Layer,
@@ -96,7 +92,14 @@ pub fn collect_output_elements(
         push_alt_tab_overlay(&mut elements, renderer, state, output, out_origin, scale);
     }
 
-    push_layers_at(&mut elements, renderer, output, Layer::Overlay, (0, 0).into(), scale);
+    push_layers_at(
+        &mut elements,
+        renderer,
+        output,
+        Layer::Overlay,
+        (0, 0).into(),
+        scale,
+    );
 
     if let Some((target_out, zone)) = state.snap_preview.clone() {
         if target_out == output.name() {
@@ -148,7 +151,14 @@ pub fn collect_output_elements(
         state.window_is_fullscreen(w) && out_geo.overlaps(Rectangle::new(*loc, w.geometry().size))
     });
     if !any_fullscreen_on_out {
-        push_layers_at(&mut elements, renderer, output, Layer::Top, (0, 0).into(), scale);
+        push_layers_at(
+            &mut elements,
+            renderer,
+            output,
+            Layer::Top,
+            (0, 0).into(),
+            scale,
+        );
         push_snap_divider(&mut elements, state, output, out_origin, scale);
     }
 
@@ -185,7 +195,8 @@ pub fn collect_output_elements(
             .unwrap_or(false);
 
         let render_loc = (local_loc - window.geometry().loc).to_physical_precise_round(scale);
-        let win_elems = window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
+        let win_elems =
+            window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
         elements.extend(win_elems);
 
         push_window_chrome(
@@ -200,9 +211,30 @@ pub fn collect_output_elements(
         );
     }
 
-    push_layers_at(&mut elements, renderer, output, Layer::Bottom, (0, 0).into(), scale);
-    push_layers_at(&mut elements, renderer, output, Layer::Background, (0, 0).into(), scale);
-    push_wallpaper(&mut elements, renderer, state, (0, 0).into(), out_geo.size, scale);
+    push_layers_at(
+        &mut elements,
+        renderer,
+        output,
+        Layer::Bottom,
+        (0, 0).into(),
+        scale,
+    );
+    push_layers_at(
+        &mut elements,
+        renderer,
+        output,
+        Layer::Background,
+        (0, 0).into(),
+        scale,
+    );
+    push_wallpaper(
+        &mut elements,
+        renderer,
+        state,
+        (0, 0).into(),
+        out_geo.size,
+        scale,
+    );
 
     elements
 }
@@ -240,7 +272,14 @@ fn collect_nested_canvas_elements(
     // 0. Alt+Tab / Super+Tab MRU Window Switcher (frontmost on active output!)
     if state.alt_tab.is_some() {
         if let Some(active_out) = state.active_output().or_else(|| state.primary_output()) {
-            push_alt_tab_overlay(&mut elements, renderer, state, &active_out, (0, 0).into(), scale);
+            push_alt_tab_overlay(
+                &mut elements,
+                renderer,
+                state,
+                &active_out,
+                (0, 0).into(),
+                scale,
+            );
         }
     }
 
@@ -253,7 +292,14 @@ fn collect_nested_canvas_elements(
     // 2. Live Aero-Snap preview on its target monitor
     if let Some((target_name, zone)) = state.snap_preview.clone() {
         if let Some(target_out) = state.output_by_name(&target_name) {
-            push_snap_preview_at(&mut elements, state, &target_out, zone, (0, 0).into(), scale);
+            push_snap_preview_at(
+                &mut elements,
+                state,
+                &target_out,
+                zone,
+                (0, 0).into(),
+                scale,
+            );
         }
     }
 
@@ -269,7 +315,8 @@ fn collect_nested_canvas_elements(
     for out in &outputs {
         let out_geo = state.output_geometry_or_default(Some(out));
         let has_fs = visible_windows.iter().any(|(w, loc)| {
-            state.window_is_fullscreen(w) && out_geo.overlaps(Rectangle::new(*loc, w.geometry().size))
+            state.window_is_fullscreen(w)
+                && out_geo.overlaps(Rectangle::new(*loc, w.geometry().size))
         });
         if !has_fs {
             push_layers_at(&mut elements, renderer, out, Layer::Top, out_geo.loc, scale);
@@ -289,7 +336,8 @@ fn collect_nested_canvas_elements(
             .unwrap_or(false);
 
         let render_loc = (draw_loc - window.geometry().loc).to_physical_precise_round(scale);
-        let win_elems = window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
+        let win_elems =
+            window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
         elements.extend(win_elems);
 
         push_window_chrome(
@@ -316,17 +364,21 @@ fn collect_nested_canvas_elements(
     for out in &outputs {
         let geo = state.output_geometry_or_default(Some(out));
         push_layers_at(&mut elements, renderer, out, Layer::Bottom, geo.loc, scale);
-        push_layers_at(&mut elements, renderer, out, Layer::Background, geo.loc, scale);
+        push_layers_at(
+            &mut elements,
+            renderer,
+            out,
+            Layer::Background,
+            geo.loc,
+            scale,
+        );
         push_wallpaper(&mut elements, renderer, state, geo.loc, geo.size, scale);
     }
 
     elements
 }
 
-fn slice_output_modes(
-    total: Size<i32, smithay::utils::Physical>,
-    count: usize,
-) -> Vec<Mode> {
+fn slice_output_modes(total: Size<i32, smithay::utils::Physical>, count: usize) -> Vec<Mode> {
     let base_w = total.w / count as i32;
     (0..count)
         .map(|i| {
@@ -370,7 +422,10 @@ pub fn run_winit_backend(
             .dmabuf_state
             .create_global::<VexelState>(&state.display_handle, dmabuf_formats);
         state.dmabuf_global = Some(dmabuf_global);
-        info!(formats = format_count, "advertised zwp-linux-dmabuf-v1 global (winit)");
+        info!(
+            formats = format_count,
+            "advertised zwp-linux-dmabuf-v1 global (winit)"
+        );
     }
 
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
@@ -529,13 +584,19 @@ pub fn run_winit_backend(
                             clear_color,
                         ) {
                             Ok(render_res) => {
-                                submitted_damage =
-                                    render_res.damage.map(|d| d.to_vec());
+                                submitted_damage = render_res.damage.map(|d| d.to_vec());
                                 if let Some(shot_path) = state.pending_screenshot.take() {
-                                    save_raw_framebuffer(renderer, &framebuffer, size, true, &shot_path);
+                                    save_raw_framebuffer(
+                                        renderer,
+                                        &framebuffer,
+                                        size,
+                                        true,
+                                        &shot_path,
+                                    );
                                 }
                                 if !state.pending_screencopies.is_empty() {
-                                    let mut sc_reqs = std::mem::take(&mut state.pending_screencopies);
+                                    let mut sc_reqs =
+                                        std::mem::take(&mut state.pending_screencopies);
                                     for req in &mut sc_reqs {
                                         if let Some(out) = state.output_by_name(&req.output_name) {
                                             let out_loc: Point<i32, _> = state
@@ -600,12 +661,16 @@ pub fn run_winit_backend(
                         .map(|b| b.overlaps(out_geo))
                         .unwrap_or(true);
                     if overlaps {
-                        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+                            Some(output.clone())
+                        });
                     }
                 });
                 let map = layer_map_for_output(output);
                 for layer in map.layers() {
-                    layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                    layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+                        Some(output.clone())
+                    });
                 }
             }
             last_frame_sent = std::time::Instant::now();
@@ -629,12 +694,16 @@ pub fn run_winit_backend(
                         .map(|b| b.overlaps(out_geo))
                         .unwrap_or(true);
                     if overlaps {
-                        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+                            Some(output.clone())
+                        });
                     }
                 });
                 let map = layer_map_for_output(output);
                 for layer in map.layers() {
-                    layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                    layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+                        Some(output.clone())
+                    });
                 }
             }
             last_frame_sent = std::time::Instant::now();
@@ -686,7 +755,11 @@ pub fn save_raw_framebuffer(
 
     let row_bytes = w * 4;
     if pixels.len() < row_bytes * h {
-        error!(got = pixels.len(), want = row_bytes * h, "screenshot buffer too short");
+        error!(
+            got = pixels.len(),
+            want = row_bytes * h,
+            "screenshot buffer too short"
+        );
         return;
     }
 
@@ -724,14 +797,17 @@ pub fn capture_offscreen_elements(
     clear_color: [f32; 4],
     path: &Path,
 ) {
-    let mut rbuf: GlesRenderbuffer =
-        match Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, (size.w, size.h).into()) {
-            Ok(b) => b,
-            Err(err) => {
-                error!(error = ?err, "offscreen screenshot buffer creation failed");
-                return;
-            }
-        };
+    let mut rbuf: GlesRenderbuffer = match Offscreen::<GlesRenderbuffer>::create_buffer(
+        renderer,
+        Fourcc::Abgr8888,
+        (size.w, size.h).into(),
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            error!(error = ?err, "offscreen screenshot buffer creation failed");
+            return;
+        }
+    };
     let mut fb = match renderer.bind(&mut rbuf) {
         Ok(fb) => fb,
         Err(err) => {

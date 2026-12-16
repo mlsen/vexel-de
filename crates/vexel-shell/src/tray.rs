@@ -227,7 +227,11 @@ enum SniFetch {
 /// All StatusNotifierItem properties the tray needs, fetched with a single `GetAll`
 /// round trip (pixmaps are deserialized straight into byte vectors).
 #[derive(Debug, Default, zbus::zvariant::DeserializeDict, zbus::zvariant::Type)]
-#[zvariant(signature = "a{sv}", rename_all = "PascalCase", crate = "zbus::zvariant")]
+#[zvariant(
+    signature = "a{sv}",
+    rename_all = "PascalCase",
+    crate = "zbus::zvariant"
+)]
 struct SniProps {
     status: Option<String>,
     id: Option<String>,
@@ -328,15 +332,13 @@ fn build_sni_item(
     let item_is_menu = props.item_is_menu.unwrap_or(false);
 
     // 1. Prefer SNI IconPixmap (largest available), trimmed to visible bounds
-    let mut pixmap = props
-        .icon_pixmap
-        .and_then(|mut list| {
-            list.sort_by_key(|(w, h, _)| (*w).min(*h));
-            list.into_iter()
-                .rev()
-                .find_map(|(w, h, data)| sni_argb32_to_rgba(w, h, &data))
-                .map(|pix| pix.normalize_bounds())
-        });
+    let mut pixmap = props.icon_pixmap.and_then(|mut list| {
+        list.sort_by_key(|(w, h, _)| (*w).min(*h));
+        list.into_iter()
+            .rev()
+            .find_map(|(w, h, data)| sni_argb32_to_rgba(w, h, &data))
+            .map(|pix| pix.normalize_bounds())
+    });
 
     // 2. Fallback: resolve PNG/SVG from IconThemePath & system XDG icon themes
     if pixmap.is_none() {
@@ -382,10 +384,12 @@ fn fetch_dbusmenu_entries(conn: &Connection, service: &str, menu_path: &str) -> 
     let _: Result<bool, _> = proxy.call("AboutToShow", &(0i32,));
 
     let prop_names: Vec<&str> = Vec::new();
-    let Ok((_rev, root)) = proxy.call::<_, _, (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>))>(
-        "GetLayout",
-        &(0i32, 2i32, prop_names),
-    ) else {
+    let Ok((_rev, root)) = proxy
+        .call::<_, _, (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>))>(
+            "GetLayout",
+            &(0i32, 2i32, prop_names),
+        )
+    else {
         return Vec::new();
     };
 
@@ -508,7 +512,8 @@ fn spawn_sni_signal_watcher(
                     (Some("org.kde.StatusNotifierItem"), _) => true,
                     (Some("org.kde.StatusNotifierWatcher"), _) => !owns_watcher,
                     (Some("org.freedesktop.DBus"), Some("NameOwnerChanged")) => {
-                        let Ok((name, _old, new)) = msg.body().deserialize::<(String, String, String)>()
+                        let Ok((name, _old, new)) =
+                            msg.body().deserialize::<(String, String, String)>()
                         else {
                             continue;
                         };
@@ -795,12 +800,7 @@ impl TrayWorker {
         latest
     }
 
-    pub fn set_appearance(
-        &self,
-        prefer_dark: bool,
-        text_color: Color,
-        icon_theme: Option<String>,
-    ) {
+    pub fn set_appearance(&self, prefer_dark: bool, text_color: Color, icon_theme: Option<String>) {
         let _ = self.cmd_tx.send(TrayCommand::SetAppearance {
             prefer_dark,
             text_color,
@@ -889,7 +889,10 @@ mod tests {
         map.insert("Id", Value::from("steam"));
         map.insert("IconName", Value::from("steam_tray"));
         map.insert("ItemIsMenu", Value::from(true));
-        map.insert("Menu", Value::from(ObjectPath::try_from("/MenuBar").unwrap()));
+        map.insert(
+            "Menu",
+            Value::from(ObjectPath::try_from("/MenuBar").unwrap()),
+        );
         map.insert(
             "IconPixmap",
             Value::from(vec![(2i32, 1i32, vec![255u8, 1, 2, 3, 255, 4, 5, 6])]),

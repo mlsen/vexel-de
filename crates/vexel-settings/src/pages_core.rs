@@ -147,7 +147,14 @@ impl SettingsRenderer {
             let wh = ph - 20.0 * s;
             canvas.fill_rounded_rect(wx, wy, ww, wh, 3.5 * s, t_surf);
             canvas.fill_rounded_rect(wx, wy, ww, 9.0 * s, 2.5 * s, t_tb);
-            canvas.fill_rounded_rect(wx + 5.0 * s, wy + 13.0 * s, ww * 0.45, 3.5 * s, 1.5 * s, t_acc);
+            canvas.fill_rounded_rect(
+                wx + 5.0 * s,
+                wy + 13.0 * s,
+                ww * 0.45,
+                3.5 * s,
+                1.5 * s,
+                t_acc,
+            );
             canvas.fill_rounded_rect(
                 wx + 5.0 * s,
                 wy + 20.0 * s,
@@ -1383,7 +1390,10 @@ impl SettingsRenderer {
                 cy,
                 (dd_x - x - 16.0 * s).max(100.0 * s),
                 row_h,
-                clean_label(&vexel_i18n::tf("settings.appearance.global_scale", &[("pct", "")])),
+                clean_label(&vexel_i18n::tf(
+                    "settings.appearance.global_scale",
+                    &[("pct", "")],
+                )),
                 Some(&mode_txt),
                 ui_font,
                 c_text,
@@ -2751,7 +2761,13 @@ impl SettingsRenderer {
                 c_err,
                 ui_font,
             );
-            canvas.fill_rect(x, by + row_h - 1.0, w - 10.0 * s, 1.0, c_border.with_alpha(80));
+            canvas.fill_rect(
+                x,
+                by + row_h - 1.0,
+                w - 10.0 * s,
+                1.0,
+                c_border.with_alpha(80),
+            );
         }
 
         if total > vis {
@@ -2767,7 +2783,12 @@ impl SettingsRenderer {
                 start,
                 24.0 * s,
             ) {
-                sb.render(canvas, self.hovered_scrollbar, st.dragging_scrollbar, st.theme);
+                sb.render(
+                    canvas,
+                    self.hovered_scrollbar,
+                    st.dragging_scrollbar,
+                    st.theme,
+                );
                 self.kb_scrollbar = Some(sb);
             }
         }
@@ -3175,9 +3196,18 @@ impl SettingsRenderer {
                 vexel_i18n::t("settings.system.row_desktop"),
                 "VEXEL DE 0.1.0 (Rust + Smithay 0.7 Wayland)".into(),
             ),
-            (vexel_i18n::t("settings.system.row_os"), st.host.os_name.clone()),
-            (vexel_i18n::t("settings.system.row_hostname"), st.host.hostname.clone()),
-            (vexel_i18n::t("settings.system.row_kernel"), st.host.kernel.clone()),
+            (
+                vexel_i18n::t("settings.system.row_os"),
+                st.host.os_name.clone(),
+            ),
+            (
+                vexel_i18n::t("settings.system.row_hostname"),
+                st.host.hostname.clone(),
+            ),
+            (
+                vexel_i18n::t("settings.system.row_kernel"),
+                st.host.kernel.clone(),
+            ),
             (
                 vexel_i18n::t("settings.system.row_cpu"),
                 vexel_i18n::tf(
@@ -3190,7 +3220,10 @@ impl SettingsRenderer {
             ),
             (
                 vexel_i18n::t("settings.system.row_ram"),
-                format!("{} GiB RAM", vexel_i18n::format_decimal(st.host.ram_total_gib, 1)),
+                format!(
+                    "{} GiB RAM",
+                    vexel_i18n::format_decimal(st.host.ram_total_gib, 1)
+                ),
             ),
             (
                 vexel_i18n::t("settings.system.row_display"),
@@ -3573,7 +3606,11 @@ impl SettingsRenderer {
             x,
             cy,
             w,
-            if de { "1. Erscheinungsbild wählen" } else { "1. Choose Your Theme" },
+            if de {
+                "1. Erscheinungsbild wählen"
+            } else {
+                "1. Choose Your Theme"
+            },
             ui_font,
             c_accent,
             c_border,
@@ -3605,7 +3642,14 @@ impl SettingsRenderer {
                 if active { c_accent } else { c_border },
             );
             let sw = Color::from_hex_or(&tc.theme.colors.accent, c_accent);
-            canvas.fill_rounded_rect(cx_i + 10.0 * s, cy + 15.0 * s, 14.0 * s, 14.0 * s, 7.0 * s, sw);
+            canvas.fill_rounded_rect(
+                cx_i + 10.0 * s,
+                cy + 15.0 * s,
+                14.0 * s,
+                14.0 * s,
+                7.0 * s,
+                sw,
+            );
             text.draw_text_ellipsized(
                 canvas,
                 tc.name,
@@ -3634,7 +3678,11 @@ impl SettingsRenderer {
             x,
             cy,
             w,
-            if de { "2. Die wichtigsten Tastenkürzel" } else { "2. Essential Keyboard Shortcuts" },
+            if de {
+                "2. Die wichtigsten Tastenkürzel"
+            } else {
+                "2. Essential Keyboard Shortcuts"
+            },
             ui_font,
             c_accent,
             c_border,
@@ -3674,8 +3722,23 @@ impl SettingsRenderer {
         let row_h = 34.0 * s;
         let key_col_w = 210.0 * s;
         for (combo, desc_de, desc_en) in shortcuts {
-            canvas.fill_rounded_rect(x, cy, key_col_w - 10.0 * s, row_h - 6.0 * s, 5.0 * s, c_surface);
-            canvas.stroke_rounded_rect(x, cy, key_col_w - 10.0 * s, row_h - 6.0 * s, 5.0 * s, 1.0, c_border);
+            canvas.fill_rounded_rect(
+                x,
+                cy,
+                key_col_w - 10.0 * s,
+                row_h - 6.0 * s,
+                5.0 * s,
+                c_surface,
+            );
+            canvas.stroke_rounded_rect(
+                x,
+                cy,
+                key_col_w - 10.0 * s,
+                row_h - 6.0 * s,
+                5.0 * s,
+                1.0,
+                c_border,
+            );
             text.draw_text_ellipsized(
                 canvas,
                 combo,
@@ -3717,19 +3780,31 @@ impl SettingsRenderer {
         let mut bx = x;
         let btns: [(&str, SettingsHit, f32, ActionBtnStyle); 4] = [
             (
-                if de { "Loslegen ✓" } else { "Get Started ✓" },
+                if de {
+                    "Loslegen ✓"
+                } else {
+                    "Get Started ✓"
+                },
                 SettingsHit::DismissWelcome,
                 138.0 * s,
                 ActionBtnStyle::Primary,
             ),
             (
-                if de { "Netzwerk & WLAN" } else { "Network & Wi-Fi" },
+                if de {
+                    "Netzwerk & WLAN"
+                } else {
+                    "Network & Wi-Fi"
+                },
                 SettingsHit::Nav(crate::ui::SettingsPage::Network),
                 142.0 * s,
                 ActionBtnStyle::Secondary,
             ),
             (
-                if de { "Anzeigen & Nachtlicht" } else { "Displays & Night Light" },
+                if de {
+                    "Anzeigen & Nachtlicht"
+                } else {
+                    "Displays & Night Light"
+                },
                 SettingsHit::Nav(crate::ui::SettingsPage::Displays),
                 164.0 * s,
                 ActionBtnStyle::Secondary,
@@ -3744,8 +3819,28 @@ impl SettingsRenderer {
         for (lbl, hit, bw, style) in btns {
             let hov = st.hovered == Some(&hit);
             self.draw_action_btn(
-                canvas, text, s, bx, cy, bw, bh, lbl, style, hov, hit, c_bg, c_surface, c_border,
-                c_accent, c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err, ui_font,
+                canvas,
+                text,
+                s,
+                bx,
+                cy,
+                bw,
+                bh,
+                lbl,
+                style,
+                hov,
+                hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                ui_font,
             );
             bx += bw + 10.0 * s;
         }

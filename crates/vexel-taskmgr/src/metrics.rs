@@ -49,7 +49,9 @@ pub fn parse_systemctl_units(raw: &str) -> Vec<UserServiceInfo> {
             "active" => 1,
             _ => 2,
         };
-        rank(&a.active).cmp(&rank(&b.active)).then_with(|| a.unit.cmp(&b.unit))
+        rank(&a.active)
+            .cmp(&rank(&b.active))
+            .then_with(|| a.unit.cmp(&b.unit))
     });
     out
 }
@@ -242,9 +244,7 @@ impl MetricsSampler {
                 let Ok(pid) = s.parse::<i32>() else {
                     continue;
                 };
-                if let Some((mut proc_entry, ticks)) =
-                    read_proc_entry(pid, self.page_size_kib)
-                {
+                if let Some((mut proc_entry, ticks)) = read_proc_entry(pid, self.page_size_kib) {
                     total_threads = total_threads.saturating_add(proc_entry.threads);
                     if let Some(&prev_t) = self.prev_proc_ticks.get(&pid) {
                         if total_delta > 0 {
@@ -327,7 +327,11 @@ pub fn sort_processes(list: &mut [ProcEntry], col: ProcSortCol, asc: bool) {
                 .then_with(|| cmp_name_ci(&a.name, &b.name)),
             ProcSortCol::State => a.state.cmp(&b.state),
         };
-        if asc { ord } else { ord.reverse() }
+        if asc {
+            ord
+        } else {
+            ord.reverse()
+        }
     });
 }
 
@@ -366,7 +370,10 @@ fn calc_cpu_pct(prev: &CpuTicks, cur: &CpuTicks) -> f32 {
 }
 
 fn parse_cpu_line(line: &str) -> Option<CpuTicks> {
-    let mut nums = line.split_whitespace().skip(1).filter_map(|t| t.parse::<u64>().ok());
+    let mut nums = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|t| t.parse::<u64>().ok());
     let user = nums.next()?;
     let nice = nums.next()?;
     let system = nums.next()?;
@@ -418,7 +425,10 @@ fn read_meminfo() -> (u64, u64, u64, u64, u64) {
     for line in raw.lines() {
         let mut parts = line.split_whitespace();
         let key = parts.next().unwrap_or("");
-        let val = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let val = parts
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
         match key {
             "MemTotal:" => total = val,
             "MemAvailable:" => avail = val,
@@ -576,7 +586,10 @@ mod tests {
         let py = "/nix/store/y-python3/bin/python3.12 /nix/store/z/udiskie";
         assert_eq!(display_name(".udiskie-wrappe", Some(py)), ".udiskie-wrappe");
         assert_eq!(display_name("kworker/3:2", None), "kworker/3:2");
-        assert_eq!(display_name("vexel-shell", Some("vexel-shell")), "vexel-shell");
+        assert_eq!(
+            display_name("vexel-shell", Some("vexel-shell")),
+            "vexel-shell"
+        );
     }
 
     #[test]

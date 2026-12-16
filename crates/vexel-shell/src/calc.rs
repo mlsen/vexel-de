@@ -142,7 +142,10 @@ fn parse_factor(b: &[u8], pos: &mut usize, depth: u8) -> Option<f64> {
             if *pos == start {
                 return None;
             }
-            std::str::from_utf8(&b[start..*pos]).ok()?.parse::<f64>().ok()
+            std::str::from_utf8(&b[start..*pos])
+                .ok()?
+                .parse::<f64>()
+                .ok()
         }
     }
 }
@@ -153,9 +156,18 @@ mod tests {
 
     #[test]
     fn evaluates_basic_expressions() {
-        assert_eq!(evaluate_math("144 * 16"), Some(("144 * 16".into(), "2304".into())));
-        assert_eq!(evaluate_math("= 2560 / 1.25"), Some(("2560 / 1.25".into(), "2048".into())));
-        assert_eq!(evaluate_math("(10 + 5) * 2"), Some(("(10 + 5) * 2".into(), "30".into())));
+        assert_eq!(
+            evaluate_math("144 * 16"),
+            Some(("144 * 16".into(), "2304".into()))
+        );
+        assert_eq!(
+            evaluate_math("= 2560 / 1.25"),
+            Some(("2560 / 1.25".into(), "2048".into()))
+        );
+        assert_eq!(
+            evaluate_math("(10 + 5) * 2"),
+            Some(("(10 + 5) * 2".into(), "30".into()))
+        );
         assert_eq!(evaluate_math("foot"), None);
     }
 }

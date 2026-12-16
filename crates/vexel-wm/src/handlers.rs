@@ -7,8 +7,8 @@ use smithay::{
     delegate_fractional_scale, delegate_idle_inhibit, delegate_idle_notify,
     delegate_input_method_manager, delegate_layer_shell, delegate_output,
     delegate_pointer_constraints, delegate_presentation, delegate_primary_selection,
-    delegate_relative_pointer, delegate_seat, delegate_security_context, delegate_session_lock, delegate_shm,
-    delegate_text_input_manager, delegate_viewporter, delegate_xdg_activation,
+    delegate_relative_pointer, delegate_seat, delegate_security_context, delegate_session_lock,
+    delegate_shm, delegate_text_input_manager, delegate_viewporter, delegate_xdg_activation,
     delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
         find_popup_root_surface, layer_map_for_output, LayerSurface as DesktopLayerSurface,
@@ -21,8 +21,7 @@ use smithay::{
     output::Output,
     reexports::{
         wayland_protocols::xdg::{
-            decoration::zv1::server::zxdg_toplevel_decoration_v1,
-            shell::server::xdg_toplevel,
+            decoration::zv1::server::zxdg_toplevel_decoration_v1, shell::server::xdg_toplevel,
         },
         wayland_server::{
             protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
@@ -44,7 +43,12 @@ use smithay::{
         idle_notify::{IdleNotifierHandler, IdleNotifierState},
         input_method::{InputMethodHandler, PopupSurface as ImPopupSurface},
         output::OutputHandler,
-        pointer_constraints::{with_pointer_constraint, PointerConstraint, PointerConstraintsHandler},
+        pointer_constraints::{
+            with_pointer_constraint, PointerConstraint, PointerConstraintsHandler,
+        },
+        security_context::{
+            SecurityContext, SecurityContextHandler, SecurityContextListenerSource,
+        },
         selection::{
             data_device::{
                 request_data_device_client_selection, set_data_device_focus, ClientDndGrabHandler,
@@ -56,14 +60,11 @@ use smithay::{
             wlr_data_control::{DataControlHandler, DataControlState},
             SelectionHandler, SelectionSource, SelectionTarget,
         },
-        security_context::{
-            SecurityContext, SecurityContextHandler, SecurityContextListenerSource,
-        },
         session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker},
         shell::{
             wlr_layer::{
-                KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface,
-                LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState,
+                KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData,
+                WlrLayerShellHandler, WlrLayerShellState,
             },
             xdg::{
                 decoration::XdgDecorationHandler, Configure, PopupSurface, PositionerState,
@@ -88,15 +89,20 @@ impl SecurityContextHandler for VexelState {
     /// A sandbox (e.g. Flatpak) created a restricted listening socket: every client
     /// connecting through it is tagged with the context and filtered from privileged globals.
     fn context_created(&mut self, source: SecurityContextListenerSource, context: SecurityContext) {
-        let res = self.loop_handle.insert_source(source, move |client_stream, _, state| {
-            let client_state = Arc::new(ClientState {
-                security_context: Some(context.clone()),
-                ..ClientState::default()
+        let res = self
+            .loop_handle
+            .insert_source(source, move |client_stream, _, state| {
+                let client_state = Arc::new(ClientState {
+                    security_context: Some(context.clone()),
+                    ..ClientState::default()
+                });
+                if let Err(err) = state
+                    .display_handle
+                    .insert_client(client_stream, client_state)
+                {
+                    warn!(error = %err, "failed to insert sandboxed Wayland client");
+                }
             });
-            if let Err(err) = state.display_handle.insert_client(client_stream, client_state) {
-                warn!(error = %err, "failed to insert sandboxed Wayland client");
-            }
-        });
         if let Err(err) = res {
             warn!(error = %err, "failed to register security-context listener");
         }
@@ -140,7 +146,9 @@ impl CompositorHandler for VexelState {
                     // and the surface would stay frozen forever.
                     match res {
                         Ok(_) => add_blocker(surface, blocker),
-                        Err(err) => warn!(error = %err, "failed to watch explicit-sync acquire point"),
+                        Err(err) => {
+                            warn!(error = %err, "failed to watch explicit-sync acquire point")
+                        }
                     }
                 }
             }
@@ -171,7 +179,11 @@ impl CompositorHandler for VexelState {
             if let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().map(|t| t.wl_surface() == &root).unwrap_or(false))
+                .find(|w| {
+                    w.toplevel()
+                        .map(|t| t.wl_surface() == &root)
+                        .unwrap_or(false)
+                })
                 .cloned()
             {
                 window.on_commit();
@@ -195,10 +207,7 @@ impl CompositorHandler for VexelState {
         for out_idx in 0..self.outputs.len() {
             let output = self.outputs[out_idx].clone();
             let mut map = layer_map_for_output(&output);
-            let found = map
-                .layers()
-                .find(|l| l.wl_surface() == surface)
-                .cloned();
+            let found = map.layers().find(|l| l.wl_surface() == surface).cloned();
             if let Some(layer) = found {
                 dirty_outputs.push(output.name());
                 let initial_configure_sent = with_states(surface, |states| {
@@ -366,7 +375,11 @@ impl SelectionHandler for VexelState {
 
 /// Read the seat's current clipboard selection as `mime` and hand it to `vexel-clip`
 /// (`--ingest-text` / `--ingest-png`) on a worker thread.
-fn ingest_clipboard_selection(seat: &Seat<VexelState>, chosen_mime: String, ingest_flag: &'static str) {
+fn ingest_clipboard_selection(
+    seat: &Seat<VexelState>,
+    chosen_mime: String,
+    ingest_flag: &'static str,
+) {
     // Open OS pipe with O_CLOEXEC so concurrently spawned children never inherit the write end.
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -516,7 +529,8 @@ impl PointerConstraintsHandler for VexelState {
         if is_locked {
             if let Some(origin) = self.surface_origin(surface) {
                 let target = origin.to_f64() + location;
-                self.pointer_location = self.clamp_pointer_to_outputs(self.pointer_location, target);
+                self.pointer_location =
+                    self.clamp_pointer_to_outputs(self.pointer_location, target);
                 self.mark_dirty();
             }
         }
@@ -533,12 +547,7 @@ impl ClientDndGrabHandler for VexelState {
         self.start_toplevel_drag(source.as_ref());
     }
 
-    fn dropped(
-        &mut self,
-        _target: Option<WlSurface>,
-        _validated: bool,
-        _seat: Seat<Self>,
-    ) {
+    fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
         self.finish_toplevel_drag();
     }
 }
@@ -559,7 +568,11 @@ impl FractionalScaleHandler for VexelState {
         let scale = self
             .space
             .elements()
-            .find(|w| w.toplevel().map(|t| t.wl_surface() == &root).unwrap_or(false))
+            .find(|w| {
+                w.toplevel()
+                    .map(|t| t.wl_surface() == &root)
+                    .unwrap_or(false)
+            })
             .and_then(|w| self.output_for_window(w))
             .map(|o| o.current_scale().fractional_scale())
             .unwrap_or_else(|| self.output_scale_f64());
@@ -1026,11 +1039,7 @@ impl XdgDecorationHandler for VexelState {
         }
     }
 
-    fn request_mode(
-        &mut self,
-        toplevel: ToplevelSurface,
-        mode: zxdg_toplevel_decoration_v1::Mode,
-    ) {
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: zxdg_toplevel_decoration_v1::Mode) {
         let use_ssd = mode != zxdg_toplevel_decoration_v1::Mode::ClientSide;
         self.set_window_ssd(&toplevel, use_ssd);
         toplevel.with_pending_state(|state| {
@@ -1234,7 +1243,11 @@ impl XdgActivationHandler for VexelState {
         let target = self
             .space
             .elements()
-            .find(|w| w.toplevel().map(|t| t.wl_surface() == &surface).unwrap_or(false))
+            .find(|w| {
+                w.toplevel()
+                    .map(|t| t.wl_surface() == &surface)
+                    .unwrap_or(false)
+            })
             .cloned();
         if let Some(window) = target {
             let key = Self::surface_key(&surface);
@@ -1286,12 +1299,19 @@ impl InputMethodHandler for VexelState {
         self.mark_dirty();
     }
 
-    fn parent_geometry(&self, parent: &WlSurface) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+    fn parent_geometry(
+        &self,
+        parent: &WlSurface,
+    ) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
         let loc = self.surface_origin(parent).unwrap_or_default();
         let size = self
             .space
             .elements()
-            .find(|w| w.toplevel().map(|t| t.wl_surface() == parent).unwrap_or(false))
+            .find(|w| {
+                w.toplevel()
+                    .map(|t| t.wl_surface() == parent)
+                    .unwrap_or(false)
+            })
             .map(|w| w.geometry().size)
             .unwrap_or_else(|| (800, 600).into());
         smithay::utils::Rectangle::new(loc, size)
@@ -1388,6 +1408,9 @@ mod activation_tests {
         assert!(!activation_serial_valid(Serial::from(99), Some(enter)));
         assert!(!activation_serial_valid(Serial::from(150), None));
         // Serial wrap-around: a serial just after u32::MAX is newer than one before it.
-        assert!(activation_serial_valid(Serial::from(5), Some(Serial::from(u32::MAX - 5))));
+        assert!(activation_serial_valid(
+            Serial::from(5),
+            Some(Serial::from(u32::MAX - 5))
+        ));
     }
 }

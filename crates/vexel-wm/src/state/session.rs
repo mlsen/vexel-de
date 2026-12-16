@@ -126,7 +126,10 @@ impl VexelState {
 
                 let (tx, rx) = calloop_channel::channel::<()>();
                 if let Err(err) = self.loop_handle.insert_source(rx, |evt, _, state| {
-                    if matches!(evt, calloop_channel::Event::Msg(()) | calloop_channel::Event::Closed) {
+                    if matches!(
+                        evt,
+                        calloop_channel::Event::Msg(()) | calloop_channel::Event::Closed
+                    ) {
                         state.greeter_pid = None;
                         state.request_exit();
                     }
@@ -304,7 +307,9 @@ impl VexelState {
                     // the user closes it without pressing Dismiss.
                     match vexel_protocol::mark_welcome_done() {
                         Ok(()) => self.spawn_command("vexel-settings --welcome"),
-                        Err(err) => warn!(%err, "cannot write welcome marker; skipping welcome guide"),
+                        Err(err) => {
+                            warn!(%err, "cannot write welcome marker; skipping welcome guide")
+                        }
                     }
                 }
             }
@@ -431,8 +436,8 @@ impl VexelState {
         let preferred = self
             .theme
             .effective_cursor_theme(self.config.cursor_theme.as_deref());
-        let resolved = vexel_protocol::select_installed_cursor_theme(&preferred)
-            .unwrap_or(preferred);
+        let resolved =
+            vexel_protocol::select_installed_cursor_theme(&preferred).unwrap_or(preferred);
         let current = std::env::var("XCURSOR_THEME").unwrap_or_default();
         if current != resolved {
             std::env::set_var("XCURSOR_THEME", &resolved);
@@ -462,8 +467,8 @@ impl VexelState {
     pub fn apply_pointer_config_to_device(cfg: &PointerConfig, device: &mut LibinputDevice) {
         let is_touchpad = device.config_tap_finger_count() > 0;
         let name_lower = device.name().to_ascii_lowercase();
-        let is_trackpoint =
-            !is_touchpad && (name_lower.contains("trackpoint") || name_lower.contains("pointing stick"));
+        let is_trackpoint = !is_touchpad
+            && (name_lower.contains("trackpoint") || name_lower.contains("pointing stick"));
 
         if is_touchpad {
             let _ = device.config_tap_set_enabled(cfg.tap_to_click);
@@ -471,7 +476,10 @@ impl VexelState {
             if device.config_dwt_is_available() {
                 let _ = device.config_dwt_set_enabled(cfg.disable_while_typing);
             }
-            if device.config_click_methods().contains(&ClickMethod::Clickfinger) {
+            if device
+                .config_click_methods()
+                .contains(&ClickMethod::Clickfinger)
+            {
                 let _ = device.config_click_set_method(ClickMethod::Clickfinger);
             }
             if device.config_scroll_has_natural_scroll() {
@@ -484,7 +492,10 @@ impl VexelState {
             }
         } else if is_trackpoint {
             // Enable classic ThinkPad middle-button TrackPoint scrolling out of the box!
-            if device.config_scroll_methods().contains(&ScrollMethod::OnButtonDown) {
+            if device
+                .config_scroll_methods()
+                .contains(&ScrollMethod::OnButtonDown)
+            {
                 let _ = device.config_scroll_set_method(ScrollMethod::OnButtonDown);
             }
             if device.config_accel_is_available() {
@@ -578,7 +589,11 @@ impl VexelState {
                     .take(2)
                     .collect::<String>()
                     .to_ascii_uppercase();
-                if code.is_empty() { "US".to_string() } else { code }
+                if code.is_empty() {
+                    "US".to_string()
+                } else {
+                    code
+                }
             })
             .unwrap_or_else(|| "US".to_string());
 
@@ -693,10 +708,13 @@ impl VexelState {
         let theme_id = self.config.theme.clone();
         self.load_theme(&theme_id)?;
 
-        let scale_changed = self.config.ui_scale != prev_scale
-            || self.config.output_scales != prev_output_scales;
+        let scale_changed =
+            self.config.ui_scale != prev_scale || self.config.output_scales != prev_output_scales;
         if scale_changed {
-            let scale = self.config.ui_scale.unwrap_or(self.theme.typography.ui_scale);
+            let scale = self
+                .config
+                .ui_scale
+                .unwrap_or(self.theme.typography.ui_scale);
             self.apply_output_scale(scale);
             let overrides: Vec<(String, f32)> = self
                 .config
@@ -727,7 +745,10 @@ impl VexelState {
         }
         self.relayout_outputs();
         self.notify_shell("reload_config");
-        self.notify_shell(&format!("locale_changed {}", vexel_i18n::configured_locale()));
+        self.notify_shell(&format!(
+            "locale_changed {}",
+            vexel_i18n::configured_locale()
+        ));
         self.mark_dirty();
         Ok(())
     }
@@ -774,12 +795,14 @@ impl VexelState {
             return;
         };
         if self.last_user_activity.elapsed() >= std::time::Duration::from_secs(secs) {
-            info!(idle_secs = secs, "idle timeout reached — launching vexel-lock");
+            info!(
+                idle_secs = secs,
+                "idle timeout reached — launching vexel-lock"
+            );
             self.last_user_activity = Instant::now();
             self.spawn_command("vexel-lock");
         }
     }
-
 }
 
 /// Systemd unit name for a launched app: `app-vexel-<name>-<pid>.scope`.
@@ -859,10 +882,14 @@ fn move_into_app_scope(program: &str, pid: u32) {
 /// Loads the configuration: only `explicit` if given (`--config`), else the
 /// built-in defaults, the system config and the user's file layered on top
 /// of each other. Binds to themes that are not installed are dropped.
-pub fn load_vexel_config(explicit: Option<&Path>, themes_dir: &Path) -> Result<VexelConfig, String> {
+pub fn load_vexel_config(
+    explicit: Option<&Path>,
+    themes_dir: &Path,
+) -> Result<VexelConfig, String> {
     let mut cfg = match explicit {
         Some(path) => {
-            let cfg = VexelConfig::from_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let cfg =
+                VexelConfig::from_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
             info!(path = %path.display(), "loaded vexel.kdl");
             cfg
         }
@@ -883,7 +910,11 @@ pub fn load_vexel_config(explicit: Option<&Path>, themes_dir: &Path) -> Result<V
         }
     };
     let dropped = cfg.retain_known_theme_binds(|id| {
-        let file = if id.ends_with(".toml") { id.to_string() } else { format!("{id}.toml") };
+        let file = if id.ends_with(".toml") {
+            id.to_string()
+        } else {
+            format!("{id}.toml")
+        };
         !id.contains('/') && themes_dir.join(file).is_file()
     });
     if !dropped.is_empty() {
@@ -898,12 +929,18 @@ mod app_scope_tests {
 
     #[test]
     fn app_scope_names_are_valid_systemd_unit_names() {
-        assert_eq!(app_scope_unit_name("firefox", 42), "app-vexel-firefox-42.scope");
+        assert_eq!(
+            app_scope_unit_name("firefox", 42),
+            "app-vexel-firefox-42.scope"
+        );
         assert_eq!(
             app_scope_unit_name("/nix/store/abc-foo/bin/vexel-files", 7),
             "app-vexel-vexel-files-7.scope"
         );
-        assert_eq!(app_scope_unit_name("my app (beta)", 1), "app-vexel-my_app__beta_-1.scope");
+        assert_eq!(
+            app_scope_unit_name("my app (beta)", 1),
+            "app-vexel-my_app__beta_-1.scope"
+        );
         assert_eq!(app_scope_unit_name("", 9), "app-vexel-app-9.scope");
         assert_eq!(app_scope_unit_name("äöü", 3), "app-vexel-app-3.scope");
         let long = app_scope_unit_name(&"x".repeat(500), u32::MAX);

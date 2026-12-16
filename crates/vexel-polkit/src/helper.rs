@@ -153,7 +153,11 @@ fn authenticate_via_socket_stream(
 /// Verifies a user's password for `cookie` via polkit-128's socket-activated helper
 /// (`/run/polkit/agent-helper.socket`) when available, falling back to the classic
 /// setuid `polkit-agent-helper-1` binary.
-pub fn authenticate_with_helper(username: &str, cookie: &str, password: &str) -> Result<(), String> {
+pub fn authenticate_with_helper(
+    username: &str,
+    cookie: &str,
+    password: &str,
+) -> Result<(), String> {
     // 1. Prefer polkit >= 127 systemd socket activation (setuid-free, default on NixOS 26.11+)
     if Path::new(POLKIT_HELPER_SOCKET).exists() {
         if let Ok(stream) = UnixStream::connect(POLKIT_HELPER_SOCKET) {
@@ -172,7 +176,12 @@ pub fn authenticate_with_helper(username: &str, cookie: &str, password: &str) ->
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| vexel_i18n::tf("polkit.helper_spawn_failed", &[("helper", helper), ("error", &e.to_string())]))?;
+        .map_err(|e| {
+            vexel_i18n::tf(
+                "polkit.helper_spawn_failed",
+                &[("helper", helper), ("error", &e.to_string())],
+            )
+        })?;
 
     let mut stdin = match child.stdin.take() {
         Some(s) => s,

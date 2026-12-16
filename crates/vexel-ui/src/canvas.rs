@@ -369,9 +369,12 @@ impl Canvas {
                 for px_x in x0..x1 {
                     let off = (row + px_x as usize) * 4;
                     data[off] = (sr + (data[off] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                    data[off + 1] = (sg + (data[off + 1] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                    data[off + 2] = (sb + (data[off + 2] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                    data[off + 3] = (sa + (data[off + 3] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 1] =
+                        (sg + (data[off + 1] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 2] =
+                        (sb + (data[off + 2] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                    data[off + 3] =
+                        (sa + (data[off + 3] as u32 * inv_sa + 127) / 255).min(255) as u8;
                 }
             }
         }
@@ -713,9 +716,7 @@ impl Canvas {
             return;
         }
 
-        let r = radius
-            .clamp(0.0, (dst_w.min(dst_h) as f32) * 0.5)
-            .max(0.0);
+        let r = radius.clamp(0.0, (dst_w.min(dst_h) as f32) * 0.5).max(0.0);
         let r_ceil = r.ceil() as i32;
         let dw_f = dst_w as f32;
         let dh_f = dst_h as f32;
@@ -1357,7 +1358,12 @@ impl Canvas {
         let len = src.len().min(dst.len()) & !3;
         let src = &src[..len];
         let dst = &mut dst[..len];
-        for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+        for (s, d) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
             let px = u32::from_ne_bytes(*s);
             let bgra = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
             *d = bgra.to_ne_bytes();
@@ -1539,14 +1545,16 @@ mod tests {
 
         // Upscale 2x2 -> 4x4 onto white background: stays pure white without dark fringe
         let src2 = [
-            0, 0, 0, 0, 255, 255, 255, 255,
-            0, 0, 0, 0, 255, 255, 255, 255,
+            0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255,
         ];
         let mut c3 = Canvas::new(4, 4).unwrap();
         c3.clear(Color::WHITE);
         c3.draw_rgba_scaled_smooth(&src2, 2, 2, 0, 0, 4, 4);
         assert_eq!(&c3.as_rgba_bytes()[0..4], &[255, 255, 255, 255]);
-        assert_eq!(&c3.as_rgba_bytes()[((4 + 2) * 4)..((4 + 2) * 4 + 4)], &[255, 255, 255, 255]);
+        assert_eq!(
+            &c3.as_rgba_bytes()[((4 + 2) * 4)..((4 + 2) * 4 + 4)],
+            &[255, 255, 255, 255]
+        );
     }
 
     #[test]
@@ -1574,11 +1582,24 @@ mod tests {
         // Center seam should be smoothly blended between left & right colors
         let mid = (8 * 16 + 8) * 4;
         let b = blurred.as_rgba_bytes();
-        assert!(b[mid] > 40 && b[mid] < 200, "expected blurred red channel, got {}", b[mid]);
+        assert!(
+            b[mid] > 40 && b[mid] < 200,
+            "expected blurred red channel, got {}",
+            b[mid]
+        );
 
         let mut bar = Canvas::new(32, 16).unwrap();
         bar.clear(Color::TRANSPARENT);
-        bar.fill_frosted_backdrop(&blurred, 0.0, 0.0, 1.0, 1.0, Color::rgba(20, 24, 34, 180), 4.0, false);
+        bar.fill_frosted_backdrop(
+            &blurred,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            Color::rgba(20, 24, 34, 180),
+            4.0,
+            false,
+        );
         assert_eq!(bar.as_rgba_bytes()[3], 0); // top-left corner clipped
         let mid_bar = (8 * 32 + 16) * 4;
         assert_eq!(bar.as_rgba_bytes()[mid_bar + 3], 255); // interior opaque frosted glass

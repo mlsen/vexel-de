@@ -18,10 +18,7 @@ use smithay::{
         egl::{EGLContext, EGLDisplay},
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{
-            gles::GlesRenderer,
-            ImportDma,
-        },
+        renderer::{gles::GlesRenderer, ImportDma},
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{self, UdevBackend, UdevEvent},
     },
@@ -44,10 +41,7 @@ use smithay::{
         wayland_server::backend::GlobalId,
     },
     utils::{Clock, DeviceFd, Monotonic, Physical, Rectangle, Scale, Size, Transform},
-    wayland::{
-        dmabuf::DmabufFeedbackBuilder,
-        presentation::Refresh,
-    },
+    wayland::{dmabuf::DmabufFeedbackBuilder, presentation::Refresh},
 };
 use tracing::{error, info, warn};
 
@@ -197,21 +191,15 @@ fn send_output_frames(state: &VexelState, output: &Output, elapsed: Duration) {
                 }
             }
         }
-        window.send_frame(
-            output,
-            elapsed,
-            Some(Duration::ZERO),
-            |_, _| Some(output.clone()),
-        );
+        window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+            Some(output.clone())
+        });
     });
     let map = layer_map_for_output(output);
     for layer in map.layers() {
-        layer.send_frame(
-            output,
-            elapsed,
-            Some(Duration::ZERO),
-            |_, _| Some(output.clone()),
-        );
+        layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+            Some(output.clone())
+        });
     }
 }
 
@@ -237,14 +225,21 @@ fn match_configured_drm_mode(modes: &[DrmMode], wanted: &str) -> Option<DrmMode>
             )
         }),
         None => same_size.max_by_key(|m| {
-            (!m.flags().contains(ModeFlags::INTERLACE), mode_refresh_mhz(m))
+            (
+                !m.flags().contains(ModeFlags::INTERLACE),
+                mode_refresh_mhz(m),
+            )
         }),
     }
 }
 
 /// Mode configured for `output_name` (explicit `vexel.kdl` entry or matching monitor
 /// profile), if the connector offers it.
-fn configured_drm_mode(state: &VexelState, output_name: &str, modes: &[DrmMode]) -> Option<DrmMode> {
+fn configured_drm_mode(
+    state: &VexelState,
+    output_name: &str,
+    modes: &[DrmMode],
+) -> Option<DrmMode> {
     let wanted = state.config.outputs.get(output_name)?.mode.as_deref()?;
     match_configured_drm_mode(modes, wanted)
 }
@@ -277,7 +272,11 @@ fn pick_best_drm_mode(modes: &[DrmMode], preferred_env: Option<(u16, u16)>) -> O
         .copied()
         .filter(|m| !m.flags().contains(ModeFlags::INTERLACE))
         .collect();
-    let pool: &[DrmMode] = if progressive.is_empty() { modes } else { &progressive };
+    let pool: &[DrmMode] = if progressive.is_empty() {
+        modes
+    } else {
+        &progressive
+    };
     if let Some((ew, eh)) = preferred_env {
         if let Some(&m) = pool
             .iter()
@@ -292,8 +291,7 @@ fn pick_best_drm_mode(modes: &[DrmMode], preferred_env: Option<(u16, u16)>) -> O
         .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
         .or_else(|| pool.first())?;
     let target_size = preferred.size();
-    pool
-        .iter()
+    pool.iter()
         .filter(|m| m.size() == target_size)
         .max_by_key(|m| mode_refresh_mhz(m))
         .copied()
@@ -406,7 +404,12 @@ fn parse_dpi_from_dmi_sku(sku: &str) -> Option<f64> {
     None
 }
 
-fn compute_physical_dpi(width_px: u16, height_px: u16, phys_w_mm: u32, phys_h_mm: u32) -> Option<f64> {
+fn compute_physical_dpi(
+    width_px: u16,
+    height_px: u16,
+    phys_w_mm: u32,
+    phys_h_mm: u32,
+) -> Option<f64> {
     if phys_w_mm == 0 {
         return None;
     }
@@ -491,7 +494,10 @@ fn recommend_output_scale(
         return (dpi_to_recommended_scale(d, width_px, height_px), Some(d));
     }
 
-    (resolution_fallback_scale(width_px, height_px, fallback_scale), None)
+    (
+        resolution_fallback_scale(width_px, height_px, fallback_scale),
+        None,
+    )
 }
 
 pub fn run_drm_backend(
@@ -499,8 +505,9 @@ pub fn run_drm_backend(
     state: &mut VexelState,
     cli_scale_override: bool,
 ) -> Result<(), String> {
-    let (mut session, session_notifier) = LibSeatSession::new()
-        .map_err(|e| format!("failed to open libseat session (are you on a TTY with logind/seatd?): {e}"))?;
+    let (mut session, session_notifier) = LibSeatSession::new().map_err(|e| {
+        format!("failed to open libseat session (are you on a TTY with logind/seatd?): {e}")
+    })?;
 
     let seat_name = session.seat();
     info!(seat = %seat_name, "opened libseat session");
@@ -548,13 +555,13 @@ pub fn run_drm_backend(
         "initialized DRM device"
     );
 
-    let gbm = GbmDevice::new(drm_fd.clone())
-        .map_err(|e| format!("failed to create GbmDevice: {e}"))?;
+    let gbm =
+        GbmDevice::new(drm_fd.clone()).map_err(|e| format!("failed to create GbmDevice: {e}"))?;
 
     let egl_display = unsafe { EGLDisplay::new(gbm.clone()) }
         .map_err(|e| format!("failed to initialize EGLDisplay on GBM: {e}"))?;
-    let egl_context = EGLContext::new(&egl_display)
-        .map_err(|e| format!("failed to create EGLContext: {e}"))?;
+    let egl_context =
+        EGLContext::new(&egl_display).map_err(|e| format!("failed to create EGLContext: {e}"))?;
     let mut renderer = unsafe { GlesRenderer::new(egl_context) }
         .map_err(|e| format!("failed to create GlesRenderer: {e}"))?;
 
@@ -590,17 +597,17 @@ pub fn run_drm_backend(
                 .create_global::<VexelState>(&state.display_handle, dmabuf_formats)
         };
         state.dmabuf_global = Some(dmabuf_global);
-        info!(formats = format_count, "advertised zwp-linux-dmabuf-v1 global with SCANOUT tranche (DRM/GBM)");
+        info!(
+            formats = format_count,
+            "advertised zwp-linux-dmabuf-v1 global with SCANOUT tranche (DRM/GBM)"
+        );
     }
 
     // Advertise linux-drm-syncobj-v1 (Explicit Sync) whenever the kernel DRM device supports syncobj eventfd
     if smithay::wayland::drm_syncobj::supports_syncobj_eventfd(drm.device_fd()) {
-        state.drm_syncobj_state = Some(
-            smithay::wayland::drm_syncobj::DrmSyncobjState::new::<VexelState>(
-                &state.display_handle,
-                drm.device_fd().clone(),
-            ),
-        );
+        state.drm_syncobj_state = Some(smithay::wayland::drm_syncobj::DrmSyncobjState::new::<
+            VexelState,
+        >(&state.display_handle, drm.device_fd().clone()));
         info!("advertised wp-linux-drm-syncobj-v1 (Explicit Sync)");
     }
 
@@ -784,7 +791,11 @@ pub fn run_drm_backend(
         );
         let exporter = GbmFramebufferExporter::new(gbm.clone(), None);
 
-        let cursor_gbm = if no_hw_cursors { None } else { Some(gbm.clone()) };
+        let cursor_gbm = if no_hw_cursors {
+            None
+        } else {
+            Some(gbm.clone())
+        };
         let compositor = match DrmCompositor::new(
             &output,
             drm_surface,
@@ -858,7 +869,8 @@ pub fn run_drm_backend(
         .into();
 
     // Track VBlank completions & DRM errors per CRTC via shared map updated by drm_notifier
-    let vblank_done: Rc<RefCell<HashMap<crtc::Handle, bool>>> = Rc::new(RefCell::new(HashMap::new()));
+    let vblank_done: Rc<RefCell<HashMap<crtc::Handle, bool>>> =
+        Rc::new(RefCell::new(HashMap::new()));
     let vblank_cb = vblank_done.clone();
     let drm_error_seen = Rc::new(Cell::new(false));
     let drm_error_cb = drm_error_seen.clone();
@@ -900,7 +912,9 @@ pub fn run_drm_backend(
             if state.should_exit {
                 return Ok(());
             }
-            if state.damage_generation == gen_before && (pass > 0 || vblank_done.borrow().is_empty()) {
+            if state.damage_generation == gen_before
+                && (pass > 0 || vblank_done.borrow().is_empty())
+            {
                 break;
             }
         }
@@ -999,7 +1013,12 @@ pub fn run_drm_backend(
         if state.night_light_dirty {
             state.night_light_dirty = false;
             for s in &surfaces {
-                apply_crtc_gamma(&drm, s.crtc, state.night_light_enabled, state.night_light_temp_k);
+                apply_crtc_gamma(
+                    &drm,
+                    s.crtc,
+                    state.night_light_enabled,
+                    state.night_light_temp_k,
+                );
             }
         }
 
@@ -1044,7 +1063,9 @@ pub fn run_drm_backend(
         let check_hotplug = hotplug_pending.replace(false);
         let virtual_poll = is_virtual_drm
             && !udev_hotplug_active
-            && surfaces.iter().any(|s| s.last_mode_poll.elapsed() >= Duration::from_secs(2));
+            && surfaces
+                .iter()
+                .any(|s| s.last_mode_poll.elapsed() >= Duration::from_secs(2));
         if check_hotplug || virtual_poll {
             let mut layout_changed = false;
             let now = Instant::now();
@@ -1078,7 +1099,9 @@ pub fn run_drm_backend(
                         state.space.unmap_output(&removed.output);
                         state.outputs.retain(|o| o != &removed.output);
                         state.output_damage_gen.remove(&removed.output.name());
-                        state.display_handle.remove_global::<VexelState>(removed.global);
+                        state
+                            .display_handle
+                            .remove_global::<VexelState>(removed.global);
                         layout_changed = true;
                     } else {
                         idx += 1;
@@ -1127,7 +1150,9 @@ pub fn run_drm_backend(
                                     s.output.change_current_state(
                                         Some(out_mode),
                                         None,
-                                        scale_changed.then_some(smithay::output::Scale::Fractional(new_scale)),
+                                        scale_changed.then_some(
+                                            smithay::output::Scale::Fractional(new_scale),
+                                        ),
                                         None,
                                     );
                                     s.output.set_preferred(out_mode);
@@ -1146,10 +1171,15 @@ pub fn run_drm_backend(
                                         }
                                         let out_name = s.output.name();
                                         for window in state.space.elements() {
-                                            if state.output_for_window(window).as_ref().map(|o| o.name())
+                                            if state
+                                                .output_for_window(window)
+                                                .as_ref()
+                                                .map(|o| o.name())
                                                 == Some(out_name.clone())
                                             {
-                                                VexelState::set_window_preferred_scale(window, new_scale);
+                                                VexelState::set_window_preferred_scale(
+                                                    window, new_scale,
+                                                );
                                             }
                                         }
                                         state.title_cache.clear();
@@ -1219,7 +1249,11 @@ pub fn run_drm_backend(
                         continue;
                     };
 
-                    let drm_surface = match drm.create_surface(crtc_handle, drm_mode, &[conn_handle]) {
+                    let drm_surface = match drm.create_surface(
+                        crtc_handle,
+                        drm_mode,
+                        &[conn_handle],
+                    ) {
                         Ok(s) => s,
                         Err(err) => {
                             warn!(connector = ?conn_handle, error = %err, "hotplug: failed to create DrmSurface");
@@ -1227,7 +1261,8 @@ pub fn run_drm_backend(
                         }
                     };
 
-                    let conn_name = format!("{:?}-{}", conn_info.interface(), conn_info.interface_id());
+                    let conn_name =
+                        format!("{:?}-{}", conn_info.interface(), conn_info.interface_id());
                     let (phys_w, phys_h) = conn_info.size().unwrap_or((0, 0));
                     let (w, h) = drm_mode.size();
                     let refresh = mode_refresh_mhz(&drm_mode);
@@ -1271,7 +1306,11 @@ pub fn run_drm_backend(
                         GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
                     );
                     let exporter = GbmFramebufferExporter::new(gbm.clone(), None);
-                    let cursor_gbm = if no_hw_cursors { None } else { Some(gbm.clone()) };
+                    let cursor_gbm = if no_hw_cursors {
+                        None
+                    } else {
+                        Some(gbm.clone())
+                    };
                     let compositor = match DrmCompositor::new(
                         &output,
                         drm_surface,
@@ -1397,7 +1436,9 @@ pub fn run_drm_backend(
                         mode_changed = true;
                         info!(output = %name, width = nw, height = nh, refresh_mhz = mode_refresh_mhz(&target), "applied configured output mode");
                     }
-                    Err(err) => warn!(output = %name, error = %err, "failed to apply configured output mode"),
+                    Err(err) => {
+                        warn!(output = %name, error = %err, "failed to apply configured output mode")
+                    }
                 }
             }
             if mode_changed {
@@ -1454,21 +1495,21 @@ pub fn run_drm_backend(
                 // damage tracker, then force full-frame repaints across all swapchain slots so
                 // virtio-gpu/KMS never alternates between stale and newly-scaled buffers.
                 s.compositor.reset_buffer_ages();
-                s.compositor.set_output_mode_source(OutputModeSource::Static {
-                    size: s.phys_size,
-                    scale: Scale::from(cur_scale_f64),
-                    transform: s.output.current_transform(),
-                });
+                s.compositor
+                    .set_output_mode_source(OutputModeSource::Static {
+                        size: s.phys_size,
+                        scale: Scale::from(cur_scale_f64),
+                        transform: s.output.current_transform(),
+                    });
                 s.compositor.set_output_mode_source((&s.output).into());
                 s.force_full_frames = 4;
             }
 
             let out_name = s.output.name();
             let out_gen = state.output_damage_generation(&out_name);
-            let has_screencopy = state
-                .pending_screencopies
-                .iter()
-                .any(|r| !r.send_damage && (r.output_name == out_name || r.output_name == "unknown"));
+            let has_screencopy = state.pending_screencopies.iter().any(|r| {
+                !r.send_damage && (r.output_name == out_name || r.output_name == "unknown")
+            });
             // Periodic full repaints on virtual/software DRM are only needed while something
             // changed since the last full redraw; a static screen stays at 0 FPS.
             let need_full_refresh = s.force_full_frames > 0
@@ -1629,7 +1670,9 @@ pub fn run_drm_backend(
         let _ = state.display_handle.flush_clients();
         // All inputs, DRM VBlanks, Wayland clients, IPC & udev wake calloop immediately (0ms).
         // `drm_notifier` is an epoll FD, so waiting_vblank does not need 8ms busy-polling!
-        let any_waiting_vblank = surfaces.iter().any(|s| s.waiting_vblank && !s.dpms_powered_off);
+        let any_waiting_vblank = surfaces
+            .iter()
+            .any(|s| s.waiting_vblank && !s.dpms_powered_off);
         let any_pending_frame = surfaces.iter().any(|s| {
             !s.dpms_powered_off
                 && (state.output_damage_generation(&s.output.name()) != s.last_frame_sent_gen
@@ -1640,7 +1683,11 @@ pub fn run_drm_backend(
             let max_hz = surfaces
                 .iter()
                 .filter(|s| !s.dpms_powered_off)
-                .filter_map(|s| s.output.current_mode().map(|m| (m.refresh.max(24_000) / 1000) as u64))
+                .filter_map(|s| {
+                    s.output
+                        .current_mode()
+                        .map(|m| (m.refresh.max(24_000) / 1000) as u64)
+                })
                 .max()
                 .unwrap_or(60);
             (1000 / max_hz.max(24)).clamp(4, 16)
@@ -1674,22 +1721,34 @@ mod tests {
     fn physical_monitors_auto_scale_from_96_dpi_baseline() {
         let empty = HashMap::new();
         // 24" 1080p (92 DPI) -> 1.0 (even when default fallback_scale is 1.25 from vexel.kdl)
-        let (s, _) = recommend_output_scale("DP-1", 1920, 1080, 527, 296, false, None, &empty, 1.25, false);
+        let (s, _) = recommend_output_scale(
+            "DP-1", 1920, 1080, 527, 296, false, None, &empty, 1.25, false,
+        );
         assert_eq!(s, 1.0);
         // 27" 1440p (109 DPI) -> 1.0
-        let (s, _) = recommend_output_scale("DP-1", 2560, 1440, 597, 336, false, None, &empty, 1.25, false);
+        let (s, _) = recommend_output_scale(
+            "DP-1", 2560, 1440, 597, 336, false, None, &empty, 1.25, false,
+        );
         assert_eq!(s, 1.0);
         // 32" 4K (138 DPI) -> 1.5
-        let (s, _) = recommend_output_scale("DP-1", 3840, 2160, 708, 398, false, None, &empty, 1.25, false);
+        let (s, _) = recommend_output_scale(
+            "DP-1", 3840, 2160, 708, 398, false, None, &empty, 1.25, false,
+        );
         assert_eq!(s, 1.5);
         // 28" 3840x2560 (164 DPI) -> 1.75
-        let (s, _) = recommend_output_scale("DP-1", 3840, 2560, 594, 396, false, None, &empty, 1.25, false);
+        let (s, _) = recommend_output_scale(
+            "DP-1", 3840, 2560, 594, 396, false, None, &empty, 1.25, false,
+        );
         assert_eq!(s, 1.75);
         // 24" 4K (185 DPI) -> 2.0
-        let (s, _) = recommend_output_scale("DP-1", 3840, 2160, 527, 296, false, None, &empty, 1.25, false);
+        let (s, _) = recommend_output_scale(
+            "DP-1", 3840, 2160, 527, 296, false, None, &empty, 1.25, false,
+        );
         assert_eq!(s, 2.0);
         // 14" 1080p laptop (158 DPI) capped by 720p logical floor -> 1.5
-        let (s, _) = recommend_output_scale("eDP-1", 1920, 1080, 309, 174, false, None, &empty, 1.25, false);
+        let (s, _) = recommend_output_scale(
+            "eDP-1", 1920, 1080, 309, 174, false, None, &empty, 1.25, false,
+        );
         assert_eq!(s, 1.5);
     }
 
@@ -1697,16 +1756,49 @@ mod tests {
     fn virtual_drm_ignores_synthetic_100dpi_edid_and_uses_host_hint_or_resolution() {
         let empty = HashMap::new();
         // QEMU synthetic 100-DPI EDID on 2560x1440 with host DPI 163 -> 1.75 (not blocked by 1.25 fallback!)
-        let (s, dpi) = recommend_output_scale("Virtual-1", 2560, 1440, 650, 366, true, Some(163.0), &empty, 1.25, false);
+        let (s, dpi) = recommend_output_scale(
+            "Virtual-1",
+            2560,
+            1440,
+            650,
+            366,
+            true,
+            Some(163.0),
+            &empty,
+            1.25,
+            false,
+        );
         assert_eq!(s, 1.75);
         assert_eq!(dpi, Some(163.0));
 
         // QEMU synthetic 100-DPI EDID on 1920x1080 with host DPI 192 -> 1.5 (logical 1280x720)
-        let (s, _) = recommend_output_scale("Virtual-1", 1920, 1080, 488, 274, true, Some(192.0), &empty, 1.25, false);
+        let (s, _) = recommend_output_scale(
+            "Virtual-1",
+            1920,
+            1080,
+            488,
+            274,
+            true,
+            Some(192.0),
+            &empty,
+            1.25,
+            false,
+        );
         assert_eq!(s, 1.5);
 
         // Generic VM without host DPI hint maximized to 4K -> 1.75 resolution fallback
-        let (s, dpi) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, None, &empty, 1.25, false);
+        let (s, dpi) = recommend_output_scale(
+            "Virtual-1",
+            3840,
+            2160,
+            975,
+            549,
+            true,
+            None,
+            &empty,
+            1.25,
+            false,
+        );
         assert_eq!(s, 1.75);
         assert_eq!(dpi, None);
     }
@@ -1716,14 +1808,39 @@ mod tests {
         let mut per_out = HashMap::new();
         per_out.insert("Virtual-1".to_string(), 1.25);
 
-        let (s, _) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, Some(192.0), &per_out, 1.0, false);
+        let (s, _) = recommend_output_scale(
+            "Virtual-1",
+            3840,
+            2160,
+            975,
+            549,
+            true,
+            Some(192.0),
+            &per_out,
+            1.0,
+            false,
+        );
         assert_eq!(s, 1.25);
 
-        let (s, _) = recommend_output_scale("Virtual-1", 3840, 2160, 975, 549, true, Some(192.0), &per_out, 2.0, true);
+        let (s, _) = recommend_output_scale(
+            "Virtual-1",
+            3840,
+            2160,
+            975,
+            549,
+            true,
+            Some(192.0),
+            &per_out,
+            2.0,
+            true,
+        );
         assert_eq!(s, 2.0);
 
         assert_eq!(parse_dpi_from_dmi_sku("vexel-dpi:168"), Some(168.0));
-        assert_eq!(parse_dpi_from_dmi_sku("foo vexel-dpi:192.5 bar"), Some(192.5));
+        assert_eq!(
+            parse_dpi_from_dmi_sku("foo vexel-dpi:192.5 bar"),
+            Some(192.5)
+        );
         assert_eq!(parse_dpi_from_dmi_sku("not-a-dpi"), None);
     }
 }

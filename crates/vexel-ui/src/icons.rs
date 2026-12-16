@@ -133,7 +133,15 @@ pub fn decode_png_thumbnail(bytes: &[u8], max_dim: u32) -> Option<(IconPixmap, u
     };
 
     if w <= max_dim && h <= max_dim {
-        return Some((IconPixmap { width: w, height: h, rgba }, w, h));
+        return Some((
+            IconPixmap {
+                width: w,
+                height: h,
+                rgba,
+            },
+            w,
+            h,
+        ));
     }
 
     let scale = (max_dim as f32 / w as f32).min(max_dim as f32 / h as f32);
@@ -142,10 +150,14 @@ pub fn decode_png_thumbnail(bytes: &[u8], max_dim: u32) -> Option<(IconPixmap, u
     let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
     for dy in 0..dst_h {
         let sy0 = (dy as u64 * h as u64 / dst_h as u64) as u32;
-        let sy1 = (((dy + 1) as u64 * h as u64).div_ceil(dst_h as u64) as u32).min(h).max(sy0 + 1);
+        let sy1 = (((dy + 1) as u64 * h as u64).div_ceil(dst_h as u64) as u32)
+            .min(h)
+            .max(sy0 + 1);
         for dx in 0..dst_w {
             let sx0 = (dx as u64 * w as u64 / dst_w as u64) as u32;
-            let sx1 = (((dx + 1) as u64 * w as u64).div_ceil(dst_w as u64) as u32).min(w).max(sx0 + 1);
+            let sx1 = (((dx + 1) as u64 * w as u64).div_ceil(dst_w as u64) as u32)
+                .min(w)
+                .max(sx0 + 1);
             let mut r = 0u64;
             let mut g = 0u64;
             let mut b = 0u64;
@@ -173,7 +185,15 @@ pub fn decode_png_thumbnail(bytes: &[u8], max_dim: u32) -> Option<(IconPixmap, u
             out[dst_off + 3] = out_a;
         }
     }
-    Some((IconPixmap { width: dst_w, height: dst_h, rgba: out }, w, h))
+    Some((
+        IconPixmap {
+            width: dst_w,
+            height: dst_h,
+            rgba: out,
+        },
+        w,
+        h,
+    ))
 }
 
 /// Decodes a PNG file from bytes into straight-alpha RGBA8888 `IconPixmap`.
@@ -280,10 +300,7 @@ pub fn decode_svg_bytes(
     let h = (sz.height() * scale).round().max(1.0) as u32;
 
     let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
-    let tf = resvg::tiny_skia::Transform::from_scale(
-        w as f32 / sz.width(),
-        h as f32 / sz.height(),
-    );
+    let tf = resvg::tiny_skia::Transform::from_scale(w as f32 / sz.width(), h as f32 / sz.height());
     resvg::render(&tree, tf, &mut pixmap.as_mut());
 
     // Convert premultiplied RGBA -> straight RGBA
@@ -338,7 +355,10 @@ pub fn load_icon_file(
 
 fn read_user_gtk_icon_theme() -> Option<String> {
     let home = env::var("HOME").ok()?;
-    for rel in [".config/gtk-3.0/settings.ini", ".config/gtk-4.0/settings.ini"] {
+    for rel in [
+        ".config/gtk-3.0/settings.ini",
+        ".config/gtk-4.0/settings.ini",
+    ] {
         let p = PathBuf::from(&home).join(rel);
         let Ok(content) = fs::read_to_string(&p) else {
             continue;
@@ -509,7 +529,14 @@ fn search_theme_dir(theme_dir: &Path, stem: &str, prefer_panel: bool) -> Option<
         return None;
     }
     let categories: &[&str] = if prefer_panel {
-        &["panel", "status", "apps", "actions", "devices", "categories"]
+        &[
+            "panel",
+            "status",
+            "apps",
+            "actions",
+            "devices",
+            "categories",
+        ]
     } else {
         &[
             "apps",
@@ -523,17 +550,8 @@ fn search_theme_dir(theme_dir: &Path, stem: &str, prefer_panel: bool) -> Option<
         ]
     };
     let sizes: &[&str] = &[
-        "48x48",
-        "32x32",
-        "24x24",
-        "22x22",
-        "64x64",
-        "scalable",
-        "128x128",
-        "256x256",
-        "512x512",
-        "16x16",
-        "symbolic",
+        "48x48", "32x32", "24x24", "22x22", "64x64", "scalable", "128x128", "256x256", "512x512",
+        "16x16", "symbolic",
     ];
     let exts = ["png", "svg"];
 
@@ -638,7 +656,14 @@ fn collect_existing_theme_search_dirs(
     }
 
     let categories: &[&str] = if prefer_panel {
-        &["panel", "status", "apps", "actions", "devices", "categories"]
+        &[
+            "panel",
+            "status",
+            "apps",
+            "actions",
+            "devices",
+            "categories",
+        ]
     } else {
         &[
             "apps",
@@ -652,19 +677,12 @@ fn collect_existing_theme_search_dirs(
         ]
     };
     let sizes: &[&str] = &[
-        "scalable",
-        "64x64",
-        "48x48",
-        "128x128",
-        "256x256",
-        "512x512",
-        "32x32",
-        "24x24",
-        "22x22",
-        "16x16",
-        "symbolic",
+        "scalable", "64x64", "48x48", "128x128", "256x256", "512x512", "32x32", "24x24", "22x22",
+        "16x16", "symbolic",
     ];
-    let alt_sizes: &[&str] = &["scalable", "64", "48", "128", "256", "32", "24", "22", "16", "symbolic"];
+    let alt_sizes: &[&str] = &[
+        "scalable", "64", "48", "128", "256", "32", "24", "22", "16", "symbolic",
+    ];
 
     let mut dirs = Vec::new();
     for theme in &themes {
@@ -714,10 +732,7 @@ fn collect_existing_theme_search_dirs(
             }
         }
     }
-    for pix_dir in [
-        "/usr/share/pixmaps",
-        "/run/current-system/sw/share/pixmaps",
-    ] {
+    for pix_dir in ["/usr/share/pixmaps", "/run/current-system/sw/share/pixmaps"] {
         let p = PathBuf::from(pix_dir);
         if p.is_dir() && !dirs.contains(&p) {
             dirs.push(p);
@@ -958,7 +973,12 @@ impl IconLoader {
     ) -> Option<&IconPixmap> {
         let is_symbolic = icon_name.contains("-symbolic");
         let tint_key = if is_symbolic {
-            Some([symbolic_tint.r, symbolic_tint.g, symbolic_tint.b, symbolic_tint.a])
+            Some([
+                symbolic_tint.r,
+                symbolic_tint.g,
+                symbolic_tint.b,
+                symbolic_tint.a,
+            ])
         } else {
             None
         };

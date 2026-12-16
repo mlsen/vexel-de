@@ -79,7 +79,10 @@ pub fn compute_titlebar_layout(
     let h = client_size.h.max(60);
 
     let titlebar = Rectangle::new((client_loc.x, client_loc.y - tb_h).into(), (w, tb_h).into());
-    let outer = Rectangle::new((client_loc.x, client_loc.y - tb_h).into(), (w, h + tb_h).into());
+    let outer = Rectangle::new(
+        (client_loc.x, client_loc.y - tb_h).into(),
+        (w, h + tb_h).into(),
+    );
 
     let btn_h = (tb_h - 8).max(18);
     let btn_w = ((tb_h as f32) * 1.05).round() as i32;
@@ -189,7 +192,12 @@ pub fn hit_test(state: &VexelState, pos: Point<f64, Logical>) -> Option<HitResul
                 let right = px >= layout.outer.loc.x + layout.outer.size.w - resize_margin;
                 let top = py <= layout.outer.loc.y + resize_margin;
                 let bottom = py >= layout.outer.loc.y + layout.outer.size.h - resize_margin;
-                let edges = ResizeEdges { top, bottom, left, right };
+                let edges = ResizeEdges {
+                    top,
+                    bottom,
+                    left,
+                    right,
+                };
                 if edges.any() {
                     return Some(HitResult::Resize {
                         window: window.clone(),
@@ -259,7 +267,9 @@ fn with_alpha(mut c: [f32; 4], alpha: f32) -> [f32; 4] {
 /// Loads a custom PNG/JPG/WebP/BMP wallpaper image scaled to cover `(w, h)` cleanly.
 fn load_custom_wallpaper_canvas(path: &str, w: u32, h: u32) -> Option<Canvas> {
     let img = image::open(path).ok()?;
-    let resized = img.resize_to_fill(w, h, image::imageops::FilterType::Triangle).to_rgba8();
+    let resized = img
+        .resize_to_fill(w, h, image::imageops::FilterType::Triangle)
+        .to_rgba8();
     let mut canvas = Canvas::new(w, h)?;
     let dst = canvas.as_rgba_bytes_mut();
     let src = resized.as_raw();
@@ -363,7 +373,10 @@ pub fn push_wallpaper(
 
     // Allocation-free fast path on cache hit (wallpaper_cache holds <= 6 entries)
     let has_wp = state.wallpaper_cache.keys().any(|k| {
-        k.width == w && k.height == h && k.theme_id == theme_id_str && k.wallpaper_path == wp_path_str
+        k.width == w
+            && k.height == h
+            && k.theme_id == theme_id_str
+            && k.wallpaper_path == wp_path_str
     });
     let has_blur = !need_blur
         || state.blurred_wallpaper_cache.keys().any(|k| {
@@ -482,22 +495,31 @@ pub fn push_wallpaper(
     }
 
     if let Some((_, buf)) = state.wallpaper_cache.iter().find(|(k, _)| {
-        k.width == w && k.height == h && k.theme_id == theme_id_str && k.wallpaper_path == wp_path_str
+        k.width == w
+            && k.height == h
+            && k.theme_id == theme_id_str
+            && k.wallpaper_path == wp_path_str
     }) {
-        out.push(VexelRenderElement::Texture(TextureRenderElement::from_texture_buffer(
-            loc.to_f64().to_physical(scale),
-            buf,
-            None,
-            None,
-            Some(logical_size),
-            Kind::Unspecified,
-        )));
+        out.push(VexelRenderElement::Texture(
+            TextureRenderElement::from_texture_buffer(
+                loc.to_f64().to_physical(scale),
+                buf,
+                None,
+                None,
+                Some(logical_size),
+                Kind::Unspecified,
+            ),
+        ));
     }
 }
 
 fn app_badge_label(app_id: &str, title: &str) -> String {
     let id = app_id.to_ascii_lowercase();
-    if id.contains("term") || id.contains("foot") || id.contains("alacritty") || id.contains("kitty") {
+    if id.contains("term")
+        || id.contains("foot")
+        || id.contains("alacritty")
+        || id.contains("kitty")
+    {
         return ">_".to_string();
     }
     if id.contains("files") || id.contains("nautilus") || id.contains("thunar") {
@@ -521,7 +543,8 @@ fn app_badge_label(app_id: &str, title: &str) -> String {
     if id.contains("clip") {
         return "CB".to_string();
     }
-    if id.contains("firefox") || id.contains("chrom") || id.contains("brave") || id.contains("zen") {
+    if id.contains("firefox") || id.contains("chrom") || id.contains("brave") || id.contains("zen")
+    {
         return "WB".to_string();
     }
     let src = if !app_id.is_empty() { app_id } else { title };
@@ -560,7 +583,11 @@ fn compute_titlebar_chrome_geometry(
     let tb_w = layout.titlebar.size.w.max(24);
     let tb_h = layout.titlebar.size.h.max(20);
     let canvas_rect = Rectangle::new(
-        (layout.titlebar.loc.x - border_pad, layout.titlebar.loc.y - border_pad).into(),
+        (
+            layout.titlebar.loc.x - border_pad,
+            layout.titlebar.loc.y - border_pad,
+        )
+            .into(),
         (tb_w + border_pad * 2, tb_h + border_pad).into(),
     );
     let side_y = if rounded {
@@ -607,7 +634,11 @@ pub fn push_window_chrome(
     let bw = state.theme.geometry.border_width.max(1) as i32;
     let border_col = if is_focused {
         let c = color_or(&state.theme.colors.border_active, [0.3, 0.55, 0.96, 1.0]);
-        if is_fluent { with_alpha(c, 0.72) } else { c }
+        if is_fluent {
+            with_alpha(c, 0.72)
+        } else {
+            c
+        }
     } else if is_fluent {
         [0.62, 0.72, 0.93, 0.20]
     } else {
@@ -758,15 +789,20 @@ pub fn push_window_chrome(
                     tb_bg = tb_bg.with_alpha(if is_focused { 214 } else { 184 });
                 }
 
-                let accent = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
-                let err_col = Color::from_hex_or(&state.theme.colors.err, Color::rgba(229, 91, 105, 255));
+                let accent =
+                    Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+                let err_col =
+                    Color::from_hex_or(&state.theme.colors.err, Color::rgba(229, 91, 105, 255));
                 let divider = if is_fluent {
                     Color::rgba(158, 184, 236, 46)
                 } else {
                     Color::from_hex_or(&state.theme.colors.border, Color::rgba(40, 45, 59, 255))
                 };
                 let fg_pri = Color::from_hex_or(&state.theme.colors.text_primary, Color::WHITE);
-                let fg_sec = Color::from_hex_or(&state.theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+                let fg_sec = Color::from_hex_or(
+                    &state.theme.colors.text_secondary,
+                    Color::rgba(154, 163, 181, 255),
+                );
                 let icon_col = if is_focused { fg_pri } else { fg_sec };
                 let hover_bg = if is_light {
                     Color::rgba(15, 23, 42, 22)
@@ -789,7 +825,8 @@ pub fn push_window_chrome(
                     (border_col[2] * 255.0).round() as u8,
                     (border_col[3] * 255.0).round() as u8,
                 );
-                let out_logical = state.output_geometry_or_default(state.output_for_window(window).as_ref());
+                let out_logical =
+                    state.output_geometry_or_default(state.output_for_window(window).as_ref());
                 let (target_wp_w, target_wp_h) = wallpaper_px_size(out_logical.size, scale);
                 let blurred_match = if is_fluent {
                     state
@@ -859,19 +896,12 @@ pub fn push_window_chrome(
 
                 // Crisp top/side rounded border stroke aligned with outer solid borders below
                 if rounded {
-                    canvas.stroke_rounded_rect(
-                        0.0,
-                        0.0,
-                        w,
-                        h + radius,
-                        radius,
-                        bw_px,
-                        b_col,
-                    );
+                    canvas.stroke_rounded_rect(0.0, 0.0, w, h + radius, radius, bw_px, b_col);
                 }
 
                 // Left Mockup App Badge (`.win-app-badge`: accent_soft pill + monospace icon!)
-                let badge_x = pad_x + (layout.accent_badge.loc.x - layout.titlebar.loc.x) as f32 * s;
+                let badge_x =
+                    pad_x + (layout.accent_badge.loc.x - layout.titlebar.loc.x) as f32 * s;
                 let badge_h = (tb_h as f32 * 0.62).clamp(16.0, 22.0) * s;
                 let badge_w = badge_h * 1.18;
                 let badge_y = pad_y + (inner_h - badge_h) * 0.5;
@@ -903,8 +933,8 @@ pub fn push_window_chrome(
 
                 // Window title text
                 let title_x = (badge_x + badge_w + 8.0 * s).round() as i32;
-                let min_rel_x =
-                    (pad_x + (layout.min_btn.loc.x - layout.titlebar.loc.x) as f32 * s).round() as i32;
+                let min_rel_x = (pad_x + (layout.min_btn.loc.x - layout.titlebar.loc.x) as f32 * s)
+                    .round() as i32;
                 let title_w = (min_rel_x - 8 * tb_scale - title_x).max(0);
                 if title_w > 16 {
                     let ui_family = state.theme.typography.ui_font.clone();
@@ -951,7 +981,11 @@ pub fn push_window_chrome(
                         let bg = if kind == 3 { err_col } else { hover_bg };
                         canvas.fill_rounded_rect(bx, by, bw_f, bh_f, 4.0 * s, bg);
                     }
-                    let fg = if kind == 3 && is_hov { Color::WHITE } else { icon_col };
+                    let fg = if kind == 3 && is_hov {
+                        Color::WHITE
+                    } else {
+                        icon_col
+                    };
                     let cx = (bx + bw_f * 0.5).round() as i32;
                     let cy = (by + bh_f * 0.5).round() as i32;
                     let t = (1.5 * s).round().max(2.0) as i32;
@@ -995,8 +1029,22 @@ pub fn push_window_chrome(
                             let cx_f = bx + bw_f * 0.5;
                             let cy_f = by + bh_f * 0.5;
                             let stroke_w = (1.6 * s).max(2.0);
-                            canvas.draw_line_aa(cx_f - half, cy_f - half, cx_f + half, cy_f + half, stroke_w, fg);
-                            canvas.draw_line_aa(cx_f - half, cy_f + half, cx_f + half, cy_f - half, stroke_w, fg);
+                            canvas.draw_line_aa(
+                                cx_f - half,
+                                cy_f - half,
+                                cx_f + half,
+                                cy_f + half,
+                                stroke_w,
+                                fg,
+                            );
+                            canvas.draw_line_aa(
+                                cx_f - half,
+                                cy_f + half,
+                                cx_f + half,
+                                cy_f - half,
+                                stroke_w,
+                                fg,
+                            );
                         }
                         _ => {}
                     }
@@ -1031,14 +1079,18 @@ pub fn push_window_chrome(
         }
 
         if let Some(cached) = state.title_cache.get(win_key) {
-            out.push(VexelRenderElement::Texture(TextureRenderElement::from_texture_buffer(
-                canvas_loc.to_physical_precise_round::<_, i32>(scale).to_f64(),
-                &cached.buffer,
-                None,
-                None,
-                None,
-                Kind::Unspecified,
-            )));
+            out.push(VexelRenderElement::Texture(
+                TextureRenderElement::from_texture_buffer(
+                    canvas_loc
+                        .to_physical_precise_round::<_, i32>(scale)
+                        .to_f64(),
+                    &cached.buffer,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ),
+            ));
         }
     }
 
@@ -1055,7 +1107,11 @@ pub fn push_window_chrome(
                 out,
                 &mut chrome.borders[1],
                 Rectangle::new(
-                    (layout.outer.loc.x - bw, layout.outer.loc.y + layout.outer.size.h).into(),
+                    (
+                        layout.outer.loc.x - bw,
+                        layout.outer.loc.y + layout.outer.size.h,
+                    )
+                        .into(),
                     (layout.outer.size.w + bw * 2, bw).into(),
                 ),
                 border_col,
@@ -1064,7 +1120,10 @@ pub fn push_window_chrome(
             push_solid_cached(
                 out,
                 &mut chrome.borders[2],
-                Rectangle::new((layout.outer.loc.x - bw, side_y).into(), (bw, side_h).into()),
+                Rectangle::new(
+                    (layout.outer.loc.x - bw, side_y).into(),
+                    (bw, side_h).into(),
+                ),
                 border_col,
                 scale,
             );
@@ -1079,7 +1138,14 @@ pub fn push_window_chrome(
                 scale,
             );
         } else {
-            push_border_frame(out, &mut chrome.borders, layout.outer, bw, border_col, scale);
+            push_border_frame(
+                out,
+                &mut chrome.borders,
+                layout.outer,
+                bw,
+                border_col,
+                scale,
+            );
         }
         if !snapped {
             let shadow_outer = if top_radius > 2 {
@@ -1145,10 +1211,40 @@ fn push_border_frame(
     col: [f32; 4],
     scale: Scale<f64>,
 ) {
-    push_solid_cached(out, &mut buffers[0], Rectangle::new((r.loc.x - bw, r.loc.y - bw).into(), (r.size.w + bw * 2, bw).into()), col, scale);
-    push_solid_cached(out, &mut buffers[1], Rectangle::new((r.loc.x - bw, r.loc.y + r.size.h).into(), (r.size.w + bw * 2, bw).into()), col, scale);
-    push_solid_cached(out, &mut buffers[2], Rectangle::new((r.loc.x - bw, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
-    push_solid_cached(out, &mut buffers[3], Rectangle::new((r.loc.x + r.size.w, r.loc.y).into(), (bw, r.size.h).into()), col, scale);
+    push_solid_cached(
+        out,
+        &mut buffers[0],
+        Rectangle::new(
+            (r.loc.x - bw, r.loc.y - bw).into(),
+            (r.size.w + bw * 2, bw).into(),
+        ),
+        col,
+        scale,
+    );
+    push_solid_cached(
+        out,
+        &mut buffers[1],
+        Rectangle::new(
+            (r.loc.x - bw, r.loc.y + r.size.h).into(),
+            (r.size.w + bw * 2, bw).into(),
+        ),
+        col,
+        scale,
+    );
+    push_solid_cached(
+        out,
+        &mut buffers[2],
+        Rectangle::new((r.loc.x - bw, r.loc.y).into(), (bw, r.size.h).into()),
+        col,
+        scale,
+    );
+    push_solid_cached(
+        out,
+        &mut buffers[3],
+        Rectangle::new((r.loc.x + r.size.w, r.loc.y).into(), (bw, r.size.h).into()),
+        col,
+        scale,
+    );
 }
 
 /// Captures an offscreen live RGBA thumbnail (`<= max_w x max_h`) for a single visible window.
@@ -1174,8 +1270,8 @@ pub fn capture_window_rgba_thumb(
     let th = ((geo.size.h as f64 * scale_f).round() as i32).clamp(16, max_h as i32);
     let scale = Scale::from(scale_f);
 
-    let render_loc = Point::<i32, Logical>::from((-geo.loc.x, -geo.loc.y))
-        .to_physical_precise_round(scale);
+    let render_loc =
+        Point::<i32, Logical>::from((-geo.loc.x, -geo.loc.y)).to_physical_precise_round(scale);
     let elems = window.render_elements::<VexelRenderElement>(renderer, render_loc, scale, 1.0);
     if elems.is_empty() {
         return None;
@@ -1276,7 +1372,15 @@ pub fn push_alt_tab_overlay(
         entries: at
             .entries
             .iter()
-            .map(|e| (e.id, e.title.clone(), e.app_id.clone(), e.minimized, e.output.clone()))
+            .map(|e| {
+                (
+                    e.id,
+                    e.title.clone(),
+                    e.app_id.clone(),
+                    e.minimized,
+                    e.output.clone(),
+                )
+            })
             .collect(),
     };
 
@@ -1298,7 +1402,8 @@ pub fn push_alt_tab_overlay(
         let header_log: i32 = 34;
         let footer_log: i32 = 24;
 
-        let raw_w = pad_log * 2 + (max_cards as i32) * card_w_log + ((max_cards as i32) - 1) * gap_log;
+        let raw_w =
+            pad_log * 2 + (max_cards as i32) * card_w_log + ((max_cards as i32) - 1) * gap_log;
         let panel_w_log = raw_w.clamp(340, (out_geo.size.w - 48).max(340));
         let panel_h_log = header_log + card_h_log + footer_log + pad_log * 2;
 
@@ -1310,17 +1415,28 @@ pub fn push_alt_tab_overlay(
 
         let is_fluent = state.theme.effects.blur_radius > 0;
         let c_bg_raw = Color::from_hex_or(&state.theme.colors.bg, Color::rgba(20, 23, 31, 255));
-        let c_bg = if is_fluent { c_bg_raw.with_alpha(232) } else { c_bg_raw.with_alpha(248) };
+        let c_bg = if is_fluent {
+            c_bg_raw.with_alpha(232)
+        } else {
+            c_bg_raw.with_alpha(248)
+        };
         let c_surf = Color::from_hex_or(&state.theme.colors.surface, Color::rgba(28, 33, 44, 255));
         let c_border = if is_fluent {
             Color::rgba(158, 184, 236, 76)
         } else {
             Color::from_hex_or(&state.theme.colors.border, Color::rgba(46, 52, 68, 255))
         };
-        let c_accent = Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+        let c_accent =
+            Color::from_hex_or(&state.theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let c_text = Color::from_hex_or(&state.theme.colors.text_primary, Color::WHITE);
-        let c_sec = Color::from_hex_or(&state.theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
-        let c_muted = Color::from_hex_or(&state.theme.colors.text_muted, Color::rgba(104, 114, 134, 255));
+        let c_sec = Color::from_hex_or(
+            &state.theme.colors.text_secondary,
+            Color::rgba(154, 163, 181, 255),
+        );
+        let c_muted = Color::from_hex_or(
+            &state.theme.colors.text_muted,
+            Color::rgba(104, 114, 134, 255),
+        );
 
         let ui_font = state.theme.typography.ui_font.clone();
         let mono_font = state.theme.typography.mono_font.clone();
@@ -1365,12 +1481,25 @@ pub fn push_alt_tab_overlay(
         } else {
             canvas.fill_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, c_bg);
         }
-        canvas.stroke_rounded_rect(0.0, 0.0, buf_w as f32, buf_h as f32, radius, (1.5 * s).max(2.0), c_border);
+        canvas.stroke_rounded_rect(
+            0.0,
+            0.0,
+            buf_w as f32,
+            buf_h as f32,
+            radius,
+            (1.5 * s).max(2.0),
+            c_border,
+        );
 
         // Header: full selected window title (+ pagination counter if > 6 windows)
         let sel_entry = &at.entries[at.selected.min(at.entries.len() - 1)];
         let header_title = if at.entries.len() > max_cards {
-            format!("{}  ({}/{})", sel_entry.title, at.selected + 1, at.entries.len())
+            format!(
+                "{}  ({}/{})",
+                sel_entry.title,
+                at.selected + 1,
+                at.entries.len()
+            )
         } else {
             sel_entry.title.clone()
         };
@@ -1405,7 +1534,8 @@ pub fn push_alt_tab_overlay(
 
         let inner_w = buf_w as f32 - pad * 2.0;
         let gap = gap_log as f32 * s;
-        let cw = ((inner_w - gap * (slice.len().saturating_sub(1)) as f32) / slice.len().max(1) as f32)
+        let cw = ((inner_w - gap * (slice.len().saturating_sub(1)) as f32)
+            / slice.len().max(1) as f32)
             .min(card_w_log as f32 * s);
         let total_row_w = cw * slice.len() as f32 + gap * slice.len().saturating_sub(1) as f32;
         let row_x0 = (buf_w as f32 - total_row_w) * 0.5;
@@ -1471,7 +1601,11 @@ pub fn push_alt_tab_overlay(
                     pill_w,
                     pill_h,
                     4.0 * s,
-                    if is_sel { c_accent } else { c_bg.with_alpha(220) },
+                    if is_sel {
+                        c_accent
+                    } else {
+                        c_bg.with_alpha(220)
+                    },
                 );
                 state.text_engine.draw_text(
                     &mut canvas,
@@ -1500,7 +1634,11 @@ pub fn push_alt_tab_overlay(
                     b_sz,
                     b_sz,
                     8.0 * s,
-                    if is_sel { c_accent } else { c_accent.with_alpha(38) },
+                    if is_sel {
+                        c_accent
+                    } else {
+                        c_accent.with_alpha(38)
+                    },
                 );
                 state.text_engine.draw_text(
                     &mut canvas,
@@ -1729,7 +1867,11 @@ pub fn push_snap_preview_at(
     let draw_loc = full.loc - origin_offset;
     let preview = Rectangle::new(
         (draw_loc.x + pad, draw_loc.y + pad).into(),
-        ((full.size.w - pad * 2).max(16), (full.size.h - pad * 2).max(16)).into(),
+        (
+            (full.size.w - pad * 2).max(16),
+            (full.size.h - pad * 2).max(16),
+        )
+            .into(),
     );
 
     let accent = color_or(&state.theme.colors.accent, [0.3, 0.55, 0.96, 1.0]);
@@ -1789,7 +1931,10 @@ pub fn push_snap_divider(
         // Subtle resting grab-handle pill at vertical center so snap-group resizing is discoverable
         let pill_h = 56.min(area_h.max(1));
         let pill_y = area_y - origin_offset.y + (area_h - pill_h) / 2;
-        let rect = Rectangle::new((div_x - origin_offset.x - 2, pill_y).into(), (4, pill_h).into());
+        let rect = Rectangle::new(
+            (div_x - origin_offset.x - 2, pill_y).into(),
+            (4, pill_h).into(),
+        );
         let muted = color_or(&state.theme.colors.border_active, accent);
         push_solid_cached(
             out,
@@ -1811,7 +1956,9 @@ pub fn push_monitor_seam(
 ) {
     let col = color_or(&state.theme.colors.border_active, [0.3, 0.55, 0.96, 1.0]);
     if state.seam_buffers.len() <= seam_idx {
-        state.seam_buffers.resize_with(seam_idx + 1, SolidColorBuffer::default);
+        state
+            .seam_buffers
+            .resize_with(seam_idx + 1, SolidColorBuffer::default);
     }
     push_solid_cached(
         out,
@@ -1829,8 +1976,8 @@ mod tests {
     use super::*;
 
     fn test_theme() -> Theme {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../themes/catppuccin-mocha.toml");
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-mocha.toml");
         Theme::from_file(path).expect("load catppuccin-mocha test theme")
     }
 
@@ -1855,7 +2002,10 @@ mod tests {
             assert_eq!(g.canvas_rect.loc.y, layout.outer.loc.y - bw);
             assert_eq!(g.canvas_rect.loc.y + g.canvas_rect.size.h, g.side_y);
             assert_eq!(g.side_y, client_loc.y);
-            assert_eq!(g.side_y + g.side_h, layout.outer.loc.y + layout.outer.size.h);
+            assert_eq!(
+                g.side_y + g.side_h,
+                layout.outer.loc.y + layout.outer.size.h
+            );
         }
     }
 

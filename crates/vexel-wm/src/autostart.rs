@@ -266,7 +266,8 @@ mod tests {
 
     #[test]
     fn respects_hidden_only_show_in_not_show_in_and_dedup() {
-        let base = std::env::temp_dir().join(format!("vexel-autostart-test-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("vexel-autostart-test-{}", std::process::id()));
         let user_dir = base.join("user");
         let sys_dir = base.join("sys");
         let _ = fs::remove_dir_all(&base);

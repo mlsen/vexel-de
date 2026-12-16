@@ -403,7 +403,11 @@ impl FilesRenderer {
         None
     }
 
-    pub fn hit_test_scrollbar(&self, logical_x: f64, logical_y: f64) -> Option<(usize, ScrollbarMetrics, ScrollbarHit)> {
+    pub fn hit_test_scrollbar(
+        &self,
+        logical_x: f64,
+        logical_y: f64,
+    ) -> Option<(usize, ScrollbarMetrics, ScrollbarHit)> {
         let px = (logical_x * self.render_scale as f64) as f32;
         let py = (logical_y * self.render_scale as f64) as f32;
         let slop = 4.0 * self.render_scale;
@@ -474,8 +478,10 @@ impl FilesRenderer {
         let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let accent_txt = Color::from_hex_or(&theme.colors.accent_text, Color::WHITE);
         let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
-        let text_sec =
-            Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let text_sec = Color::from_hex_or(
+            &theme.colors.text_secondary,
+            Color::rgba(154, 163, 181, 255),
+        );
         let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
         let ok_col = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
         let warn_col = Color::from_hex_or(&theme.colors.warn, Color::rgba(229, 160, 67, 255));
@@ -688,12 +694,7 @@ impl FilesRenderer {
             };
             if enabled && self.hovered.as_ref() == Some(&hit) {
                 canvas.fill_rounded_rect(
-                    r.x as f32,
-                    r.y as f32,
-                    r.w as f32,
-                    r.h as f32,
-                    r_sm,
-                    hover_bg,
+                    r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
                 );
             }
             text.draw_text(
@@ -817,9 +818,17 @@ impl FilesRenderer {
         rx -= btn_gap;
 
         let right_btns: [(String, UiHit, bool); 4] = [
-            (vexel_i18n::t("files.split"), UiHit::ToggleDualPane, dual_pane),
+            (
+                vexel_i18n::t("files.split"),
+                UiHit::ToggleDualPane,
+                dual_pane,
+            ),
             (".Dot".into(), UiHit::ToggleHidden, show_hidden),
-            (vexel_i18n::t("files.btn_new_folder"), UiHit::NewFolder, false),
+            (
+                vexel_i18n::t("files.btn_new_folder"),
+                UiHit::NewFolder,
+                false,
+            ),
             (">_ Term".into(), UiHit::OpenTerminal, false),
         ];
         for (lbl, hit, active) in right_btns {
@@ -1107,17 +1116,7 @@ impl FilesRenderer {
             let inp_h = (bar_h as f32 - 6.0 * s).max(18.0 * s);
             let inp_y = body_y as f32 + (bar_h as f32 - inp_h) * 0.5;
             let draw_res = input.render(
-                canvas,
-                text,
-                inp_x,
-                inp_y,
-                inp_w,
-                inp_h,
-                s,
-                theme,
-                "",
-                mono_sz,
-                None,
+                canvas, text, inp_x, inp_y, inp_w, inp_h, s, theme, "", mono_sz, None,
             );
             self.inline_input_draw = Some(draw_res);
 
@@ -1162,7 +1161,11 @@ impl FilesRenderer {
                     .filter_map(|&i| p.entries.get(i))
                     .map(|e| e.size)
                     .sum();
-                format!("  ·  {} selected ({})", p.selected_set.len(), format_size(sel_bytes))
+                format!(
+                    "  ·  {} selected ({})",
+                    p.selected_set.len(),
+                    format_size(sel_bytes)
+                )
             } else {
                 p.entries
                     .get(p.selected)
@@ -1322,21 +1325,11 @@ impl FilesRenderer {
                     );
                 } else if is_cur {
                     canvas.fill_rounded_rect(
-                        r.x as f32,
-                        r.y as f32,
-                        r.w as f32,
-                        r.h as f32,
-                        r_sm,
-                        sel_bg,
+                        r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, sel_bg,
                     );
                 } else if self.hovered.as_ref() == Some(&hit) {
                     canvas.fill_rounded_rect(
-                        r.x as f32,
-                        r.y as f32,
-                        r.w as f32,
-                        r.h as f32,
-                        r_sm,
-                        hover_bg,
+                        r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
                     );
                 }
 
@@ -1447,21 +1440,11 @@ impl FilesRenderer {
 
                     if is_cur {
                         canvas.fill_rounded_rect(
-                            r.x as f32,
-                            r.y as f32,
-                            r.w as f32,
-                            r.h as f32,
-                            r_sm,
-                            sel_bg,
+                            r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, sel_bg,
                         );
                     } else if self.hovered.as_ref() == Some(&row_hit) {
                         canvas.fill_rounded_rect(
-                            r.x as f32,
-                            r.y as f32,
-                            r.w as f32,
-                            r.h as f32,
-                            r_sm,
-                            hover_bg,
+                            r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
                         );
                     }
 
@@ -1585,12 +1568,7 @@ impl FilesRenderer {
 
                     if self.hovered.as_ref() == Some(&row_hit) {
                         canvas.fill_rounded_rect(
-                            r.x as f32,
-                            r.y as f32,
-                            r.w as f32,
-                            r.h as f32,
-                            r_sm,
-                            hover_bg,
+                            r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
                         );
                     }
 
@@ -1675,7 +1653,8 @@ impl FilesRenderer {
                 // "+ Verbinden..." action button
                 let conn_r = Rect {
                     x: (8.0 * s).round() as i32,
-                    y: (sy + (4.0 * s).round() as i32).min(status_y - btn_connect_h - (6.0 * s).round() as i32),
+                    y: (sy + (4.0 * s).round() as i32)
+                        .min(status_y - btn_connect_h - (6.0 * s).round() as i32),
                     w: sidebar_w - (16.0 * s).round() as i32,
                     h: btn_connect_h,
                 };
@@ -1779,8 +1758,7 @@ impl FilesRenderer {
             };
             let size_w = (84.0 * s).round() as i32;
             let sb_w = (10.0 * s).round() as i32;
-            let name_w =
-                (pw - size_w - kind_w - mod_w - sb_w - (12.0 * s).round() as i32).max(90);
+            let name_w = (pw - size_w - kind_w - mod_w - sb_w - (12.0 * s).round() as i32).max(90);
 
             let arrow = if pane.sort_asc { " ▲" } else { " ▼" };
             let cols: [(SortColumn, String, i32, i32, TextAlign); 4] = [
@@ -1827,12 +1805,7 @@ impl FilesRenderer {
                 let hit = UiHit::SortBy(p_idx, col_id);
                 if self.hovered.as_ref() == Some(&hit) {
                     canvas.fill_rounded_rect(
-                        r.x as f32,
-                        r.y as f32,
-                        r.w as f32,
-                        r.h as f32,
-                        r_sm,
-                        hover_bg,
+                        r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
                     );
                 }
                 let txt = if pane.sort_col == col_id {
@@ -1984,7 +1957,9 @@ impl FilesRenderer {
                         canvas.fill_rect_fast(row_r.x, row_r.y, row_r.w, row_r.h, row_alt);
                     }
 
-                    let badge_col = kind_color(entry.kind, accent, warn_col, ok_col, err_col, info_col, text_sec);
+                    let badge_col = kind_color(
+                        entry.kind, accent, warn_col, ok_col, err_col, info_col, text_sec,
+                    );
                     let bx = px + (10.0 * s).round() as i32;
 
                     let mut drew_thumb = false;
@@ -2207,8 +2182,7 @@ impl FilesRenderer {
                 self.visible_rows_per_pane[p_idx] = vis_rows;
 
                 // Distribute remaining horizontal slack gently across tiles or center grid cleanly
-                let grid_total_w =
-                    (cols as i32) * tile_w + ((cols as i32) - 1).max(0) * gap_x;
+                let grid_total_w = (cols as i32) * tile_w + ((cols as i32) - 1).max(0) * gap_x;
                 let grid_x0 = px + pad_x + ((inner_w - grid_total_w).max(0) / 2);
 
                 let total_rows = pane.entries.len().div_ceil(cols);
@@ -2304,13 +2278,7 @@ impl FilesRenderer {
                         let prev_y = ty_tile + prev_pad_top;
 
                         let badge_col = kind_color(
-                            entry.kind,
-                            accent,
-                            warn_col,
-                            ok_col,
-                            err_col,
-                            info_col,
-                            text_sec,
+                            entry.kind, accent, warn_col, ok_col, err_col, info_col, text_sec,
                         );
 
                         let mut drew_thumb = false;
@@ -2342,7 +2310,8 @@ impl FilesRenderer {
                         if !drew_thumb {
                             if entry.is_dir {
                                 let fw = (prev_w as f32 * 0.72).round() as i32;
-                                let fh = (fw as f32 * 0.76).round().min(prev_h as f32 * 0.86) as i32;
+                                let fh =
+                                    (fw as f32 * 0.76).round().min(prev_h as f32 * 0.86) as i32;
                                 let fx = prev_x + (prev_w - fw) / 2;
                                 let fy = prev_y + (prev_h - fh) / 2;
                                 draw_folder_icon(canvas, fx, fy, fw, fh, warn_col, s);
@@ -2415,7 +2384,9 @@ impl FilesRenderer {
                         };
                         let (line1, line2) =
                             wrap_filename_two_lines(&entry.name, text_w as f32, text, lbl_style);
-                        text.draw_text(canvas, &line1, text_x, text_y, text_w, lbl_line_h, lbl_style);
+                        text.draw_text(
+                            canvas, &line1, text_x, text_y, text_w, lbl_line_h, lbl_style,
+                        );
                         if let Some(l2) = line2 {
                             text.draw_text(
                                 canvas,
@@ -2503,8 +2474,14 @@ impl FilesRenderer {
                     .entries
                     .iter()
                     .filter_map(|e| match e {
-                        ContextMenuEntry::Item { label, shortcut, .. } => {
-                            let sc_w = if shortcut.is_empty() { 0 } else { (82.0 * s).round() as i32 };
+                        ContextMenuEntry::Item {
+                            label, shortcut, ..
+                        } => {
+                            let sc_w = if shortcut.is_empty() {
+                                0
+                            } else {
+                                (82.0 * s).round() as i32
+                            };
                             Some(text.measure_width(label, label_style).ceil() as i32 + sc_w)
                         }
                         ContextMenuEntry::Separator => None,
@@ -2720,7 +2697,13 @@ impl FilesRenderer {
         // =====================================================================
         if let Some(dlg) = net_dialog {
             // Subtle backdrop scrim
-            canvas.fill_rect_fast(0, 0, w, h, Color::rgba(0, 0, 0, if is_light { 70 } else { 135 }));
+            canvas.fill_rect_fast(
+                0,
+                0,
+                w,
+                h,
+                Color::rgba(0, 0, 0, if is_light { 70 } else { 135 }),
+            );
 
             let is_smb = dlg.protocol == NetworkProtocol::Smb;
             let has_shares = !dlg.discovered_shares.is_empty();
@@ -2794,7 +2777,10 @@ impl FilesRenderer {
             let ptab_h = (28.0 * s).round() as i32;
             let ptab_gap = (8.0 * s).round() as i32;
             let ptab_w = (inner_w - ptab_gap) / 2;
-            for (i, proto) in [NetworkProtocol::Smb, NetworkProtocol::Nfs].into_iter().enumerate() {
+            for (i, proto) in [NetworkProtocol::Smb, NetworkProtocol::Nfs]
+                .into_iter()
+                .enumerate()
+            {
                 let pr = Rect {
                     x: mx + pad + (i as i32) * (ptab_w + ptab_gap),
                     y: cy,
@@ -2963,7 +2949,11 @@ impl FilesRenderer {
             } else {
                 vexel_i18n::t("files.net_export")
             };
-            let share_ph = if is_smb { "z. B. media" } else { "z. B. /export/media" };
+            let share_ph = if is_smb {
+                "z. B. media"
+            } else {
+                "z. B. /export/media"
+            };
             draw_field(
                 canvas,
                 text,
@@ -3239,7 +3229,8 @@ impl FilesRenderer {
                     align: TextAlign::Center,
                 },
             );
-            self.modal_hit_zones.push((cancel_r, UiHit::NetDialogCancel));
+            self.modal_hit_zones
+                .push((cancel_r, UiHit::NetDialogCancel));
 
             canvas.fill_rounded_rect(
                 sub_r.x as f32,
@@ -3294,7 +3285,14 @@ impl FilesRenderer {
                 .clamp(6.0 * s, (w as f32 - pill_w - 6.0 * s).max(6.0 * s));
             let gy = ((drag.y as f32) * buf_scale + 14.0 * s)
                 .clamp(6.0 * s, (h as f32 - pill_h - 6.0 * s).max(6.0 * s));
-            canvas.fill_rounded_rect(gx, gy + 2.0 * s, pill_w, pill_h, 6.0 * s, Color::rgba(0, 0, 0, 95));
+            canvas.fill_rounded_rect(
+                gx,
+                gy + 2.0 * s,
+                pill_w,
+                pill_h,
+                6.0 * s,
+                Color::rgba(0, 0, 0, 95),
+            );
             canvas.fill_rounded_rect(gx, gy, pill_w, pill_h, 6.0 * s, accent.with_alpha(232));
             text.draw_text_ellipsized(
                 canvas,
@@ -3398,15 +3396,7 @@ fn draw_thumb_in_box(
 }
 
 /// Crisp vector folder icon (tab + body + subtle highlight sheen).
-fn draw_folder_icon(
-    canvas: &mut Canvas,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    col: Color,
-    s: f32,
-) {
+fn draw_folder_icon(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, col: Color, s: f32) {
     if w < 8 || h < 6 {
         return;
     }
@@ -3685,8 +3675,14 @@ mod tests {
     #[test]
     fn net_field_cycles_appropriately_per_protocol() {
         assert_eq!(NetField::Host.next(NetworkProtocol::Smb), NetField::Share);
-        assert_eq!(NetField::Share.next(NetworkProtocol::Smb), NetField::Username);
-        assert_eq!(NetField::Password.next(NetworkProtocol::Smb), NetField::Host);
+        assert_eq!(
+            NetField::Share.next(NetworkProtocol::Smb),
+            NetField::Username
+        );
+        assert_eq!(
+            NetField::Password.next(NetworkProtocol::Smb),
+            NetField::Host
+        );
         assert_eq!(NetField::Host.next(NetworkProtocol::Nfs), NetField::Share);
         assert_eq!(NetField::Share.next(NetworkProtocol::Nfs), NetField::Host);
     }

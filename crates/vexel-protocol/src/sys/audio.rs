@@ -34,7 +34,10 @@ pub struct AudioSnapshot {
 
 impl AudioSnapshot {
     pub fn default_sink(&self) -> Option<&AudioDevice> {
-        self.sinks.iter().find(|s| s.is_default).or_else(|| self.sinks.first())
+        self.sinks
+            .iter()
+            .find(|s| s.is_default)
+            .or_else(|| self.sinks.first())
     }
 
     pub fn default_source(&self) -> Option<&AudioDevice> {
@@ -53,7 +56,11 @@ fn extract_volume_pct(vol_val: &Value) -> u8 {
     let mut cnt: u32 = 0;
     for ch in obj.values() {
         if let Some(pct_str) = ch.get("value_percent").and_then(|v| v.as_str()) {
-            if let Some(n) = pct_str.trim().strip_suffix('%').and_then(|s| s.parse::<u32>().ok()) {
+            if let Some(n) = pct_str
+                .trim()
+                .strip_suffix('%')
+                .and_then(|s| s.parse::<u32>().ok())
+            {
                 sum += n.min(150);
                 cnt += 1;
             }
@@ -98,7 +105,11 @@ pub fn parse_pactl_devices_json(
             .unwrap_or(&name)
             .to_string();
         let muted = item.get("mute").and_then(|v| v.as_bool()).unwrap_or(false);
-        let volume_pct = item.get("volume").map(extract_volume_pct).unwrap_or(50).min(100);
+        let volume_pct = item
+            .get("volume")
+            .map(extract_volume_pct)
+            .unwrap_or(50)
+            .min(100);
         let is_default = !default_name.is_empty() && name == default_name;
         out.push(AudioDevice {
             index,
@@ -110,9 +121,11 @@ pub fn parse_pactl_devices_json(
         });
     }
     out.sort_by(|a, b| {
-        b.is_default
-            .cmp(&a.is_default)
-            .then_with(|| a.description.to_ascii_lowercase().cmp(&b.description.to_ascii_lowercase()))
+        b.is_default.cmp(&a.is_default).then_with(|| {
+            a.description
+                .to_ascii_lowercase()
+                .cmp(&b.description.to_ascii_lowercase())
+        })
     });
     out
 }
@@ -125,7 +138,11 @@ pub fn parse_pactl_streams_json(json_str: &str) -> Vec<AudioStream> {
     for item in items {
         let index = item.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let muted = item.get("mute").and_then(|v| v.as_bool()).unwrap_or(false);
-        let volume_pct = item.get("volume").map(extract_volume_pct).unwrap_or(100).min(100);
+        let volume_pct = item
+            .get("volume")
+            .map(extract_volume_pct)
+            .unwrap_or(100)
+            .min(100);
         let props = item.get("properties");
         let app_name = props
             .and_then(|p| p.get("application.name"))
@@ -169,8 +186,11 @@ pub fn query_audio_snapshot() -> AudioSnapshot {
     if let Some(out) = run_cmd_timeout("pactl", &["--format=json", "list", "sinks"], t) {
         if out.status.success() {
             snap.available = true;
-            snap.sinks =
-                parse_pactl_devices_json(&String::from_utf8_lossy(&out.stdout), &default_sink, false);
+            snap.sinks = parse_pactl_devices_json(
+                &String::from_utf8_lossy(&out.stdout),
+                &default_sink,
+                false,
+            );
         }
     }
     if let Some(out) = run_cmd_timeout("pactl", &["--format=json", "list", "sources"], t) {
@@ -193,14 +213,22 @@ pub fn query_audio_snapshot() -> AudioSnapshot {
 
 pub fn set_default_sink(name: &str) -> Result<String, String> {
     cmd_result_msg(
-        run_cmd_timeout("pactl", &["set-default-sink", name], Duration::from_millis(1500)),
+        run_cmd_timeout(
+            "pactl",
+            &["set-default-sink", name],
+            Duration::from_millis(1500),
+        ),
         "Output device updated",
     )
 }
 
 pub fn set_default_source(name: &str) -> Result<String, String> {
     cmd_result_msg(
-        run_cmd_timeout("pactl", &["set-default-source", name], Duration::from_millis(1500)),
+        run_cmd_timeout(
+            "pactl",
+            &["set-default-source", name],
+            Duration::from_millis(1500),
+        ),
         "Input device updated",
     )
 }

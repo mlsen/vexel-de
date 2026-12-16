@@ -23,7 +23,10 @@ fn push_unique_term(list: &mut Vec<String>, primary: &str, candidate: &str) {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(primary) {
         return;
     }
-    if !list.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+    if !list
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
         list.push(trimmed.to_string());
     }
 }
@@ -87,7 +90,8 @@ pub fn find_app_for_id<'a>(apps: &'a [DesktopApp], needle: &str) -> Option<&'a D
                 .unwrap_or(false)
             || a.desktop_id.eq_ignore_ascii_case(&q)
             || a.name.eq_ignore_ascii_case(&q)
-            || (!a.desktop_id.is_empty() && q.ends_with(&format!(".{}", a.desktop_id.to_ascii_lowercase())))
+            || (!a.desktop_id.is_empty()
+                && q.ends_with(&format!(".{}", a.desktop_id.to_ascii_lowercase())))
     })
 }
 
@@ -136,7 +140,12 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
             "ST",
             "preferences-system",
             "vexel-settings",
-            &["Settings", "Preferences", "System Settings", "Control Center"],
+            &[
+                "Settings",
+                "Preferences",
+                "System Settings",
+                "Control Center",
+            ],
             "config theme display monitor wifi bluetooth audio keyboard",
         ),
         builtin_vexel_app(
@@ -181,7 +190,13 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
             "DK",
             "drive-harddisk",
             "vexel-disk",
-            &["Disk Usage", "Storage Analyzer", "Baobab", "Speicherplatz", "Aufräumen"],
+            &[
+                "Disk Usage",
+                "Storage Analyzer",
+                "Baobab",
+                "Speicherplatz",
+                "Aufräumen",
+            ],
             "disk space storage cleanup treemap sunburst cache nix gc",
         ),
         builtin_vexel_app(
@@ -379,7 +394,23 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
 
 fn clean_exec(raw: &str) -> String {
     raw.split_whitespace()
-        .filter(|tok| !matches!(*tok, "%u" | "%U" | "%f" | "%F" | "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m"))
+        .filter(|tok| {
+            !matches!(
+                *tok,
+                "%u" | "%U"
+                    | "%f"
+                    | "%F"
+                    | "%i"
+                    | "%c"
+                    | "%k"
+                    | "%d"
+                    | "%D"
+                    | "%n"
+                    | "%N"
+                    | "%v"
+                    | "%m"
+            )
+        })
         .map(|tok| tok.trim_matches('"'))
         .collect::<Vec<_>>()
         .join(" ")
@@ -498,8 +529,14 @@ mod tests {
             .expect("vexel-settings builtin present");
         let en_score = score_desktop_app("Settings", settings).expect("English query matches");
         let de_score = score_desktop_app("Einstellungen", settings).expect("German query matches");
-        assert!(en_score > 800, "expected high score for English 'Settings', got {en_score}");
-        assert!(de_score > 800, "expected high score for German 'Einstellungen', got {de_score}");
+        assert!(
+            en_score > 800,
+            "expected high score for English 'Settings', got {en_score}"
+        );
+        assert!(
+            de_score > 800,
+            "expected high score for German 'Einstellungen', got {de_score}"
+        );
     }
 
     #[test]

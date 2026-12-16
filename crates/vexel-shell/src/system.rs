@@ -112,11 +112,21 @@ enum SysCmd {
     ToggleWifi(bool),
     SetBrightness(u8),
     ToggleBluetooth(bool),
-    RefreshNetwork { rescan: bool },
-    ConnectWifi { ssid: String, password: Option<String> },
+    RefreshNetwork {
+        rescan: bool,
+    },
+    ConnectWifi {
+        ssid: String,
+        password: Option<String>,
+    },
     DisconnectNetDevice(String),
-    ToggleVpn { uuid: String, active: bool },
-    RefreshBluetooth { scan: bool },
+    ToggleVpn {
+        uuid: String,
+        active: bool,
+    },
+    RefreshBluetooth {
+        scan: bool,
+    },
     ConnectBt(String),
     DisconnectBt(String),
     PairBt(String),
@@ -277,7 +287,8 @@ impl SystemWorker {
                         toggle_mic_mute_blocking();
                     }
                     if let Some(act) = media_ctrl {
-                        let _ = run_cmd_status_timeout("playerctl", &[act], Duration::from_millis(900));
+                        let _ =
+                            run_cmd_status_timeout("playerctl", &[act], Duration::from_millis(900));
                         thread::sleep(Duration::from_millis(120));
                         want_media_refresh = true;
                     }
@@ -415,7 +426,8 @@ impl SystemWorker {
                                 && idle_tick.is_multiple_of(3);
                         }
                         if ev_audio {
-                            if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl) {
+                            if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl)
+                            {
                                 last_status.volume_pct = vol;
                                 last_status.muted = muted;
                                 last_status.audio_available = true;
@@ -452,7 +464,8 @@ impl SystemWorker {
                     if want_audio_refresh || want_bright_refresh || want_media_refresh {
                         // Fast targeted update: NEVER run nmcli/bluetoothctl during volume/brightness/media interactions!
                         if want_audio_refresh {
-                            if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl) {
+                            if let Some((vol, muted)) = read_audio_wpctl().or_else(read_audio_pactl)
+                            {
                                 last_status.volume_pct = vol;
                                 last_status.muted = muted;
                                 last_status.audio_available = true;
@@ -758,16 +771,28 @@ fn toggle_audio_mute_blocking() {
 
 fn toggle_mic_mute_blocking() {
     let t = Duration::from_millis(900);
-    if run_cmd_status_timeout("wpctl", &["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], t) {
+    if run_cmd_status_timeout(
+        "wpctl",
+        &["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"],
+        t,
+    ) {
         return;
     }
-    let _ = run_cmd_status_timeout("pactl", &["set-source-mute", "@DEFAULT_SOURCE@", "toggle"], t);
+    let _ = run_cmd_status_timeout(
+        "pactl",
+        &["set-source-mute", "@DEFAULT_SOURCE@", "toggle"],
+        t,
+    );
 }
 
 fn read_network_nmcli() -> Option<(NetKind, String, bool)> {
     let t = Duration::from_millis(1200);
     let wifi_on = run_cmd_output_timeout("nmcli", &["radio", "wifi"], t)
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("enabled"))
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .eq_ignore_ascii_case("enabled")
+        })
         .unwrap_or(false);
 
     let out = run_cmd_output_timeout("nmcli", &["-t", "-f", "TYPE,STATE,CONNECTION", "device"], t)?;
@@ -838,8 +863,16 @@ fn read_network_sysfs() -> Option<(NetKind, String, bool)> {
         if state == "up" {
             let is_wifi = entry.path().join("wireless").exists();
             return Some((
-                if is_wifi { NetKind::Wifi } else { NetKind::Ethernet },
-                if is_wifi { "Wi-Fi".to_string() } else { format!("LAN ({name})") },
+                if is_wifi {
+                    NetKind::Wifi
+                } else {
+                    NetKind::Ethernet
+                },
+                if is_wifi {
+                    "Wi-Fi".to_string()
+                } else {
+                    format!("LAN ({name})")
+                },
                 is_wifi,
             ));
         }
@@ -849,7 +882,11 @@ fn read_network_sysfs() -> Option<(NetKind, String, bool)> {
 
 fn toggle_wifi_blocking(currently_enabled: bool) {
     let target = if currently_enabled { "off" } else { "on" };
-    let _ = run_cmd_status_timeout("nmcli", &["radio", "wifi", target], Duration::from_millis(1500));
+    let _ = run_cmd_status_timeout(
+        "nmcli",
+        &["radio", "wifi", target],
+        Duration::from_millis(1500),
+    );
 }
 
 fn read_backlight_pct() -> Option<u8> {
@@ -948,13 +985,19 @@ pub fn spawn_sleep_lock_watcher() {
             ) else {
                 return;
             };
-            let acquire_delay_lock = |p: &zbus::blocking::Proxy<'_>| -> Option<zbus::zvariant::OwnedFd> {
-                p.call::<_, _, zbus::zvariant::OwnedFd>(
-                    "Inhibit",
-                    &("sleep", "VEXEL DE", "Lock screen before system suspend", "delay"),
-                )
-                .ok()
-            };
+            let acquire_delay_lock =
+                |p: &zbus::blocking::Proxy<'_>| -> Option<zbus::zvariant::OwnedFd> {
+                    p.call::<_, _, zbus::zvariant::OwnedFd>(
+                        "Inhibit",
+                        &(
+                            "sleep",
+                            "VEXEL DE",
+                            "Lock screen before system suspend",
+                            "delay",
+                        ),
+                    )
+                    .ok()
+                };
             let mut lock_fd = acquire_delay_lock(&proxy);
             let Ok(mut signals) = proxy.receive_signal("PrepareForSleep") else {
                 return;
@@ -1113,7 +1156,11 @@ fn read_bluetooth_status() -> BluetoothStatus {
 
 fn toggle_bluetooth_blocking(currently_powered: bool) {
     let target = if currently_powered { "off" } else { "on" };
-    let _ = run_cmd_status_timeout("bluetoothctl", &["power", target], Duration::from_millis(1500));
+    let _ = run_cmd_status_timeout(
+        "bluetoothctl",
+        &["power", target],
+        Duration::from_millis(1500),
+    );
 }
 
 #[cfg(test)]
@@ -1123,9 +1170,14 @@ mod tests {
     #[test]
     fn parses_wpctl_and_pactl_volumes() {
         assert_eq!(parse_wpctl_volume("Volume: 0.72\n"), Some((72, false)));
-        assert_eq!(parse_wpctl_volume("Volume: 0.45 [MUTED]\n"), Some((45, true)));
         assert_eq!(
-            parse_pactl_volume("Volume: front-left: 42598 /  65% / -11.20 dB,   front-right: 42598 /  65%"),
+            parse_wpctl_volume("Volume: 0.45 [MUTED]\n"),
+            Some((45, true))
+        );
+        assert_eq!(
+            parse_pactl_volume(
+                "Volume: front-left: 42598 /  65% / -11.20 dB,   front-right: 42598 /  65%"
+            ),
             Some(65)
         );
     }
@@ -1146,8 +1198,12 @@ mod tests {
 
     #[test]
     fn parses_bluetoothctl_output() {
-        assert!(parse_bluetoothctl_powered("Controller AA:BB\n\tPowered: yes\n"));
-        assert!(!parse_bluetoothctl_powered("Controller AA:BB\n\tPowered: no\n"));
+        assert!(parse_bluetoothctl_powered(
+            "Controller AA:BB\n\tPowered: yes\n"
+        ));
+        assert!(!parse_bluetoothctl_powered(
+            "Controller AA:BB\n\tPowered: no\n"
+        ));
         assert_eq!(
             parse_bluetoothctl_connected("Device 11:22:33:44:55:66 Sony WH-1000XM5\n"),
             Some("Sony WH-1000XM5".to_string())
@@ -1156,7 +1212,8 @@ mod tests {
 
     #[test]
     fn parses_playerctl_mpris_metadata() {
-        let playing = parse_playerctl_metadata("Playing\tspotify\tDaft Punk\tVeridis Quo\n").unwrap();
+        let playing =
+            parse_playerctl_metadata("Playing\tspotify\tDaft Punk\tVeridis Quo\n").unwrap();
         assert!(playing.playing);
         assert_eq!(playing.player, "spotify");
         assert_eq!(playing.artist, "Daft Punk");

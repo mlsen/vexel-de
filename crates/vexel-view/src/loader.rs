@@ -18,7 +18,12 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
-    pub fn from_dynamic(path: PathBuf, file_size: u64, format_label: String, img: DynamicImage) -> Self {
+    pub fn from_dynamic(
+        path: PathBuf,
+        file_size: u64,
+        format_label: String,
+        img: DynamicImage,
+    ) -> Self {
         // `into_rgba8` reuses the buffer for RGBA sources and frees the source early otherwise.
         let rgba_img = img.into_rgba8();
         let (width, height) = rgba_img.dimensions();
@@ -216,9 +221,8 @@ pub fn scan_folder_images(target: &Path) -> (Vec<PathBuf>, usize) {
     let active_idx = focus_file
         .and_then(|f| {
             let canon = fs::canonicalize(&f).unwrap_or(f.clone());
-            list.iter().position(|p| {
-                p == &f || fs::canonicalize(p).ok().as_ref() == Some(&canon)
-            })
+            list.iter()
+                .position(|p| p == &f || fs::canonicalize(p).ok().as_ref() == Some(&canon))
         })
         .unwrap_or(0);
 
@@ -241,7 +245,12 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
     let (w, h) = dim_reader
         .into_dimensions()
         .map_err(|e| format!("Bilddimensionen ungültig: {e}"))?;
-    if w == 0 || h == 0 || w > MAX_VIEW_DIM || h > MAX_VIEW_DIM || (w as u64) * (h as u64) > MAX_VIEW_PIXELS {
+    if w == 0
+        || h == 0
+        || w > MAX_VIEW_DIM
+        || h > MAX_VIEW_DIM
+        || (w as u64) * (h as u64) > MAX_VIEW_PIXELS
+    {
         return Err(format!("Bild zu groß ({w}x{h})"));
     }
     let mut reader = image::ImageReader::open(path)
@@ -354,7 +363,8 @@ pub fn parse_basic_exif_bytes(data: &[u8]) -> Vec<(String, String)> {
             };
             for i in 0..entries.min(64) {
                 let eoff = ifd_off + 2 + i * 12;
-                let (Some(tag), Some(typ), Some(cnt)) = (rd16(eoff), rd16(eoff + 2), rd32(eoff + 4))
+                let (Some(tag), Some(typ), Some(cnt)) =
+                    (rd16(eoff), rd16(eoff + 2), rd32(eoff + 4))
                 else {
                     break;
                 };
@@ -506,7 +516,9 @@ impl ImagePrefetcher {
         self.cached_bytes = self.cached_bytes.saturating_add(img.rgba.len());
         self.lru.push_back(path.clone());
         self.cache.insert(path, img);
-        while self.lru.len() > 1 && (self.lru.len() > self.max_entries || self.cached_bytes > self.max_bytes) {
+        while self.lru.len() > 1
+            && (self.lru.len() > self.max_entries || self.cached_bytes > self.max_bytes)
+        {
             if let Some(oldest) = self.lru.pop_front() {
                 if let Some(evicted) = self.cache.remove(&oldest) {
                     self.cached_bytes = self.cached_bytes.saturating_sub(evicted.rgba.len());
@@ -586,7 +598,7 @@ mod tests {
         tiff.extend_from_slice(&42u16.to_le_bytes());
         tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
         tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
-        // Tag 0x010F (Make), type 2 (ASCII), count 6 ("VEXEL\0"), value offset = 26
+                                                     // Tag 0x010F (Make), type 2 (ASCII), count 6 ("VEXEL\0"), value offset = 26
         tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
         tiff.extend_from_slice(&2u16.to_le_bytes());
         tiff.extend_from_slice(&6u32.to_le_bytes());

@@ -247,11 +247,7 @@ impl Dispatch<XdgToplevelDragV1, ToplevelDragData> for VexelState {
                 if let Some(ref drag) = state.active_toplevel_drag {
                     if drag.data_source_id == data.data_source_id && !drag.ended {
                         // Allow cleanup if pointer grab is already gone (defensive against buggy clients)
-                        if state
-                            .seat
-                            .get_pointer()
-                            .is_some_and(|p| p.is_grabbed())
-                        {
+                        if state.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
                             resource.post_error(
                                 xdg_toplevel_drag_v1::Error::OngoingDrag,
                                 "cannot destroy xdg_toplevel_drag while drag is ongoing",

@@ -264,24 +264,53 @@ pub enum IpcMethod {
     ListWindows,
     ListOutputs,
     GetDesktops,
-    SwitchDesktop { desktop: u8 },
-    MoveWindowToDesktop { id: u64, desktop: u8 },
-    ToggleWindowSticky { id: u64 },
+    SwitchDesktop {
+        desktop: u8,
+    },
+    MoveWindowToDesktop {
+        id: u64,
+        desktop: u8,
+    },
+    ToggleWindowSticky {
+        id: u64,
+    },
     GetKeyboardLayout,
     SwitchKeyboardLayout,
     GetNightLight,
-    SetNightLight { enabled: bool, temp_k: Option<u32> },
-    SetVrr { mode: VrrMode },
-    FocusWindow { id: u64 },
-    MinimizeWindow { id: u64 },
-    ToggleWindow { id: u64 },
-    CloseWindow { id: u64 },
+    SetNightLight {
+        enabled: bool,
+        temp_k: Option<u32>,
+    },
+    SetVrr {
+        mode: VrrMode,
+    },
+    FocusWindow {
+        id: u64,
+    },
+    MinimizeWindow {
+        id: u64,
+    },
+    ToggleWindow {
+        id: u64,
+    },
+    CloseWindow {
+        id: u64,
+    },
     ShowDesktop,
-    SetTheme { name: String },
+    SetTheme {
+        name: String,
+    },
     GetLocale,
-    SetLocale { locale: String },
-    SetScale { scale: f32 },
-    SetOutputScale { name: String, scale: f32 },
+    SetLocale {
+        locale: String,
+    },
+    SetScale {
+        scale: f32,
+    },
+    SetOutputScale {
+        name: String,
+        scale: f32,
+    },
     SetOutputConfig {
         name: String,
         #[serde(default)]
@@ -299,16 +328,32 @@ pub enum IpcMethod {
         #[serde(default)]
         refresh_mhz: Option<i32>,
     },
-    SnapFocused { zone: SnapZone },
-    Spawn { command: String },
-    CaptureScreen { path: String },
+    SnapFocused {
+        zone: SnapZone,
+    },
+    Spawn {
+        command: String,
+    },
+    CaptureScreen {
+        path: String,
+    },
     /// Capture a downscaled live RGBA thumbnail (`VXSH` format) for a single window (e.g. taskbar hover preview)
-    CaptureWindowThumbnail { id: u64, path: String },
-    SetClipboard { text: Option<String>, png_path: Option<String> },
+    CaptureWindowThumbnail {
+        id: u64,
+        path: String,
+    },
+    SetClipboard {
+        text: Option<String>,
+        png_path: Option<String>,
+    },
     /// Hot-restart vexel-shell (optionally using a specific binary path for rapid UI dev iteration)
-    RestartShell { bin: Option<String> },
+    RestartShell {
+        bin: Option<String>,
+    },
     /// Override/clear directory checked first for `vexel-*` binaries during live development
-    SetDevBinDir { dir: Option<String> },
+    SetDevBinDir {
+        dir: Option<String>,
+    },
     /// Return a comprehensive JSON snapshot of live compositor state for debugging & automation
     DebugDump,
     Reload,

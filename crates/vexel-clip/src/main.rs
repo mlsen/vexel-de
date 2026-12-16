@@ -302,7 +302,10 @@ impl ClipApp {
             Keysym::End => InputKey::End,
             Keysym::BackSpace => InputKey::BackSpace,
             Keysym::Delete => InputKey::Delete,
-            _ => sym.key_char().map(InputKey::Char).unwrap_or(InputKey::Other),
+            _ => sym
+                .key_char()
+                .map(InputKey::Char)
+                .unwrap_or(InputKey::Other),
         };
         match self.search_input.handle_key(
             key,
@@ -361,18 +364,29 @@ impl ClipApp {
 
         let is_fluent = self.theme.effects.blur_radius > 0;
         let c_bg_raw = Color::from_hex_or(&self.theme.colors.bg, Color::rgba(19, 22, 30, 255));
-        let c_bg = if is_fluent { c_bg_raw.with_alpha(232) } else { c_bg_raw.with_alpha(250) };
+        let c_bg = if is_fluent {
+            c_bg_raw.with_alpha(232)
+        } else {
+            c_bg_raw.with_alpha(250)
+        };
         let c_surf = Color::from_hex_or(&self.theme.colors.surface, Color::rgba(28, 33, 44, 255));
         let c_border = if is_fluent {
             Color::rgba(158, 184, 236, 72)
         } else {
             Color::from_hex_or(&self.theme.colors.border, Color::rgba(46, 52, 68, 255))
         };
-        let c_accent = Color::from_hex_or(&self.theme.colors.accent, Color::rgba(76, 139, 245, 255));
+        let c_accent =
+            Color::from_hex_or(&self.theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let c_accent_txt = Color::from_hex_or(&self.theme.colors.accent_text, Color::WHITE);
         let c_text = Color::from_hex_or(&self.theme.colors.text_primary, Color::WHITE);
-        let c_sec = Color::from_hex_or(&self.theme.colors.text_secondary, Color::rgba(160, 170, 190, 255));
-        let c_muted = Color::from_hex_or(&self.theme.colors.text_muted, Color::rgba(108, 118, 138, 255));
+        let c_sec = Color::from_hex_or(
+            &self.theme.colors.text_secondary,
+            Color::rgba(160, 170, 190, 255),
+        );
+        let c_muted = Color::from_hex_or(
+            &self.theme.colors.text_muted,
+            Color::rgba(108, 118, 138, 255),
+        );
         let c_ok = Color::from_hex_or(&self.theme.colors.ok, Color::rgba(82, 206, 142, 255));
         let c_err = Color::from_hex_or(&self.theme.colors.err, Color::rgba(235, 92, 102, 255));
 
@@ -411,7 +425,10 @@ impl ClipApp {
             .map(|at| at.elapsed() <= Duration::from_secs(4))
             .unwrap_or(false);
         let clear_lbl = if clear_armed {
-            vexel_i18n::tf("ux.confirm_clear_clip", &[("count", &unpinned_count.to_string())])
+            vexel_i18n::tf(
+                "ux.confirm_clear_clip",
+                &[("count", &unpinned_count.to_string())],
+            )
         } else {
             vexel_i18n::t("clip.clear")
         };
@@ -441,7 +458,11 @@ impl ClipApp {
             clr_h,
             6.0 * s,
             1.0,
-            if clear_armed || clr_hov { c_err } else { c_border },
+            if clear_armed || clr_hov {
+                c_err
+            } else {
+                c_border
+            },
         );
         self.text_engine.draw_text(
             canvas,
@@ -454,7 +475,11 @@ impl ClipApp {
                 font_family: ui_font,
                 size: 10.5 * s,
                 bold: clr_hov || clear_armed,
-                color: if clr_hov || clear_armed { Color::WHITE } else { c_sec },
+                color: if clr_hov || clear_armed {
+                    Color::WHITE
+                } else {
+                    c_sec
+                },
                 align: TextAlign::Center,
                 ..Default::default()
             },
@@ -490,7 +515,14 @@ impl ClipApp {
         let mut list_y = srch_y + srch_h + 10.0 * s;
         if let Some(ref err_txt) = self.error_banner {
             let err_h = 22.0 * s;
-            canvas.fill_rounded_rect(pad, list_y - 4.0 * s, w - pad * 2.0, err_h, 5.0 * s, c_err.with_alpha(40));
+            canvas.fill_rounded_rect(
+                pad,
+                list_y - 4.0 * s,
+                w - pad * 2.0,
+                err_h,
+                5.0 * s,
+                c_err.with_alpha(40),
+            );
             self.text_engine.draw_text_ellipsized(
                 canvas,
                 err_txt,
@@ -590,7 +622,15 @@ impl ClipApp {
                             thumb_h.round() as i32,
                             5.0 * s,
                         );
-                        canvas.stroke_rounded_rect(bx, ty, thumb_w, thumb_h, 5.0 * s, 1.0, c_border);
+                        canvas.stroke_rounded_rect(
+                            bx,
+                            ty,
+                            thumb_w,
+                            thumb_h,
+                            5.0 * s,
+                            1.0,
+                            c_border,
+                        );
                         left_used_w = thumb_w;
                     }
                 }
@@ -703,7 +743,11 @@ impl ClipApp {
                     pin_w,
                     btn_h,
                     5.0 * s,
-                    if pin_hov || entry.pinned { c_accent.with_alpha(64) } else { Color::rgba(0, 0, 0, 38) },
+                    if pin_hov || entry.pinned {
+                        c_accent.with_alpha(64)
+                    } else {
+                        Color::rgba(0, 0, 0, 38)
+                    },
                 );
                 let pin_lbl = if entry.pinned {
                     vexel_i18n::t("ux.btn_unpin")
@@ -741,7 +785,11 @@ impl ClipApp {
                     del_w,
                     btn_h,
                     5.0 * s,
-                    if del_hov { c_err } else { Color::rgba(0, 0, 0, 38) },
+                    if del_hov {
+                        c_err
+                    } else {
+                        Color::rgba(0, 0, 0, 38)
+                    },
                 );
                 self.text_engine.draw_text(
                     canvas,
@@ -881,57 +929,145 @@ fn ingest_from_stdin(is_png: bool) {
 }
 
 impl CompositorHandler for ClipApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
         if self.scale.set_integer_scale(new_factor) {
             self.dirty = true;
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for ClipApp {
-    fn output_state(&mut self) -> &mut OutputState { &mut self.output_state }
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
 impl LayerShellHandler for ClipApp {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) { self.exit = true; }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        self.exit = true;
+    }
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &LayerSurface,
+        _: LayerSurfaceConfigure,
+        _: u32,
+    ) {
         self.configured = true;
         self.dirty = true;
     }
 }
 
 impl SeatHandler for ClipApp {
-    fn seat_state(&mut self) -> &mut SeatState { &mut self.seat_state }
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
-            if let Ok(kb) = self.seat_state.get_keyboard(qh, &seat, None) { self.keyboard = Some(kb); }
+            if let Ok(kb) = self.seat_state.get_keyboard(qh, &seat, None) {
+                self.keyboard = Some(kb);
+            }
         }
         if capability == Capability::Pointer && self.pointer.is_none() {
-            if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) { self.pointer = Some(ptr); }
+            if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
+                self.pointer = Some(ptr);
+            }
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
-        if capability == Capability::Keyboard { if let Some(kb) = self.keyboard.take() { kb.release(); } }
-        if capability == Capability::Pointer { if let Some(ptr) = self.pointer.take() { ptr.release(); } }
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Keyboard {
+            if let Some(kb) = self.keyboard.take() {
+                kb.release();
+            }
+        }
+        if capability == Capability::Pointer {
+            if let Some(ptr) = self.pointer.take() {
+                ptr.release();
+            }
+        }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
 impl KeyboardHandler for ClipApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.key_repeater.clear();
         self.exit = true;
     }
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
         if ctrl && !self.modifiers.alt && !shift && event.keysym == Keysym::comma {
@@ -1006,19 +1142,42 @@ impl KeyboardHandler for ClipApp {
             }
         }
         if self.apply_repeatable_key(event.keysym, event.utf8.as_deref()) {
-            self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
+            self.key_repeater
+                .on_press((event.raw_code, event.keysym, event.utf8));
         }
     }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
     }
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
         self.modifiers = modifiers;
     }
 }
 
 impl PointerHandler for ClipApp {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
         let bs = self.scale.factor();
         for ev in events {
             let px = (ev.position.0 * bs) as f32;
@@ -1078,7 +1237,8 @@ impl PointerHandler for ClipApp {
                             self.delete_entry_with_undo(id);
                         }
                         Some(ClipHit::SelectRow(id)) => {
-                            if let Some(e) = self.store.entries.iter().find(|e| e.id == id).cloned() {
+                            if let Some(e) = self.store.entries.iter().find(|e| e.id == id).cloned()
+                            {
                                 self.activate_entry(&e);
                             } else {
                                 self.exit = true;
@@ -1122,7 +1282,8 @@ impl PointerHandler for ClipApp {
                         let total = self.filtered_indices().len();
                         let max_scroll = total.saturating_sub(self.visible_rows.max(1));
                         self.scroll = (self.scroll as isize + delta as isize)
-                            .clamp(0, max_scroll as isize) as usize;
+                            .clamp(0, max_scroll as isize)
+                            as usize;
                         self.dirty = true;
                     }
                 }
@@ -1133,7 +1294,9 @@ impl PointerHandler for ClipApp {
 }
 
 impl ShmHandler for ClipApp {
-    fn shm_state(&mut self) -> &mut Shm { &mut self.shm }
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
 }
 
 delegate_compositor!(ClipApp);
@@ -1153,7 +1316,9 @@ delegate_layer!(ClipApp);
 delegate_registry!(ClipApp);
 
 impl ProvidesRegistryState for ClipApp {
-    fn registry(&mut self) -> &mut RegistryState { &mut self.registry_state }
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
     registry_handlers![OutputState, SeatState];
 }
 
@@ -1197,13 +1362,8 @@ fn main() {
 
     let wl_surface = compositor_state.create_surface(&qh);
     let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&wl_surface, &qh);
-    let layer = layer_shell.create_layer_surface(
-        &qh,
-        wl_surface,
-        Layer::Overlay,
-        Some("vexel-clip"),
-        None,
-    );
+    let layer =
+        layer_shell.create_layer_surface(&qh, wl_surface, Layer::Overlay, Some("vexel-clip"), None);
     layer.set_size(POPUP_W, POPUP_H);
     layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
     layer.commit();
@@ -1276,7 +1436,11 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle = if app.confirm_clear_at.is_some() { 200 } else { 1000 };
+            let idle = if app.confirm_clear_at.is_some() {
+                200
+            } else {
+                1000
+            };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 {

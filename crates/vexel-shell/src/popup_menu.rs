@@ -13,7 +13,10 @@ pub enum PopupMenuAction {
     ToggleWindow(u64),
     MaximizeWindow(u64),
     ToggleSticky(u64),
-    MoveToDesktop { id: u64, desktop: u8 },
+    MoveToDesktop {
+        id: u64,
+        desktop: u8,
+    },
     CloseWindow(u64),
     PinApp {
         name: String,
@@ -65,14 +68,19 @@ impl PopupMenuState {
             self.scroll_offset = 0;
             return;
         }
-        self.scroll_offset = (self.scroll_offset as isize + delta).clamp(0, max_off as isize) as usize;
+        self.scroll_offset =
+            (self.scroll_offset as isize + delta).clamp(0, max_off as isize) as usize;
     }
 
     pub fn select_edge(&mut self, first: bool) {
-        let iter = self.entries.iter().enumerate().filter_map(|(i, e)| match e {
-            PopupMenuEntry::Item { enabled: true, .. } => Some(i),
-            _ => None,
-        });
+        let iter = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                PopupMenuEntry::Item { enabled: true, .. } => Some(i),
+                _ => None,
+            });
         self.hovered = if first { iter.min() } else { iter.max() };
         if let Some(h) = self.hovered {
             if h < self.scroll_offset {
@@ -89,7 +97,9 @@ impl PopupMenuState {
         for entry in &self.entries {
             match entry {
                 PopupMenuEntry::Separator => h += 9,
-                PopupMenuEntry::Item { label, shortcut, .. } => {
+                PopupMenuEntry::Item {
+                    label, shortcut, ..
+                } => {
                     let extra = shortcut.as_ref().map(|s| s.len() + 3).unwrap_or(0);
                     max_chars = max_chars.max(label.chars().count() + extra);
                     h += 28;
@@ -127,7 +137,10 @@ impl PopupMenuState {
             self.hovered = None;
             return;
         }
-        let next = match self.hovered.and_then(|cur| enabled.iter().position(|&i| i == cur)) {
+        let next = match self
+            .hovered
+            .and_then(|cur| enabled.iter().position(|&i| i == cur))
+        {
             Some(pos) => {
                 let len = enabled.len() as isize;
                 let np = (pos as isize + delta).rem_euclid(len) as usize;
@@ -161,7 +174,13 @@ impl PopupMenuState {
         }
     }
 
-    pub fn render(&mut self, canvas: &mut Canvas, text: &mut TextEngine, theme: &Theme, buf_scale: f32) {
+    pub fn render(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        theme: &Theme,
+        buf_scale: f32,
+    ) {
         self.hit_zones.clear();
         self.render_scale = buf_scale;
 
@@ -180,7 +199,8 @@ impl PopupMenuState {
         let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let err_col = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
         let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
-        let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(110, 118, 136, 255));
+        let text_mut =
+            Color::from_hex_or(&theme.colors.text_muted, Color::rgba(110, 118, 136, 255));
 
         let hover_bg = if theme.meta.appearance == Appearance::Light {
             Color::rgba(15, 23, 42, 18)
@@ -199,7 +219,15 @@ impl PopupMenuState {
 
         canvas.clear(Color::TRANSPARENT);
         canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg);
-        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.0 * s).max(1.0), border);
+        canvas.stroke_rounded_rect(
+            0.0,
+            0.0,
+            w as f32,
+            h as f32,
+            radius,
+            (1.0 * s).max(1.0),
+            border,
+        );
 
         let mut y = pad;
         let max_off = self.entries.len().saturating_sub(10);
@@ -376,7 +404,15 @@ pub fn render_tooltip(
 
     canvas.clear(Color::TRANSPARENT);
     canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, bg);
-    canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.0 * s).max(1.0), border);
+    canvas.stroke_rounded_rect(
+        0.0,
+        0.0,
+        w as f32,
+        h as f32,
+        radius,
+        (1.0 * s).max(1.0),
+        border,
+    );
 
     if let Some((tw, th, rgba)) = thumb {
         let pad = (8.0 * s).round() as i32;

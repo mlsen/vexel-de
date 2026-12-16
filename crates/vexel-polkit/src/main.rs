@@ -150,13 +150,17 @@ impl PolkitAgent {
             if let Ok(mut map) = self.active_cancels.lock() {
                 map.remove(&cookie);
             }
-            return Err(PolkitError::Cancelled(format!("failed to spawn auth dialog: {err}")));
+            return Err(PolkitError::Cancelled(format!(
+                "failed to spawn auth dialog: {err}"
+            )));
         }
 
         let outcome = ThreadResultFuture { state }.await;
         let result = match outcome {
             PromptOutcome::Authenticated => Ok(()),
-            PromptOutcome::Cancelled => Err(PolkitError::Cancelled("Authentication dismissed".into())),
+            PromptOutcome::Cancelled => {
+                Err(PolkitError::Cancelled("Authentication dismissed".into()))
+            }
         };
 
         if let Ok(mut map) = self.active_cancels.lock() {
@@ -265,7 +269,10 @@ fn main() {
     while !registered {
         match register_with_authority(&conn) {
             Ok(()) => {
-                info!(path = AGENT_OBJECT_PATH, "vexel-polkit registered with PolicyKit1 Authority");
+                info!(
+                    path = AGENT_OBJECT_PATH,
+                    "vexel-polkit registered with PolicyKit1 Authority"
+                );
                 registered = true;
             }
             Err(e) => {

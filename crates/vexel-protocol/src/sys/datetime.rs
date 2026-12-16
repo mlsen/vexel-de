@@ -74,10 +74,14 @@ fn fallback_timezone() -> String {
 }
 
 fn current_local_time_str() -> String {
-    run_cmd_timeout("date", &["+%Y-%m-%d %H:%M:%S (%Z)"], Duration::from_millis(500))
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+    run_cmd_timeout(
+        "date",
+        &["+%Y-%m-%d %H:%M:%S (%Z)"],
+        Duration::from_millis(500),
+    )
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .unwrap_or_default()
 }
 
 const TIMESYNCD_DROPIN_DIR: &str = "/etc/systemd/timesyncd.conf.d";
@@ -125,7 +129,11 @@ pub fn query_datetime_snapshot(include_zones: bool) -> DateTimeSnapshot {
             snap.timedatectl_available = true;
             let (tz, ntp, synced, rtc) =
                 parse_timedatectl_show(&String::from_utf8_lossy(&out.stdout));
-            snap.timezone = if tz.is_empty() { fallback_timezone() } else { tz };
+            snap.timezone = if tz.is_empty() {
+                fallback_timezone()
+            } else {
+                tz
+            };
             snap.ntp_enabled = ntp;
             snap.ntp_synced = synced;
             snap.local_rtc = rtc;
@@ -134,7 +142,11 @@ pub fn query_datetime_snapshot(include_zones: bool) -> DateTimeSnapshot {
     if let Some(custom) = read_custom_ntp_dropin() {
         snap.custom_ntp_servers = custom;
     }
-    if let Some(out) = run_cmd_timeout("timedatectl", &["show-timesync"], Duration::from_millis(800)) {
+    if let Some(out) = run_cmd_timeout(
+        "timedatectl",
+        &["show-timesync"],
+        Duration::from_millis(800),
+    ) {
         if out.status.success() {
             let (srv, sys_srvs) = parse_timesync_show(&String::from_utf8_lossy(&out.stdout));
             snap.ntp_server = srv;
@@ -147,7 +159,8 @@ pub fn query_datetime_snapshot(include_zones: bool) -> DateTimeSnapshot {
         snap.timezone = fallback_timezone();
     }
     if include_zones {
-        if let Some(out) = run_cmd_timeout("timedatectl", &["list-timezones"], Duration::from_secs(2))
+        if let Some(out) =
+            run_cmd_timeout("timedatectl", &["list-timezones"], Duration::from_secs(2))
         {
             if out.status.success() {
                 snap.timezones = String::from_utf8_lossy(&out.stdout)
@@ -200,7 +213,10 @@ pub fn set_timezone(tz: &str) -> Result<String, String> {
     {
         return Err("Invalid timezone".to_string());
     }
-    run_timedatectl_priv(&["set-timezone", trimmed], &format!("Timezone set to {trimmed}"))
+    run_timedatectl_priv(
+        &["set-timezone", trimmed],
+        &format!("Timezone set to {trimmed}"),
+    )
 }
 
 /// Sets system clock manually (`YYYY-MM-DD HH:MM` or `YYYY-MM-DD HH:MM:SS`).
@@ -221,7 +237,10 @@ pub fn set_manual_time(datetime_str: &str) -> Result<String, String> {
         return Err("Format must be YYYY-MM-DD HH:MM (e.g. 2026-12-13 14:30)".to_string());
     }
     let _ = set_ntp(false);
-    run_timedatectl_priv(&["set-time", &normalized], &format!("Time set to {normalized}"))
+    run_timedatectl_priv(
+        &["set-time", &normalized],
+        &format!("Time set to {normalized}"),
+    )
 }
 
 /// Validates and normalizes a whitespace- or comma-separated list of NTP server hostnames/IPs.
@@ -301,8 +320,9 @@ TimeUSec=Sun 2026-12-13 11:20:00 CET
 
     #[test]
     fn parses_and_validates_ntp_servers() {
-        let (srv, sys) =
-            parse_timesync_show("ServerName=ptbtime1.ptb.de\nSystemNTPServers=0.de.pool.ntp.org 1.de.pool.ntp.org\n");
+        let (srv, sys) = parse_timesync_show(
+            "ServerName=ptbtime1.ptb.de\nSystemNTPServers=0.de.pool.ntp.org 1.de.pool.ntp.org\n",
+        );
         assert_eq!(srv, "ptbtime1.ptb.de");
         assert_eq!(sys, "0.de.pool.ntp.org 1.de.pool.ntp.org");
         assert_eq!(

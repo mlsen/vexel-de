@@ -187,7 +187,8 @@ impl TermRenderer {
     pub fn content_bounds_phys(phys_w: u32, phys_h: u32, buf_scale: f32) -> PaneRect {
         let phys_w = phys_w as i32;
         let phys_h = phys_h as i32;
-        let tab_h = (TABBAR_HEIGHT_LOGICAL as f32 * vexel_ui::ui_layout_scale(buf_scale)).round() as i32;
+        let tab_h =
+            (TABBAR_HEIGHT_LOGICAL as f32 * vexel_ui::ui_layout_scale(buf_scale)).round() as i32;
         PaneRect {
             x: 0,
             y: tab_h,
@@ -314,7 +315,11 @@ impl TermRenderer {
         None
     }
 
-    pub fn hit_test_scrollbar(&self, logical_x: f64, logical_y: f64) -> Option<(PaneId, ScrollbarMetrics, ScrollbarHit)> {
+    pub fn hit_test_scrollbar(
+        &self,
+        logical_x: f64,
+        logical_y: f64,
+    ) -> Option<(PaneId, ScrollbarMetrics, ScrollbarHit)> {
         let px = (logical_x * self.render_scale as f64) as f32;
         let py = (logical_y * self.render_scale as f64) as f32;
         let slop = 4.0 * self.render_scale;
@@ -405,7 +410,13 @@ impl TermRenderer {
         // 1. Sleek Top Tab Bar
         let tab_h = (TABBAR_HEIGHT_LOGICAL as f32 * s).round() as i32;
         canvas.fill_rect_fast(0, 0, w, tab_h, palette.tabbar_bg);
-        canvas.fill_rect_fast(0, tab_h - (1.0 * s).round().max(1.0) as i32, w, (1.0 * s).round().max(1.0) as i32, palette.border);
+        canvas.fill_rect_fast(
+            0,
+            tab_h - (1.0 * s).round().max(1.0) as i32,
+            w,
+            (1.0 * s).round().max(1.0) as i32,
+            palette.border,
+        );
 
         let ui_font = theme.typography.ui_font.clone();
         let tab_sz = (12.0 * s).clamp(11.0, 32.0);
@@ -453,15 +464,22 @@ impl TermRenderer {
         );
         self.tab_hits.push((gear_rect, TabBarHit::Settings));
 
-        let prof_prefix = if !active_profile.is_empty() && !active_profile.eq_ignore_ascii_case("Default") {
-            format!("{active_profile}  ·  ")
-        } else {
-            String::new()
-        };
+        let prof_prefix =
+            if !active_profile.is_empty() && !active_profile.eq_ignore_ascii_case("Default") {
+                format!("{active_profile}  ·  ")
+            } else {
+                String::new()
+            };
         let meta_txt = if grid.scroll_offset > 0 {
-            format!("{prof_prefix}↑ {}  ·  {}×{}  ·  {:.0}pt", grid.scroll_offset, grid.cols, grid.rows, font_pt)
+            format!(
+                "{prof_prefix}↑ {}  ·  {}×{}  ·  {:.0}pt",
+                grid.scroll_offset, grid.cols, grid.rows, font_pt
+            )
         } else {
-            format!("{prof_prefix}{}×{}  ·  {:.0}pt", grid.cols, grid.rows, font_pt)
+            format!(
+                "{prof_prefix}{}×{}  ·  {:.0}pt",
+                grid.cols, grid.rows, font_pt
+            )
         };
         let meta_style = TextStyle {
             font_family: Some(&mono_font),
@@ -475,7 +493,8 @@ impl TermRenderer {
             },
             align: TextAlign::Right,
         };
-        let meta_w = (text.measure_width(&meta_txt, meta_style).ceil() as i32 + (12.0 * s) as i32).max(90);
+        let meta_w =
+            (text.measure_width(&meta_txt, meta_style).ceil() as i32 + (12.0 * s) as i32).max(90);
         let meta_x = gear_rect.x - meta_w - (6.0 * s).round() as i32;
         if w > meta_w + gear_w + (150.0 * s) as i32 {
             text.draw_text(canvas, &meta_txt, meta_x, 0, meta_w, tab_h, meta_style);
@@ -579,7 +598,11 @@ impl TermRenderer {
                     monospace: false,
                     size: tab_sz,
                     bold: is_active,
-                    color: if is_active { palette.fg } else { palette.text_sec },
+                    color: if is_active {
+                        palette.fg
+                    } else {
+                        palette.text_sec
+                    },
                     align: TextAlign::Left,
                 },
             );
@@ -683,7 +706,11 @@ impl TermRenderer {
             }
 
             let cursor_vis = p_grid.cursor_visible && p_grid.scroll_offset == 0;
-            let pane_search = if is_active_pane { search.as_ref() } else { None };
+            let pane_search = if is_active_pane {
+                search.as_ref()
+            } else {
+                None
+            };
             let effective_cursor_style = match p_grid.cursor_shape_override {
                 Some(1 | 2) => CursorStyle::Block,
                 Some(3 | 4) => CursorStyle::Underline,
@@ -718,7 +745,8 @@ impl TermRenderer {
                         break;
                     }
 
-                    let is_cursor = cursor_vis && row == p_grid.cursor_row && col == p_grid.cursor_col;
+                    let is_cursor =
+                        cursor_vis && row == p_grid.cursor_row && col == p_grid.cursor_col;
                     // Right half of a double-width character: the left cell painted
                     // background and glyph across both columns already.
                     let is_spacer = cell.ch == WIDE_SPACER
@@ -757,9 +785,8 @@ impl TermRenderer {
                     }
 
                     // Cell background fill (skip default bg unless inverted/selected/match/cursor!)
-                    let is_block_cursor = is_cursor
-                        && pane_focused
-                        && effective_cursor_style == CursorStyle::Block;
+                    let is_block_cursor =
+                        is_cursor && pane_focused && effective_cursor_style == CursorStyle::Block;
                     if is_block_cursor {
                         canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, palette.cursor);
                         fg_col = palette.bg.with_alpha(255);
@@ -771,7 +798,13 @@ impl TermRenderer {
                             canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, palette.accent);
                             fg_col = palette.bg.with_alpha(255);
                         } else if match_kind == 1 {
-                            canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, Color::rgba(229, 160, 67, 130));
+                            canvas.fill_rect_fast(
+                                cell_x,
+                                cell_y,
+                                fill_w,
+                                ch,
+                                Color::rgba(229, 160, 67, 130),
+                            );
                         }
                         if is_sel {
                             canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, palette.selection_bg);
@@ -780,7 +813,15 @@ impl TermRenderer {
 
                     if cell.ch != ' ' && cell.ch != '\0' {
                         if matches!(cell.ch, '\u{E0B0}' | '\u{E0B2}') {
-                            draw_powerline_triangle(canvas, cell_x, cell_y, cw, ch, fg_col, cell.ch == '\u{E0B0}');
+                            draw_powerline_triangle(
+                                canvas,
+                                cell_x,
+                                cell_y,
+                                cw,
+                                ch,
+                                fg_col,
+                                cell.ch == '\u{E0B0}',
+                            );
                         } else {
                             let glyph_y_offset = self.atlas.glyph_y_offset;
                             let glyph = self.atlas.get_or_rasterize(
@@ -805,7 +846,13 @@ impl TermRenderer {
 
                     if cell.flags.underline {
                         let line_t = (1.0 * s).round().max(1.0) as i32;
-                        canvas.fill_rect_fast(cell_x, cell_y + ch - line_t - 1, fill_w, line_t, fg_col);
+                        canvas.fill_rect_fast(
+                            cell_x,
+                            cell_y + ch - line_t - 1,
+                            fill_w,
+                            line_t,
+                            fg_col,
+                        );
                     }
                     if cell.flags.strikethrough {
                         let line_t = (1.0 * s).round().max(1.0) as i32;
@@ -821,7 +868,13 @@ impl TermRenderer {
                                 canvas.fill_rect_fast(cell_x, cell_y, t, ch, palette.cursor);
                             }
                             CursorStyle::Underline => {
-                                canvas.fill_rect_fast(cell_x, cell_y + ch - t, cw, t, palette.cursor);
+                                canvas.fill_rect_fast(
+                                    cell_x,
+                                    cell_y + ch - t,
+                                    cw,
+                                    t,
+                                    palette.cursor,
+                                );
                             }
                         }
                     } else if is_cursor && !pane_focused {
@@ -889,8 +942,23 @@ impl TermRenderer {
             let bar_h = 38.0 * s;
             let bar_x = (w as f32) - bar_w - 12.0 * s;
             let bar_y = tab_h as f32 + 8.0 * s;
-            canvas.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 6.0 * s, palette.tabbar_bg.with_alpha(248));
-            canvas.stroke_rounded_rect(bar_x, bar_y, bar_w, bar_h, 6.0 * s, (1.25 * s).max(1.5), palette.border);
+            canvas.fill_rounded_rect(
+                bar_x,
+                bar_y,
+                bar_w,
+                bar_h,
+                6.0 * s,
+                palette.tabbar_bg.with_alpha(248),
+            );
+            canvas.stroke_rounded_rect(
+                bar_x,
+                bar_y,
+                bar_w,
+                bar_h,
+                6.0 * s,
+                (1.25 * s).max(1.5),
+                palette.border,
+            );
 
             let count_w = 56.0 * s;
             let inp_x = bar_x + 6.0 * s;
@@ -935,7 +1003,11 @@ impl TermRenderer {
                         monospace: true,
                         size: 10.5 * s,
                         bold: true,
-                        color: if so.matches.is_empty() { palette.text_sec } else { palette.accent },
+                        color: if so.matches.is_empty() {
+                            palette.text_sec
+                        } else {
+                            palette.accent
+                        },
                         align: TextAlign::Right,
                     },
                 );
@@ -945,13 +1017,41 @@ impl TermRenderer {
         // 5. Right-click Context Menu
         if let Some(menu) = context_menu {
             let items: Vec<(TermMenuAction, String, bool)> = vec![
-                (TermMenuAction::Copy, vexel_i18n::t("ux.term_menu_copy"), menu.has_selection),
-                (TermMenuAction::Paste, vexel_i18n::t("ux.term_menu_paste"), true),
-                (TermMenuAction::SplitH, vexel_i18n::t("ux.term_menu_split_h"), true),
-                (TermMenuAction::SplitV, vexel_i18n::t("ux.term_menu_split_v"), true),
-                (TermMenuAction::Search, vexel_i18n::t("ux.term_menu_search"), true),
-                (TermMenuAction::Settings, vexel_i18n::t("ux.app_settings_menu"), true),
-                (TermMenuAction::ClosePane, vexel_i18n::t("ux.term_menu_close"), true),
+                (
+                    TermMenuAction::Copy,
+                    vexel_i18n::t("ux.term_menu_copy"),
+                    menu.has_selection,
+                ),
+                (
+                    TermMenuAction::Paste,
+                    vexel_i18n::t("ux.term_menu_paste"),
+                    true,
+                ),
+                (
+                    TermMenuAction::SplitH,
+                    vexel_i18n::t("ux.term_menu_split_h"),
+                    true,
+                ),
+                (
+                    TermMenuAction::SplitV,
+                    vexel_i18n::t("ux.term_menu_split_v"),
+                    true,
+                ),
+                (
+                    TermMenuAction::Search,
+                    vexel_i18n::t("ux.term_menu_search"),
+                    true,
+                ),
+                (
+                    TermMenuAction::Settings,
+                    vexel_i18n::t("ux.app_settings_menu"),
+                    true,
+                ),
+                (
+                    TermMenuAction::ClosePane,
+                    vexel_i18n::t("ux.term_menu_close"),
+                    true,
+                ),
             ];
             let item_h = 28.0 * s;
             let pad = 5.0 * s;
@@ -967,16 +1067,45 @@ impl TermRenderer {
             self.menu_rect = Some(mr);
 
             let rad = 7.0 * s;
-            canvas.fill_rounded_rect(mx, my + 3.0 * s, menu_w, menu_h, rad, Color::rgba(0, 0, 0, 95));
-            canvas.fill_rounded_rect(mx, my, menu_w, menu_h, rad, palette.tabbar_bg.with_alpha(250));
-            canvas.stroke_rounded_rect(mx, my, menu_w, menu_h, rad, (1.0 * s).max(1.0), palette.border);
+            canvas.fill_rounded_rect(
+                mx,
+                my + 3.0 * s,
+                menu_w,
+                menu_h,
+                rad,
+                Color::rgba(0, 0, 0, 95),
+            );
+            canvas.fill_rounded_rect(
+                mx,
+                my,
+                menu_w,
+                menu_h,
+                rad,
+                palette.tabbar_bg.with_alpha(250),
+            );
+            canvas.stroke_rounded_rect(
+                mx,
+                my,
+                menu_w,
+                menu_h,
+                rad,
+                (1.0 * s).max(1.0),
+                palette.border,
+            );
 
             for (idx, (act, label, enabled)) in items.into_iter().enumerate() {
                 let ry = my + pad + idx as f32 * item_h;
                 let r = UiRect::new(mx + pad, ry, menu_w - pad * 2.0, item_h);
                 let is_hov = enabled && self.hovered_menu == Some(act);
                 if is_hov {
-                    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 4.0 * s, palette.accent.with_alpha(55));
+                    canvas.fill_rounded_rect(
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        4.0 * s,
+                        palette.accent.with_alpha(55),
+                    );
                 }
                 text.draw_text_ellipsized(
                     canvas,

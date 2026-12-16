@@ -3,7 +3,9 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use vexel_protocol::ipc::{default_socket_path, IpcMethod, IpcRequest, IpcResponse, LocaleStateInfo};
+use vexel_protocol::ipc::{
+    default_socket_path, IpcMethod, IpcRequest, IpcResponse, LocaleStateInfo,
+};
 use vexel_protocol::theme::Theme;
 
 use crate::canvas::Canvas;
@@ -245,10 +247,7 @@ impl TextInput {
     }
 
     pub fn insert_str(&mut self, s: &str) -> bool {
-        let cleaned: String = s
-            .chars()
-            .filter(|c| !c.is_control() || *c == ' ')
-            .collect();
+        let cleaned: String = s.chars().filter(|c| !c.is_control() || *c == ' ').collect();
         if cleaned.is_empty() {
             return false;
         }
@@ -654,9 +653,11 @@ impl TextInput {
         caps_lock_warning: Option<&str>,
     ) -> TextInputDrawResult {
         let bg = Color::from_hex(&theme.colors.bg).unwrap_or(Color::rgba(20, 23, 31, 255));
-        let surface = Color::from_hex(&theme.colors.surface).unwrap_or(Color::rgba(26, 30, 40, 255));
+        let surface =
+            Color::from_hex(&theme.colors.surface).unwrap_or(Color::rgba(26, 30, 40, 255));
         let border = Color::from_hex(&theme.colors.border).unwrap_or(Color::rgba(40, 45, 59, 255));
-        let accent = Color::from_hex(&theme.colors.accent).unwrap_or(Color::rgba(76, 139, 245, 255));
+        let accent =
+            Color::from_hex(&theme.colors.accent).unwrap_or(Color::rgba(76, 139, 245, 255));
         let text_primary =
             Color::from_hex(&theme.colors.text_primary).unwrap_or(Color::rgba(232, 236, 244, 255));
         let text_muted =
@@ -671,7 +672,11 @@ impl TextInput {
             w,
             h,
             r,
-            if self.focused { 1.5 * scale } else { 1.0 * scale },
+            if self.focused {
+                1.5 * scale
+            } else {
+                1.0 * scale
+            },
             if self.focused { accent } else { border },
         );
 
@@ -690,7 +695,11 @@ impl TextInput {
             right_reserved = (x + w - bx) + 4.0 * scale;
 
             let label = if self.masked {
-                if self.revealed { "◉" } else { "◎" }
+                if self.revealed {
+                    "◉"
+                } else {
+                    "◎"
+                }
             } else {
                 "×"
             };
@@ -707,7 +716,11 @@ impl TextInput {
                     monospace: false,
                     size: font_size * 0.95,
                     bold: false,
-                    color: if self.masked && self.revealed { accent } else { text_muted },
+                    color: if self.masked && self.revealed {
+                        accent
+                    } else {
+                        text_muted
+                    },
                     align: TextAlign::Center,
                 },
             );
@@ -729,7 +742,15 @@ impl TextInput {
             let py = y + (h - pill_h) * 0.5;
             if px > x + pad_x + 40.0 * scale {
                 canvas.fill_rounded_rect(px, py, pill_w, pill_h, 4.0 * scale, warn.with_alpha(38));
-                canvas.stroke_rounded_rect(px, py, pill_w, pill_h, 4.0 * scale, 1.0, warn.with_alpha(140));
+                canvas.stroke_rounded_rect(
+                    px,
+                    py,
+                    pill_w,
+                    pill_h,
+                    4.0 * scale,
+                    1.0,
+                    warn.with_alpha(140),
+                );
                 text_engine.draw_text(
                     canvas,
                     caps_label,
@@ -798,14 +819,23 @@ impl TextInput {
             if let Some((sel_s, sel_e)) = self.selected_range() {
                 let ds = map[sel_s.min(self.text.len())];
                 let de = map[sel_e.min(self.text.len())];
-                let sx0 = (inner_x + text_engine.measure_width(&disp[..ds], text_style) - self.scroll_x)
+                let sx0 = (inner_x + text_engine.measure_width(&disp[..ds], text_style)
+                    - self.scroll_x)
                     .clamp(inner_x, inner_x + inner_w);
-                let sx1 = (inner_x + text_engine.measure_width(&disp[..de], text_style) - self.scroll_x)
+                let sx1 = (inner_x + text_engine.measure_width(&disp[..de], text_style)
+                    - self.scroll_x)
                     .clamp(inner_x, inner_x + inner_w);
                 if sx1 > sx0 + 0.5 {
                     let sel_h = (font_size * 1.32).min(h - 6.0 * scale);
                     let sel_y = y + (h - sel_h) * 0.5;
-                    canvas.fill_rounded_rect(sx0, sel_y, sx1 - sx0, sel_h, 2.0 * scale, accent.with_alpha(85));
+                    canvas.fill_rounded_rect(
+                        sx0,
+                        sel_y,
+                        sx1 - sx0,
+                        sel_h,
+                        2.0 * scale,
+                        accent.with_alpha(85),
+                    );
                 }
             }
 
@@ -846,8 +876,8 @@ impl TextInput {
 
             // Caret
             if self.focused {
-                let cx = (inner_x + caret_x_abs - self.scroll_x)
-                    .clamp(inner_x, inner_x + inner_w - 2.0);
+                let cx =
+                    (inner_x + caret_x_abs - self.scroll_x).clamp(inner_x, inner_x + inner_w - 2.0);
                 let caret_h = (font_size * 1.25).min(h - 8.0 * scale);
                 let caret_y = y + (h - caret_h) * 0.5;
                 canvas.fill_rect(cx, caret_y, (1.8 * scale).max(1.5), caret_h, accent);
@@ -944,7 +974,8 @@ impl ScrollbarMetrics {
     /// Renders a clean theme-aware pill scrollbar track + thumb.
     pub fn render(&self, canvas: &mut Canvas, hovered: bool, dragging: bool, theme: &Theme) {
         let border = Color::from_hex(&theme.colors.border).unwrap_or(Color::rgba(60, 70, 90, 255));
-        let accent = Color::from_hex(&theme.colors.accent).unwrap_or(Color::rgba(76, 139, 245, 255));
+        let accent =
+            Color::from_hex(&theme.colors.accent).unwrap_or(Color::rgba(76, 139, 245, 255));
         let muted =
             Color::from_hex(&theme.colors.text_muted).unwrap_or(Color::rgba(110, 120, 140, 255));
 
@@ -988,7 +1019,15 @@ pub fn draw_spinner(
     let track = color.with_alpha((color.a as f32 * 0.22).round() as u8);
     canvas.draw_arc(cx, cy, radius, 0.0, std::f32::consts::TAU, stroke_w, track);
     let start = (elapsed_secs * 5.2) % std::f32::consts::TAU;
-    canvas.draw_arc(cx, cy, radius, start, std::f32::consts::PI * 1.15, stroke_w, color);
+    canvas.draw_arc(
+        cx,
+        cy,
+        radius,
+        start,
+        std::f32::consts::PI * 1.15,
+        stroke_w,
+        color,
+    );
 }
 
 /// Renders a centered modal confirmation overlay (scrim + card + wrapped message + Cancel & Confirm
@@ -1034,7 +1073,12 @@ pub fn draw_confirm_modal(
         align: TextAlign::Left,
     };
     let msg_h = text_engine
-        .measure_wrapped_height(message, (card_w - pad * 2.0).round() as i32, 1.38, body_style)
+        .measure_wrapped_height(
+            message,
+            (card_w - pad * 2.0).round() as i32,
+            1.38,
+            body_style,
+        )
         .max((24.0 * scale) as i32) as f32;
     let btn_h = 32.0 * scale;
     let card_h = (pad + 26.0 * scale + 8.0 * scale + msg_h + 18.0 * scale + btn_h + pad)
@@ -1156,7 +1200,9 @@ pub fn draw_confirm_modal(
         accent
     };
     let destructive_fg = {
-        let lum = 0.299 * (confirm_bg.r as f32) + 0.587 * (confirm_bg.g as f32) + 0.114 * (confirm_bg.b as f32);
+        let lum = 0.299 * (confirm_bg.r as f32)
+            + 0.587 * (confirm_bg.g as f32)
+            + 0.114 * (confirm_bg.b as f32);
         if lum >= 145.0 {
             Color::rgba(17, 19, 25, 255)
         } else {
@@ -1172,7 +1218,11 @@ pub fn draw_confirm_modal(
         confirm_w.round() as i32,
         btn_h.round() as i32,
         TextStyle {
-            color: if destructive { destructive_fg } else { accent_text },
+            color: if destructive {
+                destructive_fg
+            } else {
+                accent_text
+            },
             ..btn_style
         },
     );
@@ -1388,7 +1438,10 @@ mod tests {
         assert!(ScrollbarMetrics::compute(0.0, 0.0, 8.0, 200.0, 5, 10, 0, 24.0).is_none());
         let sb = ScrollbarMetrics::compute(100.0, 10.0, 8.0, 200.0, 50, 10, 20, 24.0).unwrap();
         assert_eq!(sb.max_offset, 40);
-        assert_eq!(sb.hit_test(104.0, sb.thumb.y + 4.0, 4.0), ScrollbarHit::Thumb);
+        assert_eq!(
+            sb.hit_test(104.0, sb.thumb.y + 4.0, 4.0),
+            ScrollbarHit::Thumb
+        );
         assert_eq!(sb.hit_test(104.0, 12.0, 4.0), ScrollbarHit::TrackAbove);
         assert_eq!(sb.hit_test(104.0, 205.0, 4.0), ScrollbarHit::TrackBelow);
         assert_eq!(sb.offset_for_pointer(10.0, 0.0), 0);

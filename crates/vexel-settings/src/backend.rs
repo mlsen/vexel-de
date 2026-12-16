@@ -38,7 +38,8 @@ pub fn bundled_theme_choices() -> Vec<ThemeChoice> {
             id: "catppuccin-frappe",
             name: "Catppuccin Frappé",
             subtitle_key: "settings.themes.catppuccin_frappe",
-            theme: Theme::from_toml_str(CATPPUCCIN_FRAPPE_TOML).expect("valid catppuccin-frappe theme"),
+            theme: Theme::from_toml_str(CATPPUCCIN_FRAPPE_TOML)
+                .expect("valid catppuccin-frappe theme"),
         },
         ThemeChoice {
             id: "catppuccin-macchiato",
@@ -51,13 +52,15 @@ pub fn bundled_theme_choices() -> Vec<ThemeChoice> {
             id: "catppuccin-mocha",
             name: "Catppuccin Mocha",
             subtitle_key: "settings.themes.catppuccin_mocha",
-            theme: Theme::from_toml_str(CATPPUCCIN_MOCHA_TOML).expect("valid catppuccin-mocha theme"),
+            theme: Theme::from_toml_str(CATPPUCCIN_MOCHA_TOML)
+                .expect("valid catppuccin-mocha theme"),
         },
         ThemeChoice {
             id: "catppuccin-latte",
             name: "Catppuccin Latte",
             subtitle_key: "settings.themes.catppuccin_latte",
-            theme: Theme::from_toml_str(CATPPUCCIN_LATTE_TOML).expect("valid catppuccin-latte theme"),
+            theme: Theme::from_toml_str(CATPPUCCIN_LATTE_TOML)
+                .expect("valid catppuccin-latte theme"),
         },
     ]
 }
@@ -67,7 +70,8 @@ pub fn fallback_theme() -> Theme {
 }
 
 pub fn user_config_path() -> PathBuf {
-    vexel_protocol::user_config_path().unwrap_or_else(|| PathBuf::from("/tmp/.config/vexel/vexel.kdl"))
+    vexel_protocol::user_config_path()
+        .unwrap_or_else(|| PathBuf::from("/tmp/.config/vexel/vexel.kdl"))
 }
 
 /// Whether a theme id names a theme the WM can load: bundled, or a
@@ -79,7 +83,11 @@ pub fn theme_is_installed(id: &str) -> bool {
     if id.is_empty() || id.contains('/') || id.contains("..") {
         return false;
     }
-    let file = if id.ends_with(".toml") { id.to_string() } else { format!("{id}.toml") };
+    let file = if id.ends_with(".toml") {
+        id.to_string()
+    } else {
+        format!("{id}.toml")
+    };
     let share = env::current_exe()
         .ok()
         .and_then(|exe| exe.parent()?.parent().map(|p| p.join("share/vexel/themes")));
@@ -98,7 +106,10 @@ pub fn theme_is_installed(id: &str) -> bool {
 /// diffs against), the user's file and why it could not be parsed.
 pub fn load_active_config() -> (VexelConfig, VexelConfig, PathBuf, Option<String>) {
     let user_path = user_config_path();
-    let layered = VexelConfig::load_layers(vexel_protocol::system_config_path().as_deref(), Some(&user_path));
+    let layered = VexelConfig::load_layers(
+        vexel_protocol::system_config_path().as_deref(),
+        Some(&user_path),
+    );
     let mut config = layered.config;
     let dropped = config.retain_known_theme_binds(theme_is_installed);
     if !dropped.is_empty() {
@@ -112,7 +123,10 @@ fn send_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
     let mut stream = UnixStream::connect(&sock).map_err(|e| {
         vexel_i18n::tf(
             "settings.status.ipc_unreachable",
-            &[("path", &sock.display().to_string()), ("error", &e.to_string())],
+            &[
+                ("path", &sock.display().to_string()),
+                ("error", &e.to_string()),
+            ],
         )
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
@@ -125,7 +139,9 @@ fn send_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
 
     let mut reader = BufReader::new(stream);
     let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).map_err(|e| e.to_string())?;
+    reader
+        .read_line(&mut resp_line)
+        .map_err(|e| e.to_string())?;
     let resp: IpcResponse = serde_json::from_str(&resp_line).map_err(|e| e.to_string())?;
     if let Some(err) = resp.error {
         Err(err.message)
@@ -448,9 +464,14 @@ pub enum NetEvent {
 }
 
 enum NetCmd {
-    Refresh { rescan: bool },
+    Refresh {
+        rescan: bool,
+    },
     SetWifi(bool),
-    ConnectWifi { ssid: String, password: Option<String> },
+    ConnectWifi {
+        ssid: String,
+        password: Option<String>,
+    },
     DisconnectDevice(String),
     ActivateConn(String),
     DeactivateConn(String),
@@ -574,15 +595,18 @@ impl NetworkWorker {
                             addr,
                             gateway,
                             dns,
-                        } => match network::set_connection_ip4(&uuid, manual, &addr, &gateway, &dns) {
-                            Ok(msg) => {
-                                let snap = network::query_network_snapshot(false);
-                                let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                        } => {
+                            match network::set_connection_ip4(&uuid, manual, &addr, &gateway, &dns)
+                            {
+                                Ok(msg) => {
+                                    let snap = network::query_network_snapshot(false);
+                                    let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(NetEvent::Error(e));
+                                }
                             }
-                            Err(e) => {
-                                let _ = ev_tx.send(NetEvent::Error(e));
-                            }
-                        },
+                        }
                         NetCmd::ToggleHotspot {
                             enable,
                             ssid,
@@ -937,24 +961,33 @@ impl PowerWorker {
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         PowerCmd::Refresh => {
-                            let _ = ev_tx.send(PowerEvent::Snapshot(power::query_power_snapshot(), None));
+                            let _ = ev_tx
+                                .send(PowerEvent::Snapshot(power::query_power_snapshot(), None));
                         }
                         PowerCmd::SetProfile(p) => match power::set_power_profile(p) {
                             Ok(m) => {
-                                let _ = ev_tx.send(PowerEvent::Snapshot(power::query_power_snapshot(), Some(m)));
+                                let _ = ev_tx.send(PowerEvent::Snapshot(
+                                    power::query_power_snapshot(),
+                                    Some(m),
+                                ));
                             }
                             Err(e) => {
                                 let _ = ev_tx.send(PowerEvent::Error(e));
                             }
                         },
-                        PowerCmd::SetChargeLimit(bat, pct) => match power::set_charge_limit(&bat, pct) {
-                            Ok(m) => {
-                                let _ = ev_tx.send(PowerEvent::Snapshot(power::query_power_snapshot(), Some(m)));
+                        PowerCmd::SetChargeLimit(bat, pct) => {
+                            match power::set_charge_limit(&bat, pct) {
+                                Ok(m) => {
+                                    let _ = ev_tx.send(PowerEvent::Snapshot(
+                                        power::query_power_snapshot(),
+                                        Some(m),
+                                    ));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(PowerEvent::Error(e));
+                                }
                             }
-                            Err(e) => {
-                                let _ = ev_tx.send(PowerEvent::Error(e));
-                            }
-                        },
+                        }
                         PowerCmd::SuspendNow => {
                             if let Err(e) = power::suspend_system() {
                                 let _ = ev_tx.send(PowerEvent::Error(e));
@@ -1011,20 +1044,19 @@ impl TimeWorker {
             .spawn(move || {
                 let mut cached_zones: Vec<String> = Vec::new();
                 while let Ok(cmd) = cmd_rx.recv() {
-                    let mut handle_res = |res: Result<String, String>| {
-                        match res {
-                            Ok(m) => {
-                                let mut snap = datetime::query_datetime_snapshot(cached_zones.is_empty());
-                                if snap.timezones.is_empty() {
-                                    snap.timezones = cached_zones.clone();
-                                } else {
-                                    cached_zones = snap.timezones.clone();
-                                }
-                                let _ = ev_tx.send(TimeEvent::Snapshot(snap, Some(m)));
+                    let mut handle_res = |res: Result<String, String>| match res {
+                        Ok(m) => {
+                            let mut snap =
+                                datetime::query_datetime_snapshot(cached_zones.is_empty());
+                            if snap.timezones.is_empty() {
+                                snap.timezones = cached_zones.clone();
+                            } else {
+                                cached_zones = snap.timezones.clone();
                             }
-                            Err(e) => {
-                                let _ = ev_tx.send(TimeEvent::Error(e));
-                            }
+                            let _ = ev_tx.send(TimeEvent::Snapshot(snap, Some(m)));
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(TimeEvent::Error(e));
                         }
                     };
                     match cmd {
@@ -1039,7 +1071,9 @@ impl TimeWorker {
                             let _ = ev_tx.send(TimeEvent::Snapshot(snap, None));
                         }
                         TimeCmd::SetNtp(en) => handle_res(datetime::set_ntp(en)),
-                        TimeCmd::SetNtpServers(srvs) => handle_res(datetime::set_ntp_servers(&srvs)),
+                        TimeCmd::SetNtpServers(srvs) => {
+                            handle_res(datetime::set_ntp_servers(&srvs))
+                        }
                         TimeCmd::SetTimezone(tz) => handle_res(datetime::set_timezone(&tz)),
                         TimeCmd::SetManualTime(dt) => handle_res(datetime::set_manual_time(&dt)),
                     }
@@ -1105,33 +1139,41 @@ impl ToolsWorker {
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         ToolsCmd::RefreshApps => {
-                            let _ = ev_tx.send(ToolsEvent::DefaultApps(tools::query_default_apps(), None));
+                            let _ = ev_tx
+                                .send(ToolsEvent::DefaultApps(tools::query_default_apps(), None));
                         }
-                        ToolsCmd::SetDefaultApp(id, mimes) => match tools::set_default_app(&id, &mimes) {
-                            Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::DefaultApps(tools::query_default_apps(), Some(m)));
+                        ToolsCmd::SetDefaultApp(id, mimes) => {
+                            match tools::set_default_app(&id, &mimes) {
+                                Ok(m) => {
+                                    let _ = ev_tx.send(ToolsEvent::DefaultApps(
+                                        tools::query_default_apps(),
+                                        Some(m),
+                                    ));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(ToolsEvent::Error(e));
+                                }
                             }
-                            Err(e) => {
-                                let _ = ev_tx.send(ToolsEvent::Error(e));
-                            }
-                        },
+                        }
                         ToolsCmd::RefreshPrinters { discover } => {
                             let _ = ev_tx.send(ToolsEvent::Printers(
                                 tools::query_printers_snapshot(discover),
                                 None,
                             ));
                         }
-                        ToolsCmd::SetDefaultPrinter(name) => match tools::set_default_printer(&name) {
-                            Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::Printers(
-                                    tools::query_printers_snapshot(false),
-                                    Some(m),
-                                ));
+                        ToolsCmd::SetDefaultPrinter(name) => {
+                            match tools::set_default_printer(&name) {
+                                Ok(m) => {
+                                    let _ = ev_tx.send(ToolsEvent::Printers(
+                                        tools::query_printers_snapshot(false),
+                                        Some(m),
+                                    ));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(ToolsEvent::Error(e));
+                                }
                             }
-                            Err(e) => {
-                                let _ = ev_tx.send(ToolsEvent::Error(e));
-                            }
-                        },
+                        }
                         ToolsCmd::TestPage(name) => match tools::print_test_page(&name) {
                             Ok(m) => {
                                 let _ = ev_tx.send(ToolsEvent::Printers(
@@ -1166,11 +1208,15 @@ impl ToolsWorker {
                             }
                         },
                         ToolsCmd::RefreshDisks => {
-                            let _ = ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), None));
+                            let _ =
+                                ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), None));
                         }
                         ToolsCmd::MountPart(p) => match tools::mount_partition(&p) {
                             Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), Some(m)));
+                                let _ = ev_tx.send(ToolsEvent::Disks(
+                                    tools::query_disks_snapshot(),
+                                    Some(m),
+                                ));
                             }
                             Err(e) => {
                                 let _ = ev_tx.send(ToolsEvent::Error(e));
@@ -1178,7 +1224,10 @@ impl ToolsWorker {
                         },
                         ToolsCmd::UnmountPart(p) => match tools::unmount_partition(&p) {
                             Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), Some(m)));
+                                let _ = ev_tx.send(ToolsEvent::Disks(
+                                    tools::query_disks_snapshot(),
+                                    Some(m),
+                                ));
                             }
                             Err(e) => {
                                 let _ = ev_tx.send(ToolsEvent::Error(e));
@@ -1186,7 +1235,10 @@ impl ToolsWorker {
                         },
                         ToolsCmd::EjectDisk(p) => match tools::eject_disk(&p) {
                             Ok(m) => {
-                                let _ = ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), Some(m)));
+                                let _ = ev_tx.send(ToolsEvent::Disks(
+                                    tools::query_disks_snapshot(),
+                                    Some(m),
+                                ));
                             }
                             Err(e) => {
                                 let _ = ev_tx.send(ToolsEvent::Error(e));
@@ -1243,7 +1295,9 @@ fn cmd_out(prog: &str, args: &[&str]) -> Option<std::process::Output> {
 }
 
 fn cmd_ok(prog: &str, args: &[&str]) -> bool {
-    cmd_out(prog, args).map(|o| o.status.success()).unwrap_or(false)
+    cmd_out(prog, args)
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn query_audio_only(st: &mut AudioNetStatus) {
@@ -1251,7 +1305,11 @@ fn query_audio_only(st: &mut AudioNetStatus) {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
             st.muted = txt.contains("MUTED");
-            if let Some(num) = txt.split_whitespace().nth(1).and_then(|v| v.parse::<f32>().ok()) {
+            if let Some(num) = txt
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<f32>().ok())
+            {
                 st.volume_pct = (num * 100.0).round().clamp(0.0, 100.0) as u8;
             }
         }
@@ -1330,7 +1388,10 @@ fn apply_volume(pct: u8) {
     if cmd_ok("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &frac]) {
         return;
     }
-    let _ = cmd_ok("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &format!("{pct}%")]);
+    let _ = cmd_ok(
+        "pactl",
+        &["set-sink-volume", "@DEFAULT_SINK@", &format!("{pct}%")],
+    );
 }
 
 fn apply_toggle_mute() {

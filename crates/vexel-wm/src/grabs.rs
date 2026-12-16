@@ -4,11 +4,10 @@ use smithay::{
     backend::input::ButtonState,
     desktop::Window,
     input::pointer::{
-        AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent,
-        GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
-        GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent,
-        GrabStartData as PointerGrabStartData, MotionEvent, PointerGrab, PointerInnerHandle,
-        RelativeMotionEvent,
+        AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+        GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+        GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData,
+        MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
     },
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
@@ -240,13 +239,30 @@ impl PointerGrab<VexelState> for ResizeSurfaceGrab {
             .toplevel()
             .map(|t| {
                 smithay::wayland::compositor::with_states(t.wl_surface(), |states| {
-                    let mut cached =
-                        states.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+                    let mut cached = states
+                        .cached_state
+                        .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
                     let cur = cached.current();
-                    let raw_min_w = if cur.min_size.w > 0 { cur.min_size.w } else { MIN_WIN_W };
-                    let raw_min_h = if cur.min_size.h > 0 { cur.min_size.h } else { MIN_WIN_H };
-                    let max_w = if cur.max_size.w > 0 { cur.max_size.w.max(120) } else { i32::MAX };
-                    let max_h = if cur.max_size.h > 0 { cur.max_size.h.max(80) } else { i32::MAX };
+                    let raw_min_w = if cur.min_size.w > 0 {
+                        cur.min_size.w
+                    } else {
+                        MIN_WIN_W
+                    };
+                    let raw_min_h = if cur.min_size.h > 0 {
+                        cur.min_size.h
+                    } else {
+                        MIN_WIN_H
+                    };
+                    let max_w = if cur.max_size.w > 0 {
+                        cur.max_size.w.max(120)
+                    } else {
+                        i32::MAX
+                    };
+                    let max_h = if cur.max_size.h > 0 {
+                        cur.max_size.h.max(80)
+                    } else {
+                        i32::MAX
+                    };
                     let min_w = raw_min_w.max(120).min(max_w);
                     let min_h = raw_min_h.max(80).min(max_h);
                     (min_w, min_h, max_w, max_h)
@@ -490,9 +506,8 @@ impl PointerGrab<VexelState> for SnapDividerGrab {
             if let Some(out) = data.output_by_name(&self.output_name) {
                 let area = data.usable_work_area_for(Some(&out));
                 if area.size.w > 0 {
-                    let ratio =
-                        ((handle.current_location().x - area.loc.x as f64) / area.size.w as f64)
-                            as f32;
+                    let ratio = ((handle.current_location().x - area.loc.x as f64)
+                        / area.size.w as f64) as f32;
                     data.set_snap_split_ratio(&self.output_name, ratio);
                 }
             }

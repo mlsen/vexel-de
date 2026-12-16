@@ -200,7 +200,11 @@ impl StoreWorker {
             .spawn(move || {
                 // Initial async load of installed profile packages + Nix system info
                 let installed = query_profile_list();
-                send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(installed.clone()));
+                send_evt(
+                    &evt_tx,
+                    &wake_tx,
+                    WorkerEvent::InstalledLoaded(installed.clone()),
+                );
                 let sys = query_nix_system_info(installed.len());
                 send_evt(&evt_tx, &wake_tx, WorkerEvent::SystemInfoLoaded(sys));
 
@@ -251,11 +255,7 @@ impl StoreWorker {
                                 (true, vexel_i18n::t("store.updates.up_to_date"))
                             };
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::UpdatesChecked(rep));
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::TaskFinished { ok, message },
-                            );
+                            send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskFinished { ok, message });
                         }
                         WorkerCmd::Search(query) => {
                             let trimmed = query.trim().to_string();
@@ -309,7 +309,8 @@ impl StoreWorker {
                             }
                         }
                         WorkerCmd::Install(attr) => {
-                            let label = vexel_i18n::tf("store.status.installing", &[("pkg", &attr)]);
+                            let label =
+                                vexel_i18n::tf("store.status.installing", &[("pkg", &attr)]);
                             send_evt(&evt_tx, &wake_tx, WorkerEvent::TaskStarted(label));
                             let res = run_nix_profile_add(&attr, &evt_tx);
                             let list = query_profile_list();
@@ -517,7 +518,11 @@ impl StoreWorker {
                             let sys_before = query_nix_system_info(0);
                             let res = run_nixos_system_update(&sys_before, boot_only, &evt_tx);
                             let list = query_profile_list();
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list.clone()));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::InstalledLoaded(list.clone()),
+                            );
                             match res {
                                 Ok(()) => {
                                     crate::updates::clear_cached_updates(true, false);
@@ -567,7 +572,11 @@ impl StoreWorker {
                             let sys_before = query_nix_system_info(0);
                             let res = run_nixos_system_rollback(&sys_before, &evt_tx);
                             let list = query_profile_list();
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::InstalledLoaded(list.clone()));
+                            send_evt(
+                                &evt_tx,
+                                &wake_tx,
+                                WorkerEvent::InstalledLoaded(list.clone()),
+                            );
                             match res {
                                 Ok(()) => {
                                     notify_shell_apps_changed();
@@ -745,10 +754,7 @@ fn is_repair_privilege_err(err: &str) -> bool {
         || low.contains("operation not permitted")
 }
 
-fn run_cmd_streaming_both(
-    mut cmd: Command,
-    evt_tx: &Sender<WorkerEvent>,
-) -> Result<(), String> {
+fn run_cmd_streaming_both(mut cmd: Command, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1031,10 +1037,7 @@ fi"#;
     run_cmd_streaming_both(cmd, evt_tx)
 }
 
-fn run_garbage_collect(
-    info: &NixSystemInfo,
-    evt_tx: &Sender<WorkerEvent>,
-) -> Result<(), String> {
+fn run_garbage_collect(info: &NixSystemInfo, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
     if info.config_mode.can_update_system() {
         let script = r#"set -eu
 export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
@@ -1201,8 +1204,7 @@ fn run_nix_profile_remove(
     let is_still_there = |pkgs: &[InstalledProfilePkg]| -> Option<InstalledProfilePkg> {
         pkgs.iter()
             .find(|p| {
-                p.element_key.eq_ignore_ascii_case(element_key)
-                    || p.attr.eq_ignore_ascii_case(attr)
+                p.element_key.eq_ignore_ascii_case(element_key) || p.attr.eq_ignore_ascii_case(attr)
             })
             .cloned()
     };
@@ -1299,7 +1301,11 @@ pub fn normalize_nixpkgs_attr(raw: &str) -> String {
 }
 
 pub fn infer_category(attr: &str, desc: &str) -> Category {
-    let hay = format!("{} {}", attr.to_ascii_lowercase(), desc.to_ascii_lowercase());
+    let hay = format!(
+        "{} {}",
+        attr.to_ascii_lowercase(),
+        desc.to_ascii_lowercase()
+    );
     if hay.contains("browser")
         || hay.contains("firefox")
         || hay.contains("chromium")
@@ -1358,7 +1364,8 @@ pub fn infer_category(attr: &str, desc: &str) -> Category {
 }
 
 pub fn parse_nix_search_json(raw: &str, query: &str) -> Result<Vec<PackageEntry>, String> {
-    let val: Value = serde_json::from_str(raw).map_err(|e| format!("invalid nix search JSON: {e}"))?;
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid nix search JSON: {e}"))?;
     let Some(obj) = val.as_object() else {
         return Ok(Vec::new());
     };
@@ -1454,11 +1461,19 @@ fn parse_meminfo_available_mib(raw: &str) -> u64 {
     let mut swap_free_kib = 0u64;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            if let Some(val) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+            if let Some(val) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
                 mem_avail_kib = val;
             }
         } else if let Some(rest) = line.strip_prefix("SwapFree:") {
-            if let Some(val) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+            if let Some(val) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
                 swap_free_kib = val;
             }
         }
@@ -1673,10 +1688,7 @@ pub fn parse_nix_profile_list_json(raw: &str) -> Vec<InstalledProfilePkg> {
     };
 
     let extract_item = |key: String, item: &Value| -> InstalledProfilePkg {
-        let attr_raw = item
-            .get("attrPath")
-            .and_then(Value::as_str)
-            .unwrap_or(&key);
+        let attr_raw = item.get("attrPath").and_then(Value::as_str).unwrap_or(&key);
         let attr = normalize_nixpkgs_attr(attr_raw);
         let store_path = item
             .get("storePaths")
@@ -1986,45 +1998,220 @@ pub fn search_curated(query: &str) -> Vec<PackageEntry> {
 pub fn curated_catalog() -> Vec<PackageEntry> {
     let rows: &[(&str, &str, &str, Category)] = &[
         // Internet & Communication
-        ("firefox", "Firefox", "Fast, privacy-respecting open-source web browser", Category::Internet),
-        ("chromium", "Chromium", "Open-source web browser project behind Chrome", Category::Internet),
-        ("thunderbird", "Thunderbird", "Full-featured email, calendar and RSS client", Category::Internet),
-        ("vesktop", "Vesktop", "Wayland-friendly Discord client with Vencord", Category::Internet),
-        ("telegram-desktop", "Telegram Desktop", "Fast cross-platform messaging client", Category::Internet),
-        ("signal-desktop", "Signal Desktop", "End-to-end encrypted private messenger", Category::Internet),
+        (
+            "firefox",
+            "Firefox",
+            "Fast, privacy-respecting open-source web browser",
+            Category::Internet,
+        ),
+        (
+            "chromium",
+            "Chromium",
+            "Open-source web browser project behind Chrome",
+            Category::Internet,
+        ),
+        (
+            "thunderbird",
+            "Thunderbird",
+            "Full-featured email, calendar and RSS client",
+            Category::Internet,
+        ),
+        (
+            "vesktop",
+            "Vesktop",
+            "Wayland-friendly Discord client with Vencord",
+            Category::Internet,
+        ),
+        (
+            "telegram-desktop",
+            "Telegram Desktop",
+            "Fast cross-platform messaging client",
+            Category::Internet,
+        ),
+        (
+            "signal-desktop",
+            "Signal Desktop",
+            "End-to-end encrypted private messenger",
+            Category::Internet,
+        ),
         // Development
-        ("vscode", "Visual Studio Code", "Extensible code editor with Wayland support", Category::Development),
-        ("zed-editor", "Zed", "High-performance GPU-accelerated Rust code editor", Category::Development),
-        ("neovim", "Neovim", "Hyperextensible Vim-based text editor", Category::Development),
-        ("helix", "Helix", "Post-modern modal text editor written in Rust", Category::Development),
-        ("lazygit", "Lazygit", "Simple terminal UI for Git workflows", Category::Development),
-        ("gh", "GitHub CLI", "Official GitHub command-line tool", Category::Development),
-        ("go", "Go", "Statically typed compiled systems & cloud language", Category::Development),
-        ("nodejs", "Node.js", "JavaScript runtime built on V8", Category::Development),
-        ("docker", "Docker", "Container runtime and CLI toolchain", Category::Development),
+        (
+            "vscode",
+            "Visual Studio Code",
+            "Extensible code editor with Wayland support",
+            Category::Development,
+        ),
+        (
+            "zed-editor",
+            "Zed",
+            "High-performance GPU-accelerated Rust code editor",
+            Category::Development,
+        ),
+        (
+            "neovim",
+            "Neovim",
+            "Hyperextensible Vim-based text editor",
+            Category::Development,
+        ),
+        (
+            "helix",
+            "Helix",
+            "Post-modern modal text editor written in Rust",
+            Category::Development,
+        ),
+        (
+            "lazygit",
+            "Lazygit",
+            "Simple terminal UI for Git workflows",
+            Category::Development,
+        ),
+        (
+            "gh",
+            "GitHub CLI",
+            "Official GitHub command-line tool",
+            Category::Development,
+        ),
+        (
+            "go",
+            "Go",
+            "Statically typed compiled systems & cloud language",
+            Category::Development,
+        ),
+        (
+            "nodejs",
+            "Node.js",
+            "JavaScript runtime built on V8",
+            Category::Development,
+        ),
+        (
+            "docker",
+            "Docker",
+            "Container runtime and CLI toolchain",
+            Category::Development,
+        ),
         // Media & Graphics
-        ("mpv", "mpv", "Lightweight hardware-accelerated media player", Category::Media),
-        ("vlc", "VLC", "Cross-platform multimedia player & streamer", Category::Media),
-        ("gimp", "GIMP", "GNU Image Manipulation Program", Category::Media),
-        ("inkscape", "Inkscape", "Vector graphics editor (SVG)", Category::Media),
-        ("obs-studio", "OBS Studio", "Screen recording and live streaming studio", Category::Media),
-        ("blender", "Blender", "3D creation suite for modeling and animation", Category::Media),
-        ("spotify", "Spotify", "Music streaming desktop client", Category::Media),
+        (
+            "mpv",
+            "mpv",
+            "Lightweight hardware-accelerated media player",
+            Category::Media,
+        ),
+        (
+            "vlc",
+            "VLC",
+            "Cross-platform multimedia player & streamer",
+            Category::Media,
+        ),
+        (
+            "gimp",
+            "GIMP",
+            "GNU Image Manipulation Program",
+            Category::Media,
+        ),
+        (
+            "inkscape",
+            "Inkscape",
+            "Vector graphics editor (SVG)",
+            Category::Media,
+        ),
+        (
+            "obs-studio",
+            "OBS Studio",
+            "Screen recording and live streaming studio",
+            Category::Media,
+        ),
+        (
+            "blender",
+            "Blender",
+            "3D creation suite for modeling and animation",
+            Category::Media,
+        ),
+        (
+            "spotify",
+            "Spotify",
+            "Music streaming desktop client",
+            Category::Media,
+        ),
         // System & CLI Power Tools
-        ("btop", "btop", "Modern TUI resource and GPU monitor", Category::System),
-        ("ripgrep", "ripgrep", "Blazing-fast recursive regex search tool (rg)", Category::System),
-        ("fd", "fd", "Fast and user-friendly alternative to find", Category::System),
-        ("fzf", "fzf", "General-purpose command-line fuzzy finder", Category::System),
-        ("bat", "bat", "Cat clone with syntax highlighting and Git integration", Category::System),
-        ("eza", "eza", "Modern replacement for ls with icons and Git status", Category::System),
-        ("nh", "nh (Nix Helper)", "Clean CLI wrapper for nixos-rebuild & garbage collection", Category::System),
-        ("tailscale", "Tailscale", "Zero-config WireGuard mesh VPN", Category::System),
-        ("keepassxc", "KeePassXC", "Offline cross-platform password manager", Category::System),
+        (
+            "btop",
+            "btop",
+            "Modern TUI resource and GPU monitor",
+            Category::System,
+        ),
+        (
+            "ripgrep",
+            "ripgrep",
+            "Blazing-fast recursive regex search tool (rg)",
+            Category::System,
+        ),
+        (
+            "fd",
+            "fd",
+            "Fast and user-friendly alternative to find",
+            Category::System,
+        ),
+        (
+            "fzf",
+            "fzf",
+            "General-purpose command-line fuzzy finder",
+            Category::System,
+        ),
+        (
+            "bat",
+            "bat",
+            "Cat clone with syntax highlighting and Git integration",
+            Category::System,
+        ),
+        (
+            "eza",
+            "eza",
+            "Modern replacement for ls with icons and Git status",
+            Category::System,
+        ),
+        (
+            "nh",
+            "nh (Nix Helper)",
+            "Clean CLI wrapper for nixos-rebuild & garbage collection",
+            Category::System,
+        ),
+        (
+            "tailscale",
+            "Tailscale",
+            "Zero-config WireGuard mesh VPN",
+            Category::System,
+        ),
+        (
+            "keepassxc",
+            "KeePassXC",
+            "Offline cross-platform password manager",
+            Category::System,
+        ),
         // Office & Productivity
-        ("libreoffice-fresh", "LibreOffice", "Complete open-source office suite", Category::Office),
-        ("obsidian", "Obsidian", "Local-first Markdown knowledge base and notes", Category::Office),
-        ("zathura", "Zathura", "Minimal keyboard-driven PDF & document viewer", Category::Office),
-        ("nextcloud-client", "Nextcloud Client", "Desktop file synchronization for Nextcloud", Category::Office),
+        (
+            "libreoffice-fresh",
+            "LibreOffice",
+            "Complete open-source office suite",
+            Category::Office,
+        ),
+        (
+            "obsidian",
+            "Obsidian",
+            "Local-first Markdown knowledge base and notes",
+            Category::Office,
+        ),
+        (
+            "zathura",
+            "Zathura",
+            "Minimal keyboard-driven PDF & document viewer",
+            Category::Office,
+        ),
+        (
+            "nextcloud-client",
+            "Nextcloud Client",
+            "Desktop file synchronization for Nextcloud",
+            Category::Office,
+        ),
     ];
 
     rows.iter()
@@ -2068,10 +2255,7 @@ mod tests {
 
     #[test]
     fn builds_safe_fast_eval_expr_and_parses_meminfo() {
-        assert_eq!(
-            nix_string_literal(r#"a"b\c${x}"#),
-            r#""a\"b\\c\${x}""#
-        );
+        assert_eq!(nix_string_literal(r#"a"b\c${x}"#), r#""a\"b\\c\${x}""#);
         let expr = build_fast_eval_search_expr("python3Packages.requests");
         assert!(expr.contains("\"python3Packages\""));
         assert!(expr.contains("rawQ = \"python3packages.requests\""));

@@ -143,7 +143,10 @@ pub fn discover_sidebar_places() -> Vec<SidebarPlace> {
             if !dev.starts_with("/dev/") {
                 continue;
             }
-            if target.starts_with("/media/") || target.starts_with("/run/media/") || target.starts_with("/mnt/") {
+            if target.starts_with("/media/")
+                || target.starts_with("/run/media/")
+                || target.starts_with("/mnt/")
+            {
                 let p = PathBuf::from(target.replace("\\040", " "));
                 if p.is_dir() && !places.iter().any(|x| x.path == p) {
                     let lbl = p
@@ -210,7 +213,13 @@ pub fn read_directory(
     sort_asc: bool,
 ) -> Result<Vec<FileEntry>, String> {
     let all = scan_directory(dir)?;
-    Ok(filter_and_sort_entries(&all, show_hidden, filter, sort_col, sort_asc))
+    Ok(filter_and_sort_entries(
+        &all,
+        show_hidden,
+        filter,
+        sort_col,
+        sort_asc,
+    ))
 }
 
 /// Reads every entry of `dir` (including hidden ones), unsorted and unfiltered.
@@ -223,7 +232,10 @@ pub fn scan_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
     let rd = fs::read_dir(dir).map_err(|e| {
         vexel_i18n::tf(
             "ux.files_cannot_read",
-            &[("path", &dir.display().to_string()), ("err", &e.to_string())],
+            &[
+                ("path", &dir.display().to_string()),
+                ("err", &e.to_string()),
+            ],
         )
     })?;
     let mut entries = Vec::new();
@@ -342,7 +354,11 @@ pub fn filter_and_sort_entries(
                 .cmp(&b.modified_secs)
                 .then_with(|| cmp_name_ci(&a.name, &b.name)),
         };
-        if sort_asc { ord } else { ord.reverse() }
+        if sort_asc {
+            ord
+        } else {
+            ord.reverse()
+        }
     });
 
     entries
@@ -595,9 +611,8 @@ pub fn restore_from_trash(trash_path: &Path, orig_path: &Path) -> Result<PathBuf
 
 /// Permanently deletes a file or directory (useful on SMB/NFS shares to avoid copying to local Trash).
 pub fn permanent_delete(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        vexel_i18n::tf("files.err.delete_failed", &[("error", &e.to_string())])
-    })?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| vexel_i18n::tf("files.err.delete_failed", &[("error", &e.to_string())]))?;
     if meta.is_dir() {
         fs::remove_dir_all(path).map_err(|e| {
             vexel_i18n::tf("files.err.delete_dir_failed", &[("error", &e.to_string())])
@@ -759,22 +774,8 @@ fn archive_folder_stem(path: &Path) -> String {
         .unwrap_or("extracted");
     let lower = name.to_ascii_lowercase();
     for suffix in [
-        ".tar.gz",
-        ".tar.xz",
-        ".tar.bz2",
-        ".tar.zst",
-        ".tar.lz4",
-        ".tgz",
-        ".txz",
-        ".tbz2",
-        ".tzst",
-        ".zip",
-        ".tar",
-        ".7z",
-        ".rar",
-        ".iso",
-        ".cab",
-        ".cpio",
+        ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4", ".tgz", ".txz", ".tbz2", ".tzst",
+        ".zip", ".tar", ".7z", ".rar", ".iso", ".cab", ".cpio",
     ] {
         if lower.ends_with(suffix) && name.len() > suffix.len() {
             return name[..name.len() - suffix.len()].to_string();
@@ -833,7 +834,10 @@ fn run_extract_cmd(mut cmd: Command) -> ToolAttempt {
                 .find(|l| !l.is_empty())
                 .unwrap_or("");
             if detail.is_empty() {
-                ToolAttempt::Failed(format!("Entpacken fehlgeschlagen (Exit {:?})", out.status.code()))
+                ToolAttempt::Failed(format!(
+                    "Entpacken fehlgeschlagen (Exit {:?})",
+                    out.status.code()
+                ))
             } else {
                 let short: String = detail.chars().take(90).collect();
                 ToolAttempt::Failed(format!("Entpacken fehlgeschlagen: {short}"))
@@ -853,10 +857,15 @@ fn build_extract_commands(archive: &Path, staging_dir: &Path) -> Vec<Command> {
 
     let mk_tar = || {
         let mut c = Command::new("tar");
-        c.args(["--force-local", "--no-same-owner", "--no-same-permissions", "-xf"])
-            .arg(archive)
-            .arg("-C")
-            .arg(staging_dir);
+        c.args([
+            "--force-local",
+            "--no-same-owner",
+            "--no-same-permissions",
+            "-xf",
+        ])
+        .arg(archive)
+        .arg("-C")
+        .arg(staging_dir);
         c
     };
     let mk_bsdtar = || {
@@ -949,9 +958,8 @@ pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, Strin
 
     if !succeeded {
         let _ = fs::remove_dir_all(&staging_dir);
-        return Err(first_failure.unwrap_or_else(|| {
-            "Kein passendes Archiv-Tool gefunden (bsdtar / 7zz / tar)".into()
-        }));
+        return Err(first_failure
+            .unwrap_or_else(|| "Kein passendes Archiv-Tool gefunden (bsdtar / 7zz / tar)".into()));
     }
 
     let entries: Vec<fs::DirEntry> = fs::read_dir(&staging_dir)
@@ -1029,7 +1037,10 @@ pub fn compress_to_tar_gz(src: &Path, dest_dir: &Path) -> Result<PathBuf, String
         Ok(out_file)
     } else {
         let _ = fs::remove_file(&out_file);
-        Err(format!("Archivieren fehlgeschlagen (Exit {:?})", status.code()))
+        Err(format!(
+            "Archivieren fehlgeschlagen (Exit {:?})",
+            status.code()
+        ))
     }
 }
 
@@ -1070,8 +1081,15 @@ pub fn search_recursive(
             }
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).ok();
-            let is_symlink = meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
-            let target_meta = if is_symlink { fs::metadata(&path).ok() } else { meta };
+            let is_symlink = meta
+                .as_ref()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            let target_meta = if is_symlink {
+                fs::metadata(&path).ok()
+            } else {
+                meta
+            };
             let is_dir = target_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
 
             if is_dir && matches!(raw_name.as_str(), ".git" | "target" | "node_modules") {
@@ -1121,7 +1139,11 @@ pub fn search_recursive(
         }
     }
     walk(root, root, &q, show_hidden, 0, max_results, &mut results);
-    results.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    results.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     results
 }
 
@@ -1134,15 +1156,25 @@ mod tests {
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(2048), "2.0 KiB");
         assert_eq!(format_size(5 * 1024 * 1024), "5.0 MiB");
-        assert_eq!(classify_entry("main.rs", false, false), (EntryKind::Code, "RS".into()));
-        assert_eq!(classify_entry("vexel.kdl", false, false), (EntryKind::Config, "KDL".into()));
-        assert_eq!(classify_entry("src", true, false), (EntryKind::Dir, "DIR".into()));
+        assert_eq!(
+            classify_entry("main.rs", false, false),
+            (EntryKind::Code, "RS".into())
+        );
+        assert_eq!(
+            classify_entry("vexel.kdl", false, false),
+            (EntryKind::Config, "KDL".into())
+        );
+        assert_eq!(
+            classify_entry("src", true, false),
+            (EntryKind::Dir, "DIR".into())
+        );
     }
 
     #[test]
     fn reads_current_workspace_directory_dirs_first() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let list = read_directory(&root, false, "", SortColumn::Name, true).expect("read workspace");
+        let list =
+            read_directory(&root, false, "", SortColumn::Name, true).expect("read workspace");
         assert!(!list.is_empty());
         assert!(list[0].is_dir);
         assert!(list.iter().any(|e| e.name == "Cargo.toml"));
@@ -1173,7 +1205,8 @@ mod tests {
         assert!(extracted.join("needle_report.txt").is_file());
 
         // Smart-Extract: archive with a single top-level folder -> unwraps directly (no alpha/alpha/)
-        let dir_archive = compress_to_tar_gz(&tmp.join("alpha"), &tmp).expect("dir tar.gz compress");
+        let dir_archive =
+            compress_to_tar_gz(&tmp.join("alpha"), &tmp).expect("dir tar.gz compress");
         let unwrap_dest = tmp.join("unwrap_here");
         fs::create_dir_all(&unwrap_dest).unwrap();
         let unwrapped = extract_archive(&dir_archive, &unwrap_dest).expect("smart unwrap");

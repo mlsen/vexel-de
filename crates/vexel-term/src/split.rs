@@ -305,8 +305,8 @@ impl SplitNode {
                 match axis {
                     SplitAxis::SideBySide => {
                         let avail = (bounds.w - div).max(2);
-                        let first_w = ((avail as f32 * *ratio).round() as i32)
-                            .clamp(1, (avail - 1).max(1));
+                        let first_w =
+                            ((avail as f32 * *ratio).round() as i32).clamp(1, (avail - 1).max(1));
                         let second_w = (bounds.w - div - first_w).max(1);
                         let first_rect = PaneRect {
                             x: bounds.x,
@@ -337,8 +337,8 @@ impl SplitNode {
                     }
                     SplitAxis::TopBottom => {
                         let avail = (bounds.h - div).max(2);
-                        let first_h = ((avail as f32 * *ratio).round() as i32)
-                            .clamp(1, (avail - 1).max(1));
+                        let first_h =
+                            ((avail as f32 * *ratio).round() as i32).clamp(1, (avail - 1).max(1));
                         let second_h = (bounds.h - div - first_h).max(1);
                         let first_rect = PaneRect {
                             x: bounds.x,
@@ -439,7 +439,10 @@ pub fn find_neighbor(
         }
 
         let score = (primary_dist, secondary_dist, cand.pane_id);
-        if best.map(|b| (score.0, score.1) < (b.0, b.1)).unwrap_or(true) {
+        if best
+            .map(|b| (score.0, score.1) < (b.0, b.1))
+            .unwrap_or(true)
+        {
             best = Some(score);
         }
     }
@@ -475,9 +478,33 @@ mod tests {
         let p2 = panes.iter().find(|p| p.pane_id == 2).unwrap().rect;
         let p3 = panes.iter().find(|p| p.pane_id == 3).unwrap().rect;
 
-        assert_eq!(p1, PaneRect { x: 0, y: 60, w: 500, h: 604 });
-        assert_eq!(p2, PaneRect { x: 504, y: 60, w: 500, h: 300 });
-        assert_eq!(p3, PaneRect { x: 504, y: 364, w: 500, h: 300 });
+        assert_eq!(
+            p1,
+            PaneRect {
+                x: 0,
+                y: 60,
+                w: 500,
+                h: 604
+            }
+        );
+        assert_eq!(
+            p2,
+            PaneRect {
+                x: 504,
+                y: 60,
+                w: 500,
+                h: 300
+            }
+        );
+        assert_eq!(
+            p3,
+            PaneRect {
+                x: 504,
+                y: 364,
+                w: 500,
+                h: 300
+            }
+        );
 
         // Directional focus navigation across the nested grid
         assert_eq!(find_neighbor(&panes, 2, FocusDirection::Down), Some(3));

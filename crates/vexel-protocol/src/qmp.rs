@@ -226,12 +226,18 @@ pub fn normalize_button(raw: &str) -> Result<&'static str, String> {
         "right" | "r" | "3" => Ok("right"),
         "back" | "side" => Ok("side"),
         "forward" | "extra" => Ok("extra"),
-        other => Err(format!("unknown mouse button: {other} (left, middle, right, back, forward)")),
+        other => Err(format!(
+            "unknown mouse button: {other} (left, middle, right, back, forward)"
+        )),
     }
 }
 
 fn send_input_events(socket: &Path, events: Vec<Value>) -> Result<Value, String> {
-    qmp_execute(socket, "input-send-event", Some(json!({ "events": events })))
+    qmp_execute(
+        socket,
+        "input-send-event",
+        Some(json!({ "events": events })),
+    )
 }
 
 /// Move the absolute pointer (virtio/usb tablet) to pixel `(x, y)` of a `size` display.
@@ -292,7 +298,9 @@ pub fn qmp_key_event(socket: &Path, keys: &[String], down: bool) -> Result<(), S
         let qcode = normalize_qcode(key);
         send_input_events(
             socket,
-            vec![json!({ "type": "key", "data": { "down": down, "key": { "type": "qcode", "data": qcode } } })],
+            vec![
+                json!({ "type": "key", "data": { "down": down, "key": { "type": "qcode", "data": qcode } } }),
+            ],
         )?;
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -375,7 +383,11 @@ pub fn qmp_type_text(socket: &Path, text: &str) -> Result<usize, String> {
             .iter()
             .map(|k| json!({ "type": "qcode", "data": k }))
             .collect();
-        qmp_execute(socket, "send-key", Some(json!({ "keys": keys, "hold-time": 20 })))?;
+        qmp_execute(
+            socket,
+            "send-key",
+            Some(json!({ "keys": keys, "hold-time": 20 })),
+        )?;
         std::thread::sleep(Duration::from_millis(15));
     }
     Ok(chords.len())
@@ -445,7 +457,10 @@ fn display_size_file(socket: &Path) -> PathBuf {
 
 /// Remember the guest display size next to the QMP socket (written after each screenshot).
 pub fn store_display_size(socket: &Path, size: (u32, u32)) {
-    let _ = fs::write(display_size_file(socket), format!("{}x{}\n", size.0, size.1));
+    let _ = fs::write(
+        display_size_file(socket),
+        format!("{}x{}\n", size.0, size.1),
+    );
 }
 
 /// Parse a `WIDTHxHEIGHT` string.
@@ -471,9 +486,7 @@ pub fn qmp_screendump(socket: &Path, dest: &Path, format: &str) -> Result<Value,
     let abs = if dest.is_absolute() {
         dest.to_path_buf()
     } else {
-        env::current_dir()
-            .map_err(|e| e.to_string())?
-            .join(dest)
+        env::current_dir().map_err(|e| e.to_string())?.join(dest)
     };
     qmp_execute(
         socket,
@@ -523,7 +536,9 @@ pub fn decode_ppm_p6_rgb(bytes: &[u8]) -> Result<(u32, u32, &[u8]), String> {
         .parse()
         .map_err(|_| "invalid PPM maxval".to_string())?;
     if maxval != 255 || width == 0 || height == 0 {
-        return Err(format!("unsupported PPM dimensions/maxval: {width}x{height} max={maxval}"));
+        return Err(format!(
+            "unsupported PPM dimensions/maxval: {width}x{height} max={maxval}"
+        ));
     }
     if pos >= bytes.len() || !bytes[pos].is_ascii_whitespace() {
         return Err("missing single whitespace separator after PPM header".to_string());
@@ -595,7 +610,10 @@ mod tests {
             parse_key_chord("ctrl-alt-f2").unwrap(),
             vec!["ctrl", "alt", "f2"]
         );
-        assert_eq!(parse_key_chord("super-space").unwrap(), vec!["meta_l", "spc"]);
+        assert_eq!(
+            parse_key_chord("super-space").unwrap(),
+            vec!["meta_l", "spc"]
+        );
         assert!(parse_key_chord("   ").is_err());
     }
 
@@ -659,7 +677,11 @@ mod tests {
             let mut writer = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
 
-            writeln!(writer, r#"{{"QMP":{{"version":{{"qemu":{{"major":9}}}}}}}}"#).unwrap();
+            writeln!(
+                writer,
+                r#"{{"QMP":{{"version":{{"qemu":{{"major":9}}}}}}}}"#
+            )
+            .unwrap();
             writer.flush().unwrap();
 
             let mut line = String::new();
@@ -671,8 +693,16 @@ mod tests {
             line.clear();
             reader.read_line(&mut line).unwrap();
             assert!(line.contains("query-status"));
-            writeln!(writer, r#"{{"event":"RESUME","timestamp":{{"seconds":1}}}}"#).unwrap();
-            writeln!(writer, r#"{{"return":{{"running":true,"status":"running"}}}}"#).unwrap();
+            writeln!(
+                writer,
+                r#"{{"event":"RESUME","timestamp":{{"seconds":1}}}}"#
+            )
+            .unwrap();
+            writeln!(
+                writer,
+                r#"{{"return":{{"running":true,"status":"running"}}}}"#
+            )
+            .unwrap();
             writer.flush().unwrap();
         });
 

@@ -84,13 +84,7 @@ impl CompositorHandler for SettingsApp {
         _: wl_output::Transform,
     ) {
     }
-    fn frame(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: u32,
-    ) {
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending = false;
     }
     fn surface_enter(
@@ -263,7 +257,8 @@ impl KeyboardHandler for SettingsApp {
                         self.dropdown_scroll = 0.0;
                         self.mark_dirty();
                         if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
-                            self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                            self.key_repeater
+                                .on_press((event.raw_code, sym, event.utf8));
                         }
                     }
                     TextInputEvent::Moved => {
@@ -308,19 +303,15 @@ impl KeyboardHandler for SettingsApp {
                     }
                     Some(row_idx) => {
                         let dup = self.config.keybinds.iter().enumerate().any(|(i, b)| {
-                            i != row_idx
-                                && b.mods == mods
-                                && b.key.eq_ignore_ascii_case(&key_name)
+                            i != row_idx && b.mods == mods && b.key.eq_ignore_ascii_case(&key_name)
                         });
                         if let Some(kb) = self.config.keybinds.get_mut(row_idx) {
                             kb.mods = mods;
                             kb.key = key_name;
                             let lbl = kb.combo_string();
                             self.unsaved = true;
-                            let mut msg = vexel_i18n::tf(
-                                "ux.settings_bind_updated",
-                                &[("key", &lbl)],
-                            );
+                            let mut msg =
+                                vexel_i18n::tf("ux.settings_bind_updated", &[("key", &lbl)]);
                             if dup {
                                 msg.push_str(" (⚠ duplicate)");
                             }
@@ -502,7 +493,8 @@ impl KeyboardHandler for SettingsApp {
             if matches!(sym, Keysym::Down | Keysym::Up) {
                 let delta = if sym == Keysym::Down { 1 } else { -1 };
                 self.step_sidebar_page(delta, false);
-                self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                self.key_repeater
+                    .on_press((event.raw_code, sym, event.utf8));
                 return;
             }
             let key = keysym_to_input_key(sym, event.utf8.as_deref());
@@ -517,7 +509,8 @@ impl KeyboardHandler for SettingsApp {
                     self.sidebar_scroll = 0.0;
                     self.mark_dirty();
                     if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
-                        self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                        self.key_repeater
+                            .on_press((event.raw_code, sym, event.utf8));
                     }
                 }
                 TextInputEvent::Cancelled => {
@@ -558,7 +551,8 @@ impl KeyboardHandler for SettingsApp {
                 TextInputEvent::Changed | TextInputEvent::Moved => {
                     self.mark_dirty();
                     if !matches!(sym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
-                        self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                        self.key_repeater
+                            .on_press((event.raw_code, sym, event.utf8));
                     }
                 }
                 TextInputEvent::Cancelled => {
@@ -582,23 +576,27 @@ impl KeyboardHandler for SettingsApp {
             Keysym::Down | Keysym::j => {
                 self.step_sidebar_page(1, false);
                 if sym == Keysym::Down {
-                    self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                    self.key_repeater
+                        .on_press((event.raw_code, sym, event.utf8));
                 }
             }
             Keysym::Up | Keysym::k => {
                 self.step_sidebar_page(-1, false);
                 if sym == Keysym::Up {
-                    self.key_repeater.on_press((event.raw_code, sym, event.utf8));
+                    self.key_repeater
+                        .on_press((event.raw_code, sym, event.utf8));
                 }
             }
             Keysym::Home => self.select_sidebar_edge(false),
             Keysym::End => self.select_sidebar_edge(true),
             Keysym::Page_Down => {
-                self.page_scroll = (self.page_scroll + 240.0).clamp(0.0, self.renderer.content_max_scroll);
+                self.page_scroll =
+                    (self.page_scroll + 240.0).clamp(0.0, self.renderer.content_max_scroll);
                 self.mark_dirty();
             }
             Keysym::Page_Up => {
-                self.page_scroll = (self.page_scroll - 240.0).clamp(0.0, self.renderer.content_max_scroll);
+                self.page_scroll =
+                    (self.page_scroll - 240.0).clamp(0.0, self.renderer.content_max_scroll);
                 self.mark_dirty();
             }
             Keysym::slash => {
@@ -627,7 +625,8 @@ impl KeyboardHandler for SettingsApp {
         _: u32,
         event: KeyEvent,
     ) {
-        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
     }
 
     fn update_modifiers(
@@ -698,7 +697,13 @@ impl PointerHandler for SettingsApp {
                             if pct != self.audio_net.volume_pct {
                                 self.audio_net.volume_pct = pct;
                                 self.audio_net.muted = false;
-                                if let Some(s) = self.audio_state.snapshot.sinks.iter_mut().find(|s| s.is_default) {
+                                if let Some(s) = self
+                                    .audio_state
+                                    .snapshot
+                                    .sinks
+                                    .iter_mut()
+                                    .find(|s| s.is_default)
+                                {
                                     s.volume_pct = pct;
                                     s.muted = false;
                                 }
@@ -710,7 +715,12 @@ impl PointerHandler for SettingsApp {
                     }
                     if self.dragging_scale_slider {
                         if let Some(pct) = self.renderer.scale_pct_from_px(px) {
-                            let cur = (self.config.ui_scale.unwrap_or(self.theme.typography.ui_scale) * 100.0).round() as u32;
+                            let cur = (self
+                                .config
+                                .ui_scale
+                                .unwrap_or(self.theme.typography.ui_scale)
+                                * 100.0)
+                                .round() as u32;
                             if pct != cur {
                                 self.apply_global_scale(pct as f32 / 100.0);
                             }
@@ -730,7 +740,8 @@ impl PointerHandler for SettingsApp {
                     }
                     if self.dragging_accel_slider {
                         if let Some(val) = self.renderer.accel_from_px(px) {
-                            let cur = (self.config.input.pointer.accel_speed * 100.0).round() as i32;
+                            let cur =
+                                (self.config.input.pointer.accel_speed * 100.0).round() as i32;
                             if val != cur {
                                 self.config.input.pointer.accel_speed = val as f64 / 100.0;
                                 self.unsaved = true;
@@ -749,7 +760,10 @@ impl PointerHandler for SettingsApp {
                     }
                     let hit = self.renderer.hit_test(px, py);
                     if hit != self.hovered {
-                        let r1 = self.hovered.as_ref().and_then(|h| self.renderer.hit_rect_for(h));
+                        let r1 = self
+                            .hovered
+                            .as_ref()
+                            .and_then(|h| self.renderer.hit_rect_for(h));
                         let r2 = hit.as_ref().and_then(|h| self.renderer.hit_rect_for(h));
                         self.hovered = hit;
                         self.mark_hover_dirty(union_damage_rects(r1, r2));
@@ -766,7 +780,9 @@ impl PointerHandler for SettingsApp {
                         {
                             None
                         } else {
-                            self.hovered.as_ref().and_then(|h| self.renderer.hit_rect_for(h))
+                            self.hovered
+                                .as_ref()
+                                .and_then(|h| self.renderer.hit_rect_for(h))
                         };
                         self.hovered = None;
                         self.renderer.hovered_scrollbar = false;
@@ -908,7 +924,11 @@ impl PointerHandler for SettingsApp {
                     let step = if vertical.discrete != 0 {
                         vertical.discrete
                     } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 { 1 } else { -1 }
+                        if vertical.absolute > 0.0 {
+                            1
+                        } else {
+                            -1
+                        }
                     } else {
                         0
                     };
@@ -922,7 +942,9 @@ impl PointerHandler for SettingsApp {
                                     self.mark_dirty();
                                 }
                             }
-                        } else if ev.position.0 < SIDEBAR_W as f64 && self.renderer.sidebar_max_scroll > 0.5 {
+                        } else if ev.position.0 < SIDEBAR_W as f64
+                            && self.renderer.sidebar_max_scroll > 0.5
+                        {
                             let next = (self.sidebar_scroll + step as f32 * 36.0)
                                 .clamp(0.0, self.renderer.sidebar_max_scroll);
                             if (next - self.sidebar_scroll).abs() > 0.1 {
@@ -982,4 +1004,3 @@ impl ProvidesRegistryState for SettingsApp {
     }
     registry_handlers![OutputState, SeatState];
 }
-

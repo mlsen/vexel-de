@@ -2,7 +2,10 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as FontStyle, SwashCache, Weight, Wrap};
+use cosmic_text::{
+    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as FontStyle, SwashCache, Weight,
+    Wrap,
+};
 
 use crate::canvas::Canvas;
 use crate::color::Color;
@@ -555,11 +558,39 @@ impl TextEngine {
             let low = name.to_ascii_lowercase();
             // Skip emoji/symbol/math/non-Latin regional sub-families
             for bad in [
-                "emoji", "symbol", "dingbat", "math", "arabic", "hebrew", "thai",
-                "devanagari", "chinese", "japanese", "korean", "cjk", "cyrillic",
-                "braille", "coptic", "gothic", "khmer", "lao", "myanmar", "tibetan",
-                "georgian", "armenian", "ethiopic", "cherokee", "gujarati", "gurmukhi",
-                "kannada", "malayalam", "oriya", "sinhala", "tamil", "telugu", "bengali",
+                "emoji",
+                "symbol",
+                "dingbat",
+                "math",
+                "arabic",
+                "hebrew",
+                "thai",
+                "devanagari",
+                "chinese",
+                "japanese",
+                "korean",
+                "cjk",
+                "cyrillic",
+                "braille",
+                "coptic",
+                "gothic",
+                "khmer",
+                "lao",
+                "myanmar",
+                "tibetan",
+                "georgian",
+                "armenian",
+                "ethiopic",
+                "cherokee",
+                "gujarati",
+                "gurmukhi",
+                "kannada",
+                "malayalam",
+                "oriya",
+                "sinhala",
+                "tamil",
+                "telugu",
+                "bengali",
             ] {
                 if low.contains(bad) {
                     return true;
@@ -567,10 +598,31 @@ impl TextEngine {
             }
             // Skip weight/width/Powerline/NF/Variable sub-family duplicates
             for suffix in [
-                " extralight", " semilight", " semibold", " light", " thin", " medium",
-                " medm", " extlt", " smbld", " text", " black", " heavy", " hairline",
-                " ultralight", " condensed", " cond", " var", " variable", " nl",
-                " narrow", " display", " caption", " subhead", " italic", " bold",
+                " extralight",
+                " semilight",
+                " semibold",
+                " light",
+                " thin",
+                " medium",
+                " medm",
+                " extlt",
+                " smbld",
+                " text",
+                " black",
+                " heavy",
+                " hairline",
+                " ultralight",
+                " condensed",
+                " cond",
+                " var",
+                " variable",
+                " nl",
+                " narrow",
+                " display",
+                " caption",
+                " subhead",
+                " italic",
+                " bold",
             ] {
                 if low.ends_with(suffix) {
                     return true;
@@ -623,27 +675,32 @@ impl TextEngine {
             "Ubuntu Mono",
             "DejaVu Sans Mono",
         ];
-        let sort_preferred = |set: std::collections::BTreeSet<String>, prefs: &[&str]| -> Vec<String> {
-            let mut out = Vec::with_capacity(set.len());
-            for &p in prefs {
-                if set.contains(p) {
-                    out.push(p.to_string());
+        let sort_preferred =
+            |set: std::collections::BTreeSet<String>, prefs: &[&str]| -> Vec<String> {
+                let mut out = Vec::with_capacity(set.len());
+                for &p in prefs {
+                    if set.contains(p) {
+                        out.push(p.to_string());
+                    }
                 }
-            }
-            for f in set {
-                if !out.iter().any(|x| x == &f) {
-                    out.push(f);
+                for f in set {
+                    if !out.iter().any(|x| x == &f) {
+                        out.push(f);
+                    }
                 }
-            }
-            out
-        };
+                out
+            };
         (
             sort_preferred(ui_set, &ui_preferred),
             sort_preferred(mono_set, &mono_preferred),
         )
     }
 
-    fn borrowed_key<'a>(text: &'a str, family: &'a str, style: &TextStyle<'_>) -> BorrowedLabelKey<'a> {
+    fn borrowed_key<'a>(
+        text: &'a str,
+        family: &'a str,
+        style: &TextStyle<'_>,
+    ) -> BorrowedLabelKey<'a> {
         BorrowedLabelKey {
             text,
             family,
@@ -709,19 +766,10 @@ impl TextEngine {
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
         buffer.set_size(&mut self.font_system, Some(4096.0), Some(line_h * 2.0));
-        buffer.set_text(
-            &mut self.font_system,
-            text,
-            attrs,
-            Shaping::Advanced,
-        );
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
-        let text_w = buffer
-            .layout_runs()
-            .next()
-            .map(|r| r.line_w)
-            .unwrap_or(0.0);
+        let text_w = buffer.layout_runs().next().map(|r| r.line_w).unwrap_or(0.0);
 
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
@@ -809,9 +857,11 @@ impl TextEngine {
         let Some(name) = family.filter(|s| !s.is_empty()) else {
             return desired;
         };
-        if let Some(&(_, _, _, w)) = self.weight_cache.iter().find(|(f, d, it, _)| {
-            *d == desired.0 && *it == italic && f.eq_ignore_ascii_case(name)
-        }) {
+        if let Some(&(_, _, _, w)) = self
+            .weight_cache
+            .iter()
+            .find(|(f, d, it, _)| *d == desired.0 && *it == italic && f.eq_ignore_ascii_case(name))
+        {
             return w;
         }
         let want_style = if italic {
@@ -883,12 +933,7 @@ impl TextEngine {
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
         buffer.set_size(&mut self.font_system, Some(4096.0), Some(line_h * 2.0));
-        buffer.set_text(
-            &mut self.font_system,
-            text,
-            attrs,
-            Shaping::Advanced,
-        );
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         let w = buffer
@@ -1000,7 +1045,10 @@ impl TextEngine {
                 style.color,
             );
             self.label_cache_bytes += cached.mask.len();
-            if let Some(old) = self.label_cache.insert(Self::cache_key(text, &style), cached) {
+            if let Some(old) = self
+                .label_cache
+                .insert(Self::cache_key(text, &style), cached)
+            {
                 self.label_cache_bytes = self.label_cache_bytes.saturating_sub(old.mask.len());
             }
             return;
@@ -1011,20 +1059,15 @@ impl TextEngine {
         let attrs = self.build_attrs(&style);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
-        buffer.set_size(&mut self.font_system, Some(max_w as f32 + 64.0), Some(line_h * 2.0));
-        buffer.set_text(
+        buffer.set_size(
             &mut self.font_system,
-            text,
-            attrs,
-            Shaping::Advanced,
+            Some(max_w as f32 + 64.0),
+            Some(line_h * 2.0),
         );
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
-        let text_w = buffer
-            .layout_runs()
-            .next()
-            .map(|r| r.line_w)
-            .unwrap_or(0.0);
+        let text_w = buffer.layout_runs().next().map(|r| r.line_w).unwrap_or(0.0);
 
         let offset_x = match style.align {
             TextAlign::Left => x,
@@ -1337,7 +1380,11 @@ impl TextEngine {
         let attrs = self.build_attrs(&style);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
-        buffer.set_size(&mut self.font_system, Some(max_w as f32), Some(max_h as f32));
+        buffer.set_size(
+            &mut self.font_system,
+            Some(max_w as f32),
+            Some(max_h as f32),
+        );
         buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
@@ -1416,10 +1463,11 @@ impl TextEngine {
         };
         let desired_weight = if bold { Weight::BOLD } else { Weight::NORMAL };
         let weight = self.resolve_weight_for_family(font_family, desired_weight, italic);
-        let attrs = Attrs::new()
-            .family(family)
-            .weight(weight)
-            .style(if italic { FontStyle::Italic } else { FontStyle::Normal });
+        let attrs = Attrs::new().family(family).weight(weight).style(if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        });
 
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
@@ -1494,12 +1542,27 @@ mod tests {
     fn render_rounded_rect_and_text() {
         let mut canvas = Canvas::new(240, 36).unwrap();
         canvas.clear(Color::from_hex("#181b24").unwrap());
-        canvas.fill_rounded_rect(4.0, 4.0, 232.0, 28.0, 5.0, Color::from_hex("#1a1e28").unwrap());
+        canvas.fill_rounded_rect(
+            4.0,
+            4.0,
+            232.0,
+            28.0,
+            5.0,
+            Color::from_hex("#1a1e28").unwrap(),
+        );
 
         let mut text = TextEngine::new();
         let w = text.measure_width("VEXEL DE — Terminal", TextStyle::default());
         assert!(w > 20.0);
-        text.draw_text(&mut canvas, "VEXEL DE — Terminal", 10, 0, 220, 36, TextStyle::default());
+        text.draw_text(
+            &mut canvas,
+            "VEXEL DE — Terminal",
+            10,
+            0,
+            220,
+            36,
+            TextStyle::default(),
+        );
 
         let mut shm = vec![0u8; canvas.as_rgba_bytes().len()];
         canvas.write_wl_shm_argb8888(&mut shm);
@@ -1547,7 +1610,9 @@ mod tests {
         assert!(!ui_fonts.is_empty());
         assert!(!mono_fonts.is_empty());
         assert!(
-            !mono_fonts.iter().any(|f| f.ends_with(" Light") || f.ends_with(" NF")),
+            !mono_fonts
+                .iter()
+                .any(|f| f.ends_with(" Light") || f.ends_with(" NF")),
             "mono font list should exclude weight/NF sub-variants: {mono_fonts:?}"
         );
         if mono_fonts.len() >= 2 {

@@ -407,7 +407,11 @@ impl EditApp {
         let raw = self.cmd_input.text().to_string();
         self.cmd_input.clear();
         self.buf_mut().command_buf.clear();
-        self.buf_mut().mode = if self.cua_mode { VimMode::Insert } else { VimMode::Normal };
+        self.buf_mut().mode = if self.cua_mode {
+            VimMode::Insert
+        } else {
+            VimMode::Normal
+        };
         let cmd = raw.trim();
         if cmd.is_empty() {
             self.dirty = true;
@@ -463,7 +467,8 @@ impl EditApp {
             }
             "tabnew" | "tabe" => {
                 let mut b = if let Some(p) = arg {
-                    EditorBuffer::from_file(expand_path(p)).unwrap_or_else(|_| EditorBuffer::new_empty())
+                    EditorBuffer::from_file(expand_path(p))
+                        .unwrap_or_else(|_| EditorBuffer::new_empty())
                 } else {
                     EditorBuffer::new_empty()
                 };
@@ -555,16 +560,21 @@ impl EditApp {
                 }
                 Keysym::Down => {
                     if !self.proj_search_hits.is_empty() {
-                        self.proj_search_sel = (self.proj_search_sel + 1).min(self.proj_search_hits.len() - 1);
+                        self.proj_search_sel =
+                            (self.proj_search_sel + 1).min(self.proj_search_hits.len() - 1);
                         self.dirty = true;
                     }
                     return true;
                 }
                 _ => {
                     let key = keysym_to_input_key(sym, utf8);
-                    match self.proj_search_input.handle_key(key, utf8, ctrl, shift, alt) {
+                    match self
+                        .proj_search_input
+                        .handle_key(key, utf8, ctrl, shift, alt)
+                    {
                         TextInputEvent::Changed => {
-                            self.proj_search_debounce = Some(Instant::now() + Duration::from_millis(120));
+                            self.proj_search_debounce =
+                                Some(Instant::now() + Duration::from_millis(120));
                             self.proj_search_sel = 0;
                             self.dirty = true;
                             return true;
@@ -593,7 +603,8 @@ impl EditApp {
                 Keysym::Tab | Keysym::ISO_Left_Tab => {
                     if self.tabs.len() > 1 {
                         if shift || sym == Keysym::ISO_Left_Tab {
-                            self.active_tab = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+                            self.active_tab =
+                                (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
                         } else {
                             self.active_tab = (self.active_tab + 1) % self.tabs.len();
                         }
@@ -733,14 +744,24 @@ impl EditApp {
                     self.dirty = true;
                     return true;
                 }
-                Keysym::d | Keysym::D if matches!(mode, VimMode::Normal | VimMode::Visual | VimMode::VisualLine) => {
+                Keysym::d | Keysym::D
+                    if matches!(
+                        mode,
+                        VimMode::Normal | VimMode::Visual | VimMode::VisualLine
+                    ) =>
+                {
                     let half = (self.renderer.visible_rows / 2).max(6);
                     self.buf_mut().move_down(half);
                     self.sync_visible();
                     self.dirty = true;
                     return true;
                 }
-                Keysym::u | Keysym::U if matches!(mode, VimMode::Normal | VimMode::Visual | VimMode::VisualLine) => {
+                Keysym::u | Keysym::U
+                    if matches!(
+                        mode,
+                        VimMode::Normal | VimMode::Visual | VimMode::VisualLine
+                    ) =>
+                {
                     let half = (self.renderer.visible_rows / 2).max(6);
                     self.buf_mut().move_up(half);
                     self.sync_visible();
@@ -777,7 +798,11 @@ impl EditApp {
             match self.cmd_input.handle_key(key, utf8, ctrl, shift, alt) {
                 TextInputEvent::Cancelled => {
                     self.cmd_input.clear();
-                    self.buf_mut().mode = if self.cua_mode { VimMode::Insert } else { VimMode::Normal };
+                    self.buf_mut().mode = if self.cua_mode {
+                        VimMode::Insert
+                    } else {
+                        VimMode::Normal
+                    };
                     self.dirty = true;
                     return false;
                 }
@@ -788,7 +813,11 @@ impl EditApp {
                         let q = self.cmd_input.text().to_string();
                         self.cmd_input.clear();
                         self.buf_mut().search_query = q;
-                        self.buf_mut().mode = if self.cua_mode { VimMode::Insert } else { VimMode::Normal };
+                        self.buf_mut().mode = if self.cua_mode {
+                            VimMode::Insert
+                        } else {
+                            VimMode::Normal
+                        };
                         if !self.buf_mut().search_next(true) {
                             self.set_status(vexel_i18n::t("edit.no_match"));
                         }
@@ -806,10 +835,17 @@ impl EditApp {
         }
 
         // INSERT mode (and CUA Standard mode editing + Shift-selection)
-        if mode == VimMode::Insert || (self.cua_mode && matches!(mode, VimMode::Visual | VimMode::VisualLine)) {
+        if mode == VimMode::Insert
+            || (self.cua_mode && matches!(mode, VimMode::Visual | VimMode::VisualLine))
+        {
             if matches!(
                 sym,
-                Keysym::Left | Keysym::Right | Keysym::Up | Keysym::Down | Keysym::Home | Keysym::End
+                Keysym::Left
+                    | Keysym::Right
+                    | Keysym::Up
+                    | Keysym::Down
+                    | Keysym::Home
+                    | Keysym::End
             ) {
                 if shift {
                     if self.buf().visual_anchor.is_none() {
@@ -1430,21 +1466,50 @@ fn query_wm_theme() -> Option<Theme> {
 }
 
 impl CompositorHandler for EditApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
         if self.scale.set_integer_scale(new_factor) {
             self.dirty = true;
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending_since = None;
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for EditApp {
-    fn output_state(&mut self) -> &mut OutputState { &mut self.output_state }
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
@@ -1454,7 +1519,14 @@ impl WindowHandler for EditApp {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
         self.request_close_window();
     }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, configure: WindowConfigure, _: u32) {
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &Window,
+        configure: WindowConfigure,
+        _: u32,
+    ) {
         let (nw, nh) = configure.new_size;
         if let Some(w) = nw {
             self.width = w.get().max(480);
@@ -1468,45 +1540,118 @@ impl WindowHandler for EditApp {
 }
 
 impl SeatHandler for EditApp {
-    fn seat_state(&mut self) -> &mut SeatState { &mut self.seat_state }
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
-            if let Ok(kb) = self.seat_state.get_keyboard(qh, &seat, None) { self.keyboard = Some(kb); }
+            if let Ok(kb) = self.seat_state.get_keyboard(qh, &seat, None) {
+                self.keyboard = Some(kb);
+            }
         }
         if capability == Capability::Pointer && self.pointer.is_none() {
-            if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) { self.pointer = Some(ptr); }
+            if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
+                self.pointer = Some(ptr);
+            }
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
-        if capability == Capability::Keyboard { if let Some(kb) = self.keyboard.take() { kb.release(); } }
-        if capability == Capability::Pointer { if let Some(ptr) = self.pointer.take() { ptr.release(); } }
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Keyboard {
+            if let Some(kb) = self.keyboard.take() {
+                kb.release();
+            }
+        }
+        if capability == Capability::Pointer {
+            if let Some(ptr) = self.pointer.take() {
+                ptr.release();
+            }
+        }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
 impl KeyboardHandler for EditApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.modifiers = Modifiers::default();
         self.key_repeater.clear();
     }
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
         let repeatable = self.process_key(event.keysym, event.utf8.as_deref());
         if repeatable {
-            self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
+            self.key_repeater
+                .on_press((event.raw_code, event.keysym, event.utf8));
         }
     }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
     }
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
         self.modifiers = modifiers;
     }
 }
 
 impl PointerHandler for EditApp {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
         let bs = self.scale.factor();
         for ev in events {
             let px = (ev.position.0 * bs) as f32;
@@ -1627,8 +1772,7 @@ impl PointerHandler for EditApp {
                             }
                         }
                     }
-                    if let Some((sb, sb_hit)) =
-                        self.renderer.hit_test_scrollbar(px, py, bs as f32)
+                    if let Some((sb, sb_hit)) = self.renderer.hit_test_scrollbar(px, py, bs as f32)
                     {
                         match sb_hit {
                             ScrollbarHit::Thumb => {
@@ -1644,7 +1788,8 @@ impl PointerHandler for EditApp {
                             ScrollbarHit::TrackBelow => {
                                 let step = self.renderer.visible_rows.max(1);
                                 let max_sr = self.buf().lines.len().saturating_sub(step);
-                                self.buf_mut().scroll_row = (self.buf().scroll_row + step).min(max_sr);
+                                self.buf_mut().scroll_row =
+                                    (self.buf().scroll_row + step).min(max_sr);
                                 self.dirty = true;
                             }
                             ScrollbarHit::None => {}
@@ -1735,7 +1880,11 @@ impl PointerHandler for EditApp {
                             b.clamp_cursor();
                             b.visual_anchor = None;
                             if matches!(b.mode, VimMode::Visual | VimMode::VisualLine) {
-                                b.mode = if cua { VimMode::Insert } else { VimMode::Normal };
+                                b.mode = if cua {
+                                    VimMode::Insert
+                                } else {
+                                    VimMode::Normal
+                                };
                             }
                             self.selecting = true;
                         }
@@ -1756,7 +1905,11 @@ impl PointerHandler for EditApp {
                         if b.visual_anchor == Some((b.row, b.col)) {
                             b.visual_anchor = None;
                             if matches!(b.mode, VimMode::Visual | VimMode::VisualLine) {
-                                b.mode = if cua { VimMode::Insert } else { VimMode::Normal };
+                                b.mode = if cua {
+                                    VimMode::Insert
+                                } else {
+                                    VimMode::Normal
+                                };
                             }
                             self.dirty = true;
                         }
@@ -1780,12 +1933,18 @@ impl PointerHandler for EditApp {
                     let delta = if vertical.discrete != 0 {
                         vertical.discrete * 3
                     } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 { 3 } else { -3 }
+                        if vertical.absolute > 0.0 {
+                            3
+                        } else {
+                            -3
+                        }
                     } else {
                         0
                     };
                     if delta != 0 {
-                        if self.sidebar_open && (self.last_pointer_px.0 as i32) < self.renderer.sidebar_w {
+                        if self.sidebar_open
+                            && (self.last_pointer_px.0 as i32) < self.renderer.sidebar_w
+                        {
                             let vis_count = self
                                 .project_entries
                                 .iter()
@@ -1796,17 +1955,24 @@ impl PointerHandler for EditApp {
                                         .any(|d| e.path != *d && e.path.starts_with(d))
                                 })
                                 .count();
-                            let max_sb = vis_count.saturating_sub(self.renderer.sidebar_visible_rows.max(1));
+                            let max_sb =
+                                vis_count.saturating_sub(self.renderer.sidebar_visible_rows.max(1));
                             let next = (self.sidebar_scroll as isize + delta as isize)
-                                .clamp(0, max_sb as isize) as usize;
+                                .clamp(0, max_sb as isize)
+                                as usize;
                             if next != self.sidebar_scroll {
                                 self.sidebar_scroll = next;
                                 self.dirty = true;
                             }
                         } else {
-                            let max_sr = self.buf().lines.len().saturating_sub(self.renderer.visible_rows.max(1));
+                            let max_sr = self
+                                .buf()
+                                .lines
+                                .len()
+                                .saturating_sub(self.renderer.visible_rows.max(1));
                             let cur = self.buf().scroll_row as isize;
-                            self.buf_mut().scroll_row = (cur + delta as isize).clamp(0, max_sr as isize) as usize;
+                            self.buf_mut().scroll_row =
+                                (cur + delta as isize).clamp(0, max_sr as isize) as usize;
                             self.dirty = true;
                         }
                     }
@@ -1818,7 +1984,9 @@ impl PointerHandler for EditApp {
 }
 
 impl ShmHandler for EditApp {
-    fn shm_state(&mut self) -> &mut Shm { &mut self.shm }
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
 }
 
 delegate_compositor!(EditApp);
@@ -1839,7 +2007,9 @@ delegate_xdg_window!(EditApp);
 delegate_registry!(EditApp);
 
 impl ProvidesRegistryState for EditApp {
-    fn registry(&mut self) -> &mut RegistryState { &mut self.registry_state }
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
     registry_handlers![OutputState, SeatState];
 }
 
@@ -1984,7 +2154,10 @@ fn main() {
         app.refresh_project_entries();
     }
 
-    info!("vexel-edit started ({} tab(s), Vim modal engine active)", app.tabs.len());
+    info!(
+        "vexel-edit started ({} tab(s), Vim modal engine active)",
+        app.tabs.len()
+    );
 
     while !app.exit {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
@@ -2088,7 +2261,10 @@ mod expand_path_tests {
     fn expands_leading_tilde_only() {
         let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
         assert_eq!(expand_path("~"), home);
-        assert_eq!(expand_path("~/Documents/a.txt"), home.join("Documents/a.txt"));
+        assert_eq!(
+            expand_path("~/Documents/a.txt"),
+            home.join("Documents/a.txt")
+        );
         assert_eq!(expand_path("notes/~/a"), PathBuf::from("notes/~/a"));
         assert_eq!(expand_path("~other/a"), PathBuf::from("~other/a"));
         assert_eq!(expand_path("/tmp/a"), PathBuf::from("/tmp/a"));

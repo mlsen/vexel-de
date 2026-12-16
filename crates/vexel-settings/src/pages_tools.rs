@@ -514,9 +514,7 @@ impl SettingsRenderer {
             "settings.printers.configured_hdr",
             &[("count", &snap.printers.len().to_string())],
         );
-        cy = self.draw_section_header(
-            canvas, text, s, x, cy, w, &hdr, ui_font, c_accent, c_border,
-        );
+        cy = self.draw_section_header(canvas, text, s, x, cy, w, &hdr, ui_font, c_accent, c_border);
         if snap.printers.is_empty() {
             let rh = 38.0 * s;
             text.draw_text(
@@ -937,41 +935,42 @@ impl SettingsRenderer {
                     part.mountpoint.as_str(),
                     "/" | "/boot" | "/nix" | "/home" | "/var/log"
                 );
-                let right_reserve = if !is_sys_mount && !part.fstype.is_empty() && part.fstype != "swap" {
-                    let hit = SettingsHit::DiskToggleMount(part.path.clone(), mounted);
-                    let lbl = if mounted {
-                        vexel_i18n::t("settings.disks.unmount")
+                let right_reserve =
+                    if !is_sys_mount && !part.fstype.is_empty() && part.fstype != "swap" {
+                        let hit = SettingsHit::DiskToggleMount(part.path.clone(), mounted);
+                        let lbl = if mounted {
+                            vexel_i18n::t("settings.disks.unmount")
+                        } else {
+                            vexel_i18n::t("settings.disks.mount")
+                        };
+                        self.draw_action_btn(
+                            canvas,
+                            text,
+                            s,
+                            x + w - 102.0 * s,
+                            cy + (rh - 26.0 * s) * 0.5,
+                            102.0 * s,
+                            26.0 * s,
+                            &lbl,
+                            ActionBtnStyle::Secondary,
+                            st.hovered == Some(&hit),
+                            hit,
+                            c_bg,
+                            c_surface,
+                            c_border,
+                            c_accent,
+                            c_accent_txt,
+                            c_text,
+                            c_text_sec,
+                            c_muted,
+                            c_ok,
+                            c_warn,
+                            ui_font,
+                        );
+                        116.0 * s
                     } else {
-                        vexel_i18n::t("settings.disks.mount")
+                        0.0
                     };
-                    self.draw_action_btn(
-                        canvas,
-                        text,
-                        s,
-                        x + w - 102.0 * s,
-                        cy + (rh - 26.0 * s) * 0.5,
-                        102.0 * s,
-                        26.0 * s,
-                        &lbl,
-                        ActionBtnStyle::Secondary,
-                        st.hovered == Some(&hit),
-                        hit,
-                        c_bg,
-                        c_surface,
-                        c_border,
-                        c_accent,
-                        c_accent_txt,
-                        c_text,
-                        c_text_sec,
-                        c_muted,
-                        c_ok,
-                        c_warn,
-                        ui_font,
-                    );
-                    116.0 * s
-                } else {
-                    0.0
-                };
 
                 let text_w = (w - right_reserve).max(100.0 * s);
                 text.draw_text_ellipsized(

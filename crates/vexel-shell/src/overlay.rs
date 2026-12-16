@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use vexel_protocol::{Appearance, Theme, WindowInfo};
-use vexel_ui::{Canvas, Color, IconLoader, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle};
+use vexel_ui::{
+    Canvas, Color, IconLoader, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle,
+};
 
 use crate::apps::{find_app_for_id, fuzzy_score, score_desktop_app, DesktopApp};
 use crate::calc::evaluate_math;
@@ -61,17 +63,41 @@ pub struct OverlayState {
 impl OverlayState {
     pub fn new(kind: OverlayKind, apps: &[DesktopApp], windows: &[WindowInfo]) -> Self {
         let right_items = vec![
-            (vexel_i18n::t("shell.overlay.settings"), "Super+I".into(), OverlayAction::Spawn("vexel-settings".into())),
-            (vexel_i18n::t("shell.overlay.quick_launcher"), "Sup+Sp".into(), OverlayAction::OpenLauncher),
-            (vexel_i18n::t("shell.overlay.show_desktop"), "WM".into(), OverlayAction::ShowDesktop),
-            (vexel_i18n::t("shell.overlay.reload_config"), "KDL".into(), OverlayAction::Reload),
-            (vexel_i18n::t("shell.overlay.lock_screen"), "Super+L".into(), OverlayAction::Spawn("vexel-lock".into())),
+            (
+                vexel_i18n::t("shell.overlay.settings"),
+                "Super+I".into(),
+                OverlayAction::Spawn("vexel-settings".into()),
+            ),
+            (
+                vexel_i18n::t("shell.overlay.quick_launcher"),
+                "Sup+Sp".into(),
+                OverlayAction::OpenLauncher,
+            ),
+            (
+                vexel_i18n::t("shell.overlay.show_desktop"),
+                "WM".into(),
+                OverlayAction::ShowDesktop,
+            ),
+            (
+                vexel_i18n::t("shell.overlay.reload_config"),
+                "KDL".into(),
+                OverlayAction::Reload,
+            ),
+            (
+                vexel_i18n::t("shell.overlay.lock_screen"),
+                "Super+L".into(),
+                OverlayAction::Spawn("vexel-lock".into()),
+            ),
         ];
 
         let power_items = vec![
             (vexel_i18n::t("shell.overlay.power_lock"), "lock", false),
             (vexel_i18n::t("shell.overlay.power_logout"), "logout", false),
-            (vexel_i18n::t("shell.overlay.power_suspend"), "suspend", false),
+            (
+                vexel_i18n::t("shell.overlay.power_suspend"),
+                "suspend",
+                false,
+            ),
             (vexel_i18n::t("shell.overlay.power_reboot"), "reboot", false),
             (vexel_i18n::t("shell.overlay.power_off"), "poweroff", true),
         ];
@@ -126,7 +152,8 @@ impl OverlayState {
             self.scroll_offset = 0;
             return;
         }
-        self.scroll_offset = (self.scroll_offset as isize + delta).clamp(0, max_off as isize) as usize;
+        self.scroll_offset =
+            (self.scroll_offset as isize + delta).clamp(0, max_off as isize) as usize;
     }
 
     /// Two-click safety check for destructive power actions (`poweroff`, `reboot`, `logout`).
@@ -152,7 +179,10 @@ impl OverlayState {
             OverlayKind::Launcher | OverlayKind::Emoji => (580, 390),
             OverlayKind::StartMenu => (468, 412),
         };
-        (vexel_ui::scale_logical_u32(w), vexel_ui::scale_logical_u32(h))
+        (
+            vexel_ui::scale_logical_u32(w),
+            vexel_ui::scale_logical_u32(h),
+        )
     }
 
     pub fn mode_label(&self) -> &'static str {
@@ -177,7 +207,12 @@ impl OverlayState {
         let q = self.input.text().trim();
         let mut results: Vec<(i32, OverlayItem)> = Vec::new();
 
-        let cmd_item = |badge: &str, title: &str, subtitle: &str, tag: &'static str, action: OverlayAction, aliases: String| {
+        let cmd_item = |badge: &str,
+                        title: &str,
+                        subtitle: &str,
+                        tag: &'static str,
+                        action: OverlayAction,
+                        aliases: String| {
             (
                 OverlayItem {
                     badge: badge.into(),
@@ -194,17 +229,122 @@ impl OverlayState {
 
         let cmds = || -> Vec<(OverlayItem, String)> {
             vec![
-                cmd_item("SC", "> Scale: 100% (1.0)", "vexel-ctl ui scale 1.0", "CMD", OverlayAction::SetScale(1.0), "skalierung zoom".into()),
-                cmd_item("SC", "> Scale: 125% (1.25)", "vexel-ctl ui scale 1.25", "CMD", OverlayAction::SetScale(1.25), "skalierung zoom".into()),
-                cmd_item("SC", "> Scale: 140% (1.4)", "vexel-ctl ui scale 1.4", "CMD", OverlayAction::SetScale(1.4), "skalierung zoom".into()),
-                cmd_item("SC", "> Scale: 160% (1.6)", "vexel-ctl ui scale 1.6", "CMD", OverlayAction::SetScale(1.6), "skalierung zoom".into()),
-                cmd_item("LK", &vexel_i18n::t("shell.overlay.cmd_lock"), &vexel_i18n::t("shell.overlay.cmd_lock_sub"), "PWR", OverlayAction::PowerAction("lock"), format!("{} {} lock screen", vexel_i18n::t_en("shell.overlay.cmd_lock"), vexel_i18n::t_en("shell.overlay.cmd_lock_sub"))),
-                cmd_item("LO", &vexel_i18n::t("shell.overlay.cmd_logout"), &vexel_i18n::t("shell.overlay.cmd_logout_sub"), "PWR", OverlayAction::PowerAction("logout"), format!("{} {} logout sign out", vexel_i18n::t_en("shell.overlay.cmd_logout"), vexel_i18n::t_en("shell.overlay.cmd_logout_sub"))),
-                cmd_item("ZZ", &vexel_i18n::t("shell.overlay.cmd_suspend"), &vexel_i18n::t("shell.overlay.cmd_suspend_sub"), "PWR", OverlayAction::PowerAction("suspend"), format!("{} {} sleep standby", vexel_i18n::t_en("shell.overlay.cmd_suspend"), vexel_i18n::t_en("shell.overlay.cmd_suspend_sub"))),
-                cmd_item("RB", &vexel_i18n::t("shell.overlay.cmd_reboot"), &vexel_i18n::t("shell.overlay.cmd_reboot_sub"), "PWR", OverlayAction::PowerAction("reboot"), format!("{} {} restart reboot", vexel_i18n::t_en("shell.overlay.cmd_reboot"), vexel_i18n::t_en("shell.overlay.cmd_reboot_sub"))),
-                cmd_item("PW", &vexel_i18n::t("shell.overlay.cmd_poweroff"), &vexel_i18n::t("shell.overlay.cmd_poweroff_sub"), "PWR", OverlayAction::PowerAction("poweroff"), format!("{} {} shutdown poweroff turn off", vexel_i18n::t_en("shell.overlay.cmd_poweroff"), vexel_i18n::t_en("shell.overlay.cmd_poweroff_sub"))),
-                cmd_item("WM", &vexel_i18n::t("shell.overlay.cmd_show_desktop"), &vexel_i18n::t("shell.overlay.cmd_show_desktop_sub"), "CMD", OverlayAction::ShowDesktop, format!("{} {}", vexel_i18n::t_en("shell.overlay.cmd_show_desktop"), vexel_i18n::t_en("shell.overlay.cmd_show_desktop_sub"))),
-                cmd_item("RL", &vexel_i18n::t("shell.overlay.cmd_reload"), &vexel_i18n::t("shell.overlay.cmd_reload_sub"), "CMD", OverlayAction::Reload, format!("{} {}", vexel_i18n::t_en("shell.overlay.cmd_reload"), vexel_i18n::t_en("shell.overlay.cmd_reload_sub"))),
+                cmd_item(
+                    "SC",
+                    "> Scale: 100% (1.0)",
+                    "vexel-ctl ui scale 1.0",
+                    "CMD",
+                    OverlayAction::SetScale(1.0),
+                    "skalierung zoom".into(),
+                ),
+                cmd_item(
+                    "SC",
+                    "> Scale: 125% (1.25)",
+                    "vexel-ctl ui scale 1.25",
+                    "CMD",
+                    OverlayAction::SetScale(1.25),
+                    "skalierung zoom".into(),
+                ),
+                cmd_item(
+                    "SC",
+                    "> Scale: 140% (1.4)",
+                    "vexel-ctl ui scale 1.4",
+                    "CMD",
+                    OverlayAction::SetScale(1.4),
+                    "skalierung zoom".into(),
+                ),
+                cmd_item(
+                    "SC",
+                    "> Scale: 160% (1.6)",
+                    "vexel-ctl ui scale 1.6",
+                    "CMD",
+                    OverlayAction::SetScale(1.6),
+                    "skalierung zoom".into(),
+                ),
+                cmd_item(
+                    "LK",
+                    &vexel_i18n::t("shell.overlay.cmd_lock"),
+                    &vexel_i18n::t("shell.overlay.cmd_lock_sub"),
+                    "PWR",
+                    OverlayAction::PowerAction("lock"),
+                    format!(
+                        "{} {} lock screen",
+                        vexel_i18n::t_en("shell.overlay.cmd_lock"),
+                        vexel_i18n::t_en("shell.overlay.cmd_lock_sub")
+                    ),
+                ),
+                cmd_item(
+                    "LO",
+                    &vexel_i18n::t("shell.overlay.cmd_logout"),
+                    &vexel_i18n::t("shell.overlay.cmd_logout_sub"),
+                    "PWR",
+                    OverlayAction::PowerAction("logout"),
+                    format!(
+                        "{} {} logout sign out",
+                        vexel_i18n::t_en("shell.overlay.cmd_logout"),
+                        vexel_i18n::t_en("shell.overlay.cmd_logout_sub")
+                    ),
+                ),
+                cmd_item(
+                    "ZZ",
+                    &vexel_i18n::t("shell.overlay.cmd_suspend"),
+                    &vexel_i18n::t("shell.overlay.cmd_suspend_sub"),
+                    "PWR",
+                    OverlayAction::PowerAction("suspend"),
+                    format!(
+                        "{} {} sleep standby",
+                        vexel_i18n::t_en("shell.overlay.cmd_suspend"),
+                        vexel_i18n::t_en("shell.overlay.cmd_suspend_sub")
+                    ),
+                ),
+                cmd_item(
+                    "RB",
+                    &vexel_i18n::t("shell.overlay.cmd_reboot"),
+                    &vexel_i18n::t("shell.overlay.cmd_reboot_sub"),
+                    "PWR",
+                    OverlayAction::PowerAction("reboot"),
+                    format!(
+                        "{} {} restart reboot",
+                        vexel_i18n::t_en("shell.overlay.cmd_reboot"),
+                        vexel_i18n::t_en("shell.overlay.cmd_reboot_sub")
+                    ),
+                ),
+                cmd_item(
+                    "PW",
+                    &vexel_i18n::t("shell.overlay.cmd_poweroff"),
+                    &vexel_i18n::t("shell.overlay.cmd_poweroff_sub"),
+                    "PWR",
+                    OverlayAction::PowerAction("poweroff"),
+                    format!(
+                        "{} {} shutdown poweroff turn off",
+                        vexel_i18n::t_en("shell.overlay.cmd_poweroff"),
+                        vexel_i18n::t_en("shell.overlay.cmd_poweroff_sub")
+                    ),
+                ),
+                cmd_item(
+                    "WM",
+                    &vexel_i18n::t("shell.overlay.cmd_show_desktop"),
+                    &vexel_i18n::t("shell.overlay.cmd_show_desktop_sub"),
+                    "CMD",
+                    OverlayAction::ShowDesktop,
+                    format!(
+                        "{} {}",
+                        vexel_i18n::t_en("shell.overlay.cmd_show_desktop"),
+                        vexel_i18n::t_en("shell.overlay.cmd_show_desktop_sub")
+                    ),
+                ),
+                cmd_item(
+                    "RL",
+                    &vexel_i18n::t("shell.overlay.cmd_reload"),
+                    &vexel_i18n::t("shell.overlay.cmd_reload_sub"),
+                    "CMD",
+                    OverlayAction::Reload,
+                    format!(
+                        "{} {}",
+                        vexel_i18n::t_en("shell.overlay.cmd_reload"),
+                        vexel_i18n::t_en("shell.overlay.cmd_reload_sub")
+                    ),
+                ),
             ]
         };
 
@@ -374,7 +514,9 @@ impl OverlayState {
                     }
                 }
                 for (cmd, aliases) in cmds() {
-                    if let Some(score) = fuzzy_score(q, &format!("{} {} {}", cmd.title, cmd.subtitle, aliases)) {
+                    if let Some(score) =
+                        fuzzy_score(q, &format!("{} {} {}", cmd.title, cmd.subtitle, aliases))
+                    {
                         results.push((score, cmd));
                     }
                 }
@@ -470,7 +612,10 @@ impl OverlayState {
         let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let ok_col = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
         let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
-        let text_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let text_sec = Color::from_hex_or(
+            &theme.colors.text_secondary,
+            Color::rgba(154, 163, 181, 255),
+        );
         let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
 
         let ui_font = theme.typography.ui_font.clone();
@@ -479,7 +624,11 @@ impl OverlayState {
 
         let is_fluent = theme.effects.blur_radius > 0;
         let bg_draw = if is_fluent { bg.with_alpha(228) } else { bg };
-        let surf_draw = if is_fluent { surface.with_alpha(210) } else { surface };
+        let surf_draw = if is_fluent {
+            surface.with_alpha(210)
+        } else {
+            surface
+        };
         let pop_border = if is_fluent {
             Color::rgba(158, 184, 236, 70)
         } else {
@@ -558,8 +707,23 @@ impl OverlayState {
         let pill_h = (22.0 * s).round() as i32;
         let pill_x = w - pad - pill_w;
         let pill_y = (head_h - pill_h) / 2;
-        canvas.fill_rounded_rect(pill_x as f32, pill_y as f32, pill_w as f32, pill_h as f32, pill_h as f32 * 0.5, accent.with_alpha(45));
-        canvas.stroke_rounded_rect(pill_x as f32, pill_y as f32, pill_w as f32, pill_h as f32, pill_h as f32 * 0.5, s.max(1.0), accent);
+        canvas.fill_rounded_rect(
+            pill_x as f32,
+            pill_y as f32,
+            pill_w as f32,
+            pill_h as f32,
+            pill_h as f32 * 0.5,
+            accent.with_alpha(45),
+        );
+        canvas.stroke_rounded_rect(
+            pill_x as f32,
+            pill_y as f32,
+            pill_w as f32,
+            pill_h as f32,
+            pill_h as f32 * 0.5,
+            s.max(1.0),
+            accent,
+        );
         text.draw_text(
             canvas,
             self.mode_label(),
@@ -722,7 +886,14 @@ impl OverlayState {
             } else {
                 let is_emoji = item.tag == "EMOJI";
                 let badge_col = if item.is_calc { ok_col } else { accent };
-                canvas.fill_rounded_rect(bx as f32, by as f32, badge_s as f32, badge_s as f32, 4.0 * s, surface);
+                canvas.fill_rounded_rect(
+                    bx as f32,
+                    by as f32,
+                    badge_s as f32,
+                    badge_s as f32,
+                    4.0 * s,
+                    surface,
+                );
                 canvas.stroke_rounded_rect(
                     bx as f32,
                     by as f32,
@@ -755,7 +926,14 @@ impl OverlayState {
             let tag_h = (18.0 * s).round() as i32;
             let tag_x = rect.x + rect.w - (10.0 * s).round() as i32 - tag_w;
             let tag_y = rect.y + (rect.h - tag_h) / 2;
-            canvas.fill_rounded_rect(tag_x as f32, tag_y as f32, tag_w as f32, tag_h as f32, 3.0 * s, surface);
+            canvas.fill_rounded_rect(
+                tag_x as f32,
+                tag_y as f32,
+                tag_w as f32,
+                tag_h as f32,
+                3.0 * s,
+                surface,
+            );
             text.draw_text(
                 canvas,
                 item.tag,
@@ -843,7 +1021,10 @@ impl OverlayState {
         let border = Color::from_hex_or(&theme.colors.border, Color::rgba(40, 45, 59, 255));
         let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
-        let text_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let text_sec = Color::from_hex_or(
+            &theme.colors.text_secondary,
+            Color::rgba(154, 163, 181, 255),
+        );
         let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
         let hover_col = if theme.meta.appearance == Appearance::Light {
             Color::rgba(15, 23, 42, 18)
@@ -857,7 +1038,11 @@ impl OverlayState {
 
         let is_fluent = theme.effects.blur_radius > 0;
         let bg_draw = if is_fluent { bg.with_alpha(228) } else { bg };
-        let surf_draw = if is_fluent { surface.with_alpha(206) } else { surface };
+        let surf_draw = if is_fluent {
+            surface.with_alpha(206)
+        } else {
+            surface
+        };
         let pop_border = if is_fluent {
             Color::rgba(158, 184, 236, 62)
         } else {
@@ -982,7 +1167,14 @@ impl OverlayState {
             } else {
                 bg
             };
-            canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, 4.0 * s, fill);
+            canvas.fill_rounded_rect(
+                rect.x as f32,
+                rect.y as f32,
+                rect.w as f32,
+                rect.h as f32,
+                4.0 * s,
+                fill,
+            );
             canvas.stroke_rounded_rect(
                 rect.x as f32,
                 rect.y as f32,
@@ -990,10 +1182,18 @@ impl OverlayState {
                 rect.h as f32,
                 4.0 * s,
                 1.0,
-                if armed || (is_hov && danger) { err_col } else { border },
+                if armed || (is_hov && danger) {
+                    err_col
+                } else {
+                    border
+                },
             );
             let confirm_lbl = format!("{}?", label);
-            let shown_lbl = if armed { confirm_lbl.as_str() } else { label.as_str() };
+            let shown_lbl = if armed {
+                confirm_lbl.as_str()
+            } else {
+                label.as_str()
+            };
             text.draw_text(
                 canvas,
                 shown_lbl,
@@ -1006,7 +1206,15 @@ impl OverlayState {
                     monospace: false,
                     size: 10.2 * s,
                     bold: is_hov || armed,
-                    color: if armed { Color::WHITE } else if danger { err_col } else if is_hov { text_pri } else { text_sec },
+                    color: if armed {
+                        Color::WHITE
+                    } else if danger {
+                        err_col
+                    } else if is_hov {
+                        text_pri
+                    } else {
+                        text_sec
+                    },
                     align: TextAlign::Center,
                 },
             );
@@ -1017,7 +1225,13 @@ impl OverlayState {
         let body_y = head_h + 1;
         let body_h = foot_y - body_y;
         let split_x = (w as f32 * 0.56).round() as i32;
-        canvas.fill_rect(split_x as f32, body_y as f32, s.max(1.0), body_h as f32, border);
+        canvas.fill_rect(
+            split_x as f32,
+            body_y as f32,
+            s.max(1.0),
+            body_h as f32,
+            border,
+        );
 
         let sec_h = (22.0 * s).round() as i32;
         let sec_apps = vexel_i18n::t("shell.overlay.section_apps");
@@ -1151,7 +1365,14 @@ impl OverlayState {
                     dh,
                 );
             } else {
-                canvas.fill_rounded_rect(bx as f32, by as f32, badge_s as f32, badge_s as f32, 3.0 * s, surface);
+                canvas.fill_rounded_rect(
+                    bx as f32,
+                    by as f32,
+                    badge_s as f32,
+                    badge_s as f32,
+                    3.0 * s,
+                    surface,
+                );
                 text.draw_text(
                     canvas,
                     &item.badge,
@@ -1239,7 +1460,11 @@ impl OverlayState {
                     monospace: false,
                     size: 11.2 * s,
                     bold: false,
-                    color: if self.hovered_right == Some(idx) { text_pri } else { text_sec },
+                    color: if self.hovered_right == Some(idx) {
+                        text_pri
+                    } else {
+                        text_sec
+                    },
                     align: TextAlign::Left,
                 },
             );
@@ -1333,10 +1558,30 @@ mod tests {
                 // Outer 3x3 corner pixels must stay completely transparent (no sharp header/footer bleed!)
                 for dy in 0..3 {
                     for dx in 0..3 {
-                        assert_eq!(alpha_at(dx, dy), 0, "{} {kind:?} top-left ({dx},{dy}) leaked", theme.meta.id);
-                        assert_eq!(alpha_at(pw - 1 - dx, dy), 0, "{} {kind:?} top-right ({dx},{dy}) leaked", theme.meta.id);
-                        assert_eq!(alpha_at(dx, ph - 1 - dy), 0, "{} {kind:?} bottom-left ({dx},{dy}) leaked", theme.meta.id);
-                        assert_eq!(alpha_at(pw - 1 - dx, ph - 1 - dy), 0, "{} {kind:?} bottom-right ({dx},{dy}) leaked", theme.meta.id);
+                        assert_eq!(
+                            alpha_at(dx, dy),
+                            0,
+                            "{} {kind:?} top-left ({dx},{dy}) leaked",
+                            theme.meta.id
+                        );
+                        assert_eq!(
+                            alpha_at(pw - 1 - dx, dy),
+                            0,
+                            "{} {kind:?} top-right ({dx},{dy}) leaked",
+                            theme.meta.id
+                        );
+                        assert_eq!(
+                            alpha_at(dx, ph - 1 - dy),
+                            0,
+                            "{} {kind:?} bottom-left ({dx},{dy}) leaked",
+                            theme.meta.id
+                        );
+                        assert_eq!(
+                            alpha_at(pw - 1 - dx, ph - 1 - dy),
+                            0,
+                            "{} {kind:?} bottom-right ({dx},{dy}) leaked",
+                            theme.meta.id
+                        );
                     }
                 }
             }

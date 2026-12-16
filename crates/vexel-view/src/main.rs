@@ -71,7 +71,10 @@ enum CropDrag {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "vexel-view", about = "VEXEL DE High-Performance Wayland Image Viewer & Quick Editor")]
+#[command(
+    name = "vexel-view",
+    about = "VEXEL DE High-Performance Wayland Image Viewer & Quick Editor"
+)]
 struct Cli {
     /// Image file or folder to open (defaults to ~/Pictures or current directory)
     #[arg(default_value = "")]
@@ -268,7 +271,9 @@ impl ViewApp {
         if let Some(ref img) = self.current_img {
             self.undo_stack.push(Arc::clone(img));
             let mut total: usize = self.undo_stack.iter().map(|i| i.rgba.len()).sum();
-            while self.undo_stack.len() > 1 && (self.undo_stack.len() > 16 || total > MAX_UNDO_BYTES) {
+            while self.undo_stack.len() > 1
+                && (self.undo_stack.len() > 16 || total > MAX_UNDO_BYTES)
+            {
                 let removed = self.undo_stack.remove(0);
                 total = total.saturating_sub(removed.rgba.len());
             }
@@ -821,7 +826,10 @@ impl ViewApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.set_status(vexel_i18n::tf("view.status_copy_saved", &[("name", &fname)]));
+                self.set_status(vexel_i18n::tf(
+                    "view.status_copy_saved",
+                    &[("name", &fname)],
+                ));
             }
             Err(e) => self.set_status(e),
         }
@@ -1025,17 +1033,44 @@ impl ViewApp {
 }
 
 impl CompositorHandler for ViewApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
         if self.scale.set_integer_scale(new_factor) {
             self.on_scale_changed();
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending_since = None;
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for ViewApp {
@@ -1061,8 +1096,18 @@ impl WindowHandler for ViewApp {
         _: u32,
     ) {
         let was_configured = self.configured;
-        let new_w = configure.new_size.0.map(|v| v.get()).unwrap_or(self.width).max(480);
-        let new_h = configure.new_size.1.map(|v| v.get()).unwrap_or(self.height).max(320);
+        let new_w = configure
+            .new_size
+            .0
+            .map(|v| v.get())
+            .unwrap_or(self.width)
+            .max(480);
+        let new_h = configure
+            .new_size
+            .1
+            .map(|v| v.get())
+            .unwrap_or(self.height)
+            .max(320);
         let changed = new_w != self.width || new_h != self.height || !was_configured;
         self.width = new_w;
         self.height = new_h;
@@ -1082,7 +1127,13 @@ impl SeatHandler for ViewApp {
         &mut self.seat_state
     }
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
         }
@@ -1090,7 +1141,13 @@ impl SeatHandler for ViewApp {
             self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
         if cap == Capability::Pointer {
             if let Some(p) = self.pointer.take() {
                 p.release();
@@ -1106,13 +1163,37 @@ impl SeatHandler for ViewApp {
 }
 
 impl KeyboardHandler for ViewApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.modifiers = Modifiers::default();
         self.held_nav = None;
     }
 
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
 
@@ -1258,7 +1339,14 @@ impl KeyboardHandler for ViewApp {
         }
     }
 
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
         if let Some((sym, _, _)) = self.held_nav {
             if sym == event.keysym {
                 self.held_nav = None;
@@ -1266,13 +1354,27 @@ impl KeyboardHandler for ViewApp {
         }
     }
 
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
         self.modifiers = modifiers;
     }
 }
 
 impl PointerHandler for ViewApp {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
         let bs = self.scale.factor();
         for event in events {
             match event.kind {
@@ -1401,7 +1503,9 @@ impl PointerHandler for ViewApp {
                         self.dirty = true;
                     }
                 }
-                PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                PointerEventKind::Press {
+                    button: BTN_LEFT, ..
+                } => {
                     let px_f = (event.position.0 * bs) as f32;
                     let py_f = (event.position.1 * bs) as f32;
                     if self.pending_action.is_some() {
@@ -1417,7 +1521,8 @@ impl PointerHandler for ViewApp {
                     }
                     if self.settings_modal.open {
                         let ui_s = ui_layout_scale(bs as f32);
-                        let (redraw, action) = self.settings_modal.on_pointer_press(px_f, py_f, ui_s);
+                        let (redraw, action) =
+                            self.settings_modal.on_pointer_press(px_f, py_f, ui_s);
                         if let Some(act) = action {
                             self.handle_settings_action(act);
                         } else if redraw {
@@ -1507,7 +1612,9 @@ impl PointerHandler for ViewApp {
                         self.drag_last_pos = event.position;
                     }
                 }
-                PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                PointerEventKind::Release {
+                    button: BTN_LEFT, ..
+                } => {
                     if self.settings_modal.on_pointer_release() {
                         self.shm_full_dirty = true;
                         self.dirty = true;
@@ -1767,7 +1874,8 @@ fn main() {
 
         if app.slideshow
             && !app.modified
-            && app.slideshow_last.elapsed() >= Duration::from_secs(app.app_cfg.slideshow_secs.clamp(1, 60))
+            && app.slideshow_last.elapsed()
+                >= Duration::from_secs(app.app_cfg.slideshow_secs.clamp(1, 60))
         {
             app.slideshow_last = Instant::now();
             app.step_image(1);

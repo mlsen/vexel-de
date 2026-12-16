@@ -127,9 +127,9 @@ impl CursorAtlas {
             }
         }
         let s = scale_int.clamp(1, 3);
-        self.cache.entry((shape, s)).or_insert_with(|| {
-            load_system_xcursor(shape, s).unwrap_or_else(|| build_cursor(shape))
-        })
+        self.cache
+            .entry((shape, s))
+            .or_insert_with(|| load_system_xcursor(shape, s).unwrap_or_else(|| build_cursor(shape)))
     }
 
     /// Pushes the active cursor (WM override, client surface cursor, or named shape)
@@ -315,7 +315,12 @@ fn parse_xcursor_bytes(bytes: &[u8], preferred_px: u32, logical_size: u32) -> Op
 
     // XCursor pixels are premultiplied ARGB8888 (little-endian BGRA) -> swap B & R for Abgr8888 (RGBA)
     let mut rgba = vec![0u8; px_len];
-    for (s, d) in src.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -338,7 +343,10 @@ fn parse_xcursor_bytes(bytes: &[u8], preferred_px: u32, logical_size: u32) -> Op
     );
     Some(CachedCursor {
         buffer,
-        hotspot: Point::from((xhot as f64 / buf_scale as f64, yhot as f64 / buf_scale as f64)),
+        hotspot: Point::from((
+            xhot as f64 / buf_scale as f64,
+            yhot as f64 / buf_scale as f64,
+        )),
     })
 }
 
@@ -500,7 +508,14 @@ fn build_cursor(shape: CursorShape) -> CachedCursor {
             px(&mut canvas, 2, top + 4, 4, 7, outline);
             px(&mut canvas, 3, top + 5, 3, 5, fill);
             for fx in [8, 11, 14] {
-                px(&mut canvas, fx, top + 1, 1, if compact { 3 } else { 5 }, outline);
+                px(
+                    &mut canvas,
+                    fx,
+                    top + 1,
+                    1,
+                    if compact { 3 } else { 5 },
+                    outline,
+                );
             }
         }
         CursorShape::EwResize => {
@@ -605,14 +620,56 @@ fn build_cursor(shape: CursorShape) -> CachedCursor {
             px(&mut canvas, 2, 10, 18, 2, fill);
         }
         CursorShape::Wait => {
-            canvas.fill_rounded_rect(4.0, 4.0, (w - 8) as f32, (h - 8) as f32, (w as f32) * 0.45, outline);
-            canvas.fill_rounded_rect(7.0, 7.0, (w - 14) as f32, (h - 14) as f32, (w as f32) * 0.38, accent);
-            canvas.fill_rounded_rect(12.0, 12.0, (w - 24) as f32, (h - 24) as f32, (w as f32) * 0.25, fill);
+            canvas.fill_rounded_rect(
+                4.0,
+                4.0,
+                (w - 8) as f32,
+                (h - 8) as f32,
+                (w as f32) * 0.45,
+                outline,
+            );
+            canvas.fill_rounded_rect(
+                7.0,
+                7.0,
+                (w - 14) as f32,
+                (h - 14) as f32,
+                (w as f32) * 0.38,
+                accent,
+            );
+            canvas.fill_rounded_rect(
+                12.0,
+                12.0,
+                (w - 24) as f32,
+                (h - 24) as f32,
+                (w as f32) * 0.25,
+                fill,
+            );
         }
         CursorShape::NotAllowed => {
-            canvas.fill_rounded_rect(4.0, 4.0, (w - 8) as f32, (h - 8) as f32, (w as f32) * 0.45, outline);
-            canvas.fill_rounded_rect(7.0, 7.0, (w - 14) as f32, (h - 14) as f32, (w as f32) * 0.38, err);
-            canvas.fill_rounded_rect(12.0, 12.0, (w - 24) as f32, (h - 24) as f32, (w as f32) * 0.25, fill);
+            canvas.fill_rounded_rect(
+                4.0,
+                4.0,
+                (w - 8) as f32,
+                (h - 8) as f32,
+                (w as f32) * 0.45,
+                outline,
+            );
+            canvas.fill_rounded_rect(
+                7.0,
+                7.0,
+                (w - 14) as f32,
+                (h - 14) as f32,
+                (w as f32) * 0.38,
+                err,
+            );
+            canvas.fill_rounded_rect(
+                12.0,
+                12.0,
+                (w - 24) as f32,
+                (h - 24) as f32,
+                (w as f32) * 0.25,
+                fill,
+            );
             for i in 5..=16 {
                 px(&mut canvas, i, i, 2, 2, err);
             }
@@ -660,7 +717,10 @@ mod tests {
             CursorIcon::EwResize
         );
         assert_eq!(CursorShape::from_icon(CursorIcon::Text), CursorShape::Text);
-        assert_eq!(CursorShape::from_icon(CursorIcon::Pointer), CursorShape::Pointer);
+        assert_eq!(
+            CursorShape::from_icon(CursorIcon::Pointer),
+            CursorShape::Pointer
+        );
 
         // Ensure every cursor shape rasterizes cleanly without panicking
         let mut atlas = CursorAtlas::new();
@@ -696,11 +756,11 @@ mod tests {
         bytes.extend_from_slice(&header_len.to_le_bytes());
         bytes.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // version
         bytes.extend_from_slice(&1u32.to_le_bytes()); // ntoc
-        // TOC entry
+                                                      // TOC entry
         bytes.extend_from_slice(&0xfffd_0002u32.to_le_bytes()); // TYPE_IMAGE
         bytes.extend_from_slice(&nominal.to_le_bytes()); // subtype
         bytes.extend_from_slice(&toc_pos.to_le_bytes()); // position
-        // Image chunk header (36 bytes)
+                                                         // Image chunk header (36 bytes)
         bytes.extend_from_slice(&36u32.to_le_bytes()); // img header len
         bytes.extend_from_slice(&0xfffd_0002u32.to_le_bytes()); // type
         bytes.extend_from_slice(&nominal.to_le_bytes()); // subtype / nominal

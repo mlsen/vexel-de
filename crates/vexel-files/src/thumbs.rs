@@ -104,8 +104,8 @@ pub fn decode_thumbnail(path: &Path, size: u64, is_remote: bool) -> Option<Thumb
             return None;
         }
         let large_pix = decode_svg_bytes(&bytes, THUMB_LARGE_PX, None)?;
-        let small_pix = decode_svg_bytes(&bytes, THUMB_SMALL_PX, None)
-            .unwrap_or_else(|| large_pix.clone());
+        let small_pix =
+            decode_svg_bytes(&bytes, THUMB_SMALL_PX, None).unwrap_or_else(|| large_pix.clone());
         return Some(ThumbEntry {
             large: ThumbBitmap {
                 width: large_pix.width,
@@ -241,10 +241,11 @@ impl ThumbnailCache {
                             let _ = tx.send((job.key, DecodeOutcome::Cancelled));
                             continue;
                         }
-                        let outcome = match decode_thumbnail(&job.key.path, job.key.size, job.is_remote) {
-                            Some(entry) => DecodeOutcome::Ready(Arc::new(entry)),
-                            None => DecodeOutcome::Failed,
-                        };
+                        let outcome =
+                            match decode_thumbnail(&job.key.path, job.key.size, job.is_remote) {
+                                Some(entry) => DecodeOutcome::Ready(Arc::new(entry)),
+                                None => DecodeOutcome::Failed,
+                            };
                         if tx.send((job.key, outcome)).is_err() {
                             break;
                         }

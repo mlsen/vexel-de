@@ -286,183 +286,190 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
     let mut super_tap_fire = false;
     let mut osd_cmd: Option<&'static str> = None;
 
-    keyboard.input::<(), _>(state, keycode, key_state, serial, time, |state, modifiers, handle| {
-        state.modifiers_logo = modifiers.logo;
-        state.modifiers_alt = modifiers.alt;
+    keyboard.input::<(), _>(
+        state,
+        keycode,
+        key_state,
+        serial,
+        time,
+        |state, modifiers, handle| {
+            state.modifiers_logo = modifiers.logo;
+            state.modifiers_alt = modifiers.alt;
 
-        let raw_sym = handle.modified_sym().raw();
-        if key_state == KeyState::Pressed
-            && raw_sym == keysyms::KEY_Terminate_Server
-            && !state.is_screen_locked()
-        {
-            info!("Terminate_Server (Ctrl+Alt+Backspace) pressed — exiting compositor");
-            state.request_exit();
-            return FilterResult::Intercept(());
-        }
-        if key_state == KeyState::Pressed
-            && (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw_sym)
-        {
-            let vt = (raw_sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32;
-            info!(vt, "queued VT switch via Ctrl+Alt+F{}", vt);
-            state.pending_vt_switch = Some(vt);
-            return FilterResult::Intercept(());
-        }
+            let raw_sym = handle.modified_sym().raw();
+            if key_state == KeyState::Pressed
+                && raw_sym == keysyms::KEY_Terminate_Server
+                && !state.is_screen_locked()
+            {
+                info!("Terminate_Server (Ctrl+Alt+Backspace) pressed — exiting compositor");
+                state.request_exit();
+                return FilterResult::Intercept(());
+            }
+            if key_state == KeyState::Pressed
+                && (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw_sym)
+            {
+                let vt = (raw_sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32;
+                info!(vt, "queued VT switch via Ctrl+Alt+F{}", vt);
+                state.pending_vt_switch = Some(vt);
+                return FilterResult::Intercept(());
+            }
 
-        if !state.is_screen_locked() && !state.is_greeter_mode() {
-            let sym = raw_sym;
-            let is_super_key = sym == keysyms::KEY_Super_L || sym == keysyms::KEY_Super_R;
+            if !state.is_screen_locked() && !state.is_greeter_mode() {
+                let sym = raw_sym;
+                let is_super_key = sym == keysyms::KEY_Super_L || sym == keysyms::KEY_Super_R;
 
-            if key_state == KeyState::Pressed {
-                if is_super_key
-                    && !modifiers.alt
-                    && !modifiers.ctrl
-                    && !modifiers.shift
-                    && state.pressed_keys.len() <= 1
-                {
-                    state.super_tap_armed = true;
-                    state.super_tap_pressed_at = Some(Instant::now());
-                } else {
+                if key_state == KeyState::Pressed {
+                    if is_super_key
+                        && !modifiers.alt
+                        && !modifiers.ctrl
+                        && !modifiers.shift
+                        && state.pressed_keys.len() <= 1
+                    {
+                        state.super_tap_armed = true;
+                        state.super_tap_pressed_at = Some(Instant::now());
+                    } else {
+                        state.super_tap_armed = false;
+                        state.super_tap_pressed_at = None;
+                    }
+                } else if is_super_key {
+                    let quick_tap = state
+                        .super_tap_pressed_at
+                        .map(|t| t.elapsed() <= Duration::from_millis(450))
+                        .unwrap_or(false);
+                    if state.super_tap_armed && quick_tap && state.alt_tab.is_none() {
+                        super_tap_fire = true;
+                    }
                     state.super_tap_armed = false;
                     state.super_tap_pressed_at = None;
                 }
-            } else if is_super_key {
-                let quick_tap = state
-                    .super_tap_pressed_at
-                    .map(|t| t.elapsed() <= Duration::from_millis(450))
-                    .unwrap_or(false);
-                if state.super_tap_armed && quick_tap && state.alt_tab.is_none() {
-                    super_tap_fire = true;
-                }
-                state.super_tap_armed = false;
-                state.super_tap_pressed_at = None;
-            }
 
-            // Commit Alt+Tab / Super+Tab as soon as the held modifier key is released!
-            // Forward the modifier release so focused apps never get a stuck Alt/Super key.
-            if key_state == KeyState::Released {
-                if let Some(ref at) = state.alt_tab {
-                    let mod_released = if at.hold_logo {
-                        !modifiers.logo
-                    } else {
-                        !modifiers.alt
-                    };
-                    if mod_released {
-                        alt_tab_commit = true;
-                        return FilterResult::Forward;
-                    }
-                }
-            }
-
-            if key_state == KeyState::Pressed {
-                // Hardware media & brightness keys -> instant OSD pill in vexel-shell
-                match sym {
-                    keysyms::KEY_XF86AudioRaiseVolume => {
-                        osd_cmd = Some("osd vol_up");
-                        return FilterResult::Intercept(());
-                    }
-                    keysyms::KEY_XF86AudioLowerVolume => {
-                        osd_cmd = Some("osd vol_down");
-                        return FilterResult::Intercept(());
-                    }
-                    keysyms::KEY_XF86AudioMute => {
-                        osd_cmd = Some("osd vol_mute");
-                        return FilterResult::Intercept(());
-                    }
-                    keysyms::KEY_XF86AudioMicMute => {
-                        osd_cmd = Some("osd mic_mute");
-                        return FilterResult::Intercept(());
-                    }
-                    keysyms::KEY_XF86AudioPlay | keysyms::KEY_XF86AudioPause => {
-                        osd_cmd = Some("osd media_play_pause");
-                        return FilterResult::Intercept(());
-                    }
-                    keysyms::KEY_XF86AudioNext => {
-                        osd_cmd = Some("osd media_next");
-                        return FilterResult::Intercept(());
-                    }
-                    keysyms::KEY_XF86AudioPrev => {
-                        osd_cmd = Some("osd media_prev");
-                        return FilterResult::Intercept(());
-                    }
-                    keysyms::KEY_XF86MonBrightnessUp => {
-                        osd_cmd = Some("osd bright_up");
-                        return FilterResult::Intercept(());
-                    }
-                    keysyms::KEY_XF86MonBrightnessDown => {
-                        osd_cmd = Some("osd bright_down");
-                        return FilterResult::Intercept(());
-                    }
-                    _ => {}
-                }
-
-                // Start or step Alt+Tab / Super+Tab MRU window switcher
-                if (modifiers.alt || modifiers.logo)
-                    && !modifiers.ctrl
-                    && (sym == keysyms::KEY_Tab || sym == keysyms::KEY_ISO_Left_Tab)
-                {
-                    let reverse = modifiers.shift || sym == keysyms::KEY_ISO_Left_Tab;
-                    let hold_logo = modifiers.logo && !modifiers.alt;
-                    alt_tab_step = Some((reverse, hold_logo));
-                    return FilterResult::Intercept(());
-                }
-
-                // While Alt+Tab overlay is open, swallow all non-modifier keys so nothing leaks
-                // to the focused app or global shortcuts underneath!
-                if let Some(ref at) = state.alt_tab {
-                    let hold_logo = at.hold_logo;
-                    match sym {
-                        keysyms::KEY_Escape => {
-                            alt_tab_cancel = true;
-                            return FilterResult::Intercept(());
-                        }
-                        keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                // Commit Alt+Tab / Super+Tab as soon as the held modifier key is released!
+                // Forward the modifier release so focused apps never get a stuck Alt/Super key.
+                if key_state == KeyState::Released {
+                    if let Some(ref at) = state.alt_tab {
+                        let mod_released = if at.hold_logo {
+                            !modifiers.logo
+                        } else {
+                            !modifiers.alt
+                        };
+                        if mod_released {
                             alt_tab_commit = true;
+                            return FilterResult::Forward;
+                        }
+                    }
+                }
+
+                if key_state == KeyState::Pressed {
+                    // Hardware media & brightness keys -> instant OSD pill in vexel-shell
+                    match sym {
+                        keysyms::KEY_XF86AudioRaiseVolume => {
+                            osd_cmd = Some("osd vol_up");
                             return FilterResult::Intercept(());
                         }
-                        keysyms::KEY_Left | keysyms::KEY_Up => {
-                            alt_tab_step = Some((true, hold_logo));
+                        keysyms::KEY_XF86AudioLowerVolume => {
+                            osd_cmd = Some("osd vol_down");
                             return FilterResult::Intercept(());
                         }
-                        keysyms::KEY_Right | keysyms::KEY_Down => {
-                            alt_tab_step = Some((false, hold_logo));
+                        keysyms::KEY_XF86AudioMute => {
+                            osd_cmd = Some("osd vol_mute");
                             return FilterResult::Intercept(());
                         }
-                        keysyms::KEY_Delete | keysyms::KEY_q => {
-                            if let Some(entry) = at.entries.get(at.selected) {
-                                let id = entry.id;
-                                if let Some(win) = state.find_window_by_id(id) {
-                                    if let Some(toplevel) = win.toplevel() {
-                                        toplevel.send_close();
+                        keysyms::KEY_XF86AudioMicMute => {
+                            osd_cmd = Some("osd mic_mute");
+                            return FilterResult::Intercept(());
+                        }
+                        keysyms::KEY_XF86AudioPlay | keysyms::KEY_XF86AudioPause => {
+                            osd_cmd = Some("osd media_play_pause");
+                            return FilterResult::Intercept(());
+                        }
+                        keysyms::KEY_XF86AudioNext => {
+                            osd_cmd = Some("osd media_next");
+                            return FilterResult::Intercept(());
+                        }
+                        keysyms::KEY_XF86AudioPrev => {
+                            osd_cmd = Some("osd media_prev");
+                            return FilterResult::Intercept(());
+                        }
+                        keysyms::KEY_XF86MonBrightnessUp => {
+                            osd_cmd = Some("osd bright_up");
+                            return FilterResult::Intercept(());
+                        }
+                        keysyms::KEY_XF86MonBrightnessDown => {
+                            osd_cmd = Some("osd bright_down");
+                            return FilterResult::Intercept(());
+                        }
+                        _ => {}
+                    }
+
+                    // Start or step Alt+Tab / Super+Tab MRU window switcher
+                    if (modifiers.alt || modifiers.logo)
+                        && !modifiers.ctrl
+                        && (sym == keysyms::KEY_Tab || sym == keysyms::KEY_ISO_Left_Tab)
+                    {
+                        let reverse = modifiers.shift || sym == keysyms::KEY_ISO_Left_Tab;
+                        let hold_logo = modifiers.logo && !modifiers.alt;
+                        alt_tab_step = Some((reverse, hold_logo));
+                        return FilterResult::Intercept(());
+                    }
+
+                    // While Alt+Tab overlay is open, swallow all non-modifier keys so nothing leaks
+                    // to the focused app or global shortcuts underneath!
+                    if let Some(ref at) = state.alt_tab {
+                        let hold_logo = at.hold_logo;
+                        match sym {
+                            keysyms::KEY_Escape => {
+                                alt_tab_cancel = true;
+                                return FilterResult::Intercept(());
+                            }
+                            keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                                alt_tab_commit = true;
+                                return FilterResult::Intercept(());
+                            }
+                            keysyms::KEY_Left | keysyms::KEY_Up => {
+                                alt_tab_step = Some((true, hold_logo));
+                                return FilterResult::Intercept(());
+                            }
+                            keysyms::KEY_Right | keysyms::KEY_Down => {
+                                alt_tab_step = Some((false, hold_logo));
+                                return FilterResult::Intercept(());
+                            }
+                            keysyms::KEY_Delete | keysyms::KEY_q => {
+                                if let Some(entry) = at.entries.get(at.selected) {
+                                    let id = entry.id;
+                                    if let Some(win) = state.find_window_by_id(id) {
+                                        if let Some(toplevel) = win.toplevel() {
+                                            toplevel.send_close();
+                                        }
                                     }
                                 }
+                                alt_tab_cancel = true;
+                                return FilterResult::Intercept(());
                             }
-                            alt_tab_cancel = true;
-                            return FilterResult::Intercept(());
-                        }
-                        keysyms::KEY_Alt_L
-                        | keysyms::KEY_Alt_R
-                        | keysyms::KEY_Super_L
-                        | keysyms::KEY_Super_R
-                        | keysyms::KEY_Shift_L
-                        | keysyms::KEY_Shift_R
-                        | keysyms::KEY_Control_L
-                        | keysyms::KEY_Control_R => {}
-                        _ => {
-                            return FilterResult::Intercept(());
+                            keysyms::KEY_Alt_L
+                            | keysyms::KEY_Alt_R
+                            | keysyms::KEY_Super_L
+                            | keysyms::KEY_Super_R
+                            | keysyms::KEY_Shift_L
+                            | keysyms::KEY_Shift_R
+                            | keysyms::KEY_Control_L
+                            | keysyms::KEY_Control_R => {}
+                            _ => {
+                                return FilterResult::Intercept(());
+                            }
                         }
                     }
-                }
 
-                for bind in &state.config.keybinds {
-                    if mods_match(bind.mods, modifiers) && sym_matches(&bind.key, sym) {
-                        matched_action = Some(bind.action.clone());
-                        return FilterResult::Intercept(());
+                    for bind in &state.config.keybinds {
+                        if mods_match(bind.mods, modifiers) && sym_matches(&bind.key, sym) {
+                            matched_action = Some(bind.action.clone());
+                            return FilterResult::Intercept(());
+                        }
                     }
                 }
             }
-        }
-        FilterResult::Forward
-    });
+            FilterResult::Forward
+        },
+    );
 
     if let Some(cmd) = osd_cmd {
         state.notify_shell(cmd);
@@ -497,11 +504,18 @@ pub fn release_all_pressed_keys(state: &mut VexelState) {
     let time = state.start_time.elapsed().as_millis() as u32;
     for keycode in keys {
         let serial = SERIAL_COUNTER.next_serial();
-        keyboard.input::<(), _>(state, keycode, KeyState::Released, serial, time, |state, modifiers, _| {
-            state.modifiers_logo = modifiers.logo;
-            state.modifiers_alt = modifiers.alt;
-            FilterResult::Forward
-        });
+        keyboard.input::<(), _>(
+            state,
+            keycode,
+            KeyState::Released,
+            serial,
+            time,
+            |state, modifiers, _| {
+                state.modifiers_logo = modifiers.logo;
+                state.modifiers_alt = modifiers.alt;
+                FilterResult::Forward
+            },
+        );
     }
     state.modifiers_logo = false;
     state.modifiers_alt = false;
@@ -581,7 +595,11 @@ fn execute_bind_action(state: &mut VexelState, action: BindAction) {
     }
 }
 
-fn update_pointer_hover(state: &mut VexelState, pos: Point<f64, Logical>, serial: smithay::utils::Serial) {
+fn update_pointer_hover(
+    state: &mut VexelState,
+    pos: Point<f64, Logical>,
+    serial: smithay::utils::Serial,
+) {
     if state.is_screen_locked() {
         state.wm_cursor_override = None;
         state.snap_divider_hovered = None;
@@ -648,17 +666,20 @@ fn update_pointer_hover(state: &mut VexelState, pos: Point<f64, Logical>, serial
         Some(HitResult::CloseButton(win)) => {
             state.wm_cursor_override = Some(CursorIcon::Pointer);
             state.snap_divider_hovered = None;
-            state.hovered_titlebar_btn = VexelState::window_key(&win).map(|k| (k, TitlebarBtn::Close));
+            state.hovered_titlebar_btn =
+                VexelState::window_key(&win).map(|k| (k, TitlebarBtn::Close));
         }
         Some(HitResult::MaximizeButton(win)) => {
             state.wm_cursor_override = Some(CursorIcon::Pointer);
             state.snap_divider_hovered = None;
-            state.hovered_titlebar_btn = VexelState::window_key(&win).map(|k| (k, TitlebarBtn::Maximize));
+            state.hovered_titlebar_btn =
+                VexelState::window_key(&win).map(|k| (k, TitlebarBtn::Maximize));
         }
         Some(HitResult::MinimizeButton(win)) => {
             state.wm_cursor_override = Some(CursorIcon::Pointer);
             state.snap_divider_hovered = None;
-            state.hovered_titlebar_btn = VexelState::window_key(&win).map(|k| (k, TitlebarBtn::Minimize));
+            state.hovered_titlebar_btn =
+                VexelState::window_key(&win).map(|k| (k, TitlebarBtn::Minimize));
         }
         Some(HitResult::Titlebar(window)) => {
             state.wm_cursor_override = Some(CursorIcon::Default);
@@ -724,11 +745,11 @@ fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::Poin
                                         (first_rect.size.w as f64, first_rect.size.h as f64).into(),
                                     ));
                                 }
-                            } else if let Some(win) = state
-                                .space
-                                .elements()
-                                .find(|w| w.toplevel().map(|t| t.wl_surface() == surf).unwrap_or(false))
-                            {
+                            } else if let Some(win) = state.space.elements().find(|w| {
+                                w.toplevel()
+                                    .map(|t| t.wl_surface() == surf)
+                                    .unwrap_or(false)
+                            }) {
                                 let wgeo = win.geometry();
                                 confined_bounds = Some(Rectangle::new(
                                     surf_loc,
@@ -759,12 +780,14 @@ fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::Poin
     let prev_out = state.output_at(state.pointer_location).map(|o| o.name());
     let mut raw_pos = state.pointer_location + delta;
     if let Some(bounds) = confined_bounds {
-        raw_pos.x = raw_pos
-            .x
-            .clamp(bounds.loc.x, (bounds.loc.x + bounds.size.w - 1.0).max(bounds.loc.x));
-        raw_pos.y = raw_pos
-            .y
-            .clamp(bounds.loc.y, (bounds.loc.y + bounds.size.h - 1.0).max(bounds.loc.y));
+        raw_pos.x = raw_pos.x.clamp(
+            bounds.loc.x,
+            (bounds.loc.x + bounds.size.w - 1.0).max(bounds.loc.x),
+        );
+        raw_pos.y = raw_pos.y.clamp(
+            bounds.loc.y,
+            (bounds.loc.y + bounds.size.h - 1.0).max(bounds.loc.y),
+        );
     }
     let pos = state.clamp_pointer_to_outputs(state.pointer_location, raw_pos);
     state.pointer_location = pos;
@@ -1046,7 +1069,8 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
                 state.last_titlebar_click = win_key.map(|k| (k, now, pos));
 
                 // Defer unsnap & Grabbing cursor until actual drag (> 6px)
-                let initial_window_location = state.space.element_location(&window).unwrap_or_default();
+                let initial_window_location =
+                    state.space.element_location(&window).unwrap_or_default();
                 let pending_unsnap = state.window_is_snapped(&window);
                 let start_data = PointerGrabStartData {
                     focus: None,
@@ -1114,7 +1138,8 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
 
                 // Power-user bonus: Super/Alt+Left-Click anywhere moves the window
                 if button == BTN_LEFT && (state.modifiers_logo || state.modifiers_alt) {
-                    let initial_window_location = state.space.element_location(&window).unwrap_or_default();
+                    let initial_window_location =
+                        state.space.element_location(&window).unwrap_or_default();
                     let pending_unsnap = state.window_is_snapped(&window);
                     let start_data = PointerGrabStartData {
                         focus: None,

@@ -100,7 +100,12 @@ impl TaskMgrRenderer {
         }
     }
 
-    pub fn hit_test_scrollbar(&self, px: f32, py: f32, scale: f32) -> Option<(ScrollbarMetrics, ScrollbarHit)> {
+    pub fn hit_test_scrollbar(
+        &self,
+        px: f32,
+        py: f32,
+        scale: f32,
+    ) -> Option<(ScrollbarMetrics, ScrollbarHit)> {
         let sb = self.scrollbar?;
         let hit = sb.hit_test(px, py, 5.0 * scale);
         if hit != ScrollbarHit::None {
@@ -150,10 +155,9 @@ impl TaskMgrRenderer {
             Color::from_hex(&st.theme.colors.border).unwrap_or(Color::rgba(50, 56, 70, 255));
         let c_accent =
             Color::from_hex(&st.theme.colors.accent).unwrap_or(Color::rgba(92, 162, 255, 255));
-        let c_accent_txt =
-            Color::from_hex(&st.theme.colors.accent_text).unwrap_or(Color::WHITE);
-        let c_text =
-            Color::from_hex(&st.theme.colors.text_primary).unwrap_or(Color::rgba(235, 240, 248, 255));
+        let c_accent_txt = Color::from_hex(&st.theme.colors.accent_text).unwrap_or(Color::WHITE);
+        let c_text = Color::from_hex(&st.theme.colors.text_primary)
+            .unwrap_or(Color::rgba(235, 240, 248, 255));
         let c_text_sec = Color::from_hex(&st.theme.colors.text_secondary)
             .unwrap_or(Color::rgba(165, 176, 195, 255));
         let c_muted =
@@ -174,8 +178,14 @@ impl TaskMgrRenderer {
         canvas.fill_rect_fast(0, top_h as i32 - 1, w as i32, 1, c_border);
 
         let tabs = [
-            (TaskMgrTab::Processes, vexel_i18n::t("taskmgr.tab_processes")),
-            (TaskMgrTab::Performance, vexel_i18n::t("taskmgr.tab_performance")),
+            (
+                TaskMgrTab::Processes,
+                vexel_i18n::t("taskmgr.tab_processes"),
+            ),
+            (
+                TaskMgrTab::Performance,
+                vexel_i18n::t("taskmgr.tab_performance"),
+            ),
             (TaskMgrTab::VexelDe, vexel_i18n::t("taskmgr.tab_vexel")),
             (TaskMgrTab::Services, vexel_i18n::t("taskmgr.tab_services")),
         ];
@@ -279,7 +289,11 @@ impl TaskMgrRenderer {
                 font_family: ui_font,
                 size: 12.0 * s,
                 bold: true,
-                color: if st.paused_refresh { c_warn } else { c_text_sec },
+                color: if st.paused_refresh {
+                    c_warn
+                } else {
+                    c_text_sec
+                },
                 align: TextAlign::Center,
                 ..Default::default()
             },
@@ -369,8 +383,24 @@ impl TaskMgrRenderer {
         match st.tab {
             TaskMgrTab::Processes => {
                 self.render_processes_tab(
-                    canvas, text, s, w, body_y, body_h, st, filter_input, c_bg, c_surface,
-                    c_border, c_accent, c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn,
+                    canvas,
+                    text,
+                    s,
+                    w,
+                    body_y,
+                    body_h,
+                    st,
+                    filter_input,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_warn,
                     c_err,
                 );
             }
@@ -388,8 +418,24 @@ impl TaskMgrRenderer {
             }
             TaskMgrTab::Services => {
                 self.render_services_tab(
-                    canvas, text, s, w, body_y, body_h, st, c_bg, c_surface, c_border, c_accent,
-                    c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn, c_err,
+                    canvas,
+                    text,
+                    s,
+                    w,
+                    body_y,
+                    body_h,
+                    st,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_warn,
+                    c_err,
                 );
             }
         }
@@ -552,8 +598,18 @@ impl TaskMgrRenderer {
             vexel_i18n::t("taskmgr.btn_pause")
         };
         let btns = [
-            (TaskMgrHit::BtnKill, vexel_i18n::t("taskmgr.btn_kill"), 76.0 * s, true),
-            (TaskMgrHit::BtnTerminate, vexel_i18n::t("taskmgr.btn_terminate"), 84.0 * s, false),
+            (
+                TaskMgrHit::BtnKill,
+                vexel_i18n::t("taskmgr.btn_kill"),
+                76.0 * s,
+                true,
+            ),
+            (
+                TaskMgrHit::BtnTerminate,
+                vexel_i18n::t("taskmgr.btn_terminate"),
+                84.0 * s,
+                false,
+            ),
             (TaskMgrHit::BtnPauseResume, pause_label, 86.0 * s, false),
         ];
 
@@ -654,7 +710,13 @@ impl TaskMgrRenderer {
                 .max(60.0);
 
         let cols = [
-            (Some(ProcSortCol::Name), vexel_i18n::t("taskmgr.col_process"), 12.0 * s, col_name_w, TextAlign::Left),
+            (
+                Some(ProcSortCol::Name),
+                vexel_i18n::t("taskmgr.col_process"),
+                12.0 * s,
+                col_name_w,
+                TextAlign::Left,
+            ),
             (
                 Some(ProcSortCol::Pid),
                 vexel_i18n::t("taskmgr.col_pid"),
@@ -694,7 +756,9 @@ impl TaskMgrRenderer {
 
         for (sort_id, label, cx, cw, align) in cols {
             let is_sorted = sort_id == Some(st.sort_col);
-            let hovered = sort_id.map(|id| st.hovered == Some(TaskMgrHit::SortCol(id))).unwrap_or(false);
+            let hovered = sort_id
+                .map(|id| st.hovered == Some(TaskMgrHit::SortCol(id)))
+                .unwrap_or(false);
             if hovered {
                 canvas.fill_rect_fast(
                     cx as i32,
@@ -922,7 +986,12 @@ impl TaskMgrRenderer {
                 start,
                 24.0 * s,
             ) {
-                sb.render(canvas, self.hovered_scrollbar, st.dragging_scrollbar, st.theme);
+                sb.render(
+                    canvas,
+                    self.hovered_scrollbar,
+                    st.dragging_scrollbar,
+                    st.theme,
+                );
                 self.scrollbar = Some(sb);
             }
         }
@@ -1171,14 +1240,7 @@ impl TaskMgrRenderer {
                 canvas.fill_rounded_rect(cx, cy, cw, ch, 4.0 * s, c_border.with_alpha(70));
                 let fill_w = (cw * (pct / 100.0).clamp(0.0, 1.0)).round();
                 if fill_w > 1.0 {
-                    canvas.fill_rounded_rect(
-                        cx,
-                        cy,
-                        fill_w,
-                        ch,
-                        4.0 * s,
-                        bar_col.with_alpha(120),
-                    );
+                    canvas.fill_rounded_rect(cx, cy, fill_w, ch, 4.0 * s, bar_col.with_alpha(120));
                 }
                 canvas.stroke_rounded_rect(cx, cy, cw, ch, 4.0 * s, 1.0, c_border);
 
@@ -1224,9 +1286,18 @@ impl TaskMgrRenderer {
             canvas.stroke_rounded_rect(pad, info_y, full_w, info_h, 8.0 * s, 1.0, c_border);
 
             let items = [
-                (vexel_i18n::t("taskmgr.info_kernel"), st.snapshot.kernel_str.as_str()),
-                (vexel_i18n::t("taskmgr.info_uptime"), st.snapshot.uptime_str.as_str()),
-                (vexel_i18n::t("taskmgr.info_load"), st.snapshot.load_avg.as_str()),
+                (
+                    vexel_i18n::t("taskmgr.info_kernel"),
+                    st.snapshot.kernel_str.as_str(),
+                ),
+                (
+                    vexel_i18n::t("taskmgr.info_uptime"),
+                    st.snapshot.uptime_str.as_str(),
+                ),
+                (
+                    vexel_i18n::t("taskmgr.info_load"),
+                    st.snapshot.load_avg.as_str(),
+                ),
             ];
             let seg_w = full_w / 4.0;
             for (i, (k, v)) in items.iter().enumerate() {
@@ -1390,7 +1461,15 @@ impl TaskMgrRenderer {
             5.0 * s,
             budget_col.with_alpha(48),
         );
-        canvas.stroke_rounded_rect(bx, card_y + 10.0 * s, badge_w, 22.0 * s, 5.0 * s, 1.0, budget_col);
+        canvas.stroke_rounded_rect(
+            bx,
+            card_y + 10.0 * s,
+            badge_w,
+            22.0 * s,
+            5.0 * s,
+            1.0,
+            budget_col,
+        );
         text.draw_text(
             canvas,
             &badge,
@@ -1483,7 +1562,13 @@ impl TaskMgrRenderer {
         // VEXEL component table
         let tbl_y = card_y + card_h + 12.0 * s;
         let hdr_h = (HEADER_H * s).round();
-        canvas.fill_rect_fast(pad as i32, tbl_y as i32, card_w as i32, hdr_h as i32, c_surface);
+        canvas.fill_rect_fast(
+            pad as i32,
+            tbl_y as i32,
+            card_w as i32,
+            hdr_h as i32,
+            c_surface,
+        );
         canvas.fill_rect_fast(
             pad as i32,
             (tbl_y + hdr_h) as i32 - 1,
@@ -1501,9 +1586,24 @@ impl TaskMgrRenderer {
         let c_cmd = (card_w - c_name - c_pid - c_cpu - c_pss - c_rss - c_thr - 12.0 * s).max(40.0);
 
         let headers = [
-            (vexel_i18n::t("taskmgr.col_component"), pad + 8.0 * s, c_name, TextAlign::Left),
-            (vexel_i18n::t("taskmgr.col_pid"), pad + 8.0 * s + c_name, c_pid, TextAlign::Right),
-            (vexel_i18n::t("taskmgr.col_cpu"), pad + 8.0 * s + c_name + c_pid, c_cpu, TextAlign::Right),
+            (
+                vexel_i18n::t("taskmgr.col_component"),
+                pad + 8.0 * s,
+                c_name,
+                TextAlign::Left,
+            ),
+            (
+                vexel_i18n::t("taskmgr.col_pid"),
+                pad + 8.0 * s + c_name,
+                c_pid,
+                TextAlign::Right,
+            ),
+            (
+                vexel_i18n::t("taskmgr.col_cpu"),
+                pad + 8.0 * s + c_name + c_pid,
+                c_cpu,
+                TextAlign::Right,
+            ),
             (
                 vexel_i18n::t("taskmgr.col_pss"),
                 pad + 8.0 * s + c_name + c_pid + c_cpu,
@@ -1619,7 +1719,11 @@ impl TaskMgrRenderer {
                     font_family: mono_font,
                     monospace: true,
                     size: 11.5 * s,
-                    color: if proc_e.cpu_pct >= 5.0 { c_accent } else { c_muted },
+                    color: if proc_e.cpu_pct >= 5.0 {
+                        c_accent
+                    } else {
+                        c_muted
+                    },
                     align: TextAlign::Right,
                     ..Default::default()
                 },
@@ -1709,7 +1813,12 @@ impl TaskMgrRenderer {
                 v_start,
                 24.0 * s,
             ) {
-                sb.render(canvas, self.hovered_scrollbar, st.dragging_scrollbar, st.theme);
+                sb.render(
+                    canvas,
+                    self.hovered_scrollbar,
+                    st.dragging_scrollbar,
+                    st.theme,
+                );
                 self.scrollbar = Some(sb);
             }
         }
@@ -1751,10 +1860,30 @@ impl TaskMgrRenderer {
         let has_sel = st.selected_service.is_some_and(|i| i < st.services.len());
 
         let buttons: [(TaskMgrHit, String, Color, bool); 4] = [
-            (TaskMgrHit::SvcStart, vexel_i18n::t("taskmgr.svc_start"), c_ok, has_sel),
-            (TaskMgrHit::SvcStop, vexel_i18n::t("taskmgr.svc_stop"), c_err, has_sel),
-            (TaskMgrHit::SvcRestart, vexel_i18n::t("taskmgr.svc_restart"), c_warn, has_sel),
-            (TaskMgrHit::SvcRefresh, vexel_i18n::t("taskmgr.svc_refresh"), c_accent, true),
+            (
+                TaskMgrHit::SvcStart,
+                vexel_i18n::t("taskmgr.svc_start"),
+                c_ok,
+                has_sel,
+            ),
+            (
+                TaskMgrHit::SvcStop,
+                vexel_i18n::t("taskmgr.svc_stop"),
+                c_err,
+                has_sel,
+            ),
+            (
+                TaskMgrHit::SvcRestart,
+                vexel_i18n::t("taskmgr.svc_restart"),
+                c_warn,
+                has_sel,
+            ),
+            (
+                TaskMgrHit::SvcRefresh,
+                vexel_i18n::t("taskmgr.svc_refresh"),
+                c_accent,
+                true,
+            ),
         ];
         for (hit, lbl, col, enabled) in buttons {
             let bw = (text.measure_width(
@@ -1783,7 +1912,11 @@ impl TaskMgrRenderer {
                 btn_h,
                 6.0 * s,
                 1.0,
-                if enabled { col.with_alpha(150) } else { c_border },
+                if enabled {
+                    col.with_alpha(150)
+                } else {
+                    c_border
+                },
             );
             text.draw_text(
                 canvas,
@@ -1838,7 +1971,13 @@ impl TaskMgrRenderer {
         // Table Header
         let hdr_y = y0 + tb_h;
         let hdr_h = (HEADER_H * s).round();
-        canvas.fill_rect_fast(0, hdr_y as i32, w as i32, hdr_h as i32, c_surface.with_alpha(200));
+        canvas.fill_rect_fast(
+            0,
+            hdr_y as i32,
+            w as i32,
+            hdr_h as i32,
+            c_surface.with_alpha(200),
+        );
         canvas.fill_rect_fast(0, (hdr_y + hdr_h) as i32 - 1, w as i32, 1, c_border);
 
         let col_unit = (w * 0.34).clamp(180.0 * s, 340.0 * s);
@@ -2009,7 +2148,12 @@ impl TaskMgrRenderer {
                 start,
                 24.0 * s,
             ) {
-                sb.render(canvas, self.hovered_scrollbar, st.dragging_scrollbar, st.theme);
+                sb.render(
+                    canvas,
+                    self.hovered_scrollbar,
+                    st.dragging_scrollbar,
+                    st.theme,
+                );
                 self.scrollbar = Some(sb);
             }
         }

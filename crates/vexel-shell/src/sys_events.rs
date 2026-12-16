@@ -54,7 +54,8 @@ impl EventCoverage {
 /// Shared system-bus connection (one zbus executor thread for watcher + property reads).
 pub fn system_bus() -> Option<&'static zbus::blocking::Connection> {
     static BUS: OnceLock<Option<zbus::blocking::Connection>> = OnceLock::new();
-    BUS.get_or_init(|| zbus::blocking::Connection::system().ok()).as_ref()
+    BUS.get_or_init(|| zbus::blocking::Connection::system().ok())
+        .as_ref()
 }
 
 const NM_RULE: &str = "type='signal',sender='org.freedesktop.NetworkManager',\
@@ -110,7 +111,10 @@ where
                 let Ok(conn) = zbus::blocking::Connection::session() else {
                     return;
                 };
-                let flags = [(MPRIS_PROPS_RULE, &cov.media), (MPRIS_OWNER_RULE, &cov.media)];
+                let flags = [
+                    (MPRIS_PROPS_RULE, &cov.media),
+                    (MPRIS_OWNER_RULE, &cov.media),
+                ];
                 watch_bus(&conn, &flags, classify_session_signal, &*emit);
                 cov.media.store(false, Ordering::Relaxed);
             });
@@ -189,7 +193,12 @@ pub fn classify_system_props(
     let hit = |keys: &[&str]| has_any(changed, invalidated, keys);
     match iface {
         "org.freedesktop.NetworkManager"
-            if hit(&["State", "WirelessEnabled", "PrimaryConnection", "ActiveConnections"]) =>
+            if hit(&[
+                "State",
+                "WirelessEnabled",
+                "PrimaryConnection",
+                "ActiveConnections",
+            ]) =>
         {
             Some(SysEvent::Net)
         }
@@ -291,7 +300,11 @@ pub fn read_power_profile_dbus() -> Option<String> {
             "/org/freedesktop/UPower/PowerProfiles",
             "org.freedesktop.UPower.PowerProfiles",
         ),
-        ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles"),
+        (
+            "net.hadess.PowerProfiles",
+            "/net/hadess/PowerProfiles",
+            "net.hadess.PowerProfiles",
+        ),
     ] {
         let Ok(builder) = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(conn)
             .destination(dest)
@@ -300,7 +313,10 @@ pub fn read_power_profile_dbus() -> Option<String> {
         else {
             continue;
         };
-        let Ok(proxy) = builder.cache_properties(zbus::proxy::CacheProperties::No).build() else {
+        let Ok(proxy) = builder
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+        else {
             continue;
         };
         if let Ok(profile) = proxy.get_property::<String>("ActiveProfile") {
@@ -320,9 +336,18 @@ mod tests {
             classify_pactl_line("Event 'change' on sink #48"),
             Some(SysEvent::Audio)
         );
-        assert_eq!(classify_pactl_line("Event 'change' on server #0"), Some(SysEvent::Audio));
-        assert_eq!(classify_pactl_line("Event 'change' on server"), Some(SysEvent::Audio));
-        assert_eq!(classify_pactl_line("Event 'change' on sink-input #12"), None);
+        assert_eq!(
+            classify_pactl_line("Event 'change' on server #0"),
+            Some(SysEvent::Audio)
+        );
+        assert_eq!(
+            classify_pactl_line("Event 'change' on server"),
+            Some(SysEvent::Audio)
+        );
+        assert_eq!(
+            classify_pactl_line("Event 'change' on sink-input #12"),
+            None
+        );
         assert_eq!(classify_pactl_line("Event 'new' on client #7"), None);
         assert_eq!(classify_pactl_line("garbage"), None);
     }

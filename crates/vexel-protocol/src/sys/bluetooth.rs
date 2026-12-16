@@ -211,7 +211,11 @@ pub fn query_bluetooth_snapshot() -> BluetoothSnapshot {
         b.connected
             .cmp(&a.connected)
             .then_with(|| b.paired.cmp(&a.paired))
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
     });
     snap.devices = devices;
     snap
@@ -224,7 +228,11 @@ pub fn set_powered(on: bool) -> Result<String, String> {
             &["power", if on { "on" } else { "off" }],
             Duration::from_millis(2500),
         ),
-        if on { "Bluetooth enabled" } else { "Bluetooth disabled" },
+        if on {
+            "Bluetooth enabled"
+        } else {
+            "Bluetooth disabled"
+        },
     )
 }
 
@@ -281,7 +289,11 @@ pub fn set_trusted(mac: &str, trusted: bool) -> Result<String, String> {
     let cmd = if trusted { "trust" } else { "untrust" };
     cmd_result_msg(
         run_cmd_timeout("bluetoothctl", &[cmd, mac], Duration::from_secs(4)),
-        if trusted { "Device trusted" } else { "Device untrusted" },
+        if trusted {
+            "Device trusted"
+        } else {
+            "Device untrusted"
+        },
     )
 }
 

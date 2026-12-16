@@ -301,7 +301,11 @@ pub fn render_theme_wallpaper(
                 fallback_bg.g as f32 * 0.92,
                 fallback_bg.b as f32 * 0.92,
             ],
-            [fallback_bg.r as f32, fallback_bg.g as f32, fallback_bg.b as f32],
+            [
+                fallback_bg.r as f32,
+                fallback_bg.g as f32,
+                fallback_bg.b as f32,
+            ],
             [
                 fallback_bg.r as f32 * 0.84,
                 fallback_bg.g as f32 * 0.84,
@@ -362,7 +366,8 @@ pub fn render_theme_wallpaper(
             alpha: g.alpha,
         })
         .collect();
-    let mut row_glows: Vec<(f32, f32, f32, f32, f32, f32, f32)> = Vec::with_capacity(glow_inv.len());
+    let mut row_glows: Vec<(f32, f32, f32, f32, f32, f32, f32)> =
+        Vec::with_capacity(glow_inv.len());
 
     let data = canvas.as_rgba_bytes_mut();
     for y in 0..h {

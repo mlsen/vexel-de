@@ -22,7 +22,10 @@ impl OsdKind {
         let bytes = short.as_bytes();
         let len = bytes.len().min(4);
         code[..len].copy_from_slice(&bytes[..len]);
-        Self::Layout { code, len: len as u8 }
+        Self::Layout {
+            code,
+            len: len as u8,
+        }
     }
 }
 
@@ -118,7 +121,10 @@ pub fn render_osd(
     let warn = Color::from_hex_or(&theme.colors.warn, Color::rgba(229, 160, 67, 255));
     let err = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
     let fg = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
-    let fg_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+    let fg_sec = Color::from_hex_or(
+        &theme.colors.text_secondary,
+        Color::rgba(154, 163, 181, 255),
+    );
     let track_bg = if is_light {
         Color::rgba(15, 23, 42, 26)
     } else {
@@ -189,13 +195,7 @@ pub fn render_osd(
             None,
             warn,
         ),
-        OsdKind::Media(lbl) => (
-            "MED",
-            lbl.to_string(),
-            String::new(),
-            None,
-            accent,
-        ),
+        OsdKind::Media(lbl) => ("MED", lbl.to_string(), String::new(), None, accent),
         OsdKind::Copied => (
             "OK",
             vexel_i18n::t("ux.copied_toast"),
@@ -209,7 +209,14 @@ pub fn render_osd(
     let badge_w = 42.0 * s;
     let badge_h = 28.0 * s;
     let badge_y = (h - badge_h) * 0.5;
-    canvas.fill_rounded_rect(pad, badge_y, badge_w, badge_h, 6.0 * s, bar_col.with_alpha(44));
+    canvas.fill_rounded_rect(
+        pad,
+        badge_y,
+        badge_w,
+        badge_h,
+        6.0 * s,
+        bar_col.with_alpha(44),
+    );
 
     let mono_font = theme.typography.mono_font.clone();
     let ui_font = theme.typography.ui_font.clone();
@@ -232,14 +239,22 @@ pub fn render_osd(
 
     let content_x = pad + badge_w + 10.0 * s;
     let content_w = (w - content_x - pad).max(40.0);
-    let top_y = if pct_opt.is_some() { 9.0 * s } else { (h - 18.0 * s) * 0.5 };
+    let top_y = if pct_opt.is_some() {
+        9.0 * s
+    } else {
+        (h - 18.0 * s) * 0.5
+    };
 
     text.draw_text_ellipsized(
         canvas,
         &label,
         content_x as i32,
         top_y as i32,
-        (if right_lbl.is_empty() { content_w } else { content_w * 0.68 }) as i32,
+        (if right_lbl.is_empty() {
+            content_w
+        } else {
+            content_w * 0.68
+        }) as i32,
         (18.0 * s) as i32,
         TextStyle {
             font_family: Some(&ui_font),
@@ -273,7 +288,14 @@ pub fn render_osd(
     if let Some(pct) = pct_opt {
         let track_h = 7.0 * s;
         let track_y = h - pad - track_h - 3.0 * s;
-        canvas.fill_rounded_rect(content_x, track_y, content_w, track_h, track_h * 0.5, track_bg);
+        canvas.fill_rounded_rect(
+            content_x,
+            track_y,
+            content_w,
+            track_h,
+            track_h * 0.5,
+            track_bg,
+        );
         let fill_w = (content_w * (pct as f32 / 100.0)).clamp(0.0, content_w);
         if fill_w > 1.5 {
             let fill_col = if matches!(kind, OsdKind::Volume { muted: true, .. }) {
@@ -298,14 +320,18 @@ mod tests {
         );
         assert_eq!(parse_brightnessctl_machine("invalid"), None);
 
-        let theme = Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
+        let theme =
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
         let mut canvas = Canvas::new(OSD_WIDTH * 2, OSD_HEIGHT * 2).unwrap();
         let mut text = TextEngine::new();
         render_osd(
             &mut canvas,
             &mut text,
             &theme,
-            OsdKind::Volume { pct: 75, muted: false },
+            OsdKind::Volume {
+                pct: 75,
+                muted: false,
+            },
             2.0,
         );
         // Interior center must be painted opaque/semi-opaque

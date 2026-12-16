@@ -1,8 +1,8 @@
 use std::env;
 use std::ffi::CStr;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -373,7 +373,9 @@ mod tests {
     fn parses_fprintd_list_and_verify_lines() {
         let enrolled = "found 1 devices\nDevice at /net/reactivated/Fprint/Device/0\nUsing device /net/reactivated/Fprint/Device/0\nFingerprints for user ml on Synaptics:\n - right-index-finger\n";
         assert!(parse_fprintd_list_has_prints(enrolled));
-        assert!(!parse_fprintd_list_has_prints("User ml has no fingers enrolled.\n"));
+        assert!(!parse_fprintd_list_has_prints(
+            "User ml has no fingers enrolled.\n"
+        ));
         assert_eq!(
             parse_fprintd_verify_line("Verify result: verify-match (done)"),
             Some(VerifyLine::Match)

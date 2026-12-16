@@ -162,7 +162,8 @@ impl VexelManagedConfig {
     }
 
     pub fn normalize(&mut self) {
-        self.packages.retain(|p| validate_managed_pkg_attr(p).is_ok());
+        self.packages
+            .retain(|p| validate_managed_pkg_attr(p).is_ok());
         for p in &mut self.packages {
             *p = p.trim().to_string();
         }
@@ -370,7 +371,10 @@ pub fn is_managed_nix_pristine(content: &str) -> bool {
     if body == "{...}:{}" {
         return true;
     }
-    if !content.lines().any(|l| l.trim().starts_with(STATE_COMMENT_PREFIX)) {
+    if !content
+        .lines()
+        .any(|l| l.trim().starts_with(STATE_COMMENT_PREFIX))
+    {
         return false;
     }
     match VexelManagedConfig::parse_nix(content).and_then(|c| c.to_nix_string()) {
@@ -494,7 +498,11 @@ impl VexelManagedConfig {
         let mut out = Self {
             theme: pick(&self.theme, &base.theme, &current.theme),
             profile_dev: pick(&self.profile_dev, &base.profile_dev, &current.profile_dev),
-            profile_gaming: pick(&self.profile_gaming, &base.profile_gaming, &current.profile_gaming),
+            profile_gaming: pick(
+                &self.profile_gaming,
+                &base.profile_gaming,
+                &current.profile_gaming,
+            ),
             flatpak: pick(&self.flatpak, &base.flatpak, &current.flatpak),
             snapshots: pick(&self.snapshots, &base.snapshots, &current.snapshots),
             tpm2: pick(&self.tpm2, &base.tpm2, &current.tpm2),
@@ -508,7 +516,11 @@ impl VexelManagedConfig {
                 &current.screen_recording,
             ),
             packages,
-            allow_unfree: pick(&self.allow_unfree, &base.allow_unfree, &current.allow_unfree),
+            allow_unfree: pick(
+                &self.allow_unfree,
+                &base.allow_unfree,
+                &current.allow_unfree,
+            ),
         };
         out.normalize();
         out
@@ -605,7 +617,8 @@ mod tests {
             .filter(|l| !l.starts_with(STATE_COMMENT_PREFIX))
             .collect::<Vec<_>>()
             .join("\n");
-        let parsed_fallback = VexelManagedConfig::parse_nix(&without_header).expect("fallback parse");
+        let parsed_fallback =
+            VexelManagedConfig::parse_nix(&without_header).expect("fallback parse");
         assert_eq!(parsed_fallback, parsed);
     }
 
@@ -629,7 +642,9 @@ mod tests {
         assert!(is_managed_nix_pristine(&rendered));
         let edited = rendered.replace("    vlc\n", "    vlc\n    gimp\n");
         assert!(!is_managed_nix_pristine(&edited));
-        assert!(!is_managed_nix_pristine("{ ... }:\n{\n  services.foo.enable = true;\n}\n"));
+        assert!(!is_managed_nix_pristine(
+            "{ ... }:\n{\n  services.foo.enable = true;\n}\n"
+        ));
     }
 
     #[test]

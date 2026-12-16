@@ -28,7 +28,9 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
 };
-use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
 
 pub use wayland_client;
 
@@ -215,14 +217,30 @@ impl<D> Dispatch<WpViewporter, (), D> for FractionalScaling
 where
     D: Dispatch<WpViewporter, ()>,
 {
-    fn event(_: &mut D, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<D>) {}
+    fn event(
+        _: &mut D,
+        _: &WpViewporter,
+        _: <WpViewporter as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<D>,
+    ) {
+    }
 }
 
 impl<D> Dispatch<WpViewport, (), D> for FractionalScaling
 where
     D: Dispatch<WpViewport, ()>,
 {
-    fn event(_: &mut D, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<D>) {}
+    fn event(
+        _: &mut D,
+        _: &WpViewport,
+        _: <WpViewport as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<D>,
+    ) {
+    }
 }
 
 impl<D> Dispatch<WpFractionalScaleV1, SurfaceScaleData, D> for FractionalScaling
@@ -268,9 +286,12 @@ macro_rules! delegate_fractional_scale {
 /// Protocol types used by [`delegate_fractional_scale!`].
 pub mod protocols {
     pub use wayland_protocols::wp::fractional_scale::v1::client::{
-        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1::WpFractionalScaleV1,
+        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        wp_fractional_scale_v1::WpFractionalScaleV1,
     };
-    pub use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+    pub use wayland_protocols::wp::viewporter::client::{
+        wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+    };
 }
 
 #[cfg(test)]

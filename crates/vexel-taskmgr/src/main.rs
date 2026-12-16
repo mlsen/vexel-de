@@ -241,7 +241,10 @@ impl TaskMgrApp {
         self.services = list_user_services();
         if self.services.is_empty() {
             self.selected_service = None;
-        } else if self.selected_service.is_none_or(|i| i >= self.services.len()) {
+        } else if self
+            .selected_service
+            .is_none_or(|i| i >= self.services.len())
+        {
             self.selected_service = Some(0);
         }
         self.dirty = true;
@@ -383,7 +386,10 @@ impl TaskMgrApp {
     fn handle_repeat_key(&mut self, sym: Keysym, utf8: Option<&str>) {
         let page = (self.renderer.visible_rows.saturating_sub(2)).max(4) as isize;
         if self.filter_focused
-            && !matches!(sym, Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down)
+            && !matches!(
+                sym,
+                Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down
+            )
         {
             let key = keysym_to_input_key(sym, utf8);
             match self.filter_input.handle_key(
@@ -459,9 +465,15 @@ impl TaskMgrApp {
                     self.dirty = true;
                 }
             }
-            TaskMgrHit::SvcStart => self.control_selected_service("start", "taskmgr.status_svc_started"),
-            TaskMgrHit::SvcStop => self.control_selected_service("stop", "taskmgr.status_svc_stopped"),
-            TaskMgrHit::SvcRestart => self.control_selected_service("restart", "taskmgr.status_svc_restarted"),
+            TaskMgrHit::SvcStart => {
+                self.control_selected_service("start", "taskmgr.status_svc_started")
+            }
+            TaskMgrHit::SvcStop => {
+                self.control_selected_service("stop", "taskmgr.status_svc_stopped")
+            }
+            TaskMgrHit::SvcRestart => {
+                self.control_selected_service("restart", "taskmgr.status_svc_restarted")
+            }
             TaskMgrHit::SvcRefresh => {
                 self.refresh_services();
                 self.set_status(vexel_i18n::tf(
@@ -531,15 +543,15 @@ impl TaskMgrApp {
             ""
         };
 
-        let confirm_kill = self
-            .pending_kill
-            .as_ref()
-            .map(|(pid, name, _, sig_name)| ConfirmSignal {
-                pid: *pid,
-                name: name.as_str(),
-                signal: sig_name.as_str(),
-                session_critical: metrics::is_session_critical(*pid, name),
-            });
+        let confirm_kill =
+            self.pending_kill
+                .as_ref()
+                .map(|(pid, name, _, sig_name)| ConfirmSignal {
+                    pid: *pid,
+                    name: name.as_str(),
+                    signal: sig_name.as_str(),
+                    session_critical: metrics::is_session_critical(*pid, name),
+                });
 
         let state = RenderState {
             theme: &self.theme,
@@ -930,9 +942,7 @@ impl KeyboardHandler for TaskMgrApp {
                 self.scroll_row = pids.len().saturating_sub(vis);
                 self.dirty = true;
             }
-            Keysym::Delete
-                if matches!(self.tab, TaskMgrTab::Processes | TaskMgrTab::VexelDe) =>
-            {
+            Keysym::Delete if matches!(self.tab, TaskMgrTab::Processes | TaskMgrTab::VexelDe) => {
                 if shift {
                     self.request_sigkill();
                 } else {
@@ -966,7 +976,8 @@ impl KeyboardHandler for TaskMgrApp {
         _: u32,
         event: KeyEvent,
     ) {
-        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
     }
 
     fn update_modifiers(
@@ -1061,8 +1072,7 @@ impl PointerHandler for TaskMgrApp {
                         }
                         continue;
                     }
-                    if let Some((sb, sb_hit)) =
-                        self.renderer.hit_test_scrollbar(px, py, bs as f32)
+                    if let Some((sb, sb_hit)) = self.renderer.hit_test_scrollbar(px, py, bs as f32)
                     {
                         let total = if self.tab == TaskMgrTab::Services {
                             self.services.len()

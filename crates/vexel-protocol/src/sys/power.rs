@@ -85,7 +85,8 @@ pub fn query_power_snapshot() -> PowerSnapshot {
 
     if let Some(out) = run_cmd_timeout("powerprofilesctl", &["list"], t) {
         if out.status.success() {
-            let (active, avail) = parse_powerprofilesctl_list(&String::from_utf8_lossy(&out.stdout));
+            let (active, avail) =
+                parse_powerprofilesctl_list(&String::from_utf8_lossy(&out.stdout));
             if !avail.is_empty() {
                 snap.profiles_available = true;
                 snap.active_profile = active;

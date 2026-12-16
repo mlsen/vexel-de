@@ -60,7 +60,10 @@ fn send_wm_ipc_to(socket: &Path, method: IpcMethod) -> Result<Value, String> {
     let resp: IpcResponse =
         serde_json::from_str(&line).map_err(|e| format!("invalid WM IPC response: {e}"))?;
     if let Some(err) = resp.error {
-        return Err(format!("vexel-wm IPC error ({}): {}", err.code, err.message));
+        return Err(format!(
+            "vexel-wm IPC error ({}): {}",
+            err.code, err.message
+        ));
     }
     Ok(resp.result.unwrap_or(Value::Null))
 }
@@ -116,8 +119,7 @@ fn capture_wm_png(dest: &Path, timeout_ms: u64) -> Result<(u32, u32, Vec<u8>), S
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("failed creating parent dir: {e}"))?;
     }
-    fs::write(dest, &png_bytes)
-        .map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
+    fs::write(dest, &png_bytes).map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
 
     Ok((width, height, png_bytes))
 }
@@ -203,8 +205,11 @@ fn read_vexel_logs(lines: usize, unit: Option<&str>, grep: Option<&str>) -> Resu
             .iter()
             .copied()
             .filter(|line| {
-                grep.map(|pat| line.to_ascii_lowercase().contains(&pat.to_ascii_lowercase()))
-                    .unwrap_or(true)
+                grep.map(|pat| {
+                    line.to_ascii_lowercase()
+                        .contains(&pat.to_ascii_lowercase())
+                })
+                .unwrap_or(true)
             })
             .collect();
         return Ok(format!(
@@ -621,10 +626,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
             }
         }
         "vexel_logs" => {
-            let lines = args
-                .get("lines")
-                .and_then(Value::as_u64)
-                .unwrap_or(100) as usize;
+            let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(100) as usize;
             let unit = args.get("unit").and_then(Value::as_str);
             let grep = args.get("grep").and_then(Value::as_str);
             match read_vexel_logs(lines, unit, grep) {
@@ -633,7 +635,10 @@ fn call_tool(name: &str, args: &Value) -> Value {
             }
         }
         "vexel_vm_status" => {
-            let override_sock = args.get("socket").and_then(Value::as_str).map(PathBuf::from);
+            let override_sock = args
+                .get("socket")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
             match qmp::resolve_qmp_socket(override_sock.as_deref())
                 .and_then(|sock| qmp::qmp_status(&sock).map(|st| (sock, st)))
             {
@@ -648,7 +653,10 @@ fn call_tool(name: &str, args: &Value) -> Value {
             }
         }
         "vexel_vm_screenshot" => {
-            let override_sock = args.get("socket").and_then(Value::as_str).map(PathBuf::from);
+            let override_sock = args
+                .get("socket")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
             let dest = args
                 .get("path")
                 .and_then(Value::as_str)
@@ -694,7 +702,10 @@ fn call_tool(name: &str, args: &Value) -> Value {
             }
         }
         "vexel_vm_send_key" => {
-            let override_sock = args.get("socket").and_then(Value::as_str).map(PathBuf::from);
+            let override_sock = args
+                .get("socket")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
             let hold_ms = args.get("hold_ms").and_then(Value::as_u64);
             let chords: Vec<String> = match args.get("chords").and_then(Value::as_array) {
                 Some(arr) if !arr.is_empty() => arr
@@ -702,7 +713,11 @@ fn call_tool(name: &str, args: &Value) -> Value {
                     .filter_map(Value::as_str)
                     .map(String::from)
                     .collect(),
-                _ => return error_result("missing required non-empty array argument: chords".to_string()),
+                _ => {
+                    return error_result(
+                        "missing required non-empty array argument: chords".to_string(),
+                    )
+                }
             };
             match qmp::resolve_qmp_socket(override_sock.as_deref()).and_then(|sock| {
                 for (idx, chord) in chords.iter().enumerate() {
@@ -724,13 +739,19 @@ fn call_tool(name: &str, args: &Value) -> Value {
             }
         }
         "vexel_vm_click" => {
-            let override_sock = args.get("socket").and_then(Value::as_str).map(PathBuf::from);
+            let override_sock = args
+                .get("socket")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
             let coord = |key: &str| args.get(key).and_then(Value::as_u64).map(|v| v as u32);
             let (Some(x), Some(y)) = (coord("x"), coord("y")) else {
                 return error_result("missing required integer arguments: x, y".to_string());
             };
             let target = coord("to_x").zip(coord("to_y"));
-            let move_only = args.get("move_only").and_then(Value::as_bool).unwrap_or(false);
+            let move_only = args
+                .get("move_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let count = args.get("count").and_then(Value::as_u64).unwrap_or(1) as u32;
             let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
             let res = qmp::normalize_button(button).and_then(|button| {
@@ -747,8 +768,10 @@ fn call_tool(name: &str, args: &Value) -> Value {
                         const STEPS: u32 = 12;
                         for i in 1..=STEPS {
                             let lerp = |a: u32, b: u32| {
-                                (f64::from(a) + (f64::from(b) - f64::from(a)) * f64::from(i) / f64::from(STEPS))
-                                    .round() as u32
+                                (f64::from(a)
+                                    + (f64::from(b) - f64::from(a)) * f64::from(i)
+                                        / f64::from(STEPS))
+                                .round() as u32
                             };
                             thread::sleep(Duration::from_millis(25));
                             qmp::qmp_pointer_move(&sock, lerp(x, tx), lerp(y, ty), size)?;
@@ -766,18 +789,29 @@ fn call_tool(name: &str, args: &Value) -> Value {
             }
         }
         "vexel_vm_scroll" => {
-            let override_sock = args.get("socket").and_then(Value::as_str).map(PathBuf::from);
+            let override_sock = args
+                .get("socket")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
             let Some(steps) = args.get("steps").and_then(Value::as_i64) else {
                 return error_result("missing required integer argument: steps".to_string());
             };
-            let horizontal = args.get("horizontal").and_then(Value::as_bool).unwrap_or(false);
+            let horizontal = args
+                .get("horizontal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let at = args
                 .get("x")
                 .and_then(Value::as_u64)
                 .zip(args.get("y").and_then(Value::as_u64));
             let res = qmp::resolve_qmp_socket(override_sock.as_deref()).and_then(|sock| {
                 if let Some((x, y)) = at {
-                    qmp::qmp_pointer_move(&sock, x as u32, y as u32, qmp::load_display_size(&sock))?;
+                    qmp::qmp_pointer_move(
+                        &sock,
+                        x as u32,
+                        y as u32,
+                        qmp::load_display_size(&sock),
+                    )?;
                     thread::sleep(Duration::from_millis(50));
                 }
                 qmp::qmp_pointer_scroll(&sock, steps.clamp(-100, 100) as i32, horizontal)
@@ -788,7 +822,10 @@ fn call_tool(name: &str, args: &Value) -> Value {
             }
         }
         "vexel_vm_type" => {
-            let override_sock = args.get("socket").and_then(Value::as_str).map(PathBuf::from);
+            let override_sock = args
+                .get("socket")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
             let Some(text) = args.get("text").and_then(Value::as_str) else {
                 return error_result("missing required string argument: text".to_string());
             };
@@ -801,12 +838,11 @@ fn call_tool(name: &str, args: &Value) -> Value {
         }
         "vexel_vm_serial" => {
             let explicit = args.get("path").and_then(Value::as_str).map(PathBuf::from);
-            let lines = args
-                .get("lines")
-                .and_then(Value::as_u64)
-                .unwrap_or(100) as usize;
+            let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(100) as usize;
             match qmp::read_serial_log_tail(explicit.as_deref(), lines) {
-                Ok((path, content)) => text_result(format!("[source: {}]\n{}", path.display(), content)),
+                Ok((path, content)) => {
+                    text_result(format!("[source: {}]\n{}", path.display(), content))
+                }
                 Err(e) => error_result(e),
             }
         }

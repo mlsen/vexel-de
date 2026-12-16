@@ -326,7 +326,11 @@ impl NotificationStore {
         // disappears underneath their pointer while reading!
         let now = Instant::now();
         if let Some(hid) = self.hovered_toast_id {
-            if let Some(item) = self.items.iter_mut().find(|n| n.id == hid && !n.toast_dismissed) {
+            if let Some(item) = self
+                .items
+                .iter_mut()
+                .find(|n| n.id == hid && !n.toast_dismissed)
+            {
                 if item.expires_at < now + Duration::from_secs(2) {
                     item.expires_at = now + Duration::from_secs(2);
                 }
@@ -402,7 +406,10 @@ impl NotificationStore {
         let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let err = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
         let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
-        let text_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let text_sec = Color::from_hex_or(
+            &theme.colors.text_secondary,
+            Color::rgba(154, 163, 181, 255),
+        );
         let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
 
         let card_bg = if is_fluent {
@@ -440,7 +447,12 @@ impl NotificationStore {
             } else {
                 (82.0 * s).round() as i32
             };
-            let rect = HitRect { x: 0, y, w, h: card_h };
+            let rect = HitRect {
+                x: 0,
+                y,
+                w,
+                h: card_h,
+            };
 
             canvas.fill_rounded_rect(
                 rect.x as f32,
@@ -536,7 +548,8 @@ impl NotificationStore {
                     align: TextAlign::Center,
                 },
             );
-            self.hit_zones.push((close_rect, ToastHit::Dismiss(item.id)));
+            self.hit_zones
+                .push((close_rect, ToastHit::Dismiss(item.id)));
 
             // Summary
             let sum_y = meta_y + meta_h + (2.0 * s).round() as i32;
@@ -593,7 +606,8 @@ impl NotificationStore {
                     align: TextAlign::Center,
                 };
                 let label_w = text.measure_width(label, btn_style).ceil() as i32;
-                let btn_w = (label_w + (20.0 * s).round() as i32).clamp((68.0 * s).round() as i32, content_w);
+                let btn_w = (label_w + (20.0 * s).round() as i32)
+                    .clamp((68.0 * s).round() as i32, content_w);
                 let btn_rect = HitRect {
                     x: w - pad - btn_w,
                     y: btn_y,
@@ -618,20 +632,22 @@ impl NotificationStore {
                     accent,
                 );
                 text.draw_text(
-                    canvas,
-                    label,
-                    btn_rect.x,
-                    btn_rect.y,
-                    btn_rect.w,
-                    btn_rect.h,
-                    btn_style,
+                    canvas, label, btn_rect.x, btn_rect.y, btn_rect.w, btn_rect.h, btn_style,
                 );
                 self.hit_zones.push((btn_rect, ToastHit::Action(item.id)));
             }
 
             // Subtle remaining-time progress line along bottom
-            let total = item.expires_at.saturating_duration_since(item.created_at).as_secs_f32().max(0.1);
-            let rem = item.expires_at.saturating_duration_since(now).as_secs_f32().clamp(0.0, total);
+            let total = item
+                .expires_at
+                .saturating_duration_since(item.created_at)
+                .as_secs_f32()
+                .max(0.1);
+            let rem = item
+                .expires_at
+                .saturating_duration_since(now)
+                .as_secs_f32()
+                .clamp(0.0, total);
             let frac = (rem / total).clamp(0.0, 1.0);
             let bar_x = content_x as f32;
             let bar_w = (w - content_x - pad) as f32 * frac;

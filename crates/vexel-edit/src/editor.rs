@@ -1,9 +1,9 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use crate::syntax::Language;
 
@@ -180,7 +180,9 @@ impl EditorBuffer {
             return Err(vexel_i18n::t("edit.err_no_filename"));
         };
         let target_path = match fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
+            Ok(m) if m.file_type().is_symlink() => {
+                fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
+            }
             _ => path.clone(),
         };
         let orig_perms = fs::metadata(&target_path).ok().map(|m| m.permissions());
@@ -209,9 +211,8 @@ impl EditorBuffer {
             std::process::id()
         );
         let tmp = target_path.with_file_name(tmp_name);
-        fs::write(&tmp, content.as_bytes()).map_err(|e| {
-            vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())])
-        })?;
+        fs::write(&tmp, content.as_bytes())
+            .map_err(|e| vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())]))?;
         if let Some(perms) = orig_perms {
             let _ = fs::set_permissions(&tmp, perms);
         }
@@ -232,10 +233,7 @@ impl EditorBuffer {
     }
 
     pub fn line_char_len(&self, row: usize) -> usize {
-        self.lines
-            .get(row)
-            .map(|l| l.chars().count())
-            .unwrap_or(0)
+        self.lines.get(row).map(|l| l.chars().count()).unwrap_or(0)
     }
 
     fn byte_idx(line: &str, char_col: usize) -> usize {
@@ -350,7 +348,9 @@ impl EditorBuffer {
         let now = std::time::Instant::now();
         let need_new = break_boundary
             || match self.last_cua_undo {
-                Some((t, r)) => r != self.row || now.duration_since(t) >= std::time::Duration::from_millis(650),
+                Some((t, r)) => {
+                    r != self.row || now.duration_since(t) >= std::time::Duration::from_millis(650)
+                }
                 None => true,
             };
         if need_new {
@@ -458,9 +458,7 @@ impl EditorBuffer {
             let mut offset = 0usize;
             while let Some(abs_b) = find_ascii_ci(bytes, q, offset) {
                 total += 1;
-                if r < self.row
-                    || (r == self.row && line[..abs_b].chars().count() <= self.col)
-                {
+                if r < self.row || (r == self.row && line[..abs_b].chars().count() <= self.col) {
                     current = total;
                 }
                 offset = abs_b + q.len();
@@ -577,7 +575,8 @@ impl EditorBuffer {
             c += 1;
         }
         let target_w = is_word(line[c]);
-        while c + 1 < line.len() && !line[c + 1].is_whitespace() && is_word(line[c + 1]) == target_w {
+        while c + 1 < line.len() && !line[c + 1].is_whitespace() && is_word(line[c + 1]) == target_w
+        {
             c += 1;
         }
         self.col = c;
@@ -597,13 +596,13 @@ impl EditorBuffer {
     pub fn insert_newline_autoindent(&mut self) {
         self.push_undo();
         let line = &self.lines[self.row];
-        let mut indent: String = line.chars().take_while(|&c| c == ' ' || c == '\t').collect();
+        let mut indent: String = line
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
         let b = Self::byte_idx(line, self.col);
         let head_trimmed = line[..b].trim_end();
-        if matches!(
-            head_trimmed.chars().last(),
-            Some('{' | ':' | '(' | '[')
-        ) {
+        if matches!(head_trimmed.chars().last(), Some('{' | ':' | '(' | '[')) {
             indent.push_str("    ");
         }
         let tail = self.lines[self.row].split_off(b);
@@ -688,7 +687,11 @@ impl EditorBuffer {
             return;
         };
         let Ok(out) = Command::new("git")
-            .current_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
+            .current_dir(if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            })
             .args(["diff", "-U0", "--no-color", "--"])
             .arg(path)
             .output()
@@ -804,7 +807,8 @@ impl EditorBuffer {
             let new_lines: Vec<String> = text.lines().map(str::to_string).collect();
             let count = new_lines.len().max(1);
             if new_lines.is_empty() {
-                self.lines.insert(insert_row.min(self.lines.len()), String::new());
+                self.lines
+                    .insert(insert_row.min(self.lines.len()), String::new());
             } else {
                 for (i, l) in new_lines.into_iter().enumerate() {
                     self.lines.insert((insert_row + i).min(self.lines.len()), l);
@@ -815,7 +819,11 @@ impl EditorBuffer {
             self.move_first_non_blank();
         } else {
             let len = self.line_char_len(self.row);
-            let insert_col = if before { self.col } else { (self.col + 1).min(len) };
+            let insert_col = if before {
+                self.col
+            } else {
+                (self.col + 1).min(len)
+            };
             let b = Self::byte_idx(&self.lines[self.row], insert_col);
             let mut parts = text.split('\n');
             if let Some(first) = parts.next() {
@@ -966,7 +974,11 @@ impl EditorBuffer {
                 (self.row + total - (step % total)) % total
             };
             let lower = self.lines[r].to_ascii_lowercase();
-            let found = if forward { lower.find(&q) } else { lower.rfind(&q) };
+            let found = if forward {
+                lower.find(&q)
+            } else {
+                lower.rfind(&q)
+            };
             if let Some(byte_pos) = found {
                 let char_col = lower[..byte_pos].chars().count();
                 self.row = r;
@@ -1070,7 +1082,13 @@ const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".cache", "dist",
 
 pub fn scan_project_files(root: &Path, max_entries: usize) -> Vec<ProjectEntry> {
     let mut out = Vec::new();
-    fn walk(dir: &Path, root: &Path, depth: usize, max_entries: usize, out: &mut Vec<ProjectEntry>) {
+    fn walk(
+        dir: &Path,
+        root: &Path,
+        depth: usize,
+        max_entries: usize,
+        out: &mut Vec<ProjectEntry>,
+    ) {
         if depth > 4 || out.len() >= max_entries {
             return;
         }
@@ -1095,7 +1113,10 @@ pub fn scan_project_files(root: &Path, max_entries: usize) -> Vec<ProjectEntry> 
                 Some((is_dir, name, path))
             })
             .collect();
-        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        items.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        });
         for (is_dir, name, path) in items {
             if out.len() >= max_entries {
                 break;
@@ -1165,7 +1186,10 @@ pub fn read_wayland_clipboard() -> Option<String> {
 /// in `hay` at or after `from`. Matches start on char boundaries because the needle's first
 /// byte is never a UTF-8 continuation byte.
 fn find_ascii_ci(hay: &[u8], needle_lower: &[u8], from: usize) -> Option<usize> {
-    if needle_lower.is_empty() || hay.len() < needle_lower.len() || from > hay.len() - needle_lower.len() {
+    if needle_lower.is_empty()
+        || hay.len() < needle_lower.len()
+        || from > hay.len() - needle_lower.len()
+    {
         return None;
     }
     (from..=hay.len() - needle_lower.len()).find(|&i| {
@@ -1198,7 +1222,9 @@ mod tests {
     #[test]
     fn undo_snapshots_share_unchanged_lines() {
         let mut buf = EditorBuffer::new_empty();
-        buf.lines = (0..10_000).map(|i| format!("line {i} with some text")).collect();
+        buf.lines = (0..10_000)
+            .map(|i| format!("line {i} with some text"))
+            .collect();
         let original = buf.lines.clone();
 
         buf.push_undo();
@@ -1212,7 +1238,11 @@ mod tests {
         assert!(Arc::ptr_eq(&a.lines[0], &b.lines[0]));
         assert!(Arc::ptr_eq(&a.lines[9_999], &b.lines[9_999]));
         assert!(!Arc::ptr_eq(&a.lines[5_000], &b.lines[5_000]));
-        assert!(b.cost < 10_000 * 24, "cost {} should be ~pointer array only", b.cost);
+        assert!(
+            b.cost < 10_000 * 24,
+            "cost {} should be ~pointer array only",
+            b.cost
+        );
 
         assert!(buf.undo());
         assert_eq!(buf.lines[5_000], "line 5000 with some text edited");
@@ -1272,7 +1302,8 @@ mod tests {
         assert_eq!(buf.lines[1], "    ");
 
         // Git diff hunk parsing
-        let diff = "@@ -1,0 +2,2 @@\n+added1\n+added2\n@@ -5,1 +7,1 @@\n-old\n+mod\n@@ -10,2 +11,0 @@\n";
+        let diff =
+            "@@ -1,0 +2,2 @@\n+added1\n+added2\n@@ -5,1 +7,1 @@\n-old\n+mod\n@@ -10,2 +11,0 @@\n";
         let marks = parse_git_diff_hunks(diff);
         assert_eq!(marks.get(&1), Some(&GitLineMark::Added));
         assert_eq!(marks.get(&2), Some(&GitLineMark::Added));

@@ -415,7 +415,10 @@ mod tests {
             cy: 200.0,
             hub_r: 30.0,
         };
-        assert_eq!(hit_test_sunburst(layout, &arcs, 200.0, 200.0), Some(SunburstHit::Hub));
+        assert_eq!(
+            hit_test_sunburst(layout, &arcs, 200.0, 200.0),
+            Some(SunburstHit::Hub)
+        );
         // Right side (angle 0) falls inside `big` (60% sweep starting at -PI/2 -> covers -PI/2..+0.7*PI)
         let ring0_mid_r = (arcs[0].inner_r + arcs[0].outer_r) * 0.5;
         assert_eq!(

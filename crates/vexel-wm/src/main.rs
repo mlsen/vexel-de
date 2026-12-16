@@ -108,8 +108,8 @@ fn resolve_themes_dir(cli_dir: Option<PathBuf>) -> PathBuf {
 fn choose_backend(choice: BackendChoice) -> BackendChoice {
     match choice {
         BackendChoice::Auto => {
-            let has_host_display = env::var_os("DISPLAY").is_some()
-                || env::var_os("WAYLAND_DISPLAY").is_some();
+            let has_host_display =
+                env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some();
             if has_host_display {
                 BackendChoice::Winit
             } else {
@@ -143,7 +143,9 @@ fn main() {
     vexel_i18n::init_with_config(config.locale.as_deref());
     info!(locale = %vexel_i18n::current_locale(), "initialized i18n locale");
 
-    let cli_scale_override = cli.scale.filter(|s| s.is_finite() && (0.5..=3.0).contains(s));
+    let cli_scale_override = cli
+        .scale
+        .filter(|s| s.is_finite() && (0.5..=3.0).contains(s));
     if let Some(scale) = cli_scale_override {
         config.ui_scale = Some(scale);
     }
@@ -164,7 +166,10 @@ fn main() {
     // IMPORTANT: Do NOT set WAYLAND_DISPLAY before backend initialization!
     let listening_socket =
         ListeningSocketSource::new_auto().expect("failed to create Wayland listening socket");
-    let socket_name = listening_socket.socket_name().to_string_lossy().into_owned();
+    let socket_name = listening_socket
+        .socket_name()
+        .to_string_lossy()
+        .into_owned();
 
     let loop_handle = event_loop.handle();
     let loop_signal = event_loop.get_signal();

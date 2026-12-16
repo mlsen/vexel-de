@@ -53,10 +53,7 @@ impl ClipEntry {
     pub fn preview_lines(&self) -> (String, String) {
         match &self.content {
             ClipContent::Text { text } => {
-                let mut lines = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty());
+                let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
                 let empty_lbl = vexel_i18n::t("ux.clip_empty_entry");
                 let l1 = lines.next().unwrap_or(&empty_lbl).to_string();
                 let l2 = lines.next().unwrap_or("").to_string();
@@ -80,7 +77,10 @@ impl ClipEntry {
                 let kb = (*bytes_len + 512) / 1024;
                 let img_lbl = vexel_i18n::t("ux.clip_image_png");
                 let hint_lbl = vexel_i18n::t("ux.clip_image_hint");
-                (format!("{img_lbl}: {name}"), format!("{kb} KiB · {hint_lbl}"))
+                (
+                    format!("{img_lbl}: {name}"),
+                    format!("{kb} KiB · {hint_lbl}"),
+                )
             }
         }
     }
@@ -259,8 +259,7 @@ impl ClipStore {
         // 500 x 512 KiB of text, so pretty-printing only cost time and disk.
         if let Ok(json) = serde_json::to_string(self) {
             let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
-            if write_private_file(&tmp, json.as_bytes()).is_ok()
-                && fs::rename(&tmp, &path).is_err()
+            if write_private_file(&tmp, json.as_bytes()).is_ok() && fs::rename(&tmp, &path).is_err()
             {
                 let _ = fs::remove_file(&tmp);
             }
@@ -284,8 +283,12 @@ impl ClipStore {
     }
 
     pub fn sort_entries(&mut self) {
-        self.entries
-            .sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.created_unix.cmp(&a.created_unix)).then_with(|| b.id.cmp(&a.id)));
+        self.entries.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.created_unix.cmp(&a.created_unix))
+                .then_with(|| b.id.cmp(&a.id))
+        });
     }
 
     pub fn push_text(&mut self, text: String) -> bool {
@@ -426,7 +429,8 @@ pub fn restore_to_clipboard(entry: &ClipEntry) -> bool {
                 let mut resp_line = String::new();
                 let mut reader = BufReader::new(stream);
                 if reader.read_line(&mut resp_line).is_ok() {
-                    if let Ok(resp) = serde_json::from_str::<vexel_protocol::IpcResponse>(&resp_line)
+                    if let Ok(resp) =
+                        serde_json::from_str::<vexel_protocol::IpcResponse>(&resp_line)
                     {
                         if resp.error.is_none() {
                             return true;

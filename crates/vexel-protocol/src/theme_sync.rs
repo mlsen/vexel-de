@@ -485,10 +485,7 @@ fn ensure_write(path: &Path, content: &str, written: &mut Vec<PathBuf>) -> Resul
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("vexel");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("vexel");
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     fs::write(&tmp, content).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("failed to rename {}: {e}", path.display()))?;
@@ -496,7 +493,11 @@ fn ensure_write(path: &Path, content: &str, written: &mut Vec<PathBuf>) -> Resul
     Ok(())
 }
 
-fn ensure_gtk_css_import(gtk_dir: &Path, vexel_css: &str, written: &mut Vec<PathBuf>) -> Result<(), String> {
+fn ensure_gtk_css_import(
+    gtk_dir: &Path,
+    vexel_css: &str,
+    written: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let vexel_css_path = gtk_dir.join("vexel.css");
     ensure_write(&vexel_css_path, vexel_css, written)?;
 
@@ -614,7 +615,10 @@ pub fn select_installed_cursor_theme(preferred: &str) -> Option<String> {
         }
     }
     for cand in candidates {
-        if roots.iter().any(|root| root.join(cand).join("cursors").is_dir()) {
+        if roots
+            .iter()
+            .any(|root| root.join(cand).join("cursors").is_dir())
+        {
             return Some(cand.to_string());
         }
     }
@@ -931,9 +935,11 @@ mod tests {
 
     #[test]
     fn merges_gtk_settings_preserving_existing_keys() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-frappe.toml");
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-frappe.toml");
         let theme = Theme::from_file(&path).expect("load catppuccin-frappe");
-        let existing = "[Settings]\ngtk-icon-theme-name=Papirus\ngtk-application-prefer-dark-theme=0\n";
+        let existing =
+            "[Settings]\ngtk-icon-theme-name=Papirus\ngtk-application-prefer-dark-theme=0\n";
         let merged = merge_gtk_settings_ini(existing, &theme);
         assert!(merged.contains("gtk-icon-theme-name=Papirus"));
         assert!(merged.contains("gtk-application-prefer-dark-theme=1"));
@@ -943,7 +949,8 @@ mod tests {
 
     #[test]
     fn generates_gtk_css_and_qt_scheme() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-latte.toml");
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-latte.toml");
         let theme = Theme::from_file(&path).expect("load catppuccin-latte");
         let css = render_gtk_css(&theme);
         assert!(css.contains("@define-color accent_color"));
@@ -961,7 +968,8 @@ mod tests {
 
     #[test]
     fn color_scheme_override_controls_gtk_dark_and_css_surfaces() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-latte.toml");
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-latte.toml");
         let light_theme = Theme::from_file(&path).expect("load catppuccin-latte");
 
         let effective = ColorSchemePreference::Dark.resolve(light_theme.meta.appearance);
@@ -980,7 +988,8 @@ mod tests {
 
     #[test]
     fn syncs_colloid_icon_theme_in_gtk_and_qtct() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-mocha.toml");
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes/catppuccin-mocha.toml");
         let theme = Theme::from_file(&path).expect("load catppuccin-mocha");
         assert_eq!(
             theme.effective_icon_theme(Appearance::Dark),
@@ -1000,7 +1009,8 @@ mod tests {
             "Bibata-Modern-Classic"
         );
 
-        let existing_gtk = "[Settings]\ngtk-icon-theme-name=Papirus-Dark\ngtk-cursor-theme-name=Adwaita\n";
+        let existing_gtk =
+            "[Settings]\ngtk-icon-theme-name=Papirus-Dark\ngtk-cursor-theme-name=Adwaita\n";
         let merged_gtk = merge_gtk_settings_ini_full(
             existing_gtk,
             &theme,

@@ -60,7 +60,11 @@ fn wait_child_with_timeout(
 ) -> Option<Output> {
     let mut stdout = child.stdout.take()?;
     let mut stderr = child.stderr.take()?;
-    let mut stdin = if stdin_data.is_some() { child.stdin.take() } else { None };
+    let mut stdin = if stdin_data.is_some() {
+        child.stdin.take()
+    } else {
+        None
+    };
     let mut data = stdin_data.unwrap_or_default();
     let mut written = 0usize;
 
@@ -102,7 +106,11 @@ fn wait_child_with_timeout(
         let mut fds: Vec<libc::pollfd> = Vec::with_capacity(4);
         let mut kinds: Vec<u8> = Vec::with_capacity(4);
         let mut push = |fd: RawFd, events: libc::c_short, kind: u8| {
-            fds.push(libc::pollfd { fd, events, revents: 0 });
+            fds.push(libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            });
             kinds.push(kind);
         };
         if out_open {
@@ -244,8 +252,12 @@ mod runner_tests {
 
     #[test]
     fn captures_stdout_stderr_and_status() {
-        let out = run_cmd_timeout("sh", &["-c", "echo out; echo err >&2; exit 3"], Duration::from_secs(5))
-            .expect("sh runs");
+        let out = run_cmd_timeout(
+            "sh",
+            &["-c", "echo out; echo err >&2; exit 3"],
+            Duration::from_secs(5),
+        )
+        .expect("sh runs");
         assert_eq!(out.stdout, b"out\n");
         assert_eq!(out.stderr, b"err\n");
         assert_eq!(out.status.code(), Some(3));
@@ -254,7 +266,8 @@ mod runner_tests {
     #[test]
     fn feeds_stdin_and_drains_large_output() {
         let input = "x".repeat(300 * 1024);
-        let out = run_cmd_with_stdin_timeout("cat", &[], &input, Duration::from_secs(10)).expect("cat runs");
+        let out = run_cmd_with_stdin_timeout("cat", &[], &input, Duration::from_secs(10))
+            .expect("cat runs");
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), input.len());
     }
@@ -270,8 +283,12 @@ mod runner_tests {
     fn deadline_holds_when_grandchild_keeps_pipe_open() {
         let start = Instant::now();
         // The shell exits immediately but its background child inherits stdout.
-        let res = run_cmd_timeout("sh", &["-c", "sleep 3 & echo hi"], Duration::from_millis(300))
-            .expect("the shell itself exited");
+        let res = run_cmd_timeout(
+            "sh",
+            &["-c", "sleep 3 & echo hi"],
+            Duration::from_millis(300),
+        )
+        .expect("the shell itself exited");
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(res.stdout, b"hi\n");
         assert!(res.status.success());

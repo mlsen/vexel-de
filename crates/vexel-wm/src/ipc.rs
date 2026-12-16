@@ -6,9 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
-use smithay::reexports::calloop::{
-    generic::Generic, Interest, LoopHandle, Mode, PostAction,
-};
+use smithay::reexports::calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction};
 use tracing::{error, info, warn};
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcRequest, IpcResponse};

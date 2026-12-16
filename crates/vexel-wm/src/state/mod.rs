@@ -17,7 +17,9 @@ use smithay::{
     backend::{
         allocator::Format as DrmFormat,
         renderer::{
-            element::{memory::MemoryRenderBuffer, solid::SolidColorBuffer, texture::TextureBuffer},
+            element::{
+                memory::MemoryRenderBuffer, solid::SolidColorBuffer, texture::TextureBuffer,
+            },
             gles::GlesTexture,
         },
     },
@@ -52,14 +54,13 @@ use smithay::{
         idle_inhibit::IdleInhibitManagerState,
         idle_notify::IdleNotifierState,
         input_method::InputMethodManagerState,
-        security_context::SecurityContextState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
         presentation::PresentationState,
         relative_pointer::RelativePointerManagerState,
+        security_context::SecurityContextState,
         selection::{
-            data_device::DataDeviceState,
-            primary_selection::PrimarySelectionState,
+            data_device::DataDeviceState, primary_selection::PrimarySelectionState,
             wlr_data_control::DataControlState,
         },
         session_lock::{LockSurface, SessionLockManagerState},
@@ -464,7 +465,11 @@ impl VexelState {
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
-        let data_control_state = DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), client_is_trusted);
+        let data_control_state = DataControlState::new::<Self, _>(
+            &dh,
+            Some(&primary_selection_state),
+            client_is_trusted,
+        );
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
         let presentation_state = PresentationState::new::<Self>(&dh, libc::CLOCK_MONOTONIC as u32);
@@ -723,7 +728,9 @@ impl VexelState {
         // outputs no longer make it look dirty through the global fallback.
         if self.output_damage_gen.len() < self.outputs.len() {
             for out in &self.outputs {
-                self.output_damage_gen.entry(out.name()).or_insert(self.damage_generation);
+                self.output_damage_gen
+                    .entry(out.name())
+                    .or_insert(self.damage_generation);
             }
         }
     }
@@ -1106,7 +1113,8 @@ impl VexelState {
         if self.profile_snapshot_timer.is_some() || self.learned_profiles_path.is_none() {
             return;
         }
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_secs(2));
+        let timer =
+            smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_secs(2));
         match self.loop_handle.insert_source(timer, |_, _, state| {
             state.profile_snapshot_timer = None;
             state.snapshot_current_output_profile();
@@ -1384,14 +1392,10 @@ impl VexelState {
                 for layer in map.layers_on(layer_kind).rev() {
                     if let Some(geo) = map.layer_geometry(layer) {
                         if geo.to_f64().contains(local_pos) {
-                            if let Some((surface, loc)) = layer.surface_under(
-                                local_pos - geo.loc.to_f64(),
-                                WindowSurfaceType::ALL,
-                            ) {
-                                return Some((
-                                    surface,
-                                    (loc + geo.loc + out_geo.loc).to_f64(),
-                                ));
+                            if let Some((surface, loc)) = layer
+                                .surface_under(local_pos - geo.loc.to_f64(), WindowSurfaceType::ALL)
+                            {
+                                return Some((surface, (loc + geo.loc + out_geo.loc).to_f64()));
                             }
                         }
                     }
@@ -1404,15 +1408,12 @@ impl VexelState {
     pub fn layer_wants_keyboard(&self, surface: &WlSurface) -> bool {
         for output in &self.outputs {
             let map = layer_map_for_output(output);
-            let found = map
-                .layers()
-                .find(|l| l.wl_surface() == surface)
-                .map(|l| {
-                    !matches!(
-                        l.cached_state().keyboard_interactivity,
-                        smithay::wayland::shell::wlr_layer::KeyboardInteractivity::None
-                    )
-                });
+            let found = map.layers().find(|l| l.wl_surface() == surface).map(|l| {
+                !matches!(
+                    l.cached_state().keyboard_interactivity,
+                    smithay::wayland::shell::wlr_layer::KeyboardInteractivity::None
+                )
+            });
             if let Some(res) = found {
                 return res;
             }
@@ -1522,7 +1523,11 @@ impl VexelState {
             root = parent;
         }
         for win in self.space.elements() {
-            if win.toplevel().map(|t| t.wl_surface() == &root).unwrap_or(false) {
+            if win
+                .toplevel()
+                .map(|t| t.wl_surface() == &root)
+                .unwrap_or(false)
+            {
                 let loc = self.space.element_location(win)?;
                 return Some(loc - win.geometry().loc);
             }
@@ -1543,7 +1548,9 @@ impl VexelState {
     /// Unconstrains an XDG popup against its parent's output geometry so context menus
     /// and dropdowns near screen edges stay visible instead of clipping off-screen.
     pub fn unconstrain_popup(&self, popup: &smithay::wayland::shell::xdg::PopupSurface) {
-        let Some(root) = smithay::desktop::find_popup_root_surface(&PopupKind::Xdg(popup.clone())).ok() else {
+        let Some(root) =
+            smithay::desktop::find_popup_root_surface(&PopupKind::Xdg(popup.clone())).ok()
+        else {
             return;
         };
         let Some(root_loc) = self.surface_origin(&root) else {
@@ -1628,7 +1635,9 @@ impl VexelState {
         };
         let all_windows: Vec<Window> = self.space.elements().cloned().collect();
         for win in all_windows {
-            let target_out = self.output_for_window(&win).unwrap_or_else(|| primary.clone());
+            let target_out = self
+                .output_for_window(&win)
+                .unwrap_or_else(|| primary.clone());
             if let Some(zone) = self.window_snap(&win) {
                 self.snap_window_on_output(&win, Some(&target_out), zone);
                 continue;
@@ -1647,10 +1656,7 @@ impl VexelState {
             let max_x = (area.loc.x + area.size.w - w.min(area.size.w)).max(area.loc.x);
             let min_y = area.loc.y + tb_h;
             let max_y = (area.loc.y + area.size.h - 48).max(min_y);
-            let new_loc = Point::from((
-                loc.x.clamp(area.loc.x, max_x),
-                loc.y.clamp(min_y, max_y),
-            ));
+            let new_loc = Point::from((loc.x.clamp(area.loc.x, max_x), loc.y.clamp(min_y, max_y)));
             if new_loc != loc {
                 self.space.map_element(win.clone(), new_loc, true);
             }
@@ -1659,7 +1665,10 @@ impl VexelState {
         self.notify_shell("windows_changed");
     }
 
-    pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+    pub fn surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
         if let Some(ref lock) = self.session_lock {
             if let Some(out) = self.output_at(pos) {
                 if let Some(lock_surf) = lock.surfaces.get(&out.name()) {
@@ -1700,8 +1709,11 @@ impl VexelState {
                 if self.window_has_ssd(window) {
                     let geo = window.geometry();
                     if geo.size.w > 0 && geo.size.h > 0 {
-                        let layout =
-                            crate::decorations::compute_titlebar_layout(location, geo.size, &self.theme);
+                        let layout = crate::decorations::compute_titlebar_layout(
+                            location,
+                            geo.size,
+                            &self.theme,
+                        );
                         if layout.outer.contains(pt) {
                             return None;
                         }
@@ -1764,7 +1776,11 @@ impl VexelState {
         if target == self.active_desktop {
             return;
         }
-        let dir = if target > self.active_desktop { 1i8 } else { -1i8 };
+        let dir = if target > self.active_desktop {
+            1i8
+        } else {
+            -1i8
+        };
         self.active_desktop = target;
         if self.theme.effects.animation_ms > 0 {
             self.desktop_slide_anim = Some((Instant::now(), dir));
@@ -1803,7 +1819,10 @@ impl VexelState {
             self.refresh_toplevel_activation();
             self.notify_shell("windows_changed");
         }
-        self.notify_shell(&format!("osd desktop {}/{}", self.active_desktop, self.desktop_count));
+        self.notify_shell(&format!(
+            "osd desktop {}/{}",
+            self.active_desktop, self.desktop_count
+        ));
         self.mark_dirty();
     }
 
@@ -1884,9 +1903,12 @@ impl VexelState {
             let size = window.geometry().size;
             let nx = (new_area.loc.x + rel_x)
                 .min((new_area.loc.x + new_area.size.w - size.w.max(160)).max(new_area.loc.x));
-            let ny = (new_area.loc.y + rel_y)
-                .clamp(new_area.loc.y + tb_h, (new_area.loc.y + new_area.size.h - 48).max(new_area.loc.y + tb_h));
-            self.space.map_element(window.clone(), Point::from((nx, ny)), true);
+            let ny = (new_area.loc.y + rel_y).clamp(
+                new_area.loc.y + tb_h,
+                (new_area.loc.y + new_area.size.h - 48).max(new_area.loc.y + tb_h),
+            );
+            self.space
+                .map_element(window.clone(), Point::from((nx, ny)), true);
         }
         self.notify_shell("windows_changed");
         self.mark_dirty();
@@ -1982,7 +2004,12 @@ impl VexelState {
         }
     }
 
-    pub fn set_window_fullscreen(&mut self, window: &Window, output: Option<&Output>, fullscreen: bool) {
+    pub fn set_window_fullscreen(
+        &mut self,
+        window: &Window,
+        output: Option<&Output>,
+        fullscreen: bool,
+    ) {
         let Some(toplevel) = window.toplevel() else {
             return;
         };
@@ -2085,10 +2112,7 @@ impl VexelState {
 
     /// Returns `(divider_x, area_y, area_h, left_window, right_window)` if `output` currently
     /// has a visible, unoccluded Left+Right (or quadrant) snap pair on the active desktop.
-    pub fn snap_group_on_output(
-        &self,
-        output: &Output,
-    ) -> Option<(i32, i32, i32, Window, Window)> {
+    pub fn snap_group_on_output(&self, output: &Output) -> Option<(i32, i32, i32, Window, Window)> {
         let out_name = output.name();
         let area = self.usable_work_area_for(Some(output));
         let ratio = self.snap_split_ratio_for(Some(output));
@@ -2121,7 +2145,12 @@ impl VexelState {
                         if let Some(loc) = self.space.element_location(w) {
                             let geo = w.geometry();
                             let outer = if self.window_has_ssd(w) {
-                                crate::decorations::compute_titlebar_layout(loc, geo.size, &self.theme).outer
+                                crate::decorations::compute_titlebar_layout(
+                                    loc,
+                                    geo.size,
+                                    &self.theme,
+                                )
+                                .outer
                             } else {
                                 Rectangle::new(loc, geo.size)
                             };
@@ -2142,7 +2171,8 @@ impl VexelState {
 
     pub fn set_snap_split_ratio(&mut self, output_name: &str, ratio: f32) {
         let clamped = ratio.clamp(0.25, 0.75);
-        self.snap_split_ratio.insert(output_name.to_string(), clamped);
+        self.snap_split_ratio
+            .insert(output_name.to_string(), clamped);
         let Some(output) = self.output_by_name(output_name) else {
             return;
         };
@@ -2276,11 +2306,7 @@ impl VexelState {
 
         // Sort strictly by MRU order (most recently focused first, then remaining by id)
         let mru = &self.window_mru;
-        infos.sort_by_key(|w| {
-            mru.iter()
-                .position(|&id| id == w.id)
-                .unwrap_or(usize::MAX)
-        });
+        infos.sort_by_key(|w| mru.iter().position(|&id| id == w.id).unwrap_or(usize::MAX));
 
         let entries: Vec<AltTabEntry> = infos
             .into_iter()
@@ -2415,16 +2441,16 @@ impl VexelState {
         let w = area.size.w.max(320);
         let h = area.size.h.max(240);
         let ratio = self.snap_split_ratio_for(output);
-        let left_w = ((w as f32) * ratio).round().clamp(160.0, (w - 160).max(160) as f32) as i32;
+        let left_w = ((w as f32) * ratio)
+            .round()
+            .clamp(160.0, (w - 160).max(160) as f32) as i32;
         let right_w = (w - left_w).max(160);
         match zone {
             SnapZone::Left => Rectangle::new((x, y).into(), (left_w, h).into()),
             SnapZone::Right => Rectangle::new((x + left_w, y).into(), (right_w, h).into()),
             SnapZone::Maximize => Rectangle::new((x, y).into(), (w, h).into()),
             SnapZone::TopLeft => Rectangle::new((x, y).into(), (left_w, h / 2).into()),
-            SnapZone::TopRight => {
-                Rectangle::new((x + left_w, y).into(), (right_w, h / 2).into())
-            }
+            SnapZone::TopRight => Rectangle::new((x + left_w, y).into(), (right_w, h / 2).into()),
             SnapZone::BottomLeft => {
                 Rectangle::new((x, y + h / 2).into(), (left_w, h - h / 2).into())
             }
@@ -2610,9 +2636,12 @@ impl VexelState {
             };
             let grab_off_x = (restore_size.w as f64 * ratio_x)
                 .round()
-                .clamp(24.0, (restore_size.w - 24).max(24) as f64) as i32;
-            let new_x = (pointer_loc.x.round() as i32 - grab_off_x)
-                .clamp(area.loc.x - restore_size.w + 80, area.loc.x + area.size.w - 80);
+                .clamp(24.0, (restore_size.w - 24).max(24) as f64)
+                as i32;
+            let new_x = (pointer_loc.x.round() as i32 - grab_off_x).clamp(
+                area.loc.x - restore_size.w + 80,
+                area.loc.x + area.size.w - 80,
+            );
 
             let new_y = if from_titlebar {
                 (pointer_loc.y.round() as i32 + tb_h / 2).max(area.loc.y + tb_h + 2)
@@ -2718,7 +2747,10 @@ impl VexelState {
                 .get::<XdgToplevelSurfaceData>()
                 .map(|m| m.lock().unwrap());
             let title = d.as_ref().and_then(|s| s.title.clone()).unwrap_or_default();
-            let app_id = d.as_ref().and_then(|s| s.app_id.clone()).unwrap_or_default();
+            let app_id = d
+                .as_ref()
+                .and_then(|s| s.app_id.clone())
+                .unwrap_or_default();
             (title, app_id)
         });
         let foreign_handle = self
@@ -2800,7 +2832,9 @@ impl VexelState {
             return;
         }
 
-        let target_out = self.output_for_window(window).or_else(|| self.active_output());
+        let target_out = self
+            .output_for_window(window)
+            .or_else(|| self.active_output());
         let area = self.usable_work_area_for(target_out.as_ref());
 
         for rule in matching {
@@ -2825,8 +2859,14 @@ impl VexelState {
             }
             if rule.width.is_some() || rule.height.is_some() {
                 let geo = window.geometry().size;
-                let w = rule.width.unwrap_or(geo.w.max(640)).clamp(160, area.size.w.max(320));
-                let h = rule.height.unwrap_or(geo.h.max(420)).clamp(120, area.size.h.max(240));
+                let w = rule
+                    .width
+                    .unwrap_or(geo.w.max(640))
+                    .clamp(160, area.size.w.max(320));
+                let h = rule
+                    .height
+                    .unwrap_or(geo.h.max(420))
+                    .clamp(120, area.size.h.max(240));
                 if let Some(toplevel) = window.toplevel() {
                     toplevel.with_pending_state(|s| {
                         s.size = Some(Size::from((w, h)));
@@ -2850,7 +2890,8 @@ impl VexelState {
                     };
                     let cx = area.loc.x + ((area.size.w - w) / 2).max(0);
                     let cy = area.loc.y + tb_h + ((area.size.h - h - tb_h) / 2).max(0);
-                    self.space.map_element(window.clone(), Point::from((cx, cy)), true);
+                    self.space
+                        .map_element(window.clone(), Point::from((cx, cy)), true);
                 }
             }
             if let Some(zone) = rule.snap {
@@ -2868,7 +2909,11 @@ impl VexelState {
         let Some(window) = self
             .space
             .elements()
-            .find(|w| w.toplevel().map(|t| t.wl_surface() == surface).unwrap_or(false))
+            .find(|w| {
+                w.toplevel()
+                    .map(|t| t.wl_surface() == surface)
+                    .unwrap_or(false)
+            })
             .cloned()
         else {
             return;
@@ -2903,7 +2948,11 @@ impl VexelState {
         let window = self
             .space
             .elements()
-            .find(|w| w.toplevel().map(|t| t.wl_surface() == surface).unwrap_or(false))
+            .find(|w| {
+                w.toplevel()
+                    .map(|t| t.wl_surface() == surface)
+                    .unwrap_or(false)
+            })
             .cloned();
         if let Some(window) = window {
             let initial_configure_sent = with_states(surface, |states| {
@@ -2949,7 +2998,9 @@ impl VexelState {
                         meta.initial_clamped = true;
                         meta.pending_center = false;
                     }
-                    let out = self.output_for_window(&window).or_else(|| self.active_output());
+                    let out = self
+                        .output_for_window(&window)
+                        .or_else(|| self.active_output());
                     let area = self.usable_work_area_for(out.as_ref());
                     let tb_h = if self.window_has_ssd(&window) {
                         self.theme.geometry.titlebar_height.max(26) as i32
@@ -2968,7 +3019,11 @@ impl VexelState {
                         if let Some(parent_win) = self
                             .space
                             .elements()
-                            .find(|w| w.toplevel().map(|t| t.wl_surface() == &pwl).unwrap_or(false))
+                            .find(|w| {
+                                w.toplevel()
+                                    .map(|t| t.wl_surface() == &pwl)
+                                    .unwrap_or(false)
+                            })
                             .cloned()
                         {
                             if let Some(ploc) = self.space.element_location(&parent_win) {
@@ -3019,7 +3074,11 @@ impl Drop for VexelState {
                 libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }
         }
-        for slot in [&mut self.shell_child, &mut self.xwayland_child, &mut self.polkit_child] {
+        for slot in [
+            &mut self.shell_child,
+            &mut self.xwayland_child,
+            &mut self.polkit_child,
+        ] {
             if let Some(mut child) = slot.take() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -3102,7 +3161,11 @@ mod tests {
     use smithay::reexports::calloop::EventLoop;
     use smithay::utils::{Scale, Transform};
 
-    fn make_test_state() -> (EventLoop<'static, VexelState>, Display<VexelState>, VexelState) {
+    fn make_test_state() -> (
+        EventLoop<'static, VexelState>,
+        Display<VexelState>,
+        VexelState,
+    ) {
         let event_loop: EventLoop<'static, VexelState> = EventLoop::try_new().unwrap();
         let mut display: Display<VexelState> = Display::new().unwrap();
         let themes_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../themes");
@@ -3156,17 +3219,35 @@ mod tests {
         let col = [0.3f32, 0.55, 0.96, 1.0];
 
         chrome.borders[0].update(size, col);
-        let e1 = SolidColorRenderElement::from_buffer(&chrome.borders[0], (10, 20), scale, col[3], Kind::Unspecified);
+        let e1 = SolidColorRenderElement::from_buffer(
+            &chrome.borders[0],
+            (10, 20),
+            scale,
+            col[3],
+            Kind::Unspecified,
+        );
 
         // Unchanged second frame MUST keep exact same Id and CommitCounter (zero damage!)
         chrome.borders[0].update(size, col);
-        let e2 = SolidColorRenderElement::from_buffer(&chrome.borders[0], (10, 20), scale, col[3], Kind::Unspecified);
+        let e2 = SolidColorRenderElement::from_buffer(
+            &chrome.borders[0],
+            (10, 20),
+            scale,
+            col[3],
+            Kind::Unspecified,
+        );
         assert_eq!(e1.id(), e2.id());
         assert_eq!(e1.current_commit(), e2.current_commit());
 
         // Changing size MUST keep the same Id but increment CommitCounter
         chrome.borders[0].update((900, 2), col);
-        let e3 = SolidColorRenderElement::from_buffer(&chrome.borders[0], (10, 20), scale, col[3], Kind::Unspecified);
+        let e3 = SolidColorRenderElement::from_buffer(
+            &chrome.borders[0],
+            (10, 20),
+            scale,
+            col[3],
+            Kind::Unspecified,
+        );
         assert_eq!(e1.id(), e3.id());
         assert_ne!(e1.current_commit(), e3.current_commit());
     }
@@ -3178,7 +3259,8 @@ mod tests {
 
         // Virtual desktop IPC & wraparound
         assert_eq!(state.desktop_state_info().active, 1);
-        let resp = state.handle_ipc_request(IpcRequest::new(1, IpcMethod::SwitchDesktop { desktop: 3 }));
+        let resp =
+            state.handle_ipc_request(IpcRequest::new(1, IpcMethod::SwitchDesktop { desktop: 3 }));
         assert!(resp.error.is_none());
         assert_eq!(state.active_desktop, 3);
         state.switch_desktop_delta(2); // 3 -> 1 on 4 desktops
@@ -3191,7 +3273,10 @@ mod tests {
         let right_default = state.snap_zone_outer_rect_for(Some(&out), SnapZone::Right);
         assert_eq!(left_default.size.w, 1280);
         assert_eq!(right_default.size.w, 1280);
-        assert_eq!(left_default.loc.x + left_default.size.w, right_default.loc.x);
+        assert_eq!(
+            left_default.loc.x + left_default.size.w,
+            right_default.loc.x
+        );
 
         state.set_snap_split_ratio("TEST-1", 0.35);
         let left_35 = state.snap_zone_outer_rect_for(Some(&out), SnapZone::Left);
@@ -3206,7 +3291,8 @@ mod tests {
         // IPC Ping & invalid scale rejection
         let ping = state.handle_ipc_request(IpcRequest::new(2, IpcMethod::Ping));
         assert!(ping.error.is_none());
-        let bad_scale = state.handle_ipc_request(IpcRequest::new(3, IpcMethod::SetScale { scale: 9.0 }));
+        let bad_scale =
+            state.handle_ipc_request(IpcRequest::new(3, IpcMethod::SetScale { scale: 9.0 }));
         assert!(bad_scale.error.is_some());
     }
 
@@ -3369,10 +3455,8 @@ mod tests {
         ));
         assert!(spawn_resp.error.is_some());
 
-        let restart_resp = state.handle_ipc_request(IpcRequest::new(
-            2,
-            IpcMethod::RestartShell { bin: None },
-        ));
+        let restart_resp =
+            state.handle_ipc_request(IpcRequest::new(2, IpcMethod::RestartShell { bin: None }));
         assert!(restart_resp.error.is_some());
 
         let kb_resp = state.handle_ipc_request(IpcRequest::new(3, IpcMethod::GetKeyboardLayout));
@@ -3385,7 +3469,10 @@ mod tests {
                 break;
             }
         }
-        assert!(state.should_exit, "compositor should exit promptly once greeter command terminates");
+        assert!(
+            state.should_exit,
+            "compositor should exit promptly once greeter command terminates"
+        );
         let _ = &mut display;
     }
 
@@ -3395,7 +3482,10 @@ mod tests {
         let gen_before = state.damage_generation;
         let resp = state.handle_ipc_request(IpcRequest::new(42, IpcMethod::DebugDump));
         assert!(resp.error.is_none());
-        assert_eq!(state.damage_generation, gen_before, "DebugDump should not mark damage dirty");
+        assert_eq!(
+            state.damage_generation, gen_before,
+            "DebugDump should not mark damage dirty"
+        );
         let snap: DebugSnapshot = serde_json::from_value(resp.result.unwrap()).unwrap();
         assert_eq!(snap.compositor, "vexel-wm");
         assert!(!snap.outputs.is_empty());
@@ -3424,7 +3514,10 @@ mod tests {
     #[test]
     fn explicit_output_config_wins_over_learned_profile() {
         let (_event_loop, _display, mut state) = make_test_state();
-        assert!(state.learned_profiles_path.is_none(), "tests must never write the state file");
+        assert!(
+            state.learned_profiles_path.is_none(),
+            "tests must never write the state file"
+        );
         let name = state.outputs[0].name();
         let (full_key, _) = state.active_output_profile_keys();
 
@@ -3433,7 +3526,10 @@ mod tests {
 
         state.explicit_outputs.insert(
             name.clone(),
-            vexel_protocol::OutputConfig { scale: Some(1.25), ..Default::default() },
+            vexel_protocol::OutputConfig {
+                scale: Some(1.25),
+                ..Default::default()
+            },
         );
         state.explicit_output_scales.insert(name.clone(), 1.25);
         let mut learned = HashMap::new();
@@ -3448,12 +3544,19 @@ mod tests {
                 ..Default::default()
             },
         );
-        state.learned_profiles.profiles.insert(full_key.clone(), learned);
+        state
+            .learned_profiles
+            .profiles
+            .insert(full_key.clone(), learned);
 
         assert_eq!(state.merge_output_profile_into_config(), Some(full_key));
         let eff = state.config.outputs.get(&name).unwrap();
         assert_eq!(eff.scale, Some(1.25), "explicit scale wins");
-        assert_eq!((eff.x, eff.y), (Some(100), Some(50)), "learned position fills the gap");
+        assert_eq!(
+            (eff.x, eff.y),
+            (Some(100), Some(50)),
+            "learned position fills the gap"
+        );
         assert_eq!(eff.mode.as_deref(), Some("1920x1080@60"));
         assert!(eff.primary);
         assert_eq!(state.config.output_scales.get(&name), Some(&1.25));

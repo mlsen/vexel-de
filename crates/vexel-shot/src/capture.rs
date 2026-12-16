@@ -71,7 +71,9 @@ pub fn decode_vxsh(bytes: &[u8]) -> Result<CapturedFrame, String> {
     }
     let width = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     let height = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
     if bytes.len() < 12 + expected || width == 0 || height == 0 {
         return Err(vexel_i18n::t("shot.err_incomplete_buffer"));
     }
@@ -333,14 +335,26 @@ pub fn render_annotations(
     let stroke = (3.0 * sx.min(sy)).max(2.0);
     for ann in annotations {
         match ann {
-            Annotation::Rect { x0, y0, x1, y1, color } => {
+            Annotation::Rect {
+                x0,
+                y0,
+                x1,
+                y1,
+                color,
+            } => {
                 let rx = (x0.min(*x1) - ox) * sx;
                 let ry = (y0.min(*y1) - oy) * sy;
                 let rw = ((x1 - x0).abs() * sx).max(2.0);
                 let rh = ((y1 - y0).abs() * sy).max(2.0);
                 canvas.stroke_rounded_rect(rx, ry, rw, rh, 2.0, stroke, *color);
             }
-            Annotation::Highlight { x0, y0, x1, y1, color } => {
+            Annotation::Highlight {
+                x0,
+                y0,
+                x1,
+                y1,
+                color,
+            } => {
                 let rx = (x0.min(*x1) - ox) * sx;
                 let ry = (y0.min(*y1) - oy) * sy;
                 let rw = ((x1 - x0).abs() * sx).max(2.0);
@@ -353,7 +367,13 @@ pub fn render_annotations(
                     color.with_alpha(95),
                 );
             }
-            Annotation::Arrow { x0, y0, x1, y1, color } => {
+            Annotation::Arrow {
+                x0,
+                y0,
+                x1,
+                y1,
+                color,
+            } => {
                 let ax0 = (*x0 - ox) * sx;
                 let ay0 = (*y0 - oy) * sy;
                 let ax1 = (*x1 - ox) * sx;
@@ -479,7 +499,15 @@ pub fn apply_pixelate_rect(
     }
 }
 
-fn draw_thick_line(canvas: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: Color) {
+fn draw_thick_line(
+    canvas: &mut Canvas,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: f32,
+    color: Color,
+) {
     let dx = x1 - x0;
     let dy = y1 - y0;
     let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
@@ -507,7 +535,8 @@ pub fn encode_cropped_png(
     let w = crop_w.clamp(1, frame.width - x);
     let h = crop_h.clamp(1, frame.height - y);
 
-    let mut canvas = Canvas::new(w, h).ok_or_else(|| "Konnte Export-Canvas nicht anlegen".to_string())?;
+    let mut canvas =
+        Canvas::new(w, h).ok_or_else(|| "Konnte Export-Canvas nicht anlegen".to_string())?;
     let mut cropped = vec![0u8; (w * h * 4) as usize];
     for row in 0..h {
         let src_off = (((y + row) * frame.width + x) * 4) as usize;
@@ -522,7 +551,12 @@ pub fn encode_cropped_png(
     // Un-premultiply RGBA for clean PNG output
     let premul = canvas.as_rgba_bytes();
     let mut straight = vec![0u8; premul.len()];
-    for (s, d) in premul.as_chunks::<4>().0.iter().zip(straight.as_chunks_mut::<4>().0.iter_mut()) {
+    for (s, d) in premul
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(straight.as_chunks_mut::<4>().0.iter_mut())
+    {
         let a = s[3];
         if a == 255 || a == 0 {
             *d = *s;
@@ -875,7 +909,10 @@ pub fn start_region_recording(
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGINT);
         }
-        return Err(vexel_i18n::tf("shot.rec_launch_failed", &[("error", &e.to_string())]));
+        return Err(vexel_i18n::tf(
+            "shot.rec_launch_failed",
+            &[("error", &e.to_string())],
+        ));
     }
     Ok(out_path)
 }

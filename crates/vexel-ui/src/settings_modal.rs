@@ -149,8 +149,8 @@ impl SettingsModalState {
         if self.section_count < 2 {
             return false;
         }
-        let next = (self.active_section as isize + delta)
-            .clamp(0, self.section_count as isize - 1) as usize;
+        let next = (self.active_section as isize + delta).clamp(0, self.section_count as isize - 1)
+            as usize;
         self.select_section(next)
     }
 
@@ -234,7 +234,12 @@ impl SettingsModalState {
 
     /// Handles a left-button press in physical buffer pixels.
     /// Returns `(needs_redraw, optional_action)`.
-    pub fn on_pointer_press(&mut self, px: f32, py: f32, scale: f32) -> (bool, Option<SettingsModalHit>) {
+    pub fn on_pointer_press(
+        &mut self,
+        px: f32,
+        py: f32,
+        scale: f32,
+    ) -> (bool, Option<SettingsModalHit>) {
         // When a dropdown is open, handle clicks against the overlay first
         if self.open_dropdown.is_some() {
             if let Some(hit) = self.hit_test_internal(px, py) {
@@ -378,11 +383,14 @@ impl SettingsModalState {
         let bg_deep = Color::from_hex_or(&theme.colors.titlebar, Color::rgba(24, 24, 37, 255));
         let border = Color::from_hex_or(&theme.colors.border, Color::rgba(69, 71, 90, 255));
         let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(203, 166, 247, 255));
-        let accent_text = Color::from_hex_or(&theme.colors.accent_text, Color::rgba(17, 17, 27, 255));
+        let accent_text =
+            Color::from_hex_or(&theme.colors.accent_text, Color::rgba(17, 17, 27, 255));
         let text_primary =
             Color::from_hex_or(&theme.colors.text_primary, Color::rgba(205, 214, 244, 255));
-        let text_secondary =
-            Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(173, 181, 209, 255));
+        let text_secondary = Color::from_hex_or(
+            &theme.colors.text_secondary,
+            Color::rgba(173, 181, 209, 255),
+        );
         let text_muted =
             Color::from_hex_or(&theme.colors.text_muted, Color::rgba(152, 158, 184, 255));
         let err_col = Color::from_hex_or(&theme.colors.err, Color::rgba(243, 139, 168, 255));
@@ -411,7 +419,11 @@ impl SettingsModalState {
 
         let pad = 20.0 * scale;
         let nav_w = if use_sidebar { 164.0 * scale } else { 0.0 };
-        let ideal_card_w = if use_sidebar { 680.0 * scale } else { 540.0 * scale };
+        let ideal_card_w = if use_sidebar {
+            680.0 * scale
+        } else {
+            540.0 * scale
+        };
         let card_w = ideal_card_w.min((win_w - 28.0 * scale).max(300.0 * scale));
         let header_h = 54.0 * scale;
         let footer_h = 50.0 * scale;
@@ -449,7 +461,11 @@ impl SettingsModalState {
         } else {
             0.0
         };
-        let desired_body_h = total_body_h.max(min_sidebar_h).max(if use_sidebar { 300.0 * scale } else { 120.0 * scale });
+        let desired_body_h = total_body_h.max(min_sidebar_h).max(if use_sidebar {
+            300.0 * scale
+        } else {
+            120.0 * scale
+        });
         let card_h = (header_h + desired_body_h + footer_h)
             .min(max_card_h)
             .max(200.0 * scale);
@@ -479,7 +495,13 @@ impl SettingsModalState {
         // Left Sidebar background + navigation items (when 2+ sections)
         if use_sidebar {
             canvas.fill_rect(cx, body_top, nav_w, body_h, bg_deep);
-            canvas.fill_rect(cx + nav_w - 1.0, body_top, 1.0, body_h, border.with_alpha(150));
+            canvas.fill_rect(
+                cx + nav_w - 1.0,
+                body_top,
+                1.0,
+                body_h,
+                border.with_alpha(150),
+            );
 
             let mut ny = body_top + 12.0 * scale;
             let item_h = 31.0 * scale;
@@ -493,7 +515,14 @@ impl SettingsModalState {
                 let rect = UiRect::new(nx, ny, nw, item_h);
 
                 if active {
-                    canvas.fill_rounded_rect(nx, ny, nw, item_h, 5.0 * scale, accent.with_alpha(32));
+                    canvas.fill_rounded_rect(
+                        nx,
+                        ny,
+                        nw,
+                        item_h,
+                        5.0 * scale,
+                        accent.with_alpha(32),
+                    );
                     canvas.fill_rounded_rect(
                         nx,
                         ny + 6.0 * scale,
@@ -503,7 +532,14 @@ impl SettingsModalState {
                         accent,
                     );
                 } else if hovered {
-                    canvas.fill_rounded_rect(nx, ny, nw, item_h, 5.0 * scale, surface.with_alpha(150));
+                    canvas.fill_rounded_rect(
+                        nx,
+                        ny,
+                        nw,
+                        item_h,
+                        5.0 * scale,
+                        surface.with_alpha(150),
+                    );
                 }
 
                 text_engine.draw_text_ellipsized(
@@ -621,17 +657,8 @@ impl SettingsModalState {
         }
 
         // 2. Solid Header Mask (bg_deep + crisp hairline)
-        canvas.fill_rounded_rect_corners(
-            cx,
-            cy,
-            card_w,
-            header_h,
-            radius,
-            radius,
-            0.0,
-            0.0,
-            bg_deep,
-        );
+        canvas
+            .fill_rounded_rect_corners(cx, cy, card_w, header_h, radius, radius, 0.0, 0.0, bg_deep);
         canvas.fill_rect(cx, body_top - 1.0, card_w, 1.0, border);
 
         let close_sz = 26.0 * scale;
@@ -665,7 +692,11 @@ impl SettingsModalState {
                 monospace: false,
                 size: 16.0 * scale,
                 bold: false,
-                color: if close_hov { text_primary } else { text_secondary },
+                color: if close_hov {
+                    text_primary
+                } else {
+                    text_secondary
+                },
                 align: TextAlign::Center,
             },
         );
@@ -784,7 +815,11 @@ impl SettingsModalState {
             done_rect.w,
             done_rect.h,
             btn_r,
-            if done_hov { accent.with_alpha(230) } else { accent },
+            if done_hov {
+                accent.with_alpha(230)
+            } else {
+                accent
+            },
         );
         text_engine.draw_text(
             canvas,
@@ -870,8 +905,7 @@ impl SettingsModalState {
             ModalHit::DismissDropdown,
         ));
         // Re-push trigger hit so clicking it again toggles it closed cleanly
-        self.hits
-            .push((ov.anchor, ModalHit::ToggleDropdown(ov.id)));
+        self.hits.push((ov.anchor, ModalHit::ToggleDropdown(ov.id)));
 
         // Subtle shadow + popover container
         canvas.fill_rounded_rect(
@@ -902,7 +936,14 @@ impl SettingsModalState {
             let is_hov = self.hovered_internal == Some(hit.clone());
 
             if is_sel {
-                canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4.5 * scale, accent.with_alpha(34));
+                canvas.fill_rounded_rect(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    4.5 * scale,
+                    accent.with_alpha(34),
+                );
             } else if is_hov {
                 canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4.5 * scale, surface);
             }
@@ -1194,7 +1235,11 @@ fn draw_setting_row(
             let hit = ModalHit::External(SettingsModalHit::Toggle(*id));
             let is_hov = hovered == Some(&hit);
             let track_col = if *value {
-                if is_hov { accent.with_alpha(230) } else { accent }
+                if is_hov {
+                    accent.with_alpha(230)
+                } else {
+                    accent
+                }
             } else if is_hov {
                 surface
             } else {
@@ -1208,7 +1253,13 @@ fn draw_setting_row(
                 sw_h,
                 5.0 * scale,
                 1.0 * scale,
-                if *value { accent } else if is_hov { text_muted } else { border },
+                if *value {
+                    accent
+                } else if is_hov {
+                    text_muted
+                } else {
+                    border
+                },
             );
             let knob_pad = 3.0 * scale;
             let knob_sz = sw_h - knob_pad * 2.0;
@@ -1340,7 +1391,15 @@ fn draw_setting_row(
                 btn_h - 2.0,
                 border.with_alpha(140),
             );
-            canvas.stroke_rounded_rect(ctrl_x, ctrl_y, ctrl_w, btn_h, 5.0 * scale, 1.0 * scale, border);
+            canvas.stroke_rounded_rect(
+                ctrl_x,
+                ctrl_y,
+                ctrl_w,
+                btn_h,
+                5.0 * scale,
+                1.0 * scale,
+                border,
+            );
 
             text_engine.draw_text(
                 canvas,
@@ -1418,7 +1477,11 @@ fn draw_setting_row(
                         let is_hov = hovered == Some(&hit);
                         let is_danger = val == "del" || val == "delete";
                         let bcol = if is_danger {
-                            if is_hov { err_col } else { err_col.with_alpha(130) }
+                            if is_hov {
+                                err_col
+                            } else {
+                                err_col.with_alpha(130)
+                            }
                         } else if is_hov {
                             text_muted
                         } else {
@@ -1730,10 +1793,9 @@ mod tests {
             .hits
             .iter()
             .any(|(_, h)| *h == ModalHit::External(SettingsModalHit::Step(2, 1))));
-        assert!(modal
-            .hits
-            .iter()
-            .any(|(_, h)| *h == ModalHit::External(SettingsModalHit::Choice(1, "alt-arrows".into()))));
+        assert!(modal.hits.iter().any(
+            |(_, h)| *h == ModalHit::External(SettingsModalHit::Choice(1, "alt-arrows".into()))
+        ));
     }
 
     #[test]
@@ -1753,7 +1815,10 @@ mod tests {
                 id: 21,
                 label: "Actions".into(),
                 desc: None,
-                options: vec![("new".into(), "New".into()), ("del".into(), "Delete".into())],
+                options: vec![
+                    ("new".into(), "New".into()),
+                    ("del".into(), "Delete".into()),
+                ],
                 selected: String::new(),
             },
             SettingRow::Section {

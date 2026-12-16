@@ -313,7 +313,8 @@ impl DiskWorker {
                             }
                             let my_gen = scan_gen_worker.load(Ordering::Acquire);
                             cancel_worker.store(false, Ordering::Release);
-                            let tree = scan_directory_tree(&path, &cancel_worker, &evt_tx, &wake_tx);
+                            let tree =
+                                scan_directory_tree(&path, &cancel_worker, &evt_tx, &wake_tx);
                             if !cancel_worker.load(Ordering::Acquire)
                                 && scan_gen_worker.load(Ordering::Acquire) == my_gen
                             {
@@ -330,7 +331,11 @@ impl DiskWorker {
                                     }
                                     WorkerCmd::ScanCleanup => {
                                         let entries = scan_cleanup_targets();
-                                        send_evt(&evt_tx, &wake_tx, WorkerEvent::CleanupLoaded(entries));
+                                        send_evt(
+                                            &evt_tx,
+                                            &wake_tx,
+                                            WorkerEvent::CleanupLoaded(entries),
+                                        );
                                     }
                                     WorkerCmd::RunCleanup(kind) => {
                                         let res = execute_cleanup(kind);
@@ -344,7 +349,11 @@ impl DiskWorker {
                                             WorkerEvent::CleanupFinished { ok, message },
                                         );
                                         let entries = scan_cleanup_targets();
-                                        send_evt(&evt_tx, &wake_tx, WorkerEvent::CleanupLoaded(entries));
+                                        send_evt(
+                                            &evt_tx,
+                                            &wake_tx,
+                                            WorkerEvent::CleanupLoaded(entries),
+                                        );
                                         send_evt(
                                             &evt_tx,
                                             &wake_tx,
@@ -588,13 +597,18 @@ pub fn list_mounted_volumes() -> Vec<VolumeInfo> {
         let mut parts = line.split_whitespace();
         let Some(dev) = parts.next() else { continue };
         let Some(mp_raw) = parts.next() else { continue };
-        let Some(fs_type) = parts.next() else { continue };
+        let Some(fs_type) = parts.next() else {
+            continue;
+        };
 
         if ignored_fs.contains(&fs_type) || !dev.starts_with('/') {
             continue;
         }
         let mp = PathBuf::from(unescape_mount_path(mp_raw));
-        if mp.starts_with("/nix/store") || mp.starts_with("/run/credentials") || mp.starts_with("/snap") {
+        if mp.starts_with("/nix/store")
+            || mp.starts_with("/run/credentials")
+            || mp.starts_with("/snap")
+        {
             continue;
         }
         if !seen_mounts.insert(mp.clone()) {
@@ -608,7 +622,8 @@ pub fn list_mounted_volumes() -> Vec<VolumeInfo> {
         }
         // Deduplicate Btrfs subvolume bind mounts sharing the exact same backing device & total size
         // while always keeping `/` and `/home` and `/boot`!
-        let keep_special = mp == Path::new("/") || mp == Path::new("/home") || mp == Path::new("/boot");
+        let keep_special =
+            mp == Path::new("/") || mp == Path::new("/home") || mp == Path::new("/boot");
         if !keep_special && !seen_devs.insert((dev.to_string(), total_bytes)) {
             continue;
         } else {
@@ -687,7 +702,11 @@ impl ScanCounters {
 
     fn count_file_bytes(&self, meta: &fs::Metadata) -> u64 {
         let raw_blocks = meta.blocks().saturating_mul(512);
-        let size = if raw_blocks > 0 { raw_blocks } else { meta.len() };
+        let size = if raw_blocks > 0 {
+            raw_blocks
+        } else {
+            meta.len()
+        };
         if meta.nlink() > 1 {
             if let Ok(mut set) = self.seen_inodes.lock() {
                 if !set.insert((meta.dev(), meta.ino())) {
@@ -995,8 +1014,23 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// Returns true if deleting `path` is refused for safety (system root or critical top-level dirs).
 pub fn is_protected_path(path: &Path) -> bool {
     let protected = [
-        "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/nix", "/nix/store",
-        "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var",
+        "/",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib64",
+        "/nix",
+        "/nix/store",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/usr",
+        "/var",
     ];
     let check_one = |candidate: &Path| -> bool {
         if protected.iter().any(|p| candidate == Path::new(p)) {
@@ -1081,10 +1115,7 @@ pub fn move_to_trash(path: &Path) -> Result<(), String> {
     fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&info_dir).map_err(|e| e.to_string())?;
 
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("item");
+    let base_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
     let mut candidate = base_name.to_string();
     let mut suffix = 1u32;
     while fs::symlink_metadata(files_dir.join(&candidate)).is_ok()
@@ -1390,7 +1421,10 @@ fn is_setuid_root_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn run_privileged_command(program: &str, args: &[&str]) -> Result<std::process::ExitStatus, String> {
+fn run_privileged_command(
+    program: &str,
+    args: &[&str],
+) -> Result<std::process::ExitStatus, String> {
     let is_root = unsafe { libc::geteuid() } == 0;
     let mut cmd = if is_root {
         let mut c = Command::new(program);
@@ -1483,10 +1517,7 @@ fn execute_cleanup(kind: CleanupKind) -> Result<String, String> {
         CleanupKind::NixStore => {
             // Prefer `nh clean all` if available, else `nix-collect-garbage --delete-older-than 7d`
             let status = if find_in_path("nh").is_some() {
-                run_privileged_command(
-                    "nh",
-                    &["clean", "all", "--keep-since", "7d", "--keep", "5"],
-                )
+                run_privileged_command("nh", &["clean", "all", "--keep-since", "7d", "--keep", "5"])
             } else {
                 run_privileged_command("nix-collect-garbage", &["--delete-older-than", "7d"])
             };
@@ -1515,14 +1546,11 @@ pub fn parse_snapper_json(raw: &str) -> Vec<HomeSnapshot> {
 }
 
 fn parse_snapper_value(val: &serde_json::Value) -> Vec<HomeSnapshot> {
-    let arr = val
-        .get("home")
-        .and_then(|v| v.as_array())
-        .or_else(|| {
-            val.as_object()
-                .and_then(|m| m.values().next())
-                .and_then(|v| v.as_array())
-        });
+    let arr = val.get("home").and_then(|v| v.as_array()).or_else(|| {
+        val.as_object()
+            .and_then(|m| m.values().next())
+            .and_then(|v| v.as_array())
+    });
     let Some(items) = arr else {
         return Vec::new();
     };
@@ -1616,8 +1644,14 @@ pub fn create_home_snapshot(description: &str) -> Result<String, String> {
     } else {
         description.trim()
     };
-    let out = snapper_home(&["create", "--description", desc, "--cleanup-algorithm", "number"])
-        .map_err(|e| format!("{}: {e}", vexel_i18n::t("disk.snap.create_failed")))?;
+    let out = snapper_home(&[
+        "create",
+        "--description",
+        desc,
+        "--cleanup-algorithm",
+        "number",
+    ])
+    .map_err(|e| format!("{}: {e}", vexel_i18n::t("disk.snap.create_failed")))?;
     if out.status.success() {
         Ok(vexel_i18n::t("disk.snap.created"))
     } else {
@@ -1629,7 +1663,10 @@ pub fn delete_home_snapshot(id: u64) -> Result<String, String> {
     let out = snapper_home(&["delete", &id.to_string()])
         .map_err(|e| format!("{}: {e}", vexel_i18n::t("disk.snap.delete_failed")))?;
     if out.status.success() {
-        Ok(vexel_i18n::tf("disk.snap.deleted", &[("id", &id.to_string())]))
+        Ok(vexel_i18n::tf(
+            "disk.snap.deleted",
+            &[("id", &id.to_string())],
+        ))
     } else {
         Err(snapper_error("disk.snap.delete_failed", &out))
     }

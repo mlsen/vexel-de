@@ -37,7 +37,9 @@ impl DirWatcher {
             (raw >= 0).then(|| OwnedFd::from_raw_fd(raw))
         };
         if fd.is_none() {
-            tracing::warn!("inotify unavailable: file listings will not refresh on outside changes");
+            tracing::warn!(
+                "inotify unavailable: file listings will not refresh on outside changes"
+            );
         }
         Self {
             fd,
@@ -73,7 +75,8 @@ impl DirWatcher {
             let Ok(c_dir) = CString::new(dir.as_os_str().as_encoded_bytes()) else {
                 continue;
             };
-            let wd = unsafe { libc::inotify_add_watch(fd, c_dir.as_ptr(), MASK | libc::IN_ONLYDIR) };
+            let wd =
+                unsafe { libc::inotify_add_watch(fd, c_dir.as_ptr(), MASK | libc::IN_ONLYDIR) };
             // Unwatchable (gone, no permission, watch limit): remember it anyway so
             // it is not retried on every loop turn; navigating away clears it.
             self.by_dir.insert(dir.to_path_buf(), wd);
@@ -109,7 +112,8 @@ impl DirWatcher {
             if n <= 0 {
                 return;
             }
-            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize) };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize) };
             let mut off = 0usize;
             let head = std::mem::size_of::<libc::inotify_event>();
             while off + head <= bytes.len() {

@@ -432,7 +432,8 @@ impl StoreApp {
                 if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
                     let attr = pkg.attr.clone();
                     self.clear_status();
-                    self.busy_label = Some(vexel_i18n::tf("store.status.running", &[("pkg", &attr)]));
+                    self.busy_label =
+                        Some(vexel_i18n::tf("store.status.running", &[("pkg", &attr)]));
                     self.dirty = true;
                     self.worker.send(WorkerCmd::RunOnce(attr));
                 }
@@ -890,17 +891,44 @@ fn keysym_to_input_key(sym: Keysym) -> InputKey {
 }
 
 impl CompositorHandler for StoreApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
         if self.scale.set_integer_scale(new_factor) {
             self.dirty = true;
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending_since = None;
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for StoreApp {
@@ -1011,7 +1039,11 @@ impl PointerHandler for StoreApp {
                             SbDrag::Log { grab_offset_y } => {
                                 if let Some(sb) = self.renderer.log_scrollbar {
                                     let off = sb.offset_for_pointer(py, grab_offset_y);
-                                    let next = if off >= sb.max_offset { None } else { Some(off) };
+                                    let next = if off >= sb.max_offset {
+                                        None
+                                    } else {
+                                        Some(off)
+                                    };
                                     if next != self.log_scroll {
                                         self.log_scroll = next;
                                         self.dirty = true;
@@ -1100,8 +1132,11 @@ impl PointerHandler for StoreApp {
                                 ScrollbarHit::TrackBelow => {
                                     let cur = self.log_scroll.unwrap_or(sb.max_offset);
                                     let next = (cur + sb.visible_items.max(1)).min(sb.max_offset);
-                                    self.log_scroll =
-                                        if next >= sb.max_offset { None } else { Some(next) };
+                                    self.log_scroll = if next >= sb.max_offset {
+                                        None
+                                    } else {
+                                        Some(next)
+                                    };
                                     self.dirty = true;
                                     continue;
                                 }
@@ -1135,7 +1170,11 @@ impl PointerHandler for StoreApp {
                     let delta = if vertical.discrete != 0 {
                         vertical.discrete * 3
                     } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 { 3 } else { -3 }
+                        if vertical.absolute > 0.0 {
+                            3
+                        } else {
+                            -3
+                        }
                     } else {
                         0
                     };
@@ -1175,8 +1214,25 @@ impl PointerHandler for StoreApp {
 }
 
 impl KeyboardHandler for StoreApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.key_repeater.clear();
     }
     fn press_key(
@@ -1189,7 +1245,10 @@ impl KeyboardHandler for StoreApp {
     ) {
         self.handle_key_action(event.keysym, event.utf8.as_deref());
         // Never auto-repeat Return/Escape so holding Enter cannot confirm destructive modals!
-        if !matches!(event.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::Escape) {
+        if !matches!(
+            event.keysym,
+            Keysym::Return | Keysym::KP_Enter | Keysym::Escape
+        ) {
             self.key_repeater
                 .on_press((event.raw_code, event.keysym, event.utf8));
         }
@@ -1202,7 +1261,8 @@ impl KeyboardHandler for StoreApp {
         _: u32,
         event: KeyEvent,
     ) {
-        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
     }
     fn update_modifiers(
         &mut self,

@@ -1,4 +1,3 @@
-mod wayland_handlers;
 mod apps;
 mod calc;
 mod calendar;
@@ -15,6 +14,7 @@ mod taskbar;
 mod time;
 mod tray;
 mod wake;
+mod wayland_handlers;
 
 use std::collections::HashMap;
 use std::fs;
@@ -447,7 +447,8 @@ impl ShellApp {
         for exec in &self.pinned_execs {
             if let Some(app) = find_app_for_id(&self.apps, exec) {
                 let icon = if !app.icon.is_empty() {
-                    self.icon_loader.load(&app.icon, None, is_dark, false, 48, text_col)
+                    self.icon_loader
+                        .load(&app.icon, None, is_dark, false, 48, text_col)
                 } else {
                     None
                 };
@@ -464,7 +465,9 @@ impl ShellApp {
                     fill_ratio_milli,
                 });
             } else {
-                let icon = self.icon_loader.load(exec, None, is_dark, false, 48, text_col);
+                let icon = self
+                    .icon_loader
+                    .load(exec, None, is_dark, false, 48, text_col);
                 let fill_ratio_milli = icon
                     .as_ref()
                     .map(|p| (p.opaque_fill_ratio() * 1000.0).round().clamp(0.0, 1000.0) as u16)
@@ -505,8 +508,13 @@ impl ShellApp {
                 .map(|a| a.icon.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&win.app_id);
-            if let Some(pix) = self.icon_loader.load(icon_name, None, is_dark, false, 48, text_col) {
-                let ratio = (pix.opaque_fill_ratio() * 1000.0).round().clamp(0.0, 1000.0) as u16;
+            if let Some(pix) = self
+                .icon_loader
+                .load(icon_name, None, is_dark, false, 48, text_col)
+            {
+                let ratio = (pix.opaque_fill_ratio() * 1000.0)
+                    .round()
+                    .clamp(0.0, 1000.0) as u16;
                 map.insert(key, (pix, ratio));
             }
         }
@@ -996,7 +1004,14 @@ impl ShellApp {
         }
         // Show the plain label right away; the thumbnail is swapped in by
         // `poll_pending_thumb` once the WM has rendered it (never block the shell loop).
-        self.show_tooltip_inner(label.clone(), Some(window_id), None, anchor_x, target_output, qh);
+        self.show_tooltip_inner(
+            label.clone(),
+            Some(window_id),
+            None,
+            anchor_x,
+            target_output,
+            qh,
+        );
         if minimized || self.tooltip.is_none() {
             return;
         }
@@ -1025,7 +1040,14 @@ impl ShellApp {
             let Some(p) = self.pending_thumb.take() else {
                 return;
             };
-            self.show_tooltip_inner(p.label, Some(p.window_id), Some(thumb), p.anchor_x, p.output.as_ref(), qh);
+            self.show_tooltip_inner(
+                p.label,
+                Some(p.window_id),
+                Some(thumb),
+                p.anchor_x,
+                p.output.as_ref(),
+                qh,
+            );
         } else if Instant::now() >= pending.deadline {
             self.cancel_pending_thumb();
         }
@@ -1069,7 +1091,9 @@ impl ShellApp {
             )
         } else {
             (
-                vexel_ui::scale_logical_u32(((label.chars().count() as u32) * 7 + 22).clamp(64, 320)),
+                vexel_ui::scale_logical_u32(
+                    ((label.chars().count() as u32) * 7 + 22).clamp(64, 320),
+                ),
                 vexel_ui::scale_logical_u32(26),
             )
         };
@@ -1130,7 +1154,8 @@ impl ShellApp {
                 menu_path,
                 item_id,
             } => {
-                self.tray_worker.trigger_menu_item(service, menu_path, item_id);
+                self.tray_worker
+                    .trigger_menu_item(service, menu_path, item_id);
             }
             PopupMenuAction::ToggleWindow(id) => {
                 ipc_client::toggle_window(id);
@@ -1172,7 +1197,8 @@ impl ShellApp {
                         .unwrap_or_default();
                     !e.eq_ignore_ascii_case(&exec)
                         && !e_bin.eq_ignore_ascii_case(target_bin)
-                        && (resolved_exec.is_empty() || !e_resolved.eq_ignore_ascii_case(&resolved_exec))
+                        && (resolved_exec.is_empty()
+                            || !e_resolved.eq_ignore_ascii_case(&resolved_exec))
                 });
                 if self.pinned_execs.len() != before {
                     self.save_pinned_execs();
@@ -1579,7 +1605,9 @@ impl ShellApp {
         if self.taskbar_config.show_telemetry {
             next = next.min(self.last_stats_poll + TELEMETRY_POLL);
         }
-        next.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32
+        next.saturating_duration_since(now)
+            .as_millis()
+            .min(i32::MAX as u128) as i32
     }
 
     fn update_clock(&mut self) {
@@ -1607,7 +1635,8 @@ impl ShellApp {
             let wm_pss = ipc_client::get_stats()
                 .map(|s| s.wm_pss_kib)
                 .unwrap_or(self.wm_pss_kib);
-            if sh_pss / 1024 != self.shell_pss_kib / 1024 || wm_pss / 1024 != self.wm_pss_kib / 1024 {
+            if sh_pss / 1024 != self.shell_pss_kib / 1024 || wm_pss / 1024 != self.wm_pss_kib / 1024
+            {
                 self.shell_pss_kib = sh_pss;
                 self.wm_pss_kib = wm_pss;
                 for bar in &mut self.bars {
@@ -1639,12 +1668,10 @@ impl ShellApp {
             wl_shm::Format::Argb8888
         };
 
-        let Ok((buffer, shm_canvas)) = bar.pool.create_buffer(
-            phys_w as i32,
-            phys_h as i32,
-            stride,
-            format,
-        ) else {
+        let Ok((buffer, shm_canvas)) =
+            bar.pool
+                .create_buffer(phys_w as i32, phys_h as i32, stride, format)
+        else {
             warn!("failed to allocate wl_shm buffer for taskbar");
             return;
         };
@@ -1658,8 +1685,7 @@ impl ShellApp {
             bar.canvas = Canvas::new(phys_w, phys_h);
         }
         if let Some(ref mut canvas) = bar.canvas {
-            bar.taskbar
-                .render(canvas, &mut self.text_engine, buf_scale);
+            bar.taskbar.render(canvas, &mut self.text_engine, buf_scale);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
@@ -1715,8 +1741,13 @@ impl ShellApp {
             ov.canvas = Canvas::new(phys_w, phys_h);
         }
         if let Some(ref mut canvas) = ov.canvas {
-            ov.state
-                .render(canvas, &mut self.text_engine, &mut self.icon_loader, &self.theme, buf_scale);
+            ov.state.render(
+                canvas,
+                &mut self.text_engine,
+                &mut self.icon_loader,
+                &self.theme,
+                buf_scale,
+            );
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
@@ -1876,12 +1907,8 @@ impl ShellApp {
             ts.canvas = Canvas::new(phys_w, phys_h);
         }
         if let Some(ref mut canvas) = ts.canvas {
-            self.notifications.render_toasts(
-                canvas,
-                &mut self.text_engine,
-                &self.theme,
-                buf_scale,
-            );
+            self.notifications
+                .render_toasts(canvas, &mut self.text_engine, &self.theme, buf_scale);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
@@ -2017,7 +2044,8 @@ impl ShellApp {
         layer.commit();
 
         let buf_scale = self.output_buf_scale(None);
-        if let Ok(pool) = SlotPool::new((w * h * 4 * buf_scale * buf_scale * 2) as usize, &self.shm) {
+        if let Ok(pool) = SlotPool::new((w * h * 4 * buf_scale * buf_scale * 2) as usize, &self.shm)
+        {
             self.osd = Some(ActiveOsd {
                 layer,
                 pool,
@@ -2041,7 +2069,13 @@ impl ShellApp {
                 self.system_status.muted = false;
                 self.sys_worker.set_volume(next);
                 self.sync_taskbar_status_fields();
-                self.show_osd(OsdKind::Volume { pct: next, muted: false }, qh);
+                self.show_osd(
+                    OsdKind::Volume {
+                        pct: next,
+                        muted: false,
+                    },
+                    qh,
+                );
             }
             "vol_down" => {
                 let next = self.system_status.volume_pct.saturating_sub(5);
@@ -2049,7 +2083,13 @@ impl ShellApp {
                 self.system_status.muted = false;
                 self.sys_worker.set_volume(next);
                 self.sync_taskbar_status_fields();
-                self.show_osd(OsdKind::Volume { pct: next, muted: false }, qh);
+                self.show_osd(
+                    OsdKind::Volume {
+                        pct: next,
+                        muted: false,
+                    },
+                    qh,
+                );
             }
             "vol_mute" => {
                 self.system_status.muted = !self.system_status.muted;
@@ -2155,7 +2195,12 @@ impl ShellApp {
         }
     }
 
-    fn apply_overlay_key(&mut self, sym: Keysym, utf8: Option<&str>, qh: &QueueHandle<Self>) -> bool {
+    fn apply_overlay_key(
+        &mut self,
+        sym: Keysym,
+        utf8: Option<&str>,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
         if self.overlay.is_none() {
             return false;
         }
@@ -2237,7 +2282,10 @@ impl ShellApp {
             vexel_ui::TextInputEvent::Ignored
         };
 
-        if matches!(ev, vexel_ui::TextInputEvent::Changed | vexel_ui::TextInputEvent::Moved) {
+        if matches!(
+            ev,
+            vexel_ui::TextInputEvent::Changed | vexel_ui::TextInputEvent::Moved
+        ) {
             self.draw_dirty(qh);
             return true;
         }
@@ -2412,7 +2460,11 @@ impl ShellApp {
         }
     }
 
-    fn trigger_overlay_action(&mut self, action: crate::overlay::OverlayAction, qh: &QueueHandle<Self>) {
+    fn trigger_overlay_action(
+        &mut self,
+        action: crate::overlay::OverlayAction,
+        qh: &QueueHandle<Self>,
+    ) {
         if let crate::overlay::OverlayAction::PowerAction(cmd) = action {
             let confirmed = self
                 .overlay
@@ -2467,10 +2519,12 @@ fn load_initial_theme() -> Theme {
     if let Ok(theme) = Theme::from_file("themes/catppuccin-frappe.toml") {
         return theme;
     }
-    Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap_or_else(|e| {
-        eprintln!("Failed to load built-in fallback theme: {e}");
-        std::process::exit(1);
-    })
+    Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap_or_else(
+        |e| {
+            eprintln!("Failed to load built-in fallback theme: {e}");
+            std::process::exit(1);
+        },
+    )
 }
 
 fn peer_uid_matches(stream: &std::os::unix::net::UnixStream) -> bool {
@@ -2510,7 +2564,9 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
         match listener.accept() {
             Ok((stream, _)) => {
                 if !peer_uid_matches(&stream) {
-                    warn!("rejected vexel-shell control socket connection from mismatched peer UID");
+                    warn!(
+                        "rejected vexel-shell control socket connection from mismatched peer UID"
+                    );
                     continue;
                 }
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
@@ -2641,7 +2697,11 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                                     None
                                 };
                                 app.push_local_notification(
-                                    if app_name.is_empty() { "VEXEL" } else { app_name },
+                                    if app_name.is_empty() {
+                                        "VEXEL"
+                                    } else {
+                                        app_name
+                                    },
                                     title,
                                     body,
                                     act,
@@ -2739,9 +2799,15 @@ fn main() {
             .as_ref()
             .map(|l| l.active_short.clone())
             .unwrap_or_else(|| "US".to_string()),
-        kb_layout_count: kb_init.as_ref().map(|l| l.layouts.len().max(1)).unwrap_or(1),
+        kb_layout_count: kb_init
+            .as_ref()
+            .map(|l| l.layouts.len().max(1))
+            .unwrap_or(1),
         taskbar_config: initial_cfg.taskbar,
-        night_light_enabled: night_light_init.as_ref().map(|n| n.enabled).unwrap_or(false),
+        night_light_enabled: night_light_init
+            .as_ref()
+            .map(|n| n.enabled)
+            .unwrap_or(false),
         night_light_temp_k: night_light_init.as_ref().map(|n| n.temp_k).unwrap_or(4200),
         overlay: None,
         quick_settings: None,
@@ -2808,7 +2874,12 @@ fn main() {
         wake::drain();
         app.drain_notifications(&qh);
         app.drain_system_status(&qh);
-        if app.osd.as_ref().map(|o| Instant::now() >= o.expires_at).unwrap_or(false) {
+        if app
+            .osd
+            .as_ref()
+            .map(|o| Instant::now() >= o.expires_at)
+            .unwrap_or(false)
+        {
             app.osd = None;
         }
 
@@ -2850,9 +2921,20 @@ fn main() {
                     revents: 0,
                 });
             }
-            let waiting_for_frame = app.bars.iter().any(|b| b.dirty && b.frame_pending_since.is_some())
-                || app.overlay.as_ref().map(|o| o.dirty && o.frame_pending_since.is_some()).unwrap_or(false)
-                || app.quick_settings.as_ref().map(|q| q.dirty && q.frame_pending_since.is_some()).unwrap_or(false);
+            let waiting_for_frame = app
+                .bars
+                .iter()
+                .any(|b| b.dirty && b.frame_pending_since.is_some())
+                || app
+                    .overlay
+                    .as_ref()
+                    .map(|o| o.dirty && o.frame_pending_since.is_some())
+                    .unwrap_or(false)
+                || app
+                    .quick_settings
+                    .as_ref()
+                    .map(|q| q.dirty && q.frame_pending_since.is_some())
+                    .unwrap_or(false);
             let mut idle_ms = if waiting_for_frame {
                 16
             } else {
@@ -2868,7 +2950,10 @@ fn main() {
                 idle_ms = idle_ms.min(8);
             }
             if let Some(osd) = &app.osd {
-                let left = osd.expires_at.saturating_duration_since(Instant::now()).as_millis() as i32;
+                let left = osd
+                    .expires_at
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as i32;
                 idle_ms = idle_ms.min(left.max(10));
             }
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
@@ -3073,14 +3158,29 @@ mod tests {
     fn insert_or_move_pinned_handles_new_and_existing_entries() {
         let mut pinned = vec!["vexel-term".to_string(), "vexel-files".to_string()];
         // Insert new app in the middle
-        assert!(insert_or_move_pinned(&mut pinned, None, "vexel-store".into(), 1));
+        assert!(insert_or_move_pinned(
+            &mut pinned,
+            None,
+            "vexel-store".into(),
+            1
+        ));
         assert_eq!(pinned, vec!["vexel-term", "vexel-store", "vexel-files"]);
 
         // Move existing app (index 0) after last element (insert_idx 3 -> final index 2)
-        assert!(insert_or_move_pinned(&mut pinned, Some(0), "vexel-term".into(), 3));
+        assert!(insert_or_move_pinned(
+            &mut pinned,
+            Some(0),
+            "vexel-term".into(),
+            3
+        ));
         assert_eq!(pinned, vec!["vexel-store", "vexel-files", "vexel-term"]);
 
         // No-op move onto own slot
-        assert!(!insert_or_move_pinned(&mut pinned, Some(1), "vexel-files".into(), 1));
+        assert!(!insert_or_move_pinned(
+            &mut pinned,
+            Some(1),
+            "vexel-files".into(),
+            1
+        ));
     }
 }

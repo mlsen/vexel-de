@@ -117,7 +117,10 @@ impl Palette {
             accent: Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255)),
             accent_txt: Color::from_hex_or(&theme.colors.accent_text, Color::WHITE),
             text_pri: Color::from_hex_or(&theme.colors.text_primary, Color::WHITE),
-            text_sec: Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255)),
+            text_sec: Color::from_hex_or(
+                &theme.colors.text_secondary,
+                Color::rgba(154, 163, 181, 255),
+            ),
             text_mut: Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255)),
             warn_col: Color::from_hex_or(&theme.colors.warn, Color::rgba(229, 160, 67, 255)),
             err_col: Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255)),
@@ -136,7 +139,11 @@ impl Palette {
             } else {
                 Color::rgba(26, 30, 40, 255)
             },
-            vp_bg: if is_light { bg } else { Color::rgba(13, 15, 21, 255) },
+            vp_bg: if is_light {
+                bg
+            } else {
+                Color::rgba(13, 15, 21, 255)
+            },
             ui_font: theme.typography.ui_font.clone(),
             mono_font: theme.typography.mono_font.clone(),
             ui_sz: (theme.typography.base_size * s * 0.92).clamp(11.0, 36.0),
@@ -179,7 +186,12 @@ impl ViewRenderer {
             hovered_confirm: None,
             confirm_rects: None,
             render_scale: 2.0,
-            viewport_phys: Rect { x: 0, y: 76, w: 1600, h: 900 },
+            viewport_phys: Rect {
+                x: 0,
+                y: 76,
+                w: 1600,
+                h: 900,
+            },
             base_bright: None,
             base_dimmed: None,
             vp_key: None,
@@ -361,7 +373,8 @@ impl ViewRenderer {
                     let mut dirty_rects: Vec<DamageBox> = Vec::with_capacity(8);
                     let want_dimmed = crop_rect.is_some();
                     let full_copy = vp_changed || self.canvas_mode != Some(want_dimmed);
-                    let chrome_changed = vp_changed || self.chrome_key.as_ref() != Some(&chrome_key);
+                    let chrome_changed =
+                        vp_changed || self.chrome_key.as_ref() != Some(&chrome_key);
 
                     if chrome_changed {
                         self.toolbar_hit_zones.clear();
@@ -413,7 +426,11 @@ impl ViewRenderer {
                     if let (Some(base_bright), Some(base_dimmed)) =
                         (self.base_bright.as_ref(), self.base_dimmed.as_ref())
                     {
-                        let restore_src = if want_dimmed { base_dimmed } else { base_bright };
+                        let restore_src = if want_dimmed {
+                            base_dimmed
+                        } else {
+                            base_bright
+                        };
                         if full_copy {
                             canvas.copy_from(restore_src);
                             self.canvas_mode = Some(want_dimmed);
@@ -463,7 +480,8 @@ impl ViewRenderer {
                         }
 
                         if show_info {
-                            if let Some(b) = draw_info_card(canvas, text, &pal, vp, img, exif_tags) {
+                            if let Some(b) = draw_info_card(canvas, text, &pal, vp, img, exif_tags)
+                            {
                                 self.prev_info_box = Some(b);
                                 dirty_rects.push(b);
                             }
@@ -524,7 +542,11 @@ impl ViewRenderer {
                     monospace: false,
                     size: pal.ui_sz,
                     bold: false,
-                    color: if error_msg.is_some() { pal.err_col } else { pal.text_mut },
+                    color: if error_msg.is_some() {
+                        pal.err_col
+                    } else {
+                        pal.text_mut
+                    },
                     align: TextAlign::Center,
                 },
             );
@@ -546,7 +568,17 @@ impl ViewRenderer {
             self.hovered,
             &mut self.hit_zones,
         );
-        draw_statusbar(canvas, text, &pal, w, h, sb_h, current_img, zoom, status_msg);
+        draw_statusbar(
+            canvas,
+            text,
+            &pal,
+            w,
+            h,
+            sb_h,
+            current_img,
+            zoom,
+            status_msg,
+        );
 
         if confirm_discard {
             let title = vexel_i18n::t("ux.confirm_unsaved_title");
@@ -593,13 +625,7 @@ fn fill_rect_clipped(
     }
 }
 
-fn clamp_box_to_rect(
-    bx: i32,
-    by: i32,
-    bw: i32,
-    bh: i32,
-    clip: Rect,
-) -> Option<DamageBox> {
+fn clamp_box_to_rect(bx: i32, by: i32, bw: i32, bh: i32, clip: Rect) -> Option<DamageBox> {
     let x0 = bx.max(clip.x);
     let y0 = by.max(clip.y);
     let x1 = (bx + bw).min(clip.x + clip.w);
@@ -685,7 +711,10 @@ fn draw_crop_selection(
     // 3. Floating dimension + Apply/Cancel pill
     let rw_px = (ix1 - ix0).abs().round() as u32;
     let rh_px = (iy1 - iy0).abs().round() as u32;
-    let dim_lbl = format!("{rw_px} × {rh_px} px  {}", vexel_i18n::t("ux.view_crop_hint"));
+    let dim_lbl = format!(
+        "{rw_px} × {rh_px} px  {}",
+        vexel_i18n::t("ux.view_crop_hint")
+    );
     let apply_lbl = vexel_i18n::t("ux.btn_apply");
     let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
     let pill_h = 26.0 * s;
@@ -695,7 +724,10 @@ fn draw_crop_selection(
     let total_w = info_w + apply_w + cancel_w + 16.0 * s;
     let vp_r = (vp.x + vp.w) as f32;
     let vp_b = (vp.y + vp.h) as f32;
-    let px = (sx0 as f32).clamp(vp.x as f32 + 8.0, (vp_r - total_w - 8.0).max(vp.x as f32 + 8.0));
+    let px = (sx0 as f32).clamp(
+        vp.x as f32 + 8.0,
+        (vp_r - total_w - 8.0).max(vp.x as f32 + 8.0),
+    );
     let py = if (sy0 as f32) - pill_h - 8.0 * s >= vp.y as f32 + 4.0 {
         (sy0 as f32) - pill_h - 8.0 * s
     } else {
@@ -703,7 +735,14 @@ fn draw_crop_selection(
             .min(vp_b - pill_h - 6.0 * s)
             .max(vp.y as f32 + 4.0)
     };
-    canvas.fill_rounded_rect(px, py, total_w, pill_h, pal.r_sm, pal.bar_bg.with_alpha(238));
+    canvas.fill_rounded_rect(
+        px,
+        py,
+        total_w,
+        pill_h,
+        pal.r_sm,
+        pal.bar_bg.with_alpha(238),
+    );
     canvas.stroke_rounded_rect(px, py, total_w, pill_h, pal.r_sm, 1.0, pal.accent);
     text.draw_text_ellipsized(
         canvas,
@@ -984,13 +1023,20 @@ fn draw_toolbar(
         ("→", ViewHit::Next, total > 1),
     ] {
         let bw = (28.0 * s).round() as i32;
-        let r = Rect { x: lx, y: btn_y, w: bw, h: btn_h };
+        let r = Rect {
+            x: lx,
+            y: btn_y,
+            w: bw,
+            h: btn_h,
+        };
         let bg_c = if enabled && hovered == Some(hit) {
             pal.hover_bg
         } else {
             pal.bar_bg
         };
-        canvas.fill_rounded_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, pal.r_sm, bg_c);
+        canvas.fill_rounded_rect(
+            r.x as f32, r.y as f32, r.w as f32, r.h as f32, pal.r_sm, bg_c,
+        );
         canvas.stroke_rounded_rect(
             r.x as f32,
             r.y as f32,
@@ -1038,7 +1084,15 @@ fn draw_toolbar(
     let counter_w = (text.measure_width(&counter_txt, counter_style).ceil() as i32
         + (14.0 * s) as i32)
         .max((48.0 * s).round() as i32);
-    text.draw_text(canvas, &counter_txt, lx, btn_y, counter_w, btn_h, counter_style);
+    text.draw_text(
+        canvas,
+        &counter_txt,
+        lx,
+        btn_y,
+        counter_w,
+        btn_h,
+        counter_style,
+    );
     lx += counter_w + gap;
 
     // Right-side Edit + Zoom + Save Buttons (drawn right-to-left)
@@ -1062,7 +1116,12 @@ fn draw_toolbar(
         let tw = text.measure_width(label, st).ceil() as i32;
         let bw = (tw + (14.0 * s).round() as i32).max((34.0 * s).round() as i32);
         *rx -= bw;
-        let r = Rect { x: *rx, y: btn_y, w: bw, h: btn_h };
+        let r = Rect {
+            x: *rx,
+            y: btn_y,
+            w: bw,
+            h: btn_h,
+        };
         let hov = enabled && hovered == Some(hit);
         let fill = if accent_fill && enabled {
             if hov {
@@ -1075,7 +1134,9 @@ fn draw_toolbar(
         } else {
             pal.bar_bg
         };
-        canvas.fill_rounded_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, pal.r_sm, fill);
+        canvas.fill_rounded_rect(
+            r.x as f32, r.y as f32, r.w as f32, r.h as f32, pal.r_sm, fill,
+        );
         if !accent_fill {
             canvas.stroke_rounded_rect(
                 r.x as f32,
@@ -1135,18 +1196,53 @@ fn draw_toolbar(
     // Always laid out (disabled until there is an edit): showing it only when
     // modified shifted every button to its left, so a click aimed at "1:1"
     // right after an edit hit "Reset" and threw the edit away.
-    push_btn(&mut rx, &reset_lbl, ViewHit::ResetEdits, modified, false, has_img && modified);
+    push_btn(
+        &mut rx,
+        &reset_lbl,
+        ViewHit::ResetEdits,
+        modified,
+        false,
+        has_img && modified,
+    );
     rx -= (4.0 * s).round() as i32;
     push_btn(&mut rx, "1:1", ViewHit::Zoom100, false, false, has_img);
     push_btn(&mut rx, &fit_lbl, ViewHit::Fit, false, false, has_img);
     rx -= (4.0 * s).round() as i32;
-    push_btn(&mut rx, &slide_lbl, ViewHit::ToggleSlideshow, slideshow, false, total > 1);
-    push_btn(&mut rx, &info_lbl, ViewHit::ToggleInfo, show_info, false, has_img);
-    push_btn(&mut rx, &crop_lbl, ViewHit::ToggleCrop, crop_mode, false, has_img);
+    push_btn(
+        &mut rx,
+        &slide_lbl,
+        ViewHit::ToggleSlideshow,
+        slideshow,
+        false,
+        total > 1,
+    );
+    push_btn(
+        &mut rx,
+        &info_lbl,
+        ViewHit::ToggleInfo,
+        show_info,
+        false,
+        has_img,
+    );
+    push_btn(
+        &mut rx,
+        &crop_lbl,
+        ViewHit::ToggleCrop,
+        crop_mode,
+        false,
+        has_img,
+    );
     rx -= (4.0 * s).round() as i32;
     push_btn(&mut rx, "⇅", ViewHit::FlipV, false, false, has_img);
     push_btn(&mut rx, "⇄", ViewHit::FlipH, false, false, has_img);
-    push_btn(&mut rx, "↻ 90°", ViewHit::RotateRight, false, false, has_img);
+    push_btn(
+        &mut rx,
+        "↻ 90°",
+        ViewHit::RotateRight,
+        false,
+        false,
+        has_img,
+    );
     push_btn(&mut rx, "↺ 90°", ViewHit::RotateLeft, false, false, has_img);
 
     // Center-left: Current Filename + "*" modified indicator
@@ -1359,9 +1455,18 @@ mod tests {
         }
 
         // Toolbar hit zones and floating Apply/Cancel hit zones must both remain intact
-        assert!(renderer.hit_zones.iter().any(|(_, h)| *h == ViewHit::ToggleCrop));
-        assert!(renderer.hit_zones.iter().any(|(_, h)| *h == ViewHit::ApplyCrop));
-        assert!(renderer.hit_zones.iter().any(|(_, h)| *h == ViewHit::CancelCrop));
+        assert!(renderer
+            .hit_zones
+            .iter()
+            .any(|(_, h)| *h == ViewHit::ToggleCrop));
+        assert!(renderer
+            .hit_zones
+            .iter()
+            .any(|(_, h)| *h == ViewHit::ApplyCrop));
+        assert!(renderer
+            .hit_zones
+            .iter()
+            .any(|(_, h)| *h == ViewHit::CancelCrop));
 
         // Pixel inside old crop box (img 50,50 -> screen 150, vp.y + 150) must now be dimmed
         let vp = renderer.viewport_phys;
@@ -1369,7 +1474,10 @@ mod tests {
         let old_y = (vp.y + 150) as usize;
         let old_off = (old_y * 1000 + old_x) * 4;
         let old_r = canvas.as_rgba_bytes()[old_off];
-        assert!(old_r < 140, "old crop area should be restored to dimmed base, got r={old_r}");
+        assert!(
+            old_r < 140,
+            "old crop area should be restored to dimmed base, got r={old_r}"
+        );
 
         // Pixel inside new crop box (img 250,200 -> screen 350, vp.y + 300) must be bright (200)
         let new_x = (vp.x + 350) as usize;

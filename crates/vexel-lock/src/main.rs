@@ -47,8 +47,8 @@ use wayland_client::{
 };
 
 use crate::auth::{
-    current_hostname, current_username, verify_password, AuthResult, FingerprintVerifier,
-    FingerprintEvent,
+    current_hostname, current_username, verify_password, AuthResult, FingerprintEvent,
+    FingerprintVerifier,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -139,7 +139,9 @@ impl LockApp {
     }
 
     fn mark_primary_dirty(&mut self) {
-        let idx = self.active_surface_idx.min(self.surfaces.len().saturating_sub(1));
+        let idx = self
+            .active_surface_idx
+            .min(self.surfaces.len().saturating_sub(1));
         if let Some(s) = self.surfaces.get_mut(idx) {
             s.dirty = true;
         }
@@ -247,7 +249,10 @@ impl LockApp {
     }
 
     fn render_surface(&mut self, idx: usize) {
-        let primary = idx == self.active_surface_idx.min(self.surfaces.len().saturating_sub(1));
+        let primary = idx
+            == self
+                .active_surface_idx
+                .min(self.surfaces.len().saturating_sub(1));
         let (w_log, h_log, phys_w, phys_h, factor) = {
             let s = &self.surfaces[idx];
             if !s.configured || s.width < 16 || s.height < 16 {
@@ -278,19 +283,22 @@ impl LockApp {
         let c_bg = Color::from_hex_or(&self.theme.colors.bg, Color::rgba(14, 17, 23, 255));
         let c_surface =
             Color::from_hex_or(&self.theme.colors.surface, Color::rgba(25, 29, 39, 255));
-        let c_border =
-            Color::from_hex_or(&self.theme.colors.border, Color::rgba(52, 58, 74, 255));
+        let c_border = Color::from_hex_or(&self.theme.colors.border, Color::rgba(52, 58, 74, 255));
         let c_accent =
             Color::from_hex_or(&self.theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let c_accent_txt = Color::from_hex_or(&self.theme.colors.accent_text, Color::WHITE);
-        let c_text =
-            Color::from_hex_or(&self.theme.colors.text_primary, Color::rgba(238, 242, 248, 255));
+        let c_text = Color::from_hex_or(
+            &self.theme.colors.text_primary,
+            Color::rgba(238, 242, 248, 255),
+        );
         let c_text_sec = Color::from_hex_or(
             &self.theme.colors.text_secondary,
             Color::rgba(162, 172, 192, 255),
         );
-        let c_muted =
-            Color::from_hex_or(&self.theme.colors.text_muted, Color::rgba(112, 122, 142, 255));
+        let c_muted = Color::from_hex_or(
+            &self.theme.colors.text_muted,
+            Color::rgba(112, 122, 142, 255),
+        );
         let c_err = Color::from_hex_or(&self.theme.colors.err, Color::rgba(235, 92, 102, 255));
 
         let ui_font = Some(self.theme.typography.ui_font.as_str());
@@ -321,7 +329,13 @@ impl LockApp {
                         phys_w as i32,
                         phys_h as i32,
                     );
-                    wp_canvas.fill_rect_fast(0, 0, phys_w as i32, phys_h as i32, Color::rgba(6, 9, 14, 96));
+                    wp_canvas.fill_rect_fast(
+                        0,
+                        0,
+                        phys_w as i32,
+                        phys_h as i32,
+                        Color::rgba(6, 9, 14, 96),
+                    );
                 } else {
                     wp_canvas.clear(Color::rgba(
                         c_bg.r.saturating_sub(6),
@@ -334,7 +348,9 @@ impl LockApp {
             }
         }
         if let Some(ref wp_cached) = self.surfaces[idx].wallpaper_cache {
-            canvas.as_rgba_bytes_mut().copy_from_slice(wp_cached.as_rgba_bytes());
+            canvas
+                .as_rgba_bytes_mut()
+                .copy_from_slice(wp_cached.as_rgba_bytes());
         } else {
             canvas.clear(c_bg);
         }
@@ -355,9 +371,21 @@ impl LockApp {
                 kb_w,
                 pill_h,
                 6.0 * scale,
-                if self.hover_layout { c_accent.with_alpha(90) } else { c_surface.with_alpha(210) },
+                if self.hover_layout {
+                    c_accent.with_alpha(90)
+                } else {
+                    c_surface.with_alpha(210)
+                },
             );
-            canvas.stroke_rounded_rect(kb_x, pill_y, kb_w, pill_h, 6.0 * scale, 1.0 * scale, c_border);
+            canvas.stroke_rounded_rect(
+                kb_x,
+                pill_y,
+                kb_w,
+                pill_h,
+                6.0 * scale,
+                1.0 * scale,
+                c_border,
+            );
             self.text_engine.draw_text(
                 &mut canvas,
                 &self.kb_layout_short,
@@ -380,8 +408,23 @@ impl LockApp {
             if let Some(ref bat) = self.battery_label {
                 let bat_w = 72.0 * scale;
                 let bat_x = right_x - bat_w;
-                canvas.fill_rounded_rect(bat_x, pill_y, bat_w, pill_h, 6.0 * scale, c_surface.with_alpha(210));
-                canvas.stroke_rounded_rect(bat_x, pill_y, bat_w, pill_h, 6.0 * scale, 1.0 * scale, c_border);
+                canvas.fill_rounded_rect(
+                    bat_x,
+                    pill_y,
+                    bat_w,
+                    pill_h,
+                    6.0 * scale,
+                    c_surface.with_alpha(210),
+                );
+                canvas.stroke_rounded_rect(
+                    bat_x,
+                    pill_y,
+                    bat_w,
+                    pill_h,
+                    6.0 * scale,
+                    1.0 * scale,
+                    c_border,
+                );
                 self.text_engine.draw_text(
                     &mut canvas,
                     bat,
@@ -548,9 +591,27 @@ impl LockApp {
             let inp_h = 38.0 * scale;
 
             if self.checking {
-                canvas.fill_rounded_rect(inp_x, inp_y, inp_w, inp_h, 8.0 * scale, Color::rgba(0, 0, 0, 88));
-                canvas.stroke_rounded_rect(inp_x, inp_y, inp_w, inp_h, 8.0 * scale, (1.5 * scale).max(1.0), c_border);
-                let elapsed = self.checking_since.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+                canvas.fill_rounded_rect(
+                    inp_x,
+                    inp_y,
+                    inp_w,
+                    inp_h,
+                    8.0 * scale,
+                    Color::rgba(0, 0, 0, 88),
+                );
+                canvas.stroke_rounded_rect(
+                    inp_x,
+                    inp_y,
+                    inp_w,
+                    inp_h,
+                    8.0 * scale,
+                    (1.5 * scale).max(1.0),
+                    c_border,
+                );
+                let elapsed = self
+                    .checking_since
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
                 draw_spinner(
                     &mut canvas,
                     inp_x + 22.0 * scale,
@@ -784,10 +845,31 @@ impl CompositorHandler for LockApp {
             }
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for LockApp {
@@ -798,7 +880,12 @@ impl OutputHandler for LockApp {
         self.spawn_surface_for_output(output, qh);
     }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
         self.surfaces.retain(|s| s.wl_output != output);
         self.mark_primary_dirty();
     }
@@ -815,9 +902,11 @@ impl LayerShellHandler for LockApp {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
-        if let Some(s) = self.surfaces.iter_mut().find(|s| {
-            matches!(&s.kind, LockSurfaceKind::Layer(l) if l == layer)
-        }) {
+        if let Some(s) = self
+            .surfaces
+            .iter_mut()
+            .find(|s| matches!(&s.kind, LockSurfaceKind::Layer(l) if l == layer))
+        {
             if configure.new_size.0 > 0 {
                 s.width = configure.new_size.0;
             }
@@ -888,7 +977,13 @@ impl SeatHandler for LockApp {
         }
     }
 
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
         if capability == Capability::Keyboard {
             if let Some(kb) = self.keyboard.take() {
                 kb.release();
@@ -905,12 +1000,36 @@ impl SeatHandler for LockApp {
 }
 
 impl KeyboardHandler for LockApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.key_repeater.clear();
     }
 
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
         if self.checking {
             return;
         }
@@ -923,7 +1042,11 @@ impl KeyboardHandler for LockApp {
             Keysym::Right => InputKey::Right,
             Keysym::Home => InputKey::Home,
             Keysym::End => InputKey::End,
-            _ => event.keysym.key_char().map(InputKey::Char).unwrap_or(InputKey::Other),
+            _ => event
+                .keysym
+                .key_char()
+                .map(InputKey::Char)
+                .unwrap_or(InputKey::Other),
         };
         match self.password_input.handle_key(
             key,
@@ -945,8 +1068,11 @@ impl KeyboardHandler for LockApp {
             TextInputEvent::Changed => {
                 self.error_msg.clear();
                 self.mark_primary_dirty();
-                if matches!(event.keysym, Keysym::BackSpace | Keysym::Delete) || event.utf8.is_some() {
-                    self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
+                if matches!(event.keysym, Keysym::BackSpace | Keysym::Delete)
+                    || event.utf8.is_some()
+                {
+                    self.key_repeater
+                        .on_press((event.raw_code, event.keysym, event.utf8));
                 }
             }
             TextInputEvent::Moved => {
@@ -956,10 +1082,26 @@ impl KeyboardHandler for LockApp {
         }
     }
 
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
     }
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, layout: u32) {
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        layout: u32,
+    ) {
         let caps_changed = self.modifiers.caps_lock != modifiers.caps_lock;
         let layout_changed = layout != self.last_layout_group;
         self.modifiers = modifiers;
@@ -976,7 +1118,13 @@ impl KeyboardHandler for LockApp {
 }
 
 impl PointerHandler for LockApp {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
         for ev in events {
             let Some(surf_idx) = self
                 .surfaces
@@ -987,7 +1135,10 @@ impl PointerHandler for LockApp {
             };
             // Multi-monitor UX: move the unlock card to whichever monitor the pointer enters!
             if surf_idx != self.active_surface_idx
-                && matches!(ev.kind, PointerEventKind::Enter { .. } | PointerEventKind::Press { .. })
+                && matches!(
+                    ev.kind,
+                    PointerEventKind::Enter { .. } | PointerEventKind::Press { .. }
+                )
             {
                 let old_idx = self.active_surface_idx;
                 self.active_surface_idx = surf_idx;
@@ -998,7 +1149,9 @@ impl PointerHandler for LockApp {
                     s.dirty = true;
                 }
             }
-            let active_idx = self.active_surface_idx.min(self.surfaces.len().saturating_sub(1));
+            let active_idx = self
+                .active_surface_idx
+                .min(self.surfaces.len().saturating_sub(1));
             if surf_idx != active_idx {
                 continue;
             }
@@ -1125,7 +1278,10 @@ fn main() {
         Err(_) => None,
     };
     let layer_shell = if session_lock.is_none() {
-        Some(LayerShell::bind(&globals, &qh).expect("neither ext-session-lock-v1 nor zwlr_layer_shell_v1 available"))
+        Some(
+            LayerShell::bind(&globals, &qh)
+                .expect("neither ext-session-lock-v1 nor zwlr_layer_shell_v1 available"),
+        )
     } else {
         None
     };
@@ -1141,7 +1297,10 @@ fn main() {
     // The verifier checks for enrolled prints on its own thread, never on this one.
     let (fprint, fprint_rx) = if demo_password.is_none() {
         let (ftx, frx) = mpsc::channel();
-        (Some(FingerprintVerifier::spawn(username.clone(), ftx)), Some(frx))
+        (
+            Some(FingerprintVerifier::spawn(username.clone(), ftx)),
+            Some(frx),
+        )
     } else {
         (None, None)
     };
@@ -1214,7 +1373,8 @@ fn main() {
                     _ => InputKey::Other,
                 };
                 if matches!(
-                    app.password_input.handle_key(key, utf8.as_deref(), false, false, false),
+                    app.password_input
+                        .handle_key(key, utf8.as_deref(), false, false, false),
                     TextInputEvent::Changed
                 ) {
                     app.error_msg.clear();
@@ -1350,7 +1510,11 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle_ms = if app.checking || app.error_shake_start.is_some() { 16 } else { 1000 };
+            let idle_ms = if app.checking || app.error_shake_start.is_some() {
+                16
+            } else {
+                1000
+            };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 {
@@ -1423,9 +1587,11 @@ fn read_battery_label() -> Option<String> {
                 continue;
             }
         }
-        let Ok(cap) = std::fs::read_to_string(path.join("capacity"))
-            .and_then(|s| s.trim().parse::<u8>().map_err(|_| std::io::Error::other("parse")))
-        else {
+        let Ok(cap) = std::fs::read_to_string(path.join("capacity")).and_then(|s| {
+            s.trim()
+                .parse::<u8>()
+                .map_err(|_| std::io::Error::other("parse"))
+        }) else {
             continue;
         };
         let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();

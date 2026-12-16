@@ -8,8 +8,8 @@ use vexel_ui::{
 
 use crate::scanner::{format_bytes, CleanupEntry, CleanupKind, DiskTree, HomeSnapshot, VolumeInfo};
 use crate::viz::{
-    compute_squarified_treemap, compute_sunburst_arcs, hit_test_sunburst, SunburstArc,
-    SunburstHit, SunburstLayout, TreemapCell, VizMode,
+    compute_squarified_treemap, compute_sunburst_arcs, hit_test_sunburst, SunburstArc, SunburstHit,
+    SunburstLayout, TreemapCell, VizMode,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,17 +189,22 @@ impl DiskRenderer {
 
         let bg = Color::from_hex_or(&view.theme.colors.bg, Color::rgba(22, 24, 34, 255));
         let surface = Color::from_hex_or(&view.theme.colors.surface, Color::rgba(32, 36, 48, 255));
-        let sidebar_bg = Color::from_hex_or(&view.theme.colors.taskbar, Color::rgba(17, 19, 27, 255));
+        let sidebar_bg =
+            Color::from_hex_or(&view.theme.colors.taskbar, Color::rgba(17, 19, 27, 255));
         let border = Color::from_hex_or(&view.theme.colors.border, Color::rgba(52, 58, 76, 255));
         let accent = Color::from_hex_or(&view.theme.colors.accent, Color::rgba(116, 168, 252, 255));
         let ok_col = Color::from_hex_or(&view.theme.colors.ok, Color::rgba(122, 210, 146, 255));
         let warn_col = Color::from_hex_or(&view.theme.colors.warn, Color::rgba(235, 192, 108, 255));
         let err_col = Color::from_hex_or(&view.theme.colors.err, Color::rgba(229, 91, 105, 255));
         let text_pri = Color::from_hex_or(&view.theme.colors.text_primary, Color::WHITE);
-        let text_sec =
-            Color::from_hex_or(&view.theme.colors.text_secondary, Color::rgba(168, 178, 198, 255));
-        let text_mut =
-            Color::from_hex_or(&view.theme.colors.text_muted, Color::rgba(112, 122, 142, 255));
+        let text_sec = Color::from_hex_or(
+            &view.theme.colors.text_secondary,
+            Color::rgba(168, 178, 198, 255),
+        );
+        let text_mut = Color::from_hex_or(
+            &view.theme.colors.text_muted,
+            Color::rgba(112, 122, 142, 255),
+        );
         let accent_txt = if is_light {
             Color::WHITE
         } else {
@@ -368,7 +373,13 @@ impl DiskRenderer {
 
         // Quick Locations
         sy += (10.0 * s).round() as i32;
-        canvas.fill_rect(pad as f32, sy as f32, (side_w - pad * 2) as f32, 1.0, border);
+        canvas.fill_rect(
+            pad as f32,
+            sy as f32,
+            (side_w - pad * 2) as f32,
+            1.0,
+            border,
+        );
         sy += (10.0 * s).round() as i32;
         let loc_hdr = vexel_i18n::t("disk.sidebar.locations");
         text.draw_text(
@@ -582,7 +593,8 @@ impl DiskRenderer {
             let bar_y = (rect.y + rect.h - (10.0 * s).round() as i32) as f32;
             let bar_h = (4.0 * s).max(3.0);
             canvas.fill_rounded_rect(vx as f32, bar_y, vw as f32, bar_h, bar_h * 0.5, border);
-            let fill_w = (vw as f32 * vol.used_ratio()).max(if vol.used_bytes > 0 { 3.0 } else { 0.0 });
+            let fill_w =
+                (vw as f32 * vol.used_ratio()).max(if vol.used_bytes > 0 { 3.0 } else { 0.0 });
             canvas.fill_rounded_rect(vx as f32, bar_y, fill_w, bar_h, bar_h * 0.5, bar_col);
 
             self.hit_zones.push((rect, hit));
@@ -619,14 +631,19 @@ impl DiskRenderer {
         // 3. Bottom Footer Bar (Status / Scan Progress + Action Buttons)
         // -----------------------------------------------------------------
         let foot_y = h - footer_h;
-        canvas.fill_rect(main_x as f32, foot_y as f32, main_w as f32, footer_h as f32, sidebar_bg);
+        canvas.fill_rect(
+            main_x as f32,
+            foot_y as f32,
+            main_w as f32,
+            footer_h as f32,
+            sidebar_bg,
+        );
         canvas.fill_rect(main_x as f32, foot_y as f32, main_w as f32, 1.0, border);
 
         let mut right_x = main_x + main_w - pad;
         if view.tab == DiskTab::Analyze {
-            let can_act = view.scanning.is_none()
-                && view.selected_node.is_some()
-                && view.tree.is_some();
+            let can_act =
+                view.scanning.is_none() && view.selected_node.is_some() && view.tree.is_some();
             let btns: [(DiskHit, &str, bool); 4] = [
                 (DiskHit::DeletePerm, "disk.action.delete", true),
                 (DiskHit::MoveToTrash, "disk.action.trash", false),
@@ -686,7 +703,11 @@ impl DiskRenderer {
                     (4.0 * s).clamp(3.0, 6.0),
                     1.0,
                     if hov {
-                        if danger { err_col } else { accent }
+                        if danger {
+                            err_col
+                        } else {
+                            accent
+                        }
                     } else {
                         border
                     },
@@ -890,7 +911,13 @@ impl DiskRenderer {
         let btn_y = y0 + (toolbar_h - btn_h) / 2;
 
         // Top toolbar background & hairline
-        canvas.fill_rect(x0 as f32, (y0 + toolbar_h - 1) as f32, w as f32, 1.0, border);
+        canvas.fill_rect(
+            x0 as f32,
+            (y0 + toolbar_h - 1) as f32,
+            w as f32,
+            1.0,
+            border,
+        );
 
         // Up + Rescan buttons
         let mut cx = x0 + pad;
@@ -1098,9 +1125,7 @@ impl DiskRenderer {
                 let lbl = if nid == 0 {
                     tree.root_path.display().to_string()
                 } else {
-                    tree.node(nid)
-                        .map(|n| n.name.clone())
-                        .unwrap_or_default()
+                    tree.node(nid).map(|n| n.name.clone()).unwrap_or_default()
                 };
                 let is_last = nid == view.current_node;
                 let style = TextStyle {
@@ -1111,7 +1136,8 @@ impl DiskRenderer {
                     color: if is_last { text_pri } else { text_sec },
                     align: TextAlign::Center,
                 };
-                let tw = (text.measure_width(&lbl, style).ceil() as i32 + (14.0 * s).round() as i32)
+                let tw = (text.measure_width(&lbl, style).ceil() as i32
+                    + (14.0 * s).round() as i32)
                     .min((bc_max_x - cx).max(36));
                 let rect = HitRect {
                     x: cx,
@@ -1256,15 +1282,7 @@ impl DiskRenderer {
                                 if is_sel { text_pri } else { Color::WHITE },
                             );
                         } else {
-                            canvas.stroke_rounded_rect(
-                                rx,
-                                ry,
-                                rw,
-                                rh,
-                                cr,
-                                1.0,
-                                bg.with_alpha(110),
-                            );
+                            canvas.stroke_rounded_rect(rx, ry, rw, rh, cr, 1.0, bg.with_alpha(110));
                         }
 
                         // Label inside cells big enough to read cleanly
@@ -1691,8 +1709,7 @@ impl DiskRenderer {
                     };
                     let hit = DiskHit::TableRow(cid);
                     let is_sel = view.selected_node == Some(cid);
-                    let is_hov =
-                        view.hovered == Some(&hit) || view.hovered_node == Some(cid);
+                    let is_hov = view.hovered == Some(&hit) || view.hovered_node == Some(cid);
 
                     if is_sel {
                         canvas.fill_rounded_rect(
@@ -1749,7 +1766,8 @@ impl DiskRenderer {
                     );
 
                     // Proportion bar + percentage
-                    let frac = (child.size_bytes as f64 / parent_bytes as f64).clamp(0.0, 1.0) as f32;
+                    let frac =
+                        (child.size_bytes as f64 / parent_bytes as f64).clamp(0.0, 1.0) as f32;
                     let bw = (col_bar_w - (42.0 * s).round() as i32).max(24) as f32;
                     let bh = (6.0 * s).max(4.0);
                     let by = ry as f32 + (row_h as f32 - bh) * 0.5;
@@ -1836,7 +1854,12 @@ impl DiskRenderer {
                         24.0 * s,
                     );
                     if let Some(m) = metrics {
-                        m.render(canvas, view.list_sb_hovered, view.list_sb_dragging, view.theme);
+                        m.render(
+                            canvas,
+                            view.list_sb_hovered,
+                            view.list_sb_dragging,
+                            view.theme,
+                        );
                         self.list_scrollbar = Some(m);
                     }
                 }
@@ -2296,7 +2319,11 @@ impl DiskRenderer {
             create_rect.w as f32,
             create_rect.h as f32,
             rad,
-            if cr_hov { accent.with_alpha(230) } else { accent },
+            if cr_hov {
+                accent.with_alpha(230)
+            } else {
+                accent
+            },
         );
         text.draw_text(
             canvas,
@@ -2376,8 +2403,23 @@ impl DiskRenderer {
 
         if view.snapshots.is_empty() {
             let card_h = (64.0 * s).round() as i32;
-            canvas.fill_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, card_h as f32, rad, surface);
-            canvas.stroke_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, card_h as f32, rad, 1.0, border);
+            canvas.fill_rounded_rect(
+                (x0 + pad) as f32,
+                y as f32,
+                inner_w as f32,
+                card_h as f32,
+                rad,
+                surface,
+            );
+            canvas.stroke_rounded_rect(
+                (x0 + pad) as f32,
+                y as f32,
+                inner_w as f32,
+                card_h as f32,
+                rad,
+                1.0,
+                border,
+            );
             text.draw_text_ellipsized(
                 canvas,
                 &vexel_i18n::t("disk.snap.empty"),
@@ -2406,8 +2448,23 @@ impl DiskRenderer {
             if y + row_h > bottom_limit {
                 break;
             }
-            canvas.fill_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, row_h as f32, rad, surface);
-            canvas.stroke_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, row_h as f32, rad, 1.0, border);
+            canvas.fill_rounded_rect(
+                (x0 + pad) as f32,
+                y as f32,
+                inner_w as f32,
+                row_h as f32,
+                rad,
+                surface,
+            );
+            canvas.stroke_rounded_rect(
+                (x0 + pad) as f32,
+                y as f32,
+                inner_w as f32,
+                row_h as f32,
+                rad,
+                1.0,
+                border,
+            );
 
             let del_rect = HitRect {
                 x: x0 + pad + inner_w - (10.0 * s).round() as i32 - btn_w,

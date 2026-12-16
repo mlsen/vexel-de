@@ -133,7 +133,8 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for VexelState {
                 let clamped_y = ry.min(phys_size.h.saturating_sub(1).max(0));
                 let clamped_w = rw.min((phys_size.w - clamped_x).max(1)).max(1);
                 let clamped_h = rh.min((phys_size.h - clamped_y).max(1)).max(1);
-                let region_phys = Rectangle::new((clamped_x, clamped_y).into(), (clamped_w, clamped_h).into());
+                let region_phys =
+                    Rectangle::new((clamped_x, clamped_y).into(), (clamped_w, clamped_h).into());
 
                 let frame_res = data_init.init(
                     frame,
@@ -243,11 +244,15 @@ pub(crate) fn copy_rgba_to_bgra(
             .as_chunks::<4>()
             .0
             .iter()
-            .zip(dst_bgra[d_off..d_off + src_stride].as_chunks_mut::<4>().0.iter_mut())
+            .zip(
+                dst_bgra[d_off..d_off + src_stride]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut(),
+            )
         {
             let px = u32::from_le_bytes(*s);
-            let bgra =
-                (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+            let bgra = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
             *d = bgra.to_le_bytes();
         }
     }
@@ -274,8 +279,16 @@ pub fn fulfill_screencopies_from_framebuffer(
     let tv_nsec = now.subsec_nanos();
 
     for req in requests {
-        let rx = req.region_phys.loc.x.clamp(0, fb_size.w.saturating_sub(1).max(0));
-        let ry = req.region_phys.loc.y.clamp(0, fb_size.h.saturating_sub(1).max(0));
+        let rx = req
+            .region_phys
+            .loc
+            .x
+            .clamp(0, fb_size.w.saturating_sub(1).max(0));
+        let ry = req
+            .region_phys
+            .loc
+            .y
+            .clamp(0, fb_size.h.saturating_sub(1).max(0));
         let rw = req.region_phys.size.w.min((fb_size.w - rx).max(1)).max(1);
         let rh = req.region_phys.size.h.min((fb_size.h - ry).max(1)).max(1);
         let read_y = if flip_y {
@@ -286,7 +299,8 @@ pub fn fulfill_screencopies_from_framebuffer(
         let copy_rect = Rectangle::new((rx, read_y).into(), (rw, rh).into());
 
         // Copy as Abgr8888 (RGBA8) and swizzle cleanly into client's Argb8888 (BGRA8) wl_shm buffer
-        let Ok(mapping) = renderer.copy_framebuffer(framebuffer, copy_rect, Fourcc::Abgr8888) else {
+        let Ok(mapping) = renderer.copy_framebuffer(framebuffer, copy_rect, Fourcc::Abgr8888)
+        else {
             warn!(output = %req.output_name, "screencopy copy_framebuffer failed");
             req.frame.failed();
             continue;
@@ -298,7 +312,10 @@ pub fn fulfill_screencopies_from_framebuffer(
         };
 
         let write_ok = with_buffer_contents_mut(&req.buffer, |ptr, len, spec| {
-            if !matches!(spec.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888) {
+            if !matches!(
+                spec.format,
+                wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888
+            ) {
                 return false;
             }
             if spec.offset < 0 || spec.stride < 0 || spec.width < rw || spec.height < rh {
@@ -347,9 +364,11 @@ pub fn fulfill_screencopies_offscreen(
     if requests.is_empty() {
         return;
     }
-    let Ok(mut rbuf): Result<GlesRenderbuffer, _> =
-        Offscreen::<GlesRenderbuffer>::create_buffer(renderer, Fourcc::Abgr8888, (size.w, size.h).into())
-    else {
+    let Ok(mut rbuf): Result<GlesRenderbuffer, _> = Offscreen::<GlesRenderbuffer>::create_buffer(
+        renderer,
+        Fourcc::Abgr8888,
+        (size.w, size.h).into(),
+    ) else {
         for r in requests {
             r.frame.failed();
         }

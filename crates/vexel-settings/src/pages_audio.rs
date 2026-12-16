@@ -173,10 +173,7 @@ impl SettingsRenderer {
                 &[("pct", &vol_pct.to_string())],
             )
         } else {
-            vexel_i18n::tf(
-                "settings.audionet.volume",
-                &[("pct", &vol_pct.to_string())],
-            )
+            vexel_i18n::tf("settings.audionet.volume", &[("pct", &vol_pct.to_string())])
         };
         self.draw_row_info(
             canvas,
@@ -221,9 +218,23 @@ impl SettingsRenderer {
                 let hit = SettingsHit::AudioSelectSink(sink.name.clone());
                 let hov = st.hovered == Some(&hit);
                 if sink.is_default {
-                    canvas.fill_rounded_rect(x, cy + 2.0 * s, w, rh - 4.0 * s, 5.0 * s, c_accent.with_alpha(20));
+                    canvas.fill_rounded_rect(
+                        x,
+                        cy + 2.0 * s,
+                        w,
+                        rh - 4.0 * s,
+                        5.0 * s,
+                        c_accent.with_alpha(20),
+                    );
                 } else if hov {
-                    canvas.fill_rounded_rect(x, cy + 2.0 * s, w, rh - 4.0 * s, 5.0 * s, c_surface.with_alpha(120));
+                    canvas.fill_rounded_rect(
+                        x,
+                        cy + 2.0 * s,
+                        w,
+                        rh - 4.0 * s,
+                        5.0 * s,
+                        c_surface.with_alpha(120),
+                    );
                 }
 
                 // Crisp radio circle
@@ -413,9 +424,23 @@ impl SettingsRenderer {
                 let hit = SettingsHit::AudioSelectSource(src.name.clone());
                 let hov = st.hovered == Some(&hit);
                 if src.is_default {
-                    canvas.fill_rounded_rect(x, cy + 2.0 * s, w, rh - 4.0 * s, 5.0 * s, c_accent.with_alpha(20));
+                    canvas.fill_rounded_rect(
+                        x,
+                        cy + 2.0 * s,
+                        w,
+                        rh - 4.0 * s,
+                        5.0 * s,
+                        c_accent.with_alpha(20),
+                    );
                 } else if hov {
-                    canvas.fill_rounded_rect(x, cy + 2.0 * s, w, rh - 4.0 * s, 5.0 * s, c_surface.with_alpha(120));
+                    canvas.fill_rounded_rect(
+                        x,
+                        cy + 2.0 * s,
+                        w,
+                        rh - 4.0 * s,
+                        5.0 * s,
+                        c_surface.with_alpha(120),
+                    );
                 }
                 let rad = 13.0 * s;
                 let rx = x + 6.0 * s;

@@ -276,7 +276,13 @@ impl SettingsRenderer {
             3.0 * s,
             if on { c_accent_txt } else { c_muted },
         );
-        self.push_hit(x - 4.0 * s, y - 4.0 * s, sw_w + 8.0 * s, sw_h + 8.0 * s, hit);
+        self.push_hit(
+            x - 4.0 * s,
+            y - 4.0 * s,
+            sw_w + 8.0 * s,
+            sw_h + 8.0 * s,
+            hit,
+        );
     }
 
     /// Full Design B toggle row (left title + optional desc, right rectangular switch, bottom hairline).
@@ -377,8 +383,7 @@ impl SettingsRenderer {
             .iter()
             .map(|(lbl, _, _)| (text.measure_width(lbl, tab_style) + 8.0 * s).max(32.0 * s))
             .collect();
-        let total_w: f32 =
-            widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+        let total_w: f32 = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
         let start_x = right_x - total_w;
         let tab_h = 28.0 * s;
         let tab_y = row_y + (row_h - tab_h) * 0.5;
@@ -510,7 +515,13 @@ impl SettingsRenderer {
         }
 
         // Inner vertical hairlines
-        canvas.fill_rect(cx + btn_w, cy + 1.0, 1.0, ctrl_h - 2.0, c_border.with_alpha(140));
+        canvas.fill_rect(
+            cx + btn_w,
+            cy + 1.0,
+            1.0,
+            ctrl_h - 2.0,
+            c_border.with_alpha(140),
+        );
         canvas.fill_rect(
             cx + btn_w + val_w,
             cy + 1.0,
@@ -532,7 +543,11 @@ impl SettingsRenderer {
                 monospace: true,
                 size: 14.0 * s,
                 bold: true,
-                color: if can_dec { c_text } else { c_muted.with_alpha(95) },
+                color: if can_dec {
+                    c_text
+                } else {
+                    c_muted.with_alpha(95)
+                },
                 align: TextAlign::Center,
             },
         );
@@ -557,7 +572,11 @@ impl SettingsRenderer {
                 monospace: true,
                 size: 14.0 * s,
                 bold: true,
-                color: if can_inc { c_text } else { c_muted.with_alpha(95) },
+                color: if can_inc {
+                    c_text
+                } else {
+                    c_muted.with_alpha(95)
+                },
                 align: TextAlign::Center,
             },
         );
@@ -607,15 +626,21 @@ impl SettingsRenderer {
 
         let clamped = frac.clamp(0.0, 1.0);
         // Track background + filled active segment
-        canvas.fill_rounded_rect(sx, track_y, track_w, track_h, 2.5 * s, c_border.with_alpha(170));
+        canvas.fill_rounded_rect(
+            sx,
+            track_y,
+            track_w,
+            track_h,
+            2.5 * s,
+            c_border.with_alpha(170),
+        );
         let fill_w = (track_w * clamped).max(track_h);
         canvas.fill_rounded_rect(sx, track_y, fill_w, track_h, 2.5 * s, c_accent);
 
         // Crisp Design B rectangular thumb
         let thumb_w = 11.0 * s;
         let thumb_h = 16.0 * s;
-        let thumb_x = (sx + track_w * clamped - thumb_w * 0.5)
-            .clamp(sx, sx + track_w - thumb_w);
+        let thumb_x = (sx + track_w * clamped - thumb_w * 0.5).clamp(sx, sx + track_w - thumb_w);
         let thumb_y = track_y + (track_h - thumb_h) * 0.5;
         canvas.fill_rounded_rect(
             thumb_x - 1.5 * s,
@@ -631,7 +656,11 @@ impl SettingsRenderer {
             thumb_w,
             thumb_h,
             3.0 * s,
-            if hovered { c_accent } else { c_accent.with_alpha(235) },
+            if hovered {
+                c_accent
+            } else {
+                c_accent.with_alpha(235)
+            },
         );
 
         // Optional tick labels beneath track
@@ -940,17 +969,14 @@ impl SettingsRenderer {
                         c_accent.with_alpha(34),
                     );
                 } else if is_hov {
-                    canvas.fill_rounded_rect(
-                        mx + pad,
-                        iy,
-                        row_w,
-                        item_h,
-                        4.5 * s,
-                        c_surface,
-                    );
+                    canvas.fill_rounded_rect(mx + pad, iy, row_w, item_h, 4.5 * s, c_surface);
                 }
 
-                let sub_reserve = if item.sub.is_some() { 68.0 * s } else { 22.0 * s };
+                let sub_reserve = if item.sub.is_some() {
+                    68.0 * s
+                } else {
+                    22.0 * s
+                };
                 text.draw_text_ellipsized(
                     canvas,
                     &item.label,
@@ -1179,13 +1205,21 @@ impl SettingsRenderer {
                 false,
             ),
             ActionBtnStyle::Ghost => (
-                if hovered { c_surface.with_alpha(150) } else { Color::rgba(0, 0, 0, 0) },
+                if hovered {
+                    c_surface.with_alpha(150)
+                } else {
+                    Color::rgba(0, 0, 0, 0)
+                },
                 Color::rgba(0, 0, 0, 0),
                 if hovered { c_text } else { c_text_sec },
                 false,
             ),
             ActionBtnStyle::Primary => (
-                if hovered { c_accent } else { c_accent.with_alpha(230) },
+                if hovered {
+                    c_accent
+                } else {
+                    c_accent.with_alpha(230)
+                },
                 c_accent,
                 c_accent_txt,
                 true,
@@ -1197,8 +1231,16 @@ impl SettingsRenderer {
                 true,
             ),
             ActionBtnStyle::Danger => (
-                if hovered { c_err.with_alpha(44) } else { Color::rgba(0, 0, 0, 0) },
-                if hovered { c_err } else { c_err.with_alpha(130) },
+                if hovered {
+                    c_err.with_alpha(44)
+                } else {
+                    Color::rgba(0, 0, 0, 0)
+                },
+                if hovered {
+                    c_err
+                } else {
+                    c_err.with_alpha(130)
+                },
                 c_err,
                 false,
             ),
@@ -1291,7 +1333,15 @@ pub fn draw_sidebar_icon(
         SettingsPage::Keybinds => {
             // Two overlapping keycaps
             canvas.stroke_rounded_rect(x + 1.0, y + sz * 0.14, sz * 0.54, sz * 0.50, 2.0, t, col);
-            canvas.stroke_rounded_rect(x + sz * 0.36, y + sz * 0.38, sz * 0.54, sz * 0.50, 2.0, t, col);
+            canvas.stroke_rounded_rect(
+                x + sz * 0.36,
+                y + sz * 0.38,
+                sz * 0.54,
+                sz * 0.50,
+                2.0,
+                t,
+                col,
+            );
         }
         SettingsPage::Network => {
             // 3 ascending signal bars
@@ -1302,8 +1352,24 @@ pub fn draw_sidebar_icon(
         SettingsPage::Bluetooth => {
             // Clean vertical stem + two stacked triangles/bars (BT rune hint)
             canvas.fill_rect(x + sz * 0.44, y + sz * 0.12, t * 1.2, sz * 0.76, col);
-            canvas.stroke_rounded_rect(x + sz * 0.44, y + sz * 0.18, sz * 0.30, sz * 0.30, 2.0, t, col);
-            canvas.stroke_rounded_rect(x + sz * 0.44, y + sz * 0.50, sz * 0.30, sz * 0.30, 2.0, t, col);
+            canvas.stroke_rounded_rect(
+                x + sz * 0.44,
+                y + sz * 0.18,
+                sz * 0.30,
+                sz * 0.30,
+                2.0,
+                t,
+                col,
+            );
+            canvas.stroke_rounded_rect(
+                x + sz * 0.44,
+                y + sz * 0.50,
+                sz * 0.30,
+                sz * 0.30,
+                2.0,
+                t,
+                col,
+            );
         }
         SettingsPage::Audio => {
             // Speaker + sound wave bars
@@ -1334,7 +1400,15 @@ pub fn draw_sidebar_icon(
         }
         SettingsPage::Printers => {
             // Printer body + paper tray
-            canvas.stroke_rounded_rect(x + sz * 0.24, y + sz * 0.12, sz * 0.52, sz * 0.24, 1.0, t, col);
+            canvas.stroke_rounded_rect(
+                x + sz * 0.24,
+                y + sz * 0.12,
+                sz * 0.52,
+                sz * 0.24,
+                1.0,
+                t,
+                col,
+            );
             canvas.stroke_rounded_rect(x + 1.0, y + sz * 0.34, sz - 2.0, sz * 0.36, 2.0, t, col);
             canvas.fill_rect(x + sz * 0.26, y + sz * 0.66, sz * 0.48, sz * 0.20, col);
         }

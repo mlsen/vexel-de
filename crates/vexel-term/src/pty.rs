@@ -280,7 +280,8 @@ impl Drop for Pty {
 fn build_exec_args(command: Option<&[String]>) -> (CString, Vec<CString>) {
     if let Some(cmd) = command {
         if !cmd.is_empty() {
-            let prog = CString::new(cmd[0].as_str()).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
+            let prog =
+                CString::new(cmd[0].as_str()).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
             let argv = cmd
                 .iter()
                 .map(|s| CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))

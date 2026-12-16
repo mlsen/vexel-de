@@ -70,11 +70,21 @@ impl OutputHandler for ShellApp {
         &mut self.output_state
     }
 
-    fn new_output(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
         self.create_bar_for_output(output, qh);
     }
 
-    fn update_output(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
         if let Some(name) = self.output_state.info(&output).and_then(|i| i.name) {
             if let Some(bar) = self.bars.iter_mut().find(|b| b.wl_output == output) {
                 if bar.output_name != name {
@@ -85,7 +95,12 @@ impl OutputHandler for ShellApp {
         }
     }
 
-    fn output_destroyed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
         self.bars.retain(|b| b.wl_output != output);
         if let Some(first) = self.bars.first_mut() {
             first.taskbar.is_primary = true;
@@ -327,7 +342,8 @@ impl SeatHandler for ShellApp {
         }
     }
 
-    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
 }
 
 impl KeyboardHandler for ShellApp {
@@ -406,7 +422,8 @@ impl KeyboardHandler for ShellApp {
                 }
                 Keysym::Down | Keysym::Tab => {
                     if let Some(pm) = &mut self.popup_menu {
-                        pm.state.move_selection(if self.modifiers.shift { -1 } else { 1 });
+                        pm.state
+                            .move_selection(if self.modifiers.shift { -1 } else { 1 });
                         pm.dirty = true;
                     }
                     self.draw_dirty(qh);
@@ -433,7 +450,10 @@ impl KeyboardHandler for ShellApp {
                     self.draw_dirty(qh);
                 }
                 Keysym::Return | Keysym::KP_Enter => {
-                    let act = self.popup_menu.as_ref().and_then(|p| p.state.selected_action());
+                    let act = self
+                        .popup_menu
+                        .as_ref()
+                        .and_then(|p| p.state.selected_action());
                     if let Some(action) = act {
                         self.execute_popup_action(action, qh);
                     }
@@ -460,7 +480,10 @@ impl KeyboardHandler for ShellApp {
                             qs.state.net_loading = true;
                             qs.state.net_status_msg = Some((
                                 true,
-                                vexel_i18n::tf("shell.quick_settings.net_connecting", &[("ssid", &ssid)]),
+                                vexel_i18n::tf(
+                                    "shell.quick_settings.net_connecting",
+                                    &[("ssid", &ssid)],
+                                ),
                             ));
                             qs.dirty = true;
                             self.sys_worker.connect_wifi(ssid, Some(pw));
@@ -563,7 +586,8 @@ impl KeyboardHandler for ShellApp {
         }
 
         if self.apply_overlay_key(event.keysym, event.utf8.as_deref(), qh) {
-            self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
+            self.key_repeater
+                .on_press((event.raw_code, event.keysym, event.utf8));
         }
     }
 
@@ -575,7 +599,8 @@ impl KeyboardHandler for ShellApp {
         _serial: u32,
         event: KeyEvent,
     ) {
-        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
     }
 
     fn update_modifiers(
@@ -625,7 +650,9 @@ impl PointerHandler for ShellApp {
                             }
                         }
                     }
-                    PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                    PointerEventKind::Press {
+                        button: BTN_LEFT, ..
+                    } => {
                         let hit = self
                             .calendar
                             .as_ref()
@@ -739,13 +766,17 @@ impl PointerHandler for ShellApp {
                             }
                         }
                     }
-                    PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                    PointerEventKind::Release {
+                        button: BTN_LEFT, ..
+                    } => {
                         if let Some(qs) = &mut self.quick_settings {
                             qs.state.dragging_volume = false;
                             qs.state.dragging_brightness = false;
                         }
                     }
-                    PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                    PointerEventKind::Press {
+                        button: BTN_LEFT, ..
+                    } => {
                         let hit = self
                             .quick_settings
                             .as_ref()
@@ -840,10 +871,9 @@ impl PointerHandler for ShellApp {
                                 self.sys_worker.refresh_network(true);
                             }
                             Some(QuickSettingsHit::NetConnectWifi(idx)) => {
-                                let net_opt = self
-                                    .quick_settings
-                                    .as_ref()
-                                    .and_then(|q| q.state.net_snapshot.wifi_networks.get(idx).cloned());
+                                let net_opt = self.quick_settings.as_ref().and_then(|q| {
+                                    q.state.net_snapshot.wifi_networks.get(idx).cloned()
+                                });
                                 if let Some(net) = net_opt {
                                     if net.in_use {
                                         if let Some(dev) = self
@@ -1111,10 +1141,14 @@ impl PointerHandler for ShellApp {
                             let over_notifs = self
                                 .quick_settings
                                 .as_ref()
-                                .map(|q| q.state.is_over_notifications(event.position.0, event.position.1))
+                                .map(|q| {
+                                    q.state
+                                        .is_over_notifications(event.position.0, event.position.1)
+                                })
                                 .unwrap_or(false);
                             if matches!(hit, Some(QuickSettingsHit::VolumeSlider)) {
-                                let next = (self.system_status.volume_pct as i32 + step).clamp(0, 100) as u8;
+                                let next = (self.system_status.volume_pct as i32 + step)
+                                    .clamp(0, 100) as u8;
                                 self.system_status.volume_pct = next;
                                 self.system_status.muted = false;
                                 self.sys_worker.set_volume(next);
@@ -1176,7 +1210,9 @@ impl PointerHandler for ShellApp {
                     PointerEventKind::Leave { .. } => {
                         self.notifications.hovered_toast_id = None;
                     }
-                    PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                    PointerEventKind::Press {
+                        button: BTN_LEFT, ..
+                    } => {
                         if let Some(hit) = self
                             .notifications
                             .hit_test_toast(event.position.0, event.position.1)
@@ -1200,7 +1236,9 @@ impl PointerHandler for ShellApp {
                             }
                         }
                     }
-                    PointerEventKind::Press { button: BTN_MIDDLE, .. } => {
+                    PointerEventKind::Press {
+                        button: BTN_MIDDLE, ..
+                    } => {
                         if let Some(hit) = self
                             .notifications
                             .hit_test_toast(event.position.0, event.position.1)
@@ -1241,7 +1279,9 @@ impl PointerHandler for ShellApp {
                             }
                         }
                     }
-                    PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                    PointerEventKind::Press {
+                        button: BTN_LEFT, ..
+                    } => {
                         let act = self.popup_menu.as_ref().and_then(|pm| {
                             let idx = pm.state.hit_test(event.position.0, event.position.1)?;
                             match pm.state.entries.get(idx) {
@@ -1259,7 +1299,9 @@ impl PointerHandler for ShellApp {
                             self.close_popup_menu();
                         }
                     }
-                    PointerEventKind::Press { button: BTN_RIGHT, .. } => {
+                    PointerEventKind::Press {
+                        button: BTN_RIGHT, ..
+                    } => {
                         self.close_popup_menu();
                     }
                     PointerEventKind::Axis { vertical, .. } => {
@@ -1322,7 +1364,9 @@ impl PointerHandler for ShellApp {
                             }
                             self.start_menu_drag = Some(drag);
                         } else if let Some(ov) = &mut self.overlay {
-                            if let Some(idx) = ov.state.hit_test_item(event.position.0, event.position.1) {
+                            if let Some(idx) =
+                                ov.state.hit_test_item(event.position.0, event.position.1)
+                            {
                                 if ov.state.selected != idx
                                     || ov.state.hovered_right.is_some()
                                     || ov.state.hovered_power.is_some()
@@ -1332,15 +1376,22 @@ impl PointerHandler for ShellApp {
                                     ov.state.hovered_power = None;
                                     ov.dirty = true;
                                 }
-                            } else if let Some(p_idx) = ov.state.hit_test_power(event.position.0, event.position.1) {
-                                if ov.state.hovered_power != Some(p_idx) || ov.state.hovered_right.is_some() {
+                            } else if let Some(p_idx) =
+                                ov.state.hit_test_power(event.position.0, event.position.1)
+                            {
+                                if ov.state.hovered_power != Some(p_idx)
+                                    || ov.state.hovered_right.is_some()
+                                {
                                     ov.state.hovered_power = Some(p_idx);
                                     ov.state.hovered_right = None;
                                     ov.dirty = true;
                                 }
                             } else {
-                                let r_idx = ov.state.hit_test_right(event.position.0, event.position.1);
-                                if r_idx != ov.state.hovered_right || ov.state.hovered_power.is_some() {
+                                let r_idx =
+                                    ov.state.hit_test_right(event.position.0, event.position.1);
+                                if r_idx != ov.state.hovered_right
+                                    || ov.state.hovered_power.is_some()
+                                {
                                     ov.state.hovered_right = r_idx;
                                     ov.state.hovered_power = None;
                                     ov.dirty = true;
@@ -1350,7 +1401,8 @@ impl PointerHandler for ShellApp {
                     }
                     PointerEventKind::Leave { .. } => {
                         if let Some(ov) = &mut self.overlay {
-                            if ov.state.hovered_right.is_some() || ov.state.hovered_power.is_some() {
+                            if ov.state.hovered_right.is_some() || ov.state.hovered_power.is_some()
+                            {
                                 ov.state.hovered_right = None;
                                 ov.state.hovered_power = None;
                                 ov.dirty = true;
@@ -1366,7 +1418,9 @@ impl PointerHandler for ShellApp {
                             }
                         }
                     }
-                    PointerEventKind::Press { button: BTN_RIGHT, .. } => {
+                    PointerEventKind::Press {
+                        button: BTN_RIGHT, ..
+                    } => {
                         let item_info = self.overlay.as_ref().and_then(|ov| {
                             let idx = ov.state.hit_test_item(event.position.0, event.position.1)?;
                             let item = ov.state.items.get(idx)?;
@@ -1406,7 +1460,9 @@ impl PointerHandler for ShellApp {
                             );
                         }
                     }
-                    PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                    PointerEventKind::Press {
+                        button: BTN_LEFT, ..
+                    } => {
                         let power_act = self.overlay.as_ref().and_then(|ov| {
                             ov.state
                                 .hit_test_power(event.position.0, event.position.1)
@@ -1450,7 +1506,9 @@ impl PointerHandler for ShellApp {
                             continue;
                         }
                     }
-                    PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                    PointerEventKind::Release {
+                        button: BTN_LEFT, ..
+                    } => {
                         if let Some(drag) = self.start_menu_drag.take() {
                             if let Some(ov) = &mut self.overlay {
                                 if ov.state.dragging_item.take().is_some() {
@@ -1596,7 +1654,9 @@ impl PointerHandler for ShellApp {
                                         }
                                     }
                                     Some(TaskbarHit::TaskBtn(id)) => {
-                                        if let Some(win) = self.all_windows.iter().find(|w| w.id == id) {
+                                        if let Some(win) =
+                                            self.all_windows.iter().find(|w| w.id == id)
+                                        {
                                             let lbl = if !win.title.is_empty() {
                                                 win.title.clone()
                                             } else {
@@ -1678,7 +1738,13 @@ impl PointerHandler for ShellApp {
                                             }
                                         })
                                         .collect();
-                                    self.open_popup_menu(entries, click_x, None, Some(&bar_out), qh);
+                                    self.open_popup_menu(
+                                        entries,
+                                        click_x,
+                                        None,
+                                        Some(&bar_out),
+                                        qh,
+                                    );
                                 }
                             }
                             (Some(TaskbarHit::PinnedBtn(idx)), BTN_LEFT) => {
@@ -1699,7 +1765,10 @@ impl PointerHandler for ShellApp {
                                 if let Some(pin) = self.pinned_apps.get(idx).cloned() {
                                     let entries = vec![
                                         PopupMenuEntry::Item {
-                                            label: vexel_i18n::tf("shell.menu.launch_pinned", &[("name", &pin.name)]),
+                                            label: vexel_i18n::tf(
+                                                "shell.menu.launch_pinned",
+                                                &[("name", &pin.name)],
+                                            ),
                                             shortcut: None,
                                             enabled: true,
                                             checked: false,
@@ -1716,11 +1785,23 @@ impl PointerHandler for ShellApp {
                                             action: PopupMenuAction::UnpinApp(pin.config_key),
                                         },
                                     ];
-                                    self.open_popup_menu(entries, click_x, None, Some(&bar_out), qh);
+                                    self.open_popup_menu(
+                                        entries,
+                                        click_x,
+                                        None,
+                                        Some(&bar_out),
+                                        qh,
+                                    );
                                 }
                             }
                             (Some(TaskbarHit::TaskBtn(id)), BTN_RIGHT) => {
-                                self.open_window_context_menu(id, click_x, None, Some(&bar_out), qh);
+                                self.open_window_context_menu(
+                                    id,
+                                    click_x,
+                                    None,
+                                    Some(&bar_out),
+                                    qh,
+                                );
                             }
                             (Some(TaskbarHit::StartBtn), BTN_LEFT) => {
                                 self.close_popup_menu();
@@ -1812,7 +1893,9 @@ impl PointerHandler for ShellApp {
                             }
                         }
                     }
-                    PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                    PointerEventKind::Release {
+                        button: BTN_LEFT, ..
+                    } => {
                         if let Some(drag) = self.taskbar_drag.take() {
                             self.clear_bar_drag_visuals();
                             match drag {
@@ -1829,12 +1912,16 @@ impl PointerHandler for ShellApp {
                                     } else {
                                         self.close_all_popups();
                                         if let Some(pin) = self.pinned_apps.get(idx).cloned() {
-                                            let bin =
-                                                pin.exec.split_whitespace().next().unwrap_or(&pin.exec);
+                                            let bin = pin
+                                                .exec
+                                                .split_whitespace()
+                                                .next()
+                                                .unwrap_or(&pin.exec);
                                             if let Some(win) = self.all_windows.iter().find(|w| {
                                                 w.app_id.eq_ignore_ascii_case(bin)
                                                     || w.app_id.eq_ignore_ascii_case(&pin.exec)
-                                                    || w.app_id.eq_ignore_ascii_case(&pin.config_key)
+                                                    || w.app_id
+                                                        .eq_ignore_ascii_case(&pin.config_key)
                                             }) {
                                                 ipc_client::toggle_window(win.id);
                                             } else {
@@ -1868,7 +1955,8 @@ impl PointerHandler for ShellApp {
                                 }
                                 Some(TaskbarHit::TrayBtn(idx)) => {
                                     if let Some(item) = self.tray_items.get(idx) {
-                                        self.tray_worker.scroll(item, if steps < 0 { 15 } else { -15 });
+                                        self.tray_worker
+                                            .scroll(item, if steps < 0 { 15 } else { -15 });
                                     }
                                 }
                                 Some(TaskbarHit::TaskBtn(id)) => {
@@ -1970,4 +2058,3 @@ impl ProvidesRegistryState for ShellApp {
     }
     registry_handlers![OutputState, SeatState];
 }
-

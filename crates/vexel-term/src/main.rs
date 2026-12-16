@@ -52,7 +52,10 @@ use vexel_ui::{
 };
 use wayland_client::{
     globals::registry_queue_init,
-    protocol::{wl_data_device_manager::DndAction, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    protocol::{
+        wl_data_device_manager::DndAction, wl_data_source, wl_keyboard, wl_output, wl_pointer,
+        wl_seat, wl_shm, wl_surface,
+    },
     Connection, QueueHandle,
 };
 
@@ -60,7 +63,9 @@ use crate::grid::{GridPos, SearchMatch, TerminalGrid};
 use crate::palette::TerminalPalette;
 use crate::pty::Pty;
 use crate::renderer::{SearchOverlay, TabBarHit, TermContextMenu, TermMenuAction, TermRenderer};
-use crate::split::{find_neighbor, FocusDirection, PaneId, RemoveOutcome, SplitAxis, SplitId, SplitNode};
+use crate::split::{
+    find_neighbor, FocusDirection, PaneId, RemoveOutcome, SplitAxis, SplitId, SplitNode,
+};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -74,7 +79,10 @@ enum CloseTarget {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "vexel-term", about = "VEXEL DE Native High-Performance Wayland Terminal")]
+#[command(
+    name = "vexel-term",
+    about = "VEXEL DE Native High-Performance Wayland Terminal"
+)]
 struct Cli {
     /// Initial font size in points (overrides vexel.kdl terminal.font-size)
     #[arg(long)]
@@ -322,11 +330,15 @@ impl TermApp {
     }
 
     fn active_pane_mut(&mut self) -> Option<&mut PaneSession> {
-        self.tabs.get_mut(self.active_tab).and_then(TabSession::active_pane_mut)
+        self.tabs
+            .get_mut(self.active_tab)
+            .and_then(TabSession::active_pane_mut)
     }
 
     fn active_pane_ref(&self) -> Option<&PaneSession> {
-        self.tabs.get(self.active_tab).and_then(TabSession::active_pane)
+        self.tabs
+            .get(self.active_tab)
+            .and_then(TabSession::active_pane)
     }
 
     /// The buffer size `draw` renders into; pane layout and grid sizes must
@@ -422,7 +434,11 @@ impl TermApp {
         };
         let target_id = tab.active_pane;
         let (layouts, _) = TermRenderer::compute_layout_for_tree(&tab.tree, w, h, buf_scale);
-        let Some(target_rect) = layouts.iter().find(|l| l.pane_id == target_id).map(|l| l.rect) else {
+        let Some(target_rect) = layouts
+            .iter()
+            .find(|l| l.pane_id == target_id)
+            .map(|l| l.rect)
+        else {
             return;
         };
 
@@ -442,7 +458,9 @@ impl TermApp {
             SplitAxis::SideBySide => half_rect.w = ((target_rect.w - div_px) / 2).max(min_w),
             SplitAxis::TopBottom => half_rect.h = ((target_rect.h - div_px) / 2).max(min_h),
         }
-        let (cols, rows) = self.renderer.compute_grid_dims_for_rect(half_rect, buf_scale);
+        let (cols, rows) = self
+            .renderer
+            .compute_grid_dims_for_rect(half_rect, buf_scale);
         let cwd = tab
             .pane(target_id)
             .and_then(|p| p.pty.cwd())
@@ -454,7 +472,10 @@ impl TermApp {
             Ok(mut pane) => {
                 pane.grid.set_max_scrollback(self.app_cfg.scrollback_lines);
                 if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
-                    if tab_mut.tree.split_leaf(target_id, new_pane_id, split_id, axis) {
+                    if tab_mut
+                        .tree
+                        .split_leaf(target_id, new_pane_id, split_id, axis)
+                    {
                         tab_mut.panes.push(pane);
                         tab_mut.active_pane = new_pane_id;
                     }
@@ -480,7 +501,8 @@ impl TermApp {
             return;
         }
         let (w, h) = self.phys_size();
-        let (layouts, _) = TermRenderer::compute_layout_for_tree(&tab.tree, w, h, self.scale.factor() as f32);
+        let (layouts, _) =
+            TermRenderer::compute_layout_for_tree(&tab.tree, w, h, self.scale.factor() as f32);
         if let Some(next_id) = find_neighbor(&layouts, tab.active_pane, dir) {
             if let Some(tab_mut) = self.tabs.get_mut(self.active_tab) {
                 tab_mut.active_pane = next_id;
@@ -687,9 +709,7 @@ impl TermApp {
                 let raw = String::from_utf8_lossy(&out.stdout);
                 for line in raw.lines() {
                     let first = line.split(',').next().unwrap_or("").trim();
-                    if !first.is_empty()
-                        && !found.iter().any(|f| f.eq_ignore_ascii_case(first))
-                    {
+                    if !first.is_empty() && !found.iter().any(|f| f.eq_ignore_ascii_case(first)) {
                         found.push(first.to_string());
                     }
                 }
@@ -717,7 +737,8 @@ impl TermApp {
                 .iter()
                 .position(|p| p.eq_ignore_ascii_case(b))
                 .unwrap_or(usize::MAX);
-            pa.cmp(&pb).then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+            pa.cmp(&pb)
+                .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
         });
         found.truncate(8);
         self.mono_fonts = Some(found);
@@ -842,7 +863,10 @@ impl TermApp {
                 options: vec![
                     ("block".into(), vexel_i18n::t("ux.term_set_cursor_block")),
                     ("beam".into(), vexel_i18n::t("ux.term_set_cursor_beam")),
-                    ("underline".into(), vexel_i18n::t("ux.term_set_cursor_underline")),
+                    (
+                        "underline".into(),
+                        vexel_i18n::t("ux.term_set_cursor_underline"),
+                    ),
                 ],
                 selected: term_cfg.cursor_style.as_str().to_string(),
             },
@@ -870,7 +894,10 @@ impl TermApp {
                 options: vec![
                     ("both".into(), vexel_i18n::t("ux.term_set_focus_both")),
                     ("alt-arrows".into(), vexel_i18n::t("ux.term_set_focus_alt")),
-                    ("ctrl-shift-arrows".into(), vexel_i18n::t("ux.term_set_focus_ctrl_shift")),
+                    (
+                        "ctrl-shift-arrows".into(),
+                        vexel_i18n::t("ux.term_set_focus_ctrl_shift"),
+                    ),
                 ],
                 selected: app_cfg.pane_focus_keys.as_kdl_str().to_string(),
             },
@@ -879,8 +906,14 @@ impl TermApp {
                 label: vexel_i18n::t("ux.term_set_pane_resize"),
                 desc: None,
                 options: vec![
-                    ("ctrl-alt-arrows".into(), vexel_i18n::t("ux.term_set_resize_ctrl_alt")),
-                    ("alt-shift-arrows".into(), vexel_i18n::t("ux.term_set_resize_alt_shift")),
+                    (
+                        "ctrl-alt-arrows".into(),
+                        vexel_i18n::t("ux.term_set_resize_ctrl_alt"),
+                    ),
+                    (
+                        "alt-shift-arrows".into(),
+                        vexel_i18n::t("ux.term_set_resize_alt_shift"),
+                    ),
                 ],
                 selected: app_cfg.pane_resize_keys.as_kdl_str().to_string(),
             },
@@ -926,25 +959,23 @@ impl TermApp {
                     self.apply_effective_term_cfg(true);
                 }
             }
-            SettingsModalHit::Choice(21, act) => {
-                match act.as_str() {
-                    "new" => {
-                        self.app_cfg.create_profile(false);
-                        self.font_pt_manual = false;
-                        self.apply_effective_term_cfg(true);
-                    }
-                    "dup" => {
-                        self.app_cfg.create_profile(true);
-                        self.font_pt_manual = false;
-                        self.apply_effective_term_cfg(true);
-                    }
-                    "del" if self.app_cfg.delete_active_profile() => {
-                        self.font_pt_manual = false;
-                        self.apply_effective_term_cfg(true);
-                    }
-                    _ => {}
+            SettingsModalHit::Choice(21, act) => match act.as_str() {
+                "new" => {
+                    self.app_cfg.create_profile(false);
+                    self.font_pt_manual = false;
+                    self.apply_effective_term_cfg(true);
                 }
-            }
+                "dup" => {
+                    self.app_cfg.create_profile(true);
+                    self.font_pt_manual = false;
+                    self.apply_effective_term_cfg(true);
+                }
+                "del" if self.app_cfg.delete_active_profile() => {
+                    self.font_pt_manual = false;
+                    self.apply_effective_term_cfg(true);
+                }
+                _ => {}
+            },
             SettingsModalHit::Choice(22, val) => {
                 self.app_cfg.font_family = if val == "system" { None } else { Some(val) };
                 self.app_cfg.sync_to_active_profile();
@@ -1107,7 +1138,14 @@ impl TermApp {
         }
     }
 
-    fn handle_search_key(&mut self, sym: Keysym, utf8: Option<&str>, ctrl: bool, shift: bool, alt: bool) -> bool {
+    fn handle_search_key(
+        &mut self,
+        sym: Keysym,
+        utf8: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> bool {
         match sym {
             Keysym::Escape => {
                 self.search_open = false;
@@ -1145,7 +1183,12 @@ impl TermApp {
         }
     }
 
-    fn run_context_menu_action(&mut self, action: TermMenuAction, conn: &Connection, qh: &QueueHandle<Self>) {
+    fn run_context_menu_action(
+        &mut self,
+        action: TermMenuAction,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
         if let Some(menu) = self.context_menu.take() {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 if tab.pane(menu.pane_id).is_some() {
@@ -1180,9 +1223,10 @@ impl TermApp {
         };
         self.clipboard_text = text;
         if let Some(ref dd) = self.data_device {
-            let source = self
-                .data_device_manager
-                .create_copy_paste_source(qh, ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]);
+            let source = self.data_device_manager.create_copy_paste_source(
+                qh,
+                ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+            );
             source.set_selection(dd, self.last_serial);
             self.clipboard_source = Some(source);
         }
@@ -1197,7 +1241,8 @@ impl TermApp {
             pasted = Some(self.clipboard_text.clone());
         } else if let Some(ref dd) = self.data_device {
             if let Some(offer) = dd.data().selection_offer() {
-                if let Ok(mut pipe) = offer.receive("text/plain;charset=utf-8".into())
+                if let Ok(mut pipe) = offer
+                    .receive("text/plain;charset=utf-8".into())
                     .or_else(|_| offer.receive("UTF8_STRING".into()))
                     .or_else(|_| offer.receive("text/plain".into()))
                 {
@@ -1221,7 +1266,8 @@ impl TermApp {
                             events: libc::POLLIN,
                             revents: 0,
                         };
-                        let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(250) as i32) };
+                        let rc =
+                            unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(250) as i32) };
                         if rc <= 0 {
                             break;
                         }
@@ -1283,12 +1329,10 @@ impl TermApp {
         if self.settings_modal.open {
             self.ensure_mono_fonts();
         }
-        let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
-            phys_w as i32,
-            phys_h as i32,
-            stride,
-            shm_fmt,
-        ) else {
+        let Ok((buffer, shm_canvas)) =
+            self.pool
+                .create_buffer(phys_w as i32, phys_h as i32, stride, shm_fmt)
+        else {
             warn!("failed to allocate wl_shm buffer for vexel-term");
             return;
         };
@@ -1403,20 +1447,47 @@ impl TermApp {
 }
 
 impl CompositorHandler for TermApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
         if self.scale.set_integer_scale(new_factor) {
             self.sync_all_tab_sizes();
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending_since = None;
         if self.dirty {
             self.draw(qh);
         }
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for TermApp {
@@ -1444,8 +1515,18 @@ impl WindowHandler for TermApp {
         configure: WindowConfigure,
         _: u32,
     ) {
-        let new_w = configure.new_size.0.map(|v| v.get()).unwrap_or(self.width).max(320);
-        let new_h = configure.new_size.1.map(|v| v.get()).unwrap_or(self.height).max(200);
+        let new_w = configure
+            .new_size
+            .0
+            .map(|v| v.get())
+            .unwrap_or(self.width)
+            .max(320);
+        let new_h = configure
+            .new_size
+            .1
+            .map(|v| v.get())
+            .unwrap_or(self.height)
+            .max(200);
         let size_changed = new_w != self.width || new_h != self.height;
         self.width = new_w;
         self.height = new_h;
@@ -1475,7 +1556,13 @@ impl SeatHandler for TermApp {
             self.data_device = Some(self.data_device_manager.get_data_device(qh, &seat));
         }
     }
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
         }
@@ -1486,7 +1573,13 @@ impl SeatHandler for TermApp {
             self.data_device = Some(self.data_device_manager.get_data_device(qh, &seat));
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
         if cap == Capability::Pointer {
             if let Some(p) = self.pointer.take() {
                 p.release();
@@ -1502,40 +1595,143 @@ impl SeatHandler for TermApp {
 }
 
 impl DataDeviceHandler for TermApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wayland_client::protocol::wl_data_device::WlDataDevice, _: f64, _: f64, _: &wl_surface::WlSurface) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wayland_client::protocol::wl_data_device::WlDataDevice) {}
-    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wayland_client::protocol::wl_data_device::WlDataDevice, _: f64, _: f64) {}
-    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wayland_client::protocol::wl_data_device::WlDataDevice) {}
-    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wayland_client::protocol::wl_data_device::WlDataDevice) {}
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
+        _: f64,
+        _: f64,
+        _: &wl_surface::WlSurface,
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
+    ) {
+    }
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
+        _: f64,
+        _: f64,
+    ) {
+    }
+    fn selection(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
+    ) {
+    }
+    fn drop_performed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wayland_client::protocol::wl_data_device::WlDataDevice,
+    ) {
+    }
 }
 
 impl DataOfferHandler for TermApp {
-    fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut smithay_client_toolkit::data_device_manager::data_offer::DragOffer, _: DndAction) {}
-    fn selected_action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut smithay_client_toolkit::data_device_manager::data_offer::DragOffer, _: DndAction) {}
+    fn source_actions(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut smithay_client_toolkit::data_device_manager::data_offer::DragOffer,
+        _: DndAction,
+    ) {
+    }
+    fn selected_action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut smithay_client_toolkit::data_device_manager::data_offer::DragOffer,
+        _: DndAction,
+    ) {
+    }
 }
 
 impl DataSourceHandler for TermApp {
-    fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource, _: Option<String>) {}
-    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource, _mime: String, mut fd: WritePipe) {
+    fn accept_mime(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        _: Option<String>,
+    ) {
+    }
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        _mime: String,
+        mut fd: WritePipe,
+    ) {
         let _ = fd.write_all(self.clipboard_text.as_bytes());
     }
-    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource) {
+    fn cancelled(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+    ) {
         self.clipboard_source = None;
     }
-    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource) {}
-    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource) {}
-    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource, _: DndAction) {}
+    fn dnd_dropped(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+    ) {
+    }
+    fn dnd_finished(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+    ) {
+    }
+    fn action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        _: DndAction,
+    ) {
+    }
 }
 
 impl KeyboardHandler for TermApp {
-    fn enter(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        serial: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
         self.last_serial = serial;
         self.focused = true;
         self.dirty = true;
         self.draw(qh);
     }
 
-    fn leave(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, serial: u32) {
+    fn leave(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        serial: u32,
+    ) {
         self.last_serial = serial;
         self.focused = false;
         self.modifiers = Modifiers::default();
@@ -1544,7 +1740,14 @@ impl KeyboardHandler for TermApp {
         self.draw(qh);
     }
 
-    fn press_key(&mut self, conn: &Connection, qh: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {
+    fn press_key(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        serial: u32,
+        event: KeyEvent,
+    ) {
         self.last_serial = serial;
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
@@ -1613,7 +1816,10 @@ impl KeyboardHandler for TermApp {
             && !(ctrl && shift && matches!(event.keysym, Keysym::F | Keysym::f))
             && self.handle_search_key(event.keysym, event.utf8.as_deref(), ctrl, shift, alt)
         {
-            if !matches!(event.keysym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter) {
+            if !matches!(
+                event.keysym,
+                Keysym::Escape | Keysym::Return | Keysym::KP_Enter
+            ) {
                 self.key_repeater
                     .on_press((event.raw_code, event.keysym, event.utf8));
             }
@@ -1843,27 +2049,57 @@ impl KeyboardHandler for TermApp {
             .map(|p| p.grid.app_cursor_keys)
             .unwrap_or(false);
 
-        if let Some(bytes) = encode_key(event.keysym, event.utf8.as_deref(), ctrl, alt, shift, app_cursor) {
+        if let Some(bytes) = encode_key(
+            event.keysym,
+            event.utf8.as_deref(),
+            ctrl,
+            alt,
+            shift,
+            app_cursor,
+        ) {
             if let Some(pane) = self.active_pane_mut() {
                 pane.grid.selection = None;
                 pane.send_bytes(&bytes);
                 self.dirty = true;
             }
-            self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
+            self.key_repeater
+                .on_press((event.raw_code, event.keysym, event.utf8));
         }
     }
 
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
     }
 
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
         self.modifiers = modifiers;
     }
 }
 
 impl PointerHandler for TermApp {
-    fn pointer_frame(&mut self, conn: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
@@ -1897,7 +2133,9 @@ impl PointerHandler for TermApp {
                     }
 
                     if self.context_menu.is_some() {
-                        let next_mh = self.renderer.hit_test_menu(event.position.0, event.position.1);
+                        let next_mh = self
+                            .renderer
+                            .hit_test_menu(event.position.0, event.position.1);
                         if next_mh != self.renderer.hovered_menu {
                             self.renderer.hovered_menu = next_mh;
                             self.dirty = true;
@@ -1929,8 +2167,10 @@ impl PointerHandler for TermApp {
                     }
 
                     if let Some(split_id) = self.dragging_divider {
-                        let px = (event.position.0 * self.renderer.render_scale as f64).round() as i32;
-                        let py = (event.position.1 * self.renderer.render_scale as f64).round() as i32;
+                        let px =
+                            (event.position.0 * self.renderer.render_scale as f64).round() as i32;
+                        let py =
+                            (event.position.1 * self.renderer.render_scale as f64).round() as i32;
                         if let Some(div) = self
                             .renderer
                             .divider_layouts
@@ -1947,7 +2187,9 @@ impl PointerHandler for TermApp {
                         }
                         continue;
                     }
-                    let next_tab_hover = self.renderer.hit_test_tabbar(event.position.0, event.position.1);
+                    let next_tab_hover = self
+                        .renderer
+                        .hit_test_tabbar(event.position.0, event.position.1);
                     if next_tab_hover != self.renderer.hovered_tab {
                         self.renderer.hovered_tab = next_tab_hover;
                         self.dirty = true;
@@ -1989,7 +2231,10 @@ impl PointerHandler for TermApp {
                                         pane.grid.scroll_view(-1);
                                         self.dirty = true;
                                     }
-                                    let clamped_y = (py_f.clamp(rect.y as f32, (rect.bottom() - 1).max(rect.y) as f32) as f64)
+                                    let clamped_y = (py_f.clamp(
+                                        rect.y as f32,
+                                        (rect.bottom() - 1).max(rect.y) as f32,
+                                    ) as f64)
                                         / self.renderer.render_scale as f64;
                                     if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
                                         pane_id,
@@ -2026,7 +2271,11 @@ impl PointerHandler for TermApp {
                         self.dirty = true;
                     }
                 }
-                PointerEventKind::Press { button: BTN_LEFT, serial, .. } => {
+                PointerEventKind::Press {
+                    button: BTN_LEFT,
+                    serial,
+                    ..
+                } => {
                     self.last_serial = serial;
                     self.pointer_pos = event.position;
                     let px_f = (event.position.0 * self.renderer.render_scale as f64) as f32;
@@ -2046,7 +2295,8 @@ impl PointerHandler for TermApp {
 
                     if self.settings_modal.open {
                         let ui_s = ui_layout_scale(self.renderer.render_scale);
-                        let (redraw, action) = self.settings_modal.on_pointer_press(px_f, py_f, ui_s);
+                        let (redraw, action) =
+                            self.settings_modal.on_pointer_press(px_f, py_f, ui_s);
                         if let Some(act) = action {
                             self.handle_settings_action(act);
                         } else if redraw {
@@ -2056,7 +2306,10 @@ impl PointerHandler for TermApp {
                     }
 
                     if self.context_menu.is_some() {
-                        if let Some(act) = self.renderer.hit_test_menu(event.position.0, event.position.1) {
+                        if let Some(act) = self
+                            .renderer
+                            .hit_test_menu(event.position.0, event.position.1)
+                        {
                             self.run_context_menu_action(act, conn, qh);
                         } else {
                             self.context_menu = None;
@@ -2081,7 +2334,10 @@ impl PointerHandler for TermApp {
                         }
                     }
 
-                    if let Some(hit) = self.renderer.hit_test_tabbar(event.position.0, event.position.1) {
+                    if let Some(hit) = self
+                        .renderer
+                        .hit_test_tabbar(event.position.0, event.position.1)
+                    {
                         match hit {
                             TabBarHit::SelectTab(i) => {
                                 if i < self.tabs.len() {
@@ -2099,8 +2355,9 @@ impl PointerHandler for TermApp {
                         }
                         continue;
                     }
-                    if let Some((pane_id, sb, sb_hit)) =
-                        self.renderer.hit_test_scrollbar(event.position.0, event.position.1)
+                    if let Some((pane_id, sb, sb_hit)) = self
+                        .renderer
+                        .hit_test_scrollbar(event.position.0, event.position.1)
                     {
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                             if tab.pane(pane_id).is_some() {
@@ -2109,7 +2366,8 @@ impl PointerHandler for TermApp {
                             if let Some(pane) = tab.pane_mut(pane_id) {
                                 match sb_hit {
                                     ScrollbarHit::Thumb => {
-                                        self.dragging_scrollbar = Some((pane_id, py_f - sb.thumb.y));
+                                        self.dragging_scrollbar =
+                                            Some((pane_id, py_f - sb.thumb.y));
                                         self.dirty = true;
                                     }
                                     ScrollbarHit::TrackAbove => {
@@ -2128,10 +2386,15 @@ impl PointerHandler for TermApp {
                         }
                         continue;
                     }
-                    if let Some(div) = self.renderer.hit_test_divider(event.position.0, event.position.1) {
+                    if let Some(div) = self
+                        .renderer
+                        .hit_test_divider(event.position.0, event.position.1)
+                    {
                         let is_dbl = self
                             .last_divider_click
-                            .map(|(t, id)| t.elapsed() < Duration::from_millis(350) && id == div.split_id)
+                            .map(|(t, id)| {
+                                t.elapsed() < Duration::from_millis(350) && id == div.split_id
+                            })
                             .unwrap_or(false);
                         self.last_divider_click = Some((Instant::now(), div.split_id));
                         if is_dbl {
@@ -2147,7 +2410,9 @@ impl PointerHandler for TermApp {
                         continue;
                     }
                     let active = self.active_tab;
-                    let clicked_pane = self.renderer.hit_test_pane(event.position.0, event.position.1);
+                    let clicked_pane = self
+                        .renderer
+                        .hit_test_pane(event.position.0, event.position.1);
                     if let Some(tab) = self.tabs.get_mut(active) {
                         if let Some(pane_id) = clicked_pane {
                             if tab.pane(pane_id).is_some() && pane_id != tab.active_pane {
@@ -2168,7 +2433,10 @@ impl PointerHandler for TermApp {
                                 if !self.modifiers.shift && pane.grid.mouse_mode != 0 {
                                     let mods_bits = (if self.modifiers.alt { 8 } else { 0 })
                                         | (if self.modifiers.ctrl { 16 } else { 0 });
-                                    if let Some(seq) = pane.grid.encode_mouse_event(0, pos.col, pos.row, true, mods_bits) {
+                                    if let Some(seq) = pane
+                                        .grid
+                                        .encode_mouse_event(0, pos.col, pos.row, true, mods_bits)
+                                    {
                                         pane.send_bytes(&seq);
                                         continue;
                                     }
@@ -2177,7 +2445,9 @@ impl PointerHandler for TermApp {
                                 if self.modifiers.ctrl {
                                     if let Some(url) = pane.grid.extract_url_at(pos.row, pos.col) {
                                         info!(url = %url, "opening clicked terminal URL");
-                                        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                                        let _ = std::process::Command::new("xdg-open")
+                                            .arg(&url)
+                                            .spawn();
                                         continue;
                                     }
                                 }
@@ -2203,8 +2473,14 @@ impl PointerHandler for TermApp {
                                     // Select entire visible line
                                     let end_col = pane.grid.cols.saturating_sub(1);
                                     pane.grid.selection = Some((
-                                        GridPos { row: pos.row, col: 0 },
-                                        GridPos { row: pos.row, col: end_col },
+                                        GridPos {
+                                            row: pos.row,
+                                            col: 0,
+                                        },
+                                        GridPos {
+                                            row: pos.row,
+                                            col: end_col,
+                                        },
                                     ));
                                     self.selecting = false;
                                 } else if click_count == 2 {
@@ -2220,8 +2496,14 @@ impl PointerHandler for TermApp {
                                             c1 += 1;
                                         }
                                         pane.grid.selection = Some((
-                                            GridPos { row: pos.row, col: c0 },
-                                            GridPos { row: pos.row, col: c1 },
+                                            GridPos {
+                                                row: pos.row,
+                                                col: c0,
+                                            },
+                                            GridPos {
+                                                row: pos.row,
+                                                col: c1,
+                                            },
                                         ));
                                     }
                                     self.selecting = false;
@@ -2234,7 +2516,9 @@ impl PointerHandler for TermApp {
                         }
                     }
                 }
-                PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                PointerEventKind::Release {
+                    button: BTN_LEFT, ..
+                } => {
                     if self.settings_modal.on_pointer_release() {
                         self.dirty = true;
                     }
@@ -2258,7 +2542,10 @@ impl PointerHandler for TermApp {
                                         pane.grid.cols,
                                         pane.grid.rows,
                                     ) {
-                                        if let Some(seq) = pane.grid.encode_mouse_event(0, pos.col, pos.row, false, 0) {
+                                        if let Some(seq) = pane
+                                            .grid
+                                            .encode_mouse_event(0, pos.col, pos.row, false, 0)
+                                        {
                                             pane.send_bytes(&seq);
                                         }
                                     }
@@ -2279,13 +2566,20 @@ impl PointerHandler for TermApp {
                         }
                     }
                 }
-                PointerEventKind::Press { button: BTN_RIGHT, serial, .. } => {
+                PointerEventKind::Press {
+                    button: BTN_RIGHT,
+                    serial,
+                    ..
+                } => {
                     self.last_serial = serial;
                     self.pointer_pos = event.position;
                     if self.pending_close.is_some() || self.settings_modal.open {
                         continue;
                     }
-                    if let Some(pane_id) = self.renderer.hit_test_pane(event.position.0, event.position.1) {
+                    if let Some(pane_id) = self
+                        .renderer
+                        .hit_test_pane(event.position.0, event.position.1)
+                    {
                         let has_selection = self
                             .tabs
                             .get_mut(self.active_tab)
@@ -2308,13 +2602,20 @@ impl PointerHandler for TermApp {
                         self.dirty = true;
                     }
                 }
-                PointerEventKind::Press { button: BTN_MIDDLE, serial, .. } => {
+                PointerEventKind::Press {
+                    button: BTN_MIDDLE,
+                    serial,
+                    ..
+                } => {
                     self.last_serial = serial;
                     self.pointer_pos = event.position;
                     if self.pending_close.is_some() || self.settings_modal.open {
                         continue;
                     }
-                    if let Some(hit) = self.renderer.hit_test_tabbar(event.position.0, event.position.1) {
+                    if let Some(hit) = self
+                        .renderer
+                        .hit_test_tabbar(event.position.0, event.position.1)
+                    {
                         match hit {
                             TabBarHit::SelectTab(i) | TabBarHit::CloseTab(i) => {
                                 self.request_close_tab(i);
@@ -2323,7 +2624,10 @@ impl PointerHandler for TermApp {
                         }
                         continue;
                     }
-                    if let Some(pane_id) = self.renderer.hit_test_pane(event.position.0, event.position.1) {
+                    if let Some(pane_id) = self
+                        .renderer
+                        .hit_test_pane(event.position.0, event.position.1)
+                    {
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                             if tab.pane(pane_id).is_some() {
                                 tab.active_pane = pane_id;
@@ -2347,7 +2651,11 @@ impl PointerHandler for TermApp {
                     let delta = if vertical.discrete != 0 {
                         -vertical.discrete * 3
                     } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 { -3 } else { 3 }
+                        if vertical.absolute > 0.0 {
+                            -3
+                        } else {
+                            3
+                        }
                     } else {
                         0
                     };
@@ -2357,24 +2665,41 @@ impl PointerHandler for TermApp {
                         let py = self.pointer_pos.1;
                         let hovered_pane = self.renderer.hit_test_pane(px, py);
                         let pid = hovered_pane.unwrap_or_else(|| {
-                            self.tabs.get(self.active_tab).map(|t| t.active_pane).unwrap_or(0)
+                            self.tabs
+                                .get(self.active_tab)
+                                .map(|t| t.active_pane)
+                                .unwrap_or(0)
                         });
                         let active_tab = self.active_tab;
-                        if let Some(pane) = self.tabs.get_mut(active_tab).and_then(|t| t.pane_mut(pid)) {
+                        if let Some(pane) =
+                            self.tabs.get_mut(active_tab).and_then(|t| t.pane_mut(pid))
+                        {
                             if !shift_held && pane.grid.mouse_mode != 0 {
                                 // Wheel Up = button 64, Wheel Down = button 65
                                 let btn = if delta > 0 { 64u8 } else { 65u8 };
                                 let pos = self
                                     .renderer
-                                    .pixel_to_cell_in_pane(pid, px, py, pane.grid.cols, pane.grid.rows)
+                                    .pixel_to_cell_in_pane(
+                                        pid,
+                                        px,
+                                        py,
+                                        pane.grid.cols,
+                                        pane.grid.rows,
+                                    )
                                     .unwrap_or(GridPos { row: 0, col: 0 });
-                                if let Some(seq) = pane.grid.encode_mouse_event(btn, pos.col, pos.row, true, 0) {
+                                if let Some(seq) =
+                                    pane.grid.encode_mouse_event(btn, pos.col, pos.row, true, 0)
+                                {
                                     pane.send_bytes(&seq);
                                 }
                             } else if pane.grid.is_alt_screen() && pane.grid.alt_scroll {
                                 // Alternate screen wheel-to-arrows (less, man, git log)
                                 let seq: &[u8] = if delta > 0 {
-                                    if pane.grid.app_cursor_keys { b"\x1bOA" } else { b"\x1b[A" }
+                                    if pane.grid.app_cursor_keys {
+                                        b"\x1bOA"
+                                    } else {
+                                        b"\x1b[A"
+                                    }
                                 } else if pane.grid.app_cursor_keys {
                                     b"\x1bOB"
                                 } else {
@@ -2549,14 +2874,14 @@ fn encode_key(
     if ctrl {
         let raw = sym.raw();
         let ctrl_byte = match raw {
-            0x61..=0x7a => Some((raw - 0x60) as u8),       // a..z -> 1..26
-            0x41..=0x5a => Some((raw - 0x40) as u8),       // A..Z -> 1..26
-            0x20 | 0x40 => Some(0x00),                     // Ctrl+Space / Ctrl+@
-            0x5b => Some(0x1b),                            // Ctrl+[
-            0x5c => Some(0x1c),                            // Ctrl+\
-            0x5d => Some(0x1d),                            // Ctrl+]
-            0x5e => Some(0x1e),                            // Ctrl+^
-            0x5f => Some(0x1f),                            // Ctrl+_
+            0x61..=0x7a => Some((raw - 0x60) as u8), // a..z -> 1..26
+            0x41..=0x5a => Some((raw - 0x40) as u8), // A..Z -> 1..26
+            0x20 | 0x40 => Some(0x00),               // Ctrl+Space / Ctrl+@
+            0x5b => Some(0x1b),                      // Ctrl+[
+            0x5c => Some(0x1c),                      // Ctrl+\
+            0x5d => Some(0x1d),                      // Ctrl+]
+            0x5e => Some(0x1e),                      // Ctrl+^
+            0x5f => Some(0x1f),                      // Ctrl+_
             _ => None,
         };
         if let Some(b) = ctrl_byte {
@@ -2628,7 +2953,8 @@ fn resolve_effective_font_pt(term_cfg: &TerminalConfig, fonts_cfg: &FontConfig) 
 }
 
 fn load_initial_user_config() -> (TerminalConfig, FontConfig, Option<SystemTime>) {
-    let mtime = user_config_path().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    let mtime =
+        user_config_path().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
     let cfg = VexelConfig::load_layered().config;
     (cfg.terminal, cfg.fonts, mtime)
 }
@@ -2710,11 +3036,8 @@ fn main() {
     }
     let term_cfg = app_cfg.resolve_terminal_config(&base_term_cfg);
     apply_fonts_override(&mut theme, &fonts_cfg);
-    let palette = TerminalPalette::from_preset_or_theme(
-        term_cfg.theme.as_deref(),
-        &theme,
-        term_cfg.opacity,
-    );
+    let palette =
+        TerminalPalette::from_preset_or_theme(term_cfg.theme.as_deref(), &theme, term_cfg.opacity);
     let font_pt_manual = cli.font_size.is_some();
     let initial_font_pt = cli
         .font_size

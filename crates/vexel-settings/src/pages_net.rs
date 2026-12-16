@@ -723,11 +723,22 @@ impl SettingsRenderer {
             canvas.fill_rounded_rect(x, ey, w, eh, 6.0 * s, c_surface.with_alpha(110));
             canvas.stroke_rounded_rect(x, ey, w, eh, 6.0 * s, 1.3 * s, c_accent);
 
-            let ehdr = vexel_i18n::tf("settings.network.ip4_editor_hdr", &[("name", &net.edit_name)]);
+            let ehdr = vexel_i18n::tf(
+                "settings.network.ip4_editor_hdr",
+                &[("name", &net.edit_name)],
+            );
             let man_lbl = vexel_i18n::t("settings.network.ip4_manual");
             let ip_tabs = [
-                ("DHCP (Auto)", !net.edit_manual, SettingsHit::NetEditSetManual(false)),
-                (man_lbl.as_str(), net.edit_manual, SettingsHit::NetEditSetManual(true)),
+                (
+                    "DHCP (Auto)",
+                    !net.edit_manual,
+                    SettingsHit::NetEditSetManual(false),
+                ),
+                (
+                    man_lbl.as_str(),
+                    net.edit_manual,
+                    SettingsHit::NetEditSetManual(true),
+                ),
             ];
             let tabs_left = self.draw_underline_tabs(
                 canvas,
@@ -764,9 +775,24 @@ impl SettingsRenderer {
 
             let col_w = ((w - 40.0 * s) / 3.0).max(110.0 * s);
             let fields = [
-                ("IPv4 / CIDR", &net.edit_addr, "192.168.1.50/24", NetTextField::Ip4Addr),
-                ("Gateway", &net.edit_gateway, "192.168.1.1", NetTextField::Ip4Gateway),
-                ("DNS", &net.edit_dns, "1.1.1.1,9.9.9.9", NetTextField::Ip4Dns),
+                (
+                    "IPv4 / CIDR",
+                    &net.edit_addr,
+                    "192.168.1.50/24",
+                    NetTextField::Ip4Addr,
+                ),
+                (
+                    "Gateway",
+                    &net.edit_gateway,
+                    "192.168.1.1",
+                    NetTextField::Ip4Gateway,
+                ),
+                (
+                    "DNS",
+                    &net.edit_dns,
+                    "1.1.1.1,9.9.9.9",
+                    NetTextField::Ip4Dns,
+                ),
             ];
             for (i, (flbl, val, ph, kind)) in fields.into_iter().enumerate() {
                 let fx = x + 12.0 * s + (i as f32) * (col_w + 8.0 * s);

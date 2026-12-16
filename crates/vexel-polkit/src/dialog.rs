@@ -148,9 +148,8 @@ impl PromptApp {
     }
 
     fn hit_test(&self, px: f32, py: f32) -> Option<DialogHit> {
-        let inside = |(x, y, w, h): (f32, f32, f32, f32)| {
-            px >= x && px <= x + w && py >= y && py <= y + h
-        };
+        let inside =
+            |(x, y, w, h): (f32, f32, f32, f32)| px >= x && px <= x + w && py >= y && py <= y + h;
         if let Some(eye) = self.eye_rect {
             if eye.contains(px, py) {
                 return Some(DialogHit::Eye);
@@ -188,21 +187,23 @@ impl PromptApp {
 
         let c_surface =
             Color::from_hex_or(&self.theme.colors.surface, Color::rgba(26, 30, 40, 255));
-        let c_title =
-            Color::from_hex_or(&self.theme.colors.titlebar, Color::rgba(20, 24, 32, 255));
-        let c_border =
-            Color::from_hex_or(&self.theme.colors.border, Color::rgba(52, 58, 74, 255));
+        let c_title = Color::from_hex_or(&self.theme.colors.titlebar, Color::rgba(20, 24, 32, 255));
+        let c_border = Color::from_hex_or(&self.theme.colors.border, Color::rgba(52, 58, 74, 255));
         let c_accent =
             Color::from_hex_or(&self.theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let c_accent_txt = Color::from_hex_or(&self.theme.colors.accent_text, Color::WHITE);
-        let c_text =
-            Color::from_hex_or(&self.theme.colors.text_primary, Color::rgba(238, 242, 248, 255));
+        let c_text = Color::from_hex_or(
+            &self.theme.colors.text_primary,
+            Color::rgba(238, 242, 248, 255),
+        );
         let c_text_sec = Color::from_hex_or(
             &self.theme.colors.text_secondary,
             Color::rgba(164, 174, 194, 255),
         );
-        let c_muted =
-            Color::from_hex_or(&self.theme.colors.text_muted, Color::rgba(112, 122, 142, 255));
+        let c_muted = Color::from_hex_or(
+            &self.theme.colors.text_muted,
+            Color::rgba(112, 122, 142, 255),
+        );
         let c_err = Color::from_hex_or(&self.theme.colors.err, Color::rgba(235, 92, 102, 255));
 
         let ui_font = Some(self.theme.typography.ui_font.as_str());
@@ -287,7 +288,10 @@ impl PromptApp {
             canvas,
             &vexel_i18n::tf(
                 "polkit.user_action",
-                &[("user", &self.req.username), ("action", &self.req.action_id)],
+                &[
+                    ("user", &self.req.username),
+                    ("action", &self.req.action_id),
+                ],
             ),
             (18.0 * s) as i32,
             meta_y as i32,
@@ -324,9 +328,27 @@ impl PromptApp {
         self.eye_rect = None;
 
         if self.checking {
-            canvas.fill_rounded_rect(inp_x, inp_y, inp_w, inp_h, 7.0 * s, Color::rgba(0, 0, 0, 80));
-            canvas.stroke_rounded_rect(inp_x, inp_y, inp_w, inp_h, 7.0 * s, (1.5 * s).max(1.0), c_border);
-            let elapsed = self.checking_since.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+            canvas.fill_rounded_rect(
+                inp_x,
+                inp_y,
+                inp_w,
+                inp_h,
+                7.0 * s,
+                Color::rgba(0, 0, 0, 80),
+            );
+            canvas.stroke_rounded_rect(
+                inp_x,
+                inp_y,
+                inp_w,
+                inp_h,
+                7.0 * s,
+                (1.5 * s).max(1.0),
+                c_border,
+            );
+            let elapsed = self
+                .checking_since
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
             draw_spinner(
                 canvas,
                 inp_x + 20.0 * s,
@@ -601,7 +623,8 @@ pub fn show_auth_prompt(
                     _ => InputKey::Other,
                 };
                 if matches!(
-                    app.password_input.handle_key(key, utf8.as_deref(), false, false, false),
+                    app.password_input
+                        .handle_key(key, utf8.as_deref(), false, false, false),
                     TextInputEvent::Changed
                 ) {
                     app.req.error_hint.clear();
@@ -662,7 +685,11 @@ pub fn show_auth_prompt(
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle = if app.checking || app.error_shake_start.is_some() { 16 } else { 250 };
+            let idle = if app.checking || app.error_shake_start.is_some() {
+                16
+            } else {
+                250
+            };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 {
@@ -687,19 +714,48 @@ pub fn show_auth_prompt(
 }
 
 impl CompositorHandler for PromptApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
         if self.scale.set_integer_scale(new_factor) {
             self.dirty = true;
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for PromptApp {
-    fn output_state(&mut self) -> &mut OutputState { &mut self.output_state }
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
@@ -709,16 +765,31 @@ impl LayerShellHandler for PromptApp {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
         self.done = Some(PromptOutcome::Cancelled);
     }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &LayerSurface,
+        _: LayerSurfaceConfigure,
+        _: u32,
+    ) {
         self.configured = true;
         self.dirty = true;
     }
 }
 
 impl SeatHandler for PromptApp {
-    fn seat_state(&mut self) -> &mut SeatState { &mut self.seat_state }
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             if let Ok(kb) = self.seat_state.get_keyboard(qh, &seat, None) {
                 self.keyboard = Some(kb);
@@ -730,23 +801,57 @@ impl SeatHandler for PromptApp {
             }
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
         if capability == Capability::Keyboard {
-            if let Some(kb) = self.keyboard.take() { kb.release(); }
+            if let Some(kb) = self.keyboard.take() {
+                kb.release();
+            }
         }
         if capability == Capability::Pointer {
-            if let Some(ptr) = self.pointer.take() { ptr.release(); }
+            if let Some(ptr) = self.pointer.take() {
+                ptr.release();
+            }
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
 impl KeyboardHandler for PromptApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.key_repeater.clear();
     }
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
         if event.keysym == Keysym::Escape {
             self.key_repeater.clear();
             self.done = Some(PromptOutcome::Cancelled);
@@ -763,7 +868,11 @@ impl KeyboardHandler for PromptApp {
             Keysym::Right => InputKey::Right,
             Keysym::Home => InputKey::Home,
             Keysym::End => InputKey::End,
-            _ => event.keysym.key_char().map(InputKey::Char).unwrap_or(InputKey::Other),
+            _ => event
+                .keysym
+                .key_char()
+                .map(InputKey::Char)
+                .unwrap_or(InputKey::Other),
         };
         match self.password_input.handle_key(
             key,
@@ -779,8 +888,11 @@ impl KeyboardHandler for PromptApp {
             TextInputEvent::Changed => {
                 self.req.error_hint.clear();
                 self.dirty = true;
-                if matches!(event.keysym, Keysym::BackSpace | Keysym::Delete) || event.utf8.is_some() {
-                    self.key_repeater.on_press((event.raw_code, event.keysym, event.utf8));
+                if matches!(event.keysym, Keysym::BackSpace | Keysym::Delete)
+                    || event.utf8.is_some()
+                {
+                    self.key_repeater
+                        .on_press((event.raw_code, event.keysym, event.utf8));
                 }
             }
             TextInputEvent::Moved => {
@@ -789,10 +901,26 @@ impl KeyboardHandler for PromptApp {
             TextInputEvent::Cancelled | TextInputEvent::Ignored => {}
         }
     }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        self.key_repeater.on_release_if(|(code, _, _)| *code == event.raw_code);
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
     }
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
         let caps_changed = self.modifiers.caps_lock != modifiers.caps_lock;
         self.modifiers = modifiers;
         if caps_changed {
@@ -802,7 +930,13 @@ impl KeyboardHandler for PromptApp {
 }
 
 impl PointerHandler for PromptApp {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
         let bs = self.scale.factor();
         for ev in events {
             let px = (ev.position.0 * bs) as f32;
@@ -841,7 +975,9 @@ impl PointerHandler for PromptApp {
 }
 
 impl ShmHandler for PromptApp {
-    fn shm_state(&mut self) -> &mut Shm { &mut self.shm }
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
 }
 
 delegate_compositor!(PromptApp);
@@ -861,6 +997,8 @@ delegate_layer!(PromptApp);
 delegate_registry!(PromptApp);
 
 impl ProvidesRegistryState for PromptApp {
-    fn registry(&mut self) -> &mut RegistryState { &mut self.registry_state }
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
     registry_handlers![OutputState, SeatState];
 }

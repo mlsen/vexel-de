@@ -91,9 +91,10 @@ impl NetworkBookmark {
             return false;
         }
         match self.protocol {
-            NetworkProtocol::Smb => {
-                self.share.trim_matches('/').eq_ignore_ascii_case(m.share.trim_matches('/'))
-            }
+            NetworkProtocol::Smb => self
+                .share
+                .trim_matches('/')
+                .eq_ignore_ascii_case(m.share.trim_matches('/')),
             NetworkProtocol::Nfs => {
                 normalize_nfs_export(&self.share) == normalize_nfs_export(&m.share)
             }
@@ -272,9 +273,17 @@ pub fn parse_network_uri(raw: &str) -> Option<ParsedNetworkUri> {
 fn split_auth_host(auth_host: &str) -> (String, String, String) {
     if let Some((auth, host)) = auth_host.rsplit_once('@') {
         if let Some((dom, user)) = auth.split_once(';') {
-            (dom.trim().to_string(), user.trim().to_string(), host.trim().to_string())
+            (
+                dom.trim().to_string(),
+                user.trim().to_string(),
+                host.trim().to_string(),
+            )
         } else {
-            (String::new(), auth.trim().to_string(), host.trim().to_string())
+            (
+                String::new(),
+                auth.trim().to_string(),
+                host.trim().to_string(),
+            )
         }
     } else {
         (String::new(), String::new(), auth_host.trim().to_string())
@@ -448,7 +457,10 @@ pub fn discover_network_mounts() -> Vec<NetworkMount> {
             let path = item.path();
             let name = item.file_name().to_string_lossy().into_owned();
             if let Some(m) = parse_gvfs_entry_name(&name, path) {
-                if !mounts.iter().any(|existing| existing.mount_point == m.mount_point) {
+                if !mounts
+                    .iter()
+                    .any(|existing| existing.mount_point == m.mount_point)
+                {
                     mounts.push(m);
                 }
             }
@@ -650,9 +662,10 @@ fn find_gvfs_mount_for(proto: NetworkProtocol, host: &str, share: &str) -> Optio
                 && m.protocol == proto
                 && m.host.eq_ignore_ascii_case(host)
                 && match proto {
-                    NetworkProtocol::Smb => {
-                        m.share.trim_matches('/').eq_ignore_ascii_case(share.trim_matches('/'))
-                    }
+                    NetworkProtocol::Smb => m
+                        .share
+                        .trim_matches('/')
+                        .eq_ignore_ascii_case(share.trim_matches('/')),
                     NetworkProtocol::Nfs => {
                         normalize_nfs_export(&m.share) == normalize_nfs_export(share)
                     }
@@ -735,7 +748,10 @@ fn mount_smb(
     password: &str,
 ) -> Result<PathBuf, String> {
     // Try userspace GVFS first for anonymous/guest SMB mounts (zero polkit prompt!)
-    if username.is_empty() && password.is_empty() && has_command("gio") && gvfs_runtime_dir().is_dir()
+    if username.is_empty()
+        && password.is_empty()
+        && has_command("gio")
+        && gvfs_runtime_dir().is_dir()
     {
         let uri = format!("smb://{host}/{share}");
         if let Ok(out) = Command::new("gio")
@@ -806,13 +822,7 @@ fn mount_nfs(host: &str, export: &str) -> Result<PathBuf, String> {
         fs::create_dir_all(&mp).map_err(|e| format!("Mountpoint-Fehler: {e}"))?;
 
         let out = cmd
-            .args([
-                "-t",
-                "nfs",
-                "-o",
-                "soft,timeo=50,retrans=2",
-                &source,
-            ])
+            .args(["-t", "nfs", "-o", "soft,timeo=50,retrans=2", &source])
             .arg(&mp)
             .stdin(Stdio::null())
             .output()
@@ -863,7 +873,10 @@ pub fn unmount_network_share(mount: &NetworkMount) -> Result<(), String> {
             if out.status.success() {
                 Ok(())
             } else {
-                Err(vexel_i18n::tf("files.err.unmount_failed", &[("error", &run_cmd_err(&out))]))
+                Err(vexel_i18n::tf(
+                    "files.err.unmount_failed",
+                    &[("error", &run_cmd_err(&out))],
+                ))
             }
         }
         MountBackend::Kernel => {
@@ -891,7 +904,10 @@ pub fn unmount_network_share(mount: &NetworkMount) -> Result<(), String> {
                 cleanup_managed_mount_dir(&mount.mount_point);
                 Ok(())
             } else {
-                Err(vexel_i18n::tf("files.err.unmount_failed", &[("error", &run_cmd_err(&out))]))
+                Err(vexel_i18n::tf(
+                    "files.err.unmount_failed",
+                    &[("error", &run_cmd_err(&out))],
+                ))
             }
         }
     }
@@ -920,7 +936,9 @@ pub fn discover_remote_shares(
     match protocol {
         NetworkProtocol::Smb => {
             if !has_command("smbclient") {
-                return Err("smbclient nicht installiert (Freigabe bitte manuell eingeben).".into());
+                return Err(
+                    "smbclient nicht installiert (Freigabe bitte manuell eingeben).".into(),
+                );
             }
             let _cred_guard;
             let mut cmd = Command::new("smbclient");
@@ -1019,7 +1037,9 @@ pub fn spawn_mount_task(req: ConnectRequest, tx: Sender<NetworkEvent>) {
                             protocol: req.protocol,
                             host: req.host.trim().to_string(),
                             share: match req.protocol {
-                                NetworkProtocol::Smb => req.share.trim().trim_matches('/').to_string(),
+                                NetworkProtocol::Smb => {
+                                    req.share.trim().trim_matches('/').to_string()
+                                }
                                 NetworkProtocol::Nfs => normalize_nfs_export(&req.share),
                             },
                             username: req.username.trim().to_string(),
@@ -1067,16 +1087,18 @@ pub fn spawn_discover_shares_task(
 ) {
     let _ = thread::Builder::new()
         .name("vexel-net-probe".into())
-        .spawn(move || match discover_remote_shares(protocol, &host, &username, &domain, &password) {
-            Ok(shares) => {
-                let _ = tx.send(NetworkEvent::SharesDiscovered {
-                    protocol,
-                    host,
-                    shares,
-                });
-            }
-            Err(e) => {
-                let _ = tx.send(NetworkEvent::DiscoverError(e));
+        .spawn(move || {
+            match discover_remote_shares(protocol, &host, &username, &domain, &password) {
+                Ok(shares) => {
+                    let _ = tx.send(NetworkEvent::SharesDiscovered {
+                        protocol,
+                        host,
+                        shares,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(NetworkEvent::DiscoverError(e));
+                }
             }
         });
 }

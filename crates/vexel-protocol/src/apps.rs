@@ -36,7 +36,10 @@ pub fn welcome_done_marker_path() -> Option<PathBuf> {
 /// Create the Welcome Guide marker (and its parent directory).
 pub fn mark_welcome_done() -> std::io::Result<()> {
     let path = welcome_done_marker_path().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "HOME / XDG_STATE_HOME not set")
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "HOME / XDG_STATE_HOME not set",
+        )
     })?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -455,7 +458,9 @@ impl TermAppConfig {
     }
 
     pub fn to_kdl_string(&self) -> String {
-        let mut out = String::from("// VEXEL Terminal — App-Einstellungen & Profile (~/.config/vexel/apps/term.kdl)\n\n");
+        let mut out = String::from(
+            "// VEXEL Terminal — App-Einstellungen & Profile (~/.config/vexel/apps/term.kdl)\n\n",
+        );
         out.push_str(&format!(
             "active-profile \"{}\"\n",
             kdl_escape(&self.active_profile)
@@ -466,7 +471,11 @@ impl TermAppConfig {
         ));
         out.push_str(&format!(
             "confirm-close-busy {}\n",
-            if self.confirm_close_busy { "true" } else { "false" }
+            if self.confirm_close_busy {
+                "true"
+            } else {
+                "false"
+            }
         ));
         out.push_str(&format!(
             "pane-focus-keys \"{}\"\n",
@@ -643,7 +652,9 @@ impl TermAppConfig {
 
     pub fn save(&self) -> Result<Option<SystemTime>, ConfigError> {
         let Some(path) = app_config_path("term") else {
-            return Err(ConfigError::Invalid("HOME / XDG_CONFIG_HOME not set".into()));
+            return Err(ConfigError::Invalid(
+                "HOME / XDG_CONFIG_HOME not set".into(),
+            ));
         };
         self.save_to_file(&path)?;
         Ok(file_mtime(&path))
@@ -657,9 +668,15 @@ impl TermAppConfig {
     pub fn resolve_terminal_config(&self, base: &TerminalConfig) -> TerminalConfig {
         TerminalConfig {
             theme: self.theme.clone().or_else(|| base.theme.clone()),
-            font_family: self.font_family.clone().or_else(|| base.font_family.clone()),
+            font_family: self
+                .font_family
+                .clone()
+                .or_else(|| base.font_family.clone()),
             font_size: self.font_size.unwrap_or(base.font_size).clamp(8.0, 24.0),
-            line_height: self.line_height.unwrap_or(base.line_height).clamp(0.85, 1.60),
+            line_height: self
+                .line_height
+                .unwrap_or(base.line_height)
+                .clamp(0.85, 1.60),
             padding: self.padding.unwrap_or(base.padding).clamp(0, 32),
             cursor_style: self.cursor_style.unwrap_or(base.cursor_style),
             opacity: self.opacity.unwrap_or(base.opacity).clamp(0.50, 1.00),
@@ -764,7 +781,9 @@ trim-trailing-whitespace {}\n",
 
     pub fn save(&self) -> Result<(), ConfigError> {
         let Some(path) = app_config_path("edit") else {
-            return Err(ConfigError::Invalid("HOME / XDG_CONFIG_HOME not set".into()));
+            return Err(ConfigError::Invalid(
+                "HOME / XDG_CONFIG_HOME not set".into(),
+            ));
         };
         atomic_write(&path, &self.to_kdl_string())
     }
@@ -858,7 +877,9 @@ confirm-delete {}\n",
 
     pub fn save(&self) -> Result<(), ConfigError> {
         let Some(path) = app_config_path("files") else {
-            return Err(ConfigError::Invalid("HOME / XDG_CONFIG_HOME not set".into()));
+            return Err(ConfigError::Invalid(
+                "HOME / XDG_CONFIG_HOME not set".into(),
+            ));
         };
         atomic_write(&path, &self.to_kdl_string())
     }
@@ -928,7 +949,9 @@ slideshow-secs {}\n",
 
     pub fn save(&self) -> Result<(), ConfigError> {
         let Some(path) = app_config_path("view") else {
-            return Err(ConfigError::Invalid("HOME / XDG_CONFIG_HOME not set".into()));
+            return Err(ConfigError::Invalid(
+                "HOME / XDG_CONFIG_HOME not set".into(),
+            ));
         };
         atomic_write(&path, &self.to_kdl_string())
     }
@@ -990,7 +1013,9 @@ persist-history {}\n",
 
     pub fn save(&self) -> Result<(), ConfigError> {
         let Some(path) = app_config_path("clip") else {
-            return Err(ConfigError::Invalid("HOME / XDG_CONFIG_HOME not set".into()));
+            return Err(ConfigError::Invalid(
+                "HOME / XDG_CONFIG_HOME not set".into(),
+            ));
         };
         atomic_write(&path, &self.to_kdl_string())
     }
@@ -1058,19 +1083,25 @@ impl ShotAppConfig {
     }
 
     pub fn to_kdl_string(&self) -> String {
-        let mut out = String::from("// VEXEL Shot — App-Einstellungen (~/.config/vexel/apps/shot.kdl)\n\n");
+        let mut out =
+            String::from("// VEXEL Shot — App-Einstellungen (~/.config/vexel/apps/shot.kdl)\n\n");
         if let Some(ref dir) = self.save_dir {
             out.push_str(&format!("save-dir \"{}\"\n", kdl_escape(dir)));
         }
         out.push_str(&format!("delay-secs {}\n", self.delay_secs.clamp(1, 30)));
         out.push_str(&format!("copy-after-save {}\n", self.copy_after_save));
-        out.push_str(&format!("default-color {}\n", self.default_color.clamp(0, 4)));
+        out.push_str(&format!(
+            "default-color {}\n",
+            self.default_color.clamp(0, 4)
+        ));
         out
     }
 
     pub fn save(&self) -> Result<(), ConfigError> {
         let Some(path) = app_config_path("shot") else {
-            return Err(ConfigError::Invalid("HOME / XDG_CONFIG_HOME not set".into()));
+            return Err(ConfigError::Invalid(
+                "HOME / XDG_CONFIG_HOME not set".into(),
+            ));
         };
         atomic_write(&path, &self.to_kdl_string())
     }

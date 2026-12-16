@@ -9,10 +9,7 @@ use serde::{Deserialize, Serialize};
 const EMBEDDED_EN: &str = include_str!("../../../locales/en.toml");
 const EMBEDDED_DE: &str = include_str!("../../../locales/de.toml");
 
-const BUILTIN_LOCALES: &[(&str, &str)] = &[
-    ("en", EMBEDDED_EN),
-    ("de", EMBEDDED_DE),
-];
+const BUILTIN_LOCALES: &[(&str, &str)] = &[("en", EMBEDDED_EN), ("de", EMBEDDED_DE)];
 
 /// Metadata and regional formatting conventions for a locale.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,8 +186,9 @@ struct I18nState {
 
 impl I18nState {
     fn build(config_locale: Option<&str>) -> Self {
-        let fallback = load_catalog("en")
-            .unwrap_or_else(|| Catalog::from_toml_str(EMBEDDED_EN).expect("embedded en.toml valid"));
+        let fallback = load_catalog("en").unwrap_or_else(|| {
+            Catalog::from_toml_str(EMBEDDED_EN).expect("embedded en.toml valid")
+        });
 
         let (configured, raw_tag) = resolve_locale_spec(config_locale);
         let candidates = locale_candidates(&raw_tag);
@@ -288,14 +286,18 @@ pub fn set_locale(spec: &str) -> String {
 
 impl I18nState {
     fn build_ignoring_env_override(spec: Option<&str>) -> Self {
-        let fallback = load_catalog("en")
-            .unwrap_or_else(|| Catalog::from_toml_str(EMBEDDED_EN).expect("embedded en.toml valid"));
+        let fallback = load_catalog("en").unwrap_or_else(|| {
+            Catalog::from_toml_str(EMBEDDED_EN).expect("embedded en.toml valid")
+        });
 
         let (configured, raw_tag) = match spec.map(str::trim) {
             Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("auto") => {
                 (s.to_string(), s.to_string())
             }
-            _ => ("auto".to_string(), env_locale_tag().unwrap_or_else(|| "en".to_string())),
+            _ => (
+                "auto".to_string(),
+                env_locale_tag().unwrap_or_else(|| "en".to_string()),
+            ),
         };
 
         let candidates = locale_candidates(&raw_tag);
@@ -507,7 +509,13 @@ pub fn month_name(month: u32) -> String {
     state_lock()
         .read()
         .ok()
-        .and_then(|s| s.active().meta.months.get(month.saturating_sub(1) as usize).cloned())
+        .and_then(|s| {
+            s.active()
+                .meta
+                .months
+                .get(month.saturating_sub(1) as usize)
+                .cloned()
+        })
         .unwrap_or_else(|| format!("{month:02}"))
 }
 
@@ -531,7 +539,13 @@ pub fn weekday_name(weekday_mon0: u32) -> String {
     state_lock()
         .read()
         .ok()
-        .and_then(|s| s.active().meta.weekdays.get((weekday_mon0 % 7) as usize).cloned())
+        .and_then(|s| {
+            s.active()
+                .meta
+                .weekdays
+                .get((weekday_mon0 % 7) as usize)
+                .cloned()
+        })
         .unwrap_or_default()
 }
 
@@ -591,10 +605,24 @@ pub fn format_short_date(year: i32, month: u32, day: u32) -> String {
 pub fn format_long_date(year: i32, month: u32, day: u32, weekday_mon0: u32) -> String {
     if let Ok(s) = state_lock().read() {
         let meta = &s.active().meta;
-        return apply_date_template(&meta.long_date_format, meta, year, month, day, Some(weekday_mon0));
+        return apply_date_template(
+            &meta.long_date_format,
+            meta,
+            year,
+            month,
+            day,
+            Some(weekday_mon0),
+        );
     }
     let meta = LocaleMeta::default();
-    apply_date_template(&meta.long_date_format, &meta, year, month, day, Some(weekday_mon0))
+    apply_date_template(
+        &meta.long_date_format,
+        &meta,
+        year,
+        month,
+        day,
+        Some(weekday_mon0),
+    )
 }
 
 fn format_time_with(time_24h: bool, hour: u32, minute: u32) -> String {
@@ -628,7 +656,11 @@ pub fn format_datetime(year: i32, month: u32, day: u32, hour: u32, minute: u32) 
         let t = format_time_with(meta.time_24h, hour, minute);
         return format!("{d} {t}");
     }
-    format!("{} {}", format_date(year, month, day), format_time(hour, minute))
+    format!(
+        "{} {}",
+        format_date(year, month, day),
+        format_time(hour, minute)
+    )
 }
 
 /// Formats a floating-point number using the active locale's decimal separator.
@@ -674,7 +706,11 @@ fn apply_date_template(
 ) -> String {
     let m_idx = month.saturating_sub(1) as usize;
     let m_name = meta.months.get(m_idx).map(String::as_str).unwrap_or("");
-    let m_short = meta.months_short.get(m_idx).map(String::as_str).unwrap_or("");
+    let m_short = meta
+        .months_short
+        .get(m_idx)
+        .map(String::as_str)
+        .unwrap_or("");
     let wd_name = weekday_mon0
         .and_then(|w| meta.weekdays.get((w % 7) as usize))
         .map(String::as_str)
@@ -709,11 +745,7 @@ pub fn desktop_locale_candidates() -> Vec<String> {
 
     let mut out = Vec::new();
     // Strip encoding (.UTF-8) and modifier (@euro)
-    let stripped = raw
-        .split(['.', '@'])
-        .next()
-        .unwrap_or("")
-        .replace('-', "_");
+    let stripped = raw.split(['.', '@']).next().unwrap_or("").replace('-', "_");
     let raw_lang = stripped
         .split('_')
         .next()
@@ -797,7 +829,9 @@ fn env_locale_tag() -> Option<String> {
 /// Normalizes a POSIX/BCP-47 locale tag (e.g. `"de_DE.UTF-8"`, `"en-GB"`) into ordered catalog lookup codes.
 pub fn locale_candidates(tag: &str) -> Vec<String> {
     let cleaned = tag.trim();
-    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("c") || cleaned.eq_ignore_ascii_case("posix")
+    if cleaned.is_empty()
+        || cleaned.eq_ignore_ascii_case("c")
+        || cleaned.eq_ignore_ascii_case("posix")
         || cleaned.to_ascii_lowercase().starts_with("c.")
         || cleaned.to_ascii_lowercase().starts_with("posix.")
     {
@@ -1020,7 +1054,10 @@ ui {
 }
 "#;
         assert_eq!(extract_locale_from_kdl(sample), Some("de".to_string()));
-        assert_eq!(extract_locale_from_kdl("// locale \"de\"\ntheme \"x\""), None);
+        assert_eq!(
+            extract_locale_from_kdl("// locale \"de\"\ntheme \"x\""),
+            None
+        );
     }
 
     #[test]
@@ -1028,7 +1065,10 @@ ui {
         set_locale("de");
         assert_eq!(current_locale(), "de");
         assert_eq!(format_date(2026, 12, 5), "05.12.2026");
-        assert_eq!(format_long_date(2026, 12, 12, 5), "Samstag, 12. Dezember 2026");
+        assert_eq!(
+            format_long_date(2026, 12, 12, 5),
+            "Samstag, 12. Dezember 2026"
+        );
         assert_eq!(format_time(9, 5), "09:05");
         assert_eq!(format_decimal(12.5, 1), "12,5");
 
@@ -1041,7 +1081,10 @@ ui {
         set_locale("en");
         assert_eq!(current_locale(), "en");
         assert_eq!(format_date(2026, 12, 5), "2026-12-05");
-        assert_eq!(format_long_date(2026, 12, 12, 5), "Saturday, December 12, 2026");
+        assert_eq!(
+            format_long_date(2026, 12, 12, 5),
+            "Saturday, December 12, 2026"
+        );
         assert_eq!(format_decimal(12.5, 1), "12.5");
         assert_eq!(pick_desktop_localized(&entries, "Name"), Some("Files"));
     }

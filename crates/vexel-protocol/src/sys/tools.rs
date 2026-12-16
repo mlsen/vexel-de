@@ -71,7 +71,11 @@ pub fn parse_lpstat_output(p_out: &str, d_out: &str, v_out: &str) -> Vec<Printer
             uri,
         });
     }
-    printers.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)));
+    printers.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     printers
 }
 
@@ -153,7 +157,12 @@ pub fn set_default_printer(name: &str) -> Result<String, String> {
 pub fn print_test_page(name: &str) -> Result<String, String> {
     let body = format!("VEXEL DE Test Page\nPrinter: {name}\nStatus: OK\n");
     cmd_result_msg(
-        run_cmd_with_stdin_timeout("lp", &["-d", name, "-t", "VEXEL Test Page"], &body, Duration::from_secs(6)),
+        run_cmd_with_stdin_timeout(
+            "lp",
+            &["-d", name, "-t", "VEXEL Test Page"],
+            &body,
+            Duration::from_secs(6),
+        ),
         &format!("Test page queued on {name}"),
     )
 }
@@ -260,7 +269,12 @@ fn json_bool(v: Option<&Value>) -> bool {
 /// The volume on `node` (a partition, or a filesystem on a whole disk), if it
 /// is a partition or carries a filesystem or mount.
 fn volume_entry(node: &Value, removable: bool) -> Option<DiskPartition> {
-    let str_of = |key: &str| node.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let str_of = |key: &str| {
+        node.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
     let kind = str_of("type");
     let fstype = str_of("fstype");
     let mountpoint = str_of("mountpoint");
@@ -301,7 +315,11 @@ pub fn parse_lsblk_json(json_str: &str) -> DisksSnapshot {
     for d in devs {
         let kind = d.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let name = d.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if kind != "disk" || name.starts_with("loop") || name.starts_with("zram") || name.starts_with("ram") {
+        if kind != "disk"
+            || name.starts_with("loop")
+            || name.starts_with("zram")
+            || name.starts_with("ram")
+        {
             continue;
         }
         let rm = json_bool(d.get("rm"));
@@ -310,7 +328,11 @@ pub fn parse_lsblk_json(json_str: &str) -> DisksSnapshot {
         collect_partitions(d, rm, &mut partitions);
         snap.devices.push(DiskDevice {
             name: name.to_string(),
-            path: d.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            path: d
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
             model: d
                 .get("model")
                 .and_then(|v| v.as_str())
@@ -351,21 +373,33 @@ pub fn query_disks_snapshot() -> DisksSnapshot {
 
 pub fn mount_partition(dev_path: &str) -> Result<String, String> {
     cmd_result_msg(
-        run_cmd_timeout("udisksctl", &["mount", "-b", dev_path], Duration::from_secs(8)),
+        run_cmd_timeout(
+            "udisksctl",
+            &["mount", "-b", dev_path],
+            Duration::from_secs(8),
+        ),
         &format!("Mounted {dev_path}"),
     )
 }
 
 pub fn unmount_partition(dev_path: &str) -> Result<String, String> {
     cmd_result_msg(
-        run_cmd_timeout("udisksctl", &["unmount", "-b", dev_path], Duration::from_secs(8)),
+        run_cmd_timeout(
+            "udisksctl",
+            &["unmount", "-b", dev_path],
+            Duration::from_secs(8),
+        ),
         &format!("Unmounted {dev_path}"),
     )
 }
 
 pub fn eject_disk(dev_path: &str) -> Result<String, String> {
     cmd_result_msg(
-        run_cmd_timeout("udisksctl", &["power-off", "-b", dev_path], Duration::from_secs(8)),
+        run_cmd_timeout(
+            "udisksctl",
+            &["power-off", "-b", dev_path],
+            Duration::from_secs(8),
+        ),
         &format!("Safely ejected {dev_path}"),
     )
 }
@@ -427,7 +461,11 @@ pub fn query_default_apps() -> Vec<DefaultAppSlot> {
             "image/png",
             &["image/png", "image/jpeg", "image/webp", "image/gif"],
         ),
-        ("mail", "x-scheme-handler/mailto", &["x-scheme-handler/mailto"]),
+        (
+            "mail",
+            "x-scheme-handler/mailto",
+            &["x-scheme-handler/mailto"],
+        ),
     ];
 
     let mut by_mime: HashMap<String, Vec<DefaultAppCandidate>> = HashMap::new();
@@ -441,7 +479,11 @@ pub fn query_default_apps() -> Vec<DefaultAppSlot> {
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            let Some(id) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            let Some(id) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
                 continue;
             };
             if !seen_ids.insert(id.clone()) {
@@ -592,7 +634,17 @@ mod tests {
         assert_eq!(snap.devices.len(), 2);
         let vda = &snap.devices[0].partitions;
         assert_eq!(vda.len(), 1);
-        assert_eq!((vda[0].path.as_str(), vda[0].mountpoint.as_str(), vda[0].fstype.as_str()), ("/dev/vda", "/", "ext4"));
-        assert!(snap.devices[1].partitions.is_empty(), "blank disk has no volume");
+        assert_eq!(
+            (
+                vda[0].path.as_str(),
+                vda[0].mountpoint.as_str(),
+                vda[0].fstype.as_str()
+            ),
+            ("/dev/vda", "/", "ext4")
+        );
+        assert!(
+            snap.devices[1].partitions.is_empty(),
+            "blank disk has no volume"
+        );
     }
 }

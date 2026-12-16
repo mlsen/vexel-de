@@ -39,9 +39,9 @@ use wayland_client::{
 
 use crate::capture::{
     copy_png_to_clipboard, copy_text_to_clipboard, default_screenshot_path_in, encode_cropped_png,
-    focused_window_selection, is_recording_active, open_in_viewer, query_wm_outputs,
-    query_wm_theme, query_wm_windows, render_annotations, request_wm_capture,
-    frame_selection_to_global_logical, run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording,
+    focused_window_selection, frame_selection_to_global_logical, is_recording_active,
+    open_in_viewer, query_wm_outputs, query_wm_theme, query_wm_windows, render_annotations,
+    request_wm_capture, run_ocr_on_png, save_png_file, spawn_via_wm, start_region_recording,
     stop_active_recording, Annotation, CapturedFrame, ToolKind,
 };
 
@@ -51,17 +51,52 @@ const BTN_RIGHT: u32 = 0x111;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelDragMode {
     New,
-    Move { off_x: i32, off_y: i32, w: i32, h: i32 },
-    Resize { left: bool, right: bool, top: bool, bottom: bool },
+    Move {
+        off_x: i32,
+        off_y: i32,
+        w: i32,
+        h: i32,
+    },
+    Resize {
+        left: bool,
+        right: bool,
+        top: bool,
+        bottom: bool,
+    },
 }
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 const PALETTE: [Color; 5] = [
-    Color { r: 239, g: 68, b: 68, a: 255 },   // Red
-    Color { r: 250, g: 204, b: 21, a: 255 },  // Yellow
-    Color { r: 34, g: 197, b: 94, a: 255 },   // Green
-    Color { r: 59, g: 130, b: 246, a: 255 },  // Blue
-    Color { r: 255, g: 255, b: 255, a: 255 }, // White
+    Color {
+        r: 239,
+        g: 68,
+        b: 68,
+        a: 255,
+    }, // Red
+    Color {
+        r: 250,
+        g: 204,
+        b: 21,
+        a: 255,
+    }, // Yellow
+    Color {
+        r: 34,
+        g: 197,
+        b: 94,
+        a: 255,
+    }, // Green
+    Color {
+        r: 59,
+        g: 130,
+        b: 246,
+        a: 255,
+    }, // Blue
+    Color {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    }, // White
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,7 +282,12 @@ impl ShotApp {
         }
         if copy {
             let ok = copy_png_to_clipboard(&png);
-            info!(clipboard_ok = ok, width = w, height = h, "copied screenshot to clipboard");
+            info!(
+                clipboard_ok = ok,
+                width = w,
+                height = h,
+                "copied screenshot to clipboard"
+            );
             if ok {
                 vexel_ui::send_desktop_notification(
                     "VEXEL Shot",
@@ -287,7 +327,13 @@ impl ShotApp {
         match run_ocr_on_png(&png) {
             Ok(txt) if !txt.is_empty() => {
                 let _ = copy_text_to_clipboard(&txt);
-                let preview: String = txt.lines().next().unwrap_or(&txt).chars().take(80).collect();
+                let preview: String = txt
+                    .lines()
+                    .next()
+                    .unwrap_or(&txt)
+                    .chars()
+                    .take(80)
+                    .collect();
                 vexel_ui::send_desktop_notification(
                     &vexel_i18n::t("shot.ocr_title"),
                     &vexel_i18n::t("shot.ocr_copied"),
@@ -423,11 +469,18 @@ impl ShotApp {
         render_annotations(&mut bright, &self.annotations, 0.0, 0.0, sx, sy);
 
         dimmed.copy_from(&bright);
-        dimmed.fill_rect_fast(0, 0, phys_w as i32, phys_h as i32, Color::rgba(8, 10, 15, 128));
+        dimmed.fill_rect_fast(
+            0,
+            0,
+            phys_w as i32,
+            phys_h as i32,
+            Color::rgba(8, 10, 15, 128),
+        );
 
         canvas.copy_from(&dimmed);
 
-        self.shm_argb.resize((phys_w as usize) * (phys_h as usize) * 4, 0);
+        self.shm_argb
+            .resize((phys_w as usize) * (phys_h as usize) * 4, 0);
         canvas.write_wl_shm_argb8888(&mut self.shm_argb);
 
         self.base_bright = Some(bright);
@@ -464,13 +517,14 @@ impl ShotApp {
 
         let c_surface =
             Color::from_hex_or(&self.theme.colors.surface, Color::rgba(25, 29, 39, 245));
-        let c_border =
-            Color::from_hex_or(&self.theme.colors.border, Color::rgba(58, 65, 82, 255));
+        let c_border = Color::from_hex_or(&self.theme.colors.border, Color::rgba(58, 65, 82, 255));
         let c_accent =
             Color::from_hex_or(&self.theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let c_accent_txt = Color::from_hex_or(&self.theme.colors.accent_text, Color::WHITE);
-        let c_text =
-            Color::from_hex_or(&self.theme.colors.text_primary, Color::rgba(238, 242, 248, 255));
+        let c_text = Color::from_hex_or(
+            &self.theme.colors.text_primary,
+            Color::rgba(238, 242, 248, 255),
+        );
         let c_ok = Color::from_hex_or(&self.theme.colors.ok, Color::rgba(82, 206, 142, 255));
 
         let ui_font = Some(self.theme.typography.ui_font.as_str());
@@ -539,9 +593,14 @@ impl ShotApp {
             let mid_x = x0 + rw / 2;
             let mid_y = y0 + rh / 2;
             for (hx, hy) in [
-                (x0, y0), (mid_x, y0), (x1, y0),
-                (x0, mid_y), (x1, mid_y),
-                (x0, y1), (mid_x, y1), (x1, y1),
+                (x0, y0),
+                (mid_x, y0),
+                (x1, y0),
+                (x0, mid_y),
+                (x1, mid_y),
+                (x0, y1),
+                (mid_x, y1),
+                (x1, y1),
             ] {
                 canvas.fill_rect_fast(hx - half - 1, hy - half - 1, hs + 2, hs + 2, c_accent);
                 canvas.fill_rect_fast(hx - half, hy - half, hs, hs, Color::WHITE);
@@ -612,7 +671,9 @@ impl ShotApp {
         let tb_x = (w - tb_w) * 0.5;
         let top_overlapped = self
             .selection
-            .map(|(_, fy0, _, fy1)| fy0.min(fy1) * sy < tb_h + 26.0 * s && fy0.max(fy1) * sy < h - tb_h - 32.0 * s)
+            .map(|(_, fy0, _, fy1)| {
+                fy0.min(fy1) * sy < tb_h + 26.0 * s && fy0.max(fy1) * sy < h - tb_h - 32.0 * s
+            })
             .unwrap_or(false);
         let tb_y = if top_overlapped {
             h - tb_h - 14.0 * s
@@ -678,7 +739,13 @@ impl ShotApp {
                     ..Default::default()
                 },
             );
-            self.hits.push(HitRect { x: tx, y: by, w: bw, h: bh, hit });
+            self.hits.push(HitRect {
+                x: tx,
+                y: by,
+                w: bw,
+                h: bh,
+                hit,
+            });
             tx += bw + 4.0 * s;
         }
 
@@ -712,16 +779,76 @@ impl ShotApp {
 
         // Right-aligned action buttons
         let actions = [
-            (ShotHit::Cancel, "Esc".to_string(), 38.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::OpenViewer, "View".to_string(), 46.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::Record, vexel_i18n::t("shot.btn_record"), 48.0 * s, Color::rgba(220, 60, 72, 210), Color::rgba(255, 255, 255, 255)),
-            (ShotHit::Ocr, vexel_i18n::t("shot.btn_ocr"), 44.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::Save, vexel_i18n::t("shot.btn_save"), 70.0 * s, c_ok.with_alpha(215), Color::rgba(12, 16, 22, 255)),
-            (ShotHit::Copy, vexel_i18n::t("shot.btn_copy"), 66.0 * s, c_accent, c_accent_txt),
-            (ShotHit::DelayedRecapture, format!("{}s", self.app_cfg.delay_secs), 34.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::WindowCapture, vexel_i18n::t("shot.btn_window"), 54.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::FullScreen, vexel_i18n::t("shot.btn_full"), 38.0 * s, Color::rgba(0, 0, 0, 60), c_text),
-            (ShotHit::Undo, vexel_i18n::t("shot.btn_undo"), 42.0 * s, Color::rgba(0, 0, 0, 60), c_text),
+            (
+                ShotHit::Cancel,
+                "Esc".to_string(),
+                38.0 * s,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::OpenViewer,
+                "View".to_string(),
+                46.0 * s,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::Record,
+                vexel_i18n::t("shot.btn_record"),
+                48.0 * s,
+                Color::rgba(220, 60, 72, 210),
+                Color::rgba(255, 255, 255, 255),
+            ),
+            (
+                ShotHit::Ocr,
+                vexel_i18n::t("shot.btn_ocr"),
+                44.0 * s,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::Save,
+                vexel_i18n::t("shot.btn_save"),
+                70.0 * s,
+                c_ok.with_alpha(215),
+                Color::rgba(12, 16, 22, 255),
+            ),
+            (
+                ShotHit::Copy,
+                vexel_i18n::t("shot.btn_copy"),
+                66.0 * s,
+                c_accent,
+                c_accent_txt,
+            ),
+            (
+                ShotHit::DelayedRecapture,
+                format!("{}s", self.app_cfg.delay_secs),
+                34.0 * s,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::WindowCapture,
+                vexel_i18n::t("shot.btn_window"),
+                54.0 * s,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::FullScreen,
+                vexel_i18n::t("shot.btn_full"),
+                38.0 * s,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::Undo,
+                vexel_i18n::t("shot.btn_undo"),
+                42.0 * s,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
         ];
         let mut rx = tb_x + tb_w - 8.0 * s;
         for (hit, lbl, bw, bg, fg) in actions {
@@ -748,7 +875,13 @@ impl ShotApp {
                     ..Default::default()
                 },
             );
-            self.hits.push(HitRect { x: rx, y: by, w: bw, h: bh, hit });
+            self.hits.push(HitRect {
+                x: rx,
+                y: by,
+                w: bw,
+                h: bh,
+                hit,
+            });
             rx -= 4.0 * s;
         }
 
@@ -819,23 +952,52 @@ impl ShotApp {
 }
 
 impl CompositorHandler for ShotApp {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
         if self.scale.set_integer_scale(new_factor) {
             self.base_dirty = true;
             self.shm_full_dirty = true;
             self.dirty = true;
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending = false;
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for ShotApp {
-    fn output_state(&mut self) -> &mut OutputState { &mut self.output_state }
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
@@ -845,7 +1007,14 @@ impl LayerShellHandler for ShotApp {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
         self.exit = true;
     }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, configure: LayerSurfaceConfigure, _: u32) {
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _: u32,
+    ) {
         if configure.new_size.0 > 0 {
             self.width = configure.new_size.0;
         }
@@ -858,9 +1027,17 @@ impl LayerShellHandler for ShotApp {
 }
 
 impl SeatHandler for ShotApp {
-    fn seat_state(&mut self) -> &mut SeatState { &mut self.seat_state }
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             if let Ok(kb) = self.seat_state.get_keyboard(qh, &seat, None) {
                 self.keyboard = Some(kb);
@@ -872,22 +1049,57 @@ impl SeatHandler for ShotApp {
             }
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
         if capability == Capability::Keyboard {
-            if let Some(kb) = self.keyboard.take() { kb.release(); }
+            if let Some(kb) = self.keyboard.take() {
+                kb.release();
+            }
         }
         if capability == Capability::Pointer {
-            if let Some(ptr) = self.pointer.take() { ptr.release(); }
+            if let Some(ptr) = self.pointer.take() {
+                ptr.release();
+            }
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
 impl KeyboardHandler for ShotApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+    }
 
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
         if ctrl && !self.modifiers.alt && !shift && event.keysym == Keysym::comma {
@@ -946,7 +1158,8 @@ impl KeyboardHandler for ShotApp {
             Keysym::Up => self.nudge_selection(0.0, if shift { -10.0 } else { -1.0 }),
             Keysym::Down => self.nudge_selection(0.0, if shift { 10.0 } else { 1.0 }),
             Keysym::f | Keysym::F => {
-                self.selection = Some((0.0, 0.0, self.frame.width as f32, self.frame.height as f32));
+                self.selection =
+                    Some((0.0, 0.0, self.frame.width as f32, self.frame.height as f32));
                 self.dirty = true;
             }
             Keysym::v | Keysym::V => {
@@ -991,14 +1204,36 @@ impl KeyboardHandler for ShotApp {
         }
     }
 
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
         self.modifiers = modifiers;
     }
 }
 
 impl PointerHandler for ShotApp {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
         let bs = self.scale.factor();
         for ev in events {
             let px = (ev.position.0 * bs) as f32;
@@ -1032,16 +1267,29 @@ impl PointerHandler for ShotApp {
                                 self.selection = Some((nx0, ny0, nx0 + w as f32, ny0 + h as f32));
                                 self.dirty = true;
                             }
-                            SelDragMode::Resize { left, right, top, bottom } => {
+                            SelDragMode::Resize {
+                                left,
+                                right,
+                                top,
+                                bottom,
+                            } => {
                                 if let Some((ax0, ay0, ax1, ay1)) = self.selection {
                                     let mut x0 = ax0.min(ax1);
                                     let mut y0 = ay0.min(ay1);
                                     let mut x1 = ax0.max(ax1);
                                     let mut y1 = ay0.max(ay1);
-                                    if left { x0 = fx.clamp(0.0, (x1 - 8.0).max(0.0)); }
-                                    if right { x1 = fx.clamp((x0 + 8.0).min(fw), fw); }
-                                    if top { y0 = fy.clamp(0.0, (y1 - 8.0).max(0.0)); }
-                                    if bottom { y1 = fy.clamp((y0 + 8.0).min(fh), fh); }
+                                    if left {
+                                        x0 = fx.clamp(0.0, (x1 - 8.0).max(0.0));
+                                    }
+                                    if right {
+                                        x1 = fx.clamp((x0 + 8.0).min(fw), fw);
+                                    }
+                                    if top {
+                                        y0 = fy.clamp(0.0, (y1 - 8.0).max(0.0));
+                                    }
+                                    if bottom {
+                                        y1 = fy.clamp((y0 + 8.0).min(fh), fh);
+                                    }
                                     self.selection = Some((x0, y0, x1, y1));
                                     self.dirty = true;
                                 }
@@ -1138,7 +1386,10 @@ impl PointerHandler for ShotApp {
                                 self.dirty = true;
                             }
                             ShotHit::DelayedRecapture => {
-                                spawn_via_wm(&format!("vexel-shot --delay {}", self.app_cfg.delay_secs));
+                                spawn_via_wm(&format!(
+                                    "vexel-shot --delay {}",
+                                    self.app_cfg.delay_secs
+                                ));
                                 self.exit = true;
                             }
                             ShotHit::Copy => self.finish_capture(true, false, false),
@@ -1163,16 +1414,37 @@ impl PointerHandler for ShotApp {
                             self.dirty = true;
                         }
                         ToolKind::Rect => {
-                            self.active_draw = Some(Annotation::Rect { x0: fx, y0: fy, x1: fx, y1: fy, color: col });
+                            self.active_draw = Some(Annotation::Rect {
+                                x0: fx,
+                                y0: fy,
+                                x1: fx,
+                                y1: fy,
+                                color: col,
+                            });
                         }
                         ToolKind::Arrow => {
-                            self.active_draw = Some(Annotation::Arrow { x0: fx, y0: fy, x1: fx, y1: fy, color: col });
+                            self.active_draw = Some(Annotation::Arrow {
+                                x0: fx,
+                                y0: fy,
+                                x1: fx,
+                                y1: fy,
+                                color: col,
+                            });
                         }
                         ToolKind::Highlight => {
-                            self.active_draw = Some(Annotation::Highlight { x0: fx, y0: fy, x1: fx, y1: fy, color: col });
+                            self.active_draw = Some(Annotation::Highlight {
+                                x0: fx,
+                                y0: fy,
+                                x1: fx,
+                                y1: fy,
+                                color: col,
+                            });
                         }
                         ToolKind::Freehand => {
-                            self.active_draw = Some(Annotation::Freehand { points: vec![(fx, fy)], color: col });
+                            self.active_draw = Some(Annotation::Freehand {
+                                points: vec![(fx, fy)],
+                                color: col,
+                            });
                         }
                         ToolKind::Blur => {
                             self.active_draw = Some(Annotation::Blur {
@@ -1217,7 +1489,9 @@ impl PointerHandler for ShotApp {
 }
 
 impl ShmHandler for ShotApp {
-    fn shm_state(&mut self) -> &mut Shm { &mut self.shm }
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
 }
 
 delegate_compositor!(ShotApp);
@@ -1239,7 +1513,9 @@ delegate_layer!(ShotApp);
 delegate_registry!(ShotApp);
 
 impl ProvidesRegistryState for ShotApp {
-    fn registry(&mut self) -> &mut RegistryState { &mut self.registry_state }
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
     registry_handlers![OutputState, SeatState];
 }
 
@@ -1335,13 +1611,8 @@ fn main() {
 
     let wl_surface = compositor_state.create_surface(&qh);
     let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&wl_surface, &qh);
-    let layer = layer_shell.create_layer_surface(
-        &qh,
-        wl_surface,
-        Layer::Overlay,
-        Some("vexel-shot"),
-        None,
-    );
+    let layer =
+        layer_shell.create_layer_surface(&qh, wl_surface, Layer::Overlay, Some("vexel-shot"), None);
     layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
     layer.set_exclusive_zone(-1);
     layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
@@ -1424,7 +1695,11 @@ fn main() {
             break;
         }
 
-        let poll_ms = if app.dirty && app.frame_pending { 8 } else { 250 };
+        let poll_ms = if app.dirty && app.frame_pending {
+            8
+        } else {
+            250
+        };
         if let Some(guard) = event_queue.prepare_read() {
             let mut pfd = libc::pollfd {
                 fd: guard.connection_fd().as_raw_fd(),

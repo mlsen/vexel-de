@@ -119,7 +119,8 @@ mod tests {
 
     #[test]
     fn detects_stamp_rewrites_only() {
-        let tmp = std::env::temp_dir().join(format!("vexel-appearance-test-{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("vexel-appearance-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let mut w = AppearanceWatcher::watching(&tmp);
         assert!(w.fd().is_some());

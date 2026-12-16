@@ -200,10 +200,8 @@ impl SettingsRenderer {
             } else {
                 "System"
             };
-            let ntp_srv_desc = vexel_i18n::tf(
-                "settings.time.ntp_server_desc",
-                &[("active", active_srv)],
-            );
+            let ntp_srv_desc =
+                vexel_i18n::tf("settings.time.ntp_server_desc", &[("active", active_srv)]);
             self.draw_row_info(
                 canvas,
                 text,
@@ -355,7 +353,8 @@ impl SettingsRenderer {
 
         // Row 2: Timezone Searchable Dropdown (Popular + ALL system timezones!)
         let row_h = 54.0 * s;
-        let mut tz_items: Vec<DropdownItem> = Vec::with_capacity(POPULAR_TIMEZONES.len() + snap.timezones.len());
+        let mut tz_items: Vec<DropdownItem> =
+            Vec::with_capacity(POPULAR_TIMEZONES.len() + snap.timezones.len());
         for &tz in POPULAR_TIMEZONES {
             tz_items.push(DropdownItem {
                 label: tz.to_string(),
@@ -388,7 +387,11 @@ impl SettingsRenderer {
             dd_w,
             dd_h,
             DropdownId::Timezone,
-            if snap.timezone.is_empty() { "UTC" } else { &snap.timezone },
+            if snap.timezone.is_empty() {
+                "UTC"
+            } else {
+                &snap.timezone
+            },
             st.open_dropdown == Some(DropdownId::Timezone),
             st.hovered == Some(&tz_dd_hit),
             true,

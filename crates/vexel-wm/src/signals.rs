@@ -66,7 +66,9 @@ pub fn install_shutdown_handler(handle: &LoopHandle<'static, VexelState>) -> io:
             |_, fd, state| {
                 let mut buf = [0u8; 16];
                 // SAFETY: reading into a local buffer from our own non-blocking pipe
-                let n = unsafe { libc::read(fd.as_fd().as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                let n = unsafe {
+                    libc::read(fd.as_fd().as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                };
                 if n > 0 {
                     info!(signal = buf[0], "shutdown signal received, exiting cleanly");
                     state.request_exit();

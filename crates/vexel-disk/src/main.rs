@@ -30,9 +30,7 @@ use smithay_client_toolkit::{
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::Theme;
-use vexel_ui::{
-    query_wm_locale, query_wm_theme, Canvas, KeyRepeater, ScrollbarHit, TextEngine,
-};
+use vexel_ui::{query_wm_locale, query_wm_theme, Canvas, KeyRepeater, ScrollbarHit, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -51,10 +49,26 @@ const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frapp
 
 #[derive(Debug, Clone)]
 enum PendingConfirm {
-    TrashNode { node_id: usize, path: PathBuf, name: String, size: u64 },
-    DeleteNode { node_id: usize, path: PathBuf, name: String, size: u64 },
-    RunCleanup { kind: CleanupKind, size: u64 },
-    DeleteSnapshot { id: u64, date: String },
+    TrashNode {
+        node_id: usize,
+        path: PathBuf,
+        name: String,
+        size: u64,
+    },
+    DeleteNode {
+        node_id: usize,
+        path: PathBuf,
+        name: String,
+        size: u64,
+    },
+    RunCleanup {
+        kind: CleanupKind,
+        size: u64,
+    },
+    DeleteSnapshot {
+        id: u64,
+        date: String,
+    },
 }
 
 struct ScanProgress {
@@ -271,46 +285,52 @@ impl DiskApp {
             return;
         };
         match action {
-            PendingConfirm::TrashNode { node_id, path, name, .. } => {
-                match move_to_trash(&path) {
-                    Ok(()) => {
-                        if let Some(tree) = &mut self.tree {
-                            if tree.full_path(node_id) == path {
-                                tree.remove_node(node_id);
-                            }
-                            self.selected_node = tree
-                                .node(self.current_node)
-                                .and_then(|n| n.children.first().copied());
+            PendingConfirm::TrashNode {
+                node_id,
+                path,
+                name,
+                ..
+            } => match move_to_trash(&path) {
+                Ok(()) => {
+                    if let Some(tree) = &mut self.tree {
+                        if tree.full_path(node_id) == path {
+                            tree.remove_node(node_id);
                         }
-                        self.worker.send(WorkerCmd::RefreshVolumes);
-                        self.set_status(
-                            vexel_i18n::tf("disk.status.trashed", &[("name", &name)]),
-                            false,
-                        );
+                        self.selected_node = tree
+                            .node(self.current_node)
+                            .and_then(|n| n.children.first().copied());
                     }
-                    Err(err) => self.set_status(err, true),
+                    self.worker.send(WorkerCmd::RefreshVolumes);
+                    self.set_status(
+                        vexel_i18n::tf("disk.status.trashed", &[("name", &name)]),
+                        false,
+                    );
                 }
-            }
-            PendingConfirm::DeleteNode { node_id, path, name, .. } => {
-                match delete_permanently(&path) {
-                    Ok(()) => {
-                        if let Some(tree) = &mut self.tree {
-                            if tree.full_path(node_id) == path {
-                                tree.remove_node(node_id);
-                            }
-                            self.selected_node = tree
-                                .node(self.current_node)
-                                .and_then(|n| n.children.first().copied());
+                Err(err) => self.set_status(err, true),
+            },
+            PendingConfirm::DeleteNode {
+                node_id,
+                path,
+                name,
+                ..
+            } => match delete_permanently(&path) {
+                Ok(()) => {
+                    if let Some(tree) = &mut self.tree {
+                        if tree.full_path(node_id) == path {
+                            tree.remove_node(node_id);
                         }
-                        self.worker.send(WorkerCmd::RefreshVolumes);
-                        self.set_status(
-                            vexel_i18n::tf("disk.status.deleted", &[("name", &name)]),
-                            false,
-                        );
+                        self.selected_node = tree
+                            .node(self.current_node)
+                            .and_then(|n| n.children.first().copied());
                     }
-                    Err(err) => self.set_status(err, true),
+                    self.worker.send(WorkerCmd::RefreshVolumes);
+                    self.set_status(
+                        vexel_i18n::tf("disk.status.deleted", &[("name", &name)]),
+                        false,
+                    );
                 }
-            }
+                Err(err) => self.set_status(err, true),
+            },
             PendingConfirm::RunCleanup { kind, .. } => {
                 let lbl = vexel_i18n::tf(
                     "disk.clean.running",
@@ -389,7 +409,9 @@ impl DiskApp {
                 let now = Instant::now();
                 let is_double = self
                     .last_click
-                    .map(|(prev_id, at)| prev_id == nid && now.duration_since(at) <= Duration::from_millis(380))
+                    .map(|(prev_id, at)| {
+                        prev_id == nid && now.duration_since(at) <= Duration::from_millis(380)
+                    })
                     .unwrap_or(false);
                 self.last_click = Some((nid, now));
                 if is_double {
@@ -438,8 +460,7 @@ impl DiskApp {
             }
             DiskHit::CreateSnapshot => {
                 self.cleanup_busy = Some((vexel_i18n::t("disk.snap.loading"), Instant::now()));
-                self.worker
-                    .send(WorkerCmd::CreateSnapshot(String::new()));
+                self.worker.send(WorkerCmd::CreateSnapshot(String::new()));
                 self.dirty = true;
             }
             DiskHit::OpenSnapshot(path) => {
@@ -491,9 +512,7 @@ impl DiskApp {
                     if tree.root_path == self.active_scan_root {
                         self.scanning = None;
                         self.current_node = 0;
-                        self.selected_node = tree
-                            .node(0)
-                            .and_then(|n| n.children.first().copied());
+                        self.selected_node = tree.node(0).and_then(|n| n.children.first().copied());
                         self.hovered_node = None;
                         self.scroll_row = 0;
                         self.pending_confirm = None;
@@ -555,12 +574,10 @@ impl DiskApp {
         let scale = self.scale.factor() as f32;
 
         let stride = (pw * 4) as i32;
-        let Ok((buffer, shm_slice)) = self.pool.create_buffer(
-            pw as i32,
-            ph as i32,
-            stride,
-            wl_shm::Format::Argb8888,
-        ) else {
+        let Ok((buffer, shm_slice)) =
+            self.pool
+                .create_buffer(pw as i32, ph as i32, stride, wl_shm::Format::Argb8888)
+        else {
             return;
         };
 
@@ -928,8 +945,7 @@ impl KeyboardHandler for DiskApp {
         _: u32,
         event: KeyEvent,
     ) {
-        self.key_repeater
-            .on_release_if(|k| k.0 == event.raw_code);
+        self.key_repeater.on_release_if(|k| k.0 == event.raw_code);
     }
 
     fn update_modifiers(
@@ -994,9 +1010,7 @@ impl PointerHandler for DiskApp {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.hovered.is_some()
-                        || self.hovered_node.is_some()
-                        || self.list_sb_hovered
+                    if self.hovered.is_some() || self.hovered_node.is_some() || self.list_sb_hovered
                     {
                         self.hovered = None;
                         self.hovered_node = None;
@@ -1031,9 +1045,11 @@ impl PointerHandler for DiskApp {
                                     .and_then(|t| t.node(self.current_node))
                                     .map(|n| n.children.len())
                                     .unwrap_or(0);
-                                let max_sc = total.saturating_sub(self.renderer.visible_rows.max(1));
-                                self.scroll_row =
-                                    (self.scroll_row + self.renderer.visible_rows.max(1)).min(max_sc);
+                                let max_sc =
+                                    total.saturating_sub(self.renderer.visible_rows.max(1));
+                                self.scroll_row = (self.scroll_row
+                                    + self.renderer.visible_rows.max(1))
+                                .min(max_sc);
                                 self.dirty = true;
                                 continue;
                             }
@@ -1066,7 +1082,9 @@ impl PointerHandler for DiskApp {
                     };
                     if delta != 0
                         && self.pending_confirm.is_none()
-                        && self.renderer.is_over_table(self.pointer_pos.0, self.pointer_pos.1)
+                        && self
+                            .renderer
+                            .is_over_table(self.pointer_pos.0, self.pointer_pos.1)
                     {
                         let total = self
                             .tree

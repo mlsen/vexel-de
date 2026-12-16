@@ -20,7 +20,11 @@ pub fn local_today_ymd() -> (i32, u32, u32) {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&now, &mut tm);
-        (tm.tm_year + 1900, (tm.tm_mon + 1).clamp(1, 12) as u32, tm.tm_mday.clamp(1, 31) as u32)
+        (
+            tm.tm_year + 1900,
+            (tm.tm_mon + 1).clamp(1, 12) as u32,
+            tm.tm_mday.clamp(1, 31) as u32,
+        )
     }
 }
 
@@ -192,7 +196,10 @@ impl CalendarState {
         let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let accent_txt = Color::from_hex_or(&theme.colors.accent_text, Color::WHITE);
         let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
-        let text_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let text_sec = Color::from_hex_or(
+            &theme.colors.text_secondary,
+            Color::rgba(154, 163, 181, 255),
+        );
         let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
         let hover_bg = if theme.meta.appearance == Appearance::Light {
             Color::rgba(15, 23, 42, 16)
@@ -211,7 +218,15 @@ impl CalendarState {
 
         canvas.clear(Color::TRANSPARENT);
         canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, panel_bg);
-        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, (1.0 * s).max(1.0), border);
+        canvas.stroke_rounded_rect(
+            0.0,
+            0.0,
+            w as f32,
+            h as f32,
+            radius,
+            (1.0 * s).max(1.0),
+            border,
+        );
 
         let mut y = pad;
 
@@ -359,7 +374,11 @@ impl CalendarState {
                 rect.w as f32,
                 rect.h as f32,
                 btn_r,
-                if self.hovered == Some(hit) { hover_bg } else { card },
+                if self.hovered == Some(hit) {
+                    hover_bg
+                } else {
+                    card
+                },
             );
             text.draw_text(
                 canvas,
@@ -380,7 +399,11 @@ impl CalendarState {
             self.hit_zones.push((rect, hit));
         }
 
-        let month_title = format!("{} {}", month_name_localized(self.view_month), self.view_year);
+        let month_title = format!(
+            "{} {}",
+            month_name_localized(self.view_month),
+            self.view_year
+        );
         text.draw_text(
             canvas,
             &month_title,
@@ -567,7 +590,11 @@ impl CalendarState {
             foot_rect.w as f32,
             foot_rect.h as f32,
             btn_r,
-            if foot_hov { accent.with_alpha(52) } else { card },
+            if foot_hov {
+                accent.with_alpha(52)
+            } else {
+                card
+            },
         );
         canvas.stroke_rounded_rect(
             foot_rect.x as f32,
@@ -611,7 +638,8 @@ impl CalendarState {
                 align: TextAlign::Center,
             },
         );
-        self.hit_zones.push((foot_rect, CalendarHit::OpenDateTimeSettings));
+        self.hit_zones
+            .push((foot_rect, CalendarHit::OpenDateTimeSettings));
     }
 }
 
@@ -680,8 +708,14 @@ mod tests {
         let mut text = TextEngine::new();
         cal.render(&mut canvas, &mut text, &theme, "23:45", "15.01.2026", 2.0);
         // Must expose PrevMonth, NextMonth, Today, Close hit zones
-        assert!(cal.hit_zones.iter().any(|(_, h)| *h == CalendarHit::PrevMonth));
-        assert!(cal.hit_zones.iter().any(|(_, h)| *h == CalendarHit::NextMonth));
+        assert!(cal
+            .hit_zones
+            .iter()
+            .any(|(_, h)| *h == CalendarHit::PrevMonth));
+        assert!(cal
+            .hit_zones
+            .iter()
+            .any(|(_, h)| *h == CalendarHit::NextMonth));
         assert!(cal.hit_zones.iter().any(|(_, h)| *h == CalendarHit::Today));
         assert!(cal.hit_zones.iter().any(|(_, h)| *h == CalendarHit::Close));
     }

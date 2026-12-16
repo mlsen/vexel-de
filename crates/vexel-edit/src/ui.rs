@@ -84,7 +84,12 @@ impl EditRenderer {
         }
     }
 
-    pub fn hit_test_scrollbar(&self, px: f32, py: f32, scale: f32) -> Option<(ScrollbarMetrics, ScrollbarHit)> {
+    pub fn hit_test_scrollbar(
+        &self,
+        px: f32,
+        py: f32,
+        scale: f32,
+    ) -> Option<(ScrollbarMetrics, ScrollbarHit)> {
         let sb = self.editor_scrollbar?;
         let hit = sb.hit_test(px, py, 5.0 * scale);
         if hit != ScrollbarHit::None {
@@ -103,7 +108,13 @@ impl EditRenderer {
         None
     }
 
-    pub fn pixel_to_doc(&self, px: f32, py: f32, scroll_row: usize, scroll_col: usize) -> Option<(usize, usize)> {
+    pub fn pixel_to_doc(
+        &self,
+        px: f32,
+        py: f32,
+        scroll_row: usize,
+        scroll_col: usize,
+    ) -> Option<(usize, usize)> {
         if (py as i32) < self.editor_y0 || (px as i32) < self.sidebar_w {
             return None;
         }
@@ -126,7 +137,13 @@ impl EditRenderer {
         }
     }
 
-    fn get_glyph(&mut self, text: &mut TextEngine, ch: char, bold: bool, size_px: f32) -> &RasterizedGlyph {
+    fn get_glyph(
+        &mut self,
+        text: &mut TextEngine,
+        ch: char,
+        bold: bool,
+        size_px: f32,
+    ) -> &RasterizedGlyph {
         let key = (ch, bold);
         if !self.glyphs.contains_key(&key) {
             let g = text.rasterize_mono_glyph(ch, Some(&self.cached_font), size_px, bold, false);
@@ -172,8 +189,12 @@ impl EditRenderer {
         let c_border = Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255));
         let c_accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let c_accent_txt = Color::from_hex_or(&theme.colors.accent_text, Color::WHITE);
-        let c_text = Color::from_hex_or(&theme.colors.text_primary, Color::rgba(232, 236, 244, 255));
-        let c_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
+        let c_text =
+            Color::from_hex_or(&theme.colors.text_primary, Color::rgba(232, 236, 244, 255));
+        let c_sec = Color::from_hex_or(
+            &theme.colors.text_secondary,
+            Color::rgba(154, 163, 181, 255),
+        );
         let c_muted = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
         let c_ok = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
         let c_warn = Color::from_hex_or(&theme.colors.warn, Color::rgba(229, 160, 67, 255));
@@ -205,7 +226,11 @@ impl EditRenderer {
                 sb_btn_w,
                 tab_h,
                 5.0 * s,
-                if sidebar_open { c_accent.with_alpha(44) } else { c_surf },
+                if sidebar_open {
+                    c_accent.with_alpha(44)
+                } else {
+                    c_surf
+                },
             );
         }
         text.draw_text(
@@ -258,7 +283,13 @@ impl EditRenderer {
                 canvas.fill_rounded_rect(tx, tab_y, tw, tab_h, 6.0 * s, tab_bg);
             }
             if active {
-                canvas.fill_rect_fast(tx as i32 + 4, (tb_h - (2.0 * s) as i32).max(0), tw as i32 - 8, (2.0 * s).max(2.0) as i32, c_accent);
+                canvas.fill_rect_fast(
+                    tx as i32 + 4,
+                    (tb_h - (2.0 * s) as i32).max(0),
+                    tw as i32 - 8,
+                    (2.0 * s).max(2.0) as i32,
+                    c_accent,
+                );
             }
             text.draw_text_ellipsized(
                 canvas,
@@ -326,7 +357,11 @@ impl EditRenderer {
             plus_w,
             tab_h - 4.0 * s,
             5.0 * s,
-            if plus_hov { c_surf } else { Color::rgba(0, 0, 0, 0) },
+            if plus_hov {
+                c_surf
+            } else {
+                Color::rgba(0, 0, 0, 0)
+            },
         );
         text.draw_text(
             canvas,
@@ -427,7 +462,11 @@ impl EditRenderer {
                     .and_then(|n| n.to_str())
                     .unwrap_or(&entry.rel_name);
                 let label = if entry.is_dir {
-                    let chevron = if collapsed_dirs.contains(&entry.path) { "▸" } else { "▾" };
+                    let chevron = if collapsed_dirs.contains(&entry.path) {
+                        "▸"
+                    } else {
+                        "▾"
+                    };
                     format!("{chevron} {base_name}/")
                 } else {
                     base_name.to_string()
@@ -477,11 +516,24 @@ impl EditRenderer {
         self.editor_y0 = editor_y0;
         self.gutter_w = gutter_w;
         self.visible_rows = ((editor_h / self.cell_h.max(1)) as usize).max(1);
-        self.visible_cols = (((w - code_x0 - (12.0 * s) as i32) / self.cell_w.max(1)) as usize).max(8);
+        self.visible_cols =
+            (((w - code_x0 - (12.0 * s) as i32) / self.cell_w.max(1)) as usize).max(8);
 
         if buf.show_numbers {
-            canvas.fill_rect_fast(sidebar_w, tb_h, gutter_w - (4.0 * s) as i32, editor_y1 - tb_h, c_title);
-            canvas.fill_rect_fast(code_x0 - (4.0 * s) as i32, tb_h, 1, editor_y1 - tb_h, c_border);
+            canvas.fill_rect_fast(
+                sidebar_w,
+                tb_h,
+                gutter_w - (4.0 * s) as i32,
+                editor_y1 - tb_h,
+                c_title,
+            );
+            canvas.fill_rect_fast(
+                code_x0 - (4.0 * s) as i32,
+                tb_h,
+                1,
+                editor_y1 - tb_h,
+                c_border,
+            );
         }
 
         let vis_range = buf.visual_range();
@@ -491,7 +543,13 @@ impl EditRenderer {
         let tok_color = |kind: TokenKind| -> Color {
             match kind {
                 TokenKind::Normal => c_text,
-                TokenKind::Keyword => if is_light { Color::rgba(147, 51, 234, 255) } else { Color::rgba(198, 120, 221, 255) },
+                TokenKind::Keyword => {
+                    if is_light {
+                        Color::rgba(147, 51, 234, 255)
+                    } else {
+                        Color::rgba(198, 120, 221, 255)
+                    }
+                }
                 TokenKind::Type => c_info,
                 TokenKind::String => c_ok,
                 TokenKind::Comment => c_muted,
@@ -531,7 +589,13 @@ impl EditRenderer {
 
             // Active line highlight
             if doc_r == buf.row {
-                canvas.fill_rect_fast(code_x0 - (3.0 * s) as i32, py, w - code_x0 + (3.0 * s) as i32, self.cell_h, cur_line_hl);
+                canvas.fill_rect_fast(
+                    code_x0 - (3.0 * s) as i32,
+                    py,
+                    w - code_x0 + (3.0 * s) as i32,
+                    self.cell_h,
+                    cur_line_hl,
+                );
             }
 
             // Line number (absolute or Vim relative!) + Git diff gutter bar
@@ -547,7 +611,14 @@ impl EditRenderer {
                 for ch in num_str.chars() {
                     if ch != ' ' {
                         let g = self.get_glyph(text, ch, doc_r == buf.row, code_px);
-                        canvas.blit_alpha_mask(&g.mask, g.width, g.height, nx + g.offset_x, py + g.offset_y, num_col);
+                        canvas.blit_alpha_mask(
+                            &g.mask,
+                            g.width,
+                            g.height,
+                            nx + g.offset_x,
+                            py + g.offset_y,
+                            num_col,
+                        );
                     }
                     nx += self.cell_w;
                 }
@@ -559,7 +630,13 @@ impl EditRenderer {
                         GitLineMark::Deleted => c_err,
                     };
                     let bar_w = (3.0 * s).round().max(3.0) as i32;
-                    canvas.fill_rect_fast(code_x0 - (4.0 * s) as i32 - bar_w, py + 1, bar_w, self.cell_h - 2, mark_col);
+                    canvas.fill_rect_fast(
+                        code_x0 - (4.0 * s) as i32 - bar_w,
+                        py + 1,
+                        bar_w,
+                        self.cell_h - 2,
+                        mark_col,
+                    );
                 }
             }
 
@@ -621,30 +698,66 @@ impl EditRenderer {
                 let bold = tok == TokenKind::Keyword;
                 let is_block_cursor = doc_r == buf.row
                     && doc_c == buf.col
-                    && matches!(buf.mode, VimMode::Normal | VimMode::Visual | VimMode::VisualLine);
+                    && matches!(
+                        buf.mode,
+                        VimMode::Normal | VimMode::Visual | VimMode::VisualLine
+                    );
 
                 let is_match_bracket = matching_bracket == Some((doc_r, doc_c))
                     || (matching_bracket.is_some() && doc_r == buf.row && doc_c == buf.col);
 
-                let fg = if is_block_cursor { c_accent_txt } else { tok_color(tok) };
+                let fg = if is_block_cursor {
+                    c_accent_txt
+                } else {
+                    tok_color(tok)
+                };
                 if is_block_cursor {
                     canvas.fill_rect_fast(px, py, self.cell_w, self.cell_h, c_accent);
                 } else if is_match_bracket {
-                    canvas.fill_rect_fast(px, py, self.cell_w, self.cell_h, c_accent.with_alpha(48));
+                    canvas.fill_rect_fast(
+                        px,
+                        py,
+                        self.cell_w,
+                        self.cell_h,
+                        c_accent.with_alpha(48),
+                    );
                     let bt = (1.0 * s).round().max(1.0) as i32;
                     canvas.fill_rect_fast(px, py + self.cell_h - bt, self.cell_w, bt, c_accent);
                 }
                 let g = self.get_glyph(text, ch, bold, code_px);
-                canvas.blit_alpha_mask(&g.mask, g.width, g.height, px + g.offset_x, py + g.offset_y, fg);
+                canvas.blit_alpha_mask(
+                    &g.mask,
+                    g.width,
+                    g.height,
+                    px + g.offset_x,
+                    py + g.offset_y,
+                    fg,
+                );
             }
 
             // Draw cursor when on empty/end-of-line or in INSERT mode (bar cursor)
-            if doc_r == buf.row && buf.col >= buf.scroll_col && buf.col < buf.scroll_col + self.visible_cols {
+            if doc_r == buf.row
+                && buf.col >= buf.scroll_col
+                && buf.col < buf.scroll_col + self.visible_cols
+            {
                 let px = code_x0 + (buf.col - buf.scroll_col) as i32 * self.cell_w;
                 if buf.mode == VimMode::Insert {
-                    canvas.fill_rect_fast(px, py + 2, (2.0 * s).max(2.0) as i32, self.cell_h - 4, c_ok);
-                } else if buf.col >= chars.len() || chars[buf.col] == ' ' || chars[buf.col] == '\t' {
-                    canvas.fill_rect_fast(px, py, self.cell_w, self.cell_h, c_accent.with_alpha(210));
+                    canvas.fill_rect_fast(
+                        px,
+                        py + 2,
+                        (2.0 * s).max(2.0) as i32,
+                        self.cell_h - 4,
+                        c_ok,
+                    );
+                } else if buf.col >= chars.len() || chars[buf.col] == ' ' || chars[buf.col] == '\t'
+                {
+                    canvas.fill_rect_fast(
+                        px,
+                        py,
+                        self.cell_w,
+                        self.cell_h,
+                        c_accent.with_alpha(210),
+                    );
                 }
             }
         }
@@ -685,7 +798,13 @@ impl EditRenderer {
             st_y,
             keymode_w,
             st_h,
-            if km_hov { c_accent } else if cua_mode { c_info } else { c_border },
+            if km_hov {
+                c_accent
+            } else if cua_mode {
+                c_info
+            } else {
+                c_border
+            },
         );
         text.draw_text(
             canvas,
@@ -699,7 +818,11 @@ impl EditRenderer {
                 monospace: true,
                 size: 10.5 * s,
                 bold: true,
-                color: if cua_mode || km_hov { Color::rgba(14, 18, 26, 255) } else { c_text },
+                color: if cua_mode || km_hov {
+                    Color::rgba(14, 18, 26, 255)
+                } else {
+                    c_text
+                },
                 align: TextAlign::Center,
             },
         );
@@ -799,7 +922,11 @@ impl EditRenderer {
         let cmd_y = h - cmd_h;
         canvas.fill_rect_fast(0, cmd_y, w, cmd_h, c_title);
         if matches!(buf.mode, VimMode::Command | VimMode::Search) {
-            let prefix = if buf.mode == VimMode::Command { ":" } else { "/" };
+            let prefix = if buf.mode == VimMode::Command {
+                ":"
+            } else {
+                "/"
+            };
             text.draw_text(
                 canvas,
                 prefix,
@@ -906,7 +1033,13 @@ impl EditRenderer {
                     ..Default::default()
                 },
             );
-            canvas.fill_rect_fast(px0 as i32 + 8, (py0 + hdr_h) as i32, pw as i32 - 16, 1, c_border);
+            canvas.fill_rect_fast(
+                px0 as i32 + 8,
+                (py0 + hdr_h) as i32,
+                pw as i32 - 16,
+                1,
+                c_border,
+            );
 
             if ps.hits.is_empty() {
                 let ps_empty = if ps.input.is_empty() {
@@ -930,12 +1063,23 @@ impl EditRenderer {
                     },
                 );
             } else {
-                let start = ps.selected.saturating_sub(max_vis / 2).min(ps.hits.len().saturating_sub(max_vis));
+                let start = ps
+                    .selected
+                    .saturating_sub(max_vis / 2)
+                    .min(ps.hits.len().saturating_sub(max_vis));
                 for (vis_i, hit) in ps.hits.iter().enumerate().skip(start).take(max_vis) {
                     let ry = py0 + hdr_h + 6.0 * s + (vis_i - start) as f32 * row_h;
-                    let is_sel = vis_i == ps.selected || hovered == Some(EditHit::SelectSearchHit(vis_i));
+                    let is_sel =
+                        vis_i == ps.selected || hovered == Some(EditHit::SelectSearchHit(vis_i));
                     if is_sel {
-                        canvas.fill_rounded_rect(px0 + 6.0 * s, ry, pw - 12.0 * s, row_h - 2.0 * s, 5.0 * s, c_accent.with_alpha(48));
+                        canvas.fill_rounded_rect(
+                            px0 + 6.0 * s,
+                            ry,
+                            pw - 12.0 * s,
+                            row_h - 2.0 * s,
+                            5.0 * s,
+                            c_accent.with_alpha(48),
+                        );
                     }
                     let loc_lbl = format!("{}:{}", hit.rel_path, hit.line_idx + 1);
                     text.draw_text_ellipsized(

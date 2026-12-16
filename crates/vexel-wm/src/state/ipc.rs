@@ -27,7 +27,9 @@ impl VexelState {
                     0
                 };
                 Some(WindowInfo {
-                    id: meta.map(|m| m.id).unwrap_or_else(|| key.protocol_id() as u64),
+                    id: meta
+                        .map(|m| m.id)
+                        .unwrap_or_else(|| key.protocol_id() as u64),
                     app_id,
                     title,
                     output: output_name,
@@ -181,18 +183,24 @@ impl VexelState {
             IpcMethod::GetTheme => {
                 IpcResponse::ok(req.id, serde_json::to_value(&self.theme).unwrap())
             }
-            IpcMethod::ListWindows => {
-                IpcResponse::ok(req.id, serde_json::to_value(self.list_window_infos()).unwrap())
-            }
-            IpcMethod::ListOutputs => {
-                IpcResponse::ok(req.id, serde_json::to_value(self.list_output_infos()).unwrap())
-            }
-            IpcMethod::GetDesktops => {
-                IpcResponse::ok(req.id, serde_json::to_value(self.desktop_state_info()).unwrap())
-            }
+            IpcMethod::ListWindows => IpcResponse::ok(
+                req.id,
+                serde_json::to_value(self.list_window_infos()).unwrap(),
+            ),
+            IpcMethod::ListOutputs => IpcResponse::ok(
+                req.id,
+                serde_json::to_value(self.list_output_infos()).unwrap(),
+            ),
+            IpcMethod::GetDesktops => IpcResponse::ok(
+                req.id,
+                serde_json::to_value(self.desktop_state_info()).unwrap(),
+            ),
             IpcMethod::SwitchDesktop { desktop } => {
                 self.switch_desktop(desktop);
-                IpcResponse::ok(req.id, serde_json::to_value(self.desktop_state_info()).unwrap())
+                IpcResponse::ok(
+                    req.id,
+                    serde_json::to_value(self.desktop_state_info()).unwrap(),
+                )
             }
             IpcMethod::MoveWindowToDesktop { id, desktop } => {
                 if let Some(win) = self.find_window_by_id(id) {
@@ -205,7 +213,10 @@ impl VexelState {
             IpcMethod::ToggleWindowSticky { id } => {
                 if let Some(win) = self.find_window_by_id(id) {
                     self.toggle_window_sticky(&win);
-                    IpcResponse::ok(req.id, json!({ "id": id, "sticky": self.window_is_sticky(&win) }))
+                    IpcResponse::ok(
+                        req.id,
+                        json!({ "id": id, "sticky": self.window_is_sticky(&win) }),
+                    )
                 } else {
                     IpcResponse::err(req.id, -32004, format!("window {id} not found"))
                 }
@@ -218,9 +229,10 @@ impl VexelState {
                 let info = self.switch_keyboard_layout();
                 IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
             }
-            IpcMethod::GetNightLight => {
-                IpcResponse::ok(req.id, serde_json::to_value(self.night_light_info()).unwrap())
-            }
+            IpcMethod::GetNightLight => IpcResponse::ok(
+                req.id,
+                serde_json::to_value(self.night_light_info()).unwrap(),
+            ),
             IpcMethod::SetNightLight { enabled, temp_k } => {
                 let info = self.set_night_light(enabled, temp_k);
                 IpcResponse::ok(req.id, serde_json::to_value(info).unwrap())
@@ -300,7 +312,10 @@ impl VexelState {
                 };
                 let active = vexel_i18n::set_locale(trimmed);
                 info!(configured = %vexel_i18n::configured_locale(), active = %active, "switched active locale via IPC");
-                self.notify_shell(&format!("locale_changed {}", vexel_i18n::configured_locale()));
+                self.notify_shell(&format!(
+                    "locale_changed {}",
+                    vexel_i18n::configured_locale()
+                ));
                 let info = LocaleStateInfo {
                     configured: vexel_i18n::configured_locale(),
                     active,
@@ -329,7 +344,8 @@ impl VexelState {
                     return IpcResponse::err(req.id, -32602, "scale must be between 0.5 and 3.0");
                 }
                 if self.apply_single_output_scale(&name, scale) {
-                    self.explicit_output_scales.insert(name.clone(), scale.clamp(0.5, 3.0));
+                    self.explicit_output_scales
+                        .insert(name.clone(), scale.clamp(0.5, 3.0));
                     self.schedule_output_profile_snapshot();
                     info!(output = %name, scale, "updated per-output scale via IPC");
                     IpcResponse::ok(req.id, json!({ "output": name, "scale": scale }))
@@ -347,7 +363,16 @@ impl VexelState {
                 height,
                 refresh_mhz,
             } => {
-                if self.apply_output_config(&name, x, y, transform, primary, width, height, refresh_mhz) {
+                if self.apply_output_config(
+                    &name,
+                    x,
+                    y,
+                    transform,
+                    primary,
+                    width,
+                    height,
+                    refresh_mhz,
+                ) {
                     self.schedule_output_profile_snapshot();
                     info!(output = %name, ?x, ?y, ?transform, ?primary, "updated output config via IPC");
                     IpcResponse::ok(req.id, json!({ "output": name, "applied": true }))
@@ -381,8 +406,8 @@ impl VexelState {
                 IpcResponse::ok(req.id, json!({ "queued": path, "id": id }))
             }
             IpcMethod::SetClipboard { text, png_path } => {
-                use smithay::wayland::selection::data_device::set_data_device_selection;
                 use crate::handlers::ServerClipboardData;
+                use smithay::wayland::selection::data_device::set_data_device_selection;
 
                 if let Some(txt) = text {
                     let bytes = txt.into_bytes();
@@ -415,7 +440,9 @@ impl VexelState {
                                 );
                                 IpcResponse::ok(req.id, json!({ "ok": true }))
                             }
-                            Err(e) => IpcResponse::err(req.id, -32000, format!("read png failed: {e}")),
+                            Err(e) => {
+                                IpcResponse::err(req.id, -32000, format!("read png failed: {e}"))
+                            }
                         },
                         Err(e) => IpcResponse::err(req.id, -32000, format!("stat png failed: {e}")),
                     }
@@ -474,5 +501,4 @@ impl VexelState {
             },
         }
     }
-
 }

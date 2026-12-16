@@ -143,7 +143,11 @@ pub fn parse_wifi_list(output: &str, saved_ssids: &HashSet<String>) -> Vec<WifiN
             .cmp(&a.in_use)
             .then_with(|| b.saved.cmp(&a.saved))
             .then_with(|| b.signal.cmp(&a.signal))
-            .then_with(|| a.ssid.to_ascii_lowercase().cmp(&b.ssid.to_ascii_lowercase()))
+            .then_with(|| {
+                a.ssid
+                    .to_ascii_lowercase()
+                    .cmp(&b.ssid.to_ascii_lowercase())
+            })
     });
     list
 }
@@ -188,9 +192,11 @@ pub fn parse_saved_connections(output: &str) -> Vec<SavedConnection> {
         });
     }
     out.sort_by(|a, b| {
-        b.active
-            .cmp(&a.active)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        b.active.cmp(&a.active).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     out
 }
@@ -421,8 +427,16 @@ pub fn query_connection_ip4(uuid_or_name: &str) -> (String, String, String, Stri
 pub fn set_wifi_enabled(enabled: bool) -> Result<String, String> {
     let target = if enabled { "on" } else { "off" };
     cmd_result_msg(
-        run_cmd_timeout("nmcli", &["radio", "wifi", target], Duration::from_millis(2500)),
-        if enabled { "Wi-Fi enabled" } else { "Wi-Fi disabled" },
+        run_cmd_timeout(
+            "nmcli",
+            &["radio", "wifi", target],
+            Duration::from_millis(2500),
+        ),
+        if enabled {
+            "Wi-Fi enabled"
+        } else {
+            "Wi-Fi disabled"
+        },
     )
 }
 
@@ -454,28 +468,44 @@ pub fn connect_wifi(ssid: &str, password: Option<&str>) -> Result<String, String
 
 pub fn disconnect_device(device: &str) -> Result<String, String> {
     cmd_result_msg(
-        run_cmd_timeout("nmcli", &["device", "disconnect", device], Duration::from_secs(6)),
+        run_cmd_timeout(
+            "nmcli",
+            &["device", "disconnect", device],
+            Duration::from_secs(6),
+        ),
         &format!("Disconnected {device}"),
     )
 }
 
 pub fn activate_connection(uuid_or_name: &str) -> Result<String, String> {
     cmd_result_msg(
-        run_cmd_timeout("nmcli", &["connection", "up", uuid_or_name], Duration::from_secs(15)),
+        run_cmd_timeout(
+            "nmcli",
+            &["connection", "up", uuid_or_name],
+            Duration::from_secs(15),
+        ),
         "Connection activated",
     )
 }
 
 pub fn deactivate_connection(uuid_or_name: &str) -> Result<String, String> {
     cmd_result_msg(
-        run_cmd_timeout("nmcli", &["connection", "down", uuid_or_name], Duration::from_secs(8)),
+        run_cmd_timeout(
+            "nmcli",
+            &["connection", "down", uuid_or_name],
+            Duration::from_secs(8),
+        ),
         "Connection deactivated",
     )
 }
 
 pub fn delete_connection(uuid_or_name: &str) -> Result<String, String> {
     cmd_result_msg(
-        run_cmd_timeout("nmcli", &["connection", "delete", uuid_or_name], Duration::from_secs(6)),
+        run_cmd_timeout(
+            "nmcli",
+            &["connection", "delete", uuid_or_name],
+            Duration::from_secs(6),
+        ),
         "Connection deleted",
     )
 }
@@ -485,10 +515,20 @@ pub fn set_connection_autoconnect(uuid_or_name: &str, enabled: bool) -> Result<S
     cmd_result_msg(
         run_cmd_timeout(
             "nmcli",
-            &["connection", "modify", uuid_or_name, "connection.autoconnect", val],
+            &[
+                "connection",
+                "modify",
+                uuid_or_name,
+                "connection.autoconnect",
+                val,
+            ],
             Duration::from_secs(4),
         ),
-        if enabled { "Auto-connect enabled" } else { "Auto-connect disabled" },
+        if enabled {
+            "Auto-connect enabled"
+        } else {
+            "Auto-connect disabled"
+        },
     )
 }
 
@@ -520,7 +560,10 @@ pub fn set_connection_ip4(
         if dns.trim().is_empty() {
             args[10] = "";
         }
-        return cmd_result_msg(run_cmd_timeout("nmcli", &args, t), "IPv4 set to DHCP (Auto)");
+        return cmd_result_msg(
+            run_cmd_timeout("nmcli", &args, t),
+            "IPv4 set to DHCP (Auto)",
+        );
     }
     if addr_cidr.trim().is_empty() {
         return Err("IPv4 address (e.g. 192.168.1.50/24) required for static IP".to_string());
@@ -549,7 +592,11 @@ pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String
             "Hotspot stopped",
         );
     }
-    let ssid = if ssid.trim().is_empty() { "VEXEL-Hotspot" } else { ssid.trim() };
+    let ssid = if ssid.trim().is_empty() {
+        "VEXEL-Hotspot"
+    } else {
+        ssid.trim()
+    };
     if ssid.starts_with('-') || ssid.contains(['\n', '\r']) {
         return Err("Invalid hotspot SSID".to_string());
     }
@@ -562,7 +609,9 @@ pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String
     cmd_result_msg(
         run_cmd_timeout(
             "nmcli",
-            &["device", "wifi", "hotspot", "ssid", ssid, "password", password],
+            &[
+                "device", "wifi", "hotspot", "ssid", ssid, "password", password,
+            ],
             t,
         ),
         &format!("Hotspot '{ssid}' started"),
@@ -641,6 +690,8 @@ Wired 1:5555-6666:802-3-ethernet::yes
         assert_eq!(conns.len(), 3);
         assert!(conns[0].active);
         assert_eq!(conns[0].name, "HomeNet");
-        assert!(conns.iter().any(|c| c.name == "WorkVPN" && c.is_vpn && !c.autoconnect));
+        assert!(conns
+            .iter()
+            .any(|c| c.name == "WorkVPN" && c.is_vpn && !c.autoconnect));
     }
 }

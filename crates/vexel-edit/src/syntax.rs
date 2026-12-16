@@ -156,7 +156,11 @@ pub fn tokenize_line(line: &str, lang: Language) -> Vec<TokenKind> {
         }
 
         // Rust attributes (#[...]) / CSS hex colors
-        if lang == Language::Rust && ch == '#' && i + 1 < n && (chars[i + 1] == '[' || chars[i + 1] == '!') {
+        if lang == Language::Rust
+            && ch == '#'
+            && i + 1 < n
+            && (chars[i + 1] == '[' || chars[i + 1] == '!')
+        {
             let start = i;
             while i < n && chars[i] != ']' {
                 i += 1;
@@ -175,10 +179,7 @@ pub fn tokenize_line(line: &str, lang: Language) -> Vec<TokenKind> {
             && (i == 0 || (!chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != '_'))
         {
             let start = i;
-            while i < n
-                && (chars[i].is_ascii_alphanumeric()
-                    || chars[i] == '.'
-                    || chars[i] == '_')
+            while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
             {
                 i += 1;
             }
@@ -191,7 +192,11 @@ pub fn tokenize_line(line: &str, lang: Language) -> Vec<TokenKind> {
         // Identifiers / Keywords / Types / Macros
         if ch.is_ascii_alphabetic() || ch == '_' {
             let start = i;
-            while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || (lang == Language::Kdl && chars[i] == '-')) {
+            while i < n
+                && (chars[i].is_ascii_alphanumeric()
+                    || chars[i] == '_'
+                    || (lang == Language::Kdl && chars[i] == '-'))
+            {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
@@ -202,7 +207,10 @@ pub fn tokenize_line(line: &str, lang: Language) -> Vec<TokenKind> {
             } else if is_keyword(&word, lang) {
                 TokenKind::Keyword
             } else if word.starts_with(|c: char| c.is_ascii_uppercase())
-                && matches!(lang, Language::Rust | Language::JsTs | Language::CStyle | Language::Python)
+                && matches!(
+                    lang,
+                    Language::Rust | Language::JsTs | Language::CStyle | Language::Python
+                )
             {
                 TokenKind::Type
             } else {
@@ -224,50 +232,202 @@ fn is_keyword(w: &str, lang: Language) -> bool {
     match lang {
         Language::Rust => matches!(
             w,
-            "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "use" | "mod"
-                | "if" | "else" | "match" | "for" | "while" | "loop" | "return" | "break"
-                | "continue" | "const" | "static" | "type" | "where" | "as" | "in" | "ref"
-                | "async" | "await" | "move" | "unsafe" | "crate" | "super" | "self" | "Self"
-                | "true" | "false"
+            "fn" | "let"
+                | "mut"
+                | "pub"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "use"
+                | "mod"
+                | "if"
+                | "else"
+                | "match"
+                | "for"
+                | "while"
+                | "loop"
+                | "return"
+                | "break"
+                | "continue"
+                | "const"
+                | "static"
+                | "type"
+                | "where"
+                | "as"
+                | "in"
+                | "ref"
+                | "async"
+                | "await"
+                | "move"
+                | "unsafe"
+                | "crate"
+                | "super"
+                | "self"
+                | "Self"
+                | "true"
+                | "false"
         ),
         Language::Nix => matches!(
             w,
-            "let" | "in" | "with" | "inherit" | "rec" | "if" | "then" | "else" | "assert"
-                | "or" | "import" | "builtins" | "true" | "false" | "null"
+            "let"
+                | "in"
+                | "with"
+                | "inherit"
+                | "rec"
+                | "if"
+                | "then"
+                | "else"
+                | "assert"
+                | "or"
+                | "import"
+                | "builtins"
+                | "true"
+                | "false"
+                | "null"
         ),
         Language::Toml | Language::Json => matches!(w, "true" | "false" | "null"),
         Language::Kdl => matches!(
             w,
-            "theme" | "ui" | "outputs" | "output" | "keybinds" | "bind" | "spawn" | "snap"
-                | "scale" | "reload" | "true" | "false" | "null"
+            "theme"
+                | "ui"
+                | "outputs"
+                | "output"
+                | "keybinds"
+                | "bind"
+                | "spawn"
+                | "snap"
+                | "scale"
+                | "reload"
+                | "true"
+                | "false"
+                | "null"
         ),
         Language::Shell => matches!(
             w,
-            "if" | "then" | "else" | "elif" | "fi" | "for" | "do" | "done" | "while" | "case"
-                | "esac" | "in" | "function" | "export" | "local" | "return" | "exit" | "echo"
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "do"
+                | "done"
+                | "while"
+                | "case"
+                | "esac"
+                | "in"
+                | "function"
+                | "export"
+                | "local"
+                | "return"
+                | "exit"
+                | "echo"
         ),
         Language::Python => matches!(
             w,
-            "def" | "class" | "import" | "from" | "as" | "if" | "elif" | "else" | "for" | "while"
-                | "return" | "yield" | "with" | "try" | "except" | "finally" | "raise" | "pass"
-                | "break" | "continue" | "lambda" | "and" | "or" | "not" | "in" | "is" | "None"
-                | "True" | "False" | "async" | "await"
+            "def"
+                | "class"
+                | "import"
+                | "from"
+                | "as"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "while"
+                | "return"
+                | "yield"
+                | "with"
+                | "try"
+                | "except"
+                | "finally"
+                | "raise"
+                | "pass"
+                | "break"
+                | "continue"
+                | "lambda"
+                | "and"
+                | "or"
+                | "not"
+                | "in"
+                | "is"
+                | "None"
+                | "True"
+                | "False"
+                | "async"
+                | "await"
         ),
         Language::JsTs => matches!(
             w,
-            "function" | "const" | "let" | "var" | "return" | "if" | "else" | "for" | "while"
-                | "switch" | "case" | "break" | "continue" | "class" | "extends" | "import"
-                | "export" | "from" | "default" | "async" | "await" | "new" | "try" | "catch"
-                | "interface" | "type" | "true" | "false" | "null" | "undefined"
+            "function"
+                | "const"
+                | "let"
+                | "var"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "switch"
+                | "case"
+                | "break"
+                | "continue"
+                | "class"
+                | "extends"
+                | "import"
+                | "export"
+                | "from"
+                | "default"
+                | "async"
+                | "await"
+                | "new"
+                | "try"
+                | "catch"
+                | "interface"
+                | "type"
+                | "true"
+                | "false"
+                | "null"
+                | "undefined"
         ),
         Language::CStyle => matches!(
             w,
-            "int" | "void" | "char" | "float" | "double" | "bool" | "struct" | "enum" | "typedef"
-                | "const" | "static" | "return" | "if" | "else" | "for" | "while" | "switch"
-                | "case" | "break" | "continue" | "sizeof" | "true" | "false" | "NULL" | "auto"
-                | "class" | "public" | "private" | "namespace" | "func" | "package"
+            "int"
+                | "void"
+                | "char"
+                | "float"
+                | "double"
+                | "bool"
+                | "struct"
+                | "enum"
+                | "typedef"
+                | "const"
+                | "static"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "switch"
+                | "case"
+                | "break"
+                | "continue"
+                | "sizeof"
+                | "true"
+                | "false"
+                | "NULL"
+                | "auto"
+                | "class"
+                | "public"
+                | "private"
+                | "namespace"
+                | "func"
+                | "package"
         ),
-        Language::Css => matches!(w, "var" | "calc" | "rgb" | "rgba" | "linear-gradient" | "radial-gradient" | "important"),
+        Language::Css => matches!(
+            w,
+            "var" | "calc" | "rgb" | "rgba" | "linear-gradient" | "radial-gradient" | "important"
+        ),
         _ => false,
     }
 }

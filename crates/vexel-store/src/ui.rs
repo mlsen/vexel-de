@@ -165,7 +165,8 @@ impl StoreRenderer {
 
         let is_light = view.theme.meta.appearance == Appearance::Light;
         let bg = Color::from_hex_or(&view.theme.colors.bg, Color::rgba(15, 17, 23, 255));
-        let sidebar_bg = Color::from_hex_or(&view.theme.colors.titlebar, Color::rgba(20, 23, 31, 255));
+        let sidebar_bg =
+            Color::from_hex_or(&view.theme.colors.titlebar, Color::rgba(20, 23, 31, 255));
         let surface = Color::from_hex_or(&view.theme.colors.surface, Color::rgba(26, 30, 40, 255));
         let border = Color::from_hex_or(&view.theme.colors.border, Color::rgba(46, 52, 68, 255));
         let accent = Color::from_hex_or(&view.theme.colors.accent, Color::rgba(76, 139, 245, 255));
@@ -173,8 +174,14 @@ impl StoreRenderer {
         let ok_col = Color::from_hex_or(&view.theme.colors.ok, Color::rgba(72, 199, 142, 255));
         let err_col = Color::from_hex_or(&view.theme.colors.err, Color::rgba(229, 91, 105, 255));
         let text_pri = Color::from_hex_or(&view.theme.colors.text_primary, Color::WHITE);
-        let text_sec = Color::from_hex_or(&view.theme.colors.text_secondary, Color::rgba(154, 163, 181, 255));
-        let text_mut = Color::from_hex_or(&view.theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
+        let text_sec = Color::from_hex_or(
+            &view.theme.colors.text_secondary,
+            Color::rgba(154, 163, 181, 255),
+        );
+        let text_mut = Color::from_hex_or(
+            &view.theme.colors.text_muted,
+            Color::rgba(96, 105, 125, 255),
+        );
         let hover_bg = if is_light {
             Color::rgba(15, 23, 42, 16)
         } else {
@@ -251,10 +258,30 @@ impl StoreRenderer {
             let active = view.tab == tab;
             let hovered = view.hovered == Some(&hit);
             if active {
-                canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, rad, accent.with_alpha(46));
-                canvas.fill_rect(rect.x as f32, (rect.y + (6.0 * s) as i32) as f32, (3.0 * s).max(2.0), (rect.h - (12.0 * s) as i32) as f32, accent);
+                canvas.fill_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    rad,
+                    accent.with_alpha(46),
+                );
+                canvas.fill_rect(
+                    rect.x as f32,
+                    (rect.y + (6.0 * s) as i32) as f32,
+                    (3.0 * s).max(2.0),
+                    (rect.h - (12.0 * s) as i32) as f32,
+                    accent,
+                );
             } else if hovered {
-                canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, rad, hover_bg);
+                canvas.fill_rounded_rect(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.w as f32,
+                    rect.h as f32,
+                    rad,
+                    hover_bg,
+                );
             }
             let mut lbl = vexel_i18n::t(tab.i18n_key());
             if tab == StoreTab::Installed && view.sys_info.profile_pkg_count > 0 {
@@ -269,7 +296,11 @@ impl StoreRenderer {
                 }
                 _ => 0,
             };
-            let badge_reserve = if badge_count > 0 { (28.0 * s).round() as i32 } else { 0 };
+            let badge_reserve = if badge_count > 0 {
+                (28.0 * s).round() as i32
+            } else {
+                0
+            };
             text.draw_text_ellipsized(
                 canvas,
                 &lbl,
@@ -324,7 +355,13 @@ impl StoreRenderer {
         // Category filter pills (Discover tab)
         if view.tab == StoreTab::Discover {
             sy += (10.0 * s).round() as i32;
-            canvas.fill_rect(pad as f32, sy as f32, (side_w - pad * 2) as f32, 1.0, border);
+            canvas.fill_rect(
+                pad as f32,
+                sy as f32,
+                (side_w - pad * 2) as f32,
+                1.0,
+                border,
+            );
             sy += (10.0 * s).round() as i32;
             let cat_hdr = vexel_i18n::t("store.categories_title");
             text.draw_text(
@@ -357,10 +394,32 @@ impl StoreRenderer {
                 let active = view.category == cat;
                 let hovered = view.hovered == Some(&hit);
                 if active {
-                    canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, rad, surface);
-                    canvas.stroke_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, rad, 1.0, accent);
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        rad,
+                        surface,
+                    );
+                    canvas.stroke_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        rad,
+                        1.0,
+                        accent,
+                    );
                 } else if hovered {
-                    canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, rad, hover_bg);
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        rad,
+                        hover_bg,
+                    );
                 }
                 let lbl = vexel_i18n::t(cat.i18n_key());
                 text.draw_text(
@@ -392,9 +451,28 @@ impl StoreRenderer {
             w: side_w - (20.0 * s).round() as i32,
             h: badge_h,
         };
-        canvas.fill_rounded_rect(badge_rect.x as f32, badge_rect.y as f32, badge_rect.w as f32, badge_rect.h as f32, rad, surface);
-        canvas.stroke_rounded_rect(badge_rect.x as f32, badge_rect.y as f32, badge_rect.w as f32, badge_rect.h as f32, rad, 1.0, border);
-        let nix_dot_col = if view.sys_info.nix_available { ok_col } else { err_col };
+        canvas.fill_rounded_rect(
+            badge_rect.x as f32,
+            badge_rect.y as f32,
+            badge_rect.w as f32,
+            badge_rect.h as f32,
+            rad,
+            surface,
+        );
+        canvas.stroke_rounded_rect(
+            badge_rect.x as f32,
+            badge_rect.y as f32,
+            badge_rect.w as f32,
+            badge_rect.h as f32,
+            rad,
+            1.0,
+            border,
+        );
+        let nix_dot_col = if view.sys_info.nix_available {
+            ok_col
+        } else {
+            err_col
+        };
         let dot_d = (7.0 * s).round();
         canvas.fill_rounded_rect(
             (badge_rect.x + (10.0 * s) as i32) as f32,
@@ -405,7 +483,11 @@ impl StoreRenderer {
             nix_dot_col,
         );
         let nix_lbl = if view.sys_info.nix_available {
-            if view.sys_info.is_nixos { "NixOS · Flakes" } else { "Nix · Flakes" }
+            if view.sys_info.is_nixos {
+                "NixOS · Flakes"
+            } else {
+                "Nix · Flakes"
+            }
         } else {
             "Nix offline"
         };
@@ -456,7 +538,13 @@ impl StoreRenderer {
         let footer_h = (32.0 * s).round() as i32;
 
         canvas.fill_rect(main_x as f32, 0.0, main_w as f32, top_h as f32, sidebar_bg);
-        canvas.fill_rect(main_x as f32, top_h as f32 - 1.0, main_w as f32, 1.0, border);
+        canvas.fill_rect(
+            main_x as f32,
+            top_h as f32 - 1.0,
+            main_w as f32,
+            1.0,
+            border,
+        );
 
         let btn_h = (32.0 * s).round() as i32;
         let top_y = (top_h - btn_h) / 2;
@@ -500,7 +588,8 @@ impl StoreRenderer {
         );
         self.hit_zones.push((search_in_rect, StoreHit::SearchInput));
         if let Some(clear_r) = input_res.action_rect {
-            self.hit_zones.push((ui_to_hit(clear_r), StoreHit::SearchClear));
+            self.hit_zones
+                .push((ui_to_hit(clear_r), StoreHit::SearchClear));
         }
 
         // Search submit button
@@ -511,7 +600,11 @@ impl StoreRenderer {
             search_btn_rect.w as f32,
             search_btn_rect.h as f32,
             rad,
-            if s_hov { accent.with_alpha(230) } else { accent },
+            if s_hov {
+                accent.with_alpha(230)
+            } else {
+                accent
+            },
         );
         let search_btn_lbl = vexel_i18n::t("store.btn.search");
         text.draw_text(
@@ -542,7 +635,15 @@ impl StoreRenderer {
             rad,
             if r_hov { hover_bg } else { surface },
         );
-        canvas.stroke_rounded_rect(refresh_rect.x as f32, refresh_rect.y as f32, refresh_rect.w as f32, refresh_rect.h as f32, rad, 1.0, border);
+        canvas.stroke_rounded_rect(
+            refresh_rect.x as f32,
+            refresh_rect.y as f32,
+            refresh_rect.w as f32,
+            refresh_rect.h as f32,
+            rad,
+            1.0,
+            border,
+        );
         let refresh_lbl = vexel_i18n::t("store.btn.refresh");
         text.draw_text(
             canvas,
@@ -570,32 +671,9 @@ impl StoreRenderer {
 
         if view.tab == StoreTab::System {
             self.render_system_tab(
-                canvas,
-                text,
-                view,
-                main_x,
-                body_y,
-                main_w,
-                body_h,
-                s,
-                rad,
-                pad,
-                surface,
-                sidebar_bg,
-                border,
-                accent,
-                accent_txt,
-                ok_col,
-                err_col,
-                hover_bg,
-                text_pri,
-                text_sec,
-                text_mut,
-                &ui_font,
-                &mono_font,
-                title_sz,
-                sub_sz,
-                tiny_sz,
+                canvas, text, view, main_x, body_y, main_w, body_h, s, rad, pad, surface,
+                sidebar_bg, border, accent, accent_txt, ok_col, err_col, hover_bg, text_pri,
+                text_sec, text_mut, &ui_font, &mono_font, title_sz, sub_sz, tiny_sz,
             );
         } else {
             let detail_w = ((310.0 * s).round() as i32).min(main_w * 42 / 100);
@@ -671,7 +749,14 @@ impl StoreRenderer {
                     } else {
                         surface
                     };
-                    canvas.fill_rounded_rect(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, rad, row_bg);
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        rad,
+                        row_bg,
+                    );
                     canvas.stroke_rounded_rect(
                         rect.x as f32,
                         rect.y as f32,
@@ -694,8 +779,19 @@ impl StoreRenderer {
                         let pill_h = (20.0 * s).round() as i32;
                         let px = rect.x + rect.w - pill_w - (10.0 * s).round() as i32;
                         let py = rect.y + (9.0 * s).round() as i32;
-                        let pill_col = if pkg.profile_element.is_some() { ok_col } else { accent };
-                        canvas.fill_rounded_rect(px as f32, py as f32, pill_w as f32, pill_h as f32, (4.0 * s).clamp(3.0, 6.0), pill_col.with_alpha(38));
+                        let pill_col = if pkg.profile_element.is_some() {
+                            ok_col
+                        } else {
+                            accent
+                        };
+                        canvas.fill_rounded_rect(
+                            px as f32,
+                            py as f32,
+                            pill_w as f32,
+                            pill_h as f32,
+                            (4.0 * s).clamp(3.0, 6.0),
+                            pill_col.with_alpha(38),
+                        );
                         text.draw_text(
                             canvas,
                             &pill_lbl,
@@ -758,14 +854,25 @@ impl StoreRenderer {
                 }
             }
             if let Some(sb) = list_sb {
-                sb.render(canvas, view.list_sb_hovered, view.list_sb_dragging, view.theme);
+                sb.render(
+                    canvas,
+                    view.list_sb_hovered,
+                    view.list_sb_dragging,
+                    view.theme,
+                );
                 self.list_scrollbar = Some(sb);
             }
 
             // Vertical divider before Detail Pane
             let det_x = main_x + list_w;
             canvas.fill_rect(det_x as f32, body_y as f32, 1.0, body_h as f32, border);
-            canvas.fill_rect((det_x + 1) as f32, body_y as f32, (detail_w - 1) as f32, body_h as f32, sidebar_bg);
+            canvas.fill_rect(
+                (det_x + 1) as f32,
+                body_y as f32,
+                (detail_w - 1) as f32,
+                body_h as f32,
+                sidebar_bg,
+            );
 
             // Right Detail Pane
             let dx = det_x + pad;
@@ -831,12 +938,30 @@ impl StoreRenderer {
                 let desc_pad_x = (10.0 * s).round() as i32;
                 let desc_pad_y = (9.0 * s).round() as i32;
                 let desc_inner_w = (dw - desc_pad_x * 2).max(40);
-                let measured_h = text.measure_wrapped_height(&desc_txt, desc_inner_w, 1.32, desc_style);
+                let measured_h =
+                    text.measure_wrapped_height(&desc_txt, desc_inner_w, 1.32, desc_style);
                 let min_desc_h = (52.0 * s).round() as i32;
-                let max_desc_h = ((156.0 * s).round() as i32).min((body_h / 3).max((84.0 * s).round() as i32));
-                let desc_h = (measured_h + desc_pad_y * 2).clamp(min_desc_h, max_desc_h.max(min_desc_h));
-                canvas.fill_rounded_rect(dx as f32, dy as f32, dw as f32, desc_h as f32, rad, surface);
-                canvas.stroke_rounded_rect(dx as f32, dy as f32, dw as f32, desc_h as f32, rad, 1.0, border);
+                let max_desc_h =
+                    ((156.0 * s).round() as i32).min((body_h / 3).max((84.0 * s).round() as i32));
+                let desc_h =
+                    (measured_h + desc_pad_y * 2).clamp(min_desc_h, max_desc_h.max(min_desc_h));
+                canvas.fill_rounded_rect(
+                    dx as f32,
+                    dy as f32,
+                    dw as f32,
+                    desc_h as f32,
+                    rad,
+                    surface,
+                );
+                canvas.stroke_rounded_rect(
+                    dx as f32,
+                    dy as f32,
+                    dw as f32,
+                    desc_h as f32,
+                    rad,
+                    1.0,
+                    border,
+                );
                 text.draw_text_wrapped(
                     canvas,
                     &desc_txt,
@@ -870,10 +995,30 @@ impl StoreRenderer {
                 dy += (20.0 * s).round() as i32;
 
                 let snip_h = (32.0 * s).round() as i32;
-                let snip_rect = HitRect { x: dx, y: dy, w: dw, h: snip_h };
+                let snip_rect = HitRect {
+                    x: dx,
+                    y: dy,
+                    w: dw,
+                    h: snip_h,
+                };
                 let snip_hov = view.hovered == Some(&StoreHit::CopySnippet);
-                canvas.fill_rounded_rect(snip_rect.x as f32, snip_rect.y as f32, snip_rect.w as f32, snip_rect.h as f32, rad, if snip_hov { hover_bg } else { bg });
-                canvas.stroke_rounded_rect(snip_rect.x as f32, snip_rect.y as f32, snip_rect.w as f32, snip_rect.h as f32, rad, 1.0, if snip_hov { accent } else { border });
+                canvas.fill_rounded_rect(
+                    snip_rect.x as f32,
+                    snip_rect.y as f32,
+                    snip_rect.w as f32,
+                    snip_rect.h as f32,
+                    rad,
+                    if snip_hov { hover_bg } else { bg },
+                );
+                canvas.stroke_rounded_rect(
+                    snip_rect.x as f32,
+                    snip_rect.y as f32,
+                    snip_rect.w as f32,
+                    snip_rect.h as f32,
+                    rad,
+                    1.0,
+                    if snip_hov { accent } else { border },
+                );
                 text.draw_text_ellipsized(
                     canvas,
                     &pkg.nix_snippet(),
@@ -915,7 +1060,12 @@ impl StoreRenderer {
                 let busy = view.busy_label.is_some();
 
                 if pkg.profile_element.is_some() {
-                    let rem_rect = HitRect { x: dx, y: dy, w: dw, h: act_h };
+                    let rem_rect = HitRect {
+                        x: dx,
+                        y: dy,
+                        w: dw,
+                        h: act_h,
+                    };
                     let hov = !busy && view.hovered == Some(&StoreHit::RemovePkg);
                     canvas.fill_rounded_rect(
                         rem_rect.x as f32,
@@ -923,7 +1073,13 @@ impl StoreRenderer {
                         rem_rect.w as f32,
                         rem_rect.h as f32,
                         rad,
-                        if busy { surface } else if hov { err_col } else { err_col.with_alpha(210) },
+                        if busy {
+                            surface
+                        } else if hov {
+                            err_col
+                        } else {
+                            err_col.with_alpha(210)
+                        },
                     );
                     let lbl = vexel_i18n::t("store.btn.remove");
                     text.draw_text(
@@ -946,7 +1102,12 @@ impl StoreRenderer {
                         self.hit_zones.push((rem_rect, StoreHit::RemovePkg));
                     }
                 } else {
-                    let inst_rect = HitRect { x: dx, y: dy, w: dw, h: act_h };
+                    let inst_rect = HitRect {
+                        x: dx,
+                        y: dy,
+                        w: dw,
+                        h: act_h,
+                    };
                     let hov = !busy && view.hovered == Some(&StoreHit::InstallPkg);
                     canvas.fill_rounded_rect(
                         inst_rect.x as f32,
@@ -954,7 +1115,13 @@ impl StoreRenderer {
                         inst_rect.w as f32,
                         inst_rect.h as f32,
                         rad,
-                        if busy { surface } else if hov { accent.with_alpha(230) } else { accent },
+                        if busy {
+                            surface
+                        } else if hov {
+                            accent.with_alpha(230)
+                        } else {
+                            accent
+                        },
                     );
                     let lbl = vexel_i18n::t("store.btn.install");
                     text.draw_text(
@@ -980,7 +1147,12 @@ impl StoreRenderer {
                 dy += act_h + (8.0 * s).round() as i32;
 
                 // Secondary: `nix run` (try without installing!)
-                let run_rect = HitRect { x: dx, y: dy, w: dw, h: (32.0 * s).round() as i32 };
+                let run_rect = HitRect {
+                    x: dx,
+                    y: dy,
+                    w: dw,
+                    h: (32.0 * s).round() as i32,
+                };
                 let r_hov = !busy && view.hovered == Some(&StoreHit::RunOncePkg);
                 canvas.fill_rounded_rect(
                     run_rect.x as f32,
@@ -990,7 +1162,15 @@ impl StoreRenderer {
                     rad,
                     if r_hov { hover_bg } else { surface },
                 );
-                canvas.stroke_rounded_rect(run_rect.x as f32, run_rect.y as f32, run_rect.w as f32, run_rect.h as f32, rad, 1.0, border);
+                canvas.stroke_rounded_rect(
+                    run_rect.x as f32,
+                    run_rect.y as f32,
+                    run_rect.w as f32,
+                    run_rect.h as f32,
+                    rad,
+                    1.0,
+                    border,
+                );
                 let run_lbl = vexel_i18n::t("store.btn.try_run");
                 text.draw_text(
                     canvas,
@@ -1105,10 +1285,23 @@ impl StoreRenderer {
 
                 dy += hdr_h + (4.0 * s).round() as i32;
                 let box_h = (body_y + body_h - pad - dy).max(40);
-                let box_rect = HitRect { x: dx, y: dy, w: dw, h: box_h };
+                let box_rect = HitRect {
+                    x: dx,
+                    y: dy,
+                    w: dw,
+                    h: box_h,
+                };
                 self.log_box_rect = Some(box_rect);
                 canvas.fill_rounded_rect(dx as f32, dy as f32, dw as f32, box_h as f32, rad, bg);
-                canvas.stroke_rounded_rect(dx as f32, dy as f32, dw as f32, box_h as f32, rad, 1.0, border);
+                canvas.stroke_rounded_rect(
+                    dx as f32,
+                    dy as f32,
+                    dw as f32,
+                    box_h as f32,
+                    rad,
+                    1.0,
+                    border,
+                );
 
                 let line_h = (16.0 * s).round() as i32;
                 let max_lines = ((box_h - (10.0 * s) as i32) / line_h).max(1) as usize;
@@ -1152,7 +1345,12 @@ impl StoreRenderer {
                     );
                 }
                 if let Some(sb) = log_sb {
-                    sb.render(canvas, view.log_sb_hovered, view.log_sb_dragging, view.theme);
+                    sb.render(
+                        canvas,
+                        view.log_sb_hovered,
+                        view.log_sb_dragging,
+                        view.theme,
+                    );
                     self.log_scrollbar = Some(sb);
                 }
             }
@@ -1162,20 +1360,29 @@ impl StoreRenderer {
         // 4. Footer Status Bar (with spinner when busy & persistent dismissible error banner)
         // -----------------------------------------------------------------
         let foot_y = h - footer_h;
-        let show_err_banner = view.busy_label.is_none() && !view.status_msg.is_empty() && view.status_is_err;
+        let show_err_banner =
+            view.busy_label.is_none() && !view.status_msg.is_empty() && view.status_is_err;
         canvas.fill_rect(
             main_x as f32,
             foot_y as f32,
             main_w as f32,
             footer_h as f32,
-            if show_err_banner { err_col.with_alpha(36) } else { sidebar_bg },
+            if show_err_banner {
+                err_col.with_alpha(36)
+            } else {
+                sidebar_bg
+            },
         );
         canvas.fill_rect(
             main_x as f32,
             foot_y as f32,
             main_w as f32,
             1.0,
-            if show_err_banner { err_col.with_alpha(150) } else { border },
+            if show_err_banner {
+                err_col.with_alpha(150)
+            } else {
+                border
+            },
         );
 
         let mut text_x = main_x + pad;
@@ -1185,7 +1392,15 @@ impl StoreRenderer {
             let sp_r = (6.0 * s).max(4.5);
             let cx = text_x as f32 + sp_r;
             let cy = foot_y as f32 + footer_h as f32 * 0.5;
-            draw_spinner(canvas, cx, cy, sp_r, (2.0 * s).max(1.5), view.busy_elapsed_secs, accent);
+            draw_spinner(
+                canvas,
+                cx,
+                cy,
+                sp_r,
+                (2.0 * s).max(1.5),
+                view.busy_elapsed_secs,
+                accent,
+            );
             text_x += (sp_r * 2.0 + 8.0 * s).round() as i32;
         }
 
@@ -1205,7 +1420,11 @@ impl StoreRenderer {
                 dis_rect.w as f32,
                 dis_rect.h as f32,
                 (4.0 * s).clamp(3.0, 6.0),
-                if dis_hov { err_col.with_alpha(120) } else { err_col.with_alpha(55) },
+                if dis_hov {
+                    err_col.with_alpha(120)
+                } else {
+                    err_col.with_alpha(55)
+                },
             );
             text.draw_text(
                 canvas,
@@ -1228,10 +1447,17 @@ impl StoreRenderer {
         }
 
         let (foot_txt, foot_col) = if let Some(busy) = view.busy_label {
-            let last_log = view.logs.last().map(|l| format!("  ·  {l}")).unwrap_or_default();
+            let last_log = view
+                .logs
+                .last()
+                .map(|l| format!("  ·  {l}"))
+                .unwrap_or_default();
             (format!("{busy}{last_log}"), accent)
         } else if !view.status_msg.is_empty() {
-            (view.status_msg.to_string(), if view.status_is_err { err_col } else { ok_col })
+            (
+                view.status_msg.to_string(),
+                if view.status_is_err { err_col } else { ok_col },
+            )
         } else if view.last_search_fallback && view.tab == StoreTab::Search {
             (vexel_i18n::t("store.status.search_fallback"), text_sec)
         } else {
@@ -1282,8 +1508,10 @@ impl StoreRenderer {
                 view.hovered == Some(&StoreHit::ModalConfirm),
                 view.hovered == Some(&StoreHit::ModalCancel),
             );
-            self.hit_zones.push((ui_to_hit(cancel_r), StoreHit::ModalCancel));
-            self.hit_zones.push((ui_to_hit(confirm_r), StoreHit::ModalConfirm));
+            self.hit_zones
+                .push((ui_to_hit(cancel_r), StoreHit::ModalCancel));
+            self.hit_zones
+                .push((ui_to_hit(confirm_r), StoreHit::ModalConfirm));
         }
     }
 
@@ -1354,7 +1582,11 @@ impl StoreRenderer {
                     monospace: true,
                     size: tiny_sz,
                     bold: false,
-                    color: if view.sys_info.nix_available { ok_col } else { text_mut },
+                    color: if view.sys_info.nix_available {
+                        ok_col
+                    } else {
+                        text_mut
+                    },
                     align: TextAlign::Right,
                 },
             );
@@ -1365,7 +1597,10 @@ impl StoreRenderer {
         let card4_w = (inner_w - gap * 3) / 4;
         let card_h = (54.0 * s).round() as i32;
         let gen_val = if view.sys_info.generation_count > 0 {
-            format!("{} ({})", view.sys_info.current_generation, view.sys_info.generation_count)
+            format!(
+                "{} ({})",
+                view.sys_info.current_generation, view.sys_info.generation_count
+            )
         } else {
             "—".to_string()
         };
@@ -1382,7 +1617,11 @@ impl StoreRenderer {
             (
                 vexel_i18n::t("store.sys.card_system"),
                 os_val,
-                if view.sys_info.is_nixos { ok_col } else { text_sec },
+                if view.sys_info.is_nixos {
+                    ok_col
+                } else {
+                    text_sec
+                },
             ),
             (
                 vexel_i18n::t("store.sys.card_generations"),
@@ -1409,7 +1648,15 @@ impl StoreRenderer {
                 card4_w
             };
             canvas.fill_rounded_rect(cx as f32, y as f32, cw as f32, card_h as f32, rad, surface);
-            canvas.stroke_rounded_rect(cx as f32, y as f32, cw as f32, card_h as f32, rad, 1.0, border);
+            canvas.stroke_rounded_rect(
+                cx as f32,
+                y as f32,
+                cw as f32,
+                card_h as f32,
+                rad,
+                1.0,
+                border,
+            );
             text.draw_text(
                 canvas,
                 &k,
@@ -1461,7 +1708,11 @@ impl StoreRenderer {
             strip_rect.w as f32,
             strip_rect.h as f32,
             rad,
-            if has_pending { accent.with_alpha(28) } else { surface },
+            if has_pending {
+                accent.with_alpha(28)
+            } else {
+                surface
+            },
         );
         canvas.stroke_rounded_rect(
             strip_rect.x as f32,
@@ -1539,10 +1790,10 @@ impl StoreRenderer {
                 }
                 (detail, accent)
             }
-            Some(rep) if rep.error.is_some() => {
-                (rep.error.clone().unwrap_or_default(), err_col)
+            Some(rep) if rep.error.is_some() => (rep.error.clone().unwrap_or_default(), err_col),
+            Some(rep) if rep.checked_at_unix > 0 => {
+                (vexel_i18n::t("store.updates.up_to_date"), ok_col)
             }
-            Some(rep) if rep.checked_at_unix > 0 => (vexel_i18n::t("store.updates.up_to_date"), ok_col),
             _ => (vexel_i18n::t("store.updates.never_checked"), text_sec),
         };
         text.draw_text_ellipsized(
@@ -1570,7 +1821,8 @@ impl StoreRenderer {
 
         let upd_panel_pad = (12.0 * s).round() as i32;
         let btn_h = (34.0 * s).round() as i32;
-        let upd_panel_h = upd_panel_pad * 2 + (22.0 * s).round() as i32 + (8.0 * s).round() as i32 + btn_h;
+        let upd_panel_h =
+            upd_panel_pad * 2 + (22.0 * s).round() as i32 + (8.0 * s).round() as i32 + btn_h;
         canvas.fill_rounded_rect(
             (x0 + pad) as f32,
             y as f32,
@@ -1650,8 +1902,18 @@ impl StoreRenderer {
 
         let sys_btn_y = row1_y + row1_h + (8.0 * s).round() as i32;
         let btn3_w = (panel_inner_w - gap * 2) / 3;
-        let sw_rect = HitRect { x: panel_x, y: sys_btn_y, w: btn3_w, h: btn_h };
-        let boot_rect = HitRect { x: panel_x + btn3_w + gap, y: sys_btn_y, w: btn3_w, h: btn_h };
+        let sw_rect = HitRect {
+            x: panel_x,
+            y: sys_btn_y,
+            w: btn3_w,
+            h: btn_h,
+        };
+        let boot_rect = HitRect {
+            x: panel_x + btn3_w + gap,
+            y: sys_btn_y,
+            w: btn3_w,
+            h: btn_h,
+        };
         let rb_x = panel_x + (btn3_w + gap) * 2;
         let rb_rect = HitRect {
             x: rb_x,
@@ -1756,7 +2018,11 @@ impl StoreRenderer {
             rb_rect.w as f32,
             rb_rect.h as f32,
             rad,
-            if rb_hov { err_col.with_alpha(38) } else { bg_inner },
+            if rb_hov {
+                err_col.with_alpha(38)
+            } else {
+                bg_inner
+            },
         );
         canvas.stroke_rounded_rect(
             rb_rect.x as f32,
@@ -1781,7 +2047,11 @@ impl StoreRenderer {
                 size: sub_sz,
                 bold: true,
                 color: if can_rollback {
-                    if rb_hov { err_col } else { text_pri }
+                    if rb_hov {
+                        err_col
+                    } else {
+                        text_pri
+                    }
                 } else {
                     text_mut
                 },
@@ -1796,7 +2066,12 @@ impl StoreRenderer {
 
         // Profile & Store Maintenance Actions
         let card_w = (inner_w - gap) / 2;
-        let upg_rect = HitRect { x: x0 + pad, y, w: card_w, h: btn_h };
+        let upg_rect = HitRect {
+            x: x0 + pad,
+            y,
+            w: card_w,
+            h: btn_h,
+        };
         let gc_rect = HitRect {
             x: x0 + pad + card_w + gap,
             y,
@@ -1950,10 +2225,30 @@ impl StoreRenderer {
         y += hdr_h + (4.0 * s).round() as i32;
 
         let log_h = (y0 + h - pad - y).max(60);
-        let log_box = HitRect { x: x0 + pad, y, w: inner_w, h: log_h };
+        let log_box = HitRect {
+            x: x0 + pad,
+            y,
+            w: inner_w,
+            h: log_h,
+        };
         self.log_box_rect = Some(log_box);
-        canvas.fill_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, log_h as f32, rad, bg_inner);
-        canvas.stroke_rounded_rect((x0 + pad) as f32, y as f32, inner_w as f32, log_h as f32, rad, 1.0, border);
+        canvas.fill_rounded_rect(
+            (x0 + pad) as f32,
+            y as f32,
+            inner_w as f32,
+            log_h as f32,
+            rad,
+            bg_inner,
+        );
+        canvas.stroke_rounded_rect(
+            (x0 + pad) as f32,
+            y as f32,
+            inner_w as f32,
+            log_h as f32,
+            rad,
+            1.0,
+            border,
+        );
 
         if view.logs.is_empty() {
             let tip = vexel_i18n::t("store.sys.log_empty");
@@ -2016,7 +2311,12 @@ impl StoreRenderer {
                 );
             }
             if let Some(sb) = log_sb {
-                sb.render(canvas, view.log_sb_hovered, view.log_sb_dragging, view.theme);
+                sb.render(
+                    canvas,
+                    view.log_sb_hovered,
+                    view.log_sb_dragging,
+                    view.theme,
+                );
                 self.log_scrollbar = Some(sb);
             }
         }

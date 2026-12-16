@@ -1,4 +1,3 @@
-mod wayland_handlers;
 mod backend;
 mod design_b;
 mod pages_audio;
@@ -9,6 +8,7 @@ mod pages_power;
 mod pages_time;
 mod pages_tools;
 mod ui;
+mod wayland_handlers;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -271,11 +271,15 @@ impl SettingsApp {
             warn!(error = %parse_err, backup = %bak.display(), "backed up unparseable vexel.kdl before saving");
             self.config_load_error = None;
         } else if self.config_path.exists() {
-            if let Ok(disk_cfg) = VexelConfig::from_file_over(&self.config_path, &self.config_base) {
+            if let Ok(disk_cfg) = VexelConfig::from_file_over(&self.config_path, &self.config_base)
+            {
                 self.config.pinned_apps = disk_cfg.pinned_apps;
             }
         }
-        match self.config.save_to_file_over(&self.config_path, &self.config_base) {
+        match self
+            .config
+            .save_to_file_over(&self.config_path, &self.config_base)
+        {
             Ok(()) => {
                 self.unsaved = false;
                 self.saved_kdl = self.config.to_kdl_string_over(&self.config_base);
@@ -495,7 +499,10 @@ impl SettingsApp {
                 self.apply_global_scale(scale);
             }
             SettingsHit::ScaleStep(delta) => {
-                let cur = self.config.ui_scale.unwrap_or(self.theme.typography.ui_scale);
+                let cur = self
+                    .config
+                    .ui_scale
+                    .unwrap_or(self.theme.typography.ui_scale);
                 let next_pct = ((cur * 100.0).round() as i32 + delta).clamp(75, 250);
                 self.apply_global_scale(next_pct as f32 / 100.0);
             }
@@ -560,8 +567,8 @@ impl SettingsApp {
                         .fonts
                         .ui_size
                         .unwrap_or(self.theme.typography.base_size);
-                    let next = ((cur * 10.0).round() as i32 + delta_tenths).clamp(90, 220) as f32
-                        / 10.0;
+                    let next =
+                        ((cur * 10.0).round() as i32 + delta_tenths).clamp(90, 220) as f32 / 10.0;
                     self.config.fonts.ui_size = Some(next);
                 }
                 self.save_and_apply();
@@ -575,8 +582,8 @@ impl SettingsApp {
                         .fonts
                         .mono_size
                         .unwrap_or(self.theme.typography.mono_size);
-                    let next = ((cur * 10.0).round() as i32 + delta_tenths).clamp(80, 240) as f32
-                        / 10.0;
+                    let next =
+                        ((cur * 10.0).round() as i32 + delta_tenths).clamp(80, 240) as f32 / 10.0;
                     self.config.fonts.mono_size = Some(next);
                 }
                 self.save_and_apply();
@@ -623,7 +630,11 @@ impl SettingsApp {
                     } else {
                         let sc = (pct as f32 / 100.0).clamp(0.5, 3.0);
                         self.config.output_scales.insert(out.name.clone(), sc);
-                        self.config.outputs.entry(out.name.clone()).or_default().scale = Some(sc);
+                        self.config
+                            .outputs
+                            .entry(out.name.clone())
+                            .or_default()
+                            .scale = Some(sc);
                         match ipc_set_output_scale(&out.name, sc) {
                             Ok(()) => {
                                 self.save_and_apply();
@@ -642,7 +653,11 @@ impl SettingsApp {
                     for ocfg in self.config.outputs.values_mut() {
                         ocfg.primary = false;
                     }
-                    self.config.outputs.entry(out.name.clone()).or_default().primary = true;
+                    self.config
+                        .outputs
+                        .entry(out.name.clone())
+                        .or_default()
+                        .primary = true;
                     let _ = ipc_set_output_config(
                         &out.name,
                         None,
@@ -660,7 +675,11 @@ impl SettingsApp {
             }
             SettingsHit::SetOutputTransform(tr) => {
                 if let Some(out) = self.outputs.get(self.selected_output).cloned() {
-                    self.config.outputs.entry(out.name.clone()).or_default().transform = tr;
+                    self.config
+                        .outputs
+                        .entry(out.name.clone())
+                        .or_default()
+                        .transform = tr;
                     let _ = ipc_set_output_config(
                         &out.name,
                         None,
@@ -677,8 +696,11 @@ impl SettingsApp {
             }
             SettingsHit::SetOutputMode(w, h, hz) => {
                 if let Some(out) = self.outputs.get(self.selected_output).cloned() {
-                    self.config.outputs.entry(out.name.clone()).or_default().mode =
-                        Some(format!("{w}x{h}@{:.0}", hz as f32 / 1000.0));
+                    self.config
+                        .outputs
+                        .entry(out.name.clone())
+                        .or_default()
+                        .mode = Some(format!("{w}x{h}@{:.0}", hz as f32 / 1000.0));
                     let _ = ipc_set_output_config(
                         &out.name,
                         None,
@@ -832,7 +854,13 @@ impl SettingsApp {
                 if let Some(pct) = self.renderer.volume_from_px(px) {
                     self.audio_net.volume_pct = pct;
                     self.audio_net.muted = false;
-                    if let Some(s) = self.audio_state.snapshot.sinks.iter_mut().find(|s| s.is_default) {
+                    if let Some(s) = self
+                        .audio_state
+                        .snapshot
+                        .sinks
+                        .iter_mut()
+                        .find(|s| s.is_default)
+                    {
                         s.volume_pct = pct;
                         s.muted = false;
                     }
@@ -842,7 +870,13 @@ impl SettingsApp {
             }
             SettingsHit::ToggleMute => {
                 self.audio_net.muted = !self.audio_net.muted;
-                if let Some(s) = self.audio_state.snapshot.sinks.iter_mut().find(|s| s.is_default) {
+                if let Some(s) = self
+                    .audio_state
+                    .snapshot
+                    .sinks
+                    .iter_mut()
+                    .find(|s| s.is_default)
+                {
                     s.muted = self.audio_net.muted;
                 }
                 self.sys_worker.toggle_mute();
@@ -873,7 +907,13 @@ impl SettingsApp {
                     .map(|d| d.volume_pct as i32)
                     .unwrap_or(100);
                 let next = (cur + delta).clamp(0, 100) as u8;
-                if let Some(s) = self.audio_state.snapshot.sources.iter_mut().find(|s| s.is_default) {
+                if let Some(s) = self
+                    .audio_state
+                    .snapshot
+                    .sources
+                    .iter_mut()
+                    .find(|s| s.is_default)
+                {
                     s.volume_pct = next;
                     s.muted = false;
                 }
@@ -881,14 +921,26 @@ impl SettingsApp {
                 self.mark_dirty();
             }
             SettingsHit::AudioToggleMicMute => {
-                if let Some(s) = self.audio_state.snapshot.sources.iter_mut().find(|s| s.is_default) {
+                if let Some(s) = self
+                    .audio_state
+                    .snapshot
+                    .sources
+                    .iter_mut()
+                    .find(|s| s.is_default)
+                {
                     s.muted = !s.muted;
                 }
                 self.audio_worker.toggle_mic_mute();
                 self.mark_dirty();
             }
             SettingsHit::AudioStepStream(idx, delta) => {
-                if let Some(st) = self.audio_state.snapshot.streams.iter_mut().find(|s| s.index == idx) {
+                if let Some(st) = self
+                    .audio_state
+                    .snapshot
+                    .streams
+                    .iter_mut()
+                    .find(|s| s.index == idx)
+                {
                     let next = (st.volume_pct as i32 + delta).clamp(0, 100) as u8;
                     st.volume_pct = next;
                     st.muted = false;
@@ -897,7 +949,13 @@ impl SettingsApp {
                 }
             }
             SettingsHit::AudioMuteStream(idx, mute) => {
-                if let Some(st) = self.audio_state.snapshot.streams.iter_mut().find(|s| s.index == idx) {
+                if let Some(st) = self
+                    .audio_state
+                    .snapshot
+                    .streams
+                    .iter_mut()
+                    .find(|s| s.index == idx)
+                {
                     st.muted = mute;
                     self.audio_worker.set_stream_mute(idx, mute);
                     self.mark_dirty();
@@ -1238,7 +1296,8 @@ impl SettingsApp {
                 let is_auto = spec.is_empty() || spec.eq_ignore_ascii_case("auto");
                 self.config.locale = if is_auto { None } else { Some(spec.clone()) };
                 let active = vexel_i18n::set_locale(&spec);
-                self.window.set_title(vexel_i18n::t("settings.window_title"));
+                self.window
+                    .set_title(vexel_i18n::t("settings.window_title"));
                 let _ = ipc_set_locale(if is_auto { "auto" } else { &spec });
                 self.save_and_apply();
                 let meta = vexel_i18n::current_meta();
@@ -1346,7 +1405,8 @@ impl SettingsApp {
                 self.save_and_apply();
             }
             SettingsHit::ToggleNaturalScroll => {
-                self.config.input.pointer.natural_scroll = !self.config.input.pointer.natural_scroll;
+                self.config.input.pointer.natural_scroll =
+                    !self.config.input.pointer.natural_scroll;
                 self.save_and_apply();
             }
             SettingsHit::ToggleFlatAccel => {
@@ -1432,7 +1492,8 @@ impl SettingsApp {
             SettingsHit::ReloadWm => match ipc_reload() {
                 Ok(()) => {
                     vexel_i18n::reload();
-                    self.window.set_title(vexel_i18n::t("settings.window_title"));
+                    self.window
+                        .set_title(vexel_i18n::t("settings.window_title"));
                     self.refresh_wm_state();
                     self.set_status(vexel_i18n::t("settings.status.wm_reloaded"));
                 }
@@ -2273,7 +2334,11 @@ fn main() {
                 },
             ];
             let nfds = if ctl_listener.is_some() { 2 } else { 1 };
-            let base_ms = if app.dirty && app.frame_pending { 8 } else { 300 };
+            let base_ms = if app.dirty && app.frame_pending {
+                8
+            } else {
+                300
+            };
             let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
             let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
             if ret > 0 {

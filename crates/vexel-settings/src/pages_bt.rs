@@ -134,10 +134,22 @@ impl SettingsRenderer {
         let adapter_hdr = if snap.adapter_name.is_empty() {
             vexel_i18n::t("settings.bluetooth.title")
         } else {
-            vexel_i18n::tf("settings.bluetooth.adapter", &[("name", &snap.adapter_name)])
+            vexel_i18n::tf(
+                "settings.bluetooth.adapter",
+                &[("name", &snap.adapter_name)],
+            )
         };
         cy = self.draw_section_header(
-            canvas, text, s, x, cy, w, &adapter_hdr, ui_font, c_accent, c_border,
+            canvas,
+            text,
+            s,
+            x,
+            cy,
+            w,
+            &adapter_hdr,
+            ui_font,
+            c_accent,
+            c_border,
         );
 
         let pow_raw = vexel_i18n::t("settings.bluetooth.power_on");

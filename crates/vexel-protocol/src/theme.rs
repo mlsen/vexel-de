@@ -123,7 +123,9 @@ impl Theme {
             return Err(ThemeError::InvalidField("typography.mono_size".into()));
         }
         if self.geometry.taskbar_height == 0 || self.geometry.titlebar_height == 0 {
-            return Err(ThemeError::InvalidField("geometry heights must be > 0".into()));
+            return Err(ThemeError::InvalidField(
+                "geometry heights must be > 0".into(),
+            ));
         }
         Ok(())
     }
@@ -139,7 +141,13 @@ impl Theme {
     /// Returns the preferred Freedesktop icon theme name for this VEXEL theme, adapting
     /// `-Dark`/`-Light` suffixes when an explicit Light/Dark color-scheme override is active.
     pub fn effective_icon_theme(&self, effective_appearance: Appearance) -> String {
-        let base = match self.meta.icon_theme.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let base = match self
+            .meta
+            .icon_theme
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(name) => name,
             None => {
                 return match effective_appearance {

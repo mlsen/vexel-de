@@ -129,7 +129,7 @@ pub enum SettingsHit {
     // Global Fonts
     SetGlobalUiFont(Option<String>),
     SetGlobalMonoFont(Option<String>),
-    StepGlobalUiSize(i32),   // tenths of pt (-5 / +5), 0 = reset to theme default
+    StepGlobalUiSize(i32), // tenths of pt (-5 / +5), 0 = reset to theme default
     StepGlobalMonoSize(i32), // tenths of pt (-5 / +5), 0 = reset to theme default
     #[allow(dead_code)]
     PageUiFonts(i32),
@@ -142,7 +142,7 @@ pub enum SettingsHit {
     SetOutputPrimary,
     SetOutputTransform(OutputTransform),
     SetOutputMode(i32, i32, i32), // width, height, refresh_mhz
-    PlaceOutput(i8, i8),          // (-1,0)=left, (1,0)=right, (0,-1)=above, (0,1)=below, (0,0)=reset
+    PlaceOutput(i8, i8), // (-1,0)=left, (1,0)=right, (0,-1)=above, (0,1)=below, (0,0)=reset
     RefreshOutputs,
     ToggleNightLight,
     #[allow(dead_code)]
@@ -430,7 +430,12 @@ impl SettingsRenderer {
         Some((x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)))
     }
 
-    pub fn hit_test_scrollbar(&self, px: f32, py: f32, scale: f32) -> Option<(bool, ScrollbarMetrics, ScrollbarHit)> {
+    pub fn hit_test_scrollbar(
+        &self,
+        px: f32,
+        py: f32,
+        scale: f32,
+    ) -> Option<(bool, ScrollbarMetrics, ScrollbarHit)> {
         let slop = 5.0 * scale;
         if let Some(sb) = self.kb_scrollbar {
             let hit = sb.hit_test(px, py, slop);
@@ -539,17 +544,15 @@ impl SettingsRenderer {
         let s = vexel_ui::ui_layout_scale(scale);
 
         let c_bg = Color::from_hex_or(&st.theme.colors.bg, Color::rgba(19, 22, 29, 255));
-        let c_surface =
-            Color::from_hex_or(&st.theme.colors.surface, Color::rgba(28, 32, 42, 255));
-        let c_title =
-            Color::from_hex_or(&st.theme.colors.titlebar, Color::rgba(23, 27, 35, 255));
-        let c_border =
-            Color::from_hex_or(&st.theme.colors.border, Color::rgba(50, 56, 70, 255));
-        let c_accent =
-            Color::from_hex_or(&st.theme.colors.accent, Color::rgba(92, 162, 255, 255));
+        let c_surface = Color::from_hex_or(&st.theme.colors.surface, Color::rgba(28, 32, 42, 255));
+        let c_title = Color::from_hex_or(&st.theme.colors.titlebar, Color::rgba(23, 27, 35, 255));
+        let c_border = Color::from_hex_or(&st.theme.colors.border, Color::rgba(50, 56, 70, 255));
+        let c_accent = Color::from_hex_or(&st.theme.colors.accent, Color::rgba(92, 162, 255, 255));
         let c_accent_txt = Color::from_hex_or(&st.theme.colors.accent_text, Color::WHITE);
-        let c_text =
-            Color::from_hex_or(&st.theme.colors.text_primary, Color::rgba(235, 240, 248, 255));
+        let c_text = Color::from_hex_or(
+            &st.theme.colors.text_primary,
+            Color::rgba(235, 240, 248, 255),
+        );
         let c_text_sec = Color::from_hex_or(
             &st.theme.colors.text_secondary,
             Color::rgba(165, 176, 195, 255),
@@ -585,68 +588,323 @@ impl SettingsRenderer {
 
         match st.page {
             SettingsPage::Appearance => self.render_appearance(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
             ),
             SettingsPage::Fonts => self.render_fonts(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
             ),
             SettingsPage::Displays => self.render_displays(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
             ),
             SettingsPage::Input => self.render_input(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
             ),
             SettingsPage::Desktop => self.render_desktop(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
             ),
             SettingsPage::Keybinds => self.render_keybinds(
-                canvas, text, s, cx, cy, cw, ch, st, new_cmd_input, c_bg, c_surface, c_border,
-                c_accent, c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                new_cmd_input,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_warn,
+                c_err,
             ),
             SettingsPage::Network => self.render_network(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
             ),
             SettingsPage::Bluetooth => self.render_bluetooth(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
             ),
             SettingsPage::Audio => self.render_audio(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_warn,
             ),
             SettingsPage::Power => self.render_power(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_warn,
             ),
             SettingsPage::DateTime => self.render_datetime(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
             ),
             SettingsPage::Apps => self.render_apps(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_err,
             ),
             SettingsPage::Printers => self.render_printers(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
             ),
             SettingsPage::Disks => self.render_disks(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_warn,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_warn,
             ),
             SettingsPage::System => self.render_system(
-                canvas, text, s, cx, cy, cw, ch, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                ch,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
             ),
             SettingsPage::Welcome => self.render_welcome(
-                canvas, text, s, cx, cy, cw, st, c_bg, c_surface, c_border, c_accent,
-                c_accent_txt, c_text, c_text_sec, c_muted, c_ok, c_err,
+                canvas,
+                text,
+                s,
+                cx,
+                cy,
+                cw,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
             ),
         }
 
@@ -671,7 +929,12 @@ impl SettingsRenderer {
                     off_units,
                     28.0 * s,
                 ) {
-                    sb.render(canvas, self.hovered_scrollbar, st.dragging_scrollbar, st.theme);
+                    sb.render(
+                        canvas,
+                        self.hovered_scrollbar,
+                        st.dragging_scrollbar,
+                        st.theme,
+                    );
                     self.content_scrollbar = Some(sb);
                 }
             }
@@ -691,12 +954,17 @@ impl SettingsRenderer {
         let filtered_nav = filtered_nav_entries(st.search_query);
 
         let nav_top = search_y + search_h + 8.0 * s;
-        let stats_reserve = if st.stats.is_some() { 58.0 * s } else { 10.0 * s };
+        let stats_reserve = if st.stats.is_some() {
+            58.0 * s
+        } else {
+            10.0 * s
+        };
         let nav_bottom = (body_h - stats_reserve).max(nav_top + 120.0 * s);
         let avail_nav_h = (nav_bottom - nav_top).max(120.0 * s);
         let nav_count = filtered_nav.len().max(1) as f32;
         let nav_gap = 3.0 * s;
-        let nav_h = ((avail_nav_h - nav_gap * (nav_count - 1.0)) / nav_count).clamp(26.0 * s, 32.0 * s);
+        let nav_h =
+            ((avail_nav_h - nav_gap * (nav_count - 1.0)) / nav_count).clamp(26.0 * s, 32.0 * s);
         let total_nav_h = nav_count * nav_h + (nav_count - 1.0).max(0.0) * nav_gap;
         self.sidebar_max_scroll = ((total_nav_h - avail_nav_h).max(0.0)) / s;
         self.sidebar_nav_step_logical = (nav_h + nav_gap) / s;
@@ -773,7 +1041,13 @@ impl SettingsRenderer {
                     ..Default::default()
                 },
             );
-            self.push_hit(nx, ny.max(nav_top), nw, (item_bottom.min(nav_bottom) - ny.max(nav_top)).max(0.0), hit);
+            self.push_hit(
+                nx,
+                ny.max(nav_top),
+                nw,
+                (item_bottom.min(nav_bottom) - ny.max(nav_top)).max(0.0),
+                hit,
+            );
             ny += nav_h + nav_gap;
         }
         // Subtle sidebar scroll indicator when scrollable
@@ -1143,22 +1417,102 @@ pub(crate) fn filtered_nav_entries(
     search_query: &str,
 ) -> Vec<(SettingsPage, &'static str, String, &'static str)> {
     let nav_items: [(SettingsPage, &str, String, &str); 16] = [
-        (SettingsPage::Appearance, "TH", vexel_i18n::t("settings.nav_appearance"), "appearance theme wallpaper scale color dark light design"),
-        (SettingsPage::Fonts, "FN", vexel_i18n::t("settings.nav_fonts"), "fonts font typography sans mono schrift"),
-        (SettingsPage::Displays, "DP", vexel_i18n::t("settings.nav_displays"), "displays display monitor screen vrr night light scale resolution rotation"),
-        (SettingsPage::Input, "IN", vexel_i18n::t("settings.nav_input"), "input keyboard mouse touchpad layout repeat accel"),
-        (SettingsPage::Desktop, "WM", vexel_i18n::t("settings.nav_desktop"), "desktop taskbar panel workspaces window rules focus mouse telemetry"),
-        (SettingsPage::Keybinds, "KB", vexel_i18n::t("settings.nav_keybinds"), "keybinds shortcuts hotkeys bindings tasten"),
-        (SettingsPage::Network, "NW", vexel_i18n::t("settings.nav_network"), "network wifi wlan vpn ethernet ip dns hotspot"),
-        (SettingsPage::Bluetooth, "BT", vexel_i18n::t("settings.nav_bluetooth"), "bluetooth headphones mouse keyboard pair device"),
-        (SettingsPage::Audio, "AU", vexel_i18n::t("settings.nav_audio"), "audio volume mute sound speaker mic pipewire"),
-        (SettingsPage::Power, "PW", vexel_i18n::t("settings.nav_power"), "power battery energie akku suspend lock profile"),
-        (SettingsPage::DateTime, "DT", vexel_i18n::t("settings.nav_time"), "date time clock uhrzeit datum zeitzone timezone ntp"),
-        (SettingsPage::Apps, "AP", vexel_i18n::t("settings.nav_apps"), "apps autostart default browser editor mime standard"),
-        (SettingsPage::Printers, "PR", vexel_i18n::t("settings.nav_printers"), "printers printer drucker cups print queue scan"),
-        (SettingsPage::Disks, "DK", vexel_i18n::t("settings.nav_disks"), "disks storage laufwerke datenträger usb mount eject"),
-        (SettingsPage::System, "SY", vexel_i18n::t("settings.nav_system"), "system language locale lock reload defaults sprache"),
-        (SettingsPage::Welcome, "HI", vexel_i18n::t("settings.nav_welcome"), "welcome guide tour shortcuts quickstart willkommen hilfe"),
+        (
+            SettingsPage::Appearance,
+            "TH",
+            vexel_i18n::t("settings.nav_appearance"),
+            "appearance theme wallpaper scale color dark light design",
+        ),
+        (
+            SettingsPage::Fonts,
+            "FN",
+            vexel_i18n::t("settings.nav_fonts"),
+            "fonts font typography sans mono schrift",
+        ),
+        (
+            SettingsPage::Displays,
+            "DP",
+            vexel_i18n::t("settings.nav_displays"),
+            "displays display monitor screen vrr night light scale resolution rotation",
+        ),
+        (
+            SettingsPage::Input,
+            "IN",
+            vexel_i18n::t("settings.nav_input"),
+            "input keyboard mouse touchpad layout repeat accel",
+        ),
+        (
+            SettingsPage::Desktop,
+            "WM",
+            vexel_i18n::t("settings.nav_desktop"),
+            "desktop taskbar panel workspaces window rules focus mouse telemetry",
+        ),
+        (
+            SettingsPage::Keybinds,
+            "KB",
+            vexel_i18n::t("settings.nav_keybinds"),
+            "keybinds shortcuts hotkeys bindings tasten",
+        ),
+        (
+            SettingsPage::Network,
+            "NW",
+            vexel_i18n::t("settings.nav_network"),
+            "network wifi wlan vpn ethernet ip dns hotspot",
+        ),
+        (
+            SettingsPage::Bluetooth,
+            "BT",
+            vexel_i18n::t("settings.nav_bluetooth"),
+            "bluetooth headphones mouse keyboard pair device",
+        ),
+        (
+            SettingsPage::Audio,
+            "AU",
+            vexel_i18n::t("settings.nav_audio"),
+            "audio volume mute sound speaker mic pipewire",
+        ),
+        (
+            SettingsPage::Power,
+            "PW",
+            vexel_i18n::t("settings.nav_power"),
+            "power battery energie akku suspend lock profile",
+        ),
+        (
+            SettingsPage::DateTime,
+            "DT",
+            vexel_i18n::t("settings.nav_time"),
+            "date time clock uhrzeit datum zeitzone timezone ntp",
+        ),
+        (
+            SettingsPage::Apps,
+            "AP",
+            vexel_i18n::t("settings.nav_apps"),
+            "apps autostart default browser editor mime standard",
+        ),
+        (
+            SettingsPage::Printers,
+            "PR",
+            vexel_i18n::t("settings.nav_printers"),
+            "printers printer drucker cups print queue scan",
+        ),
+        (
+            SettingsPage::Disks,
+            "DK",
+            vexel_i18n::t("settings.nav_disks"),
+            "disks storage laufwerke datenträger usb mount eject",
+        ),
+        (
+            SettingsPage::System,
+            "SY",
+            vexel_i18n::t("settings.nav_system"),
+            "system language locale lock reload defaults sprache",
+        ),
+        (
+            SettingsPage::Welcome,
+            "HI",
+            vexel_i18n::t("settings.nav_welcome"),
+            "welcome guide tour shortcuts quickstart willkommen hilfe",
+        ),
     ];
     let q_lower = search_query.trim().to_ascii_lowercase();
     nav_items

@@ -379,7 +379,10 @@ fn parse_github_or_git_flake_url(
 }
 
 /// Parses `nix profile list --json` output into checkable upstream flake sources.
-pub fn parse_profile_sources_json(raw: &str, default_nixpkgs_ref: &str) -> Vec<LockedProfileSource> {
+pub fn parse_profile_sources_json(
+    raw: &str,
+    default_nixpkgs_ref: &str,
+) -> Vec<LockedProfileSource> {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
     };
@@ -405,10 +408,7 @@ pub fn parse_profile_sources_json(raw: &str, default_nixpkgs_ref: &str) -> Vec<L
         else {
             return;
         };
-        let attr_raw = item
-            .get("attrPath")
-            .and_then(Value::as_str)
-            .unwrap_or(&key);
+        let attr_raw = item.get("attrPath").and_then(Value::as_str).unwrap_or(&key);
         let attr = normalize_nixpkgs_attr(attr_raw);
         out.push(LockedProfileSource {
             element_key: key,
@@ -487,17 +487,15 @@ fn resolve_remote_head(
 
     // Fast, zero-rate-limit upstream check via `git ls-remote` with low-speed timeout
     let mut git_cmd = Command::new("git");
-    git_cmd
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "http.lowSpeedLimit=1000",
-            "-c",
-            "http.lowSpeedTime=10",
-            "ls-remote",
-            "--",
-            repo_url,
-        ]);
+    git_cmd.env("GIT_TERMINAL_PROMPT", "0").args([
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=10",
+        "ls-remote",
+        "--",
+        repo_url,
+    ]);
     for r in &query_refs {
         git_cmd.arg(r);
     }
@@ -515,7 +513,11 @@ fn resolve_remote_head(
             .strip_prefix("https://github.com/")
             .map(|s| s.trim_end_matches(".git"))
         {
-            let target_ref = if ref_name.is_empty() { "HEAD" } else { ref_name };
+            let target_ref = if ref_name.is_empty() {
+                "HEAD"
+            } else {
+                ref_name
+            };
             let api_url = format!("https://api.github.com/repos/{slug}/commits/{target_ref}");
             resolved = Command::new("curl")
                 .args([

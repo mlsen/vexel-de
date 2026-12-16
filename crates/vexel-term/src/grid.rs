@@ -311,7 +311,11 @@ impl TerminalGrid {
                 out.push('\n');
             }
         }
-        if out.is_empty() { None } else { Some(out) }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
     }
 
     pub fn abs_line_for_visible_row(&self, vis_row: usize) -> usize {
@@ -393,16 +397,24 @@ impl TerminalGrid {
             return None;
         }
         let mut start = col;
-        while start > 0 && !chars[start - 1].is_whitespace() && !matches!(chars[start - 1], '<' | '"' | '\'' | '(' | '[') {
+        while start > 0
+            && !chars[start - 1].is_whitespace()
+            && !matches!(chars[start - 1], '<' | '"' | '\'' | '(' | '[')
+        {
             start -= 1;
         }
         let mut end = col + 1;
-        while end < chars.len() && !chars[end].is_whitespace() && !matches!(chars[end], '>' | '"' | '\'' | ')') {
+        while end < chars.len()
+            && !chars[end].is_whitespace()
+            && !matches!(chars[end], '>' | '"' | '\'' | ')')
+        {
             end += 1;
         }
         let token: String = chars[start..end].iter().collect();
         let trimmed = token.trim_end_matches(['.', ',', ';', ':', '!', '?', ']', '}']);
-        if (trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("file://"))
+        if (trimmed.starts_with("https://")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("file://"))
             && trimmed.len() > 8
         {
             return Some(trimmed.to_string());
@@ -512,7 +524,10 @@ impl TerminalGrid {
                 flags: self.flags,
             });
         }
-        let prev = std::mem::replace(&mut self.cells, vec![vec![Cell::default(); self.cols]; self.rows]);
+        let prev = std::mem::replace(
+            &mut self.cells,
+            vec![vec![Cell::default(); self.cols]; self.rows],
+        );
         self.alt_cells = Some(prev);
         self.cursor_row = 0;
         self.cursor_col = 0;
@@ -963,7 +978,9 @@ impl Perform for TerminalGrid {
             }
             'r' => {
                 let top = param_or(params, 0, 1).saturating_sub(1);
-                let bottom = param_or(params, 1, self.rows).saturating_sub(1).min(self.rows - 1);
+                let bottom = param_or(params, 1, self.rows)
+                    .saturating_sub(1)
+                    .min(self.rows - 1);
                 if top < bottom {
                     self.scroll_top = top;
                     self.scroll_bottom = bottom;
