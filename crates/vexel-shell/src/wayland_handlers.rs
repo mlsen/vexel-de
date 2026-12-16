@@ -8,55 +8,7 @@ impl CompositorHandler for ShellApp {
         surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        let scale = new_factor.clamp(1, 3) as u32;
-        for bar in &mut self.bars {
-            if bar.layer.wl_surface() == surface && bar.buf_scale != scale {
-                bar.buf_scale = scale;
-                bar.dirty = true;
-            }
-        }
-        if let Some(ov) = &mut self.overlay {
-            if ov.layer.wl_surface() == surface && ov.buf_scale != scale {
-                ov.buf_scale = scale;
-                ov.dirty = true;
-            }
-        }
-        if let Some(qs) = &mut self.quick_settings {
-            if qs.layer.wl_surface() == surface && qs.buf_scale != scale {
-                qs.buf_scale = scale;
-                qs.dirty = true;
-            }
-        }
-        if let Some(cal) = &mut self.calendar {
-            if cal.layer.wl_surface() == surface && cal.buf_scale != scale {
-                cal.buf_scale = scale;
-                cal.dirty = true;
-            }
-        }
-        if let Some(ts) = &mut self.toast_stack {
-            if ts.layer.wl_surface() == surface && ts.buf_scale != scale {
-                ts.buf_scale = scale;
-                ts.dirty = true;
-            }
-        }
-        if let Some(pm) = &mut self.popup_menu {
-            if pm.layer.wl_surface() == surface && pm.buf_scale != scale {
-                pm.buf_scale = scale;
-                pm.dirty = true;
-            }
-        }
-        if let Some(tt) = &mut self.tooltip {
-            if tt.layer.wl_surface() == surface && tt.buf_scale != scale {
-                tt.buf_scale = scale;
-                tt.dirty = true;
-            }
-        }
-        if let Some(osd) = &mut self.osd {
-            if osd.layer.wl_surface() == surface && osd.buf_scale != scale {
-                osd.buf_scale = scale;
-                osd.dirty = true;
-            }
-        }
+        self.for_surface_scale(surface, |scale| scale.set_integer_scale(new_factor));
         self.draw_dirty(qh);
     }
 
@@ -1954,6 +1906,56 @@ impl ShmHandler for ShellApp {
 }
 
 delegate_compositor!(ShellApp);
+vexel_ui::delegate_fractional_scale!(ShellApp);
+
+impl vexel_ui::FractionalScaleHandler for ShellApp {
+    fn fractional_scale_changed(&mut self, surface: &wl_surface::WlSurface, _factor: f64) {
+        // The new factor is already stored in the surface's SurfaceScale.
+        self.for_surface_scale(surface, |_| true);
+    }
+}
+
+impl ShellApp {
+    /// Runs `f` on the scale of the shell surface `surface` and marks that
+    /// surface dirty if `f` reports a change.
+    fn for_surface_scale(
+        &mut self,
+        surface: &wl_surface::WlSurface,
+        mut f: impl FnMut(&mut vexel_ui::SurfaceScale) -> bool,
+    ) {
+        macro_rules! visit {
+            ($s:expr) => {
+                if $s.layer.wl_surface() == surface && f(&mut $s.scale) {
+                    $s.dirty = true;
+                }
+            };
+        }
+        for bar in &mut self.bars {
+            visit!(bar);
+        }
+        if let Some(s) = &mut self.overlay {
+            visit!(s);
+        }
+        if let Some(s) = &mut self.quick_settings {
+            visit!(s);
+        }
+        if let Some(s) = &mut self.calendar {
+            visit!(s);
+        }
+        if let Some(s) = &mut self.toast_stack {
+            visit!(s);
+        }
+        if let Some(s) = &mut self.popup_menu {
+            visit!(s);
+        }
+        if let Some(s) = &mut self.tooltip {
+            visit!(s);
+        }
+        if let Some(s) = &mut self.osd {
+            visit!(s);
+        }
+    }
+}
 delegate_output!(ShellApp);
 delegate_shm!(ShellApp);
 delegate_seat!(ShellApp);

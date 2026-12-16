@@ -85,7 +85,7 @@ struct OutputTaskbar {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     frame_pending_since: Option<Instant>,
@@ -99,7 +99,7 @@ struct ActiveOverlay {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     frame_pending_since: Option<Instant>,
@@ -138,7 +138,7 @@ struct ActiveQuickSettings {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     frame_pending_since: Option<Instant>,
@@ -151,7 +151,7 @@ struct ActiveCalendar {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -163,7 +163,7 @@ struct ActiveToastStack {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -174,7 +174,7 @@ struct ActivePopupMenu {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -186,7 +186,7 @@ struct ActiveTooltip {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -210,7 +210,7 @@ struct ActiveOsd {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     canvas: Option<Canvas>,
@@ -228,6 +228,7 @@ fn frame_ready(pending_since: Option<Instant>) -> bool {
 struct ShellApp {
     registry_state: RegistryState,
     compositor_state: CompositorState,
+    fractional: vexel_ui::FractionalScaling,
     layer_shell: LayerShell,
     seat_state: SeatState,
     output_state: OutputState,
@@ -303,7 +304,7 @@ impl ShellApp {
         }
         self.bars
             .first()
-            .map(|b| b.buf_scale)
+            .map(|b| b.scale.factor().ceil() as u32)
             .unwrap_or(1)
             .clamp(1, 3)
     }
@@ -343,6 +344,8 @@ impl ShellApp {
         let bar_h = self.theme.geometry.taskbar_height.max(32);
 
         let surface = self.compositor_state.create_surface(qh);
+
+        let scale = self.fractional.surface(&surface, qh);
         let layer = self.layer_shell.create_layer_surface(
             qh,
             surface,
@@ -393,7 +396,7 @@ impl ShellApp {
             pool,
             width: 1280,
             height: bar_h,
-            buf_scale,
+            scale: scale.with_integer_scale(buf_scale as i32),
             configured: false,
             dirty: true,
             frame_pending_since: None,
@@ -659,6 +662,8 @@ impl ShellApp {
         let bar_h = self.theme.geometry.taskbar_height.max(32);
 
         let surface = self.compositor_state.create_surface(qh);
+
+        let scale = self.fractional.surface(&surface, qh);
         let ns = match kind {
             OverlayKind::Launcher => "vexel-launcher",
             OverlayKind::Emoji => "vexel-emoji",
@@ -700,7 +705,7 @@ impl ShellApp {
             pool,
             width: w,
             height: h,
-            buf_scale,
+            scale: scale.with_integer_scale(buf_scale as i32),
             configured: false,
             dirty: true,
             frame_pending_since: None,
@@ -774,6 +779,7 @@ impl ShellApp {
 
         let bar_h = self.theme.geometry.taskbar_height.max(32);
         let surface = self.compositor_state.create_surface(qh);
+        let scale = self.fractional.surface(&surface, qh);
         let layer = self.layer_shell.create_layer_surface(
             qh,
             surface,
@@ -801,7 +807,7 @@ impl ShellApp {
             pool,
             width: QS_WIDTH,
             height: qs_h,
-            buf_scale,
+            scale: scale.with_integer_scale(buf_scale as i32),
             configured: false,
             dirty: true,
             frame_pending_since: None,
@@ -840,6 +846,7 @@ impl ShellApp {
 
         let bar_h = self.theme.geometry.taskbar_height.max(32);
         let surface = self.compositor_state.create_surface(qh);
+        let scale = self.fractional.surface(&surface, qh);
         let layer = self.layer_shell.create_layer_surface(
             qh,
             surface,
@@ -866,7 +873,7 @@ impl ShellApp {
             pool,
             width: CAL_WIDTH,
             height: CAL_HEIGHT,
-            buf_scale,
+            scale: scale.with_integer_scale(buf_scale as i32),
             configured: false,
             dirty: true,
             canvas: None,
@@ -913,6 +920,8 @@ impl ShellApp {
         let left = (anchor_x - (mw as i32 / 2)).clamp(8, max_left);
 
         let surface = self.compositor_state.create_surface(qh);
+
+        let scale = self.fractional.surface(&surface, qh);
         let layer = self.layer_shell.create_layer_surface(
             qh,
             surface,
@@ -945,7 +954,7 @@ impl ShellApp {
             pool,
             width: mw,
             height: mh,
-            buf_scale,
+            scale: scale.with_integer_scale(buf_scale as i32),
             configured: false,
             dirty: true,
             canvas: None,
@@ -1064,6 +1073,8 @@ impl ShellApp {
         let left = (anchor_x - (tw as i32 / 2)).clamp(8, max_left);
 
         let surface = self.compositor_state.create_surface(qh);
+
+        let scale = self.fractional.surface(&surface, qh);
         let layer = self.layer_shell.create_layer_surface(
             qh,
             surface,
@@ -1090,7 +1101,7 @@ impl ShellApp {
             pool,
             width: tw,
             height: th,
-            buf_scale,
+            scale: scale.with_integer_scale(buf_scale as i32),
             configured: false,
             dirty: true,
             canvas: None,
@@ -1310,6 +1321,7 @@ impl ShellApp {
                 if needs_recreate {
                     self.toast_stack = None;
                     let surface = self.compositor_state.create_surface(qh);
+                    let scale = self.fractional.surface(&surface, qh);
                     let primary_out = self.bars.first().map(|b| b.wl_output.clone());
                     let layer = self.layer_shell.create_layer_surface(
                         qh,
@@ -1337,7 +1349,7 @@ impl ShellApp {
                         pool,
                         width: w,
                         height: h,
-                        buf_scale,
+                        scale: scale.with_integer_scale(buf_scale as i32),
                         configured: false,
                         dirty: true,
                         canvas: None,
@@ -1612,9 +1624,8 @@ impl ShellApp {
         }
 
         let is_opaque = self.theme.effects.blur_radius == 0;
-        let buf_scale = bar.buf_scale.clamp(1, 3);
-        let phys_w = bar.width * buf_scale;
-        let phys_h = bar.height * buf_scale;
+        let (phys_w, phys_h) = bar.scale.buffer_size(bar.width, bar.height);
+        let buf_scale = bar.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
         let format = if is_opaque {
             wl_shm::Format::Xrgb8888
@@ -1642,7 +1653,7 @@ impl ShellApp {
         }
         if let Some(ref mut canvas) = bar.canvas {
             bar.taskbar
-                .render(canvas, &mut self.text_engine, buf_scale as f32);
+                .render(canvas, &mut self.text_engine, buf_scale);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
@@ -1655,7 +1666,7 @@ impl ShellApp {
         } else {
             surface.set_opaque_region(None);
         }
-        surface.set_buffer_scale(buf_scale as i32);
+        bar.scale.apply(surface, bar.width, bar.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if let Err(err) = buffer.attach_to(surface) {
@@ -1675,9 +1686,8 @@ impl ShellApp {
             return;
         }
 
-        let buf_scale = ov.buf_scale.clamp(1, 3);
-        let phys_w = ov.width * buf_scale;
-        let phys_h = ov.height * buf_scale;
+        let (phys_w, phys_h) = ov.scale.buffer_size(ov.width, ov.height);
+        let buf_scale = ov.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
 
         let Ok((buffer, shm_canvas)) = ov.pool.create_buffer(
@@ -1700,12 +1710,12 @@ impl ShellApp {
         }
         if let Some(ref mut canvas) = ov.canvas {
             ov.state
-                .render(canvas, &mut self.text_engine, &mut self.icon_loader, &self.theme, buf_scale as f32);
+                .render(canvas, &mut self.text_engine, &mut self.icon_loader, &self.theme, buf_scale);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
         let surface = ov.layer.wl_surface();
-        surface.set_buffer_scale(buf_scale as i32);
+        ov.scale.apply(surface, ov.width, ov.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if let Err(err) = buffer.attach_to(surface) {
@@ -1725,9 +1735,8 @@ impl ShellApp {
             return;
         }
 
-        let buf_scale = qs.buf_scale.clamp(1, 3);
-        let phys_w = qs.width * buf_scale;
-        let phys_h = qs.height * buf_scale;
+        let (phys_w, phys_h) = qs.scale.buffer_size(qs.width, qs.height);
+        let buf_scale = qs.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
 
         let Ok((buffer, shm_canvas)) = qs.pool.create_buffer(
@@ -1758,13 +1767,13 @@ impl ShellApp {
                 self.night_light_enabled,
                 self.night_light_temp_k,
                 &self.notifications.items,
-                buf_scale as f32,
+                buf_scale,
             );
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
         let surface = qs.layer.wl_surface();
-        surface.set_buffer_scale(buf_scale as i32);
+        qs.scale.apply(surface, qs.width, qs.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if let Err(err) = buffer.attach_to(surface) {
@@ -1784,9 +1793,8 @@ impl ShellApp {
             return;
         }
 
-        let buf_scale = cal.buf_scale.clamp(1, 3);
-        let phys_w = cal.width * buf_scale;
-        let phys_h = cal.height * buf_scale;
+        let (phys_w, phys_h) = cal.scale.buffer_size(cal.width, cal.height);
+        let buf_scale = cal.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
 
         let Ok((buffer, shm_canvas)) = cal.pool.create_buffer(
@@ -1814,13 +1822,13 @@ impl ShellApp {
                 &self.theme,
                 &self.clock_time,
                 &self.clock_date,
-                buf_scale as f32,
+                buf_scale,
             );
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
         let surface = cal.layer.wl_surface();
-        surface.set_buffer_scale(buf_scale as i32);
+        cal.scale.apply(surface, cal.width, cal.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if let Err(err) = buffer.attach_to(surface) {
@@ -1839,9 +1847,8 @@ impl ShellApp {
             return;
         }
 
-        let buf_scale = ts.buf_scale.clamp(1, 3);
-        let phys_w = ts.width * buf_scale;
-        let phys_h = ts.height * buf_scale;
+        let (phys_w, phys_h) = ts.scale.buffer_size(ts.width, ts.height);
+        let buf_scale = ts.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
 
         let Ok((buffer, shm_canvas)) = ts.pool.create_buffer(
@@ -1867,13 +1874,13 @@ impl ShellApp {
                 canvas,
                 &mut self.text_engine,
                 &self.theme,
-                buf_scale as f32,
+                buf_scale,
             );
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
 
         let surface = ts.layer.wl_surface();
-        surface.set_buffer_scale(buf_scale as i32);
+        ts.scale.apply(surface, ts.width, ts.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if let Err(err) = buffer.attach_to(surface) {
@@ -1891,9 +1898,8 @@ impl ShellApp {
         if !pm.configured || pm.width == 0 || pm.height == 0 {
             return;
         }
-        let buf_scale = pm.buf_scale.clamp(1, 3);
-        let phys_w = pm.width * buf_scale;
-        let phys_h = pm.height * buf_scale;
+        let (phys_w, phys_h) = pm.scale.buffer_size(pm.width, pm.height);
+        let buf_scale = pm.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
         let Ok((buffer, shm_canvas)) = pm.pool.create_buffer(
             phys_w as i32,
@@ -1913,11 +1919,11 @@ impl ShellApp {
         }
         if let Some(ref mut canvas) = pm.canvas {
             pm.state
-                .render(canvas, &mut self.text_engine, &self.theme, buf_scale as f32);
+                .render(canvas, &mut self.text_engine, &self.theme, buf_scale);
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
         let surface = pm.layer.wl_surface();
-        surface.set_buffer_scale(buf_scale as i32);
+        pm.scale.apply(surface, pm.width, pm.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if buffer.attach_to(surface).is_ok() {
@@ -1933,9 +1939,8 @@ impl ShellApp {
         if !tt.configured || tt.width == 0 || tt.height == 0 {
             return;
         }
-        let buf_scale = tt.buf_scale.clamp(1, 3);
-        let phys_w = tt.width * buf_scale;
-        let phys_h = tt.height * buf_scale;
+        let (phys_w, phys_h) = tt.scale.buffer_size(tt.width, tt.height);
+        let buf_scale = tt.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
         let Ok((buffer, shm_canvas)) = tt.pool.create_buffer(
             phys_w as i32,
@@ -1964,12 +1969,12 @@ impl ShellApp {
                 &self.theme,
                 &tt.label,
                 thumb_ref,
-                buf_scale as f32,
+                buf_scale,
             );
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
         let surface = tt.layer.wl_surface();
-        surface.set_buffer_scale(buf_scale as i32);
+        tt.scale.apply(surface, tt.width, tt.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if buffer.attach_to(surface).is_ok() {
@@ -1990,6 +1995,7 @@ impl ShellApp {
         let h = OSD_HEIGHT;
         let bar_h = self.theme.geometry.taskbar_height.max(32);
         let surface = self.compositor_state.create_surface(qh);
+        let scale = self.fractional.surface(&surface, qh);
         let layer = self.layer_shell.create_layer_surface(
             qh,
             surface,
@@ -2011,7 +2017,7 @@ impl ShellApp {
                 pool,
                 width: w,
                 height: h,
-                buf_scale,
+                scale: scale.with_integer_scale(buf_scale as i32),
                 configured: false,
                 dirty: true,
                 canvas: None,
@@ -2104,9 +2110,8 @@ impl ShellApp {
         if !osd.configured || osd.width == 0 || osd.height == 0 {
             return;
         }
-        let buf_scale = osd.buf_scale.clamp(1, 3);
-        let phys_w = osd.width * buf_scale;
-        let phys_h = osd.height * buf_scale;
+        let (phys_w, phys_h) = osd.scale.buffer_size(osd.width, osd.height);
+        let buf_scale = osd.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
         let Ok((buffer, shm_canvas)) = osd.pool.create_buffer(
             phys_w as i32,
@@ -2130,12 +2135,12 @@ impl ShellApp {
                 &mut self.text_engine,
                 &self.theme,
                 osd.kind,
-                buf_scale as f32,
+                buf_scale,
             );
             canvas.write_wl_shm_argb8888(shm_canvas);
         }
         let surface = osd.layer.wl_surface();
-        surface.set_buffer_scale(buf_scale as i32);
+        osd.scale.apply(surface, osd.width, osd.height);
         surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surface.frame(qh, surface.clone());
         if buffer.attach_to(surface).is_ok() {
@@ -2703,6 +2708,7 @@ fn main() {
     let initial_cfg = load_shell_config();
     let mut app = ShellApp {
         registry_state: RegistryState::new(&globals),
+        fractional: vexel_ui::FractionalScaling::bind(&globals, &qh),
         compositor_state,
         layer_shell,
         seat_state: SeatState::new(&globals, &qh),

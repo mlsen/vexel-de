@@ -116,6 +116,13 @@ impl SurfaceScale {
         }
     }
 
+    /// Starts from an integer scale already known (e.g. the output's), used
+    /// until the compositor sends a fractional one.
+    pub fn with_integer_scale(mut self, scale: i32) -> Self {
+        self.set_integer_scale(scale);
+        self
+    }
+
     /// Records `wl_surface.preferred_buffer_scale` / output scale. Returns true
     /// if that changes [`Self::factor`] (i.e. only without fractional scale).
     pub fn set_integer_scale(&mut self, scale: i32) -> bool {
