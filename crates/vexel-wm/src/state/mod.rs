@@ -2968,6 +2968,9 @@ impl VexelState {
                 if let Some(ref handle) = meta.foreign_handle {
                     handle.send_done();
                 }
+                // The taskbar / Alt-Tab only re-read titles on windows_changed;
+                // without this they showed the previous title until the next focus change.
+                self.notify_shell("windows_changed");
             }
         }
     }
