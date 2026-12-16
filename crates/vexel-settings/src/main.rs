@@ -126,6 +126,8 @@ struct SettingsApp {
     config: VexelConfig,
     config_path: PathBuf,
     config_load_error: Option<String>,
+    /// Defaults + system config: the user's file stores only what differs.
+    config_base: VexelConfig,
     unsaved: bool,
     /// The config as last loaded or saved, to tell whether changes were undone.
     saved_kdl: String,
@@ -269,14 +271,14 @@ impl SettingsApp {
             warn!(error = %parse_err, backup = %bak.display(), "backed up unparseable vexel.kdl before saving");
             self.config_load_error = None;
         } else if self.config_path.exists() {
-            if let Ok(disk_cfg) = VexelConfig::from_file(&self.config_path) {
+            if let Ok(disk_cfg) = VexelConfig::from_file_over(&self.config_path, &self.config_base) {
                 self.config.pinned_apps = disk_cfg.pinned_apps;
             }
         }
-        match self.config.save_to_file(&self.config_path) {
+        match self.config.save_to_file_over(&self.config_path, &self.config_base) {
             Ok(()) => {
                 self.unsaved = false;
-                self.saved_kdl = self.config.to_kdl_string();
+                self.saved_kdl = self.config.to_kdl_string_over(&self.config_base);
                 match ipc_reload() {
                     Ok(()) => {
                         self.refresh_wm_state();
@@ -419,7 +421,7 @@ impl SettingsApp {
 
     /// Clears `unsaved` once the edits are undone (switching the theme and back).
     fn sync_unsaved(&mut self) {
-        if self.unsaved && self.config.to_kdl_string() == self.saved_kdl {
+        if self.unsaved && self.config.to_kdl_string_over(&self.config_base) == self.saved_kdl {
             self.unsaved = false;
         }
     }
@@ -1554,7 +1556,7 @@ impl SettingsApp {
                 ipc_spawn(&format!("vexel-files {dir}"));
             }
             SettingsHit::ResetDefaults => {
-                self.config = VexelConfig::default();
+                self.config = self.config_base.clone();
                 self.unsaved = true;
                 self.set_status(vexel_i18n::t("settings.status.defaults_loaded"));
             }
@@ -1799,7 +1801,7 @@ fn main() {
     window.commit();
 
     let theme = ipc_get_theme().unwrap_or_else(fallback_theme);
-    let (mut config, config_path, config_load_error) = load_active_config();
+    let (mut config, config_base, config_path, config_load_error) = load_active_config();
     let (initial_status_msg, initial_status_until) = if let Some(ref err) = config_load_error {
         (
             format!("vexel.kdl parse error (backup on save): {err}"),
@@ -1851,7 +1853,8 @@ fn main() {
 
         theme,
         themes: bundled_theme_choices(),
-        saved_kdl: config.to_kdl_string(),
+        saved_kdl: config.to_kdl_string_over(&config_base),
+        config_base,
         config,
         config_path,
         config_load_error,

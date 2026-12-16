@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 /// Minimum interval between ext-idle-notify activity resets.
 const IDLE_NOTIFY_THROTTLE: std::time::Duration = std::time::Duration::from_millis(250);
@@ -671,17 +672,10 @@ impl VexelState {
         let prev_output_scales = self.config.output_scales.clone();
         let prev_input = self.config.input.clone();
 
-        // Prefer ~/.config/vexel/vexel.kdl if the user saved one via vexel-settings!
-        if let Ok(home) = std::env::var("HOME") {
-            let user_cfg = PathBuf::from(home).join(".config/vexel/vexel.kdl");
-            if user_cfg.exists() {
-                self.config_path = Some(user_cfg);
-            }
-        }
-        if let Some(path) = &self.config_path {
-            match VexelConfig::from_file(path) {
+        {
+            match load_vexel_config(self.config_path.as_deref(), &self.themes_dir) {
                 Ok(cfg) => {
-                    info!(path = %path.display(), binds = cfg.keybinds.len(), "reloaded vexel.kdl");
+                    info!(binds = cfg.keybinds.len(), "reloaded vexel.kdl");
                     self.explicit_outputs = cfg.outputs.clone();
                     self.explicit_output_scales = cfg.output_scales.clone();
                     self.config = cfg;
@@ -860,6 +854,42 @@ fn move_into_app_scope(program: &str, pid: u32) {
     if let Err(e) = spawned {
         tracing::debug!(error = %e, "could not start app scope thread");
     }
+}
+
+/// Loads the configuration: only `explicit` if given (`--config`), else the
+/// built-in defaults, the system config and the user's file layered on top
+/// of each other. Binds to themes that are not installed are dropped.
+pub fn load_vexel_config(explicit: Option<&Path>, themes_dir: &Path) -> Result<VexelConfig, String> {
+    let mut cfg = match explicit {
+        Some(path) => {
+            let cfg = VexelConfig::from_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            info!(path = %path.display(), "loaded vexel.kdl");
+            cfg
+        }
+        None => {
+            let layered = VexelConfig::load_layered();
+            if let (Some(path), Some(err)) = (&layered.system_path, &layered.system_error) {
+                warn!(path = %path.display(), error = %err, "ignoring unreadable system vexel.kdl");
+            }
+            if let (Some(path), Some(err)) = (&layered.user_path, &layered.user_error) {
+                return Err(format!("{}: {err}", path.display()));
+            }
+            info!(
+                system = ?layered.system_path,
+                user = ?layered.user_path.as_ref().filter(|p| p.is_file()),
+                "loaded layered vexel.kdl"
+            );
+            layered.config
+        }
+    };
+    let dropped = cfg.retain_known_theme_binds(|id| {
+        let file = if id.ends_with(".toml") { id.to_string() } else { format!("{id}.toml") };
+        !id.contains('/') && themes_dir.join(file).is_file()
+    });
+    if !dropped.is_empty() {
+        warn!(binds = ?dropped, "ignoring keybinds to themes that are not installed");
+    }
+    Ok(cfg)
 }
 
 #[cfg(test)]

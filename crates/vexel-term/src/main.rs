@@ -2596,8 +2596,7 @@ fn fetch_theme_from_wm() -> Option<Theme> {
 }
 
 fn user_config_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".config/vexel/vexel.kdl"))
+    vexel_protocol::user_config_path()
 }
 
 fn apply_fonts_override(theme: &mut Theme, fonts: &FontConfig) {
@@ -2629,14 +2628,9 @@ fn resolve_effective_font_pt(term_cfg: &TerminalConfig, fonts_cfg: &FontConfig) 
 }
 
 fn load_initial_user_config() -> (TerminalConfig, FontConfig, Option<SystemTime>) {
-    if let Some(path) = user_config_path() {
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if let Ok(cfg) = VexelConfig::from_file(&path) {
-            return (cfg.terminal, cfg.fonts, mtime);
-        }
-        return (TerminalConfig::default(), FontConfig::default(), mtime);
-    }
-    (TerminalConfig::default(), FontConfig::default(), None)
+    let mtime = user_config_path().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    let cfg = VexelConfig::load_layered().config;
+    (cfg.terminal, cfg.fonts, mtime)
 }
 
 fn load_user_config_if_modified(
@@ -2647,8 +2641,11 @@ fn load_user_config_if_modified(
     if mtime == last_mtime {
         return None;
     }
-    let cfg = VexelConfig::from_file(&path).ok()?;
-    Some((cfg.terminal, cfg.fonts, mtime))
+    let layered = VexelConfig::load_layered();
+    if layered.user_error.is_some() {
+        return None; // keep the last good settings while the file is broken
+    }
+    Some((layered.config.terminal, layered.config.fonts, mtime))
 }
 
 fn load_initial_theme() -> Theme {

@@ -15,7 +15,8 @@ pub use apps::{
     TermProfile, ViewAppConfig,
 };
 pub use config::{
-    output_profile_key, output_profile_key_connectors, BindAction, ColorSchemePreference,
+    output_profile_key, output_profile_key_connectors, system_config_path, user_config_path,
+    BindAction, LayeredConfig, ColorSchemePreference,
     ConfigError, CursorStyle, FontConfig, InputConfig, Keybind, KeyboardConfig,
     KeyboardLayoutVisibility, Modifiers, OutputConfig, PointerConfig, TaskbarConfig,
     TerminalConfig, UpdatesConfig, VexelConfig, WindowRule,

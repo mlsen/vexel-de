@@ -36,18 +36,17 @@ let
     exec "''${SHELL:-bash}" -i
   '';
 
+  # System layer (/etc/vexel/vexel.kdl): only what the live session changes
+  # from the built-in defaults. ~/.config/vexel/vexel.kdl stays empty until the
+  # user changes something, so new defaults (e.g. keybinds) reach them.
   liveDefaultKdl = pkgs.writeText "vexel-live.kdl" ''
-    // VEXEL DE Live-USB Standard-Konfiguration (~/.config/vexel/vexel.kdl)
-    // Super+K wechselt live zwischen US AltGr-Intl und DE!
+    // VEXEL DE Live-USB Systemvorgabe (/etc/vexel/vexel.kdl)
+    // Super+K wechselt live zwischen US AltGr-Intl und DE.
     // Keine feste ui { scale } -> DRM EDID Auto-DPI skaliert ThinkPad & 4K-Monitore automatisch.
-    theme "catppuccin-frappe"
-
     input {
         keyboard {
-            model "pc105"
             layout "us,de"
             variant "altgr-intl,"
-            options "caps:escape,terminate:ctrl_alt_bksp"
         }
     }
 
@@ -57,47 +56,6 @@ let
         app "vexel-edit"
         app "vexel-store"
         app "vexel-settings"
-    }
-
-    keybinds {
-        bind "Super+Space" { toggle-launcher; }
-        bind "Super+period" { toggle-emoji; }
-        bind "Super+d" { toggle-start-menu; }
-        bind "Super+Return" { spawn "vexel-term"; }
-        bind "Super+e" { spawn "vexel-files"; }
-        bind "Super+i" { spawn "vexel-settings"; }
-        bind "Super+l" { spawn "vexel-lock"; }
-        bind "Super+v" { spawn "vexel-clip"; }
-        bind "Super+Shift+s" { spawn "vexel-shot"; }
-        bind "Print" { spawn "vexel-shot"; }
-        bind "Ctrl+Shift+Escape" { spawn "vexel-taskmgr"; }
-        bind "Super+Left" { snap "left"; }
-        bind "Super+Right" { snap "right"; }
-        bind "Super+Up" { toggle-maximize; }
-        bind "Super+Down" { minimize-or-unmaximize; }
-        bind "Super+Shift+Left" { move-to-monitor-prev; }
-        bind "Super+Shift+Right" { move-to-monitor-next; }
-        bind "Super+Ctrl+Shift+Left" { move-to-desktop-prev; }
-        bind "Super+Ctrl+Shift+Right" { move-to-desktop-next; }
-        bind "Super+q" { close-focused; }
-        bind "Alt+F4" { close-focused; }
-        bind "Super+7" { scale 1.25; }
-        bind "Super+8" { scale 1.5; }
-        bind "Super+9" { scale 1.75; }
-        bind "Super+0" { scale 2.0; }
-        bind "Super+Ctrl+Left" { desktop-prev; }
-        bind "Super+Ctrl+Right" { desktop-next; }
-        bind "Super+Ctrl+1" { desktop 1; }
-        bind "Super+Ctrl+2" { desktop 2; }
-        bind "Super+Ctrl+3" { desktop 3; }
-        bind "Super+Ctrl+4" { desktop 4; }
-        bind "Super+Ctrl+Shift+1" { move-to-desktop 1; }
-        bind "Super+Ctrl+Shift+2" { move-to-desktop 2; }
-        bind "Super+Ctrl+Shift+3" { move-to-desktop 3; }
-        bind "Super+Ctrl+Shift+4" { move-to-desktop 4; }
-        bind "Super+Ctrl+s" { toggle-sticky; }
-        bind "Super+k" { switch-layout; }
-        bind "Super+Shift+r" { reload; }
     }
   '';
 in
@@ -224,13 +182,9 @@ in
   # Autologin on TTY1 -> launch VEXEL DE with hot-restart supervisor loop
   services.getty.autologinUser = lib.mkForce "nixos";
 
-  programs.bash.loginShellInit = ''
-    if [ ! -f "$HOME/.config/vexel/vexel.kdl" ]; then
-      mkdir -p "$HOME/.config/vexel"
-      cp ${liveDefaultKdl} "$HOME/.config/vexel/vexel.kdl"
-      chmod 644 "$HOME/.config/vexel/vexel.kdl"
-    fi
+  environment.etc."vexel/vexel.kdl".source = liveDefaultKdl;
 
+  programs.bash.loginShellInit = ''
     if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
       RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/tmp}"
       echo "$$" > "$RUNTIME_DIR/vexel-supervisor.pid"
@@ -257,12 +211,6 @@ in
   '';
 
   programs.fish.loginShellInit = ''
-    if not test -f "$HOME/.config/vexel/vexel.kdl"
-      mkdir -p "$HOME/.config/vexel"
-      cp ${liveDefaultKdl} "$HOME/.config/vexel/vexel.kdl"
-      chmod 644 "$HOME/.config/vexel/vexel.kdl"
-    end
-
     if test -z "$WAYLAND_DISPLAY"; and test (tty 2>/dev/null; or echo none) = "/dev/tty1"
       set -l RUNTIME_DIR "$XDG_RUNTIME_DIR"
       if test -z "$RUNTIME_DIR"

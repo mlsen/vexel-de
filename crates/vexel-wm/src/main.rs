@@ -82,33 +82,6 @@ fn exe_share_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent()?.parent().map(|root| root.join("share/vexel")))
 }
 
-fn resolve_config_path(cli_path: Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(p) = cli_path {
-        return Some(p);
-    }
-    if let Ok(home) = env::var("HOME") {
-        let user_cfg = PathBuf::from(home).join(".config/vexel/vexel.kdl");
-        if user_cfg.exists() {
-            return Some(user_cfg);
-        }
-    }
-    let repo_cfg = PathBuf::from("config/vexel.kdl");
-    if repo_cfg.exists() {
-        return Some(repo_cfg);
-    }
-    let etc_cfg = PathBuf::from("/etc/vexel/vexel.kdl");
-    if etc_cfg.exists() {
-        return Some(etc_cfg);
-    }
-    if let Some(share) = exe_share_dir() {
-        let share_cfg = share.join("vexel.kdl");
-        if share_cfg.exists() {
-            return Some(share_cfg);
-        }
-    }
-    None
-}
-
 fn resolve_themes_dir(cli_dir: Option<PathBuf>) -> PathBuf {
     if let Some(d) = cli_dir {
         return d;
@@ -157,22 +130,15 @@ fn main() {
 
     let cli = Cli::parse();
     let backend = choose_backend(cli.backend);
-    let config_path = resolve_config_path(cli.config);
+    // `--config` pins one file; otherwise defaults + system + user config are layered.
+    let config_path = cli.config;
     let themes_dir = resolve_themes_dir(cli.themes_dir);
 
-    let mut config = match &config_path {
-        Some(path) => match VexelConfig::from_file(path) {
-            Ok(cfg) => {
-                info!(path = %path.display(), binds = cfg.keybinds.len(), "loaded vexel.kdl");
-                cfg
-            }
-            Err(err) => {
-                warn!(path = %path.display(), error = %err, "failed to load config, falling back to defaults");
-                VexelConfig::default()
-            }
-        },
-        None => VexelConfig::default(),
-    };
+    let mut config = state::session::load_vexel_config(config_path.as_deref(), &themes_dir)
+        .unwrap_or_else(|err| {
+            warn!(error = %err, "failed to load config, falling back to defaults");
+            VexelConfig::default()
+        });
 
     vexel_i18n::init_with_config(config.locale.as_deref());
     info!(locale = %vexel_i18n::current_locale(), "initialized i18n locale");

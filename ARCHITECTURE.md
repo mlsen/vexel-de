@@ -225,6 +225,8 @@ keybinds {
 }
 ```
 
+**Schichten:** Die wirksame Konfiguration entsteht aus drei Lagen: eingebaute Standardwerte → Systemvorgabe (erste vorhandene von `./config/vexel.kdl`, `/etc/vexel/vexel.kdl`, `<prefix>/share/vexel/vexel.kdl`) → `~/.config/vexel/vexel.kdl`. Jede Lage nennt nur, was sie ändert; Listen (`pinned`, `autostart`, `window-rules`) ersetzen die darunterliegende Liste als Ganzes. `keybinds` werden pro Tastenkombination zusammengeführt: `bind` setzt oder ersetzt eine Kombination, `unbind "Super+d"` entfernt eine aus den unteren Lagen. `wallpaper ""` setzt ein Hintergrundbild der Systemvorgabe zurück. vexel-settings und das Anheften in der Taskleiste schreiben nur die Abweichungen von Standard + Systemvorgabe, sodass neue Standardwerte (etwa neue Tastenkürzel) auch bei bestehenden Nutzerdateien ankommen. Kürzel auf nicht installierte Themes werden beim Laden verworfen. `vexel-wm --config <datei>` lädt genau diese eine Datei über den Standardwerten.
+
 ### CLI-Steuerung (`vexel-ctl`)
 
 ```bash

@@ -149,25 +149,7 @@ pub fn clear_cached_updates(clear_system: bool, clear_profile: bool) {
 }
 
 pub fn load_updates_config() -> UpdatesConfig {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            paths.push(PathBuf::from(xdg).join("vexel/vexel.kdl"));
-        }
-    } else if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            paths.push(PathBuf::from(home).join(".config/vexel/vexel.kdl"));
-        }
-    }
-    paths.push(PathBuf::from("/etc/vexel/vexel.kdl"));
-    for p in paths {
-        if p.is_file() {
-            if let Ok(cfg) = VexelConfig::from_file(&p) {
-                return cfg.updates;
-            }
-        }
-    }
-    UpdatesConfig::default()
+    VexelConfig::load_layered().config.updates
 }
 
 /// Parses all direct remote Git/GitHub/GitLab root inputs from a `flake.lock` JSON file.

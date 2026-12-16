@@ -67,47 +67,44 @@ pub fn fallback_theme() -> Theme {
 }
 
 pub fn user_config_path() -> PathBuf {
-    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".config/vexel/vexel.kdl")
+    vexel_protocol::user_config_path().unwrap_or_else(|| PathBuf::from("/tmp/.config/vexel/vexel.kdl"))
 }
 
-pub fn load_active_config() -> (VexelConfig, PathBuf, Option<String>) {
+/// Whether a theme id names a theme the WM can load: bundled, or a
+/// `<id>.toml` in one of the directories the WM takes themes from.
+pub fn theme_is_installed(id: &str) -> bool {
+    if bundled_theme_choices().iter().any(|t| t.id == id) {
+        return true;
+    }
+    if id.is_empty() || id.contains('/') || id.contains("..") {
+        return false;
+    }
+    let file = if id.ends_with(".toml") { id.to_string() } else { format!("{id}.toml") };
+    let share = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent()?.parent().map(|p| p.join("share/vexel/themes")));
+    [
+        env::var_os("VEXEL_THEMES_DIR").map(PathBuf::from),
+        Some(PathBuf::from("themes")),
+        share,
+        Some(PathBuf::from("/usr/share/vexel/themes")),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|dir| dir.join(&file).is_file())
+}
+
+/// The effective config, the layers below the user's file (what saving
+/// diffs against), the user's file and why it could not be parsed.
+pub fn load_active_config() -> (VexelConfig, VexelConfig, PathBuf, Option<String>) {
     let user_path = user_config_path();
-    let mut load_err = None;
-    if user_path.exists() {
-        match VexelConfig::from_file(&user_path) {
-            Ok(cfg) => return (cfg, user_path, None),
-            Err(err) => {
-                load_err = Some(err.to_string());
-            }
-        }
+    let layered = VexelConfig::load_layers(vexel_protocol::system_config_path().as_deref(), Some(&user_path));
+    let mut config = layered.config;
+    let dropped = config.retain_known_theme_binds(theme_is_installed);
+    if !dropped.is_empty() {
+        tracing::info!(binds = ?dropped, "dropping keybinds to themes that are no longer installed");
     }
-    let repo_cfg = PathBuf::from("config/vexel.kdl");
-    if repo_cfg.exists() {
-        if let Ok(cfg) = VexelConfig::from_file(&repo_cfg) {
-            return (cfg, user_path, load_err);
-        }
-    }
-    let etc_cfg = PathBuf::from("/etc/vexel/vexel.kdl");
-    if etc_cfg.exists() {
-        if let Ok(cfg) = VexelConfig::from_file(&etc_cfg) {
-            return (cfg, user_path, load_err);
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(share) = exe
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|r| r.join("share/vexel/vexel.kdl"))
-        {
-            if share.exists() {
-                if let Ok(cfg) = VexelConfig::from_file(&share) {
-                    return (cfg, user_path, load_err);
-                }
-            }
-        }
-    }
-    (VexelConfig::default(), user_path, load_err)
+    (config, layered.base, user_path, layered.user_error)
 }
 
 fn send_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {

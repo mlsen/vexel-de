@@ -772,18 +772,7 @@ fn main() {
             let pref = if let Some(raw) = scheme {
                 vexel_protocol::ColorSchemePreference::from_kdl_str(&raw)
             } else {
-                std::env::var("XDG_CONFIG_HOME")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|c| std::path::PathBuf::from(c).join("vexel/vexel.kdl"))
-                    .or_else(|| {
-                        std::env::var("HOME")
-                            .ok()
-                            .map(|h| std::path::PathBuf::from(h).join(".config/vexel/vexel.kdl"))
-                    })
-                    .and_then(|p| vexel_protocol::VexelConfig::from_file(p).ok())
-                    .map(|c| c.color_scheme)
-                    .unwrap_or_default()
+                vexel_protocol::VexelConfig::load_layered().config.color_scheme
             };
             match vexel_protocol::sync_theme_with_scheme(&theme, pref, host) {
                 Ok(report) => {

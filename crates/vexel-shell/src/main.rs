@@ -17,12 +17,10 @@ mod tray;
 mod wake;
 
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -521,10 +519,18 @@ impl ShellApp {
     }
 
     fn save_pinned_execs(&mut self) {
-        let mut cfg = load_shell_config();
-        cfg.pinned_apps = self.pinned_execs.clone();
-        if let Some(path) = user_config_path() {
-            let _ = cfg.save_to_file(&path);
+        let layered = VexelConfig::load_layered();
+        match (&layered.user_path, &layered.user_error) {
+            (Some(path), None) => {
+                let mut cfg = layered.config;
+                cfg.pinned_apps = self.pinned_execs.clone();
+                if let Err(err) = cfg.save_to_file_over(path, &layered.base) {
+                    warn!(error = %err, "failed to save pinned apps");
+                }
+            }
+            // Never overwrite a file we could not parse.
+            (_, Some(err)) => warn!(error = %err, "not saving pinned apps: vexel.kdl is invalid"),
+            (None, None) => {}
         }
         self.rebuild_pinned_entries();
     }
@@ -2897,33 +2903,8 @@ const THEME_FALLBACK_POLL: Duration = Duration::from_secs(120);
 /// PSS telemetry refresh (only while `show-telemetry` is enabled).
 const TELEMETRY_POLL: Duration = Duration::from_secs(3);
 
-fn user_config_path() -> Option<PathBuf> {
-    env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".config/vexel/vexel.kdl"))
-}
-
 fn load_shell_config() -> VexelConfig {
-    if let Some(p) = user_config_path() {
-        if p.exists() {
-            if let Ok(cfg) = VexelConfig::from_file(&p) {
-                return cfg;
-            }
-        }
-    }
-    let repo_cfg = PathBuf::from("config/vexel.kdl");
-    if repo_cfg.exists() {
-        if let Ok(cfg) = VexelConfig::from_file(&repo_cfg) {
-            return cfg;
-        }
-    }
-    let etc_cfg = PathBuf::from("/etc/vexel/vexel.kdl");
-    if etc_cfg.exists() {
-        if let Ok(cfg) = VexelConfig::from_file(&etc_cfg) {
-            return cfg;
-        }
-    }
-    VexelConfig::default()
+    VexelConfig::load_layered().config
 }
 
 pub(crate) fn run_power_action(action: &str) {

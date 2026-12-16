@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use kdl::KdlDocument;
 use serde::{Deserialize, Serialize};
@@ -303,6 +303,11 @@ pub struct Keybind {
 }
 
 impl Keybind {
+    /// Whether this bind is on the key combination `mods` + `key`.
+    pub fn same_combo(&self, mods: Modifiers, key: &str) -> bool {
+        self.mods == mods && self.key.eq_ignore_ascii_case(key)
+    }
+
     pub fn combo_string(&self) -> String {
         let mut parts: Vec<&str> = Vec::new();
         if self.mods.super_key {
@@ -471,6 +476,45 @@ pub struct OutputConfig {
     pub primary: bool,
     #[serde(default)]
     pub mode: Option<String>,
+}
+
+/// The user's config file: `$XDG_CONFIG_HOME/vexel/vexel.kdl`, else
+/// `~/.config/vexel/vexel.kdl` (whether or not it exists yet).
+pub fn user_config_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("vexel/vexel.kdl"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".config/vexel/vexel.kdl"))
+}
+
+/// The system layer below the user's file: the first existing of
+/// `./config/vexel.kdl` (running from the source tree), `/etc/vexel/vexel.kdl`
+/// (VEXEL OS / the NixOS module) and `<prefix>/share/vexel/vexel.kdl`.
+pub fn system_config_path() -> Option<PathBuf> {
+    let share = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent()?.parent().map(|p| p.join("share/vexel/vexel.kdl")));
+    [Some(PathBuf::from("config/vexel.kdl")), Some(PathBuf::from("/etc/vexel/vexel.kdl")), share]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+}
+
+/// Result of [`VexelConfig::load_layered`].
+#[derive(Debug, Clone)]
+pub struct LayeredConfig {
+    /// Effective configuration (all layers).
+    pub config: VexelConfig,
+    /// Everything below the user's file; save with
+    /// `config.to_kdl_string_over(&base)`.
+    pub base: VexelConfig,
+    pub system_path: Option<PathBuf>,
+    pub user_path: Option<PathBuf>,
+    /// A layer that failed to parse is skipped; these say why.
+    pub system_error: Option<String>,
+    pub user_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -759,14 +803,76 @@ impl Default for VexelConfig {
 }
 
 impl VexelConfig {
+    /// Built-in defaults, then the system config, then the user's file — see
+    /// [`system_config_path`] and [`user_config_path`].
+    pub fn load_layered() -> LayeredConfig {
+        Self::load_layers(system_config_path().as_deref(), user_config_path().as_deref())
+    }
+
+    /// [`Self::load_layered`] with explicit paths (a missing file is an empty layer).
+    pub fn load_layers(system: Option<&Path>, user: Option<&Path>) -> LayeredConfig {
+        let defaults = Self::default();
+        let mut system_error = None;
+        let base = match system.filter(|p| p.is_file()) {
+            Some(p) => Self::from_file_over(p, &defaults).unwrap_or_else(|e| {
+                system_error = Some(e.to_string());
+                defaults.clone()
+            }),
+            None => defaults,
+        };
+        let mut user_error = None;
+        let config = match user.filter(|p| p.is_file()) {
+            Some(p) => Self::from_file_over(p, &base).unwrap_or_else(|e| {
+                user_error = Some(e.to_string());
+                base.clone()
+            }),
+            None => base.clone(),
+        };
+        LayeredConfig {
+            config,
+            base,
+            system_path: system.map(Path::to_path_buf),
+            user_path: user.map(Path::to_path_buf),
+            system_error,
+            user_error,
+        }
+    }
+
+    pub fn from_file_over(path: impl AsRef<Path>, base: &Self) -> Result<Self, ConfigError> {
+        let raw = fs::read_to_string(path)?;
+        Self::from_kdl_str_over(&raw, base)
+    }
+
+    /// Drops keybinds that switch to a theme `is_known` does not know (themes
+    /// get removed between releases; old configs still bind them). Returns
+    /// the dropped combinations.
+    pub fn retain_known_theme_binds(&mut self, is_known: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut dropped = Vec::new();
+        self.keybinds.retain(|b| match &b.action {
+            BindAction::SetTheme(id) if !is_known(id) => {
+                dropped.push(b.combo_string());
+                false
+            }
+            _ => true,
+        });
+        dropped
+    }
+
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let raw = fs::read_to_string(path)?;
         Self::from_kdl_str(&raw)
     }
 
     pub fn from_kdl_str(raw: &str) -> Result<Self, ConfigError> {
+        Self::from_kdl_str_over(raw, &Self::default())
+    }
+
+    /// Parses `raw` as a layer over `base`: every setting the document names
+    /// replaces the one in `base`, everything else is kept. Keybinds merge per
+    /// key combination; `unbind "Combo"` removes one from `base`.
+    pub fn from_kdl_str_over(raw: &str, base: &Self) -> Result<Self, ConfigError> {
         let doc: KdlDocument = raw.parse()?;
-        let mut cfg = Self::default();
+        let mut cfg = base.clone();
 
         if let Some(theme_node) = doc.get("theme") {
             if let Some(val) = theme_node.entries().first().and_then(|e| e.value().as_string()) {
@@ -805,9 +911,8 @@ impl VexelConfig {
         if let Some(wp_node) = doc.get("wallpaper") {
             if let Some(val) = wp_node.entries().first().and_then(|e| e.value().as_string()) {
                 let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    cfg.wallpaper = Some(trimmed.to_string());
-                }
+                // "" resets a wallpaper set by a lower layer to the theme default.
+                cfg.wallpaper = (!trimmed.is_empty()).then(|| trimmed.to_string());
             }
         }
 
@@ -1336,26 +1441,27 @@ impl VexelConfig {
 
         if let Some(kb_node) = doc.get("keybinds") {
             if let Some(children) = kb_node.children() {
-                let mut parsed = Vec::new();
                 for node in children.nodes() {
-                    if node.name().value() != "bind" {
+                    let kind = node.name().value();
+                    if kind != "bind" && kind != "unbind" {
                         continue;
                     }
                     let combo = node
                         .entries()
                         .first()
                         .and_then(|e| e.value().as_string())
-                        .ok_or_else(|| ConfigError::Invalid("bind requires key combo string".into()))?;
+                        .ok_or_else(|| ConfigError::Invalid(format!("{kind} requires key combo string")))?;
                     let (mods, key) = parse_combo(combo)?;
+                    cfg.keybinds.retain(|b| !b.same_combo(mods, &key));
+                    if kind == "unbind" {
+                        continue;
+                    }
                     let action_node = node
                         .children()
                         .and_then(|c| c.nodes().first())
                         .ok_or_else(|| ConfigError::Invalid(format!("bind \"{combo}\" missing action block")))?;
                     let action = parse_action(action_node)?;
-                    parsed.push(Keybind { mods, key, action });
-                }
-                if !parsed.is_empty() {
-                    cfg.keybinds = parsed;
+                    cfg.keybinds.push(Keybind { mods, key, action });
                 }
             }
         }
@@ -1363,48 +1469,61 @@ impl VexelConfig {
         Ok(cfg)
     }
 
+    /// The whole config as KDL, as a layer over the built-in defaults.
     pub fn to_kdl_string(&self) -> String {
+        self.to_kdl_string_over(&Self::default())
+    }
+
+    /// Only the settings that differ from `base` (the built-in defaults plus
+    /// the system config), so the user's file does not freeze defaults: when
+    /// a later VEXEL release changes a default, users who never touched it
+    /// get the new one. `from_kdl_str_over(out, base)` gives `self` back.
+    pub fn to_kdl_string_over(&self, base: &Self) -> String {
         let mut out = String::new();
         out.push_str("// VEXEL DE — Benutzer-Konfiguration (~/.config/vexel/vexel.kdl)\n");
+        out.push_str("// Enthält nur Abweichungen von den Standardwerten (und /etc/vexel/vexel.kdl).\n");
         out.push_str("// Generiert / bearbeitet via vexel-settings. Live-Reload mit Super+Shift+R.\n\n");
-        out.push_str(&format!("theme \"{}\"\n", escape_kdl_str(&self.theme)));
-        if self.color_scheme != ColorSchemePreference::Auto {
-            out.push_str(&format!("color-scheme \"{}\"\n", self.color_scheme.as_str()));
-        }
-        if let Some(ref cur) = self.cursor_theme {
-            let trimmed = cur.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
-                out.push_str(&format!("cursor-theme \"{}\"\n", escape_kdl_str(trimmed)));
-            }
-        }
-        if let Some(ref loc) = self.locale {
-            let trimmed = loc.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
-                out.push_str(&format!("locale \"{}\"\n", escape_kdl_str(trimmed)));
-            }
-        }
-        if let Some(ref wp) = self.wallpaper {
-            if !wp.trim().is_empty() {
-                out.push_str(&format!("wallpaper \"{}\"\n", escape_kdl_str(wp.trim())));
-            }
-        }
-        out.push('\n');
 
-        out.push_str("ui {\n");
-        if let Some(scale) = self.ui_scale.filter(|s| s.is_finite()) {
-            out.push_str(&format!("    scale {:.2}\n", scale.clamp(0.5, 3.0)));
-        } else {
-            out.push_str("    scale \"auto\"\n");
+        let mut top = String::new();
+        if self.theme != base.theme {
+            top.push_str(&format!("theme \"{}\"\n", escape_kdl_str(&self.theme)));
         }
-        if self.desktops != default_desktop_count() {
-            out.push_str(&format!("    desktops {}\n", self.desktops.clamp(1, 9)));
+        if self.color_scheme != base.color_scheme {
+            top.push_str(&format!("color-scheme \"{}\"\n", self.color_scheme.as_str()));
         }
-        if self.focus_follows_mouse {
-            out.push_str("    focus-follows-mouse true\n");
+        if self.cursor_theme != base.cursor_theme {
+            let v = self.cursor_theme.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto");
+            top.push_str(&format!("cursor-theme \"{}\"\n", escape_kdl_str(v)));
         }
-        out.push_str("}\n\n");
+        if self.locale != base.locale {
+            let v = self.locale.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto");
+            top.push_str(&format!("locale \"{}\"\n", escape_kdl_str(v)));
+        }
+        if self.wallpaper != base.wallpaper {
+            let v = self.wallpaper.as_deref().map(str::trim).unwrap_or("");
+            top.push_str(&format!("wallpaper \"{}\"\n", escape_kdl_str(v)));
+        }
+        if !top.is_empty() {
+            out.push_str(&top);
+            out.push('\n');
+        }
 
-        if !self.window_rules.is_empty() {
+        let mut ui = String::new();
+        if self.ui_scale != base.ui_scale {
+            match self.ui_scale.filter(|s| s.is_finite()) {
+                Some(scale) => ui.push_str(&format!("    scale {:.2}\n", scale.clamp(0.5, 3.0))),
+                None => ui.push_str("    scale \"auto\"\n"),
+            }
+        }
+        if self.desktops != base.desktops {
+            ui.push_str(&format!("    desktops {}\n", self.desktops.clamp(1, 9)));
+        }
+        if self.focus_follows_mouse != base.focus_follows_mouse {
+            ui.push_str(&format!("    focus-follows-mouse {}\n", self.focus_follows_mouse));
+        }
+        push_block(&mut out, "ui", &ui);
+
+        if self.window_rules != base.window_rules {
             out.push_str("window-rules {\n");
             for r in &self.window_rules {
                 out.push_str("    rule");
@@ -1443,59 +1562,53 @@ impl VexelConfig {
             out.push_str("}\n\n");
         }
 
-        if self.taskbar != TaskbarConfig::default() {
-            out.push_str("taskbar {\n");
-            if self.taskbar.show_telemetry {
-                out.push_str("    show-telemetry true\n");
-            }
-            if self.taskbar.show_desktops {
-                out.push_str("    show-desktops true\n");
-            }
-            if self.taskbar.show_keyboard_layout != KeyboardLayoutVisibility::Auto {
-                out.push_str(&format!(
-                    "    show-keyboard-layout \"{}\"\n",
-                    self.taskbar.show_keyboard_layout.as_str()
-                ));
-            }
-            if !self.taskbar.show_search {
-                out.push_str("    show-search false\n");
-            }
-            if !self.taskbar.show_date {
-                out.push_str("    show-date false\n");
-            }
-            if !self.taskbar.show_desktop_sliver {
-                out.push_str("    show-desktop-sliver false\n");
+        let (tb, btb) = (&self.taskbar, &base.taskbar);
+        let mut taskbar = String::new();
+        if tb.show_telemetry != btb.show_telemetry {
+            taskbar.push_str(&format!("    show-telemetry {}\n", tb.show_telemetry));
+        }
+        if tb.show_desktops != btb.show_desktops {
+            taskbar.push_str(&format!("    show-desktops {}\n", tb.show_desktops));
+        }
+        if tb.show_keyboard_layout != btb.show_keyboard_layout {
+            taskbar.push_str(&format!("    show-keyboard-layout \"{}\"\n", tb.show_keyboard_layout.as_str()));
+        }
+        if tb.show_search != btb.show_search {
+            taskbar.push_str(&format!("    show-search {}\n", tb.show_search));
+        }
+        if tb.show_date != btb.show_date {
+            taskbar.push_str(&format!("    show-date {}\n", tb.show_date));
+        }
+        if tb.show_desktop_sliver != btb.show_desktop_sliver {
+            taskbar.push_str(&format!("    show-desktop-sliver {}\n", tb.show_desktop_sliver));
+        }
+        push_block(&mut out, "taskbar", &taskbar);
+
+        let (up, bup) = (&self.updates, &base.updates);
+        let mut updates = String::new();
+        if up.enabled != bup.enabled {
+            updates.push_str(&format!("    enabled {}\n", up.enabled));
+        }
+        if up.interval_hours != bup.interval_hours {
+            updates.push_str(&format!("    interval-hours {}\n", up.interval_hours.clamp(1, 720)));
+        }
+        if up.check_system != bup.check_system {
+            updates.push_str(&format!("    check-system {}\n", up.check_system));
+        }
+        if up.check_profile != bup.check_profile {
+            updates.push_str(&format!("    check-profile {}\n", up.check_profile));
+        }
+        push_block(&mut out, "updates", &updates);
+
+        if self.pinned_apps != base.pinned_apps {
+            out.push_str("pinned {\n");
+            for app in &self.pinned_apps {
+                out.push_str(&format!("    app \"{}\"\n", escape_kdl_str(app)));
             }
             out.push_str("}\n\n");
         }
 
-        if self.updates != UpdatesConfig::default() {
-            out.push_str("updates {\n");
-            if !self.updates.enabled {
-                out.push_str("    enabled false\n");
-            }
-            if self.updates.interval_hours != default_update_interval_hours() {
-                out.push_str(&format!(
-                    "    interval-hours {}\n",
-                    self.updates.interval_hours.clamp(1, 720)
-                ));
-            }
-            if !self.updates.check_system {
-                out.push_str("    check-system false\n");
-            }
-            if !self.updates.check_profile {
-                out.push_str("    check-profile false\n");
-            }
-            out.push_str("}\n\n");
-        }
-
-        out.push_str("pinned {\n");
-        for app in &self.pinned_apps {
-            out.push_str(&format!("    app \"{}\"\n", escape_kdl_str(app)));
-        }
-        out.push_str("}\n\n");
-
-        if !self.autostart.is_empty() {
+        if self.autostart != base.autostart {
             out.push_str("autostart {\n");
             for cmd in &self.autostart {
                 if !cmd.trim().is_empty() {
@@ -1505,132 +1618,141 @@ impl VexelConfig {
             out.push_str("}\n\n");
         }
 
-        if self.idle_lock_secs.filter(|&s| s > 0).is_some()
-            || self.idle_suspend_secs.filter(|&s| s > 0).is_some()
-        {
-            out.push_str("idle {\n");
-            if let Some(secs) = self.idle_lock_secs.filter(|&s| s > 0) {
-                out.push_str(&format!("    lock-seconds {secs}\n"));
-            }
-            if let Some(secs) = self.idle_suspend_secs.filter(|&s| s > 0) {
-                out.push_str(&format!("    suspend-seconds {secs}\n"));
-            }
-            out.push_str("}\n\n");
+        let mut idle = String::new();
+        if self.idle_lock_secs != base.idle_lock_secs {
+            idle.push_str(&format!("    lock-seconds {}\n", self.idle_lock_secs.unwrap_or(0)));
         }
+        if self.idle_suspend_secs != base.idle_suspend_secs {
+            idle.push_str(&format!("    suspend-seconds {}\n", self.idle_suspend_secs.unwrap_or(0)));
+        }
+        push_block(&mut out, "idle", &idle);
 
-        if self.input != InputConfig::default() {
+        let (kb, bkb) = (&self.input.keyboard, &base.input.keyboard);
+        let mut keyboard = String::new();
+        if kb.model != bkb.model {
+            keyboard.push_str(&format!("        model \"{}\"\n", escape_kdl_str(&kb.model)));
+        }
+        if kb.layout != bkb.layout {
+            keyboard.push_str(&format!("        layout \"{}\"\n", escape_kdl_str(&kb.layout)));
+        }
+        if kb.variant != bkb.variant {
+            keyboard.push_str(&format!("        variant \"{}\"\n", escape_kdl_str(&kb.variant)));
+        }
+        if kb.options != bkb.options {
+            keyboard.push_str(&format!("        options \"{}\"\n", escape_kdl_str(&kb.options)));
+        }
+        if kb.repeat_delay != bkb.repeat_delay {
+            keyboard.push_str(&format!("        repeat-delay {}\n", kb.repeat_delay.clamp(100, 1000)));
+        }
+        if kb.repeat_rate != bkb.repeat_rate {
+            keyboard.push_str(&format!("        repeat-rate {}\n", kb.repeat_rate.clamp(5, 100)));
+        }
+        let (ptr, bptr) = (&self.input.pointer, &base.input.pointer);
+        let mut pointer = String::new();
+        if ptr.tap_to_click != bptr.tap_to_click {
+            pointer.push_str(&format!("        tap-to-click {}\n", ptr.tap_to_click));
+        }
+        if ptr.natural_scroll != bptr.natural_scroll {
+            pointer.push_str(&format!("        natural-scroll {}\n", ptr.natural_scroll));
+        }
+        if ptr.mouse_natural_scroll != bptr.mouse_natural_scroll {
+            pointer.push_str(&format!("        mouse-natural-scroll {}\n", ptr.mouse_natural_scroll));
+        }
+        if ptr.disable_while_typing != bptr.disable_while_typing {
+            pointer.push_str(&format!("        disable-while-typing {}\n", ptr.disable_while_typing));
+        }
+        if ptr.accel_speed != bptr.accel_speed {
+            pointer.push_str(&format!("        accel-speed {:.2}\n", ptr.accel_speed.clamp(-1.0, 1.0)));
+        }
+        if ptr.flat_accel != bptr.flat_accel {
+            pointer.push_str(&format!("        flat-accel {}\n", ptr.flat_accel));
+        }
+        if !keyboard.is_empty() || !pointer.is_empty() {
             out.push_str("input {\n");
-            let kb = &self.input.keyboard;
-            if kb != &KeyboardConfig::default() {
-                out.push_str("    keyboard {\n");
-                out.push_str(&format!("        model \"{}\"\n", escape_kdl_str(&kb.model)));
-                out.push_str(&format!("        layout \"{}\"\n", escape_kdl_str(&kb.layout)));
-                out.push_str(&format!("        variant \"{}\"\n", escape_kdl_str(&kb.variant)));
-                out.push_str(&format!("        options \"{}\"\n", escape_kdl_str(&kb.options)));
-                out.push_str(&format!("        repeat-delay {}\n", kb.repeat_delay.clamp(100, 1000)));
-                out.push_str(&format!("        repeat-rate {}\n", kb.repeat_rate.clamp(5, 100)));
-                out.push_str("    }\n");
-            }
-            let ptr = &self.input.pointer;
-            if ptr != &PointerConfig::default() {
-                out.push_str("    pointer {\n");
-                out.push_str(&format!("        tap-to-click {}\n", ptr.tap_to_click));
-                out.push_str(&format!("        natural-scroll {}\n", ptr.natural_scroll));
-                if ptr.mouse_natural_scroll {
-                    out.push_str("        mouse-natural-scroll true\n");
+            for (name, body) in [("keyboard", &keyboard), ("pointer", &pointer)] {
+                if !body.is_empty() {
+                    out.push_str(&format!("    {name} {{\n{body}    }}\n"));
                 }
-                if !ptr.disable_while_typing {
-                    out.push_str("        disable-while-typing false\n");
-                }
-                out.push_str(&format!("        accel-speed {:.2}\n", ptr.accel_speed.clamp(-1.0, 1.0)));
-                out.push_str(&format!("        flat-accel {}\n", ptr.flat_accel));
-                out.push_str("    }\n");
             }
             out.push_str("}\n\n");
         }
 
-        if self.fonts != FontConfig::default() {
-            out.push_str("fonts {\n");
-            if let Some(ref ui) = self.fonts.ui_font {
-                if !ui.trim().is_empty() {
-                    out.push_str(&format!("    ui \"{}\"\n", escape_kdl_str(ui.trim())));
-                }
-            }
-            if let Some(ref mono) = self.fonts.mono_font {
-                if !mono.trim().is_empty() {
-                    out.push_str(&format!("    mono \"{}\"\n", escape_kdl_str(mono.trim())));
-                }
-            }
-            if let Some(sz) = self.fonts.ui_size {
-                out.push_str(&format!("    ui-size {:.1}\n", sz.clamp(9.0, 22.0)));
-            }
-            if let Some(sz) = self.fonts.mono_size {
-                out.push_str(&format!("    mono-size {:.1}\n", sz.clamp(8.0, 24.0)));
-            }
-            out.push_str("}\n\n");
+        let (f, bf) = (&self.fonts, &base.fonts);
+        let mut fonts = String::new();
+        if f.ui_font != bf.ui_font {
+            fonts.push_str(&format!("    ui \"{}\"\n", escape_kdl_str(f.ui_font.as_deref().unwrap_or("").trim())));
         }
-
-        if self.terminal != TerminalConfig::default() {
-            out.push_str("terminal {\n");
-            if let Some(ref th) = self.terminal.theme {
-                if !th.trim().is_empty() {
-                    out.push_str(&format!("    theme \"{}\"\n", escape_kdl_str(th.trim())));
-                }
-            }
-            if let Some(ref f) = self.terminal.font_family {
-                if !f.trim().is_empty() {
-                    out.push_str(&format!("    font \"{}\"\n", escape_kdl_str(f.trim())));
-                }
-            }
-            out.push_str(&format!(
-                "    font-size {:.1}\n",
-                self.terminal.font_size.clamp(8.0, 24.0)
-            ));
-            out.push_str(&format!(
-                "    line-height {:.2}\n",
-                self.terminal.line_height.clamp(0.85, 1.60)
-            ));
-            out.push_str(&format!(
-                "    padding {}\n",
-                self.terminal.padding.clamp(0, 32)
-            ));
-            out.push_str(&format!(
-                "    cursor-style \"{}\"\n",
-                self.terminal.cursor_style.as_str()
-            ));
-            out.push_str(&format!(
-                "    opacity {:.2}\n",
-                self.terminal.opacity.clamp(0.50, 1.00)
-            ));
-            out.push_str(&format!(
-                "    bold-is-bright {}\n",
-                self.terminal.bold_is_bright
-            ));
-            out.push_str("}\n\n");
+        if f.mono_font != bf.mono_font {
+            fonts.push_str(&format!("    mono \"{}\"\n", escape_kdl_str(f.mono_font.as_deref().unwrap_or("").trim())));
         }
+        // Sizes have no "unset" spelling; an unset size over a set one keeps the lower layer's.
+        if let Some(sz) = f.ui_size.filter(|_| f.ui_size != bf.ui_size) {
+            fonts.push_str(&format!("    ui-size {:.1}\n", sz.clamp(9.0, 22.0)));
+        }
+        if let Some(sz) = f.mono_size.filter(|_| f.mono_size != bf.mono_size) {
+            fonts.push_str(&format!("    mono-size {:.1}\n", sz.clamp(8.0, 24.0)));
+        }
+        push_block(&mut out, "fonts", &fonts);
 
-        if self.night_light_enabled || self.night_light_temp_k != default_night_light_temp() || self.vrr != VrrMode::Off {
-            out.push_str("display {\n");
-            out.push_str(&format!("    night-light {}\n", self.night_light_enabled));
-            out.push_str(&format!("    night-light-temp {}\n", self.night_light_temp_k.clamp(2500, 6500)));
+        let (t, bt) = (&self.terminal, &base.terminal);
+        let mut term = String::new();
+        if t.theme != bt.theme {
+            term.push_str(&format!("    theme \"{}\"\n", escape_kdl_str(t.theme.as_deref().unwrap_or("system").trim())));
+        }
+        if t.font_family != bt.font_family {
+            term.push_str(&format!("    font \"{}\"\n", escape_kdl_str(t.font_family.as_deref().unwrap_or("system").trim())));
+        }
+        if t.font_size != bt.font_size {
+            term.push_str(&format!("    font-size {:.1}\n", t.font_size.clamp(8.0, 24.0)));
+        }
+        if t.line_height != bt.line_height {
+            term.push_str(&format!("    line-height {:.2}\n", t.line_height.clamp(0.85, 1.60)));
+        }
+        if t.padding != bt.padding {
+            term.push_str(&format!("    padding {}\n", t.padding.clamp(0, 32)));
+        }
+        if t.cursor_style != bt.cursor_style {
+            term.push_str(&format!("    cursor-style \"{}\"\n", t.cursor_style.as_str()));
+        }
+        if t.opacity != bt.opacity {
+            term.push_str(&format!("    opacity {:.2}\n", t.opacity.clamp(0.50, 1.00)));
+        }
+        if t.bold_is_bright != bt.bold_is_bright {
+            term.push_str(&format!("    bold-is-bright {}\n", t.bold_is_bright));
+        }
+        push_block(&mut out, "terminal", &term);
+
+        let mut display = String::new();
+        if self.night_light_enabled != base.night_light_enabled {
+            display.push_str(&format!("    night-light {}\n", self.night_light_enabled));
+        }
+        if self.night_light_temp_k != base.night_light_temp_k {
+            display.push_str(&format!("    night-light-temp {}\n", self.night_light_temp_k.clamp(2500, 6500)));
+        }
+        if self.vrr != base.vrr {
             let vrr_s = match self.vrr {
                 VrrMode::Off => "off",
                 VrrMode::OnDemand => "on-demand",
                 VrrMode::Always => "always",
             };
-            out.push_str(&format!("    vrr \"{vrr_s}\"\n"));
-            out.push_str("}\n\n");
+            display.push_str(&format!("    vrr \"{vrr_s}\"\n"));
         }
+        push_block(&mut out, "display", &display);
 
-        let mut merged_outputs: HashMap<String, OutputConfig> = self.outputs.clone();
-        for (name, &scale) in &self.output_scales {
-            merged_outputs.entry(name.clone()).or_default().scale = Some(scale);
-        }
-        merged_outputs.retain(|_, v| v != &OutputConfig::default());
-        if !merged_outputs.is_empty() {
-            out.push_str("outputs {\n");
-            let mut entries: Vec<(&String, &OutputConfig)> = merged_outputs.iter().collect();
+        let merged = |cfg: &Self| {
+            let mut m: HashMap<String, OutputConfig> = cfg.outputs.clone();
+            for (name, &scale) in &cfg.output_scales {
+                m.entry(name.clone()).or_default().scale = Some(scale);
+            }
+            m.retain(|_, v| v != &OutputConfig::default());
+            m
+        };
+        let (outputs, base_outputs) = (merged(self), merged(base));
+        let mut entries: Vec<(&String, &OutputConfig)> =
+            outputs.iter().filter(|(name, o)| base_outputs.get(*name) != Some(*o)).collect();
+        if !entries.is_empty() {
             entries.sort_by(|a, b| a.0.cmp(b.0));
+            out.push_str("outputs {\n");
             for (name, ocfg) in entries {
                 if let Some(line) = format_output_entry_kdl(name, ocfg) {
                     out.push_str(&line);
@@ -1639,38 +1761,53 @@ impl VexelConfig {
             out.push_str("}\n\n");
         }
 
-        if !self.output_profiles.is_empty() {
-            let mut prof_keys: Vec<&String> = self.output_profiles.keys().collect();
-            prof_keys.sort();
-            for pkey in prof_keys {
-                let Some(pmap) = self.output_profiles.get(pkey) else {
-                    continue;
-                };
-                let mut entries: Vec<(&String, &OutputConfig)> = pmap
-                    .iter()
-                    .filter(|(_, v)| *v != &OutputConfig::default())
-                    .collect();
-                if entries.is_empty() {
-                    continue;
-                }
-                entries.sort_by(|a, b| a.0.cmp(b.0));
-                out.push_str(&format!("output-profile \"{}\" {{\n", escape_kdl_str(pkey)));
-                for (name, ocfg) in entries {
-                    if let Some(line) = format_output_entry_kdl(name, ocfg) {
-                        out.push_str(&line);
-                    }
-                }
-                out.push_str("}\n\n");
+        let mut prof_keys: Vec<&String> = self
+            .output_profiles
+            .iter()
+            .filter(|(k, v)| base.output_profiles.get(*k) != Some(*v))
+            .map(|(k, _)| k)
+            .collect();
+        prof_keys.sort();
+        for pkey in prof_keys {
+            let Some(pmap) = self.output_profiles.get(pkey) else {
+                continue;
+            };
+            let mut entries: Vec<(&String, &OutputConfig)> =
+                pmap.iter().filter(|(_, v)| *v != &OutputConfig::default()).collect();
+            if entries.is_empty() {
+                continue;
             }
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            out.push_str(&format!("output-profile \"{}\" {{\n", escape_kdl_str(pkey)));
+            for (name, ocfg) in entries {
+                if let Some(line) = format_output_entry_kdl(name, ocfg) {
+                    out.push_str(&line);
+                }
+            }
+            out.push_str("}\n\n");
         }
 
-        out.push_str("keybinds {\n");
-        for bind in &self.keybinds {
-            let combo = escape_kdl_str(&bind.combo_string());
-            let act = format_action_kdl(&bind.action);
-            out.push_str(&format!("    bind \"{combo}\" {{ {act}; }}\n"));
+        let mut binds = String::new();
+        for b in &base.keybinds {
+            if !self.keybinds.iter().any(|s| s.same_combo(b.mods, &b.key)) {
+                binds.push_str(&format!("    unbind \"{}\"\n", escape_kdl_str(&b.combo_string())));
+            }
         }
-        out.push_str("}\n");
+        for bind in &self.keybinds {
+            let unchanged = base
+                .keybinds
+                .iter()
+                .any(|b| b.same_combo(bind.mods, &bind.key) && b.action == bind.action);
+            if !unchanged {
+                let combo = escape_kdl_str(&bind.combo_string());
+                let act = format_action_kdl(&bind.action);
+                binds.push_str(&format!("    bind \"{combo}\" {{ {act}; }}\n"));
+            }
+        }
+        push_block(&mut out, "keybinds", &binds);
+        while out.ends_with("\n\n") {
+            out.pop();
+        }
         out
     }
 
@@ -1697,11 +1834,16 @@ impl VexelConfig {
     }
 
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        self.save_to_file_over(path, &Self::default())
+    }
+
+    /// Writes only what differs from `base` (see [`Self::to_kdl_string_over`]).
+    pub fn save_to_file_over(&self, path: impl AsRef<Path>, base: &Self) -> Result<(), ConfigError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let content = self.to_kdl_string();
+        let content = self.to_kdl_string_over(base);
         // Atomic write via PID-scoped temp file in same directory
         let file_name = path
             .file_name()
@@ -1744,6 +1886,13 @@ fn parse_snap_zone(zone_str: &str) -> Result<SnapZone, ConfigError> {
         "bottom-left" | "bl" => Ok(SnapZone::BottomLeft),
         "bottom-right" | "br" => Ok(SnapZone::BottomRight),
         other => Err(ConfigError::Invalid(format!("unknown snap zone \"{other}\""))),
+    }
+}
+
+/// Appends `name { body }` unless `body` is empty.
+fn push_block(out: &mut String, name: &str, body: &str) {
+    if !body.is_empty() {
+        out.push_str(&format!("{name} {{\n{body}}}\n\n"));
     }
 }
 
@@ -2195,5 +2344,84 @@ mod tests {
         assert!(kdl.contains(&format!("output-profile \"{key}\"")));
         let parsed = VexelConfig::from_kdl_str(&kdl).expect("roundtrip output-profile");
         assert_eq!(parsed.output_profiles.get(&key), Some(&docked));
+    }
+}
+
+#[cfg(test)]
+mod layering_tests {
+    use super::*;
+
+    fn bind_for<'a>(cfg: &'a VexelConfig, combo: &str) -> Option<&'a Keybind> {
+        let (mods, key) = parse_combo(combo).unwrap();
+        cfg.keybinds.iter().find(|b| b.same_combo(mods, &key))
+    }
+
+    #[test]
+    fn defaults_serialize_to_nothing() {
+        let out = VexelConfig::default().to_kdl_string();
+        let body: Vec<&str> = out.lines().filter(|l| !l.starts_with("//") && !l.trim().is_empty()).collect();
+        assert!(body.is_empty(), "defaults wrote settings: {body:?}");
+    }
+
+    #[test]
+    fn user_file_holds_only_changes_and_round_trips() {
+        let base = VexelConfig::default();
+        let mut cfg = base.clone();
+        cfg.theme = "catppuccin-mocha".into();
+        cfg.input.pointer.natural_scroll = !base.input.pointer.natural_scroll;
+        let removed = cfg.keybinds.remove(0);
+        let custom = Keybind { mods: Modifiers { super_key: true, alt: true, ..Default::default() }, key: "T".into(), action: BindAction::Spawn("foot".into()) };
+        cfg.keybinds.push(custom.clone());
+
+        let out = cfg.to_kdl_string_over(&base);
+        assert!(out.contains("theme \"catppuccin-mocha\""));
+        assert!(out.contains("natural-scroll"));
+        assert!(!out.contains("tap-to-click"), "unchanged pointer field written:\n{out}");
+        assert!(out.contains(&format!("unbind \"{}\"", removed.combo_string())));
+        assert_eq!(out.matches("bind \"").count() - out.matches("unbind \"").count(), 1, "{out}");
+
+        let back = VexelConfig::from_kdl_str_over(&out, &base).unwrap();
+        assert_eq!(back.to_kdl_string_over(&base), out);
+        assert!(bind_for(&back, &removed.combo_string()).is_none());
+        assert_eq!(bind_for(&back, &custom.combo_string()).map(|b| &b.action), Some(&custom.action));
+    }
+
+    #[test]
+    fn legacy_full_bind_list_gains_new_defaults() {
+        // An old Settings save: every bind of that release, a theme that no
+        // longer exists, and no Super+Space.
+        let legacy = r#"
+theme "catppuccin-frappe"
+keybinds {
+    bind "Super+Return" { spawn "vexel-term"; }
+    bind "Super+1" { theme "slate-carbon"; }
+}
+"#;
+        let mut cfg = VexelConfig::from_kdl_str(legacy).unwrap();
+        assert!(matches!(bind_for(&cfg, "Super+Space").map(|b| &b.action), Some(BindAction::ToggleLauncher)));
+        let dropped = cfg.retain_known_theme_binds(|id| id.starts_with("catppuccin-"));
+        assert_eq!(dropped, vec!["Super+1".to_string()]);
+        let out = cfg.to_kdl_string();
+        assert!(!out.contains("slate-carbon") && !out.contains("Super+Space"), "{out}");
+    }
+
+    #[test]
+    fn user_layer_sits_on_system_layer() {
+        let dir = std::env::temp_dir().join(format!("vexel-layers-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (sys, user) = (dir.join("system.kdl"), dir.join("user.kdl"));
+        fs::write(&sys, "theme \"catppuccin-mocha\"\nwallpaper \"/usr/share/bg.png\"\nui { desktops 6; }\n").unwrap();
+        fs::write(&user, "wallpaper \"\"\n").unwrap();
+
+        let layered = VexelConfig::load_layers(Some(&sys), Some(&user));
+        assert_eq!(layered.system_error, None);
+        assert_eq!(layered.config.theme, "catppuccin-mocha");
+        assert_eq!(layered.config.desktops, 6);
+        assert_eq!(layered.config.wallpaper, None, "user reset the system wallpaper");
+        assert_eq!(layered.config.to_kdl_string_over(&layered.base).lines().filter(|l| !l.starts_with("//") && !l.is_empty()).collect::<Vec<_>>(), vec!["wallpaper \"\""]);
+
+        let missing_user = VexelConfig::load_layers(Some(&sys), Some(&dir.join("nope.kdl")));
+        assert_eq!(missing_user.config.theme, "catppuccin-mocha");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

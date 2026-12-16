@@ -1,5 +1,5 @@
 mod ipc;
-mod session;
+pub(crate) mod session;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
