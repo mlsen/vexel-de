@@ -6,7 +6,7 @@ use vexel_ui::{
     TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
 };
 
-use crate::grid::{GridPos, SearchMatch, TermColor, TerminalGrid};
+use crate::grid::{GridPos, SearchMatch, TermColor, TerminalGrid, WIDE_SPACER};
 use crate::palette::TerminalPalette;
 use crate::split::{DividerLayout, PaneId, PaneLayout, PaneRect, SplitId, SplitNode};
 
@@ -718,6 +718,19 @@ impl TermRenderer {
                     }
 
                     let is_cursor = cursor_vis && row == p_grid.cursor_row && col == p_grid.cursor_col;
+                    // Right half of a double-width character: the left cell painted
+                    // background and glyph across both columns already.
+                    let is_spacer = cell.ch == WIDE_SPACER
+                        && col > 0
+                        && line[col - 1].ch != WIDE_SPACER
+                        && line[col - 1].ch != ' ';
+                    if is_spacer && !is_cursor {
+                        continue;
+                    }
+                    let is_wide = cell.ch != WIDE_SPACER
+                        && line.get(col + 1).is_some_and(|n| n.ch == WIDE_SPACER)
+                        && cell_x + 2 * cw <= slot_right;
+                    let fill_w = if is_wide { 2 * cw } else { cw };
                     let is_sel = p_grid.is_selected(row, col);
 
                     let mut match_kind: u8 = 0; // 1 = match, 2 = active match
@@ -747,20 +760,20 @@ impl TermRenderer {
                         && pane_focused
                         && effective_cursor_style == CursorStyle::Block;
                     if is_block_cursor {
-                        canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.cursor);
+                        canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, palette.cursor);
                         fg_col = palette.bg.with_alpha(255);
                     } else {
                         if bg_col != palette.bg || cell.flags.inverse {
-                            canvas.fill_rect_fast(cell_x, cell_y, cw, ch, bg_col);
+                            canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, bg_col);
                         }
                         if match_kind == 2 {
-                            canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.accent);
+                            canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, palette.accent);
                             fg_col = palette.bg.with_alpha(255);
                         } else if match_kind == 1 {
-                            canvas.fill_rect_fast(cell_x, cell_y, cw, ch, Color::rgba(229, 160, 67, 130));
+                            canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, Color::rgba(229, 160, 67, 130));
                         }
                         if is_sel {
-                            canvas.fill_rect_fast(cell_x, cell_y, cw, ch, palette.selection_bg);
+                            canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, palette.selection_bg);
                         }
                     }
 
@@ -791,11 +804,11 @@ impl TermRenderer {
 
                     if cell.flags.underline {
                         let line_t = (1.0 * s).round().max(1.0) as i32;
-                        canvas.fill_rect_fast(cell_x, cell_y + ch - line_t - 1, cw, line_t, fg_col);
+                        canvas.fill_rect_fast(cell_x, cell_y + ch - line_t - 1, fill_w, line_t, fg_col);
                     }
                     if cell.flags.strikethrough {
                         let line_t = (1.0 * s).round().max(1.0) as i32;
-                        canvas.fill_rect_fast(cell_x, cell_y + ch / 2, cw, line_t, fg_col);
+                        canvas.fill_rect_fast(cell_x, cell_y + ch / 2, fill_w, line_t, fg_col);
                     }
 
                     // Non-block focused cursor (Beam / Underline) and unfocused cursor indicator

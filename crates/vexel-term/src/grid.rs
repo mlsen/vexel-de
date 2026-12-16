@@ -300,7 +300,11 @@ impl TerminalGrid {
                 line.len().saturating_sub(1)
             };
             if c0 <= c1 && c0 < line.len() {
-                let raw: String = line[c0..=c1].iter().map(|c| c.ch).collect();
+                let raw: String = line[c0..=c1]
+                    .iter()
+                    .map(|c| c.ch)
+                    .filter(|&ch| ch != WIDE_SPACER)
+                    .collect();
                 out.push_str(raw.trim_end_matches(' '));
             }
             if r < end.row {
@@ -643,8 +647,35 @@ fn param_raw(params: &Params, idx: usize, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Marks the right half of a double-width character (CJK, emoji): the glyph of
+/// the cell to its left covers it, and it holds no text of its own.
+pub const WIDE_SPACER: char = '\0';
+
+impl TerminalGrid {
+    /// Overwriting one half of a double-width character orphans the other half:
+    /// blank it so neither a stray glyph nor a stray spacer is left behind.
+    fn break_wide_pair_at(&mut self, row: usize, col: usize) {
+        let line = &mut self.cells[row];
+        if line[col].ch == WIDE_SPACER && col > 0 {
+            line[col - 1].ch = ' ';
+        }
+        if col + 1 < line.len() && line[col + 1].ch == WIDE_SPACER {
+            line[col + 1].ch = ' ';
+        }
+    }
+}
+
 impl Perform for TerminalGrid {
     fn print(&mut self, c: char) {
+        // Same widths as the shell and TUIs use (wcwidth): combining marks take
+        // no cell, CJK and emoji take two.
+        let mut width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
+        if width == 0 {
+            return;
+        }
+        if width == 2 && self.cols < 2 {
+            width = 1;
+        }
         if self.wrap_pending {
             self.wrap_pending = false;
             if self.auto_wrap {
@@ -652,18 +683,41 @@ impl Perform for TerminalGrid {
                 self.linefeed();
             }
         }
+        // A wide character that does not fit in the last column wraps whole.
+        if width == 2 && self.cursor_col + 1 >= self.cols {
+            if self.auto_wrap {
+                if self.cursor_row < self.rows && self.cursor_col < self.cols {
+                    self.break_wide_pair_at(self.cursor_row, self.cursor_col);
+                    self.cells[self.cursor_row][self.cursor_col].ch = ' ';
+                }
+                self.cursor_col = 0;
+                self.linefeed();
+            } else {
+                self.cursor_col = self.cols - 2;
+            }
+        }
         if self.cursor_row < self.rows && self.cursor_col < self.cols {
-            self.cells[self.cursor_row][self.cursor_col] = Cell {
+            let cell = Cell {
                 ch: c,
                 fg: self.fg,
                 bg: self.bg,
                 flags: self.flags,
             };
+            self.break_wide_pair_at(self.cursor_row, self.cursor_col);
+            self.cells[self.cursor_row][self.cursor_col] = cell;
+            if width == 2 {
+                self.break_wide_pair_at(self.cursor_row, self.cursor_col + 1);
+                self.cells[self.cursor_row][self.cursor_col + 1] = Cell {
+                    ch: WIDE_SPACER,
+                    ..cell
+                };
+            }
         }
-        if self.cursor_col + 1 >= self.cols {
+        if self.cursor_col + width >= self.cols {
+            self.cursor_col = self.cols - 1;
             self.wrap_pending = true;
         } else {
-            self.cursor_col += 1;
+            self.cursor_col += width;
         }
     }
 
@@ -1040,6 +1094,37 @@ mod tests {
 
         grid.selection = Some((GridPos { row: 0, col: 0 }, GridPos { row: 0, col: 6 }));
         assert_eq!(grid.extract_selected_text().as_deref(), Some("Primary"));
+    }
+
+    #[test]
+    fn wide_chars_take_two_cells() {
+        let mut grid = TerminalGrid::new(10, 3);
+        feed(&mut grid, "a日b\u{301}c".as_bytes());
+        assert_eq!(grid.cells[0][0].ch, 'a');
+        assert_eq!(grid.cells[0][1].ch, '日');
+        assert_eq!(grid.cells[0][2].ch, WIDE_SPACER);
+        assert_eq!(grid.cells[0][3].ch, 'b');
+        // combining accent takes no cell
+        assert_eq!(grid.cells[0][4].ch, 'c');
+        assert_eq!(grid.cursor_col, 5);
+
+        grid.selection = Some((GridPos { row: 0, col: 0 }, GridPos { row: 0, col: 4 }));
+        assert_eq!(grid.extract_selected_text().as_deref(), Some("a日bc"));
+
+        // overwriting the right half blanks the orphaned left half
+        feed(&mut grid, b"\x1b[1;3HX");
+        assert_eq!(grid.cells[0][1].ch, ' ');
+        assert_eq!(grid.cells[0][2].ch, 'X');
+    }
+
+    #[test]
+    fn wide_char_in_last_column_wraps_whole() {
+        let mut grid = TerminalGrid::new(10, 3); // grids have at least 10 columns
+        feed(&mut grid, "abcdefghi😀".as_bytes());
+        assert_eq!(grid.cells[0][9].ch, ' ');
+        assert_eq!(grid.cells[1][0].ch, '😀');
+        assert_eq!(grid.cells[1][1].ch, WIDE_SPACER);
+        assert_eq!((grid.cursor_row, grid.cursor_col), (1, 2));
     }
 
     #[test]
