@@ -79,7 +79,7 @@ struct DiskApp {
     pool: SlotPool,
     width: u32,
     height: u32,
-    buf_scale: u32,
+    scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
     exit: bool,
@@ -551,9 +551,8 @@ impl DiskApp {
     }
 
     fn render(&mut self, qh: &QueueHandle<Self>) {
-        let scale = self.buf_scale.clamp(1, 3);
-        let pw = (self.width * scale).max(1);
-        let ph = (self.height * scale).max(1);
+        let (pw, ph) = self.scale.buffer_size(self.width, self.height);
+        let scale = self.scale.factor() as f32;
 
         let stride = (pw * 4) as i32;
         let Ok((buffer, shm_slice)) = self.pool.create_buffer(
@@ -670,11 +669,11 @@ impl DiskApp {
         };
 
         self.renderer
-            .render(canvas, &mut self.text_engine, &view, scale as f32);
+            .render(canvas, &mut self.text_engine, &view, scale);
         canvas.write_wl_shm_argb8888(shm_slice);
 
         let surf = self.window.wl_surface();
-        surf.set_buffer_scale(scale as i32);
+        self.scale.apply(surf, self.width, self.height);
         surf.attach(Some(buffer.wl_buffer()), 0, 0);
         surf.damage_buffer(0, 0, pw as i32, ph as i32);
         surf.frame(qh, surf.clone());
@@ -759,9 +758,7 @@ impl CompositorHandler for DiskApp {
         _surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        let s = new_factor.clamp(1, 3) as u32;
-        if s != self.buf_scale {
-            self.buf_scale = s;
+        if self.scale.set_integer_scale(new_factor) {
             self.dirty = true;
         }
     }
@@ -793,9 +790,7 @@ impl CompositorHandler for DiskApp {
         output: &wl_output::WlOutput,
     ) {
         if let Some(info) = self.output_state.info(output) {
-            let s = info.scale_factor.clamp(1, 3) as u32;
-            if s != self.buf_scale {
-                self.buf_scale = s;
+            if self.scale.set_integer_scale(info.scale_factor) {
                 self.dirty = true;
             }
         }
@@ -1101,6 +1096,13 @@ impl ShmHandler for DiskApp {
 }
 
 delegate_compositor!(DiskApp);
+vexel_ui::delegate_fractional_scale!(DiskApp);
+
+impl vexel_ui::FractionalScaleHandler for DiskApp {
+    fn fractional_scale_changed(&mut self, _surface: &wl_surface::WlSurface, _factor: f64) {
+        self.dirty = true;
+    }
+}
 delegate_output!(DiskApp);
 delegate_shm!(DiskApp);
 delegate_seat!(DiskApp);
@@ -1160,6 +1162,7 @@ fn main() {
     let pool = SlotPool::new(1120 * 740 * 4 * 4, &shm).expect("failed to create shm pool");
 
     let surface = compositor_state.create_surface(&qh);
+    let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&surface, &qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title(vexel_i18n::t("disk.window_title"));
     window.set_app_id("vexel-disk");
@@ -1184,7 +1187,7 @@ fn main() {
         pool,
         width: 1060,
         height: 680,
-        buf_scale: 1,
+        scale,
         configured: false,
         dirty: true,
         exit: false,

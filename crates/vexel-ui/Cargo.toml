@@ -11,6 +11,9 @@ serde_json.workspace = true
 vexel-protocol.workspace = true
 png = "0.17"
 libc = "0.2"
+# Fractional scaling of client surfaces (see fractional.rs); same versions as sctk 0.19.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # Only to size the global pool cosmic-text uses for font pre-loading (see text.rs).
 rayon = "1"
 resvg = { version = "0.45", default-features = false }

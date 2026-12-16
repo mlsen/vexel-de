@@ -3186,6 +3186,8 @@ dependencies = [
  "serde_json",
  "tiny-skia",
  "vexel-protocol",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

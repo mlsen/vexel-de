@@ -1,6 +1,7 @@
 pub mod appearance;
 pub mod canvas;
 pub mod color;
+pub mod fractional;
 pub mod icons;
 pub mod mem;
 pub mod repeat;
@@ -12,6 +13,7 @@ pub mod widgets;
 pub use appearance::AppearanceWatcher;
 pub use canvas::Canvas;
 pub use color::Color;
+pub use fractional::{FractionalScaleHandler, FractionalScaling, SurfaceScale};
 pub use icons::{decode_png_thumbnail, IconLoader, IconPixmap};
 pub use repeat::KeyRepeater;
 pub use settings_modal::{SettingRow, SettingsModalHit, SettingsModalState};
