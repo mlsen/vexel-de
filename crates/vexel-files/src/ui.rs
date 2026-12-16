@@ -2488,7 +2488,34 @@ impl FilesRenderer {
                 let pad_x = (5.0 * s).round() as i32;
                 let item_h = (28.0 * s).round() as i32;
                 let sep_h = (9.0 * s).round() as i32;
+                // Wide enough for the longest label (+ shortcut column), so
+                // translated entries are not cut off.
+                let text_pad = (10.0 * s).round() as i32;
+                let label_style = TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: (ui_sz * 0.90).max(10.5),
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Left,
+                };
+                let needed_w = menu
+                    .entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        ContextMenuEntry::Item { label, shortcut, .. } => {
+                            let sc_w = if shortcut.is_empty() { 0 } else { (82.0 * s).round() as i32 };
+                            Some(text.measure_width(label, label_style).ceil() as i32 + sc_w)
+                        }
+                        ContextMenuEntry::Separator => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    + text_pad * 2
+                    + pad_x * 2
+                    + (4.0 * s).round() as i32;
                 let menu_w = ((256.0 * s).round() as i32)
+                    .max(needed_w)
                     .min(w - (16.0 * s).round() as i32)
                     .max(160);
 
@@ -2638,7 +2665,6 @@ impl FilesRenderer {
                             } else {
                                 (82.0 * s).round() as i32
                             };
-                            let text_pad = (10.0 * s).round() as i32;
                             text.draw_text(
                                 canvas,
                                 label,
