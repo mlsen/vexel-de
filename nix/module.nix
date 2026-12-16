@@ -17,6 +17,23 @@ let
     cp -r ${pkgs.bibata-cursors}/share/icons/Bibata-Modern-Ice $out/share/icons/
   '';
 
+  # PDF previews for vexel-files: first page via pdftoppm, as a freedesktop
+  # .thumbnailer (poppler itself ships none; evince's would pull in GTK).
+  pdfThumbnailerBin = pkgs.writeShellScript "vexel-pdf-thumbnailer" ''
+    # vexel-pdf-thumbnailer SIZE INPUT OUTPUT
+    set -eu
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    ${pkgs.poppler-utils}/bin/pdftoppm -png -singlefile -f 1 -l 1 -scale-to "$1" -- "$2" "$tmp/page"
+    mv "$tmp/page.png" "$3"
+  '';
+  pdfThumbnailer = pkgs.writeTextDir "share/thumbnailers/vexel-pdf.thumbnailer" ''
+    [Thumbnailer Entry]
+    TryExec=${pdfThumbnailerBin}
+    Exec=${pdfThumbnailerBin} %s %i %o
+    MimeType=application/pdf;application/x-pdf;
+  '';
+
   # Lightweight Wayland-native SSH passphrase prompt used when sshAgent = "openssh"
   zenityAskPass = pkgs.writeShellScript "vexel-ssh-askpass" ''
     exec ${pkgs.zenity}/bin/zenity --password --title="VEXEL SSH" --text="''${1:-Enter SSH passphrase:}"
@@ -139,6 +156,17 @@ in
       description = "Enable periodic lightweight background update checks (systemd user timer calling vexel-store --check-updates --notify).";
     };
 
+    enableFileTools = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Install the helpers vexel-files uses when present: ripgrep (content search),
+        7-Zip, libarchive and unzip (archives), pigz/xz/zstd (compression), and
+        thumbnailers for videos (ffmpegthumbnailer) and PDFs (poppler). Without them
+        vexel-files falls back to grep, its built-in zip support and no video/PDF previews.
+      '';
+    };
+
     enableOcr = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -222,6 +250,16 @@ in
       pkgs.brightnessctl
     ] ++ lib.optionals cfg.enableAutoMount [
       pkgs.udiskie
+    ] ++ lib.optionals cfg.enableFileTools [
+      pkgs.ripgrep
+      pkgs._7zz
+      pkgs.libarchive
+      pkgs.unzip
+      pkgs.pigz
+      pkgs.xz
+      pkgs.zstd
+      pkgs.ffmpegthumbnailer
+      pdfThumbnailer
     ] ++ lib.optionals cfg.enableOcr [
       # Only the two languages vexel-shot uses (deu+eng) instead of all ~120 traineddata.
       (pkgs.tesseract.override { enableLanguages = [ "eng" "deu" ]; })
