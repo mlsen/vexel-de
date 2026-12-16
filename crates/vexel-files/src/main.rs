@@ -1,9 +1,7 @@
-#[allow(dead_code)] // Removed once every dialog kind uses the shared rows.
 mod app_dialogs;
 mod archive;
 mod bookmarks;
 mod chooser;
-#[allow(dead_code)]
 mod dialogs;
 mod dir_watch;
 mod dnd;

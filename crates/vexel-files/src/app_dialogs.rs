@@ -1036,16 +1036,6 @@ impl FilesApp {
         self.dirty = true;
     }
 
-    pub(crate) fn close_dialog(&mut self) {
-        if self.dialog.take().is_some() {
-            self.dialog_layout = Default::default();
-            self.dialog_hover = None;
-            self.key_repeater.clear();
-            self.dirty = true;
-        }
-        self.show_next_conflict();
-    }
-
     /// Shows the oldest pending conflict question if no other dialog is open.
     pub(crate) fn show_next_conflict(&mut self) {
         if self.dialog.is_some() {

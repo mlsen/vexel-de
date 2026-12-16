@@ -160,6 +160,10 @@ mod tests {
 
     #[test]
     fn finds_content() {
+        if crate::mime::find_program("rg").is_none() && crate::mime::find_program("grep").is_none()
+        {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("vexel-search-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).unwrap();
