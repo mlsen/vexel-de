@@ -8,6 +8,7 @@ mod input;
 mod ipc;
 mod protocols;
 mod screencopy;
+mod signals;
 mod state;
 mod winit;
 
@@ -258,6 +259,7 @@ fn main() {
         error!(error = %err, "failed to start IPC server");
         std::process::exit(1);
     }
+    signals::install_or_warn(&loop_handle);
 
     info!(
         backend = ?backend,
