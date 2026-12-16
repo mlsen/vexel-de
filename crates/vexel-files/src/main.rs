@@ -12,6 +12,7 @@ mod mime;
 mod network;
 mod preview;
 mod props;
+mod rename;
 mod thumbs;
 mod trash;
 mod ui;
@@ -122,6 +123,8 @@ enum UndoOp {
     Move(Vec<(PathBuf, PathBuf)>),
     /// `(trash_path, original_path)`
     Trash(Vec<(PathBuf, PathBuf)>),
+    /// Batch rename, `(from, to)`.
+    Renames(Vec<(PathBuf, PathBuf)>),
 }
 
 enum FileOpEvent {
@@ -796,6 +799,13 @@ impl FilesApp {
                     }
                 }
             }
+            UndoOp::Renames(pairs) => {
+                let back: Vec<(PathBuf, PathBuf)> =
+                    pairs.into_iter().map(|(from, to)| (to, from)).collect();
+                if let Err(e) = rename::apply(&back) {
+                    errs.push(e);
+                }
+            }
             UndoOp::Trash(pairs) => {
                 for (trash_p, orig_p) in pairs.into_iter().rev() {
                     if let Err(e) = restore_from_trash(&trash_p, &orig_p) {
@@ -809,6 +819,46 @@ impl FilesApp {
             self.set_status(vexel_i18n::t("ux.btn_undo"));
         } else {
             self.set_status(vexel_i18n::tf("files.status.error", &[("error", &errs[0])]));
+        }
+    }
+
+    fn apply_batch_rename(&mut self, pairs: Vec<(PathBuf, PathBuf)>) {
+        match rename::apply(&pairs) {
+            Ok(()) => {
+                let n = pairs.len();
+                let targets: Vec<PathBuf> = pairs.iter().map(|(_, to)| to.clone()).collect();
+                self.push_undo(UndoOp::Renames(pairs));
+                self.reload_active_tab();
+                let pane = self.tab_mut().active_mut();
+                pane.selected_set = pane
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| targets.contains(&e.path))
+                    .map(|(i, _)| i)
+                    .collect();
+                if let Some(&first) = pane.selected_set.iter().min() {
+                    pane.selected = first;
+                }
+                self.set_status(vexel_i18n::tf(
+                    "files.batch.done",
+                    &[("count", &n.to_string())],
+                ));
+            }
+            Err(e) => {
+                self.reload_active_tab();
+                self.set_status(vexel_i18n::tf("files.status.error", &[("error", &e)]));
+            }
+        }
+    }
+
+    /// F2: inline rename for one entry, the batch dialog for several.
+    fn rename_selected(&mut self) {
+        let entries = self.tab().active().selected_entries();
+        if entries.len() > 1 {
+            self.batch_rename_dialog(entries);
+        } else if let Some(e) = entries.into_iter().next() {
+            self.start_input_mode(InputMode::Rename, e.name);
         }
     }
 
@@ -1777,9 +1827,15 @@ impl FilesApp {
                 false,
             ));
             v.push(ContextMenuEntry::Separator);
+            let sel_n = self.tab().active().selected_entries().len();
+            let rename_label = if sel_n > 1 {
+                vexel_i18n::tf("files.batch.ctx", &[("count", &sel_n.to_string())])
+            } else {
+                vexel_i18n::t("files.ctx.rename")
+            };
             v.push(item(
                 ContextAction::Rename,
-                &vexel_i18n::t("files.ctx.rename"),
+                &rename_label,
                 "F2",
                 true,
                 false,
@@ -2383,17 +2439,7 @@ impl FilesApp {
             ContextAction::Cut => self.copy_selected_to_clipboard(true),
             ContextAction::Paste => self.paste_clipboard(),
             ContextAction::Duplicate => self.duplicate_selected(),
-            ContextAction::Rename => {
-                if let Some(name) = self
-                    .tab()
-                    .active()
-                    .entries
-                    .get(self.tab().active().selected)
-                    .map(|e| e.name.clone())
-                {
-                    self.start_input_mode(InputMode::Rename, name);
-                }
-            }
+            ContextAction::Rename => self.rename_selected(),
             ContextAction::CopyPath => {
                 let p = target.unwrap_or_else(|| self.tab().active().dir.clone());
                 let path_str = p.to_string_lossy().into_owned();
@@ -3882,17 +3928,7 @@ impl KeyboardHandler for FilesApp {
                     self.dirty = true;
                 }
             }
-            Keysym::F2 => {
-                let name = self
-                    .tab()
-                    .active()
-                    .entries
-                    .get(self.tab().active().selected)
-                    .map(|e| e.name.clone());
-                if let Some(name) = name {
-                    self.start_input_mode(InputMode::Rename, name);
-                }
-            }
+            Keysym::F2 => self.rename_selected(),
             Keysym::F9 => self.toggle_preview_panel(),
             Keysym::space if !ctrl => self.quick_look(),
             Keysym::F3 => {

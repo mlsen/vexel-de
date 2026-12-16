@@ -19,6 +19,7 @@ use crate::dialogs::{
 use crate::fileops::{ConflictChoice, ConflictQuestion, EntryInfo};
 use crate::fs_ops::{format_size, format_timestamp};
 use crate::mime::{self, DesktopApp};
+use crate::rename;
 use crate::{keysym_to_input_key, FilesApp};
 
 pub const BTN_CANCEL: u32 = 0;
@@ -38,6 +39,9 @@ pub const BTN_OPEN_WITH: u32 = 12;
 pub const BTN_OPEN: u32 = 13;
 
 pub const LIST_MAIN: u32 = 1;
+pub const TOGGLE_MATCH_CASE: u32 = 5;
+pub const CHIPS_MODE: u32 = 20;
+pub const CHIPS_CASE: u32 = 21;
 
 /// Selection + scroll position of a dialog list.
 #[derive(Debug, Clone, Copy)]
@@ -501,7 +505,201 @@ fn preview_view(d: &PreviewDlg) -> DialogView<'_> {
     }
 }
 
+/// Renaming several selected entries at once.
+pub struct BatchRenameDlg {
+    pub dir: PathBuf,
+    pub olds: Vec<String>,
+    pub rules: rename::Rules,
+    pub list: ListState,
+    news: Vec<String>,
+    problems: Vec<Option<rename::Problem>>,
+}
+
+impl BatchRenameDlg {
+    pub fn new(dir: PathBuf, olds: Vec<String>) -> Self {
+        let mut d = Self {
+            dir,
+            olds,
+            rules: rename::Rules {
+                mode: rename::Mode::Replace,
+                find: String::new(),
+                replace: String::new(),
+                match_case: false,
+                pattern: "{name} {nn}{ext}".into(),
+                start: 1,
+                case: rename::CaseKind::Lower,
+            },
+            list: ListState::new(9),
+            news: Vec::new(),
+            problems: Vec::new(),
+        };
+        d.recompute();
+        d
+    }
+
+    fn recompute(&mut self) {
+        self.news = rename::new_names(&self.olds, &self.rules);
+        self.problems = rename::check(&self.dir, &self.olds, &self.news);
+    }
+
+    /// Input texts for the current mode (the case mode has none).
+    fn input_texts(&self) -> Vec<String> {
+        match self.rules.mode {
+            rename::Mode::Replace => vec![self.rules.find.clone(), self.rules.replace.clone()],
+            rename::Mode::Pattern => vec![self.rules.pattern.clone(), self.rules.start.to_string()],
+            rename::Mode::Case => Vec::new(),
+        }
+    }
+
+    pub fn changes(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.olds
+            .iter()
+            .zip(&self.news)
+            .filter(|(o, n)| o != n)
+            .map(|(o, n)| (self.dir.join(o), self.dir.join(n)))
+            .collect()
+    }
+
+    fn valid(&self) -> bool {
+        self.problems.iter().all(Option::is_none) && self.olds != self.news
+    }
+}
+
+fn batch_rename_view(d: &BatchRenameDlg) -> DialogView<'static> {
+    use rename::{CaseKind, Mode, Problem};
+    let mut rows = vec![
+        DlgRow::Text(
+            vexel_i18n::tf(
+                "files.batch.intro",
+                &[
+                    ("count", &d.olds.len().to_string()),
+                    ("dir", &crate::trash::tilde(&d.dir)),
+                ],
+            ),
+            Tone::Muted,
+        ),
+        DlgRow::Chips {
+            id: CHIPS_MODE,
+            options: vec![
+                vexel_i18n::t("files.batch.mode_replace"),
+                vexel_i18n::t("files.batch.mode_pattern"),
+                vexel_i18n::t("files.batch.mode_case"),
+            ],
+            active: match d.rules.mode {
+                Mode::Replace => 0,
+                Mode::Pattern => 1,
+                Mode::Case => 2,
+            },
+        },
+    ];
+    match d.rules.mode {
+        Mode::Replace => {
+            rows.push(DlgRow::Input {
+                label: vexel_i18n::t("files.batch.find"),
+                slot: 0,
+                placeholder: vexel_i18n::t("files.batch.find_hint"),
+            });
+            rows.push(DlgRow::Input {
+                label: vexel_i18n::t("files.batch.replace"),
+                slot: 1,
+                placeholder: String::new(),
+            });
+            rows.push(DlgRow::Toggle {
+                id: TOGGLE_MATCH_CASE,
+                label: vexel_i18n::t("files.batch.match_case"),
+                value: d.rules.match_case,
+            });
+        }
+        Mode::Pattern => {
+            rows.push(DlgRow::Input {
+                label: vexel_i18n::t("files.batch.pattern"),
+                slot: 0,
+                placeholder: "{name} {nn}{ext}".into(),
+            });
+            rows.push(DlgRow::Text(
+                vexel_i18n::t("files.batch.pattern_hint"),
+                Tone::Muted,
+            ));
+            rows.push(DlgRow::Input {
+                label: vexel_i18n::t("files.batch.start"),
+                slot: 1,
+                placeholder: "1".into(),
+            });
+        }
+        Mode::Case => rows.push(DlgRow::Chips {
+            id: CHIPS_CASE,
+            options: vec![
+                vexel_i18n::t("files.batch.case_lower"),
+                vexel_i18n::t("files.batch.case_upper"),
+                vexel_i18n::t("files.batch.case_title"),
+            ],
+            active: match d.rules.case {
+                CaseKind::Lower => 0,
+                CaseKind::Upper => 1,
+                CaseKind::Title => 2,
+            },
+        }),
+    }
+    rows.push(DlgRow::Separator);
+    let changed = d.olds.iter().zip(&d.news).filter(|(o, n)| o != n).count();
+    let bad = d.problems.iter().filter(|p| p.is_some()).count();
+    rows.push(if bad > 0 {
+        DlgRow::Text(
+            vexel_i18n::tf("files.batch.problems", &[("count", &bad.to_string())]),
+            Tone::Error,
+        )
+    } else {
+        DlgRow::Text(
+            vexel_i18n::tf(
+                "files.batch.summary",
+                &[
+                    ("changed", &changed.to_string()),
+                    ("count", &d.olds.len().to_string()),
+                ],
+            ),
+            if changed > 0 { Tone::Ok } else { Tone::Muted },
+        )
+    });
+    let items = d
+        .olds
+        .iter()
+        .zip(&d.news)
+        .zip(&d.problems)
+        .map(|((old, new), problem)| {
+            let secondary = match problem {
+                Some(Problem::Empty) => vexel_i18n::t("files.batch.p_empty"),
+                Some(Problem::Invalid) => vexel_i18n::t("files.batch.p_invalid"),
+                Some(Problem::Duplicate) => vexel_i18n::t("files.batch.p_duplicate"),
+                Some(Problem::Exists) => vexel_i18n::t("files.batch.p_exists"),
+                None if old == new => vexel_i18n::t("files.batch.unchanged"),
+                None => format!("← {old}"),
+            };
+            let mut it = ListItem::new(new.clone(), secondary);
+            it.warn = problem.is_some();
+            it
+        })
+        .collect();
+    rows.push(DlgRow::List {
+        id: LIST_MAIN,
+        items,
+        selected: None,
+        scroll: d.list.scroll,
+        rows: d.list.rows,
+    });
+    DialogView {
+        title: vexel_i18n::t("files.batch.title"),
+        rows,
+        buttons: vec![
+            DlgButton::new(BTN_CANCEL, vexel_i18n::t("common.cancel"), BtnKind::Normal),
+            DlgButton::new(BTN_OK, vexel_i18n::t("files.batch.ok"), BtnKind::Primary)
+                .enabled(d.valid()),
+        ],
+        width: 640.0,
+    }
+}
+
 pub enum DialogKind {
+    BatchRename(Box<BatchRenameDlg>),
     Preview(Box<PreviewDlg>),
     Props(Box<PropsDlg>),
     /// One text field + OK.
@@ -542,6 +740,11 @@ impl DialogState {
     }
 
     pub fn with_inputs(mut self, texts: &[&str]) -> Self {
+        self.set_inputs(texts);
+        self
+    }
+
+    pub fn set_inputs(&mut self, texts: &[&str]) {
         self.inputs = texts
             .iter()
             .map(|t| {
@@ -555,7 +758,6 @@ impl DialogState {
         } else {
             Some(0)
         });
-        self
     }
 
     pub fn set_focus(&mut self, focus: Option<usize>) {
@@ -601,6 +803,7 @@ fn parent_display(p: &std::path::Path) -> String {
 impl DialogKind {
     pub fn view(&self) -> DialogView<'_> {
         match self {
+            DialogKind::BatchRename(d) => batch_rename_view(d),
             DialogKind::Preview(d) => preview_view(d),
             DialogKind::Props(d) => props_view(d),
             DialogKind::Prompt {
@@ -848,6 +1051,7 @@ impl FilesApp {
         };
         self.dirty = true;
         let next = match &state.kind {
+            DialogKind::BatchRename(_) => self.batch_rename_event(state, ev),
             DialogKind::Preview(_) => self.preview_event(state, ev),
             DialogKind::Props(_) => self.props_event(state, ev),
             DialogKind::Prompt { action, .. } => match ev {
@@ -989,6 +1193,90 @@ impl FilesApp {
         let entry = pane.entries[next].clone();
         **d = PreviewDlg::new(d.pane, &entry);
         Some(state)
+    }
+
+    fn batch_rename_event(&mut self, mut state: DialogState, ev: DlgEvent) -> Option<DialogState> {
+        use rename::{CaseKind, Mode};
+        let (t0, t1) = (
+            state.input_text(0).to_string(),
+            state.input_text(1).to_string(),
+        );
+        let DialogKind::BatchRename(d) = &mut state.kind else {
+            return Some(state);
+        };
+        let mut reset_inputs = false;
+        match ev {
+            DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => return None,
+            DlgEvent::Submit | DlgEvent::Button(BTN_OK) => {
+                if !d.valid() {
+                    return Some(state);
+                }
+                let pairs = d.changes();
+                self.apply_batch_rename(pairs);
+                return None;
+            }
+            DlgEvent::InputChanged => match d.rules.mode {
+                Mode::Replace => {
+                    d.rules.find = t0;
+                    d.rules.replace = t1;
+                }
+                Mode::Pattern => {
+                    d.rules.pattern = t0;
+                    d.rules.start = t1.trim().parse().unwrap_or(1);
+                }
+                Mode::Case => {}
+            },
+            DlgEvent::Toggle(TOGGLE_MATCH_CASE) => d.rules.match_case = !d.rules.match_case,
+            DlgEvent::Item {
+                list: CHIPS_MODE,
+                idx,
+                ..
+            } => {
+                d.rules.mode = [Mode::Replace, Mode::Pattern, Mode::Case][idx.min(2)];
+                reset_inputs = true;
+            }
+            DlgEvent::Item {
+                list: CHIPS_CASE,
+                idx,
+                ..
+            } => d.rules.case = [CaseKind::Lower, CaseKind::Upper, CaseKind::Title][idx.min(2)],
+            DlgEvent::Nav(sym) => {
+                let len = d.olds.len();
+                let rows = d.list.rows;
+                let step = match sym {
+                    Keysym::Up => -1,
+                    Keysym::Down => 1,
+                    Keysym::Page_Up => -(rows as i32),
+                    _ => rows as i32,
+                };
+                d.list.scroll = (d.list.scroll as i32 + step)
+                    .clamp(0, len.saturating_sub(rows) as i32)
+                    as usize;
+            }
+            DlgEvent::Scroll(steps) => {
+                let max = d.olds.len().saturating_sub(d.list.rows) as i32;
+                d.list.scroll = (d.list.scroll as i32 + steps).clamp(0, max) as usize;
+            }
+            _ => return Some(state),
+        }
+        d.recompute();
+        if reset_inputs {
+            let texts = d.input_texts();
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            state.set_inputs(&refs);
+        }
+        Some(state)
+    }
+
+    pub(crate) fn batch_rename_dialog(&mut self, entries: Vec<crate::fs_ops::FileEntry>) {
+        let dir = self.tab().active().dir.clone();
+        let olds = entries.into_iter().map(|e| e.name).collect();
+        self.open_dialog(
+            DialogState::new(DialogKind::BatchRename(Box::new(BatchRenameDlg::new(
+                dir, olds,
+            ))))
+            .with_inputs(&["", ""]),
+        );
     }
 
     pub(crate) fn quick_look(&mut self) {
