@@ -91,6 +91,43 @@
     '';
   };
 
+  # SSH for automated testing (`vexel-ctl vm ssh`): key-only, forwarded to 127.0.0.1:2222.
+  # The `vm` runner generates a key per VM state dir and hands its public half to
+  # the guest via QEMU fw_cfg (opt/vexel/ssh_pubkey); nothing lands in the store.
+  services.openssh = {
+    enable = true;
+    openFirewall = true;
+    authorizedKeysFiles = [ "/run/vexel-vm-ssh/%u" ];
+    settings = {
+      PasswordAuthentication = false;
+      KbdInteractiveAuthentication = false;
+      PermitRootLogin = "no";
+    };
+  };
+  virtualisation.forwardPorts = [
+    { from = "host"; host.address = "127.0.0.1"; host.port = 2222; guest.port = 22; }
+  ];
+  boot.kernelModules = [ "qemu_fw_cfg" ];
+  systemd.services.vexel-vm-ssh-key = {
+    description = "Install the host's VM test SSH key from QEMU fw_cfg";
+    wantedBy = [ "multi-user.target" ];
+    before = [ "sshd.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      src=/sys/firmware/qemu_fw_cfg/by_name/opt/vexel/ssh_pubkey/raw
+      for _ in $(seq 1 20); do [ -r "$src" ] && break; sleep 0.2; done
+      if [ ! -r "$src" ]; then
+        echo "no opt/vexel/ssh_pubkey in fw_cfg, SSH login stays disabled"
+        exit 0
+      fi
+      install -d -m 0755 /run/vexel-vm-ssh
+      install -m 0600 -o ml -g users "$src" /run/vexel-vm-ssh/ml
+    '';
+  };
+
   # Audio & D-Bus services used by VEXEL DE
   security.rtkit.enable = true;
   services.pipewire = {

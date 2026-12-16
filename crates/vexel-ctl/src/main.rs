@@ -139,12 +139,103 @@ enum VmAction {
         #[arg(long)]
         hold_ms: Option<u64>,
     },
+    /// Move the pointer to pixel (X, Y) of the VM display
+    Move {
+        x: u32,
+        y: u32,
+        #[command(flatten)]
+        size: VmSizeArg,
+    },
+    /// Click at pixel (X, Y) of the VM display (coordinates as in `vm screenshot`)
+    Click {
+        x: u32,
+        y: u32,
+        /// left, middle, right, back or forward
+        #[arg(long, default_value = "left")]
+        button: String,
+        /// Number of clicks (2 = double click)
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        #[command(flatten)]
+        size: VmSizeArg,
+    },
+    /// Press at (X1, Y1), move to (X2, Y2) in steps and release (window drags, snapping, selections)
+    Drag {
+        x1: u32,
+        y1: u32,
+        x2: u32,
+        y2: u32,
+        #[arg(long, default_value = "left")]
+        button: String,
+        /// Intermediate pointer positions between start and end
+        #[arg(long, default_value_t = 12)]
+        steps: u32,
+        #[command(flatten)]
+        size: VmSizeArg,
+    },
+    /// Scroll the wheel by STEPS notches (negative = up/left), optionally at (X, Y) first
+    Scroll {
+        #[arg(allow_hyphen_values = true)]
+        steps: i32,
+        #[arg(long)]
+        at: Option<String>,
+        /// Scroll horizontally instead of vertically
+        #[arg(long, default_value_t = false)]
+        horizontal: bool,
+        #[command(flatten)]
+        size: VmSizeArg,
+    },
+    /// Type literal text (US / US-altgr-intl layout; \n = Enter); use `vm key` for shortcuts
+    Type {
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+    },
+    /// Run a command (or a shell) in the VM over SSH as the session user, using the runner's key
+    Ssh {
+        /// Guest user
+        #[arg(long, default_value = "ml")]
+        user: String,
+        /// Command and arguments to run in the guest (omit for an interactive shell)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Print the trailing lines of the VM's serial console log
     Serial {
         /// Number of lines to show from the end of serial.log
         #[arg(long, default_value_t = 80)]
         lines: usize,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct VmSizeArg {
+    /// Guest display size WIDTHxHEIGHT (default: size seen by the last `vm screenshot`, else 2560x1440)
+    #[arg(long)]
+    size: Option<String>,
+}
+
+impl VmSizeArg {
+    fn resolve(&self, socket: &Path) -> Result<(u32, u32), String> {
+        match &self.size {
+            Some(raw) => vexel_protocol::qmp::parse_size(raw)
+                .ok_or_else(|| format!("invalid --size {raw:?}, expected e.g. 2560x1440")),
+            None => Ok(vexel_protocol::qmp::load_display_size(socket)),
+        }
+    }
+}
+
+fn parse_point(raw: &str) -> Result<(u32, u32), String> {
+    let (x, y) = raw
+        .split_once([',', 'x'])
+        .ok_or_else(|| format!("invalid point {raw:?}, expected X,Y"))?;
+    Ok((
+        x.trim().parse().map_err(|_| format!("invalid x in {raw:?}"))?,
+        y.trim().parse().map_err(|_| format!("invalid y in {raw:?}"))?,
+    ))
+}
+
+fn print_json(value: serde_json::Value) {
+    println!("{}", serde_json::to_string_pretty(&value).unwrap());
 }
 
 #[derive(Debug, Subcommand)]
@@ -433,7 +524,27 @@ fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), St
             let dest = path.unwrap_or_else(|| {
                 PathBuf::from(format!("/tmp/vexel-vm-screenshot-{}.png", std::process::id()))
             });
-            let (bytes, mode) = capture_vm_screenshot_png(&sock, &dest)?;
+            let (bytes, mode) = match capture_vm_screenshot_png(&sock, &dest) {
+                Ok(res) => res,
+                Err(qmp_err) => {
+                    let png = vexel_protocol::qmp::vm_ssh_screenshot_png(&sock).map_err(|ssh_err| {
+                        format!("QMP screendump failed ({qmp_err}); {ssh_err}")
+                    })?;
+                    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed creating directory: {e}"))?;
+                    }
+                    fs::write(&dest, &png)
+                        .map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
+                    (png.len() as u64, "ssh:vexel-ctl".to_string())
+                }
+            };
+            let size = fs::read(&dest)
+                .ok()
+                .and_then(|png| vexel_protocol::qmp::png_dimensions(&png));
+            if let Some(size) = size {
+                vexel_protocol::qmp::store_display_size(&sock, size);
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -441,10 +552,85 @@ fn handle_vm_command(socket: Option<PathBuf>, action: VmAction) -> Result<(), St
                     "path": dest.display().to_string(),
                     "bytes": bytes,
                     "mode": mode,
+                    "width": size.map(|s| s.0),
+                    "height": size.map(|s| s.1),
                 }))
                 .unwrap()
             );
             Ok(())
+        }
+        VmAction::Move { x, y, size } => {
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            let size = size.resolve(&sock)?;
+            vexel_protocol::qmp::qmp_pointer_move(&sock, x, y, size)?;
+            print_json(serde_json::json!({ "moved": [x, y], "display": [size.0, size.1] }));
+            Ok(())
+        }
+        VmAction::Click { x, y, button, count, size } => {
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            let size = size.resolve(&sock)?;
+            let button = vexel_protocol::qmp::normalize_button(&button)?;
+            vexel_protocol::qmp::qmp_pointer_move(&sock, x, y, size)?;
+            thread::sleep(Duration::from_millis(50));
+            vexel_protocol::qmp::qmp_pointer_click(&sock, button, count)?;
+            print_json(serde_json::json!({
+                "clicked": [x, y],
+                "button": button,
+                "count": count,
+                "display": [size.0, size.1],
+            }));
+            Ok(())
+        }
+        VmAction::Drag { x1, y1, x2, y2, button, steps, size } => {
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            let size = size.resolve(&sock)?;
+            let button = vexel_protocol::qmp::normalize_button(&button)?;
+            vexel_protocol::qmp::qmp_pointer_move(&sock, x1, y1, size)?;
+            thread::sleep(Duration::from_millis(50));
+            vexel_protocol::qmp::qmp_pointer_button(&sock, button, true)?;
+            let steps = steps.max(1);
+            for i in 1..=steps {
+                let lerp = |a: u32, b: u32| {
+                    (f64::from(a) + (f64::from(b) - f64::from(a)) * f64::from(i) / f64::from(steps))
+                        .round() as u32
+                };
+                thread::sleep(Duration::from_millis(25));
+                vexel_protocol::qmp::qmp_pointer_move(&sock, lerp(x1, x2), lerp(y1, y2), size)?;
+            }
+            thread::sleep(Duration::from_millis(80));
+            vexel_protocol::qmp::qmp_pointer_button(&sock, button, false)?;
+            print_json(serde_json::json!({
+                "dragged": [[x1, y1], [x2, y2]],
+                "button": button,
+                "display": [size.0, size.1],
+            }));
+            Ok(())
+        }
+        VmAction::Scroll { steps, at, horizontal, size } => {
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            if let Some(raw) = at {
+                let (x, y) = parse_point(&raw)?;
+                vexel_protocol::qmp::qmp_pointer_move(&sock, x, y, size.resolve(&sock)?)?;
+                thread::sleep(Duration::from_millis(50));
+            }
+            vexel_protocol::qmp::qmp_pointer_scroll(&sock, steps, horizontal)?;
+            print_json(serde_json::json!({ "scrolled": steps, "horizontal": horizontal }));
+            Ok(())
+        }
+        VmAction::Type { text } => {
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            let text = text.join(" ").replace("\\n", "\n");
+            let typed = vexel_protocol::qmp::qmp_type_text(&sock, &text)?;
+            print_json(serde_json::json!({ "typed_chars": typed }));
+            Ok(())
+        }
+        VmAction::Ssh { user, command } => {
+            use std::os::unix::process::CommandExt;
+            let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;
+            let err = vexel_protocol::qmp::vm_ssh_command(&sock, &user)?
+                .args(&command)
+                .exec();
+            Err(format!("failed to exec ssh: {err}"))
         }
         VmAction::Key { chords, hold_ms } => {
             let sock = vexel_protocol::qmp::resolve_qmp_socket(socket.as_deref())?;

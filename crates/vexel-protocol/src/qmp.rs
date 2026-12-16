@@ -203,6 +203,252 @@ pub fn qmp_send_key_chord(
     qmp_execute(socket, "send-key", Some(args))
 }
 
+/// Upper bound of QEMU's absolute pointer axes (`INPUT_EVENT_ABS_MAX`).
+pub const QMP_ABS_MAX: u32 = 0x7fff;
+
+/// Fallback guest display size when no screenshot has recorded the real one yet.
+pub const DEFAULT_DISPLAY_SIZE: (u32, u32) = (2560, 1440);
+
+/// Map a pixel coordinate on an axis of `extent` pixels onto QEMU's absolute axis range.
+pub fn scale_abs(value: u32, extent: u32) -> u32 {
+    if extent <= 1 {
+        return 0;
+    }
+    let clamped = u64::from(value.min(extent - 1));
+    (clamped * u64::from(QMP_ABS_MAX) / u64::from(extent - 1)) as u32
+}
+
+/// Pointer buttons accepted by QMP `input-send-event`.
+pub fn normalize_button(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" | "l" | "1" => Ok("left"),
+        "middle" | "m" | "2" => Ok("middle"),
+        "right" | "r" | "3" => Ok("right"),
+        "back" | "side" => Ok("side"),
+        "forward" | "extra" => Ok("extra"),
+        other => Err(format!("unknown mouse button: {other} (left, middle, right, back, forward)")),
+    }
+}
+
+fn send_input_events(socket: &Path, events: Vec<Value>) -> Result<Value, String> {
+    qmp_execute(socket, "input-send-event", Some(json!({ "events": events })))
+}
+
+/// Move the absolute pointer (virtio/usb tablet) to pixel `(x, y)` of a `size` display.
+pub fn qmp_pointer_move(socket: &Path, x: u32, y: u32, size: (u32, u32)) -> Result<(), String> {
+    send_input_events(
+        socket,
+        vec![
+            json!({ "type": "abs", "data": { "axis": "x", "value": scale_abs(x, size.0) } }),
+            json!({ "type": "abs", "data": { "axis": "y", "value": scale_abs(y, size.1) } }),
+        ],
+    )
+    .map(|_| ())
+}
+
+/// Press or release a pointer button (`left`, `middle`, `right`, `side`, `extra`, `wheel-*`).
+pub fn qmp_pointer_button(socket: &Path, button: &str, down: bool) -> Result<(), String> {
+    send_input_events(
+        socket,
+        vec![json!({ "type": "btn", "data": { "button": button, "down": down } })],
+    )
+    .map(|_| ())
+}
+
+/// Press and release `button` `count` times. Down and up go out as separate QMP
+/// commands: in one batch they share a SYN frame and libinput may drop the click.
+pub fn qmp_pointer_click(socket: &Path, button: &str, count: u32) -> Result<(), String> {
+    for i in 0..count.max(1) {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        qmp_pointer_button(socket, button, true)?;
+        std::thread::sleep(Duration::from_millis(40));
+        qmp_pointer_button(socket, button, false)?;
+    }
+    Ok(())
+}
+
+/// Scroll `steps` wheel notches; negative is up/left, positive down/right.
+pub fn qmp_pointer_scroll(socket: &Path, steps: i32, horizontal: bool) -> Result<(), String> {
+    let button = match (horizontal, steps < 0) {
+        (false, true) => "wheel-up",
+        (false, false) => "wheel-down",
+        (true, true) => "wheel-left",
+        (true, false) => "wheel-right",
+    };
+    for _ in 0..steps.unsigned_abs() {
+        qmp_pointer_button(socket, button, true)?;
+        qmp_pointer_button(socket, button, false)?;
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+/// Translate one character into QEMU QKeyCodes for a US / US-altgr-intl guest layout.
+pub fn char_to_qcodes(c: char) -> Option<Vec<&'static str>> {
+    const LETTERS: [&str; 26] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+        "s", "t", "u", "v", "w", "x", "y", "z",
+    ];
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    let plain = |k: &'static str| Some(vec![k]);
+    let shift = |k: &'static str| Some(vec!["shift", k]);
+    let altgr = |k: &'static str| Some(vec!["alt_r", k]);
+    let altgr_shift = |k: &'static str| Some(vec!["alt_r", "shift", k]);
+    match c {
+        'a'..='z' => plain(LETTERS[(c as u8 - b'a') as usize]),
+        'A'..='Z' => shift(LETTERS[(c as u8 - b'A') as usize]),
+        '0'..='9' => plain(DIGITS[(c as u8 - b'0') as usize]),
+        ' ' => plain("spc"),
+        '\n' => plain("ret"),
+        '\t' => plain("tab"),
+        '-' => plain("minus"),
+        '_' => shift("minus"),
+        '=' => plain("equal"),
+        '+' => shift("equal"),
+        '[' => plain("bracket_left"),
+        '{' => shift("bracket_left"),
+        ']' => plain("bracket_right"),
+        '}' => shift("bracket_right"),
+        '\\' => plain("backslash"),
+        '|' => shift("backslash"),
+        ';' => plain("semicolon"),
+        ':' => shift("semicolon"),
+        '\'' => plain("apostrophe"),
+        '"' => shift("apostrophe"),
+        '`' => plain("grave_accent"),
+        '~' => shift("grave_accent"),
+        ',' => plain("comma"),
+        '<' => shift("comma"),
+        '.' => plain("dot"),
+        '>' => shift("dot"),
+        '/' => plain("slash"),
+        '?' => shift("slash"),
+        '!' => shift("1"),
+        '@' => shift("2"),
+        '#' => shift("3"),
+        '$' => shift("4"),
+        '%' => shift("5"),
+        '^' => shift("6"),
+        '&' => shift("7"),
+        '*' => shift("8"),
+        '(' => shift("9"),
+        ')' => shift("0"),
+        // German umlauts on the AltGr layer of us(altgr-intl)
+        'ä' => altgr("q"),
+        'Ä' => altgr_shift("q"),
+        'ö' => altgr("p"),
+        'Ö' => altgr_shift("p"),
+        'ü' => altgr("y"),
+        'Ü' => altgr_shift("y"),
+        'ß' => altgr("s"),
+        '€' => altgr("5"),
+        _ => None,
+    }
+}
+
+/// Type `text` into the guest key by key (US / US-altgr-intl layout).
+pub fn qmp_type_text(socket: &Path, text: &str) -> Result<usize, String> {
+    let mut chords = Vec::with_capacity(text.chars().count());
+    for c in text.chars() {
+        let keys = char_to_qcodes(c)
+            .ok_or_else(|| format!("cannot type {c:?}: no key mapping for the US layout"))?;
+        chords.push(keys);
+    }
+    for keys in &chords {
+        let keys: Vec<Value> = keys
+            .iter()
+            .map(|k| json!({ "type": "qcode", "data": k }))
+            .collect();
+        qmp_execute(socket, "send-key", Some(json!({ "keys": keys, "hold-time": 20 })))?;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(chords.len())
+}
+
+/// `ssh` invocation into the VM whose QMP socket is `socket`, using the key and port the
+/// `vm` runner left next to it (`ssh_key`, `ssh-port`). Append the remote command yourself.
+pub fn vm_ssh_command(socket: &Path, user: &str) -> Result<std::process::Command, String> {
+    let dir = socket
+        .parent()
+        .ok_or_else(|| "QMP socket has no parent directory".to_string())?;
+    let key = dir.join("ssh_key");
+    if !key.exists() {
+        return Err(format!(
+            "no SSH key at {} (start the VM with `nix run .#vm`)",
+            key.display()
+        ));
+    }
+    let port = fs::read_to_string(dir.join("ssh-port"))
+        .ok()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .unwrap_or(2222);
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.arg("-i")
+        .arg(&key)
+        .args(["-p", &port.to_string()])
+        .args(["-o", "IdentitiesOnly=yes"])
+        .args(["-o", "StrictHostKeyChecking=no"])
+        .args(["-o", "UserKnownHostsFile=/dev/null"])
+        .args(["-o", "LogLevel=ERROR"])
+        .args(["-o", "ConnectTimeout=5"])
+        .arg(format!("{user}@127.0.0.1"));
+    Ok(cmd)
+}
+
+/// Screenshot through the guest compositor (`vexel-ctl screenshot` over SSH). Needed with
+/// virtio-vga-gl, where the scanout is a GL texture and QMP `screendump` has no surface.
+pub fn vm_ssh_screenshot_png(socket: &Path) -> Result<Vec<u8>, String> {
+    let out = vm_ssh_command(socket, "ml")?
+        // The guest login shell may be fish: wrap the script in POSIX sh explicitly
+        .arg("sh -c 'f=$(mktemp --suffix=.png) && vexel-ctl screenshot \"$f\" >/dev/null && cat \"$f\"; rc=$?; rm -f \"$f\"; exit $rc'")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to run ssh: {e}"))?;
+    if !out.status.success() || png_dimensions(&out.stdout).is_none() {
+        return Err(format!(
+            "guest screenshot over SSH failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// Width and height from a PNG's IHDR chunk.
+pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn display_size_file(socket: &Path) -> PathBuf {
+    socket.with_file_name("display-size")
+}
+
+/// Remember the guest display size next to the QMP socket (written after each screenshot).
+pub fn store_display_size(socket: &Path, size: (u32, u32)) {
+    let _ = fs::write(display_size_file(socket), format!("{}x{}\n", size.0, size.1));
+}
+
+/// Parse a `WIDTHxHEIGHT` string.
+pub fn parse_size(raw: &str) -> Option<(u32, u32)> {
+    let (w, h) = raw.trim().split_once(['x', 'X'])?;
+    let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (size.0 > 0 && size.1 > 0).then_some(size)
+}
+
+/// Guest display size last seen by a screenshot, else [`DEFAULT_DISPLAY_SIZE`].
+pub fn load_display_size(socket: &Path) -> (u32, u32) {
+    fs::read_to_string(display_size_file(socket))
+        .ok()
+        .and_then(|s| parse_size(&s))
+        .unwrap_or(DEFAULT_DISPLAY_SIZE)
+}
+
 /// Trigger a QEMU `screendump` to `dest` using `format` (`"png"` or `"ppm"`).
 pub fn qmp_screendump(socket: &Path, dest: &Path, format: &str) -> Result<Value, String> {
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -295,6 +541,13 @@ pub fn read_serial_log_tail(
         } else {
             p.to_path_buf()
         }
+    } else if let Some(live) = resolve_qmp_socket(None)
+        .ok()
+        .map(|sock| sock.with_file_name("serial.log"))
+        .filter(|log| log.exists())
+    {
+        // Prefer the log of the VM that is actually running over stale logs of others
+        live
     } else {
         let mut found = None;
         for sock in default_qmp_socket_candidates() {
@@ -330,6 +583,39 @@ mod tests {
         );
         assert_eq!(parse_key_chord("super-space").unwrap(), vec!["meta_l", "spc"]);
         assert!(parse_key_chord("   ").is_err());
+    }
+
+    #[test]
+    fn scale_abs_maps_edges_and_clamps() {
+        assert_eq!(scale_abs(0, 2560), 0);
+        assert_eq!(scale_abs(2559, 2560), QMP_ABS_MAX);
+        assert_eq!(scale_abs(9999, 2560), QMP_ABS_MAX);
+        assert_eq!(scale_abs(1280, 2561), QMP_ABS_MAX / 2);
+        assert_eq!(scale_abs(5, 1), 0);
+    }
+
+    #[test]
+    fn char_to_qcodes_covers_shift_and_altgr() {
+        assert_eq!(char_to_qcodes('a').unwrap(), vec!["a"]);
+        assert_eq!(char_to_qcodes('Z').unwrap(), vec!["shift", "z"]);
+        assert_eq!(char_to_qcodes('?').unwrap(), vec!["shift", "slash"]);
+        assert_eq!(char_to_qcodes('ü').unwrap(), vec!["alt_r", "y"]);
+        assert_eq!(char_to_qcodes('Ö').unwrap(), vec!["alt_r", "shift", "p"]);
+        assert!(char_to_qcodes('😀').is_none());
+    }
+
+    #[test]
+    fn size_and_png_header_parsing() {
+        assert_eq!(parse_size("2560x1440\n"), Some((2560, 1440)));
+        assert_eq!(parse_size("0x10"), None);
+        assert_eq!(parse_size("junk"), None);
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(png_dimensions(&png), Some((1920, 1080)));
+        assert_eq!(png_dimensions(b"nope"), None);
+        assert!(normalize_button("Right").is_ok());
+        assert!(normalize_button("wheel").is_err());
     }
 
     #[test]

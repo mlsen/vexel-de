@@ -558,10 +558,17 @@ HELP
             QMP_SOCK="''${VEXEL_VM_QMP_SOCKET:-$VM_STATE_DIR/qmp.sock}"
             SERIAL_LOG="$VM_STATE_DIR/serial.log"
             rm -f "$QMP_SOCK"
-            echo "Debug bridge: QMP=$QMP_SOCK  Serial=$SERIAL_LOG"
+            # Per-state-dir SSH key for `vexel-ctl vm ssh`; the guest reads the public half from fw_cfg
+            SSH_KEY="$VM_STATE_DIR/ssh_key"
+            if [ ! -f "$SSH_KEY" ]; then
+              ${pkgs.openssh}/bin/ssh-keygen -q -t ed25519 -N "" -C vexel-vm -f "$SSH_KEY"
+            fi
+            echo 2222 > "$VM_STATE_DIR/ssh-port"
+            echo "Debug bridge: QMP=$QMP_SOCK  Serial=$SERIAL_LOG  SSH=vexel-ctl vm ssh (127.0.0.1:2222)"
             exec ${self.nixosConfigurations.vexel-vm.config.system.build.vm}/bin/run-vexel-vm-vm \
               -qmp "unix:$QMP_SOCK,server=on,wait=off" \
               -serial "file:$SERIAL_LOG" \
+              -fw_cfg "name=opt/vexel/ssh_pubkey,file=$SSH_KEY.pub" \
               "$@"
           '';
         in

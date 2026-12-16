@@ -28,8 +28,11 @@
   - `vexel-ctl vm status`
   - `vexel-ctl vm screenshot /tmp/vm.png`
   - `vexel-ctl vm key ret` / `vexel-ctl vm key ctrl-alt-f2`
+  - `vexel-ctl vm click 1280 720` (`--button right`, `--count 2`), `vexel-ctl vm move X Y`, `vexel-ctl vm drag X1 Y1 X2 Y2`, `vexel-ctl vm scroll -3 --at 1280,720` — pixel coordinates as in `vm screenshot` (each screenshot records the display size for later pointer commands)
+  - `vexel-ctl vm type "Hallo Welt\n"` (US/altgr-intl layout incl. äöüß; `\n` = Enter)
+  - `vexel-ctl vm ssh vexel-ctl debug dump` (key-only SSH as `ml` on 127.0.0.1:2222; key generated per VM state dir and handed in via QEMU fw_cfg)
   - `vexel-ctl vm serial --lines 100`
-- **MCP server (`vexel-mcp`):** On-demand stdio MCP server (0 MiB idle) exposing `vexel_debug_dump`, `vexel_screenshot`, `vexel_window_action`, `vexel_spawn`, `vexel_hot_reload`, `vexel_logs`, and `vexel_vm_*`. Example `~/.gemini/config/mcp_config.json` entry:
+- **MCP server (`vexel-mcp`):** On-demand stdio MCP server (0 MiB idle) exposing `vexel_debug_dump`, `vexel_screenshot`, `vexel_window_action`, `vexel_spawn`, `vexel_hot_reload`, `vexel_logs`, and `vexel_vm_*` (status, screenshot, send_key, click incl. drag/hover, scroll, type, serial). Example `~/.gemini/config/mcp_config.json` entry:
   ```json
   {
     "mcpServers": {

@@ -401,6 +401,54 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "vexel_vm_click",
+            "description": "Click (or with to_x/to_y: drag) at a pixel of a running VEXEL QEMU VM's display. Coordinates match vexel_vm_screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "socket": { "type": "string", "description": "Optional explicit QMP Unix socket path." },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "to_x": { "type": "integer", "description": "Drag end x (with to_y): press at x/y, move, release." },
+                    "to_y": { "type": "integer" },
+                    "button": { "type": "string", "description": "left (default), middle, right, back, forward." },
+                    "count": { "type": "integer", "description": "Number of clicks (2 = double click)." },
+                    "move_only": { "type": "boolean", "description": "Only move the pointer (hover), no click." }
+                },
+                "required": ["x", "y"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "vexel_vm_scroll",
+            "description": "Scroll the mouse wheel in a running VEXEL QEMU VM, optionally after moving to x/y.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "socket": { "type": "string", "description": "Optional explicit QMP Unix socket path." },
+                    "steps": { "type": "integer", "description": "Wheel notches; negative = up/left." },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "horizontal": { "type": "boolean" }
+                },
+                "required": ["steps"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "vexel_vm_type",
+            "description": "Type literal text into a running VEXEL QEMU VM (US / US-altgr-intl layout, incl. äöüß, newline = Enter). Use vexel_vm_send_key for shortcuts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "socket": { "type": "string", "description": "Optional explicit QMP Unix socket path." },
+                    "text": { "type": "string" }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "vexel_vm_serial",
             "description": "Read the trailing lines of a VEXEL QEMU VM's serial.log.",
             "inputSchema": {
@@ -610,10 +658,21 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 .get("include_image")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            match qmp::resolve_qmp_socket(override_sock.as_deref())
-                .and_then(|sock| capture_vm_png(&sock, &dest).map(|res| (sock, res)))
-            {
+            match qmp::resolve_qmp_socket(override_sock.as_deref()).and_then(|sock| {
+                let res = capture_vm_png(&sock, &dest).or_else(|qmp_err| {
+                    let png = qmp::vm_ssh_screenshot_png(&sock).map_err(|ssh_err| {
+                        format!("QMP screendump failed ({qmp_err}); {ssh_err}")
+                    })?;
+                    std::fs::write(&dest, &png)
+                        .map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
+                    Ok::<_, String>((png, "ssh:vexel-ctl".to_string()))
+                })?;
+                Ok((sock, res))
+            }) {
                 Ok((sock, (png_bytes, mode))) => {
+                    if let Some(size) = qmp::png_dimensions(&png_bytes) {
+                        qmp::store_display_size(&sock, size);
+                    }
                     let meta = serde_json::to_string_pretty(&json!({
                         "socket": sock.display().to_string(),
                         "path": dest.display().to_string(),
@@ -661,6 +720,82 @@ fn call_tool(name: &str, args: &Value) -> Value {
                     }))
                     .unwrap_or_default(),
                 ),
+                Err(e) => error_result(e),
+            }
+        }
+        "vexel_vm_click" => {
+            let override_sock = args.get("socket").and_then(Value::as_str).map(PathBuf::from);
+            let coord = |key: &str| args.get(key).and_then(Value::as_u64).map(|v| v as u32);
+            let (Some(x), Some(y)) = (coord("x"), coord("y")) else {
+                return error_result("missing required integer arguments: x, y".to_string());
+            };
+            let target = coord("to_x").zip(coord("to_y"));
+            let move_only = args.get("move_only").and_then(Value::as_bool).unwrap_or(false);
+            let count = args.get("count").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
+            let res = qmp::normalize_button(button).and_then(|button| {
+                let sock = qmp::resolve_qmp_socket(override_sock.as_deref())?;
+                let size = qmp::load_display_size(&sock);
+                qmp::qmp_pointer_move(&sock, x, y, size)?;
+                if move_only {
+                    return Ok("moved");
+                }
+                thread::sleep(Duration::from_millis(50));
+                match target {
+                    Some((tx, ty)) => {
+                        qmp::qmp_pointer_button(&sock, button, true)?;
+                        const STEPS: u32 = 12;
+                        for i in 1..=STEPS {
+                            let lerp = |a: u32, b: u32| {
+                                (f64::from(a) + (f64::from(b) - f64::from(a)) * f64::from(i) / f64::from(STEPS))
+                                    .round() as u32
+                            };
+                            thread::sleep(Duration::from_millis(25));
+                            qmp::qmp_pointer_move(&sock, lerp(x, tx), lerp(y, ty), size)?;
+                        }
+                        thread::sleep(Duration::from_millis(80));
+                        qmp::qmp_pointer_button(&sock, button, false)?;
+                        Ok("dragged")
+                    }
+                    None => qmp::qmp_pointer_click(&sock, button, count).map(|_| "clicked"),
+                }
+            });
+            match res {
+                Ok(action) => text_result(format!("{action} at {x},{y}")),
+                Err(e) => error_result(e),
+            }
+        }
+        "vexel_vm_scroll" => {
+            let override_sock = args.get("socket").and_then(Value::as_str).map(PathBuf::from);
+            let Some(steps) = args.get("steps").and_then(Value::as_i64) else {
+                return error_result("missing required integer argument: steps".to_string());
+            };
+            let horizontal = args.get("horizontal").and_then(Value::as_bool).unwrap_or(false);
+            let at = args
+                .get("x")
+                .and_then(Value::as_u64)
+                .zip(args.get("y").and_then(Value::as_u64));
+            let res = qmp::resolve_qmp_socket(override_sock.as_deref()).and_then(|sock| {
+                if let Some((x, y)) = at {
+                    qmp::qmp_pointer_move(&sock, x as u32, y as u32, qmp::load_display_size(&sock))?;
+                    thread::sleep(Duration::from_millis(50));
+                }
+                qmp::qmp_pointer_scroll(&sock, steps.clamp(-100, 100) as i32, horizontal)
+            });
+            match res {
+                Ok(()) => text_result(format!("scrolled {steps}")),
+                Err(e) => error_result(e),
+            }
+        }
+        "vexel_vm_type" => {
+            let override_sock = args.get("socket").and_then(Value::as_str).map(PathBuf::from);
+            let Some(text) = args.get("text").and_then(Value::as_str) else {
+                return error_result("missing required string argument: text".to_string());
+            };
+            match qmp::resolve_qmp_socket(override_sock.as_deref())
+                .and_then(|sock| qmp::qmp_type_text(&sock, text))
+            {
+                Ok(n) => text_result(format!("typed {n} characters")),
                 Err(e) => error_result(e),
             }
         }
@@ -822,6 +957,8 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "vexel_debug_dump"));
         assert!(tools.iter().any(|t| t["name"] == "vexel_screenshot"));
         assert!(tools.iter().any(|t| t["name"] == "vexel_vm_screenshot"));
+        assert!(tools.iter().any(|t| t["name"] == "vexel_vm_click"));
+        assert!(tools.iter().any(|t| t["name"] == "vexel_vm_type"));
     }
 
     #[test]
