@@ -190,6 +190,76 @@ pub fn spawn_job(id: u64, spec: JobSpec, verb: String, events: Sender<JobEvent>)
     }
 }
 
+/// Progress / cancel access for a job that is not a copy or move (archives, ...).
+pub struct TaskCtx {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    events: Sender<JobEvent>,
+    pub progress: Progress,
+    last_report: Instant,
+}
+
+impl TaskCtx {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Sends the progress at most every [`PROGRESS_EVERY`] (always when `force`).
+    pub fn report(&mut self, force: bool) {
+        if force || self.last_report.elapsed() >= PROGRESS_EVERY {
+            self.last_report = Instant::now();
+            let _ = self.events.send(JobEvent::Progress {
+                job_id: self.id,
+                progress: self.progress.clone(),
+            });
+        }
+    }
+}
+
+/// Runs `task` as a job: it shows in the status bar with progress and can be
+/// cancelled like copies; `task` returns the result the UI gets when it ends.
+pub fn spawn_task<F>(id: u64, verb: String, events: Sender<JobEvent>, task: F) -> JobHandle
+where
+    F: FnOnce(&mut TaskCtx) -> JobResult + Send + 'static,
+{
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Tasks ask no questions; the channel only keeps `JobHandle` uniform.
+    let (answer_tx, _answer_rx) = mpsc::channel();
+    let mut ctx = TaskCtx {
+        id,
+        cancel: cancel.clone(),
+        events,
+        progress: Progress::default(),
+        last_report: Instant::now() - PROGRESS_EVERY,
+    };
+    let _ = std::thread::Builder::new()
+        .name("vexel-task".into())
+        .spawn(move || {
+            let mut result = task(&mut ctx);
+            result.job_id = id;
+            let _ = ctx.events.send(JobEvent::Done(result));
+        });
+    JobHandle {
+        id,
+        verb,
+        started: Instant::now(),
+        progress: Progress::default(),
+        cancel,
+        answer_tx,
+    }
+}
+
+#[cfg(test)]
+pub fn test_task_ctx(events: Sender<JobEvent>) -> TaskCtx {
+    TaskCtx {
+        id: 0,
+        cancel: Arc::new(AtomicBool::new(false)),
+        events,
+        progress: Progress::default(),
+        last_report: Instant::now(),
+    }
+}
+
 struct Worker {
     id: u64,
     cancel: Arc<AtomicBool>,

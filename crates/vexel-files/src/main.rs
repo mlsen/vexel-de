@@ -1,5 +1,6 @@
 #[allow(dead_code)] // Removed once every dialog kind uses the shared rows.
 mod app_dialogs;
+mod archive;
 mod bookmarks;
 #[allow(dead_code)]
 mod dialogs;
@@ -75,10 +76,10 @@ use wayland_client::{
 };
 
 use crate::fs_ops::{
-    compress_to_tar_gz, discover_sidebar_places, extract_archive, filter_and_sort_entries,
-    format_size, free_space_bytes, home_dir, is_archive_path, move_entry, move_to_trash,
-    open_in_editor, open_terminal_in, open_with_default_app, permanent_delete, restore_from_trash,
-    scan_directory, search_recursive, FileEntry, PlaceKind, SidebarPlace, SortColumn,
+    discover_sidebar_places, extract_archive, filter_and_sort_entries, format_size,
+    free_space_bytes, home_dir, is_archive_path, move_entry, move_to_trash, open_in_editor,
+    open_terminal_in, open_with_default_app, permanent_delete, restore_from_trash, scan_directory,
+    search_recursive, FileEntry, PlaceKind, SidebarPlace, SortColumn,
 };
 use crate::network::{
     discover_network_mounts, find_network_mount_for_path, load_bookmarks, parse_network_uri,
@@ -487,10 +488,6 @@ impl TabData {
 
 enum ArchiveEvent {
     Extracted {
-        dest_dir: PathBuf,
-        result: Result<PathBuf, String>,
-    },
-    Compressed {
         dest_dir: PathBuf,
         result: Result<PathBuf, String>,
     },
@@ -2542,7 +2539,7 @@ impl FilesApp {
                 }
             }
             ContextAction::ExtractArchive => self.extract_selected_archive(),
-            ContextAction::CompressTarGz => self.compress_selected_tar_gz(),
+            ContextAction::CompressTarGz => self.compress_selected(),
             ContextAction::RecursiveSearch => {
                 self.search_content = false;
                 self.start_input_mode(InputMode::RecursiveSearch, "");
@@ -3085,31 +3082,65 @@ impl FilesApp {
             });
     }
 
-    fn compress_selected_tar_gz(&mut self) {
-        let Some(entry) = self
+    fn compress_selected(&mut self) {
+        let sources: Vec<PathBuf> = self
             .tab()
             .active()
-            .entries
-            .get(self.tab().active().selected)
-            .cloned()
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        if !sources.is_empty() {
+            self.compress_dialog(sources);
+        }
+    }
+
+    pub(crate) fn start_compress(
+        &mut self,
+        sources: Vec<PathBuf>,
+        name: String,
+        format: archive::Format,
+    ) {
+        let Some(dest_dir) = sources
+            .first()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
         else {
             return;
         };
-        let dest_dir = self.tab().active().dir.clone();
-        let src_path = entry.path.clone();
-        let name = entry.name.clone();
-        self.archive_in_flight += 1;
-        self.status_msg = vexel_i18n::tf("files.status.archiving", &[("name", &name)]);
-        self.status_msg_until = None;
+        let out = fs_ops::unique_dest_path(&dest_dir, &format!("{name}.{}", format.ext()));
+        self.next_job_id += 1;
+        if self.jobs.is_empty() {
+            self.busy_since = Instant::now();
+        }
+        let job = fileops::spawn_task(
+            self.next_job_id,
+            vexel_i18n::t("files.compress.verb"),
+            self.job_tx.clone(),
+            move |ctx| {
+                let (bytes, items) = sources.iter().fold((0, 0), |(b, i), s| {
+                    let (b2, i2) = fileops::measure(s, 0);
+                    (b + b2, i + i2)
+                });
+                ctx.progress.total_bytes = bytes;
+                ctx.progress.total_items = items;
+                ctx.report(true);
+                let mut res = fileops::JobResult::default();
+                match archive::create(&sources, &out, format, ctx) {
+                    Ok(()) => {
+                        res.count = 1;
+                        res.first_name = out.file_name().map(|n| n.to_string_lossy().into_owned());
+                    }
+                    Err(_) if ctx.cancelled() => res.cancelled = true,
+                    Err(e) => res.errors.push(e),
+                }
+                res.dirs.push(dest_dir);
+                res
+            },
+        );
+        self.jobs.push(job);
+        self.status_msg.clear();
         self.dirty = true;
-
-        let tx = self.archive_tx.clone();
-        let _ = std::thread::Builder::new()
-            .name("vexel-compress".into())
-            .spawn(move || {
-                let result = compress_to_tar_gz(&src_path, &dest_dir);
-                let _ = tx.send(ArchiveEvent::Compressed { dest_dir, result });
-            });
     }
 
     /// Re-reads every pane of every tab (after changes in several folders).
@@ -3155,24 +3186,6 @@ impl FilesApp {
                         }
                         self.set_status(vexel_i18n::tf(
                             "files.status.extracted_to",
-                            &[("name", &out_name)],
-                        ));
-                    }
-                    Err(e) => self.set_status(e),
-                },
-                ArchiveEvent::Compressed { dest_dir, result } => match result {
-                    Ok(out_file) => {
-                        self.reload_panes_in_dir(&dest_dir);
-                        let out_name = out_file
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if self.tab().active().dir == dest_dir && !out_name.is_empty() {
-                            self.select_entry_by_name(&out_name);
-                        }
-                        self.set_status(vexel_i18n::tf(
-                            "files.status.archive_created",
                             &[("name", &out_name)],
                         ));
                     }

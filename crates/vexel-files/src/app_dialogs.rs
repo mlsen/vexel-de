@@ -42,6 +42,10 @@ pub const LIST_MAIN: u32 = 1;
 pub const TOGGLE_MATCH_CASE: u32 = 5;
 pub const CHIPS_MODE: u32 = 20;
 pub const CHIPS_CASE: u32 = 21;
+pub const CHIPS_FORMAT: u32 = 22;
+
+/// Format picked last time in the compress dialog (index into `Format::ALL`).
+static LAST_FORMAT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Selection + scroll position of a dialog list.
 #[derive(Debug, Clone, Copy)]
@@ -699,7 +703,57 @@ fn batch_rename_view(d: &BatchRenameDlg) -> DialogView<'static> {
     }
 }
 
+pub struct CompressDlg {
+    /// Mirrors input 0 (the view has no access to the inputs).
+    pub name: String,
+    pub sources: Vec<PathBuf>,
+    pub formats: Vec<crate::archive::Format>,
+    pub active: usize,
+}
+
+fn compress_view(d: &CompressDlg) -> DialogView<'static> {
+    let what = if d.sources.len() == 1 {
+        file_name(&d.sources[0])
+    } else {
+        vexel_i18n::tf(
+            "files.open_with.n_files",
+            &[("count", &d.sources.len().to_string())],
+        )
+    };
+    let fmt = d.formats[d.active];
+    let name = d.name.trim();
+    let valid = !name.is_empty() && !name.contains('/');
+    DialogView {
+        title: vexel_i18n::t("files.compress.title"),
+        rows: vec![
+            DlgRow::Text(what, Tone::Normal),
+            DlgRow::Input {
+                label: vexel_i18n::t("files.compress.name"),
+                slot: 0,
+                placeholder: String::new(),
+            },
+            DlgRow::Chips {
+                id: CHIPS_FORMAT,
+                options: d.formats.iter().map(|f| f.ext().to_string()).collect(),
+                active: d.active,
+            },
+            if valid {
+                DlgRow::Text(format!("→ {name}.{}", fmt.ext()), Tone::Mono)
+            } else {
+                DlgRow::Text(vexel_i18n::t("files.batch.p_invalid"), Tone::Error)
+            },
+        ],
+        buttons: vec![
+            DlgButton::new(BTN_CANCEL, vexel_i18n::t("common.cancel"), BtnKind::Normal),
+            DlgButton::new(BTN_OK, vexel_i18n::t("files.compress.ok"), BtnKind::Primary)
+                .enabled(valid),
+        ],
+        width: 520.0,
+    }
+}
+
 pub enum DialogKind {
+    Compress(Box<CompressDlg>),
     BatchRename(Box<BatchRenameDlg>),
     Preview(Box<PreviewDlg>),
     Props(Box<PropsDlg>),
@@ -804,6 +858,7 @@ fn parent_display(p: &std::path::Path) -> String {
 impl DialogKind {
     pub fn view(&self) -> DialogView<'_> {
         match self {
+            DialogKind::Compress(d) => compress_view(d),
             DialogKind::BatchRename(d) => batch_rename_view(d),
             DialogKind::Preview(d) => preview_view(d),
             DialogKind::Props(d) => props_view(d),
@@ -1052,6 +1107,7 @@ impl FilesApp {
         };
         self.dirty = true;
         let next = match &state.kind {
+            DialogKind::Compress(_) => self.compress_event(state, ev),
             DialogKind::BatchRename(_) => self.batch_rename_event(state, ev),
             DialogKind::Preview(_) => self.preview_event(state, ev),
             DialogKind::Props(_) => self.props_event(state, ev),
@@ -1267,6 +1323,71 @@ impl FilesApp {
             state.set_inputs(&refs);
         }
         Some(state)
+    }
+
+    fn compress_event(&mut self, mut state: DialogState, ev: DlgEvent) -> Option<DialogState> {
+        let name = state.input_text(0).trim().to_string();
+        let DialogKind::Compress(d) = &mut state.kind else {
+            return Some(state);
+        };
+        match ev {
+            DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => None,
+            DlgEvent::InputChanged => {
+                d.name = name;
+                Some(state)
+            }
+            DlgEvent::Item {
+                list: CHIPS_FORMAT,
+                idx,
+                ..
+            } => {
+                d.active = idx.min(d.formats.len() - 1);
+                Some(state)
+            }
+            DlgEvent::Submit | DlgEvent::Button(BTN_OK) => {
+                if name.is_empty() || name.contains('/') {
+                    return Some(state);
+                }
+                let fmt = d.formats[d.active];
+                if let Some(i) = crate::archive::Format::ALL.iter().position(|f| *f == fmt) {
+                    LAST_FORMAT.store(i, std::sync::atomic::Ordering::Relaxed);
+                }
+                let sources = std::mem::take(&mut d.sources);
+                self.start_compress(sources, name, fmt);
+                None
+            }
+            _ => Some(state),
+        }
+    }
+
+    pub(crate) fn compress_dialog(&mut self, sources: Vec<PathBuf>) {
+        use crate::archive::Format;
+        let formats: Vec<Format> = Format::ALL.into_iter().filter(|f| f.available()).collect();
+        let last = Format::ALL[LAST_FORMAT.load(std::sync::atomic::Ordering::Relaxed)];
+        let active = formats.iter().position(|f| *f == last).unwrap_or(0);
+        let name = if sources.len() == 1 {
+            let n = file_name(&sources[0]);
+            if sources[0].is_dir() {
+                n
+            } else {
+                crate::rename::split_ext(&n).0.to_string()
+            }
+        } else {
+            sources[0]
+                .parent()
+                .map(file_name)
+                .filter(|n| !n.is_empty() && n != "/")
+                .unwrap_or_else(|| vexel_i18n::t("files.compress.default_name"))
+        };
+        self.open_dialog(
+            DialogState::new(DialogKind::Compress(Box::new(CompressDlg {
+                name: name.clone(),
+                sources,
+                formats,
+                active,
+            })))
+            .with_inputs(&[&name]),
+        );
     }
 
     pub(crate) fn batch_rename_dialog(&mut self, entries: Vec<crate::fs_ops::FileEntry>) {

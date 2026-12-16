@@ -885,6 +885,20 @@ pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, Strin
         }
     }
 
+    // No tool for zip at all: use the built-in extractor.
+    if !succeeded
+        && first_failure.is_none()
+        && archive
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".zip")
+    {
+        match crate::archive::extract_zip(archive, &staging_dir) {
+            Ok(()) => succeeded = true,
+            Err(e) => first_failure = Some(e),
+        }
+    }
+
     if !succeeded {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(first_failure
@@ -943,7 +957,9 @@ pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, Strin
     }
 }
 
-/// Compresses a file or directory `src` into `<name>.tar.gz` inside `dest_dir`.
+/// Compresses a file or directory `src` into `<name>.tar.gz` inside `dest_dir`
+/// (the app uses [`crate::archive`]; this stays for the extract round-trip test).
+#[cfg(test)]
 pub fn compress_to_tar_gz(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     let name = src
         .file_name()
