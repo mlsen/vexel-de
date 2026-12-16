@@ -1,0 +1,360 @@
+//! D-Bus side: `org.freedesktop.impl.portal.FileChooser` on `/org/freedesktop/portal/desktop`
+//! plus one `org.freedesktop.impl.portal.Request` per running call at its handle path.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::unix::process::CommandExt as _;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_lite::{future, AsyncReadExt};
+use tracing::{info, warn};
+use zbus::interface;
+use zbus::object_server::ObjectServer;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+use crate::chooser::{
+    decode_file_names, decode_path_bytes, merge_choices, parse_output, resolve_current_filter,
+    save_files_uris, uri_to_path, Choice, ChooserArgs, ChooserOutput, Filter, Mode,
+};
+
+/// Portal response codes.
+const RESPONSE_SUCCESS: u32 = 0;
+const RESPONSE_CANCELLED: u32 = 1;
+const RESPONSE_OTHER: u32 = 2;
+
+type Options = HashMap<String, OwnedValue>;
+type Results = HashMap<String, OwnedValue>;
+
+/// In-flight counter + time of the last finished request, for the idle exit in `main`.
+#[derive(Debug)]
+pub struct Activity {
+    in_flight: AtomicUsize,
+    last: Mutex<Instant>,
+}
+
+impl Activity {
+    pub fn new() -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            last: Mutex::new(Instant::now()),
+        }
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Time since the last request ended; zero while one is running.
+    pub fn idle_for(&self) -> Duration {
+        if self.in_flight() > 0 {
+            return Duration::ZERO;
+        }
+        self.last
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn begin(self: &Arc<Self>) -> ActivityGuard {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        ActivityGuard(self.clone())
+    }
+}
+
+struct ActivityGuard(Arc<Activity>);
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        if let Ok(mut last) = self.0.last.lock() {
+            *last = Instant::now();
+        }
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The picker binary: `$VEXEL_FILES_BIN`, else `vexel-files` next to us, else from `PATH`.
+fn files_bin() -> PathBuf {
+    if let Some(bin) = std::env::var_os("VEXEL_FILES_BIN").filter(|b| !b.is_empty()) {
+        return PathBuf::from(bin);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("vexel-files")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("vexel-files"))
+}
+
+/// `org.freedesktop.impl.portal.Request`: `Close` ends the picker of its call.
+struct Request {
+    close: async_channel::Sender<()>,
+}
+
+#[interface(name = "org.freedesktop.impl.portal.Request")]
+impl Request {
+    fn close(&self) {
+        let _ = self.close.try_send(());
+    }
+}
+
+enum PickerResult {
+    Done(ChooserOutput),
+    Cancelled,
+    Failed,
+}
+
+pub struct FileChooser {
+    pub activity: Arc<Activity>,
+}
+
+impl FileChooser {
+    /// Runs the picker while `Request` is exported at `handle`.
+    async fn pick(
+        &self,
+        server: &ObjectServer,
+        handle: &OwnedObjectPath,
+        argv: Vec<OsString>,
+    ) -> PickerResult {
+        let _guard = self.activity.begin();
+        let (close_tx, close_rx) = async_channel::bounded(1);
+        if let Err(e) = server.at(handle, Request { close: close_tx }).await {
+            warn!(handle = %handle.as_str(), error = %e, "cannot export Request object");
+        }
+        let pid = AtomicU32::new(0);
+        let result = future::or(run_picker(argv, &pid), async {
+            let _ = close_rx.recv().await;
+            info!(handle = %handle.as_str(), "request closed by caller");
+            // The picker runs in its own process group: take its helpers down with it.
+            // Dropping the losing future then reaps the picker itself (kill_on_drop).
+            let pid = pid.load(Ordering::SeqCst);
+            if pid != 0 {
+                // SAFETY: plain kill(2) on the picker's process group.
+                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            }
+            PickerResult::Failed
+        })
+        .await;
+        let _ = server.remove::<Request, _>(handle).await;
+        result
+    }
+}
+
+async fn run_picker(argv: Vec<OsString>, pid: &AtomicU32) -> PickerResult {
+    let bin = files_bin();
+    let mut command = std::process::Command::new(&bin);
+    command.args(&argv).process_group(0);
+    let mut child = match async_process::Command::from(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            warn!(bin = %bin.display(), error = %e, "cannot start picker");
+            return PickerResult::Failed;
+        }
+    };
+    pid.store(child.id(), Ordering::SeqCst);
+    let mut stdout = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        if let Err(e) = pipe.read_to_end(&mut stdout).await {
+            warn!(error = %e, "reading picker output failed");
+        }
+    }
+    let status = match child.status().await {
+        Ok(status) => status,
+        Err(e) => {
+            warn!(error = %e, "waiting for picker failed");
+            return PickerResult::Failed;
+        }
+    };
+    match status.code() {
+        Some(0) => {
+            let out = parse_output(&String::from_utf8_lossy(&stdout));
+            if out.uris.is_empty() {
+                warn!("picker exited 0 without any file:// line");
+                PickerResult::Failed
+            } else {
+                PickerResult::Done(out)
+            }
+        }
+        Some(1) => PickerResult::Cancelled,
+        _ => {
+            warn!(%status, "picker failed");
+            PickerResult::Failed
+        }
+    }
+}
+
+fn opt_owned<T>(options: &Options, key: &str) -> Option<T>
+where
+    T: TryFrom<OwnedValue>,
+{
+    options
+        .get(key)
+        .and_then(|v| v.try_clone().ok())
+        .and_then(|v| T::try_from(v).ok())
+}
+
+fn opt_bool(options: &Options, key: &str) -> bool {
+    options
+        .get(key)
+        .and_then(|v| v.downcast_ref::<bool>().ok())
+        .unwrap_or(false)
+}
+
+fn opt_string(options: &Options, key: &str) -> Option<String> {
+    opt_owned(options, key)
+}
+
+fn opt_path(options: &Options, key: &str) -> Option<PathBuf> {
+    opt_owned::<Vec<u8>>(options, key).and_then(|b| decode_path_bytes(&b))
+}
+
+fn opt_choices(options: &Options) -> Vec<Choice> {
+    opt_owned(options, "choices").unwrap_or_default()
+}
+
+/// Shared by OpenFile and SaveFile.
+fn chooser_args(
+    mode: Mode,
+    parent_window: String,
+    title: String,
+    options: &Options,
+) -> ChooserArgs {
+    let mut filters: Vec<Filter> = opt_owned(options, "filters").unwrap_or_default();
+    let current_filter =
+        resolve_current_filter(&mut filters, opt_owned::<Filter>(options, "current_filter"));
+    let save = mode == Mode::Save;
+    ChooserArgs {
+        mode,
+        multiple: !save && opt_bool(options, "multiple"),
+        directory: !save && opt_bool(options, "directory"),
+        title,
+        accept_label: opt_string(options, "accept_label"),
+        current_name: opt_string(options, "current_name").filter(|_| save),
+        current_folder: opt_path(options, "current_folder"),
+        current_file: opt_path(options, "current_file").filter(|_| save),
+        filters,
+        current_filter,
+        choices: opt_choices(options),
+        parent_window,
+    }
+}
+
+fn value<'a>(v: impl Into<Value<'a>>) -> OwnedValue {
+    // Only plain strings/arrays/structs go in here, which never hold file descriptors.
+    OwnedValue::try_from(v.into()).expect("value without fds")
+}
+
+fn insert_choices(results: &mut Results, requested: &[Choice], out: &ChooserOutput) {
+    if !requested.is_empty() {
+        results.insert(
+            "choices".into(),
+            value(merge_choices(requested, &out.choices)),
+        );
+    }
+}
+
+/// Results of OpenFile/SaveFile.
+fn file_results(args: &ChooserArgs, mut out: ChooserOutput, writable: bool) -> Results {
+    let mut results = Results::new();
+    if args.mode == Mode::Save {
+        out.uris.truncate(1);
+    }
+    insert_choices(&mut results, &args.choices, &out);
+    if let Some(filter) = out.filter.and_then(|i| args.filters.get(i)) {
+        results.insert("current_filter".into(), value(filter.clone()));
+    }
+    if writable {
+        results.insert("writable".into(), value(true));
+    }
+    results.insert("uris".into(), value(out.uris));
+    results
+}
+
+fn respond(
+    result: PickerResult,
+    make: impl FnOnce(ChooserOutput) -> Option<Results>,
+) -> (u32, Results) {
+    match result {
+        PickerResult::Done(out) => match make(out) {
+            Some(results) => (RESPONSE_SUCCESS, results),
+            None => (RESPONSE_OTHER, Results::new()),
+        },
+        PickerResult::Cancelled => (RESPONSE_CANCELLED, Results::new()),
+        PickerResult::Failed => (RESPONSE_OTHER, Results::new()),
+    }
+}
+
+#[interface(name = "org.freedesktop.impl.portal.FileChooser")]
+impl FileChooser {
+    async fn open_file(
+        &self,
+        #[zbus(object_server)] server: &ObjectServer,
+        handle: OwnedObjectPath,
+        app_id: String,
+        parent_window: String,
+        title: String,
+        options: Options,
+    ) -> (u32, Results) {
+        info!(app_id, "OpenFile");
+        let args = chooser_args(Mode::Open, parent_window, title, &options);
+        let result = self.pick(server, &handle, args.to_argv()).await;
+        respond(result, |out| Some(file_results(&args, out, true)))
+    }
+
+    async fn save_file(
+        &self,
+        #[zbus(object_server)] server: &ObjectServer,
+        handle: OwnedObjectPath,
+        app_id: String,
+        parent_window: String,
+        title: String,
+        options: Options,
+    ) -> (u32, Results) {
+        info!(app_id, "SaveFile");
+        let args = chooser_args(Mode::Save, parent_window, title, &options);
+        let result = self.pick(server, &handle, args.to_argv()).await;
+        respond(result, |out| Some(file_results(&args, out, false)))
+    }
+
+    /// The user picks a folder; the result is `folder/<name>` for every proposed name.
+    async fn save_files(
+        &self,
+        #[zbus(object_server)] server: &ObjectServer,
+        handle: OwnedObjectPath,
+        app_id: String,
+        parent_window: String,
+        title: String,
+        options: Options,
+    ) -> (u32, Results) {
+        info!(app_id, "SaveFiles");
+        let names =
+            decode_file_names(&opt_owned::<Vec<Vec<u8>>>(&options, "files").unwrap_or_default());
+        let args = ChooserArgs {
+            mode: Mode::Open,
+            directory: true,
+            title,
+            accept_label: opt_string(&options, "accept_label"),
+            current_folder: opt_path(&options, "current_folder"),
+            choices: opt_choices(&options),
+            parent_window,
+            ..Default::default()
+        };
+        let result = self.pick(server, &handle, args.to_argv()).await;
+        respond(result, |out| {
+            let folder = uri_to_path(out.uris.first()?)?;
+            let mut results = Results::new();
+            insert_choices(&mut results, &args.choices, &out);
+            let uris = save_files_uris(&folder, &names, |p| p.symlink_metadata().is_ok());
+            results.insert("uris".into(), value(uris));
+            Some(results)
+        })
+    }
+}

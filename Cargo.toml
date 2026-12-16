@@ -20,6 +20,7 @@ members = [
   "crates/vexel-edit",
   "crates/vexel-store",
   "crates/vexel-disk",
+  "crates/vexel-portal",
 ]
 
 [workspace.package]
