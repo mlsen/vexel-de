@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::fs;
 
-use sha_crypt::{PasswordHasher, ShaCrypt};
+use sha_crypt::{CustomizedPasswordHasher, Params, ShaCrypt};
 use zbus::blocking::{Connection, Proxy};
 use zbus::proxy::MethodFlags;
 use zbus::zvariant::OwnedObjectPath;
@@ -165,8 +165,20 @@ pub fn validate_new_password(pw: &str, confirm: &str) -> Result<(), String> {
 }
 
 fn crypt_password(pw: &str) -> Result<String, String> {
+    use std::io::Read;
+    // 12 random bytes encode to the 16 salt characters SHA-512-crypt allows. A longer salt
+    // gets cut to 16 by libxcrypt, so the hash would never match, and shadow's
+    // `chpasswd -e` (which AccountsService runs) rejects it outright.
+    let mut salt = [0u8; 12];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut salt))
+        .map_err(|e| format!("reading /dev/urandom: {e}"))?;
+    crypt_password_with_salt(pw, &salt)
+}
+
+fn crypt_password_with_salt(pw: &str, salt: &[u8; 12]) -> Result<String, String> {
     ShaCrypt::SHA512
-        .hash_password(pw.as_bytes())
+        .hash_password_customized(pw.as_bytes(), salt, None, None, Params::RECOMMENDED)
         .map(|h| h.as_str().to_string())
         .map_err(|e| format!("password hashing failed: {e}"))
 }
@@ -225,7 +237,14 @@ pub fn run_op(op: &UserOp) -> Result<(), String> {
                 &(name.as_str(), real_name.as_str(), i32::from(*admin)),
             )?;
             let new_user = Proxy::new(&conn, ACCOUNTS_DEST, path, USER_IFACE).map_err(dbus_err)?;
-            call_auth::<()>(&new_user, "SetPassword", &(crypted.as_str(), ""))
+            let set = call_auth::<()>(&new_user, "SetPassword", &(crypted.as_str(), ""));
+            if set.is_err() {
+                // Don't leave a locked account behind that blocks a retry with the same name.
+                if let Ok(uid) = new_user.get_property::<u64>("Uid") {
+                    let _ = call_auth::<()>(&accounts, "DeleteUser", &(uid as i64, true));
+                }
+            }
+            set
         }
         UserOp::SetPassword { name, password } => {
             let crypted = crypt_password(password)?;
@@ -281,6 +300,9 @@ fn dbus_err(e: zbus::Error) -> String {
 mod tests {
     use super::*;
 
+    const REFERENCE_HASH_FOR_ZERO_SALT: &str =
+        "................$phHK6B9OqzKdnsTQVkKZFnECNBVYW17kcXafhyksWPlhvHoSh2XD.AK4kltuHo3FMv.7tuzOoHe6fSXZjA.V7/";
+
     const PASSWD: &str = "\
 root:x:0:0:System administrator:/root:/run/current-system/sw/bin/bash
 ml:x:1000:100:Marius Lueck,,,:/home/ml:/run/current-system/sw/bin/fish
@@ -335,7 +357,21 @@ users:x:100:
     #[test]
     fn hashes_sha512_crypt() {
         let h = crypt_password("geheim").unwrap();
-        assert!(h.starts_with("$6$"), "{h}");
+        let fields: Vec<&str> = h.split('$').collect();
+        // ["", "6", "rounds=5000", salt, hash]
+        assert_eq!(fields[1], "6", "{h}");
+        assert_eq!(fields[3].len(), 16, "salt must be 16 chars: {h}");
         assert_ne!(h, crypt_password("geheim").unwrap(), "fresh salt each time");
+    }
+
+    /// Same digest as glibc/libxcrypt: `openssl passwd -6 -salt '................' geheim`
+    /// (12 zero bytes encode to 16 dots in the crypt alphabet).
+    #[test]
+    fn matches_reference_crypt() {
+        let h = crypt_password_with_salt("geheim", &[0u8; 12]).unwrap();
+        assert_eq!(
+            h,
+            format!("$6$rounds=5000${}", REFERENCE_HASH_FOR_ZERO_SALT)
+        );
     }
 }
