@@ -805,6 +805,8 @@ pub struct FilesAppConfig {
     pub sort_asc: bool,
     /// Ask confirmation before permanent deletion (`Shift+Delete`).
     pub confirm_delete: bool,
+    /// Show the preview panel on the right (`F9`).
+    pub preview_panel: bool,
 }
 
 impl Default for FilesAppConfig {
@@ -815,6 +817,7 @@ impl Default for FilesAppConfig {
             sort_col: "name".to_string(),
             sort_asc: true,
             confirm_delete: true,
+            preview_panel: false,
         }
     }
 }
@@ -856,6 +859,9 @@ impl FilesAppConfig {
         if let Some(b) = read_bool(&doc, "confirm-delete") {
             cfg.confirm_delete = b;
         }
+        if let Some(b) = read_bool(&doc, "preview-panel") {
+            cfg.preview_panel = b;
+        }
         Ok(cfg)
     }
 
@@ -866,12 +872,14 @@ show-hidden {}\n\
 view-mode \"{}\"\n\
 sort-col \"{}\"\n\
 sort-asc {}\n\
-confirm-delete {}\n",
+confirm-delete {}\n\
+preview-panel {}\n",
             self.show_hidden,
             kdl_escape(&self.view_mode),
             kdl_escape(&self.sort_col),
             self.sort_asc,
             self.confirm_delete,
+            self.preview_panel,
         )
     }
 
@@ -1199,6 +1207,7 @@ scrollback-lines 8000
             sort_col: "modified".into(),
             sort_asc: false,
             confirm_delete: false,
+            preview_panel: true,
         };
         assert_eq!(
             FilesAppConfig::from_kdl_str(&files.to_kdl_string()).unwrap(),

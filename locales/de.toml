@@ -989,6 +989,16 @@ copy_hash = "Prüfsumme kopieren"
 copied = "In die Zwischenablage kopiert"
 n_items = "{count} Elemente"
 
+[files.preview]
+btn = "Vorschau"
+loading = "Vorschau wird geladen …"
+more = "… (gekürzt)"
+dir = "{files} Dateien, {dirs} Ordner"
+none = "Keine Vorschau für diesen Dateityp"
+hint = "Pfeiltasten: nächste Datei · Leertaste/Esc: schließen · Enter: öffnen"
+contents = "Inhalt"
+dims = "Abmessungen"
+
 [clip]
 title = "Zwischenablage"
 clear = "Leeren"

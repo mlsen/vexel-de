@@ -10,6 +10,7 @@ mod fileops;
 mod fs_ops;
 mod mime;
 mod network;
+mod preview;
 mod props;
 mod thumbs;
 mod trash;
@@ -538,6 +539,8 @@ struct FilesApp {
     drive_rx: Receiver<drives::DriveEvent>,
     /// Block object whose mount was started by a click (open it when mounted).
     open_after_mount: Option<String>,
+    /// Preview panel cache: entry path, its preview and type description.
+    panel_preview: Option<PanelCache>,
     search_gen: u64,
     search_in_flight: bool,
     busy_since: Instant,
@@ -665,6 +668,94 @@ impl FilesApp {
             || !self.jobs.is_empty()
             || self.search_in_flight
             || self.dialog_busy()
+            || self
+                .panel_preview
+                .as_ref()
+                .is_some_and(|c| c.preview.content().is_none())
+    }
+
+    fn toggle_preview_panel(&mut self) {
+        self.app_cfg.preview_panel = !self.app_cfg.preview_panel;
+        if !self.app_cfg.preview_panel {
+            self.panel_preview = None;
+        }
+        self.save_app_cfg();
+        self.dirty = true;
+    }
+
+    /// Fills the renderer's preview panel for the selected entry (loads on change).
+    fn update_preview_panel(&mut self) {
+        if !self.app_cfg.preview_panel {
+            self.renderer.preview_panel = None;
+            return;
+        }
+        let pane = self.tab().active();
+        let Some(entry) = pane.entries.get(pane.selected).cloned() else {
+            self.renderer.preview_panel = Some(ui::PreviewPanelData {
+                preview: None,
+                name: pane.tab_title(),
+                badge: "DIR".into(),
+                is_dir: true,
+                fields: Vec::new(),
+            });
+            return;
+        };
+        if self.panel_preview.as_ref().map(|c| &c.preview.path) != Some(&entry.path) {
+            let desc = if entry.is_dir {
+                vexel_i18n::t("files.kind.dir")
+            } else {
+                let db = mime::MimeDb::global();
+                let m = db.type_for_path(&entry.path);
+                db.describe(&m).unwrap_or(m)
+            };
+            let dims = (!entry.is_dir && thumbs::is_thumbnailable_name(&entry.name))
+                .then(|| image_dims(&entry.path))
+                .flatten();
+            self.panel_preview = Some(PanelCache {
+                preview: preview::Preview::load(entry.path.clone(), 600),
+                desc,
+                dims,
+            });
+        }
+        let Some(PanelCache {
+            preview: prev,
+            desc,
+            dims,
+        }) = self.panel_preview.as_ref()
+        else {
+            return;
+        };
+        let mut fields = vec![(vexel_i18n::t("files.props.kind"), desc.clone())];
+        match prev.content() {
+            Some(preview::Content::Dir { files, dirs }) => fields.push((
+                vexel_i18n::t("files.preview.contents"),
+                vexel_i18n::tf(
+                    "files.preview.dir",
+                    &[("files", &files.to_string()), ("dirs", &dirs.to_string())],
+                ),
+            )),
+            _ if !entry.is_dir => {
+                fields.push((vexel_i18n::t("files.props.size"), format_size(entry.size)));
+                if let Some((w, h)) = dims {
+                    fields.push((vexel_i18n::t("files.preview.dims"), format!("{w} × {h}")));
+                }
+            }
+            _ => {}
+        }
+        fields.push((
+            vexel_i18n::t("files.props.modified"),
+            entry.modified_str.clone(),
+        ));
+        if let Some(note) = &entry.note {
+            fields.push((String::new(), note.clone()));
+        }
+        self.renderer.preview_panel = Some(ui::PreviewPanelData {
+            preview: Some(prev.clone()),
+            name: entry.name.clone(),
+            badge: entry.ext_badge.clone(),
+            is_dir: entry.is_dir,
+            fields,
+        });
     }
 
     /// Copies text to the clipboard and says so in the status bar.
@@ -3019,6 +3110,7 @@ impl FilesApp {
             None
         };
 
+        self.update_preview_panel();
         let job_status = self.job_status();
         let banners = [self.pane_banner(0), self.pane_banner(1)];
         let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
@@ -3800,6 +3892,8 @@ impl KeyboardHandler for FilesApp {
                     self.start_input_mode(InputMode::Rename, name);
                 }
             }
+            Keysym::F9 => self.toggle_preview_panel(),
+            Keysym::space if !ctrl => self.quick_look(),
             Keysym::F3 => {
                 let cur_dir = self.tab().active().dir.clone();
                 let cur_mode = self.tab().active().view_mode;
@@ -4327,6 +4421,7 @@ impl PointerHandler for FilesApp {
                         }
                         Some(UiHit::CancelJobs) => self.cancel_jobs(),
                         Some(UiHit::Banner(p_idx, id)) => self.banner_action(p_idx, id),
+                        Some(UiHit::TogglePreview) => self.toggle_preview_panel(),
                         Some(UiHit::MountDrive(idx)) => self.mount_drive(idx),
                         Some(UiHit::EjectDrive(idx)) => self.eject_drive(idx),
                         Some(UiHit::SortBy(p_idx, col)) => {
@@ -4549,6 +4644,24 @@ impl ProvidesRegistryState for FilesApp {
     registry_handlers![OutputState, SeatState];
 }
 
+/// Preview panel cache for the selected entry.
+struct PanelCache {
+    preview: preview::Preview,
+    /// Type description (MIME lookup can sniff the file, so it is done once).
+    desc: String,
+    dims: Option<(u32, u32)>,
+}
+
+/// Pixel size of an image from its header (cheap, no decoding).
+fn image_dims(path: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 fn format_eta(d: Duration) -> String {
     let secs = d.as_secs();
     if secs >= 3600 {
@@ -4769,6 +4882,7 @@ fn main() {
         drive_tx,
         drive_rx,
         open_after_mount: None,
+        panel_preview: None,
         search_gen: 0,
         search_in_flight: false,
         busy_since: Instant::now(),

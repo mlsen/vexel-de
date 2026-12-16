@@ -175,6 +175,54 @@ pub fn decode_thumbnail(path: &Path, size: u64, is_remote: bool) -> Option<Thumb
     })
 }
 
+/// Decodes an image scaled to fit `max_px` (for the preview), with the same
+/// size limits as thumbnails.
+pub fn decode_image_max(path: &Path, max_px: u32) -> Option<ThumbBitmap> {
+    let size = fs::metadata(path).ok()?.len();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "svg" {
+        if size > MAX_SVG_BYTES {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let pix = decode_svg_bytes(&bytes, max_px, None)?;
+        return Some(ThumbBitmap {
+            width: pix.width,
+            height: pix.height,
+            rgba: pix.rgba,
+        });
+    }
+    if size == 0 || size > MAX_LOCAL_IMAGE_BYTES {
+        return None;
+    }
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    if (img.width() as u64) * (img.height() as u64) > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    let img = if img.width() > max_px || img.height() > max_px {
+        img.resize(max_px, max_px, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(ThumbBitmap {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
+}
+
 /// Multi-threaded background thumbnail generator with LIFO scheduling, directory generation
 /// cancellation, negative failure caching, and bounded LRU memory cap.
 pub struct ThumbnailCache {

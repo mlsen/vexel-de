@@ -250,6 +250,7 @@ pub enum UiHit {
     NetDialogSubmit,
     NetDialogCancel,
     CancelJobs,
+    TogglePreview,
     MountDrive(usize),
     EjectDrive(usize),
     /// Button of a pane banner: `(pane, button id)`.
@@ -309,7 +310,20 @@ pub struct ConfirmModalView<'a> {
     pub cancel_label: &'a str,
 }
 
+/// What the preview panel (F9) shows for the selected entry.
+#[derive(Clone)]
+pub struct PreviewPanelData {
+    pub preview: Option<crate::preview::Preview>,
+    pub name: String,
+    pub badge: String,
+    pub is_dir: bool,
+    /// `(label, value)` rows under the name.
+    pub fields: Vec<(String, String)>,
+}
+
 pub struct FilesRenderer {
+    /// Set by the app before `render` when the preview panel is on.
+    pub preview_panel: Option<PreviewPanelData>,
     pub hit_zones: Vec<(Rect, UiHit)>,
     pub ctx_hit_zones: Vec<(Rect, UiHit)>,
     pub ctx_rect: Option<Rect>,
@@ -332,6 +346,7 @@ pub struct FilesRenderer {
 impl FilesRenderer {
     pub fn new() -> Self {
         Self {
+            preview_panel: None,
             hit_zones: Vec::new(),
             ctx_hit_zones: Vec::new(),
             ctx_rect: None,
@@ -839,7 +854,12 @@ impl FilesRenderer {
         }
         rx -= btn_gap;
 
-        let right_btns: [(String, UiHit, bool); 4] = [
+        let right_btns: [(String, UiHit, bool); 5] = [
+            (
+                vexel_i18n::t("files.preview.btn"),
+                UiHit::TogglePreview,
+                self.preview_panel.is_some(),
+            ),
             (
                 vexel_i18n::t("files.split"),
                 UiHit::ToggleDualPane,
@@ -1866,7 +1886,177 @@ impl FilesRenderer {
         // 6. FILE PANES (LIST VIEW WITH THUMBNAILS OR ICON GRID VIEW)
         // =====================================================================
         let panes_x = sidebar_w;
-        let panes_total_w = (w - panes_x).max(160);
+        let panel = self.preview_panel.clone();
+        let panel_w = if panel.is_some() && w - sidebar_w >= (720.0 * s) as i32 {
+            (300.0 * s).round() as i32
+        } else {
+            0
+        };
+        let panes_total_w = (w - panes_x - panel_w).max(160);
+
+        if let (Some(panel), true) = (panel.as_ref(), panel_w > 0) {
+            use crate::preview::Content;
+            let x0 = w - panel_w;
+            let body_h = (status_y - body_y).max(60);
+            canvas.fill_rect_fast(x0, body_y, panel_w, body_h, bar_bg);
+            canvas.fill_rect_fast(x0, body_y, line_t, body_h, border);
+            let pad = (14.0 * s).round() as i32;
+            let ix = x0 + pad;
+            let iw = panel_w - 2 * pad;
+            let box_h = (220.0 * s).round() as i32;
+            let mut y = body_y + pad;
+            let content = panel.preview.as_ref().and_then(|p| p.content());
+            match content {
+                Some(Content::Image(img)) => {
+                    draw_thumb_in_box(canvas, img, ix, y, iw, box_h, r_sm, border, line_t as f32);
+                }
+                Some(Content::Text { text: body, .. }) => {
+                    canvas.fill_rounded_rect(
+                        ix as f32,
+                        y as f32,
+                        iw as f32,
+                        box_h as f32,
+                        r_sm,
+                        surface,
+                    );
+                    let lh = (15.0 * s).round() as i32;
+                    let mut ly = y + (6.0 * s) as i32;
+                    for line in body.lines() {
+                        if ly + lh > y + box_h - (4.0 * s) as i32 {
+                            break;
+                        }
+                        let shown: String = line.chars().take(200).collect();
+                        text.draw_text_ellipsized(
+                            canvas,
+                            &shown,
+                            ix + (8.0 * s) as i32,
+                            ly,
+                            iw - (16.0 * s) as i32,
+                            lh,
+                            TextStyle {
+                                font_family: Some(&mono_font),
+                                monospace: true,
+                                size: (mono_sz * 0.80).max(8.5),
+                                bold: false,
+                                color: text_sec,
+                                align: TextAlign::Left,
+                            },
+                        );
+                        ly += lh;
+                    }
+                }
+                _ if panel.is_dir => {
+                    let fw = (120.0 * s).round() as i32;
+                    let fh = (96.0 * s).round() as i32;
+                    draw_folder_icon(
+                        canvas,
+                        ix + (iw - fw) / 2,
+                        y + (box_h - fh) / 2,
+                        fw,
+                        fh,
+                        warn_col,
+                        s,
+                    );
+                }
+                _ => {
+                    let bw = (110.0 * s).round() as i32;
+                    let bh = (130.0 * s).round() as i32;
+                    let bx = ix + (iw - bw) / 2;
+                    let by = y + (box_h - bh) / 2;
+                    canvas.fill_rounded_rect(
+                        bx as f32,
+                        by as f32,
+                        bw as f32,
+                        bh as f32,
+                        (10.0 * s).round(),
+                        surface,
+                    );
+                    canvas.stroke_rounded_rect(
+                        bx as f32,
+                        by as f32,
+                        bw as f32,
+                        bh as f32,
+                        (10.0 * s).round(),
+                        line_t as f32,
+                        border,
+                    );
+                    text.draw_text(
+                        canvas,
+                        &panel.badge,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: ui_sz * 1.3,
+                            bold: true,
+                            color: accent,
+                            align: TextAlign::Center,
+                        },
+                    );
+                }
+            }
+            y += box_h + (12.0 * s).round() as i32;
+            text.draw_text_ellipsized(
+                canvas,
+                &panel.name,
+                ix,
+                y,
+                iw,
+                (24.0 * s).round() as i32,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: ui_sz,
+                    bold: true,
+                    color: text_pri,
+                    align: TextAlign::Left,
+                },
+            );
+            y += (30.0 * s).round() as i32;
+            let row_h = (21.0 * s).round() as i32;
+            let label_w = (iw as f32 * 0.38) as i32;
+            for (label, value) in &panel.fields {
+                if y + row_h > status_y - pad {
+                    break;
+                }
+                text.draw_text_ellipsized(
+                    canvas,
+                    label,
+                    ix,
+                    y,
+                    label_w - (6.0 * s) as i32,
+                    row_h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: small_sz * 0.92,
+                        bold: false,
+                        color: text_mut,
+                        align: TextAlign::Left,
+                    },
+                );
+                text.draw_text_ellipsized(
+                    canvas,
+                    value,
+                    ix + label_w,
+                    y,
+                    iw - label_w,
+                    row_h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: small_sz * 0.92,
+                        bold: false,
+                        color: text_sec,
+                        align: TextAlign::Left,
+                    },
+                );
+                y += row_h;
+            }
+        }
         let pane_count = if dual_pane { panes.len().min(2) } else { 1 };
         let pane_w = panes_total_w / pane_count as i32;
         let hdr_h = (26.0 * s).round() as i32;

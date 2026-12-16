@@ -989,6 +989,16 @@ copy_hash = "Copy checksum"
 copied = "Copied to the clipboard"
 n_items = "{count} items"
 
+[files.preview]
+btn = "Preview"
+loading = "Loading preview …"
+more = "… (truncated)"
+dir = "{files} files, {dirs} folders"
+none = "No preview for this file type"
+hint = "Arrows: next file · Space/Esc: close · Enter: open"
+contents = "Contents"
+dims = "Dimensions"
+
 [clip]
 title = "Clipboard"
 clear = "Clear"

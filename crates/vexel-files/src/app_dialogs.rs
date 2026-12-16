@@ -35,6 +35,7 @@ pub const TOGGLE_EXEC: u32 = 4;
 pub const BTN_HASH: u32 = 10;
 pub const BTN_COPY_HASH: u32 = 11;
 pub const BTN_OPEN_WITH: u32 = 12;
+pub const BTN_OPEN: u32 = 13;
 
 pub const LIST_MAIN: u32 = 1;
 
@@ -95,6 +96,8 @@ pub enum DlgEvent {
     InputChanged,
     Nav(Keysym),
     Scroll(i32),
+    /// A key no text field took (dialogs without a focused input).
+    Key(Keysym),
 }
 
 pub struct OpenWithDlg {
@@ -415,7 +418,91 @@ pub fn group_digits(n: u64) -> String {
     out
 }
 
+/// Quick look (Space) at the selected entry; arrows move through the folder.
+pub struct PreviewDlg {
+    pub pane: usize,
+    pub path: PathBuf,
+    pub info: String,
+    pub preview: crate::preview::Preview,
+}
+
+impl PreviewDlg {
+    pub fn new(pane: usize, entry: &crate::fs_ops::FileEntry) -> Self {
+        let info = if entry.is_dir {
+            vexel_i18n::t("files.kind.dir")
+        } else {
+            let db = mime::MimeDb::global();
+            let mime = db.type_for_path(&entry.path);
+            format!(
+                "{} · {} · {}",
+                db.describe(&mime).unwrap_or(mime),
+                format_size(entry.size),
+                entry.modified_str
+            )
+        };
+        Self {
+            pane,
+            path: entry.path.clone(),
+            info,
+            preview: crate::preview::Preview::load(entry.path.clone(), 1200),
+        }
+    }
+}
+
+fn preview_view(d: &PreviewDlg) -> DialogView<'_> {
+    use crate::preview::Content;
+    let mut rows = vec![DlgRow::Text(d.info.clone(), Tone::Muted)];
+    match d.preview.content() {
+        None => rows.push(DlgRow::Text(
+            vexel_i18n::t("files.preview.loading"),
+            Tone::Muted,
+        )),
+        Some(Content::Image(img)) => rows.push(DlgRow::Image(
+            crate::dialogs::DlgImage {
+                rgba: &img.rgba,
+                width: img.width,
+                height: img.height,
+            },
+            560.0,
+        )),
+        Some(Content::Text { text, truncated }) => {
+            rows.push(DlgRow::Code(text.clone(), 30));
+            if *truncated || text.lines().count() > 30 {
+                rows.push(DlgRow::Text(
+                    vexel_i18n::t("files.preview.more"),
+                    Tone::Muted,
+                ));
+            }
+        }
+        Some(Content::Dir { files, dirs }) => rows.push(DlgRow::Text(
+            vexel_i18n::tf(
+                "files.preview.dir",
+                &[("files", &files.to_string()), ("dirs", &dirs.to_string())],
+            ),
+            Tone::Normal,
+        )),
+        Some(Content::None) => rows.push(DlgRow::Text(
+            vexel_i18n::t("files.preview.none"),
+            Tone::Muted,
+        )),
+    }
+    rows.push(DlgRow::Text(
+        vexel_i18n::t("files.preview.hint"),
+        Tone::Muted,
+    ));
+    DialogView {
+        title: file_name(&d.path),
+        rows,
+        buttons: vec![
+            DlgButton::new(BTN_CANCEL, vexel_i18n::t("common.close"), BtnKind::Normal),
+            DlgButton::new(BTN_OPEN, vexel_i18n::t("common.open"), BtnKind::Primary),
+        ],
+        width: 820.0,
+    }
+}
+
 pub enum DialogKind {
+    Preview(Box<PreviewDlg>),
     Props(Box<PropsDlg>),
     /// One text field + OK.
     Prompt {
@@ -514,6 +601,7 @@ fn parent_display(p: &std::path::Path) -> String {
 impl DialogKind {
     pub fn view(&self) -> DialogView<'_> {
         match self {
+            DialogKind::Preview(d) => preview_view(d),
             DialogKind::Props(d) => props_view(d),
             DialogKind::Prompt {
                 title, label, ok, ..
@@ -760,6 +848,7 @@ impl FilesApp {
         };
         self.dirty = true;
         let next = match &state.kind {
+            DialogKind::Preview(_) => self.preview_event(state, ev),
             DialogKind::Props(_) => self.props_event(state, ev),
             DialogKind::Prompt { action, .. } => match ev {
                 DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => None,
@@ -870,6 +959,54 @@ impl FilesApp {
         Some(state)
     }
 
+    fn preview_event(&mut self, mut state: DialogState, ev: DlgEvent) -> Option<DialogState> {
+        let DialogKind::Preview(d) = &mut state.kind else {
+            return Some(state);
+        };
+        let step: isize = match ev {
+            DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) | DlgEvent::Key(Keysym::space) => {
+                return None
+            }
+            DlgEvent::Submit | DlgEvent::Button(BTN_OPEN) => {
+                self.open_selected_entry();
+                return None;
+            }
+            DlgEvent::Nav(Keysym::Up) | DlgEvent::Key(Keysym::Left) => -1,
+            DlgEvent::Nav(Keysym::Down) | DlgEvent::Key(Keysym::Right) => 1,
+            DlgEvent::Nav(Keysym::Page_Up) | DlgEvent::Key(Keysym::Home) => -10_000,
+            DlgEvent::Nav(Keysym::Page_Down) | DlgEvent::Key(Keysym::End) => 10_000,
+            _ => return Some(state),
+        };
+        let (vis, cols) = self.active_pane_dims();
+        let pane = &mut self.tab_mut().panes[d.pane];
+        if pane.entries.is_empty() {
+            return None;
+        }
+        let next =
+            (pane.selected as isize + step).clamp(0, pane.entries.len() as isize - 1) as usize;
+        pane.select_single(next);
+        pane.ensure_selected_visible(vis, cols);
+        let entry = pane.entries[next].clone();
+        **d = PreviewDlg::new(d.pane, &entry);
+        Some(state)
+    }
+
+    pub(crate) fn quick_look(&mut self) {
+        let pane_idx = self.tab().active_pane;
+        let Some(entry) = self
+            .tab()
+            .active()
+            .entries
+            .get(self.tab().active().selected)
+            .cloned()
+        else {
+            return;
+        };
+        self.open_dialog(DialogState::new(DialogKind::Preview(Box::new(
+            PreviewDlg::new(pane_idx, &entry),
+        ))));
+    }
+
     pub(crate) fn properties_dialog(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -881,7 +1018,11 @@ impl FilesApp {
 
     /// Whether an open dialog waits for background work.
     pub(crate) fn dialog_busy(&self) -> bool {
-        matches!(self.dialog.as_ref().map(|d| &d.kind), Some(DialogKind::Props(p)) if p.busy())
+        match self.dialog.as_ref().map(|d| &d.kind) {
+            Some(DialogKind::Props(p)) => p.busy(),
+            Some(DialogKind::Preview(p)) => p.preview.content().is_none(),
+            _ => false,
+        }
     }
 
     fn open_with_event(&mut self, mut state: DialogState, ev: DlgEvent) -> Option<DialogState> {
@@ -1019,10 +1160,15 @@ impl FilesApp {
             let Some(state) = self.dialog.as_mut() else {
                 return;
             };
-            let Some(input) = state.focus.and_then(|f| state.inputs.get_mut(f)) else {
-                return;
-            };
-            input.handle_key(keysym_to_input_key(sym, utf8), utf8, ctrl, shift, alt)
+            state
+                .focus
+                .and_then(|f| state.inputs.get_mut(f))
+                .map(|input| {
+                    input.handle_key(keysym_to_input_key(sym, utf8), utf8, ctrl, shift, alt)
+                })
+        };
+        let Some(result) = result else {
+            return self.dialog_event(DlgEvent::Key(sym));
         };
         match result {
             TextInputEvent::Changed => self.dialog_event(DlgEvent::InputChanged),
