@@ -76,8 +76,14 @@
   # entries from older tmpfs boots or host-side GC never break `vexel-store` evals.
   systemd.services.vexel-vm-nix-store-repair = {
     description = "Verify and repair Nix store DB against VM overlayfs";
-    before = [ "nix-daemon.service" "nix-daemon.socket" ];
-    wantedBy = [ "multi-user.target" ];
+    # No default dependencies: those order it after basic.target, i.e. after
+    # sockets.target, which contains nix-daemon.socket -> ordering cycle, and
+    # systemd drops nix-daemon.socket at boot (no nix-daemon in the VM).
+    unitConfig.DefaultDependencies = false;
+    after = [ "local-fs.target" ];
+    before = [ "nix-daemon.service" "nix-daemon.socket" "shutdown.target" ];
+    conflicts = [ "shutdown.target" ];
+    wantedBy = [ "nix-daemon.socket" "multi-user.target" ];
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
