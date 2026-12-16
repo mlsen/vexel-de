@@ -419,6 +419,11 @@ HELP
           '';
 
           passthru.providedSessions = [ "vexel" ];
+          # `cargo clippy -D warnings` on the prebuilt dependencies (checks.clippy).
+          passthru.clippy = craneLib.cargoClippy (commonArgs // {
+            inherit cargoArtifacts;
+            cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+          });
 
           meta = with pkgs.lib; {
             description = "Lightweight Windows-style Wayland Desktop Environment in Rust";
@@ -452,6 +457,10 @@ HELP
       # `nix flake check`: builds the workspace (crane runs `cargo test` in its check phase).
       checks = forAllSystems (pkgs: {
         vexel-de = self.packages.${pkgs.stdenv.hostPlatform.system}.vexel-de;
+
+        # Only the workspace crates are checked; dependencies come from the cached
+        # `cargoArtifacts`: `nix build .#checks.x86_64-linux.clippy`.
+        clippy = self.packages.${pkgs.stdenv.hostPlatform.system}.vexel-de.clippy;
 
         # `cargo fmt --check` with the dev shell's rustfmt (both from nixpkgs). Needs only the
         # sources, no dependencies: `nix build .#checks.x86_64-linux.fmt`.

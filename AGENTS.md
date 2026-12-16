@@ -12,7 +12,7 @@
   nix develop --command cargo test --workspace
   nix develop --command cargo clippy --workspace --all-targets -- -D warnings
   ```
-  CI fails on unformatted code (`.github/workflows/fmt.yml` runs `nix build .#checks.x86_64-linux.fmt`).
+  CI (`.github/workflows/checks.yml`) fails on unformatted code or clippy warnings: `nix build .#checks.x86_64-linux.fmt` / `.clippy`.
 - **Nested compositor testing:**
   ```bash
   nix develop --command cargo run -p vexel-wm

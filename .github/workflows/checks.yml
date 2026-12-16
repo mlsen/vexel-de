@@ -1,0 +1,46 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: checks-vexel-de-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fmt:
+    name: cargo fmt --check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      # Same rustfmt as the dev shell (both from the flake's nixpkgs).
+      - name: Check formatting
+        run: nix build .#checks.x86_64-linux.fmt --no-link -L
+
+  clippy:
+    name: cargo clippy -D warnings
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      # The prebuilt dependencies (crane's cargoArtifacts) come from and go to Cachix,
+      # so a run only compiles the workspace crates.
+      - name: Configure Cachix
+        uses: cachix/cachix-action@v15
+        with:
+          name: vexel-os
+          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+
+      - name: Clippy
+        run: nix build .#checks.x86_64-linux.clippy --no-link -L
