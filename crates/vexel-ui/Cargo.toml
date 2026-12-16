@@ -16,4 +16,5 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # Only to size the global pool cosmic-text uses for font pre-loading (see text.rs).
 rayon = "1"
-resvg = { version = "0.45", default-features = false }
+# raster-images: icons that embed PNG/JPEG/GIF/WebP (many hicolor app icons).
+resvg = { version = "0.45", default-features = false, features = ["raster-images"] }

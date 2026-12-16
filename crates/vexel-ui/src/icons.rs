@@ -1024,6 +1024,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn renders_raster_images_embedded_in_svg() {
+        // Many hicolor app icons are an SVG wrapper around a PNG.
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 16 16">
+            <image width="16" height="16" xlink:href="data:image/png;base64,{}"/></svg>"#,
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII="
+        );
+        let pix = decode_svg_bytes(svg.as_bytes(), 16, None).expect("svg rasterized");
+        let mid = ((8 * pix.width + 8) * 4) as usize;
+        assert_eq!(&pix.rgba[mid..mid + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
     fn rasterizes_svg_and_trims_transparent_margins() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
             <rect x="8" y="8" width="16" height="16" fill="currentColor"/>
