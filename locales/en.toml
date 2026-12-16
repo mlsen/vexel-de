@@ -839,6 +839,7 @@ recursive_search = "Recursive search..."
 connect_network = "Connect network (SMB/NFS)..."
 copy_folder_path = "Copy folder path"
 refresh = "Refresh"
+open_with = "Open with …"
 
 [files.status]
 zoom_100 = "Zoom: 100%"
@@ -915,6 +916,17 @@ merge = "Merge"
 cancelled = "Cancelled ({count} done)"
 eta = "{time} left"
 conflict_from = "Incoming version from {dir}"
+
+[files.open_with]
+title = "Open with"
+n_files = "{count} files"
+filter = "Find application"
+filter_hint = "Type a name …"
+none = "No matching application."
+show_all = "Show all applications"
+remember = "Always use for \"{type}\""
+opened = "Opened with {app}"
+opened_name = "Opened {name} with {app}"
 
 [clip]
 title = "Clipboard"

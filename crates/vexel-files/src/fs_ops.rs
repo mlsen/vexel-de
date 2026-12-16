@@ -624,102 +624,55 @@ pub fn permanent_delete(path: &Path) -> Result<(), String> {
     }
 }
 
-pub fn open_with_default_app(path: &Path) {
-    let is_raster_img = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff"
-            )
-        })
-        .unwrap_or(false);
+/// A VEXEL binary next to the running executable (dev builds), else from `PATH`.
+pub fn sibling_binary(name: &str) -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(name)))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
 
-    if is_raster_img {
-        let resolved = env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("vexel-view")))
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| PathBuf::from("vexel-view"));
-        if Command::new(&resolved).arg(path).spawn().is_ok() {
-            return;
+/// Opens `path` with the default application of its MIME type. Returns the app name.
+///
+/// Without a matching desktop entry (e.g. a dev system without VEXEL's .desktop files)
+/// images go to vexel-view, text to vexel-edit and the rest to `xdg-open`.
+pub fn open_with_default_app(path: &Path) -> Result<String, String> {
+    let db = crate::mime::MimeDb::global();
+    let mime = db.type_for_path(path);
+    if let Some(app) = crate::mime::default_app(&mime) {
+        crate::mime::launch(app, &[path.to_path_buf()])?;
+        return Ok(app.name.clone());
+    }
+    let chain = db.with_parents(&mime);
+    let fallback = if mime.starts_with("image/") {
+        Some("vexel-view")
+    } else if chain.iter().any(|m| m == crate::mime::TEXT_PLAIN) {
+        Some("vexel-edit")
+    } else {
+        None
+    };
+    if let Some(bin) = fallback {
+        if Command::new(sibling_binary(bin)).arg(path).spawn().is_ok() {
+            return Ok(bin.to_string());
         }
     }
-
-    let is_text_code = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "rs" | "nix"
-                    | "toml"
-                    | "kdl"
-                    | "json"
-                    | "jsonc"
-                    | "md"
-                    | "markdown"
-                    | "txt"
-                    | "log"
-                    | "sh"
-                    | "bash"
-                    | "zsh"
-                    | "py"
-                    | "js"
-                    | "jsx"
-                    | "ts"
-                    | "tsx"
-                    | "c"
-                    | "h"
-                    | "cpp"
-                    | "hpp"
-                    | "go"
-                    | "css"
-                    | "scss"
-                    | "html"
-                    | "xml"
-                    | "yaml"
-                    | "yml"
-                    | "conf"
-                    | "ini"
-                    | "cfg"
-                    | "env"
-            )
-        })
-        .unwrap_or(false);
-
-    if is_text_code {
-        let resolved = env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("vexel-edit")))
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| PathBuf::from("vexel-edit"));
-        if Command::new(&resolved).arg(path).spawn().is_ok() {
-            return;
-        }
-    }
-
-    let _ = Command::new("xdg-open").arg(path).spawn();
+    Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| "xdg-open".to_string())
+        .map_err(|e| e.to_string())
 }
 
 pub fn open_in_editor(path: &Path) -> bool {
-    let resolved = env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("vexel-edit")))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("vexel-edit"));
-    Command::new(&resolved).arg(path).spawn().is_ok()
+    Command::new(sibling_binary("vexel-edit"))
+        .arg(path)
+        .spawn()
+        .is_ok()
 }
 
 pub fn open_terminal_in(dir: &Path) {
-    let resolved = env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("vexel-term")))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("vexel-term"));
-
-    if Command::new(&resolved)
+    if Command::new(sibling_binary("vexel-term"))
         .args(["--cwd", &dir.to_string_lossy()])
         .spawn()
         .is_ok()

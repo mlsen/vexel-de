@@ -5,6 +5,7 @@ mod dialogs;
 mod dir_watch;
 mod fileops;
 mod fs_ops;
+mod mime;
 mod network;
 mod thumbs;
 mod ui;
@@ -1147,11 +1148,13 @@ impl FilesApp {
         if entry.is_dir {
             self.navigate_active(entry.path);
         } else {
-            open_with_default_app(&entry.path);
-            self.set_status(vexel_i18n::tf(
-                "files.status.opened",
-                &[("name", &entry.name)],
-            ));
+            match open_with_default_app(&entry.path) {
+                Ok(app) => self.set_status(vexel_i18n::tf(
+                    "files.open_with.opened_name",
+                    &[("name", &entry.name), ("app", &app)],
+                )),
+                Err(e) => self.set_status(vexel_i18n::tf("files.status.error", &[("error", &e)])),
+            }
         }
     }
 
@@ -1530,6 +1533,13 @@ impl FilesApp {
                     false,
                 ));
             } else {
+                v.push(item(
+                    ContextAction::OpenWith,
+                    &vexel_i18n::t("files.ctx.open_with"),
+                    "",
+                    true,
+                    false,
+                ));
                 if is_archive_path(&entry.path) {
                     v.push(item(
                         ContextAction::ExtractArchive,
@@ -1795,6 +1805,17 @@ impl FilesApp {
 
         match action {
             ContextAction::Open => self.open_selected_entry(),
+            ContextAction::OpenWith => {
+                let paths: Vec<PathBuf> = self
+                    .tab()
+                    .active()
+                    .selected_entries()
+                    .into_iter()
+                    .filter(|e| !e.is_dir)
+                    .map(|e| e.path)
+                    .collect();
+                self.open_with_dialog(paths);
+            }
             ContextAction::OpenInNewTab => {
                 let dir = target
                     .filter(|p| p.is_dir())

@@ -839,6 +839,7 @@ recursive_search = "Rekursiv suchen..."
 connect_network = "Netzwerk verbinden (SMB/NFS)..."
 copy_folder_path = "Ordnerpfad kopieren"
 refresh = "Aktualisieren"
+open_with = "Öffnen mit …"
 
 [files.status]
 zoom_100 = "Zoom: 100%"
@@ -915,6 +916,17 @@ merge = "Zusammenführen"
 cancelled = "Abgebrochen ({count} erledigt)"
 eta = "noch {time}"
 conflict_from = "Neue Version aus {dir}"
+
+[files.open_with]
+title = "Öffnen mit"
+n_files = "{count} Dateien"
+filter = "Programm suchen"
+filter_hint = "Name eintippen …"
+none = "Kein passendes Programm gefunden."
+show_all = "Alle Programme anzeigen"
+remember = "Immer für „{type}“ verwenden"
+opened = "Geöffnet mit {app}"
+opened_name = "{name} geöffnet mit {app}"
 
 [clip]
 title = "Zwischenablage"

@@ -36,6 +36,7 @@ impl Rect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextAction {
     Open,
+    OpenWith,
     OpenInNewTab,
     OpenInEditor,
     Copy,
