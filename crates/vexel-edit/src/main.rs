@@ -431,7 +431,7 @@ impl EditApp {
 
         match head {
             "w" | "write" => {
-                let p = arg.map(PathBuf::from);
+                let p = arg.map(expand_path);
                 match self.buf_mut().save(p) {
                     Ok(m) => self.set_status(m),
                     Err(e) => self.set_status(e),
@@ -440,7 +440,7 @@ impl EditApp {
             "q" | "quit" => self.close_tab(self.active_tab, false),
             "q!" | "quit!" => self.close_tab(self.active_tab, true),
             "wq" | "x" => {
-                let p = arg.map(PathBuf::from);
+                let p = arg.map(expand_path);
                 match self.buf_mut().save(p) {
                     Ok(_) => self.close_tab(self.active_tab, true),
                     Err(e) => self.set_status(e),
@@ -451,7 +451,7 @@ impl EditApp {
                 if !force && self.buf().modified {
                     self.set_status(vexel_i18n::t("edit.unsaved_warning"));
                 } else if let Some(p) = arg {
-                    match EditorBuffer::from_file(PathBuf::from(p)) {
+                    match EditorBuffer::from_file(expand_path(p)) {
                         Ok(mut b) => {
                             Self::apply_cfg_to_buffer(&mut b, &self.app_cfg);
                             self.tabs[self.active_tab] = b;
@@ -463,7 +463,7 @@ impl EditApp {
             }
             "tabnew" | "tabe" => {
                 let mut b = if let Some(p) = arg {
-                    EditorBuffer::from_file(PathBuf::from(p)).unwrap_or_else(|_| EditorBuffer::new_empty())
+                    EditorBuffer::from_file(expand_path(p)).unwrap_or_else(|_| EditorBuffer::new_empty())
                 } else {
                     EditorBuffer::new_empty()
                 };
@@ -1839,6 +1839,22 @@ impl ProvidesRegistryState for EditApp {
     registry_handlers![OutputState, SeatState];
 }
 
+/// Expand a leading `~` / `~/` in an ex-command path to `$HOME`, as a shell
+/// would; without it `:w ~/x` created a directory literally named `~`.
+fn expand_path(arg: &str) -> PathBuf {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    if arg == "~" {
+        if let Some(h) = home() {
+            return h;
+        }
+    } else if let Some(rest) = arg.strip_prefix("~/") {
+        if let Some(h) = home() {
+            return h.join(rest);
+        }
+    }
+    PathBuf::from(arg)
+}
+
 fn main() {
     vexel_ui::mem::tune_allocator();
     tracing_subscriber::fmt()
@@ -2055,5 +2071,21 @@ fn main() {
                 drop(guard);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod expand_path_tests {
+    use super::expand_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn expands_leading_tilde_only() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        assert_eq!(expand_path("~"), home);
+        assert_eq!(expand_path("~/Documents/a.txt"), home.join("Documents/a.txt"));
+        assert_eq!(expand_path("notes/~/a"), PathBuf::from("notes/~/a"));
+        assert_eq!(expand_path("~other/a"), PathBuf::from("~other/a"));
+        assert_eq!(expand_path("/tmp/a"), PathBuf::from("/tmp/a"));
     }
 }
