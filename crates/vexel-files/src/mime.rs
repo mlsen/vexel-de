@@ -423,7 +423,7 @@ pub fn parse_desktop_entry(id: &str, path: &Path, content: &str, lang: &str) -> 
     })
 }
 
-fn find_program(prog: &str) -> Option<PathBuf> {
+pub fn find_program(prog: &str) -> Option<PathBuf> {
     if prog.contains('/') {
         let p = PathBuf::from(prog);
         return p.is_file().then_some(p);

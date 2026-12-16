@@ -136,6 +136,14 @@ fn load_content(path: &Path, max_px: u32) -> Content {
             return Content::Text { text, truncated };
         }
     }
+    if let Some(img) = crate::xdg_thumbs::external_thumbnail(path, &meta, max_px.min(512)) {
+        let (width, height) = img.dimensions();
+        return Content::Image(ThumbBitmap {
+            width,
+            height,
+            rgba: img.into_raw(),
+        });
+    }
     Content::None
 }
 

@@ -15,6 +15,7 @@ mod props;
 mod thumbs;
 mod trash;
 mod ui;
+mod xdg_thumbs;
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;

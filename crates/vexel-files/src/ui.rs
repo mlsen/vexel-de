@@ -9,7 +9,7 @@ use vexel_ui::{
 
 use crate::fs_ops::{format_size, EntryKind, FileEntry, PlaceKind, SidebarPlace, SortColumn};
 use crate::network::{NetworkBookmark, NetworkMount, NetworkProtocol};
-use crate::thumbs::{is_thumbnailable_name, ThumbBitmap, ThumbKey, ThumbnailCache};
+use crate::thumbs::{can_thumbnail, ThumbBitmap, ThumbKey, ThumbnailCache};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -2385,7 +2385,7 @@ impl FilesRenderer {
                     let bx = px + (10.0 * s).round() as i32;
 
                     let mut drew_thumb = false;
-                    if thumbnails_enabled && !entry.is_dir && is_thumbnailable_name(&entry.name) {
+                    if thumbnails_enabled && !entry.is_dir && can_thumbnail(&entry.name) {
                         let key = ThumbKey {
                             path: entry.path.clone(),
                             size: entry.size,
@@ -2574,7 +2574,7 @@ impl FilesRenderer {
                 if thumbnails_enabled {
                     for e_idx in (pane.scroll + vis_rows)..end_prefetch {
                         if let Some(entry) = pane.entries.get(e_idx) {
-                            if !entry.is_dir && is_thumbnailable_name(&entry.name) {
+                            if !entry.is_dir && can_thumbnail(&entry.name) {
                                 let key = ThumbKey {
                                     path: entry.path.clone(),
                                     size: entry.size,
@@ -2730,8 +2730,7 @@ impl FilesRenderer {
                         );
 
                         let mut drew_thumb = false;
-                        if thumbnails_enabled && !entry.is_dir && is_thumbnailable_name(&entry.name)
-                        {
+                        if thumbnails_enabled && !entry.is_dir && can_thumbnail(&entry.name) {
                             let key = ThumbKey {
                                 path: entry.path.clone(),
                                 size: entry.size,
@@ -2857,7 +2856,7 @@ impl FilesRenderer {
                     let pref_end = ((scroll_row + vis_rows + 1) * cols).min(pane.entries.len());
                     for e_idx in pref_start..pref_end {
                         if let Some(entry) = pane.entries.get(e_idx) {
-                            if !entry.is_dir && is_thumbnailable_name(&entry.name) {
+                            if !entry.is_dir && can_thumbnail(&entry.name) {
                                 let key = ThumbKey {
                                     path: entry.path.clone(),
                                     size: entry.size,

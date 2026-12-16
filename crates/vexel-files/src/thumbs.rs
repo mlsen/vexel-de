@@ -80,7 +80,62 @@ pub fn is_thumbnailable_name(name: &str) -> bool {
     )
 }
 
+/// Whether a thumbnail can be made: images we decode ourselves, plus any type an
+/// installed freedesktop thumbnailer handles.
+pub fn can_thumbnail(name: &str) -> bool {
+    is_thumbnailable_name(name) || crate::xdg_thumbs::has_thumbnailer_for_name(name)
+}
+
+fn entry_from_rgba(img: image::RgbaImage) -> ThumbEntry {
+    let large = crate::xdg_thumbs::fit(img, THUMB_LARGE_PX);
+    let small = crate::xdg_thumbs::fit(large.clone(), THUMB_SMALL_PX);
+    let (lw, lh) = large.dimensions();
+    let (sw, sh) = small.dimensions();
+    ThumbEntry {
+        large: ThumbBitmap {
+            width: lw,
+            height: lh,
+            rgba: large.into_raw(),
+        },
+        small: ThumbBitmap {
+            width: sw,
+            height: sh,
+            rgba: small.into_raw(),
+        },
+    }
+}
+
 pub fn decode_thumbnail(path: &Path, size: u64, is_remote: bool) -> Option<ThumbEntry> {
+    use crate::xdg_thumbs::{external_thumbnail, Flavor, Slot};
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let meta = fs::metadata(path).ok();
+    if !is_thumbnailable_name(&name) {
+        // External thumbnailers are too slow over the network.
+        if is_remote {
+            return None;
+        }
+        return external_thumbnail(path, meta.as_ref()?, THUMB_LARGE_PX).map(entry_from_rgba);
+    }
+    // Network mounts keep their own size caps and do not touch the shared cache.
+    let slot = meta
+        .as_ref()
+        .filter(|_| !is_remote)
+        .and_then(|m| Slot::new(path, m));
+    if let Some(img) = slot.as_ref().and_then(|s| s.lookup(Flavor::Large)) {
+        return Some(entry_from_rgba(img));
+    }
+    decode_own(path, size, is_remote, slot.as_ref())
+}
+
+fn decode_own(
+    path: &Path,
+    size: u64,
+    is_remote: bool,
+    slot: Option<&crate::xdg_thumbs::Slot>,
+) -> Option<ThumbEntry> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -143,6 +198,21 @@ pub fn decode_thumbnail(path: &Path, size: u64, is_remote: bool) -> Option<Thumb
     if orig_w == 0 || orig_h == 0 {
         return None;
     }
+
+    // Share the result with other apps through ~/.cache/thumbnails/large.
+    let img = if let Some(slot) = slot {
+        let px = crate::xdg_thumbs::Flavor::Large.px();
+        let shared = if orig_w > px || orig_h > px {
+            img.resize(px, px, FilterType::Triangle)
+        } else {
+            img
+        };
+        slot.store(crate::xdg_thumbs::Flavor::Large, &shared.to_rgba8());
+        shared
+    } else {
+        img
+    };
+    let (orig_w, orig_h) = (img.width(), img.height());
 
     // Triangle filter is dramatically faster than Lanczos3 while looking crisp at thumbnail sizes.
     let large_img = if orig_w > THUMB_LARGE_PX || orig_h > THUMB_LARGE_PX {
