@@ -50,6 +50,8 @@ pub enum ContextAction {
     RecursiveSearch,
     Trash,
     PermanentDelete,
+    Restore,
+    EmptyTrash,
     NewFolder,
     NewFile,
     OpenTerminal,
@@ -244,6 +246,8 @@ pub enum UiHit {
     NetDialogSubmit,
     NetDialogCancel,
     CancelJobs,
+    /// Button of a pane banner: `(pane, button id)`.
+    Banner(usize, u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +275,15 @@ pub struct PaneView<'a> {
     pub error: Option<&'a str>,
     pub view_mode: ViewMode,
     pub network_proto: Option<NetworkProtocol>,
+    pub banner: Option<&'a PaneBanner>,
+}
+
+/// Strip above a pane's list for special folders (trash, search results, ...).
+#[derive(Debug, Clone)]
+pub struct PaneBanner {
+    pub text: String,
+    /// `(id, label, danger)`
+    pub buttons: Vec<(u32, String, bool)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1408,12 +1421,34 @@ impl FilesRenderer {
                         align: TextAlign::Center,
                     },
                 );
+                let mut label_w = r.w - badge_s - (20.0 * s).round() as i32;
+                if let Some(detail) = place.detail.as_deref() {
+                    let dstyle = TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: (small_sz * 0.80).max(8.5),
+                        bold: false,
+                        color: text_mut,
+                        align: TextAlign::Right,
+                    };
+                    let dw = text.measure_width(detail, dstyle).ceil() as i32;
+                    text.draw_text(
+                        canvas,
+                        detail,
+                        r.x + r.w - dw - (8.0 * s).round() as i32,
+                        r.y,
+                        dw,
+                        r.h,
+                        dstyle,
+                    );
+                    label_w -= dw + (6.0 * s).round() as i32;
+                }
                 text.draw_text_ellipsized(
                     canvas,
                     &place.label,
                     bx + badge_s + (8.0 * s).round() as i32,
                     r.y,
-                    r.w - badge_s - (20.0 * s).round() as i32,
+                    label_w,
                     r.h,
                     TextStyle {
                         font_family: Some(&ui_font),
@@ -1885,8 +1920,80 @@ impl FilesRenderer {
                 self.hit_zones.push((r, hit));
             }
 
-            let list_y = body_y + hdr_h;
-            let list_h = (body_h - hdr_h).max(20);
+            let mut list_y = body_y + hdr_h;
+            let mut list_h = (body_h - hdr_h).max(20);
+
+            if let Some(banner) = pane.banner {
+                let bh = (36.0 * s).round() as i32;
+                canvas.fill_rect_fast(px, list_y, pw, bh, accent.with_alpha(22));
+                canvas.fill_rect_fast(px, list_y + bh - line_t, pw, line_t, border);
+                let btn_h = (26.0 * s).round() as i32;
+                let pad = (10.0 * s).round() as i32;
+                let mut bx = px + pw - pad;
+                for (id, label, danger) in banner.buttons.iter().rev() {
+                    let style = TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: small_sz,
+                        bold: true,
+                        color: if *danger { err_col } else { text_pri },
+                        align: TextAlign::Center,
+                    };
+                    let bw = text.measure_width(label, style).ceil() as i32 + (22.0 * s) as i32;
+                    bx -= bw;
+                    let r = Rect {
+                        x: bx,
+                        y: list_y + (bh - btn_h) / 2,
+                        w: bw,
+                        h: btn_h,
+                    };
+                    let hit = UiHit::Banner(p_idx, *id);
+                    let hov = self.hovered.as_ref() == Some(&hit);
+                    let fill = match (*danger, hov) {
+                        (true, true) => err_col.with_alpha(60),
+                        (true, false) => err_col.with_alpha(26),
+                        (false, true) => hover_bg,
+                        (false, false) => surface,
+                    };
+                    canvas.fill_rounded_rect(
+                        r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, fill,
+                    );
+                    canvas.stroke_rounded_rect(
+                        r.x as f32,
+                        r.y as f32,
+                        r.w as f32,
+                        r.h as f32,
+                        r_sm,
+                        line_t as f32,
+                        if *danger {
+                            err_col.with_alpha(120)
+                        } else {
+                            border
+                        },
+                    );
+                    text.draw_text(canvas, label, r.x, r.y, r.w, r.h, style);
+                    self.hit_zones.push((r, hit));
+                    bx -= (8.0 * s).round() as i32;
+                }
+                text.draw_text_ellipsized(
+                    canvas,
+                    &banner.text,
+                    px + pad + (4.0 * s) as i32,
+                    list_y,
+                    (bx - px - 2 * pad).max(20),
+                    bh,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: small_sz,
+                        bold: false,
+                        color: text_sec,
+                        align: TextAlign::Left,
+                    },
+                );
+                list_y += bh;
+                list_h = (list_h - bh).max(20);
+            }
 
             if let Some(err) = pane.error {
                 self.grid_cols_per_pane[p_idx] = 1;
@@ -2087,21 +2194,47 @@ impl FilesRenderer {
                         entry.name.clone()
                     };
                     let name_col = if entry.is_hidden { text_sec } else { text_pri };
+                    let name_style = TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: ui_sz * 0.94,
+                        bold: entry.is_dir || is_sel,
+                        color: name_col,
+                        align: TextAlign::Left,
+                    };
+                    let mut name_box = nw;
+                    if let Some(note) = entry.note.as_deref() {
+                        let note_style = TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: small_sz * 0.92,
+                            bold: false,
+                            color: text_mut,
+                            align: TextAlign::Left,
+                        };
+                        let want = text.measure_width(&display_name, name_style).ceil() as i32;
+                        name_box = want.min(nw * 3 / 5);
+                        let gap = (10.0 * s).round() as i32;
+                        if nw - name_box - gap > (30.0 * s) as i32 {
+                            text.draw_text_ellipsized(
+                                canvas,
+                                note,
+                                nx + name_box + gap,
+                                ry,
+                                nw - name_box - gap,
+                                row_h,
+                                note_style,
+                            );
+                        }
+                    }
                     text.draw_text_ellipsized(
                         canvas,
                         &display_name,
                         nx,
                         ry,
-                        nw,
+                        name_box,
                         row_h,
-                        TextStyle {
-                            font_family: Some(&ui_font),
-                            monospace: false,
-                            size: ui_sz * 0.94,
-                            bold: entry.is_dir || is_sel,
-                            color: name_col,
-                            align: TextAlign::Left,
-                        },
+                        name_style,
                     );
 
                     // Size

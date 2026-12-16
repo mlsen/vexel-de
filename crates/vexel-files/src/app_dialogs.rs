@@ -145,7 +145,18 @@ impl OpenWithDlg {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum ConfirmAction {
+    EmptyTrash,
+}
+
 pub enum DialogKind {
+    Confirm {
+        title: String,
+        message: String,
+        ok: String,
+        action: ConfirmAction,
+    },
     Conflict {
         q: ConflictQuestion,
         apply_all: bool,
@@ -230,6 +241,17 @@ fn parent_display(p: &std::path::Path) -> String {
 impl DialogKind {
     pub fn view(&self) -> DialogView<'_> {
         match self {
+            DialogKind::Confirm {
+                title, message, ok, ..
+            } => DialogView {
+                title: title.clone(),
+                rows: vec![DlgRow::Text(message.clone(), Tone::Normal)],
+                buttons: vec![
+                    DlgButton::new(BTN_CANCEL, vexel_i18n::t("common.cancel"), BtnKind::Normal),
+                    DlgButton::new(BTN_OK, ok.clone(), BtnKind::Danger),
+                ],
+                width: 420.0,
+            },
             DialogKind::Conflict { q, apply_all } => conflict_view(q, *apply_all),
             DialogKind::OpenWith(d) => open_with_view(d),
         }
@@ -399,6 +421,21 @@ impl FilesApp {
         }
     }
 
+    pub(crate) fn confirm_dialog(
+        &mut self,
+        title: String,
+        message: String,
+        ok: String,
+        action: ConfirmAction,
+    ) {
+        self.open_dialog(DialogState::new(DialogKind::Confirm {
+            title,
+            message,
+            ok,
+            action,
+        }));
+    }
+
     pub(crate) fn open_with_dialog(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -415,6 +452,16 @@ impl FilesApp {
         };
         self.dirty = true;
         let next = match &state.kind {
+            DialogKind::Confirm { action, .. } => match ev {
+                DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => None,
+                DlgEvent::Submit | DlgEvent::Button(BTN_OK) => {
+                    let action = action.clone();
+                    self.dialog_layout = Default::default();
+                    self.confirmed(action);
+                    None
+                }
+                _ => Some(state),
+            },
             DialogKind::Conflict { .. } => self.conflict_event(state, ev),
             DialogKind::OpenWith(_) => self.open_with_event(state, ev),
         };

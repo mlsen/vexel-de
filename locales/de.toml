@@ -799,6 +799,7 @@ place_downloads = "Downloads"
 place_pictures = "Bilder"
 place_code = "Code"
 place_root = "Dateisystem /"
+place_trash = "Papierkorb"
 
 [files.kind]
 dir = "Ordner"
@@ -928,6 +929,22 @@ show_all = "Alle Programme anzeigen"
 remember = "Immer für „{type}“ verwenden"
 opened = "Geöffnet mit {app}"
 opened_name = "{name} geöffnet mit {app}"
+
+[files.trash]
+from = "aus {dir}"
+restore = "Wiederherstellen"
+empty = "Papierkorb leeren"
+empty_title = "Papierkorb leeren?"
+empty_msg = "{count} Elemente werden endgültig gelöscht. Das lässt sich nicht rückgängig machen."
+emptied = "Papierkorb geleert ({count} Elemente)"
+banner = "Papierkorb · {count} Elemente"
+banner_empty = "Der Papierkorb ist leer"
+restored = "{count} Elemente wiederhergestellt"
+restored_one = "{name} wiederhergestellt nach {dir}"
+err_move = "Konnte nicht in den Papierkorb verschieben: {error}"
+err_no_info = "Ursprungsort unbekannt (keine .trashinfo)"
+banner_one = "Papierkorb · 1 Element"
+empty_msg_one = "1 Element wird endgültig gelöscht. Das lässt sich nicht rückgängig machen."
 
 [clip]
 title = "Zwischenablage"

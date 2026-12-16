@@ -799,6 +799,7 @@ place_downloads = "Downloads"
 place_pictures = "Pictures"
 place_code = "Code"
 place_root = "Filesystem /"
+place_trash = "Trash"
 
 [files.kind]
 dir = "Folder"
@@ -928,6 +929,22 @@ show_all = "Show all applications"
 remember = "Always use for \"{type}\""
 opened = "Opened with {app}"
 opened_name = "Opened {name} with {app}"
+
+[files.trash]
+from = "from {dir}"
+restore = "Restore"
+empty = "Empty trash"
+empty_title = "Empty the trash?"
+empty_msg = "{count} items will be deleted for good. This cannot be undone."
+emptied = "Trash emptied ({count} items)"
+banner = "Trash · {count} items"
+banner_empty = "The trash is empty"
+restored = "Restored {count} items"
+restored_one = "Restored {name} to {dir}"
+err_move = "Could not move to the trash: {error}"
+err_no_info = "Original location unknown (no .trashinfo)"
+banner_one = "Trash · 1 item"
+empty_msg_one = "1 item will be deleted for good. This cannot be undone."
 
 [clip]
 title = "Clipboard"

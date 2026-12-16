@@ -70,6 +70,14 @@ pub struct FileEntry {
     pub modified_str: String,
     pub kind: EntryKind,
     pub ext_badge: String,
+    /// Secondary text after the name (e.g. original folder of a trashed item).
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceKind {
+    Standard,
+    Trash,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +85,21 @@ pub struct SidebarPlace {
     pub label: String,
     pub badge: String,
     pub path: PathBuf,
+    pub kind: PlaceKind,
+    /// Small right-aligned text (item count, size, ...).
+    pub detail: Option<String>,
+}
+
+impl SidebarPlace {
+    pub fn new(label: String, badge: &str, path: PathBuf) -> Self {
+        Self {
+            label,
+            badge: badge.into(),
+            path,
+            kind: PlaceKind::Standard,
+            detail: None,
+        }
+    }
 }
 
 pub fn home_dir() -> PathBuf {
@@ -89,11 +112,11 @@ pub fn home_dir() -> PathBuf {
 
 pub fn discover_sidebar_places() -> Vec<SidebarPlace> {
     let home = home_dir();
-    let mut places = vec![SidebarPlace {
-        label: vexel_i18n::t("files.place_home"),
-        badge: "HM".into(),
-        path: home.clone(),
-    }];
+    let mut places = vec![SidebarPlace::new(
+        vexel_i18n::t("files.place_home"),
+        "HM",
+        home.clone(),
+    )];
 
     let candidates: &[(&str, &str, &[&str])] = &[
         ("files.place_desktop", "DK", &["Desktop", "Schreibtisch"]),
@@ -106,33 +129,26 @@ pub fn discover_sidebar_places() -> Vec<SidebarPlace> {
         for name in names {
             let p = home.join(name);
             if p.is_dir() {
-                places.push(SidebarPlace {
-                    label: vexel_i18n::t(label_key),
-                    badge: badge.into(),
-                    path: p,
-                });
+                places.push(SidebarPlace::new(vexel_i18n::t(label_key), badge, p));
                 break;
             }
         }
     }
 
-    places.push(SidebarPlace {
-        label: vexel_i18n::t("files.place_root"),
-        badge: "/".into(),
-        path: PathBuf::from("/"),
-    });
+    places.push(SidebarPlace::new(
+        vexel_i18n::t("files.place_root"),
+        "/",
+        PathBuf::from("/"),
+    ));
 
-    // Add Freedesktop Trash folder if present
-    if let Ok(home) = env::var("HOME") {
-        let trash_files = PathBuf::from(&home).join(".local/share/Trash/files");
-        if trash_files.is_dir() {
-            places.push(SidebarPlace {
-                label: "Trash".into(),
-                badge: "TR".into(),
-                path: trash_files,
-            });
-        }
-    }
+    let trash_files = crate::trash::home_trash().files;
+    let _ = fs::create_dir_all(&trash_files);
+    let n = crate::trash::count();
+    places.push(SidebarPlace {
+        kind: PlaceKind::Trash,
+        detail: (n > 0).then(|| n.to_string()),
+        ..SidebarPlace::new(vexel_i18n::t("files.place_trash"), "TR", trash_files)
+    });
 
     // Discover mounted removable / external drives from /proc/mounts
     if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
@@ -153,11 +169,7 @@ pub fn discover_sidebar_places() -> Vec<SidebarPlace> {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| target.to_string());
-                    places.push(SidebarPlace {
-                        label: lbl,
-                        badge: "DR".into(),
-                        path: p,
-                    });
+                    places.push(SidebarPlace::new(lbl, "DR", p));
                 }
             }
         }
@@ -291,6 +303,7 @@ pub fn scan_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
             modified_str,
             kind,
             ext_badge,
+            note: None,
         });
     }
     Ok(entries)
@@ -503,110 +516,15 @@ pub fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn encode_trash_path(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let mut out = String::new();
-    for &b in path.as_os_str().as_bytes() {
-        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
-        if keep {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-/// Moves a file or directory safely to the Freedesktop Trash (`$XDG_DATA_HOME/Trash`).
+/// Moves a file or directory to the Freedesktop trash (see [`crate::trash`]).
 pub fn move_to_trash(path: &Path) -> Result<PathBuf, String> {
-    let data_home = env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".local/share"));
-    let files_dir = data_home.join("Trash/files");
-    let info_dir = data_home.join("Trash/info");
-    fs::create_dir_all(&files_dir).map_err(|e| format!("Trash-Ordner Fehler: {e}"))?;
-    fs::create_dir_all(&info_dir).map_err(|e| format!("Trash-Info Fehler: {e}"))?;
-
-    let base_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| vexel_i18n::t("files.err.invalid_filename"))?;
-    let dst = unique_dest_path(&files_dir, &base_name);
-    let trash_name = dst
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or(base_name);
-
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let t = now_secs as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&t, &mut tm);
-    }
-    let del_date = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    );
-    let info_content = format!(
-        "[Trash Info]\nPath={}\nDeletionDate={del_date}\n",
-        encode_trash_path(path)
-    );
-    let info_file = info_dir.join(format!("{trash_name}.trashinfo"));
-    let _ = fs::write(&info_file, info_content);
-
-    if let Err(e) = move_entry(path, &dst) {
-        let _ = fs::remove_file(&info_file);
-        return Err(format!("Konnte nicht in Papierkorb verschieben: {e}"));
-    }
-    Ok(dst)
+    crate::trash::trash(path)
 }
 
 /// Restores a previously trashed item back to its original path (or a unique sibling if occupied)
 /// and removes the corresponding `.trashinfo` metadata file.
 pub fn restore_from_trash(trash_path: &Path, orig_path: &Path) -> Result<PathBuf, String> {
-    if !trash_path.exists() {
-        return Err(vexel_i18n::tf(
-            "files.status.path_not_found",
-            &[("path", &trash_path.display().to_string())],
-        ));
-    }
-    let parent = orig_path
-        .parent()
-        .ok_or_else(|| vexel_i18n::t("files.err.invalid_filename"))?;
-    let name = orig_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| vexel_i18n::t("files.err.invalid_filename"))?;
-    let target = if orig_path.exists() {
-        unique_dest_path(parent, &name)
-    } else {
-        orig_path.to_path_buf()
-    };
-    move_entry(trash_path, &target)
-        .map_err(|e| vexel_i18n::tf("files.status.error", &[("error", &e.to_string())]))?;
-
-    if let Some(trash_name) = trash_path.file_name().and_then(|n| n.to_str()) {
-        let data_home = env::var("XDG_DATA_HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join(".local/share"));
-        let info_file = data_home
-            .join("Trash/info")
-            .join(format!("{trash_name}.trashinfo"));
-        let _ = fs::remove_file(info_file);
-    }
-    Ok(target)
+    crate::trash::restore_to(trash_path, orig_path)
 }
 
 /// Permanently deletes a file or directory (useful on SMB/NFS shares to avoid copying to local Trash).
@@ -1083,6 +1001,7 @@ pub fn search_recursive(
                     modified_str: format_timestamp(modified_secs),
                     kind,
                     ext_badge,
+                    note: None,
                 });
             }
 

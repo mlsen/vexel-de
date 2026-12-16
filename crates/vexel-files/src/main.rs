@@ -9,6 +9,7 @@ mod fs_ops;
 mod mime;
 mod network;
 mod thumbs;
+mod trash;
 mod ui;
 
 use std::collections::{HashSet, VecDeque};
@@ -67,7 +68,7 @@ use crate::fs_ops::{
     compress_to_tar_gz, discover_sidebar_places, extract_archive, filter_and_sort_entries,
     format_size, free_space_bytes, home_dir, is_archive_path, move_entry, move_to_trash,
     open_in_editor, open_terminal_in, open_with_default_app, permanent_delete, restore_from_trash,
-    scan_directory, search_recursive, FileEntry, SidebarPlace, SortColumn,
+    scan_directory, search_recursive, FileEntry, PlaceKind, SidebarPlace, SortColumn,
 };
 use crate::network::{
     discover_network_mounts, find_network_mount_for_path, load_bookmarks, parse_network_uri,
@@ -77,8 +78,11 @@ use crate::network::{
 use crate::thumbs::ThumbnailCache;
 use crate::ui::{
     ConfirmModalView, ContextAction, ContextMenuEntry, ContextMenuState, DragVisual, FilesRenderer,
-    InputMode, NetField, NetworkDialogState, PaneView, UiHit, ViewMode,
+    InputMode, NetField, NetworkDialogState, PaneBanner, PaneView, UiHit, ViewMode,
 };
+
+const BANNER_RESTORE: u32 = 1;
+const BANNER_EMPTY_TRASH: u32 = 2;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -251,7 +255,10 @@ impl PaneState {
     /// Re-reads the directory from disk (navigation, refresh, after file operations).
     fn reload(&mut self, show_hidden: bool) {
         match scan_directory(&self.dir) {
-            Ok(all) => {
+            Ok(mut all) => {
+                if trash::is_trash_files_dir(&self.dir) {
+                    trash::annotate(&mut all);
+                }
                 self.scanned = all;
                 self.scanned_dir = Some(self.dir.clone());
                 self.apply_view(show_hidden);
@@ -895,7 +902,7 @@ impl FilesApp {
             || next_places
                 .iter()
                 .zip(self.places.iter())
-                .any(|(a, b)| a.path != b.path)
+                .any(|(a, b)| a.path != b.path || a.detail != b.detail || a.label != b.label)
         {
             self.places = next_places;
             self.dirty = true;
@@ -1534,7 +1541,50 @@ impl FilesApp {
             }
         };
 
-        let entries = if let Some(ref entry) = target_entry {
+        let in_trash = self.in_trash();
+        let entries = if in_trash {
+            self.context_target = target_entry.as_ref().map(|e| e.path.clone());
+            let mut v = Vec::new();
+            if target_entry.is_some() {
+                v.push(item(
+                    ContextAction::Restore,
+                    &vexel_i18n::t("files.trash.restore"),
+                    "",
+                    true,
+                    false,
+                ));
+                v.push(item(
+                    ContextAction::PermanentDelete,
+                    &vexel_i18n::t("files.ctx.delete_permanent"),
+                    "Del",
+                    true,
+                    true,
+                ));
+                v.push(item(
+                    ContextAction::CopyPath,
+                    &vexel_i18n::t("files.ctx.copy_path"),
+                    "",
+                    true,
+                    false,
+                ));
+                v.push(ContextMenuEntry::Separator);
+            }
+            v.push(item(
+                ContextAction::EmptyTrash,
+                &vexel_i18n::t("files.trash.empty"),
+                "",
+                !self.tab().active().scanned.is_empty(),
+                true,
+            ));
+            v.push(item(
+                ContextAction::Refresh,
+                &vexel_i18n::t("files.ctx.refresh"),
+                "Ctrl+R",
+                true,
+                false,
+            ));
+            v
+        } else if let Some(ref entry) = target_entry {
             self.context_target = Some(entry.path.clone());
             let mut v = Vec::with_capacity(18);
             v.push(item(
@@ -1779,6 +1829,152 @@ impl FilesApp {
         self.dirty = true;
     }
 
+    fn in_trash(&self) -> bool {
+        trash::is_trash_files_dir(&self.tab().active().dir)
+    }
+
+    fn pane_banner(&self, idx: usize) -> Option<PaneBanner> {
+        let pane = self.tab().panes.get(idx)?;
+        if trash::is_trash_files_dir(&pane.dir) {
+            let n = pane.scanned.len();
+            let text = if n == 0 {
+                vexel_i18n::t("files.trash.banner_empty")
+            } else if n == 1 {
+                vexel_i18n::t("files.trash.banner_one")
+            } else {
+                vexel_i18n::tf("files.trash.banner", &[("count", &n.to_string())])
+            };
+            let mut buttons = Vec::new();
+            if n > 0 {
+                buttons.push((BANNER_RESTORE, vexel_i18n::t("files.trash.restore"), false));
+                buttons.push((BANNER_EMPTY_TRASH, vexel_i18n::t("files.trash.empty"), true));
+            }
+            return Some(PaneBanner { text, buttons });
+        }
+        None
+    }
+
+    fn banner_action(&mut self, pane_idx: usize, id: u32) {
+        let tab = self.tab_mut();
+        if pane_idx == 0 || tab.dual_pane {
+            tab.active_pane = pane_idx;
+        }
+        match id {
+            BANNER_RESTORE => self.restore_selected(),
+            BANNER_EMPTY_TRASH => self.request_empty_trash(),
+            _ => {}
+        }
+    }
+
+    fn open_sidebar_menu(&mut self, path: PathBuf, x: f64, y: f64) {
+        let Some(place) = self.places.iter().find(|p| p.path == path).cloned() else {
+            return;
+        };
+        let item = |action, label: String, enabled, danger| ContextMenuEntry::Item {
+            action,
+            label,
+            shortcut: "",
+            enabled,
+            danger,
+        };
+        let mut entries = vec![item(
+            ContextAction::OpenInNewTab,
+            vexel_i18n::t("files.ctx.open_new_tab"),
+            true,
+            false,
+        )];
+        if place.kind == PlaceKind::Trash {
+            entries.push(ContextMenuEntry::Separator);
+            entries.push(item(
+                ContextAction::EmptyTrash,
+                vexel_i18n::t("files.trash.empty"),
+                place.detail.is_some(),
+                true,
+            ));
+        }
+        self.context_target = Some(place.path);
+        self.context_menu = Some(ContextMenuState {
+            anchor_x: x,
+            anchor_y: y,
+            entries,
+            selected: None,
+        });
+        self.dirty = true;
+    }
+
+    fn request_empty_trash(&mut self) {
+        let n = trash::count();
+        if n == 0 {
+            self.set_status(vexel_i18n::t("files.trash.banner_empty"));
+            return;
+        }
+        self.confirm_dialog(
+            vexel_i18n::t("files.trash.empty_title"),
+            if n == 1 {
+                vexel_i18n::t("files.trash.empty_msg_one")
+            } else {
+                vexel_i18n::tf("files.trash.empty_msg", &[("count", &n.to_string())])
+            },
+            vexel_i18n::t("files.trash.empty"),
+            app_dialogs::ConfirmAction::EmptyTrash,
+        );
+    }
+
+    pub(crate) fn confirmed(&mut self, action: app_dialogs::ConfirmAction) {
+        match action {
+            app_dialogs::ConfirmAction::EmptyTrash => {
+                let (n, err) = trash::empty_all();
+                self.reload_all_panes();
+                match err {
+                    Some(e) => {
+                        self.set_status(vexel_i18n::tf("files.status.error", &[("error", &e)]))
+                    }
+                    None => self.set_status(vexel_i18n::tf(
+                        "files.trash.emptied",
+                        &[("count", &n.to_string())],
+                    )),
+                }
+            }
+        }
+    }
+
+    fn restore_selected(&mut self) {
+        if !self.in_trash() {
+            return;
+        }
+        let entries = self.tab().active().selected_entries();
+        let (mut ok, mut last, mut first_err) = (0usize, None, None);
+        for e in entries {
+            match trash::restore(&e.path) {
+                Ok(p) => {
+                    ok += 1;
+                    last = Some(p);
+                }
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        self.reload_all_panes();
+        if let Some(e) = first_err {
+            self.set_status(e);
+        } else if ok == 1 {
+            let p = last.unwrap_or_default();
+            self.set_status(vexel_i18n::tf(
+                "files.trash.restored_one",
+                &[
+                    ("name", &app_dialogs::file_name(&p)),
+                    ("dir", &p.parent().map(trash::tilde).unwrap_or_default()),
+                ],
+            ));
+        } else if ok > 1 {
+            self.set_status(vexel_i18n::tf(
+                "files.trash.restored",
+                &[("count", &ok.to_string())],
+            ));
+        }
+    }
+
     fn duplicate_selected(&mut self) {
         let sources: Vec<PathBuf> = self
             .tab()
@@ -1945,6 +2141,8 @@ impl FilesApp {
                 self.save_app_cfg();
                 self.refilter_active_tab();
             }
+            ContextAction::Restore => self.restore_selected(),
+            ContextAction::EmptyTrash => self.request_empty_trash(),
             ContextAction::Refresh => {
                 self.thumbs.clear();
                 self.reload_active_tab();
@@ -1954,6 +2152,10 @@ impl FilesApp {
     }
 
     fn trash_selected(&mut self) {
+        if self.in_trash() {
+            // Inside the trash, "delete" can only mean "delete for good".
+            return self.request_permanent_delete_selected();
+        }
         let entries = self.tab().active().selected_entries();
         if entries.is_empty() {
             return;
@@ -2029,7 +2231,12 @@ impl FilesApp {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
             }
-            match permanent_delete(&p) {
+            let res = if p.parent().is_some_and(trash::is_trash_files_dir) {
+                trash::delete_item(&p)
+            } else {
+                permanent_delete(&p)
+            };
+            match res {
                 Ok(()) => deleted += 1,
                 Err(e) => {
                     if first_err.is_none() {
@@ -2289,6 +2496,19 @@ impl FilesApp {
             });
     }
 
+    /// Re-reads every pane of every tab (after changes in several folders).
+    fn reload_all_panes(&mut self) {
+        let show = self.show_hidden;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                pane.reload_keep_selection(show);
+            }
+        }
+        self.refresh_mounts();
+        self.refresh_free_space();
+        self.dirty = true;
+    }
+
     fn reload_panes_in_dir(&mut self, dir: &Path) {
         let show = self.show_hidden;
         for tab in &mut self.tabs {
@@ -2518,6 +2738,7 @@ impl FilesApp {
         };
 
         let job_status = self.job_status();
+        let banners = [self.pane_banner(0), self.pane_banner(1)];
         let Ok((buffer, shm_canvas)) = self.pool.create_buffer(
             phys_w as i32,
             phys_h as i32,
@@ -2556,6 +2777,7 @@ impl FilesApp {
                 error: tab.panes[0].error.as_deref(),
                 view_mode: tab.panes[0].view_mode,
                 network_proto: proto0,
+                banner: banners[0].as_ref(),
             },
             PaneView {
                 dir: &tab.panes[1].dir,
@@ -2569,6 +2791,7 @@ impl FilesApp {
                 error: tab.panes[1].error.as_deref(),
                 view_mode: tab.panes[1].view_mode,
                 network_proto: proto1,
+                banner: banners[1].as_ref(),
             },
         ];
 
@@ -3531,6 +3754,9 @@ impl PointerHandler for FilesApp {
                     self.close_context_menu();
                     let hit = self.renderer.hit_test(event.position.0, event.position.1);
                     match hit {
+                        Some(UiHit::Sidebar(p)) => {
+                            self.open_sidebar_menu(p, event.position.0, event.position.1);
+                        }
                         Some(UiHit::PaneRow(p_idx, row_idx)) => {
                             self.open_context_menu(
                                 p_idx,
@@ -3804,6 +4030,7 @@ impl PointerHandler for FilesApp {
                             self.open_network_dialog(NetworkDialogState::new(NetworkProtocol::Smb));
                         }
                         Some(UiHit::CancelJobs) => self.cancel_jobs(),
+                        Some(UiHit::Banner(p_idx, id)) => self.banner_action(p_idx, id),
                         Some(UiHit::SortBy(p_idx, col)) => {
                             let tab = self.tab_mut();
                             tab.active_pane = p_idx;
