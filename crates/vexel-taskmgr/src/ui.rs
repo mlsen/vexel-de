@@ -1315,7 +1315,8 @@ impl TaskMgrRenderer {
             .collect();
         let total_pss_kib: u64 = vexel_procs.iter().map(|p| p.display_mem_kib()).sum();
         let total_rss_kib: u64 = vexel_procs.iter().map(|p| p.rss_kib).sum();
-        let total_cpu: f32 = vexel_procs.iter().map(|p| p.cpu_pct).sum();
+        // max(0.0): an empty f32 sum is -0.0, which formats as "-0.0%"
+        let total_cpu: f32 = vexel_procs.iter().map(|p| p.cpu_pct).sum::<f32>().max(0.0);
         let total_pss_mib = total_pss_kib as f64 / 1024.0;
         let budget_mib = 50.0_f64;
 

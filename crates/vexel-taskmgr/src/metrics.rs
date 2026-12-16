@@ -434,6 +434,22 @@ fn read_meminfo() -> (u64, u64, u64, u64, u64) {
     (total, used, buffers + cached, swap_total, swap_used)
 }
 
+/// Process name for display and matching. Nix `makeWrapper` binaries run as
+/// `.vexel-wm-wrapped` (kernel comm truncated to `.vexel-wm-wrapp`) but keep the
+/// real name in argv[0]: prefer that basename when the comm is its hidden wrapper.
+fn display_name(comm: &str, cmdline: Option<&str>) -> String {
+    if let Some(hidden) = comm.strip_prefix('.') {
+        let argv0 = cmdline
+            .and_then(|c| c.split(' ').next())
+            .unwrap_or_default();
+        let base = argv0.rsplit('/').next().unwrap_or_default();
+        if !base.is_empty() && hidden.starts_with(base) {
+            return base.to_string();
+        }
+    }
+    comm.to_string()
+}
+
 fn read_proc_entry(pid: i32, page_size_kib: u64) -> Option<(ProcEntry, u64)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let open = stat.find('(')?;
@@ -441,7 +457,7 @@ fn read_proc_entry(pid: i32, page_size_kib: u64) -> Option<(ProcEntry, u64)> {
     if close <= open {
         return None;
     }
-    let name = stat[open + 1..close].to_string();
+    let comm = &stat[open + 1..close];
     let rest = stat.get(close + 2..)?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
     if fields.len() < 22 {
@@ -464,8 +480,9 @@ fn read_proc_entry(pid: i32, page_size_kib: u64) -> Option<(ProcEntry, u64)> {
                 .collect::<Vec<_>>()
                 .join(" ")
         })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("[{name}]"));
+        .filter(|s| !s.is_empty());
+    let name = display_name(comm, cmdline.as_deref());
+    let cmdline = cmdline.unwrap_or_else(|| format!("[{name}]"));
 
     Some((
         ProcEntry {
@@ -527,6 +544,19 @@ fn read_kernel_release() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_name_unwraps_nix_wrappers() {
+        let wm = "/run/current-system/sw/bin/vexel-wm --scale 1.75";
+        assert_eq!(display_name(".vexel-wm-wrapp", Some(wm)), "vexel-wm");
+        let tm = "/nix/store/x-vexel-de/bin/vexel-taskmgr";
+        assert_eq!(display_name(".vexel-taskmgr-", Some(tm)), "vexel-taskmgr");
+        // argv[0] of an interpreter does not match the hidden comm: keep it
+        let py = "/nix/store/y-python3/bin/python3.12 /nix/store/z/udiskie";
+        assert_eq!(display_name(".udiskie-wrappe", Some(py)), ".udiskie-wrappe");
+        assert_eq!(display_name("kworker/3:2", None), "kworker/3:2");
+        assert_eq!(display_name("vexel-shell", Some("vexel-shell")), "vexel-shell");
+    }
 
     #[test]
     fn parses_cpu_ticks_and_samples_system() {
