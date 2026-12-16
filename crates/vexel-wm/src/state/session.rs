@@ -232,6 +232,23 @@ impl VexelState {
         let polkit_bin = self.resolve_first_party_bin("vexel-polkit");
         let mut polkit_cmd = Command::new(&polkit_bin);
         self.apply_session_env(&mut polkit_cmd);
+        // The agent only opens a Wayland connection while a dialog is up, so it
+        // would outlive a crashed WM; the next WM then starts a second agent
+        // and the stale one cannot show dialogs. Let it die with us.
+        let wm_pid = std::process::id() as libc::pid_t;
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            polkit_cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != wm_pid {
+                    // We already died between fork and prctl.
+                    libc::_exit(0);
+                }
+                Ok(())
+            });
+        }
         if let Ok(child) = polkit_cmd.spawn() {
             self.polkit_child = Some(child);
             info!(bin = %polkit_bin.display(), "auto-started vexel-polkit authentication agent");
