@@ -255,6 +255,11 @@ pub enum UiHit {
     NetDialogCancel,
     CancelJobs,
     TogglePreview,
+    ChooserAccept,
+    ChooserCancel,
+    ChooserFilter,
+    ChooserChoice(usize),
+    ChooserName,
     MountDrive(usize),
     EjectDrive(usize),
     /// Button of a pane banner: `(pane, button id)`.
@@ -312,6 +317,19 @@ pub struct ConfirmModalView<'a> {
     pub message: &'a str,
     pub confirm_label: &'a str,
     pub cancel_label: &'a str,
+}
+
+/// The bottom bar while vexel-files runs as a file picker (`--choose`).
+pub struct ChooserView<'a> {
+    /// Save mode: the file name field.
+    pub name: Option<&'a mut TextInput>,
+    pub name_focused: bool,
+    /// Open mode: what Accept would pick.
+    pub summary: String,
+    pub filter_label: Option<String>,
+    pub choices: Vec<String>,
+    pub accept_label: String,
+    pub accept_enabled: bool,
 }
 
 /// What the preview panel (F9) shows for the selected entry.
@@ -498,6 +516,7 @@ impl FilesRenderer {
         busy_elapsed_secs: Option<f32>,
         job_status: Option<(&str, f32)>,
         buf_scale: f32,
+        chooser: Option<ChooserView<'_>>,
     ) {
         self.hit_zones.clear();
         self.ctx_hit_zones.clear();
@@ -1354,6 +1373,192 @@ impl FilesRenderer {
                 align: TextAlign::Right,
             },
         );
+
+        // =====================================================================
+        // 4b. FILE PICKER BAR (vexel-files --choose), above the status bar
+        // =====================================================================
+        let status_y = match chooser {
+            None => status_y,
+            Some(ch) => {
+                let row_h = (48.0 * s).round() as i32;
+                let extra = if ch.choices.is_empty() {
+                    0
+                } else {
+                    (40.0 * s).round() as i32
+                };
+                let bar_h = row_h + extra;
+                let y0 = status_y - bar_h;
+                canvas.fill_rect_fast(0, y0, w, bar_h, surface);
+                canvas.fill_rect_fast(0, y0, w, line_t, border);
+                let pad = (12.0 * s).round() as i32;
+                let gap = (8.0 * s).round() as i32;
+                let btn_h = (30.0 * s).round() as i32;
+                let accent_txt = Color::from_hex_or(&theme.colors.accent_text, Color::WHITE);
+                let btn_style = |bold: bool, color: Color| TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold,
+                    color,
+                    align: TextAlign::Center,
+                };
+                let hovered = self.hovered.clone();
+                // Buttons are laid out from the right: Accept, Cancel, filter.
+                let mut rx = w - pad;
+                let mut buttons: Vec<(String, UiHit, bool, bool)> = vec![
+                    (
+                        ch.accept_label.clone(),
+                        UiHit::ChooserAccept,
+                        true,
+                        ch.accept_enabled,
+                    ),
+                    (
+                        vexel_i18n::t("common.cancel"),
+                        UiHit::ChooserCancel,
+                        false,
+                        true,
+                    ),
+                ];
+                if let Some(f) = &ch.filter_label {
+                    buttons.push((format!("{f} ▾"), UiHit::ChooserFilter, false, true));
+                }
+                let by = y0 + (row_h - btn_h) / 2;
+                for (label, hit, primary, enabled) in buttons {
+                    let tw = text
+                        .measure_width(&label, btn_style(primary, text_pri))
+                        .ceil() as i32;
+                    let bw = (tw + (28.0 * s) as i32).max((96.0 * s) as i32);
+                    rx -= bw;
+                    let r = Rect {
+                        x: rx,
+                        y: by,
+                        w: bw,
+                        h: btn_h,
+                    };
+                    let hov = hovered.as_ref() == Some(&hit);
+                    let (fill, fg) = match (primary, enabled) {
+                        (true, true) => (
+                            if hov { accent.with_alpha(230) } else { accent },
+                            accent_txt,
+                        ),
+                        (true, false) => (accent.with_alpha(90), accent_txt.with_alpha(150)),
+                        (false, _) => (if hov { hover_bg } else { bg }, text_pri),
+                    };
+                    canvas.fill_rounded_rect(
+                        r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, fill,
+                    );
+                    if !primary {
+                        canvas.stroke_rounded_rect(
+                            r.x as f32,
+                            r.y as f32,
+                            r.w as f32,
+                            r.h as f32,
+                            r_sm,
+                            line_t as f32,
+                            border,
+                        );
+                    }
+                    text.draw_text(canvas, &label, r.x, r.y, r.w, r.h, btn_style(primary, fg));
+                    if enabled {
+                        self.hit_zones.push((r, hit));
+                    }
+                    rx -= gap;
+                }
+                let left_w = (rx - pad - gap).max(80);
+                if let Some(input) = ch.name {
+                    let label = vexel_i18n::t("files.choose.name");
+                    let label_style = TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: small_sz,
+                        bold: true,
+                        color: text_sec,
+                        align: TextAlign::Left,
+                    };
+                    let lw = text.measure_width(&label, label_style).ceil() as i32 + gap;
+                    text.draw_text(canvas, &label, pad, y0, lw, row_h, label_style);
+                    let iw = (left_w - lw).max(60);
+                    input.focused = ch.name_focused;
+                    let _ = input.render(
+                        canvas,
+                        text,
+                        (pad + lw) as f32,
+                        by as f32,
+                        iw as f32,
+                        btn_h as f32,
+                        s,
+                        theme,
+                        "",
+                        ui_sz,
+                        None,
+                    );
+                    self.hit_zones.push((
+                        Rect {
+                            x: pad + lw,
+                            y: by,
+                            w: iw,
+                            h: btn_h,
+                        },
+                        UiHit::ChooserName,
+                    ));
+                } else {
+                    text.draw_text_ellipsized(
+                        canvas,
+                        &ch.summary,
+                        pad,
+                        y0,
+                        left_w,
+                        row_h,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: ui_sz * 0.95,
+                            bold: false,
+                            color: text_sec,
+                            align: TextAlign::Left,
+                        },
+                    );
+                }
+                // Second row: the app's options, as toggle / cycle buttons.
+                let mut cx = pad;
+                let cy = y0 + row_h + ((extra - btn_h) / 2).max(0) - (4.0 * s) as i32;
+                for (i, c) in ch.choices.iter().enumerate() {
+                    let tw = text.measure_width(c, btn_style(false, text_pri)).ceil() as i32;
+                    let bw = tw + (24.0 * s) as i32;
+                    if cx + bw > w - pad {
+                        break;
+                    }
+                    let r = Rect {
+                        x: cx,
+                        y: cy,
+                        w: bw,
+                        h: btn_h,
+                    };
+                    let hit = UiHit::ChooserChoice(i);
+                    let fill = if hovered.as_ref() == Some(&hit) {
+                        hover_bg
+                    } else {
+                        bg
+                    };
+                    canvas.fill_rounded_rect(
+                        r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, fill,
+                    );
+                    canvas.stroke_rounded_rect(
+                        r.x as f32,
+                        r.y as f32,
+                        r.w as f32,
+                        r.h as f32,
+                        r_sm,
+                        line_t as f32,
+                        border,
+                    );
+                    text.draw_text(canvas, c, r.x, r.y, r.w, r.h, btn_style(false, text_pri));
+                    self.hit_zones.push((r, hit));
+                    cx += bw + gap;
+                }
+                y0
+            }
+        };
 
         // =====================================================================
         // 5. MAIN BODY: LEFT SIDEBAR (PLACES + NETZWERK) + 1 OR 2 FILE PANES

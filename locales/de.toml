@@ -1051,6 +1051,20 @@ cancelled = "Abgebrochen"
 tool_missing = "Das Packprogramm für dieses Format fehlt"
 encrypted = "Verschlüsselte zip-Archive werden nicht unterstützt"
 
+[files.choose]
+name = "Name:"
+title_open = "Datei öffnen"
+title_save = "Speichern unter"
+title_dir = "Ordner wählen"
+save = "Speichern"
+select = "Auswählen"
+folder = "Ordner: {dir}"
+pick_hint = "Datei auswählen"
+n_selected = "{count} Dateien ausgewählt"
+overwrite_title = "Datei ersetzen?"
+overwrite_msg = "„{name}“ gibt es hier schon. Ersetzen?"
+overwrite_ok = "Ersetzen"
+
 [clip]
 title = "Zwischenablage"
 clear = "Leeren"

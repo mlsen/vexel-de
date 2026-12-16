@@ -164,6 +164,8 @@ impl OpenWithDlg {
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
     EmptyTrash,
+    /// File picker, save mode: replace an existing file.
+    Overwrite(PathBuf),
     ClearRecent,
 }
 

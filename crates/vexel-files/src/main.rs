@@ -2,6 +2,7 @@
 mod app_dialogs;
 mod archive;
 mod bookmarks;
+mod chooser;
 #[allow(dead_code)]
 mod dialogs;
 mod dir_watch;
@@ -110,6 +111,66 @@ struct Cli {
     /// Initial directory to open
     #[arg(default_value = "")]
     path: String,
+    /// Run as a file picker for xdg-desktop-portal-vexel: `open` or `save`.
+    /// Prints the chosen file:// URIs on stdout; exit code 1 = cancelled.
+    #[arg(long, value_name = "MODE")]
+    choose: Option<String>,
+    #[arg(long, requires = "choose")]
+    multiple: bool,
+    #[arg(long, requires = "choose")]
+    directory: bool,
+    #[arg(long, requires = "choose")]
+    title: Option<String>,
+    #[arg(long, requires = "choose")]
+    accept_label: Option<String>,
+    #[arg(long, requires = "choose")]
+    current_name: Option<String>,
+    #[arg(long, requires = "choose")]
+    current_folder: Option<PathBuf>,
+    #[arg(long, requires = "choose")]
+    current_file: Option<PathBuf>,
+    /// `LABEL|glob:*.png;mime:image/png` (repeatable)
+    #[arg(long, requires = "choose")]
+    filter: Vec<String>,
+    #[arg(long, requires = "choose")]
+    current_filter: Option<usize>,
+    /// `ID|LABEL|DEFAULT|optid=optlabel;...` (repeatable)
+    #[arg(long, requires = "choose")]
+    choice: Vec<String>,
+    /// Portal parent window handle (accepted, not used yet).
+    #[arg(long, requires = "choose")]
+    parent_window: Option<String>,
+}
+
+impl Cli {
+    fn choose_opts(&self) -> Option<chooser::ChooseOpts> {
+        let mode = self.choose.as_deref()?;
+        let filters: Vec<chooser::Filter> = self
+            .filter
+            .iter()
+            .filter_map(|f| chooser::parse_filter(f))
+            .collect();
+        Some(chooser::ChooseOpts {
+            save: mode == "save",
+            multiple: self.multiple && mode != "save",
+            directory: self.directory && mode != "save",
+            title: self.title.clone(),
+            accept_label: self.accept_label.clone(),
+            current_name: self.current_name.clone(),
+            current_folder: self.current_folder.clone(),
+            current_file: self.current_file.clone(),
+            current_filter: self
+                .current_filter
+                .filter(|i| *i < filters.len())
+                .unwrap_or(0),
+            filters,
+            choices: self
+                .choice
+                .iter()
+                .filter_map(|c| chooser::parse_choice(c))
+                .collect(),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -342,6 +403,7 @@ impl PaneState {
             self.sort_asc,
         );
         self.entries = list;
+        self.entries.retain(|e| chooser::shows(&e.name, e.is_dir));
         if recent::is_recent(&self.dir) {
             // Most recently used first, whatever the column sort says.
             self.entries
@@ -562,6 +624,11 @@ struct FilesApp {
     panel_preview: Option<PanelCache>,
     search_gen: u64,
     search_in_flight: bool,
+    /// Running as a file picker (`--choose`).
+    chooser: Option<chooser::ChooseOpts>,
+    chooser_name: TextInput,
+    chooser_name_focus: bool,
+    chooser_accepted: bool,
     /// Recursive search looks into file contents instead of names (Tab toggles).
     search_content: bool,
     /// Content search runs after typing pauses.
@@ -696,6 +763,222 @@ impl FilesApp {
                 .panel_preview
                 .as_ref()
                 .is_some_and(|c| c.preview.content().is_none())
+    }
+
+    /// Keys for the file picker; true when the key should auto-repeat.
+    fn chooser_key(&mut self, sym: Keysym, utf8: Option<&str>) -> bool {
+        let save = self.chooser.as_ref().is_some_and(|o| o.save);
+        match sym {
+            Keysym::Escape => {
+                self.exit = true;
+                false
+            }
+            Keysym::Tab if save => {
+                self.chooser_name_focus = !self.chooser_name_focus;
+                self.dirty = true;
+                false
+            }
+            _ if !self.chooser_name_focus => false,
+            Keysym::Return | Keysym::KP_Enter => {
+                self.chooser_accept();
+                false
+            }
+            Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
+                self.apply_navigation_key(sym, false);
+                true
+            }
+            _ => {
+                let key = keysym_to_input_key(sym, utf8);
+                let (c, s, a) = (
+                    self.modifiers.ctrl,
+                    self.modifiers.shift,
+                    self.modifiers.alt,
+                );
+                match self.chooser_name.handle_key(key, utf8, c, s, a) {
+                    TextInputEvent::Changed | TextInputEvent::Moved => {
+                        self.dirty = true;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// Save mode: clicking a file takes over its name (stem selected).
+    fn chooser_pick_name(&mut self, pane: usize, row: usize) {
+        let Some(e) = self.tab().panes[pane].entries.get(row).cloned() else {
+            return;
+        };
+        if e.is_dir {
+            return;
+        }
+        let name = e
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(e.name);
+        self.set_chooser_name(&name);
+    }
+
+    fn set_chooser_name(&mut self, name: &str) {
+        self.chooser_name.set_text(name);
+        self.chooser_name.move_home(false);
+        let stem = rename::split_ext(name).0.chars().count();
+        for _ in 0..stem {
+            self.chooser_name.move_right(true);
+        }
+        self.chooser_name_focus = true;
+        self.dirty = true;
+    }
+
+    fn chooser_next_filter(&mut self) {
+        let Some(o) = self.chooser.as_mut() else {
+            return;
+        };
+        if o.filters.is_empty() {
+            return;
+        }
+        o.current_filter = (o.current_filter + 1) % o.filters.len();
+        chooser::set_view(o.filters.get(o.current_filter).cloned(), o.directory);
+        let show = self.show_hidden;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                pane.refilter(show);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// What Accept would return (open mode) or the target (save mode).
+    fn chooser_selection(&self) -> Vec<PathBuf> {
+        let Some(o) = self.chooser.as_ref() else {
+            return Vec::new();
+        };
+        let pane = self.tab().active();
+        if o.save {
+            let name = self.chooser_name.text().trim();
+            if name.is_empty() || name.contains('/') || recent::is_recent(&pane.dir) {
+                return Vec::new();
+            }
+            return vec![pane.dir.join(name)];
+        }
+        if o.directory {
+            // The folder shown, unless several folders are selected (multiple mode).
+            let dirs: Vec<PathBuf> = pane
+                .selected_entries()
+                .into_iter()
+                .filter(|e| e.is_dir)
+                .map(|e| e.path)
+                .collect();
+            if o.multiple && dirs.len() > 1 {
+                return dirs;
+            }
+            if recent::is_recent(&pane.dir) {
+                return Vec::new();
+            }
+            return vec![pane.dir.clone()];
+        }
+        let mut files: Vec<PathBuf> = pane
+            .selected_entries()
+            .into_iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.path)
+            .collect();
+        if !o.multiple {
+            files.truncate(1);
+        }
+        files
+    }
+
+    fn chooser_accept(&mut self) {
+        let Some(save) = self.chooser.as_ref().map(|o| o.save) else {
+            return;
+        };
+        let paths = self.chooser_selection();
+        let Some(first) = paths.first().cloned() else {
+            return;
+        };
+        if save {
+            if first.is_dir() {
+                self.navigate_active(first);
+                self.chooser_name.clear();
+                return;
+            }
+            if first.exists() {
+                self.confirm_dialog(
+                    vexel_i18n::t("files.choose.overwrite_title"),
+                    vexel_i18n::tf(
+                        "files.choose.overwrite_msg",
+                        &[("name", &app_dialogs::file_name(&first))],
+                    ),
+                    vexel_i18n::t("files.choose.overwrite_ok"),
+                    app_dialogs::ConfirmAction::Overwrite(first),
+                );
+                return;
+            }
+        }
+        self.chooser_finish(paths);
+    }
+
+    fn chooser_finish(&mut self, paths: Vec<PathBuf>) {
+        let Some(o) = self.chooser.as_ref() else {
+            return;
+        };
+        let out = chooser::output(&paths, o);
+        let mut stdout = std::io::stdout().lock();
+        if stdout
+            .write_all(out.as_bytes())
+            .and_then(|_| stdout.flush())
+            .is_ok()
+        {
+            self.chooser_accepted = true;
+        }
+        self.exit = true;
+    }
+
+    /// Texts of the picker bar (the name field is passed separately).
+    fn chooser_bar(&self) -> Option<ui::ChooserView<'static>> {
+        let o = self.chooser.as_ref()?;
+        let sel = self.chooser_selection();
+        let summary = if o.directory {
+            vexel_i18n::tf(
+                "files.choose.folder",
+                &[(
+                    "dir",
+                    &sel.first().map(|d| trash::tilde(d)).unwrap_or_default(),
+                )],
+            )
+        } else if sel.is_empty() {
+            vexel_i18n::t("files.choose.pick_hint")
+        } else if sel.len() == 1 {
+            app_dialogs::file_name(&sel[0])
+        } else {
+            vexel_i18n::tf(
+                "files.choose.n_selected",
+                &[("count", &sel.len().to_string())],
+            )
+        };
+        let accept_label = o.accept_label.clone().unwrap_or_else(|| {
+            vexel_i18n::t(if o.save {
+                "files.choose.save"
+            } else if o.directory {
+                "files.choose.select"
+            } else {
+                "common.open"
+            })
+        });
+        let filter_label = o.filters.get(o.current_filter).map(|f| f.label.clone());
+        let choices = o.choices.iter().map(chooser::Choice::display).collect();
+        Some(ui::ChooserView {
+            name: None,
+            name_focused: self.chooser_name_focus,
+            summary,
+            filter_label,
+            choices,
+            accept_label,
+            accept_enabled: !sel.is_empty(),
+        })
     }
 
     fn toggle_preview_panel(&mut self) {
@@ -1354,6 +1637,8 @@ impl FilesApp {
         };
         if entry.is_dir {
             self.navigate_active(entry.path);
+        } else if self.chooser.is_some() {
+            self.chooser_accept();
         } else {
             match open_with_default_app(&entry.path) {
                 Ok(app) => {
@@ -2368,6 +2653,7 @@ impl FilesApp {
 
     pub(crate) fn confirmed(&mut self, action: app_dialogs::ConfirmAction) {
         match action {
+            app_dialogs::ConfirmAction::Overwrite(path) => self.chooser_finish(vec![path]),
             app_dialogs::ConfirmAction::ClearRecent => {
                 let paths: Vec<PathBuf> = recent::load().into_iter().map(|i| i.path).collect();
                 if let Err(e) = recent::remove(&paths) {
@@ -3323,7 +3609,18 @@ impl FilesApp {
 
     fn update_title(&mut self) {
         let dir_name = self.tab().active().tab_title();
-        let title = format!("VEXEL Files — {dir_name}");
+        let title = match &self.chooser {
+            Some(o) => o.title.clone().unwrap_or_else(|| {
+                vexel_i18n::t(if o.save {
+                    "files.choose.title_save"
+                } else if o.directory {
+                    "files.choose.title_dir"
+                } else {
+                    "files.choose.title_open"
+                })
+            }),
+            None => format!("VEXEL Files — {dir_name}"),
+        };
         if title != self.last_title {
             self.last_title = title.clone();
             self.window.set_title(title);
@@ -3372,6 +3669,8 @@ impl FilesApp {
         };
 
         self.update_preview_panel();
+        let chooser_bar = self.chooser_bar();
+        let chooser_save = self.chooser.as_ref().is_some_and(|o| o.save);
         self.renderer.search_content = self.search_content;
         let job_status = self.job_status();
         let banners = [self.pane_banner(0), self.pane_banner(1)];
@@ -3534,6 +3833,12 @@ impl FilesApp {
         };
 
         if let Some(ref mut canvas) = self.canvas {
+            let chooser_view = chooser_bar.map(|mut v| {
+                if chooser_save {
+                    v.name = Some(&mut self.chooser_name);
+                }
+                v
+            });
             self.renderer.render(
                 canvas,
                 &mut self.text_engine,
@@ -3565,6 +3870,7 @@ impl FilesApp {
                 busy_elapsed,
                 job_status.as_ref().map(|(l, f)| (l.as_str(), *f)),
                 factor,
+                chooser_view,
             );
             if let Some(state) = self.dialog.as_mut() {
                 let view = state.kind.view();
@@ -3933,6 +4239,23 @@ impl KeyboardHandler for FilesApp {
             self.open_context_menu(p_idx, row_idx, ax, ay);
             self.draw(qh);
             return;
+        }
+
+        // 2b. File picker: Esc cancels, the name field takes the keys while focused.
+        if self.chooser.is_some() && self.input_mode == InputMode::None {
+            if self.chooser_key(event.keysym, event.utf8.as_deref()) {
+                self.key_repeater
+                    .on_press((event.raw_code, event.keysym, event.utf8.clone()));
+            }
+            if self.exit || self.dirty {
+                self.draw(qh);
+            }
+            if self.chooser_name_focus
+                || matches!(event.keysym, Keysym::Escape | Keysym::Tab)
+                || self.exit
+            {
+                return;
+            }
         }
 
         // 3. Inline Input Modes (Path / Filter / Rename / NewFolder / NewFile)
@@ -4680,6 +5003,21 @@ impl PointerHandler for FilesApp {
                         Some(UiHit::CancelJobs) => self.cancel_jobs(),
                         Some(UiHit::Banner(p_idx, id)) => self.banner_action(p_idx, id),
                         Some(UiHit::TogglePreview) => self.toggle_preview_panel(),
+                        Some(UiHit::ChooserAccept) => self.chooser_accept(),
+                        Some(UiHit::ChooserCancel) => self.exit = true,
+                        Some(UiHit::ChooserName) => {
+                            self.chooser_name_focus = true;
+                            self.dirty = true;
+                        }
+                        Some(UiHit::ChooserFilter) => self.chooser_next_filter(),
+                        Some(UiHit::ChooserChoice(i)) => {
+                            if let Some(c) =
+                                self.chooser.as_mut().and_then(|o| o.choices.get_mut(i))
+                            {
+                                c.advance();
+                            }
+                            self.dirty = true;
+                        }
                         Some(UiHit::MountDrive(idx)) => self.mount_drive(idx),
                         Some(UiHit::EjectDrive(idx)) => self.eject_drive(idx),
                         Some(UiHit::SortBy(p_idx, col)) => {
@@ -4737,6 +5075,9 @@ impl PointerHandler for FilesApp {
                                 }
                             }
                             self.dirty = true;
+                            if self.chooser.as_ref().is_some_and(|o| o.save) {
+                                self.chooser_pick_name(p_idx, row_idx);
+                            }
                             if is_dbl {
                                 self.open_selected_entry();
                             }
@@ -5018,16 +5359,25 @@ fn main() {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        // stdout belongs to the file picker protocol (`--choose`).
+        .with_writer(std::io::stderr)
         .init();
 
     vexel_i18n::init();
 
     let cli = Cli::parse();
-    let start_dir = if !cli.path.trim().is_empty() && PathBuf::from(&cli.path).is_dir() {
+    let choose = cli.choose_opts();
+    let start_dir = if let Some(dir) = choose.as_ref().and_then(chooser::start_dir) {
+        dir
+    } else if !cli.path.trim().is_empty() && PathBuf::from(&cli.path).is_dir() {
         PathBuf::from(&cli.path)
     } else {
         home_dir()
     };
+    if let Some(o) = &choose {
+        // Before the first listing, so it is already filtered.
+        chooser::set_view(o.filters.get(o.current_filter).cloned(), o.directory);
+    }
 
     let conn = Connection::connect_to_env().unwrap_or_else(|e| {
         error!(error = %e, "failed to connect to WAYLAND_DISPLAY");
@@ -5143,6 +5493,10 @@ fn main() {
         panel_preview: None,
         search_gen: 0,
         search_in_flight: false,
+        chooser: None,
+        chooser_name: TextInput::new(),
+        chooser_name_focus: false,
+        chooser_accepted: false,
         search_content: false,
         content_due: None,
         content_cancel: None,
@@ -5186,6 +5540,21 @@ fn main() {
 
     let mut last_busy_redraw = Instant::now();
     let mut was_busy = false;
+    if let Some(o) = choose {
+        let name = o.current_name.clone().or_else(|| {
+            o.current_file
+                .as_ref()
+                .and_then(|f| f.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+        });
+        let save = o.save;
+        app.chooser = Some(o);
+        if save {
+            app.set_chooser_name(&name.unwrap_or_default());
+        }
+        app.update_title();
+    }
+
     while !app.exit {
         if let Err(err) = event_queue.dispatch_pending(&mut app) {
             error!(error = %err, "Wayland dispatch error");
@@ -5219,6 +5588,8 @@ fn main() {
                 app.dialog_key(sym, utf8.as_deref());
             } else if app.net_dialog.is_some() {
                 app.apply_net_dialog_key(sym, utf8.as_deref());
+            } else if app.chooser_name_focus && app.input_mode == InputMode::None {
+                app.chooser_key(sym, utf8.as_deref());
             } else if app.input_mode != InputMode::None {
                 if matches!(
                     app.input_mode,
@@ -5313,5 +5684,9 @@ fn main() {
                 drop(guard);
             }
         }
+    }
+
+    if app.chooser.is_some() {
+        std::process::exit(if app.chooser_accepted { 0 } else { 1 });
     }
 }

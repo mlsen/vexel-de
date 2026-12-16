@@ -1051,6 +1051,20 @@ cancelled = "Cancelled"
 tool_missing = "The tool for this format is missing"
 encrypted = "Encrypted zip archives are not supported"
 
+[files.choose]
+name = "Name:"
+title_open = "Open File"
+title_save = "Save As"
+title_dir = "Select Folder"
+save = "Save"
+select = "Select"
+folder = "Folder: {dir}"
+pick_hint = "Select a file"
+n_selected = "{count} files selected"
+overwrite_title = "Replace file?"
+overwrite_msg = "\"{name}\" already exists here. Replace it?"
+overwrite_ok = "Replace"
+
 [clip]
 title = "Clipboard"
 clear = "Clear"
