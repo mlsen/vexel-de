@@ -35,7 +35,7 @@ flowchart TD
         DRM["DRM/KMS + libinput + GPU"]
         PW["PipeWire (Audio & Screenshare)"]
         NM["NetworkManager / iwd + BlueZ + UPower"]
-        PORTAL["xdg-desktop-portal-vexel<br/>(Color-Scheme, Screenshare, Filepicker)"]
+        PORTAL["xdg-desktop-portal-vexel<br/>(FileChooser → vexel-files, D-Bus-aktiviert)"]
     end
 
     subgraph Apps["Nutzer-Anwendungen"]
@@ -172,6 +172,17 @@ Bei jedem Theme-Wechsel synchronisiert `vexel-theme-sync` (läuft on-change, bee
 | **Browser / Electron / Flatpaks** | `xdg-desktop-portal` (`org.freedesktop.appearance.color-scheme` & `accent-color`) | Sofortiger Dark/Light-Wechsel in Firefox, Chrome, VS Code & Flatpaks |
 | **X11 / XWayland** | `Xft` / `XSETTINGS` via XWayland-Bridge | Korrekte Skalierung (DPI), Cursor-Theme & Schriftglättung |
 
+### 5.3 Datei-Dialoge (`vexel-portal` → `xdg-desktop-portal-vexel`)
+
+Das Crate `crates/vexel-portal` liefert das Binary `xdg-desktop-portal-vexel`, ein Backend für `xdg-desktop-portal`. Es implementiert bisher nur `org.freedesktop.impl.portal.FileChooser` (`OpenFile`, `SaveFile`, `SaveFiles`) unter dem Bus-Namen `org.freedesktop.impl.portal.desktop.vexel` auf `/org/freedesktop/portal/desktop`; alle übrigen Portale (Settings/Color-Scheme, Screenshot, ScreenCast …) kommen weiter von GTK bzw. WLR.
+
+- **Kein eigenes UI:** Jeder Aufruf startet `vexel-files --choose open|save` mit den übersetzten Optionen (`--multiple`, `--directory`, `--title`, `--accept-label`, `--current-name`, `--current-folder`, `--current-file`, `--filter 'LABEL|glob:…;mime:…'`, `--current-filter`, `--choice 'ID|LABEL|DEFAULT|opt=label;…'`, `--parent-window`). Binary: `$VEXEL_FILES_BIN`, sonst `vexel-files` neben dem Portal-Binary, sonst aus `PATH`.
+- **Antwort über stdout:** eine `file://`-URI pro Zeile, optional `filter N` und `choice ID VALUE`. Exit-Code 0 → Response 0 (`uris`, `current_filter`, `choices`, bei OpenFile `writable`), 1 → Abbruch (Response 1), alles andere → Response 2. Nicht beantwortete Choices bekommen ihren Default.
+- **SaveFiles:** Der Nutzer wählt nur einen Ordner (`--choose open --directory`); das Portal hängt die vorgeschlagenen Namen (nur der letzte Pfadteil) an und macht aus vorhandenen Dateien `name (2).ext` statt sie zu überschreiben.
+- **Request-Objekt:** Für die Dauer jedes Aufrufs liegt `org.freedesktop.impl.portal.Request` am Handle-Pfad; `Close` tötet die Prozessgruppe des Pickers und beantwortet den Aufruf mit Response 2. Mehrere Dialoge laufen parallel.
+- **Lebenszyklus:** D-Bus-aktiviert (systemd-User-Unit `xdg-desktop-portal-vexel.service`, `Type=dbus`), reines Rust-`zbus` ohne Toolkit; nach 60 s ohne laufende Anfrage gibt es den Namen ab und beendet sich.
+- **NixOS:** `enablePortals` nimmt das VEXEL-Paket in `xdg.portal.extraPortals` auf und setzt `org.freedesktop.impl.portal.FileChooser = [ "vexel" "gtk" ]` in `vexel-portals.conf`.
+
 ---
 
 ## 6. IPC, CLI & Konfiguration
@@ -250,7 +261,7 @@ Da Linux-`RSS` geteilte Bibliotheken (glibc, Mesa, Fontconfig) pro Prozess mehrf
 | `vexel-wm` | 22–36 MiB | < 0,3 % | Damage-tracked Rendering, 0 FPS bei statischem Bild (abhängig von Output-Auflösung/Mesa) |
 | `vexel-shell` | 10–15 MiB | < 0,1 % | Taskbar, Startmenü, SNI-Tray, Quick Settings, Notifications & OSD in 1 `wl_shm`-Prozess |
 | `vexel-polkit` | 2–3 MiB | 0,0 % | Minimaler D-Bus-Listener; Auth-Dialog-Surface nur on-demand |
-| `vexel-portal` | 3–5 MiB | 0,0 % | D-Bus-aktiviert |
+| `vexel-portal` | 3–5 MiB | 0,0 % | D-Bus-aktiviert, beendet sich nach 60 s ohne Anfrage → meist **0 MiB** |
 | `vexel-lock` / `theme-sync` / `xwayland-satellite` | **0 MiB** | 0,0 % | On-demand gestartet & danach beendet |
 | **Gesamt-DE** | **~37–59 MiB PSS** | **< 0,5 %** | **Ziel < 50 MiB PSS @ 1080p/1440p · Frame-Budget < 1,2 ms @ 144 Hz** |
 
@@ -261,7 +272,7 @@ Da Linux-`RSS` geteilte Bibliotheken (glibc, Mesa, Fontconfig) pro Prozess mehrf
 VEXEL bleibt **distro-agnostisch** (läuft auf Arch, Fedora, Debian/Mint, NixOS usw.), liefert aber **First-Class Nix Flakes** direkt im Repository mit:
 
 - **`flake.nix` (`devShells.default`):** Reproduzierbare Rust- + `smithay`-Entwicklungsumgebung (`wayland-protocols`, `libinput`, `libseat`, `mesa`/`libgbm`, `xkbcommon`, `pipewire`, `dbus`) — funktioniert auch direkt auf Ubuntu-LTS-/Linux-Mint-Hosts ohne Konflikte mit älteren Systempaketen.
-- **`packages.default`:** Baut den gesamten Cargo-Workspace inkl. `share/wayland-sessions/vexel.desktop`, `share/xdg-desktop-portal/vexel-portals.conf` und `themes/*.toml`.
+- **`packages.default`:** Baut den gesamten Cargo-Workspace inkl. `share/wayland-sessions/vexel.desktop`, `share/xdg-desktop-portal/vexel-portals.conf`, dem Portal-Backend (`portals/vexel.portal`, D-Bus-Service + systemd-User-Unit `xdg-desktop-portal-vexel.service`) und `themes/*.toml`.
 - **`nixosModules.vexel` (`programs.vexel.enable = true`):** Verdrahtet automatisch Display-Manager-Session (`greetd`/`SDDM`/`GDM`), `security.pam.services.vexel-lock`, `xdg.portal`, `security.polkit`, `systemd.user.targets.vexel-session`, optional `xwayland-satellite` und Standard-Fonts.
 - **`homeManagerModules.vexel`:** Generiert deklarativ `vexel.kdl` & Theme-Auswahl und harmoniert mit Read-Only-`/nix/store`-Configs.
 - **2-Stufen-Testworkflow (`apps.vm`):**
