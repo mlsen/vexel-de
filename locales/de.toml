@@ -904,6 +904,7 @@ smb_share_required = "Bitte eine SMB-Freigabe angeben (oder 'Suchen' nutzen)."
 smb_tools_missing = "Weder GVFS noch pkexec verfügbar (cifs-utils + polkit benötigt)."
 nfs_tools_missing = "NFS-Mount benötigt nfs-utils + polkit (oder gvfs)."
 unmount_failed = "Aushängen fehlgeschlagen: {error}"
+mount_point_move = "Ein eingehängtes Laufwerk kann nicht verschoben werden."
 
 [files.ops]
 conflict_title = "Datei existiert bereits"

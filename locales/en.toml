@@ -904,6 +904,7 @@ smb_share_required = "Please specify an SMB share (or use 'Browse')."
 smb_tools_missing = "Neither GVFS nor pkexec available (cifs-utils + polkit required)."
 nfs_tools_missing = "NFS mount requires nfs-utils + polkit (or gvfs)."
 unmount_failed = "Unmount failed: {error}"
+mount_point_move = "A mounted drive cannot be moved."
 
 [files.ops]
 conflict_title = "File already exists"

@@ -280,7 +280,7 @@ enum Abort {
 
 impl Worker {
     /// FIFOs are recreated (reading one would block until a writer appears);
-    /// sockets and device nodes are skipped, they cannot be copied as data.
+    /// sockets and device nodes cannot be copied as data and are an error.
     fn copy_special(
         &mut self,
         src: &Path,
@@ -288,22 +288,14 @@ impl Worker {
         meta: &fs::Metadata,
         replace: bool,
     ) -> io::Result<()> {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        use std::os::unix::fs::FileTypeExt;
         self.progress.done_items += 1;
-        if !meta.file_type().is_fifo() {
-            tracing::info!(path = %src.display(), "skipped special file while copying");
-            return Ok(());
-        }
-        if replace {
+        // Sockets and devices are an error, not skipped: a move to another drive
+        // would otherwise delete the source after "copying" nothing.
+        if replace && meta.file_type().is_fifo() {
             let _ = remove_any(dst);
         }
-        let c = std::ffi::CString::new(dst.as_os_str().as_bytes())?;
-        let mode = meta.permissions().mode() & 0o7777;
-        if unsafe { libc::mkfifo(c.as_ptr(), mode as libc::mode_t) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        crate::fs_ops::copy_special_node(src, dst, meta)
     }
 
     fn cancelled(&self) -> bool {
@@ -413,7 +405,7 @@ impl Worker {
                 res.errors.push(format!(
                     "{}: {}",
                     name.to_string_lossy(),
-                    vexel_i18n::t("files.trash.err_mount_point")
+                    vexel_i18n::t("files.err.mount_point_move")
                 ));
                 continue;
             }
@@ -734,19 +726,22 @@ impl Worker {
     }
 }
 
-/// Temp name next to `dst`, unique per process, job and call.
+/// Temp name next to `dst`, unique per process, job and call, and never longer
+/// than the 255 bytes a file name may have (the target name is shortened in it).
 fn partial_path(dst: &Path, job: u64) -> PathBuf {
     use std::sync::atomic::AtomicU64;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let suffix = format!(".{:x}-{job:x}-{n:x}.part", std::process::id());
     let name = dst
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    dst.with_file_name(format!(
-        ".{name}.{}-{job}-{n}.vexel-part",
-        std::process::id()
-    ))
+    let mut keep = name.len().min(255 - 1 - suffix.len());
+    while !name.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    dst.with_file_name(format!(".{}{suffix}", &name[..keep]))
 }
 
 /// Same file or folder (device + inode), e.g. reached through a symlinked folder.
@@ -870,7 +865,12 @@ mod tests {
             fs::read(dst.join("src/sub/b.bin")).unwrap().len(),
             CHUNK + 17
         );
-        assert!(!dst.join("src/sub/.b.bin.vexel-part").exists());
+        let leftovers: Vec<_> = fs::read_dir(dst.join("src/sub"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1050,6 +1050,29 @@ mod tests {
         for d in [&src, &src.join("sub"), &dst.join("ro"), &dst.join("ro/sub")] {
             let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o755));
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn long_names_copy_and_sockets_are_not_lost() {
+        let root = tmpdir("long");
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let long = format!("{}.mkv", "ä".repeat(120)); // 244 bytes
+        fs::write(src.join(&long), "v").unwrap();
+        let sock = src.join("s.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let spec = JobSpec {
+            sources: vec![src.join(&long), sock.clone()],
+            dst_dir: dst.clone(),
+            is_move: false,
+        };
+        let (r, _) = run(spec, (ConflictChoice::Cancel, true));
+        assert_eq!(fs::read_to_string(dst.join(&long)).unwrap(), "v");
+        assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+        assert!(!dst.join("s.sock").exists());
+        assert!(sock.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -552,8 +552,34 @@ fn copy_recursive_inner(src: &Path, dst: &Path, depth: usize) -> io::Result<()> 
             let entry = entry?;
             copy_recursive_inner(&entry.path(), &dst.join(entry.file_name()), depth + 1)?;
         }
-    } else {
+    } else if meta.is_file() {
         fs::copy(src, dst)?;
+    } else {
+        // fs::copy would open a FIFO and block until a writer appears.
+        copy_special_node(src, dst, &meta)?;
+    }
+    Ok(())
+}
+
+/// Copies a non-regular, non-directory entry: FIFOs are recreated; sockets and
+/// device nodes are an error (they cannot be copied as data, and a move must
+/// then keep its source).
+pub fn copy_special_node(src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if !meta.file_type().is_fifo() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{}: sockets and device files cannot be copied",
+                src.display()
+            ),
+        ));
+    }
+    let c = CString::new(dst.as_os_str().as_bytes())?;
+    let mode = meta.permissions().mode() & 0o7777;
+    if unsafe { libc::mkfifo(c.as_ptr(), mode as libc::mode_t) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -621,9 +647,11 @@ pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// True when `path` is the root of a mounted filesystem (its device differs from
-/// its parent's). Such folders cannot be moved or trashed: copying them away and
-/// deleting the contents would empty the drive.
+/// True when `path` is the root of a mounted filesystem. Such folders cannot be
+/// moved or trashed: copying them away and deleting the contents would empty the
+/// drive. A device change alone is not enough (btrfs subvolumes have their own
+/// device id but are ordinary folders), so a candidate is checked against
+/// /proc/self/mountinfo.
 pub fn is_mount_point(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -632,10 +660,42 @@ pub fn is_mount_point(path: &Path) -> bool {
     if !meta.is_dir() {
         return false;
     }
-    match path.parent().map(fs::metadata) {
+    let dev_differs = match path.parent().map(fs::metadata) {
         Some(Ok(parent)) => parent.dev() != meta.dev(),
         _ => true,
+    };
+    if !dev_differs {
+        return false;
     }
+    let (Ok(info), Ok(canon)) = (
+        fs::read_to_string("/proc/self/mountinfo"),
+        fs::canonicalize(path),
+    ) else {
+        return true; // cannot tell: stay on the safe side
+    };
+    info.lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .any(|mp| Path::new(&unescape_octal(mp)) == canon)
+}
+
+/// `\040`-style escapes of /proc mount tables.
+fn unescape_octal(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Moves `src` to `dst` without replacing anything at `dst`. Only when the two are
