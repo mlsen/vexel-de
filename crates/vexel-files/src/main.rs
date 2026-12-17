@@ -820,7 +820,7 @@ impl FilesApp {
             || self
                 .panel_preview
                 .as_ref()
-                .is_some_and(|c| c.preview.content().is_none())
+                .is_some_and(|c| c.preview.loading_recently())
     }
 
     /// Keys for the file picker; true when the key should auto-repeat.

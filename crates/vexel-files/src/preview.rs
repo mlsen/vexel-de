@@ -33,6 +33,27 @@ pub enum Content {
 pub struct Preview {
     pub path: PathBuf,
     cell: Arc<OnceLock<Content>>,
+    started: std::time::Instant,
+}
+
+/// When the worker started its current job (`None` while idle). A job stuck on a hung
+/// network mount must not block every later preview behind it.
+static WORKER_BUSY_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// After this long on one job, new previews get their own thread.
+const WORKER_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn worker_stuck() -> bool {
+    WORKER_BUSY_SINCE
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|t| t.elapsed() >= WORKER_STUCK_AFTER)
+}
+
+fn set_worker_busy(busy: bool) {
+    if let Ok(mut g) = WORKER_BUSY_SINCE.lock() {
+        *g = busy.then(std::time::Instant::now);
+    }
 }
 
 /// A queued preview. It holds the result cell weakly: once the UI drops every clone of
@@ -79,7 +100,9 @@ fn run_worker(q: &'static JobQueue) {
         let Some(cell) = job.cell.upgrade() else {
             continue;
         };
+        set_worker_busy(true);
         let _ = cell.set(load_content(&job.path, job.max_px));
+        set_worker_busy(false);
         drop(cell);
         crate::waker::wake();
     }
@@ -93,7 +116,7 @@ impl Preview {
             max_px,
             cell: Arc::downgrade(&cell),
         };
-        match worker_queue() {
+        match worker_queue().filter(|_| !worker_stuck()) {
             Some((lock, cvar)) => {
                 if let Ok(mut jobs) = lock.lock() {
                     jobs.push(job);
@@ -101,7 +124,8 @@ impl Preview {
                 cvar.notify_one();
             }
             None => {
-                // No worker thread: load inline on a one-off thread as before.
+                // No worker thread, or it is stuck (e.g. on a hung network mount):
+                // load on a one-off thread.
                 let c = cell.clone();
                 let _ = std::thread::Builder::new()
                     .name("vexel-preview".into())
@@ -111,11 +135,21 @@ impl Preview {
                     });
             }
         }
-        Self { path, cell }
+        Self {
+            path,
+            cell,
+            started: std::time::Instant::now(),
+        }
     }
 
     pub fn content(&self) -> Option<&Content> {
         self.cell.get()
+    }
+
+    /// Still loading, and only for a few seconds: drives the spinner without
+    /// repainting forever when a load hangs (the result wakes the loop anyway).
+    pub fn loading_recently(&self) -> bool {
+        self.cell.get().is_none() && self.started.elapsed() < std::time::Duration::from_secs(3)
     }
 }
 

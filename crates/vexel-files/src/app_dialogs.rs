@@ -1441,7 +1441,7 @@ impl FilesApp {
     pub(crate) fn dialog_busy(&self) -> bool {
         match self.dialog.as_ref().map(|d| &d.kind) {
             Some(DialogKind::Props(p)) => p.busy(),
-            Some(DialogKind::Preview(p)) => p.preview.content().is_none(),
+            Some(DialogKind::Preview(p)) => p.preview.loading_recently(),
             _ => false,
         }
     }
