@@ -52,6 +52,8 @@ use crate::auth::{
 };
 
 const BTN_LEFT: u32 = 0x110;
+/// Frame interval of the busy spinner while PAM checks the password.
+const BUSY_FRAME: Duration = Duration::from_millis(100);
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 enum LockSurfaceKind {
@@ -77,6 +79,10 @@ struct LockSurface {
     scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
+    /// Only the busy spinner advanced: repaint, but damage just `spinner_rect`.
+    spinner_tick: bool,
+    /// Physical rect of the password field while the busy spinner is shown.
+    spinner_rect: Option<(i32, i32, i32, i32)>,
     canvas: Option<Canvas>,
     wallpaper_cache: Option<Canvas>,
     unlock_btn_rect: Option<(f32, f32, f32, f32)>,
@@ -110,6 +116,8 @@ struct LockApp {
     battery_label: Option<String>,
     checking: bool,
     checking_since: Option<Instant>,
+    /// Last busy-spinner frame while PAM is checking (throttled to `BUSY_FRAME`).
+    last_busy_frame: Instant,
     auth_rx: Option<Receiver<AuthResult>>,
     fprint_rx: Option<Receiver<FingerprintEvent>>,
     fprint: Option<FingerprintVerifier>,
@@ -135,6 +143,16 @@ impl LockApp {
     fn mark_all_dirty(&mut self) {
         for s in &mut self.surfaces {
             s.dirty = true;
+        }
+    }
+
+    /// Advances the busy spinner on the primary surface (partial damage, see `spinner_tick`).
+    fn tick_primary_spinner(&mut self) {
+        let idx = self
+            .active_surface_idx
+            .min(self.surfaces.len().saturating_sub(1));
+        if let Some(s) = self.surfaces.get_mut(idx) {
+            s.spinner_tick = true;
         }
     }
 
@@ -199,6 +217,8 @@ impl LockApp {
             scale,
             configured: false,
             dirty: true,
+            spinner_tick: false,
+            spinner_rect: None,
             canvas: None,
             wallpaper_cache: None,
             unlock_btn_rect: None,
@@ -480,6 +500,7 @@ impl LockApp {
 
         let mut unlock_btn_rect = None;
         let mut eye_btn_rect = None;
+        let mut spinner_rect = None;
 
         if primary {
             let shake_dx = self
@@ -591,6 +612,12 @@ impl LockApp {
             let inp_h = 38.0 * scale;
 
             if self.checking {
+                spinner_rect = Some((
+                    inp_x.floor() as i32 - 2,
+                    inp_y.floor() as i32 - 2,
+                    inp_w.ceil() as i32 + 4,
+                    inp_h.ceil() as i32 + 4,
+                ));
                 canvas.fill_rounded_rect(
                     inp_x,
                     inp_y,
@@ -762,6 +789,11 @@ impl LockApp {
         }
 
         let surf_slot = &mut self.surfaces[idx];
+        let spinner_only = surf_slot.spinner_tick && !surf_slot.dirty;
+        let damage = spinner_rect
+            .filter(|_| spinner_only && surf_slot.spinner_rect == spinner_rect)
+            .unwrap_or((0, 0, phys_w as i32, phys_h as i32));
+        surf_slot.spinner_rect = spinner_rect;
         surf_slot.unlock_btn_rect = unlock_btn_rect;
         surf_slot.eye_btn_rect = eye_btn_rect;
         surf_slot.layout_btn_rect = layout_btn_rect;
@@ -777,11 +809,12 @@ impl LockApp {
             let wl_surf = surf_slot.kind.wl_surface();
             surf_slot.scale.apply(wl_surf, w_log, h_log);
             let _ = buffer.attach_to(wl_surf);
-            wl_surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+            wl_surf.damage_buffer(damage.0, damage.1, damage.2, damage.3);
             wl_surf.commit();
         }
         surf_slot.canvas = Some(canvas);
         surf_slot.dirty = false;
+        surf_slot.spinner_tick = false;
     }
 }
 
@@ -1336,6 +1369,7 @@ fn main() {
         battery_label: read_battery_label(),
         checking: false,
         checking_since: None,
+        last_busy_frame: Instant::now(),
         auth_rx: None,
         fprint_rx,
         fprint,
@@ -1387,8 +1421,11 @@ fn main() {
                     app.mark_primary_dirty();
                 }
             }
-        } else {
-            app.mark_primary_dirty();
+        } else if app.last_busy_frame.elapsed() >= BUSY_FRAME {
+            // ~10 fps is plenty for the spinner while PAM checks (was a full-screen
+            // repaint every 16 ms loop turn).
+            app.last_busy_frame = Instant::now();
+            app.tick_primary_spinner();
         }
 
         if let Some(st) = app.error_shake_start {
@@ -1503,7 +1540,8 @@ fn main() {
         }
 
         for idx in 0..app.surfaces.len() {
-            if app.surfaces[idx].dirty && app.surfaces[idx].configured {
+            let s = &app.surfaces[idx];
+            if (s.dirty || s.spinner_tick) && s.configured {
                 app.render_surface(idx);
             }
         }
@@ -1516,8 +1554,13 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle_ms = if app.checking || app.error_shake_start.is_some() {
+            let idle_ms = if app.error_shake_start.is_some() {
                 16
+            } else if app.checking {
+                BUSY_FRAME
+                    .saturating_sub(app.last_busy_frame.elapsed())
+                    .as_millis() as i32
+                    + 1
             } else {
                 1000
             };
