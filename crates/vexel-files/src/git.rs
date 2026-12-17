@@ -154,13 +154,68 @@ impl GitJob {
     }
 }
 
+/// `-c` overrides that keep `git status` from running anything a repository's
+/// own config asks for. The badges run for every folder the user merely opens,
+/// including repos from archives or USB sticks: `core.fsmonitor` and the
+/// `filter.<name>.clean/process` drivers in `.git/config` would otherwise run
+/// arbitrary commands. Drivers from the user's own config (e.g. git-lfs) stay.
+fn untrusted_config_overrides(dir: &Path) -> Vec<String> {
+    let mut args = vec!["-c".to_string(), "core.fsmonitor=false".to_string()];
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "--show-scope", "-z", "--get-regexp", r"^filter\."])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return args;
+    };
+    let mut names: Vec<String> = Vec::new();
+    for name in repo_filter_names(&out.stdout) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    for name in names {
+        for var in ["clean", "smudge", "process"] {
+            args.push("-c".into());
+            args.push(format!("filter.{name}.{var}="));
+        }
+        args.push("-c".into());
+        args.push(format!("filter.{name}.required=false"));
+    }
+    args
+}
+
+/// Filter driver names defined by the repository itself, from
+/// `git config --show-scope -z --get-regexp ^filter\.`: NUL-separated pairs
+/// of `scope` and `key\nvalue`.
+fn repo_filter_names(out: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut recs = out.split(|&b| b == 0);
+    while let (Some(scope), Some(entry)) = (recs.next(), recs.next()) {
+        if !matches!(scope, b"local" | b"worktree") {
+            continue;
+        }
+        let entry = String::from_utf8_lossy(entry);
+        let key = entry.split('\n').next().unwrap_or_default();
+        if let Some((name, _var)) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.')) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
 fn run_status(dir: &Path) -> Option<Vec<u8>> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args(untrusted_config_overrides(dir))
         .args([
             "--no-optional-locks",
             "status",
+            "--ignore-submodules=all",
             "--porcelain=v1",
             "-z",
             "--branch",
@@ -206,7 +261,7 @@ fn mark_for(xy: &[u8]) -> Option<Mark> {
         (b'?', b'?') => Mark::Untracked,
         (b'!', b'!') => Mark::Ignored,
         (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => Mark::Conflict,
-        (b'R' | b'C', _) => Mark::Renamed,
+        (b'R' | b'C', _) | (_, b'R' | b'C') => Mark::Renamed,
         (_, b'D') | (b'D', _) => Mark::Deleted,
         (b'A', _) => Mark::Added,
         _ => Mark::Modified,
@@ -233,7 +288,7 @@ pub fn parse(out: &[u8], prefix: &Path) -> GitView {
         let Some(mark) = mark_for(&rec[..2]) else {
             continue;
         };
-        if matches!(rec[0], b'R' | b'C') {
+        if matches!(rec[0], b'R' | b'C') || matches!(rec[1], b'R' | b'C') {
             // The original path follows as its own record.
             records.next();
         }
@@ -352,6 +407,71 @@ mod tests {
         assert_eq!(v.branch, "HEAD");
         assert_eq!(v.all, Some(Mark::Untracked));
         assert_eq!(v.mark("anything"), Some(Mark::Untracked));
+    }
+
+    #[test]
+    fn repo_filter_names_only_from_repo_scopes() {
+        let out = b"global\0filter.lfs.clean\ngit-lfs clean -- %f\0local\0filter.evil.clean\ntouch x\0worktree\0filter.a.b.process\ny\0local\0core.bare\nfalse\0";
+        assert_eq!(repo_filter_names(out), vec!["evil", "a.b"]);
+    }
+
+    #[test]
+    fn worktree_rename_records_are_paired() {
+        let o = out(&["## main", " R new.txt", "ab_old.txt", " M x.txt"]);
+        let v = parse(&o, Path::new(""));
+        assert_eq!(v.mark("new.txt"), Some(Mark::Renamed));
+        assert_eq!(v.mark("old.txt"), None);
+        assert_eq!(v.mark("x.txt"), Some(Mark::Modified));
+    }
+
+    #[test]
+    fn status_does_not_run_repo_commands() {
+        let tmp = std::env::temp_dir().join(format!("vexel-git-evil-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&tmp)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if !git_available() || !git(&["init", "-q"]) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+        std::fs::write(tmp.join("a.txt"), "a").unwrap();
+        std::fs::write(tmp.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        assert!(git(&["add", "-A"]) && git(&["commit", "-qm", "x"]));
+        let m1 = tmp.join("fsmonitor-ran");
+        let m2 = tmp.join("filter-ran");
+        assert!(git(&[
+            "config",
+            "core.fsmonitor",
+            &format!("touch '{}'; false", m1.display())
+        ]));
+        assert!(git(&[
+            "config",
+            "filter.evil.clean",
+            &format!("touch '{}'; cat", m2.display())
+        ]));
+        // Stat data no longer matches the index, as right after unpacking an archive.
+        std::fs::write(tmp.join("a.txt"), "b").unwrap();
+        let out = run_status(&tmp).expect("git status runs");
+        assert!(!m1.exists(), "core.fsmonitor ran");
+        assert!(!m2.exists(), "filter driver ran");
+        assert_eq!(
+            parse(&out, Path::new("")).mark("a.txt"),
+            Some(Mark::Modified)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
