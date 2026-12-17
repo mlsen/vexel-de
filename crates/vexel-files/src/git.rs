@@ -154,13 +154,15 @@ impl GitJob {
     }
 }
 
-/// `-c` overrides that keep `git status` from running anything a repository's
-/// own config asks for. The badges run for every folder the user merely opens,
-/// including repos from archives or USB sticks: `core.fsmonitor` and the
-/// `filter.<name>.clean/process` drivers in `.git/config` would otherwise run
-/// arbitrary commands. Drivers from the user's own config (e.g. git-lfs) stay.
-fn untrusted_config_overrides(dir: &Path) -> Vec<String> {
-    let mut args = vec!["-c".to_string(), "core.fsmonitor=false".to_string()];
+/// Config overrides (key, value) that keep `git status` from running anything a
+/// repository's own config asks for. The badges run for every folder the user
+/// merely opens, including repos from archives or USB sticks: `core.fsmonitor` and
+/// the `filter.<name>.clean/process` drivers in `.git/config` would otherwise run
+/// arbitrary commands. Drivers only in the user's own config (e.g. git-lfs) stay.
+/// Applied with [`apply_overrides`] (environment, not `-c`: a filter name may
+/// contain `=`, which `-c` would split at).
+fn untrusted_config_overrides(dir: &Path) -> Vec<(String, String)> {
+    let mut args = vec![("core.fsmonitor".to_string(), "false".to_string())];
     let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -179,13 +181,21 @@ fn untrusted_config_overrides(dir: &Path) -> Vec<String> {
     }
     for name in names {
         for var in ["clean", "smudge", "process"] {
-            args.push("-c".into());
-            args.push(format!("filter.{name}.{var}="));
+            args.push((format!("filter.{name}.{var}"), String::new()));
         }
-        args.push("-c".into());
-        args.push(format!("filter.{name}.required=false"));
+        args.push((format!("filter.{name}.required"), "false".into()));
     }
     args
+}
+
+/// Passes `overrides` as `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`
+/// (command-line precedence, keys taken verbatim).
+fn apply_overrides(cmd: &mut Command, overrides: &[(String, String)]) {
+    cmd.env("GIT_CONFIG_COUNT", overrides.len().to_string());
+    for (i, (k, v)) in overrides.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), k);
+        cmd.env(format!("GIT_CONFIG_VALUE_{i}"), v);
+    }
 }
 
 /// Filter driver names defined by the repository itself, from
@@ -208,10 +218,11 @@ fn repo_filter_names(out: &[u8]) -> Vec<String> {
 }
 
 fn run_status(dir: &Path) -> Option<Vec<u8>> {
-    let mut child = Command::new("git")
+    let mut cmd = Command::new("git");
+    apply_overrides(&mut cmd, &untrusted_config_overrides(dir));
+    let mut child = cmd
         .arg("-C")
         .arg(dir)
-        .args(untrusted_config_overrides(dir))
         .args([
             "--no-optional-locks",
             "status",
@@ -448,7 +459,14 @@ mod tests {
             return;
         }
         std::fs::write(tmp.join("a.txt"), "a").unwrap();
-        std::fs::write(tmp.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        // A second driver whose name contains '=' (`-c filter.x=y.clean=` would be
+        // read as key `filter.x`).
+        std::fs::write(tmp.join("b.md"), "a").unwrap();
+        std::fs::write(
+            tmp.join(".gitattributes"),
+            "*.txt filter=evil\n*.md filter=x=y\n",
+        )
+        .unwrap();
         assert!(git(&["add", "-A"]) && git(&["commit", "-qm", "x"]));
         let m1 = tmp.join("fsmonitor-ran");
         let m2 = tmp.join("filter-ran");
@@ -462,11 +480,19 @@ mod tests {
             "filter.evil.clean",
             &format!("touch '{}'; cat", m2.display())
         ]));
+        let m3 = tmp.join("eq-filter-ran");
+        assert!(git(&[
+            "config",
+            "filter.x=y.clean",
+            &format!("touch '{}'; cat", m3.display())
+        ]));
         // Stat data no longer matches the index, as right after unpacking an archive.
         std::fs::write(tmp.join("a.txt"), "b").unwrap();
+        std::fs::write(tmp.join("b.md"), "b").unwrap();
         let out = run_status(&tmp).expect("git status runs");
         assert!(!m1.exists(), "core.fsmonitor ran");
         assert!(!m2.exists(), "filter driver ran");
+        assert!(!m3.exists(), "filter driver with '=' in its name ran");
         assert_eq!(
             parse(&out, Path::new("")).mark("a.txt"),
             Some(Mark::Modified)
