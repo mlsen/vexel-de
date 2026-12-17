@@ -740,11 +740,13 @@ pub fn split_exec(exec: &str) -> Vec<String> {
     args
 }
 
+/// `file://` URI escaped exactly like GLib's `g_filename_to_uri`: the shared thumbnail
+/// cache (MD5 of the URI) and recently-used.xbel entries must match other apps'.
 pub fn file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     let mut s = String::from("file://");
     for &b in path.as_os_str().as_bytes() {
-        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+        if b.is_ascii_alphanumeric() || b"/-_.~!$&'()*+,:=@".contains(&b) {
             s.push(b as char);
         } else {
             s.push_str(&format!("%{b:02X}"));
@@ -852,6 +854,16 @@ pub fn launch(app: &DesktopApp, files: &[PathBuf]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_uri_matches_glib() {
+        // Expected value from `gio info` (GLib's g_filename_to_uri).
+        let p = Path::new("/u/a !\"#$%&'()*+,;=:@[]^`{|}~ü.txt");
+        assert_eq!(
+            file_uri(p),
+            "file:///u/a%20!%22%23$%25&'()*+,%3B=:@%5B%5D%5E%60%7B%7C%7D~%C3%BC.txt"
+        );
+    }
 
     fn db() -> MimeDb {
         let mut db = MimeDb::default();
