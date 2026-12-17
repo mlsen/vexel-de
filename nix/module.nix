@@ -450,9 +450,10 @@ in
     hardware.graphics.enable = true;
 
     security.polkit.enable = lib.mkIf cfg.enablePolkit true;
-    # NixOS 26.11 (polkit-128) defaults security.wrappers.pkexec.enable to false; override that
-    # default while still allowing downstream NixOS configs to opt out explicitly.
-    security.wrappers.pkexec.enable = lib.mkIf cfg.enablePolkit (lib.mkOverride 900 true);
+    # NixOS 26.11 (polkit-128) no longer installs the setuid pkexec wrapper by default. The polkit
+    # module sets security.wrappers.pkexec.enable from this option at normal priority, so the
+    # wrapper has to be requested here (an override on the wrapper itself always loses).
+    security.polkit.enablePkexecWrapper = lib.mkIf cfg.enablePolkit (lib.mkDefault true);
     security.pam.services.vexel-lock = lib.optionalAttrs (cfg.sshAgent == "gnome-keyring") {
       enableGnomeKeyring = true;
     };
