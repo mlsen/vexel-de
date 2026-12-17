@@ -1027,6 +1027,7 @@ p_exists = "existiert schon"
 unchanged = "unverändert"
 ok = "Umbenennen"
 done = "{count} Einträge umbenannt"
+one_folder = "Mehrfach-Umbenennen geht nur für Einträge aus einem Ordner (mit gültigen UTF-8-Namen)."
 
 [files.recent]
 readonly = "In „Zuletzt verwendet“ kann nichts abgelegt werden"

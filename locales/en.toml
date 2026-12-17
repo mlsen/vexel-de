@@ -1027,6 +1027,7 @@ p_exists = "already exists"
 unchanged = "unchanged"
 ok = "Rename"
 done = "Renamed {count} items"
+one_folder = "Batch rename works only for entries from one folder (with valid UTF-8 names)."
 
 [files.recent]
 readonly = "Nothing can be put into Recent"

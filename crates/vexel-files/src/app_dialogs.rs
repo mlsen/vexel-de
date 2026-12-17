@@ -7,7 +7,7 @@
 //! letting the kind's handler work with full access to [`FilesApp`], and putting the
 //! state back when the handler returns it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::seat::keyboard::Keysym;
@@ -1383,8 +1383,27 @@ impl FilesApp {
     }
 
     pub(crate) fn batch_rename_dialog(&mut self, entries: Vec<crate::fs_ops::FileEntry>) {
-        let dir = self.tab().active().dir.clone();
-        let olds = entries.into_iter().map(|e| e.name).collect();
+        // The entries' real folder (search results are not in the pane's folder) and
+        // their exact names: a lossy name would rename a different file or none.
+        let Some(dir) = entries
+            .first()
+            .and_then(|e| e.path.parent())
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        let olds: Option<Vec<String>> = entries
+            .iter()
+            .map(|e| {
+                (e.path.parent() == Some(dir.as_path()))
+                    .then(|| e.path.file_name()?.to_str().map(str::to_string))
+                    .flatten()
+            })
+            .collect();
+        let Some(olds) = olds else {
+            self.set_status(vexel_i18n::t("files.batch.one_folder"));
+            return;
+        };
         self.open_dialog(
             DialogState::new(DialogKind::BatchRename(Box::new(BatchRenameDlg::new(
                 dir, olds,
