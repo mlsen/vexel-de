@@ -190,13 +190,12 @@ fn decode_own(
         return None;
     }
 
-    let mut decode_reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let decode_reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
     limits.max_alloc = Some(256 * 1024 * 1024);
-    decode_reader.limits(limits);
-    let img = decode_oriented(decode_reader)?;
+    let img = decode_oriented(decode_reader, limits)?;
 
     let (orig_w, orig_h) = (img.width(), img.height());
     if orig_w == 0 || orig_h == 0 {
@@ -252,10 +251,16 @@ fn decode_own(
 /// Decodes and applies the EXIF orientation (phone photos are stored sideways with
 /// a rotate tag; the shared thumbnail cache must hold them upright, like other apps).
 fn decode_oriented<R: std::io::BufRead + std::io::Seek>(
-    reader: ImageReader<R>,
+    mut reader: ImageReader<R>,
+    limits: image::Limits,
 ) -> Option<image::DynamicImage> {
     use image::ImageDecoder;
+    reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().ok()?;
+    // ImageReader::decode checks the buffer size against max_alloc before
+    // allocating; from_decoder does not, so do it here.
+    let mut budget = limits;
+    budget.reserve(decoder.total_bytes()).ok()?;
     let orientation = decoder.orientation().ok();
     let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
     if let Some(o) = orientation {
@@ -288,13 +293,12 @@ pub fn decode_image_max(path: &Path, max_px: u32) -> Option<ThumbBitmap> {
     if size == 0 || size > MAX_LOCAL_IMAGE_BYTES {
         return None;
     }
-    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
     limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let img = decode_oriented(reader)?;
+    let img = decode_oriented(reader, limits)?;
     if (img.width() as u64) * (img.height() as u64) > MAX_IMAGE_PIXELS {
         return None;
     }
