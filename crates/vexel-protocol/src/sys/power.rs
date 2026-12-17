@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{cmd_result_msg, run_cmd_timeout, run_cmd_with_stdin_timeout};
+use super::{cmd_result_msg, run_cmd_timeout, run_privileged_msg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -215,8 +215,10 @@ pub fn set_charge_limit(bat_name: &str, pct: u8) -> Result<String, String> {
     if fs::write(&path, &val).is_ok() {
         return Ok(format!("Charge limit set to {clamped}%"));
     }
-    cmd_result_msg(
-        run_cmd_with_stdin_timeout("pkexec", &["tee", &path], &val, Duration::from_secs(15)),
+    run_privileged_msg(
+        "tee",
+        &[&path],
+        Some(&val),
         &format!("Charge limit set to {clamped}%"),
     )
 }

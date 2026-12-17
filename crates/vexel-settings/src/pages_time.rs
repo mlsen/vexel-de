@@ -170,7 +170,11 @@ impl SettingsRenderer {
             cy,
             w,
             ntp_title,
-            Some(&vexel_i18n::t("settings.time.ntp_desc")),
+            Some(&vexel_i18n::t(if ntp_unavailable(snap) {
+                "settings.time.ntp_unavailable"
+            } else {
+                "settings.time.ntp_desc"
+            })),
             snap.ntp_enabled,
             SettingsHit::TimeToggleNtp,
             st.hovered,
@@ -422,4 +426,9 @@ impl SettingsRenderer {
         cy += row_h;
         self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
     }
+}
+
+/// NTP cannot be switched on: timedated runs but knows no NTP service (e.g. timesyncd disabled).
+pub(crate) fn ntp_unavailable(snap: &DateTimeSnapshot) -> bool {
+    snap.timedatectl_available && !snap.can_ntp && !snap.ntp_enabled
 }

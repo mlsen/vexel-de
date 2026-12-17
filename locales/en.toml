@@ -529,6 +529,7 @@ apply_time = "Apply"
 tz_hdr = "Timezone (Active: {tz})"
 tz_search_placeholder = "Search timezone (e.g. Berlin, London, Tokyo, UTC)…"
 tz_no_match = "No matching timezone found."
+ntp_unavailable = "Unavailable: this system has no time sync service (systemd-timesyncd is disabled)."
 
 [settings.apps]
 title = "Default Apps & Autostart"

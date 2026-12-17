@@ -1415,41 +1415,13 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn is_setuid_root_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.mode() & 0o4000) != 0 && m.uid() == 0)
-        .unwrap_or(false)
-}
-
 fn run_privileged_command(
     program: &str,
     args: &[&str],
 ) -> Result<std::process::ExitStatus, String> {
-    let is_root = unsafe { libc::geteuid() } == 0;
-    let mut cmd = if is_root {
-        let mut c = Command::new(program);
-        c.args(args);
-        c
-    } else if let Some(pkexec) = [
-        Path::new("/run/wrappers/bin/pkexec"),
-        Path::new("/usr/bin/pkexec"),
-        Path::new("/bin/pkexec"),
-    ]
-    .into_iter()
-    .find(|p| is_setuid_root_file(p))
-    .map(Path::to_path_buf)
-    .or_else(|| find_in_path("pkexec").filter(|p| is_setuid_root_file(p)))
-    {
-        let mut c = Command::new(pkexec);
-        c.arg(program).args(args);
-        c
-    } else if let Some(run0) = find_in_path("run0") {
-        let mut c = Command::new(run0);
-        c.args(["--background=", "--", program]).args(args);
-        c
-    } else {
-        return Err("Neither setuid pkexec nor run0 found".to_string());
-    };
+    let mut cmd = vexel_protocol::privilege::privileged_command(program)
+        .ok_or_else(|| vexel_protocol::privilege::NO_ELEVATOR.to_string())?;
+    cmd.args(args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

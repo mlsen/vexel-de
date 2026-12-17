@@ -20,6 +20,9 @@ pub struct DateTimeSnapshot {
     /// Configured custom NTP server list (space-separated, from drop-in or timesyncd).
     #[serde(default)]
     pub custom_ntp_servers: String,
+    /// Whether an NTP service exists that timedated can switch on (`CanNTP`).
+    #[serde(default)]
+    pub can_ntp: bool,
 }
 
 pub const POPULAR_TIMEZONES: &[&str] = &[
@@ -34,25 +37,34 @@ pub const POPULAR_TIMEZONES: &[&str] = &[
     "Asia/Tokyo",
 ];
 
-pub fn parse_timedatectl_show(output: &str) -> (String, bool, bool, bool) {
-    let mut tz = String::new();
-    let mut ntp = false;
-    let mut synced = false;
-    let mut local_rtc = false;
+/// The fields of `timedatectl show` Settings uses.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TimedateShow {
+    pub timezone: String,
+    pub ntp: bool,
+    pub synced: bool,
+    pub local_rtc: bool,
+    pub can_ntp: bool,
+}
+
+pub fn parse_timedatectl_show(output: &str) -> TimedateShow {
+    let mut out = TimedateShow::default();
+    let yes = |v: &str| v.eq_ignore_ascii_case("yes") || v == "1";
     for line in output.lines() {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
         let v = v.trim();
         match k.trim() {
-            "Timezone" => tz = v.to_string(),
-            "NTP" => ntp = v.eq_ignore_ascii_case("yes") || v == "1",
-            "NTPSynchronized" => synced = v.eq_ignore_ascii_case("yes") || v == "1",
-            "LocalRTC" => local_rtc = v.eq_ignore_ascii_case("yes") || v == "1",
+            "Timezone" => out.timezone = v.to_string(),
+            "NTP" => out.ntp = yes(v),
+            "NTPSynchronized" => out.synced = yes(v),
+            "LocalRTC" => out.local_rtc = yes(v),
+            "CanNTP" => out.can_ntp = yes(v),
             _ => {}
         }
     }
-    (tz, ntp, synced, local_rtc)
+    out
 }
 
 fn fallback_timezone() -> String {
@@ -127,16 +139,16 @@ pub fn query_datetime_snapshot(include_zones: bool) -> DateTimeSnapshot {
     if let Some(out) = run_cmd_timeout("timedatectl", &["show"], t) {
         if out.status.success() {
             snap.timedatectl_available = true;
-            let (tz, ntp, synced, rtc) =
-                parse_timedatectl_show(&String::from_utf8_lossy(&out.stdout));
-            snap.timezone = if tz.is_empty() {
+            let show = parse_timedatectl_show(&String::from_utf8_lossy(&out.stdout));
+            snap.timezone = if show.timezone.is_empty() {
                 fallback_timezone()
             } else {
-                tz
+                show.timezone
             };
-            snap.ntp_enabled = ntp;
-            snap.ntp_synced = synced;
-            snap.local_rtc = rtc;
+            snap.ntp_enabled = show.ntp;
+            snap.ntp_synced = show.synced;
+            snap.local_rtc = show.local_rtc;
+            snap.can_ntp = show.can_ntp;
         }
     }
     if let Some(custom) = read_custom_ntp_dropin() {
@@ -177,23 +189,44 @@ pub fn query_datetime_snapshot(include_zones: bool) -> DateTimeSnapshot {
     snap
 }
 
+/// timedated answers with this when the caller is not authorized and no polkit agent could
+/// ask the user (e.g. Settings started outside a session that runs vexel-polkit).
+fn needs_agentless_auth(stderr: &str) -> bool {
+    stderr.contains("Interactive authentication required")
+}
+
 fn run_timedatectl_priv(args: &[&str], ok_msg: &str) -> Result<String, String> {
-    let direct = run_cmd_timeout("timedatectl", args, Duration::from_secs(6));
-    if let Some(ref out) = direct {
-        if out.status.success() {
-            return Ok(ok_msg.to_string());
+    // timedatectl asks timedated over D-Bus, and polkit lets the session's agent prompt for the
+    // password itself, so the direct call needs time for that dialog. Only when no agent can
+    // prompt is the same command retried as root; any other failure (wrong password, dialog
+    // cancelled, NTP unsupported) would just fail again behind a second dialog.
+    let direct = run_cmd_timeout("timedatectl", args, super::PRIV_TIMEOUT);
+    match direct {
+        Some(ref out) if out.status.success() => Ok(ok_msg.to_string()),
+        Some(ref out) if needs_agentless_auth(&String::from_utf8_lossy(&out.stderr)) => {
+            super::run_privileged_msg("timedatectl", args, None, ok_msg)
         }
+        _ => cmd_result_msg(direct, ok_msg),
     }
-    let mut pk_args = Vec::with_capacity(args.len() + 1);
-    pk_args.push("timedatectl");
-    pk_args.extend_from_slice(args);
-    cmd_result_msg(
-        run_cmd_timeout("pkexec", &pk_args, Duration::from_secs(20)),
-        ok_msg,
+}
+
+/// Whether timedated knows an NTP service it can switch (systemd-timesyncd or another unit
+/// listed in ntp-units.d). NixOS VMs and containers turn timesyncd off, for example.
+pub fn can_ntp() -> bool {
+    run_cmd_timeout(
+        "timedatectl",
+        &["show", "-p", "CanNTP", "--value"],
+        Duration::from_millis(1500),
     )
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes")
+    .unwrap_or(false)
 }
 
 pub fn set_ntp(enabled: bool) -> Result<String, String> {
+    if enabled && !can_ntp() {
+        return Err(NTP_UNAVAILABLE.to_string());
+    }
     run_timedatectl_priv(
         &["set-ntp", if enabled { "true" } else { "false" }],
         if enabled {
@@ -203,6 +236,10 @@ pub fn set_ntp(enabled: bool) -> Result<String, String> {
         },
     )
 }
+
+/// Error for switching on NTP when no NTP service is installed.
+pub const NTP_UNAVAILABLE: &str =
+    "No time sync service is available (systemd-timesyncd is disabled on this system)";
 
 pub fn set_timezone(tz: &str) -> Result<String, String> {
     let trimmed = tz.trim();
@@ -285,10 +322,7 @@ pub fn set_ntp_servers(raw: &str) -> Result<String, String> {
             return Ok(ok_msg);
         }
     }
-    cmd_result_msg(
-        run_cmd_timeout("pkexec", &["sh", "-c", &script], Duration::from_secs(20)),
-        &ok_msg,
-    )
+    super::run_privileged_msg("sh", &["-c", &script], None, &ok_msg)
 }
 
 #[cfg(test)]
@@ -305,11 +339,24 @@ NTP=yes
 NTPSynchronized=yes
 TimeUSec=Sun 2026-12-13 11:20:00 CET
 ";
-        let (tz, ntp, synced, rtc) = parse_timedatectl_show(raw);
-        assert_eq!(tz, "Europe/Berlin");
-        assert!(ntp);
-        assert!(synced);
-        assert!(!rtc);
+        let show = parse_timedatectl_show(raw);
+        assert_eq!(show.timezone, "Europe/Berlin");
+        assert!(show.ntp);
+        assert!(show.synced);
+        assert!(!show.local_rtc);
+        assert!(show.can_ntp);
+        assert!(!parse_timedatectl_show("CanNTP=no\n").can_ntp);
+    }
+
+    #[test]
+    fn only_agentless_auth_failures_retry_as_root() {
+        assert!(needs_agentless_auth(
+            "Failed to set ntp: Interactive authentication required."
+        ));
+        assert!(!needs_agentless_auth(
+            "Failed to set ntp: NTP not supported"
+        ));
+        assert!(!needs_agentless_auth("Failed to set ntp: Access denied"));
     }
 
     #[test]

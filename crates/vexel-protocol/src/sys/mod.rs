@@ -227,6 +227,42 @@ pub fn run_cmd_with_stdin_timeout(
     wait_child_with_timeout(child, Some(stdin_data.as_bytes().to_vec()), timeout)
 }
 
+/// How long a privileged command may take, including the user typing a password into the
+/// polkit dialog.
+pub const PRIV_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs `prog args` as root through [`crate::privilege::privileged_command`] (setuid pkexec or
+/// run0), optionally feeding `stdin_data`, and maps the result like [`cmd_result_msg`].
+pub fn run_privileged_msg(
+    prog: &str,
+    args: &[&str],
+    stdin_data: Option<&str>,
+    ok_msg: &str,
+) -> Result<String, String> {
+    let mut cmd = crate::privilege::privileged_command(prog)
+        .ok_or_else(|| crate::privilege::NO_ELEVATOR.to_string())?;
+    let child = cmd
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start {prog} as root: {e}"))?;
+    cmd_result_msg(
+        wait_child_with_timeout(
+            child,
+            stdin_data.map(|d| d.as_bytes().to_vec()),
+            PRIV_TIMEOUT,
+        ),
+        ok_msg,
+    )
+}
+
 pub fn cmd_result_msg(out: Option<Output>, ok_msg: &str) -> Result<String, String> {
     let Some(out) = out else {
         return Err("Command timed out or binary not found".to_string());

@@ -577,44 +577,8 @@ impl TempCredFile {
     }
 }
 
-fn find_bin_in_path(bin: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    env::split_paths(&path_var)
-        .map(|d| d.join(bin))
-        .find(|p| p.is_file())
-}
-
-fn is_setuid_root(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.mode() & 0o4000) != 0 && m.uid() == 0)
-        .unwrap_or(false)
-}
-
 fn privileged_command(program: &str) -> Option<Command> {
-    if unsafe { libc::geteuid() } == 0 {
-        return Some(Command::new(program));
-    }
-    if let Some(pkexec) = [
-        Path::new("/run/wrappers/bin/pkexec"),
-        Path::new("/usr/bin/pkexec"),
-        Path::new("/bin/pkexec"),
-    ]
-    .into_iter()
-    .find(|p| is_setuid_root(p))
-    .map(Path::to_path_buf)
-    .or_else(|| find_bin_in_path("pkexec").filter(|p| is_setuid_root(p)))
-    {
-        let mut c = Command::new(pkexec);
-        c.arg(program);
-        return Some(c);
-    }
-    if let Some(run0) = find_bin_in_path("run0") {
-        let mut c = Command::new(run0);
-        c.args(["--background=", "--", program]);
-        return Some(c);
-    }
-    None
+    vexel_protocol::privilege::privileged_command(program)
 }
 
 impl Drop for TempCredFile {

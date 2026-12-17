@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
@@ -673,13 +673,9 @@ pub fn apply_managed_nix(
     let (current_raw, current) = read_managed_nix_for_edit()?;
     let merged = edited.merged_onto(base, &current);
     let staged = StagedManagedApply::new(&merged, current_raw.as_deref())?;
-    let pkexec = if Path::new("/run/wrappers/bin/pkexec").exists() {
-        "/run/wrappers/bin/pkexec"
-    } else {
-        "pkexec"
-    };
-    let out = Command::new(pkexec)
-        .args(["sh", "-c", MANAGED_APPLY_SCRIPT, "vexel-managed-apply"])
+    let out = crate::privilege::privileged_command("sh")
+        .ok_or_else(|| crate::privilege::NO_ELEVATOR.to_string())?
+        .args(["-c", MANAGED_APPLY_SCRIPT, "vexel-managed-apply"])
         .args(staged.script_args(rebuild))
         .stdin(Stdio::null())
         .output();
@@ -702,7 +698,7 @@ pub fn apply_managed_nix(
                 err.lines().last().unwrap_or_default().to_string()
             })
         }
-        Err(e) => Err(format!("Failed to invoke pkexec: {e}")),
+        Err(e) => Err(format!("Failed to run the apply script as root: {e}")),
     }
 }
 

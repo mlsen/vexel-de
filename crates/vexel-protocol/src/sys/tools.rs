@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{cmd_result_msg, run_cmd_timeout, run_cmd_with_stdin_timeout};
+use super::{cmd_result_msg, run_cmd_timeout, run_cmd_with_stdin_timeout, run_privileged_msg};
 
 // -----------------------------------------------------------------------------
 // Printers (CUPS)
@@ -194,12 +194,7 @@ pub fn add_discovered_printer(uri: &str) -> Result<String, String> {
             return Ok(format!("Added printer {name}"));
         }
     }
-    let mut pk = vec!["lpadmin"];
-    pk.extend_from_slice(&args);
-    cmd_result_msg(
-        run_cmd_timeout("pkexec", &pk, Duration::from_secs(20)),
-        &format!("Added printer {name}"),
-    )
+    run_privileged_msg("lpadmin", &args, None, &format!("Added printer {name}"))
 }
 
 // -----------------------------------------------------------------------------

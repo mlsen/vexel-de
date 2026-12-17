@@ -1208,6 +1208,11 @@ impl SettingsApp {
                 self.mark_dirty();
             }
             SettingsHit::TimeToggleNtp => {
+                if pages_time::ntp_unavailable(&self.time_state.snapshot) {
+                    self.set_status(vexel_i18n::t("settings.time.ntp_unavailable"));
+                    self.mark_dirty();
+                    return;
+                }
                 let next = !self.time_state.snapshot.ntp_enabled;
                 self.time_state.loading = true;
                 self.time_worker.set_ntp(next);
