@@ -109,15 +109,18 @@ fn run(tx: Sender<PlacesSnapshot>, kick_fd: RawFd) {
     let mut watches = Watches::new();
     let mut last: Option<PlacesSnapshot> = None;
     loop {
-        let snap = compute();
-        if last.as_ref() != Some(&snap) {
-            last = Some(snap.clone());
-            if tx.send(snap).is_err() {
-                return; // UI gone
+        // A panic in one round (logged) keeps the last snapshot; the next change or
+        // the fallback timer tries again instead of the sidebar freezing for good.
+        if let Some(snap) = crate::guard::catch("places", compute) {
+            if last.as_ref() != Some(&snap) {
+                last = Some(snap.clone());
+                if tx.send(snap).is_err() {
+                    return; // UI gone
+                }
+                crate::waker::wake();
             }
-            crate::waker::wake();
         }
-        watches.update();
+        crate::guard::catch("places-watch", || watches.update());
 
         let mut pfds = [
             libc::pollfd {
@@ -156,7 +159,9 @@ fn run(tx: Sender<PlacesSnapshot>, kick_fd: RawFd) {
             }
             // Mount table change (POLLPRI|POLLERR is reported once per change) or a kick.
             let mut relevant = pfds[0].revents != 0 || pfds[2].revents != 0;
-            if pfds[1].revents != 0 && watches.drain() {
+            if pfds[1].revents != 0
+                && crate::guard::catch("places-watch", || watches.drain()).unwrap_or(true)
+            {
                 relevant = true;
             }
             if relevant {
@@ -167,7 +172,7 @@ fn run(tx: Sender<PlacesSnapshot>, kick_fd: RawFd) {
             }
         }
         std::thread::sleep(SETTLE);
-        watches.drain();
+        crate::guard::catch("places-watch", || watches.drain());
         drain_eventfd(kick_fd);
     }
 }

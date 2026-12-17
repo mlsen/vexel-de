@@ -10,6 +10,7 @@ mod fileops;
 mod foreign;
 mod fs_ops;
 mod git;
+mod guard;
 mod mime;
 mod network;
 mod places_watch;

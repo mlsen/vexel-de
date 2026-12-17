@@ -54,6 +54,18 @@ pub fn scan_listing(dir: &Path) -> Result<Vec<FileEntry>, String> {
     Ok(all)
 }
 
+/// The error a read reports when it panicked (the worker lives on).
+fn panicked_error() -> String {
+    vexel_i18n::t("files.err.read_crashed")
+}
+
+type Reader = fn(&Path) -> Result<Vec<FileEntry>, String>;
+
+/// `read`, with a panic turned into an error result.
+fn read_guarded(read: Reader, dir: &Path) -> Result<Vec<FileEntry>, String> {
+    crate::guard::catch("rescan", || read(dir)).unwrap_or_else(|| Err(panicked_error()))
+}
+
 pub struct ScanResult {
     pub dir: PathBuf,
     pub seq: u64,
@@ -86,6 +98,10 @@ impl Drop for ScanWorker {
 
 impl ScanWorker {
     pub fn spawn() -> Self {
+        Self::spawn_with(scan_listing)
+    }
+
+    fn spawn_with(read: Reader) -> Self {
         let queue: Shared = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let (tx, rx) = mpsc::channel();
         let q = Arc::clone(&queue);
@@ -108,7 +124,7 @@ impl ScanWorker {
                         };
                     }
                 };
-                let result = scan_listing(&dir);
+                let result = read_guarded(read, &dir);
                 if tx.send(ScanResult { dir, seq, result }).is_err() {
                     return;
                 }
@@ -181,9 +197,15 @@ impl ListingJob {
             started: Instant::now(),
             slot: Arc::clone(&slot),
         });
-        let read = move || Loaded {
-            is_dir: dir.is_dir(),
-            result: scan_listing(&dir),
+        let read = move || {
+            crate::guard::catch("listing", || Loaded {
+                is_dir: dir.is_dir(),
+                result: scan_listing(&dir),
+            })
+            .unwrap_or_else(|| Loaded {
+                is_dir: true,
+                result: Err(panicked_error()),
+            })
         };
         let finish = |slot: &Slot, loaded: Loaded| {
             let (lock, cvar) = &**slot;
@@ -230,6 +252,35 @@ impl ListingJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_survives_a_panicking_read() {
+        fn read(dir: &Path) -> Result<Vec<FileEntry>, String> {
+            if dir.ends_with("bad") {
+                panic!("bad decode");
+            }
+            Ok(Vec::new())
+        }
+        let w = ScanWorker::spawn_with(read);
+        let mut got = Vec::new();
+        for dir in ["/x/bad", "/x/good"] {
+            assert!(w.request(PathBuf::from(dir)));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut ready = w.take_ready();
+                if !ready.is_empty() {
+                    got.append(&mut ready);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no answer for {dir}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(got.len(), 2);
+        assert!(got[0].result.is_err());
+        assert_eq!(got[1].dir, Path::new("/x/good"));
+        assert!(got[1].result.is_ok());
+    }
 
     #[test]
     fn listing_job_reads_off_thread_and_flags_non_dirs() {

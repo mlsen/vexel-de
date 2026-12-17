@@ -101,8 +101,11 @@ fn run_worker(q: &'static JobQueue) {
             continue;
         };
         set_worker_busy(true);
-        let _ = cell.set(load_content(&job.path, job.max_px));
+        let content = load_guarded(&job.path, job.max_px);
+        // Cleared on the panic path too (`load_guarded` returns), or every later
+        // preview would think the worker hangs.
         set_worker_busy(false);
+        let _ = cell.set(content);
         drop(cell);
         crate::waker::wake();
     }
@@ -130,7 +133,7 @@ impl Preview {
                 let _ = std::thread::Builder::new()
                     .name("vexel-preview".into())
                     .spawn(move || {
-                        let _ = c.set(load_content(&job.path, job.max_px));
+                        let _ = c.set(load_guarded(&job.path, job.max_px));
                         crate::waker::wake();
                     });
             }
@@ -204,6 +207,12 @@ fn read_text(path: &Path) -> Option<(String, bool)> {
         truncated = true;
     }
     Some((lines.join("\n").replace('\t', "    "), truncated))
+}
+
+/// [`load_content`]; a panic (a bad image decode, ...) shows no preview instead of
+/// killing the worker and leaving the preview loading forever.
+fn load_guarded(path: &Path, max_px: u32) -> Content {
+    crate::guard::catch("preview", || load_content(path, max_px)).unwrap_or(Content::None)
 }
 
 fn load_content(path: &Path, max_px: u32) -> Content {

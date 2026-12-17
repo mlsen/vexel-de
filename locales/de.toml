@@ -935,6 +935,7 @@ smb_tools_missing = "Weder GVFS noch pkexec verfügbar (cifs-utils + polkit ben�
 nfs_tools_missing = "NFS-Mount benötigt nfs-utils + polkit (oder gvfs)."
 unmount_failed = "Aushängen fehlgeschlagen: {error}"
 mount_point_move = "Ein eingehängtes Laufwerk kann nicht verschoben werden."
+read_crashed = "Ordner konnte nicht gelesen werden (interner Fehler)"
 
 [files.ops]
 conflict_title = "Datei existiert bereits"

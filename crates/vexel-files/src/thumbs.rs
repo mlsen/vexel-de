@@ -383,11 +383,15 @@ impl ThumbnailCache {
                             crate::waker::wake();
                             continue;
                         }
-                        let outcome =
-                            match decode_thumbnail(&job.key.path, job.key.size, job.is_remote) {
-                                Some(entry) => DecodeOutcome::Ready(Arc::new(entry)),
-                                None => DecodeOutcome::Failed,
-                            };
+                        // A panicking decoder counts as a failed thumbnail; the worker
+                        // lives on and the key leaves `in_flight`.
+                        let decoded = crate::guard::catch("thumbnail", || {
+                            decode_thumbnail(&job.key.path, job.key.size, job.is_remote)
+                        });
+                        let outcome = match decoded.flatten() {
+                            Some(entry) => DecodeOutcome::Ready(Arc::new(entry)),
+                            None => DecodeOutcome::Failed,
+                        };
                         if tx.send((job.key, outcome)).is_err() {
                             break;
                         }

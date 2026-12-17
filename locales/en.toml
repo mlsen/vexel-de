@@ -935,6 +935,7 @@ smb_tools_missing = "Neither GVFS nor pkexec available (cifs-utils + polkit requ
 nfs_tools_missing = "NFS mount requires nfs-utils + polkit (or gvfs)."
 unmount_failed = "Unmount failed: {error}"
 mount_point_move = "A mounted drive cannot be moved."
+read_crashed = "Could not read the folder (internal error)"
 
 [files.ops]
 conflict_title = "File already exists"
