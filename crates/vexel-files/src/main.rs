@@ -3448,7 +3448,23 @@ impl FilesApp {
         else {
             return;
         };
-        let out = fs_ops::unique_dest_path(&dest_dir, &format!("{name}.{}", format.ext()));
+        // Never inside one of the sources (hits from different folders of a search
+        // can be selected together): the archive would include itself.
+        let mut dest_dir = dest_dir;
+        while let Some(parent) = sources
+            .iter()
+            .find(|s| s.is_dir() && !s.is_symlink() && dest_dir.starts_with(s))
+            .and_then(|s| s.parent())
+        {
+            dest_dir = parent.to_path_buf();
+        }
+        let out = match archive::reserve(&dest_dir, &format!("{name}.{}", format.ext())) {
+            Ok(out) => out,
+            Err(e) => {
+                self.set_status(e.to_string());
+                return;
+            }
+        };
         self.next_job_id += 1;
         if self.jobs.is_empty() {
             self.busy_since = Instant::now();

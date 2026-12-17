@@ -60,8 +60,9 @@ fn cancelled_err() -> String {
     vexel_i18n::t("files.compress.cancelled")
 }
 
-/// Writes `sources` into the new archive `out`. Progress goes to `ctx`
-/// (`total_bytes` must be set); a partial file is removed on error or cancel.
+/// Writes `sources` into the new archive `out`, which the caller has reserved with
+/// [`reserve`] (an empty file of ours). Progress goes to `ctx` (`total_bytes` must be
+/// set); on error or cancel `out` is removed.
 pub fn create(
     sources: &[PathBuf],
     out: &Path,
@@ -77,6 +78,37 @@ pub fn create(
         let _ = fs::remove_file(out);
     }
     r
+}
+
+/// Creates `name` (or `name (n)`) in `dir` exclusively and returns its path, so two
+/// archives started at the same moment never write into the same file.
+pub fn reserve(dir: &Path, name: &str) -> io::Result<PathBuf> {
+    for _ in 0..100 {
+        let out = crate::fs_ops::unique_dest_path(dir, name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out)
+        {
+            Ok(_) => return Ok(out),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+/// Reads a child's stderr on a thread: a chatty tool (tar warning about thousands of
+/// unreadable files) would otherwise block on a full pipe while we wait for its
+/// stdout, and neither side would ever finish.
+fn drain(stderr: Option<std::process::ChildStderr>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut e) = stderr {
+            let _ = e.read_to_end(&mut out);
+        }
+        out
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +181,8 @@ fn write_tar(
             return Err(e.to_string());
         }
     };
+    let tar_err = drain(tar.stderr.take());
+    let comp_err = drain(comp.stderr.take());
     let mut copy_err = None;
     if let (Some(mut from), Some(mut to)) = (tar.stdout.take(), comp.stdin.take()) {
         let mut buf = vec![0u8; 256 * 1024];
@@ -181,11 +215,10 @@ fn write_tar(
         let _ = tar.kill();
         let _ = comp.kill();
     }
-    let tar_out = tar.wait_with_output().map_err(|e| e.to_string())?;
-    let comp_out = comp.wait_with_output().map_err(|e| e.to_string())?;
-    if let Some(e) = copy_err {
-        return Err(e);
-    }
+    let tar_st = tar.wait().map_err(|e| e.to_string())?;
+    let comp_st = comp.wait().map_err(|e| e.to_string())?;
+    let tar_err = tar_err.join().unwrap_or_default();
+    let comp_err = comp_err.join().unwrap_or_default();
     let first_line = |b: &[u8]| {
         String::from_utf8_lossy(b)
             .lines()
@@ -193,11 +226,20 @@ fn write_tar(
             .unwrap_or("")
             .to_string()
     };
-    if !tar_out.status.success() {
-        return Err(format!("tar: {}", first_line(&tar_out.stderr)));
+    // A dead compressor (disk full) shows as a broken pipe here: its own message
+    // says more.
+    if !comp_st.success() && !comp_err.is_empty() && !ctx.cancelled() {
+        return Err(first_line(&comp_err));
     }
-    if !comp_out.status.success() {
-        return Err(first_line(&comp_out.stderr));
+    if let Some(e) = copy_err {
+        return Err(e);
+    }
+    if !tar_st.success() {
+        // tar prefixes its messages with "tar: " itself.
+        return Err(first_line(&tar_err));
+    }
+    if !comp_st.success() {
+        return Err(first_line(&comp_err));
     }
     Ok(())
 }
@@ -207,9 +249,30 @@ fn write_tar(
 // ---------------------------------------------------------------------------
 
 fn write_7z(sources: &[PathBuf], out: &Path, ctx: &mut TaskCtx) -> Result<(), String> {
+    // 7z `a` adds to an existing archive and cannot use the reserved (empty) file:
+    // write next to it and move it into place at the end.
+    let tmp = out.with_file_name(format!(
+        ".{}.vexel-{}.7z",
+        out.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp);
+    let r = write_7z_to(sources, &tmp, ctx)
+        .and_then(|()| fs::rename(&tmp, out).map_err(|e| e.to_string()));
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
+}
+
+fn write_7z_to(sources: &[PathBuf], out: &Path, ctx: &mut TaskCtx) -> Result<(), String> {
     let bin = seven_zip().ok_or_else(|| vexel_i18n::t("files.compress.tool_missing"))?;
+    // -snl: store symlinks as links (not their targets, which may be whole trees or
+    // loops); -spd: names are literal, `*` and `?` in file names are no wildcards.
     let mut child = Command::new(bin)
-        .args(["a", "-t7z", "-y", "-bso0", "-bse1", "-bsp1", "-mmt=on"])
+        .args([
+            "a", "-t7z", "-y", "-snl", "-spd", "-bso0", "-bse1", "-bsp1", "-mmt=on",
+        ])
         .arg(out)
         .arg("--")
         .args(sources)
@@ -268,9 +331,10 @@ fn write_7z(sources: &[PathBuf], out: &Path, ctx: &mut TaskCtx) -> Result<(), St
 // ---------------------------------------------------------------------------
 
 const ZIP64_LIMIT: u64 = 0xFFFF_FFFF;
-/// Files from this size get a zip64 extra in their local header up front
-/// (stored data can grow a little when deflated).
-const ZIP64_LOCAL_FROM: u64 = 0xFFFF_0000;
+/// Files from this size get a zip64 extra in their local header up front.
+/// Deflate can grow incompressible data by ~0.02 % (≈ 1 MiB at 4 GiB), so the
+/// margin below the limit must be larger than that.
+const ZIP64_LOCAL_FROM: u64 = ZIP64_LIMIT - 16 * 1024 * 1024;
 
 /// Already compressed types are stored instead of deflated.
 fn store_only(name: &str) -> bool {
@@ -484,7 +548,11 @@ impl ZipWriter<'_> {
     }
 
     fn add_file(&mut self, name: &str, path: &Path, meta: &fs::Metadata) -> Result<(), String> {
-        let mut src = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Never more than the size we measured: a file that keeps growing (or the
+        // archive itself) cannot make the archive grow without end.
+        let mut src = File::open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .take(meta.len());
         let name_b = name.as_bytes().to_vec();
         let method = if store_only(name) { 0 } else { 8 };
         let zip64 = meta.len() >= ZIP64_LOCAL_FROM;
@@ -1057,6 +1125,85 @@ mod tests {
             let names = String::from_utf8_lossy(&list.stdout);
             assert!(names.contains("-dash/x.txt"), "{f:?}: {names}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_with_many_warnings_does_not_hang() {
+        use std::os::unix::fs::PermissionsExt;
+        if !Format::TarGz.available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vexel-tarwarn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        // ~1500 warnings of ~90 bytes each: well past a 64 KiB pipe buffer.
+        for i in 0..1500 {
+            let p = src.join(format!("unreadable-file-with-a-long-name-{i:05}"));
+            fs::write(&p, "x").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let out = dir.join("o.tar.gz");
+        let mut c = ctx();
+        c.progress.total_bytes = 1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s2, o2) = (src.clone(), out.clone());
+        std::thread::spawn(move || {
+            let r = create(&[s2], &o2, Format::TarGz, &mut c);
+            let _ = tx.send(r.is_ok());
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(60));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(done.is_ok(), "tar.gz with many warnings hung");
+    }
+
+    #[test]
+    fn reserve_keeps_double_extensions_and_never_reuses() {
+        let dir = std::env::temp_dir().join(format!("vexel-reserve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = reserve(&dir, "x.tar.gz").unwrap();
+        let b = reserve(&dir, "x.tar.gz").unwrap();
+        assert_eq!(a, dir.join("x.tar.gz"));
+        assert_eq!(b, dir.join("x (1).tar.gz"));
+        assert!(crate::fs_ops::is_archive_path(&b));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seven_zip_stores_links_and_literal_names() {
+        if !Format::SevenZ.available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vexel-7z-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("d")).unwrap();
+        fs::write(dir.join("a*"), "1").unwrap();
+        fs::write(dir.join("abc"), "2").unwrap();
+        std::os::unix::fs::symlink("/usr", dir.join("d/link")).unwrap();
+        let out = dir.join("o.7z");
+        let mut c = ctx();
+        c.progress.total_bytes = 1;
+        create(
+            &[dir.join("a*"), dir.join("d")],
+            &out,
+            Format::SevenZ,
+            &mut c,
+        )
+        .unwrap();
+        let list = Command::new(seven_zip().unwrap())
+            .args(["l", "-slt"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&list.stdout);
+        assert!(!text.contains("Path = abc"), "{text}");
+        assert!(text.contains("Path = d/link"), "{text}");
+        assert!(
+            !text.contains("Path = d/link/"),
+            "link was followed: {text}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -480,10 +480,25 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
     }
 }
 
-pub fn unique_dest_path(dest_dir: &Path, name: &str) -> PathBuf {
-    let candidate = dest_dir.join(name);
-    if fs::symlink_metadata(&candidate).is_err() {
-        return candidate;
+/// `name` split where a ` (n)` goes: before the extension, and before the whole
+/// double extension for compressed tars (`a.tar.gz` → `a (1).tar.gz`, so it is still
+/// recognised as an archive).
+fn split_for_suffix(name: &str) -> (String, String) {
+    let lower = name.to_lowercase();
+    for double in [
+        ".tar.gz",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.bz2",
+        ".tar.lz",
+        ".tar.lzma",
+    ] {
+        if lower.len() > double.len() && lower.ends_with(double) {
+            let at = name.len() - double.len();
+            if name.is_char_boundary(at) {
+                return (name[..at].to_string(), name[at..].to_string());
+            }
+        }
     }
     let stem = Path::new(name)
         .file_stem()
@@ -493,6 +508,15 @@ pub fn unique_dest_path(dest_dir: &Path, name: &str) -> PathBuf {
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
+    (stem, ext)
+}
+
+pub fn unique_dest_path(dest_dir: &Path, name: &str) -> PathBuf {
+    let candidate = dest_dir.join(name);
+    if fs::symlink_metadata(&candidate).is_err() {
+        return candidate;
+    }
+    let (stem, ext) = split_for_suffix(name);
 
     for i in 1..10_000 {
         let next = dest_dir.join(format!("{stem} ({i}){ext}"));
@@ -750,13 +774,14 @@ pub fn open_terminal_in(dir: &Path) {
 }
 
 pub fn unique_dir_path(dest_dir: &Path, name: &str) -> PathBuf {
+    // symlink_metadata: a dangling link of that name also counts as taken.
     let candidate = dest_dir.join(name);
-    if !candidate.exists() {
+    if fs::symlink_metadata(&candidate).is_err() {
         return candidate;
     }
     for i in 1..1000 {
         let next = dest_dir.join(format!("{name} ({i})"));
-        if !next.exists() {
+        if fs::symlink_metadata(&next).is_err() {
             return next;
         }
     }
@@ -1024,7 +1049,7 @@ pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, Strin
         if is_real_dir {
             let folder_name = only.file_name().to_string_lossy().into_owned();
             let final_dest = unique_dir_path(dest_dir, &folder_name);
-            return match fs::rename(&only_path, &final_dest) {
+            return match rename_noreplace(&only_path, &final_dest) {
                 Ok(()) => {
                     let _ = fs::remove_dir_all(&staging_dir);
                     Ok(final_dest)
@@ -1039,7 +1064,7 @@ pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, Strin
 
     let stem = archive_folder_stem(archive);
     let final_dest = unique_dir_path(dest_dir, &stem);
-    match fs::rename(&staging_dir, &final_dest) {
+    match rename_noreplace(&staging_dir, &final_dest) {
         Ok(()) => Ok(final_dest),
         Err(e) => {
             let _ = fs::remove_dir_all(&staging_dir);
