@@ -2,7 +2,7 @@ use vexel_protocol::{Appearance, Theme};
 use vexel_ui::Color;
 
 /// Full 16-color ANSI palette + default fg/bg/cursor/selection derived from the active VEXEL theme.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TerminalPalette {
     pub bg: Color,
     pub fg: Color,

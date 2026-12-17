@@ -6,6 +6,7 @@ use vexel_ui::{
     TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
 };
 
+use crate::damage::{plan_bands, runs, BandPlan, FrameDamage, RowKey};
 use crate::grid::{GridPos, SearchMatch, TermColor, TerminalGrid, WIDE_SPACER};
 use crate::palette::TerminalPalette;
 use crate::split::{DividerLayout, PaneId, PaneLayout, PaneRect, SplitId, SplitNode};
@@ -153,6 +154,9 @@ pub struct TermRenderer {
     pub menu_rect: Option<UiRect>,
     pub menu_hits: Vec<(UiRect, TermMenuAction)>,
     pub confirm_rects: Option<(UiRect, UiRect)>,
+    /// What the canvas shows, for incremental repaints.
+    cache: Option<PaintCache>,
+    pub last_stats: PaintStats,
 }
 
 impl TermRenderer {
@@ -174,6 +178,8 @@ impl TermRenderer {
             menu_rect: None,
             menu_hits: Vec::new(),
             confirm_rects: None,
+            cache: None,
+            last_stats: PaintStats::default(),
         }
     }
 
@@ -348,6 +354,15 @@ impl TermRenderer {
             .map(|p| p.rect)
     }
 
+    /// Forgets what was painted last; the next `render` repaints everything.
+    pub fn invalidate(&mut self) {
+        self.cache = None;
+    }
+
+    /// Paints the frame into `canvas`, which must still hold the previous frame. Only rows
+    /// whose content changed are repainted when nothing frame-wide changed (size, scale, font,
+    /// palette, layout, focus, hover, selection, scroll position, overlays); `force_full`
+    /// requests a complete repaint (e.g. when the caller draws on top of the canvas itself).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -363,30 +378,32 @@ impl TermRenderer {
         active_pane: PaneId,
         dragging_divider: Option<SplitId>,
         dragging_scrollbar: Option<PaneId>,
-        mut search: Option<SearchOverlay<'_>>,
+        search: Option<SearchOverlay<'_>>,
         context_menu: Option<TermContextMenu>,
         show_close_confirm: bool,
         font_pt: f32,
         active_profile: &str,
         window_focused: bool,
         buf_scale: f32,
-    ) {
-        self.tab_hits.clear();
-        self.pane_layouts.clear();
-        self.divider_layouts.clear();
-        self.pane_scrollbars.clear();
-        self.search_input_draw = None;
-        self.menu_rect = None;
-        self.menu_hits.clear();
-        self.confirm_rects = None;
+        force_full: bool,
+    ) -> FrameDamage {
         self.render_scale = buf_scale;
+        self.pane_scrollbars.clear();
 
         let Some(&(_, grid)) = panes
             .iter()
             .find(|&&(id, _)| id == active_pane)
             .or_else(|| panes.first())
         else {
-            return;
+            self.cache = None;
+            self.tab_hits.clear();
+            self.pane_layouts.clear();
+            self.divider_layouts.clear();
+            self.search_input_draw = None;
+            self.menu_rect = None;
+            self.menu_hits.clear();
+            self.confirm_rects = None;
+            return FrameDamage::Full;
         };
 
         let w = canvas.width() as i32;
@@ -404,11 +421,510 @@ impl TermRenderer {
         self.atlas
             .ensure_metrics(text, &mono_font, size_px, term_cfg.line_height);
 
-        // Clear full terminal background
-        canvas.clear(palette.bg);
-
-        // 1. Sleek Top Tab Bar
         let tab_h = (TABBAR_HEIGHT_LOGICAL as f32 * s).round() as i32;
+        self.pane_layouts.clear();
+        self.divider_layouts.clear();
+        let content_bounds = PaneRect {
+            x: 0,
+            y: tab_h,
+            w: w.max(1),
+            h: (h - tab_h).max(1),
+        };
+        tree.layout(
+            content_bounds,
+            Self::divider_px(buf_scale),
+            &mut self.pane_layouts,
+            &mut self.divider_layouts,
+        );
+
+        let overlay =
+            force_full || search.is_some() || context_menu.is_some() || show_close_confirm;
+        let frame_key = FrameKey {
+            size: (w, h),
+            scale_bits: buf_scale.to_bits(),
+            font_pt_bits: font_pt.to_bits(),
+            palette: palette.clone(),
+            term_cfg: term_cfg.clone(),
+            theme_bits: [
+                theme.typography.ui_font.clone(),
+                mono_font.clone(),
+                theme.colors.border.clone(),
+                theme.colors.accent.clone(),
+                theme.colors.text_muted.clone(),
+            ],
+            active_tab,
+            active_pane,
+            window_focused,
+            dragging_divider,
+            dragging_scrollbar,
+            hovered_divider: self.hovered_divider,
+            hovered_scrollbar: self.hovered_scrollbar,
+            panes: self.pane_layouts.clone(),
+            dividers: self.divider_layouts.clone(),
+            pane_state: self
+                .pane_layouts
+                .iter()
+                .map(|pl| {
+                    panes
+                        .iter()
+                        .find(|&&(id, _)| id == pl.pane_id)
+                        .map(|&(_, g)| PaneStateKey::of(g))
+                })
+                .collect(),
+            overlay,
+        };
+        let tabbar_key = TabbarKey {
+            titles: tab_titles.to_vec(),
+            active_tab,
+            hovered_tab: self.hovered_tab,
+            profile: active_profile.to_string(),
+            meta: (grid.cols, grid.rows, grid.scroll_offset),
+        };
+
+        let ctx = FrameCtx {
+            theme,
+            term_cfg,
+            palette,
+            panes,
+            active_pane,
+            window_focused,
+            dragging_scrollbar,
+            size_px,
+            s,
+            w,
+            h,
+            tab_h,
+        };
+
+        if !overlay {
+            if let Some(cache) = self.cache.take() {
+                if cache.frame == frame_key {
+                    let tabbar_changed = cache.tabbar != tabbar_key;
+                    if let Some((damage, pane_caches)) = self.render_partial(
+                        canvas,
+                        text,
+                        &ctx,
+                        &cache,
+                        tabbar_changed,
+                        |r, c, t| {
+                            r.draw_tabbar(
+                                c,
+                                t,
+                                theme,
+                                palette,
+                                tab_titles,
+                                active_tab,
+                                grid,
+                                font_pt,
+                                active_profile,
+                                &mono_font,
+                                s,
+                                w,
+                                tab_h,
+                            )
+                        },
+                    ) {
+                        self.cache = Some(PaintCache {
+                            frame: frame_key,
+                            tabbar: tabbar_key,
+                            panes: pane_caches,
+                        });
+                        return damage;
+                    }
+                }
+            }
+        }
+
+        // Full repaint.
+        self.search_input_draw = None;
+        self.menu_rect = None;
+        self.menu_hits.clear();
+        self.confirm_rects = None;
+        canvas.clear(palette.bg);
+        self.draw_tabbar(
+            canvas,
+            text,
+            theme,
+            palette,
+            tab_titles,
+            active_tab,
+            grid,
+            font_pt,
+            active_profile,
+            &mono_font,
+            s,
+            w,
+            tab_h,
+        );
+        let matches = search.as_ref().map(|so| (so.matches, so.active_idx));
+        let pane_caches = self.paint_panes_full(canvas, text, &ctx, matches);
+        self.draw_dividers_and_overlays(
+            canvas,
+            text,
+            theme,
+            palette,
+            dragging_divider,
+            search,
+            context_menu,
+            show_close_confirm,
+            &mono_font,
+            s,
+            w,
+            h,
+            tab_h,
+        );
+        self.cache = Some(PaintCache {
+            frame: frame_key,
+            tabbar: tabbar_key,
+            panes: pane_caches,
+        });
+        let area = w as u64 * h as u64;
+        self.last_stats = PaintStats {
+            full: true,
+            rendered_px: area,
+            copied_px: 0,
+            damaged_px: area,
+        };
+        FrameDamage::Full
+    }
+
+    fn pane_geom(&self, rect: PaneRect, grid: &TerminalGrid, s: f32) -> PaneGeom {
+        let pad_x = (self.padding_logical as f32 * s).round() as i32;
+        let pad_y = ((self.padding_logical * 4 / 5) as f32 * s).round() as i32;
+        let cw = self.atlas.cell_w;
+        let ch = self.atlas.cell_h.max(1);
+        let oy = rect.y + pad_y;
+        // Rows are painted while they fit completely inside the pane.
+        let fit = ((rect.bottom() - oy).max(0) / ch) as usize;
+        let (bar_x, _) = scrollbar_x(rect, s);
+        PaneGeom {
+            rect,
+            ox: rect.x + pad_x,
+            oy,
+            pad_y,
+            strip_x: (bar_x.floor() as i32).clamp(rect.x, rect.right()),
+            n: grid.rows.min(fit),
+            cw,
+            ch,
+        }
+    }
+
+    fn row_style<'a>(
+        ctx: &FrameCtx<'a>,
+        grid: &TerminalGrid,
+        pane_focused: bool,
+        matches: Option<(&'a [SearchMatch], usize)>,
+    ) -> RowStyle<'a> {
+        RowStyle {
+            palette: ctx.palette,
+            bold_is_bright: ctx.term_cfg.bold_is_bright,
+            cursor_vis: grid.cursor_visible && grid.scroll_offset == 0,
+            pane_focused,
+            cursor_style: match grid.cursor_shape_override {
+                Some(1 | 2) => CursorStyle::Block,
+                Some(3 | 4) => CursorStyle::Underline,
+                Some(5 | 6) => CursorStyle::Beam,
+                _ => ctx.term_cfg.cursor_style,
+            },
+            size_px: ctx.size_px,
+            s: ctx.s,
+            matches,
+        }
+    }
+
+    /// Paints every pane completely onto a cleared canvas and returns what was painted.
+    fn paint_panes_full(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        ctx: &FrameCtx<'_>,
+        matches: Option<(&[SearchMatch], usize)>,
+    ) -> Vec<PaneCache> {
+        let layouts = self.pane_layouts.clone();
+        let multi_pane = layouts.len() > 1;
+        let mut caches = Vec::with_capacity(layouts.len());
+        for pane_layout in &layouts {
+            let Some(&(_, p_grid)) = ctx.panes.iter().find(|&&(id, _)| id == pane_layout.pane_id)
+            else {
+                caches.push(PaneCache::default());
+                continue;
+            };
+            let rect = pane_layout.rect;
+            let is_active_pane = pane_layout.pane_id == ctx.active_pane;
+            let st = Self::row_style(
+                ctx,
+                p_grid,
+                ctx.window_focused && is_active_pane,
+                if is_active_pane { matches } else { None },
+            );
+            let geom = self.pane_geom(rect, p_grid, ctx.s);
+
+            if multi_pane && is_active_pane {
+                let bar_h = accent_bar_h(ctx.s);
+                canvas.fill_rect_fast(rect.x, rect.y, rect.w, bar_h, ctx.palette.accent);
+            }
+
+            let mut rows = Vec::with_capacity(geom.n);
+            for row in 0..geom.n {
+                draw_row(
+                    &mut self.atlas,
+                    text,
+                    canvas,
+                    &st,
+                    &geom,
+                    p_grid,
+                    row,
+                    geom.row_clip(row),
+                );
+                let mut key = row_key(p_grid, row, st.cursor_vis);
+                fill_overflow(&mut self.atlas, text, &mut key, p_grid.cols, ctx.size_px);
+                rows.push(key);
+            }
+
+            // Interactive right-edge scrollbar per pane
+            let sb = pane_scrollbar(p_grid, rect, geom.pad_y, ctx.s);
+            if let Some(sb) = sb {
+                let is_drag = ctx.dragging_scrollbar == Some(pane_layout.pane_id);
+                let is_hov = self.hovered_scrollbar == Some(pane_layout.pane_id);
+                sb.render(
+                    canvas,
+                    is_hov || p_grid.scroll_offset > 0,
+                    is_drag,
+                    ctx.theme,
+                );
+                self.pane_scrollbars.push((pane_layout.pane_id, sb));
+            }
+
+            // Subtle inactive-pane veil when multiple split panes are visible
+            if multi_pane && !is_active_pane {
+                canvas.fill_rect_fast(rect.x, rect.y, rect.w, rect.h, INACTIVE_VEIL);
+            }
+            caches.push(PaneCache {
+                rows,
+                scrollbar: sb.map(|m| (m.track, m.thumb)),
+            });
+        }
+        caches
+    }
+
+    /// Repaints only what changed since `cache` was painted. Returns `None` (having drawn
+    /// nothing) when the frame can't be done incrementally.
+    fn render_partial(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        ctx: &FrameCtx<'_>,
+        cache: &PaintCache,
+        tabbar_changed: bool,
+        draw_tabbar: impl FnOnce(&mut Self, &mut Canvas, &mut TextEngine),
+    ) -> Option<(FrameDamage, Vec<PaneCache>)> {
+        let layouts = self.pane_layouts.clone();
+        if cache.panes.len() != layouts.len() || ctx.w <= 0 || ctx.h <= 0 {
+            return None;
+        }
+        let canvas_clip = Clip {
+            x0: 0,
+            y0: ctx.tab_h,
+            x1: ctx.w,
+            y1: ctx.h,
+        };
+
+        // Phase 1: plan every pane without drawing, so bailing out leaves the canvas intact.
+        struct PanePlan<'g> {
+            layout: PaneLayout,
+            grid: &'g TerminalGrid,
+            geom: PaneGeom,
+            rows: Vec<RowKey>,
+            plan: BandPlan,
+            sb: Option<ScrollbarMetrics>,
+            sb_changed: bool,
+        }
+        let mut plans: Vec<Option<PanePlan<'_>>> = Vec::with_capacity(layouts.len());
+        for (i, pl) in layouts.iter().enumerate() {
+            let Some(&(_, grid)) = ctx.panes.iter().find(|&&(id, _)| id == pl.pane_id) else {
+                plans.push(None);
+                continue;
+            };
+            let rect = pl.rect;
+            let rect_clip = Clip::of(rect);
+            if canvas_clip.intersect(rect_clip) != rect_clip {
+                return None;
+            }
+            // Bands assume nothing else is painted over the pane.
+            let overlaps_pane = layouts
+                .iter()
+                .enumerate()
+                .any(|(j, o)| j != i && !rect_clip.intersect(Clip::of(o.rect)).is_empty());
+            let overlaps_divider = self
+                .divider_layouts
+                .iter()
+                .any(|d| !rect_clip.intersect(Clip::of(d.rect)).is_empty());
+            if overlaps_pane || overlaps_divider {
+                return None;
+            }
+
+            let geom = self.pane_geom(rect, grid, ctx.s);
+            let old = &cache.panes[i];
+            if old.rows.len() != geom.n {
+                return None;
+            }
+            let cursor_vis = grid.cursor_visible && grid.scroll_offset == 0;
+            let mut rows = Vec::with_capacity(geom.n);
+            for (row, old_key) in old.rows.iter().enumerate() {
+                let mut key = row_key(grid, row, cursor_vis);
+                if key.same(old_key) {
+                    key.overflow_up = old_key.overflow_up;
+                    key.overflow_down = old_key.overflow_down;
+                } else {
+                    fill_overflow(&mut self.atlas, text, &mut key, grid.cols, ctx.size_px);
+                }
+                rows.push(key);
+            }
+            let plan = plan_bands(&old.rows, &rows);
+
+            let sb = pane_scrollbar(grid, rect, geom.pad_y, ctx.s);
+            let sb_changed = sb.map(|m| (m.track, m.thumb)) != old.scrollbar;
+            if sb_changed {
+                if let Some(m) = sb {
+                    // The scrollbar is anti-aliased and drawn unclipped: it must stay inside
+                    // the strip that gets repainted for it.
+                    let inside = m.track.x >= geom.strip_x as f32
+                        && m.track.x + m.track.w <= rect.right() as f32
+                        && m.track.y >= rect.y as f32
+                        && m.track.y + m.track.h <= rect.bottom() as f32;
+                    if !inside {
+                        return None;
+                    }
+                }
+            }
+            plans.push(Some(PanePlan {
+                layout: *pl,
+                grid,
+                geom,
+                rows,
+                plan,
+                sb,
+                sb_changed,
+            }));
+        }
+
+        // Phase 2: execute.
+        let mut damage: Vec<Rect> = Vec::new();
+        let mut stats = PaintStats::default();
+        if tabbar_changed {
+            let bar = Clip {
+                x0: 0,
+                y0: 0,
+                x1: ctx.w,
+                y1: ctx.tab_h,
+            };
+            fill_exact(canvas, bar, premul_bytes(ctx.palette.bg));
+            draw_tabbar(self, canvas, text);
+            stats.rendered_px += bar.area();
+            damage.push(bar.to_rect());
+        }
+
+        let bg = premul_bytes(ctx.palette.bg);
+        let multi_pane = layouts.len() > 1;
+        let mut caches = Vec::with_capacity(layouts.len());
+        for pp in plans {
+            let Some(pp) = pp else {
+                caches.push(PaneCache::default());
+                continue;
+            };
+            let geom = pp.geom;
+            let is_active_pane = pp.layout.pane_id == ctx.active_pane;
+            let st = Self::row_style(ctx, pp.grid, ctx.window_focused && is_active_pane, None);
+            let deco = PaneDeco {
+                multi_pane,
+                is_active_pane,
+                accent: ctx.palette.accent,
+                accent_h: accent_bar_h(ctx.s),
+            };
+
+            for &(dst, src) in &pp.plan.copies {
+                copy_band(canvas, &geom, dst, src);
+                stats.copied_px += geom.band_clip(dst, dst).area();
+            }
+            for (a, b) in runs(&pp.plan.repaint) {
+                let clip = geom.band_clip(a, b);
+                fill_exact(canvas, clip, bg);
+                deco.under(canvas, clip, geom.rect);
+                let first = a.saturating_sub(1);
+                let last = (b + 1).min(geom.n - 1);
+                for row in first..=last {
+                    let row_clip = clip.intersect(geom.row_clip(row));
+                    draw_row(
+                        &mut self.atlas,
+                        text,
+                        canvas,
+                        &st,
+                        &geom,
+                        pp.grid,
+                        row,
+                        row_clip,
+                    );
+                }
+                deco.over(canvas, clip, geom.rect);
+                stats.rendered_px += clip.area();
+            }
+            for (a, b) in runs(&pp.plan.touched()) {
+                damage.push(geom.band_clip(a, b).to_rect());
+            }
+
+            if pp.sb_changed {
+                let clip = geom.strip_clip();
+                fill_exact(canvas, clip, bg);
+                deco.under(canvas, clip, geom.rect);
+                if let Some(sb) = pp.sb {
+                    let is_drag = ctx.dragging_scrollbar == Some(pp.layout.pane_id);
+                    let is_hov = self.hovered_scrollbar == Some(pp.layout.pane_id);
+                    sb.render(
+                        canvas,
+                        is_hov || pp.grid.scroll_offset > 0,
+                        is_drag,
+                        ctx.theme,
+                    );
+                }
+                deco.over(canvas, clip, geom.rect);
+                stats.rendered_px += clip.area();
+                damage.push(clip.to_rect());
+            }
+            if let Some(sb) = pp.sb {
+                self.pane_scrollbars.push((pp.layout.pane_id, sb));
+            }
+            caches.push(PaneCache {
+                rows: pp.rows,
+                scrollbar: pp.sb.map(|m| (m.track, m.thumb)),
+            });
+        }
+
+        let damage = FrameDamage::Rects(damage);
+        stats.damaged_px = damage.area(ctx.w, ctx.h);
+        self.last_stats = stats;
+        Some((damage, caches))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tabbar(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        theme: &Theme,
+        palette: &TerminalPalette,
+        tab_titles: &[String],
+        active_tab: usize,
+        grid: &TerminalGrid,
+        font_pt: f32,
+        active_profile: &str,
+        mono_font: &str,
+        s: f32,
+        w: i32,
+        tab_h: i32,
+    ) {
+        self.tab_hits.clear();
+        let mono_font = mono_font.to_string();
+        // 1. Sleek Top Tab Bar
         canvas.fill_rect_fast(0, 0, w, tab_h, palette.tabbar_bg);
         canvas.fill_rect_fast(
             0,
@@ -664,266 +1180,27 @@ impl TermRenderer {
             },
         );
         self.tab_hits.push((plus_rect, TabBarHit::NewTab));
+    }
 
-        // 2. Terminal Cell Grid(s) — arbitrary 2D binary split-pane layout!
-        let pad_x = (self.padding_logical as f32 * s).round() as i32;
-        let pad_y = ((self.padding_logical * 4 / 5) as f32 * s).round() as i32;
-        let content_bounds = PaneRect {
-            x: 0,
-            y: tab_h,
-            w: w.max(1),
-            h: (h - tab_h).max(1),
-        };
-        let div_px = Self::divider_px(buf_scale);
-        tree.layout(
-            content_bounds,
-            div_px,
-            &mut self.pane_layouts,
-            &mut self.divider_layouts,
-        );
-
-        let cw = self.atlas.cell_w;
-        let ch = self.atlas.cell_h;
-        let multi_pane = self.pane_layouts.len() > 1;
-
-        for pane_layout in &self.pane_layouts {
-            let Some(&(_, p_grid)) = panes.iter().find(|&&(id, _)| id == pane_layout.pane_id)
-            else {
-                continue;
-            };
-            let rect = pane_layout.rect;
-            let ox = rect.x + pad_x;
-            let oy = rect.y + pad_y;
-            let slot_right = rect.right();
-            let slot_bottom = rect.bottom();
-
-            let is_active_pane = pane_layout.pane_id == active_pane;
-            let pane_focused = window_focused && is_active_pane;
-
-            if multi_pane && is_active_pane {
-                let bar_h = (2.0 * s).round().max(2.0) as i32;
-                canvas.fill_rect_fast(rect.x, rect.y, rect.w, bar_h, palette.accent);
-            }
-
-            let cursor_vis = p_grid.cursor_visible && p_grid.scroll_offset == 0;
-            let pane_search = if is_active_pane {
-                search.as_ref()
-            } else {
-                None
-            };
-            let effective_cursor_style = match p_grid.cursor_shape_override {
-                Some(1 | 2) => CursorStyle::Block,
-                Some(3 | 4) => CursorStyle::Underline,
-                Some(5 | 6) => CursorStyle::Beam,
-                _ => term_cfg.cursor_style,
-            };
-
-            // Pre-index search matches for visible rows (O(matches) once instead of O(rows*cols*matches))
-            let mut row_matches: Vec<(usize, usize, bool)> = Vec::new();
-
-            for row in 0..p_grid.rows {
-                let Some(line) = p_grid.visible_row(row) else {
-                    continue;
-                };
-                let cell_y = oy + (row as i32) * ch;
-                if cell_y + ch > slot_bottom {
-                    break;
-                }
-                let abs_line = p_grid.abs_line_for_visible_row(row);
-                row_matches.clear();
-                if let Some(so) = pane_search {
-                    for (mi, m) in so.matches.iter().enumerate() {
-                        if m.abs_line == abs_line {
-                            row_matches.push((m.col_start, m.col_end, mi == so.active_idx));
-                        }
-                    }
-                }
-
-                for (col, &cell) in line.iter().enumerate().take(p_grid.cols) {
-                    let cell_x = ox + (col as i32) * cw;
-                    if cell_x + cw > slot_right {
-                        break;
-                    }
-
-                    let is_cursor =
-                        cursor_vis && row == p_grid.cursor_row && col == p_grid.cursor_col;
-                    // Right half of a double-width character: the left cell painted
-                    // background and glyph across both columns already.
-                    let is_spacer = cell.ch == WIDE_SPACER
-                        && col > 0
-                        && line[col - 1].ch != WIDE_SPACER
-                        && line[col - 1].ch != ' ';
-                    if is_spacer && !is_cursor {
-                        continue;
-                    }
-                    let is_wide = cell.ch != WIDE_SPACER
-                        && line.get(col + 1).is_some_and(|n| n.ch == WIDE_SPACER)
-                        && cell_x + 2 * cw <= slot_right;
-                    let fill_w = if is_wide { 2 * cw } else { cw };
-                    let is_sel = p_grid.is_selected(row, col);
-
-                    let mut match_kind: u8 = 0; // 1 = match, 2 = active match
-                    for &(c0, c1, is_act) in &row_matches {
-                        if col >= c0 && col < c1 {
-                            match_kind = if is_act { 2 } else { 1 };
-                            break;
-                        }
-                    }
-
-                    let mut fg_col = resolve_color(
-                        cell.fg,
-                        palette,
-                        true,
-                        cell.flags.bold && term_cfg.bold_is_bright,
-                    );
-                    let mut bg_col = resolve_color(cell.bg, palette, false, false);
-                    if cell.flags.inverse {
-                        std::mem::swap(&mut fg_col, &mut bg_col);
-                    }
-                    if cell.flags.dim {
-                        fg_col = fg_col.with_alpha(155);
-                    }
-
-                    // Cell background fill (skip default bg unless inverted/selected/match/cursor!)
-                    let is_block_cursor =
-                        is_cursor && pane_focused && effective_cursor_style == CursorStyle::Block;
-                    if is_block_cursor {
-                        canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, palette.cursor);
-                        fg_col = palette.bg.with_alpha(255);
-                    } else {
-                        if bg_col != palette.bg || cell.flags.inverse {
-                            canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, bg_col);
-                        }
-                        if match_kind == 2 {
-                            canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, palette.accent);
-                            fg_col = palette.bg.with_alpha(255);
-                        } else if match_kind == 1 {
-                            canvas.fill_rect_fast(
-                                cell_x,
-                                cell_y,
-                                fill_w,
-                                ch,
-                                Color::rgba(229, 160, 67, 130),
-                            );
-                        }
-                        if is_sel {
-                            canvas.fill_rect_fast(cell_x, cell_y, fill_w, ch, palette.selection_bg);
-                        }
-                    }
-
-                    if cell.ch != ' ' && cell.ch != '\0' {
-                        if matches!(cell.ch, '\u{E0B0}' | '\u{E0B2}') {
-                            draw_powerline_triangle(
-                                canvas,
-                                cell_x,
-                                cell_y,
-                                cw,
-                                ch,
-                                fg_col,
-                                cell.ch == '\u{E0B0}',
-                            );
-                        } else {
-                            let glyph_y_offset = self.atlas.glyph_y_offset;
-                            let glyph = self.atlas.get_or_rasterize(
-                                text,
-                                cell.ch,
-                                size_px,
-                                cell.flags.bold,
-                                cell.flags.italic,
-                            );
-                            if glyph.width > 0 && glyph.height > 0 {
-                                canvas.blit_alpha_mask(
-                                    &glyph.mask,
-                                    glyph.width,
-                                    glyph.height,
-                                    cell_x + glyph.offset_x,
-                                    cell_y + glyph.offset_y + glyph_y_offset,
-                                    fg_col,
-                                );
-                            }
-                        }
-                    }
-
-                    if cell.flags.underline {
-                        let line_t = (1.0 * s).round().max(1.0) as i32;
-                        canvas.fill_rect_fast(
-                            cell_x,
-                            cell_y + ch - line_t - 1,
-                            fill_w,
-                            line_t,
-                            fg_col,
-                        );
-                    }
-                    if cell.flags.strikethrough {
-                        let line_t = (1.0 * s).round().max(1.0) as i32;
-                        canvas.fill_rect_fast(cell_x, cell_y + ch / 2, fill_w, line_t, fg_col);
-                    }
-
-                    // Non-block focused cursor (Beam / Underline) and unfocused cursor indicator
-                    if is_cursor && pane_focused {
-                        let t = (2.0 * s).round().max(2.0) as i32;
-                        match effective_cursor_style {
-                            CursorStyle::Block => {}
-                            CursorStyle::Beam => {
-                                canvas.fill_rect_fast(cell_x, cell_y, t, ch, palette.cursor);
-                            }
-                            CursorStyle::Underline => {
-                                canvas.fill_rect_fast(
-                                    cell_x,
-                                    cell_y + ch - t,
-                                    cw,
-                                    t,
-                                    palette.cursor,
-                                );
-                            }
-                        }
-                    } else if is_cursor && !pane_focused {
-                        let t = (1.0 * s).round().max(1.0) as i32;
-                        canvas.fill_rect_fast(cell_x, cell_y, cw, t, palette.cursor);
-                        canvas.fill_rect_fast(cell_x, cell_y + ch - t, cw, t, palette.cursor);
-                        canvas.fill_rect_fast(cell_x, cell_y, t, ch, palette.cursor);
-                        canvas.fill_rect_fast(cell_x + cw - t, cell_y, t, ch, palette.cursor);
-                    }
-                }
-            }
-
-            // 3. Interactive right-edge scrollbar per pane
-            let sb_len = p_grid.scrollback.len();
-            if sb_len > 0 && !p_grid.is_alt_screen() {
-                let track_y = (rect.y + pad_y) as f32;
-                let track_h = (rect.h - pad_y * 2).max(20) as f32;
-                let bar_w = (5.0 * s).round().max(4.0);
-                let bar_x = (slot_right as f32) - bar_w - (3.0 * s);
-                let top_offset = sb_len.saturating_sub(p_grid.scroll_offset);
-                if let Some(sb) = ScrollbarMetrics::compute(
-                    bar_x,
-                    track_y,
-                    bar_w,
-                    track_h,
-                    sb_len + p_grid.rows,
-                    p_grid.rows,
-                    top_offset,
-                    24.0 * s,
-                ) {
-                    let is_drag = dragging_scrollbar == Some(pane_layout.pane_id);
-                    let is_hov = self.hovered_scrollbar == Some(pane_layout.pane_id);
-                    sb.render(canvas, is_hov || p_grid.scroll_offset > 0, is_drag, theme);
-                    self.pane_scrollbars.push((pane_layout.pane_id, sb));
-                }
-            }
-
-            // Subtle inactive-pane veil when multiple split panes are visible
-            if multi_pane && !is_active_pane {
-                canvas.fill_rect(
-                    rect.x as f32,
-                    rect.y as f32,
-                    rect.w as f32,
-                    rect.h as f32,
-                    Color::rgba(0, 0, 0, 34),
-                );
-            }
-        }
-
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dividers_and_overlays(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        theme: &Theme,
+        palette: &TerminalPalette,
+        dragging_divider: Option<SplitId>,
+        mut search: Option<SearchOverlay<'_>>,
+        context_menu: Option<TermContextMenu>,
+        show_close_confirm: bool,
+        mono_font: &str,
+        s: f32,
+        w: i32,
+        h: i32,
+        tab_h: i32,
+    ) {
+        let ui_font = theme.typography.ui_font.clone();
+        let mono_font = mono_font.to_string();
         // 3b. Render split dividers (accent highlight on hover or active drag)
         for div in &self.divider_layouts {
             let highlighted = dragging_divider == Some(div.split_id)
@@ -1161,6 +1438,611 @@ impl TermRenderer {
     }
 }
 
+/// Darkening veil over inactive split panes.
+const INACTIVE_VEIL: Color = Color::rgba(0, 0, 0, 34);
+
+/// Pixel statistics of the last `render` call (for tests and diagnostics).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PaintStats {
+    pub full: bool,
+    /// Pixels repainted from the grid / chrome.
+    pub rendered_px: u64,
+    /// Pixels moved within the canvas (scrolled content).
+    pub copied_px: u64,
+    /// Pixels reported as damaged to the compositor.
+    pub damaged_px: u64,
+}
+
+/// Frame-wide inputs; any change forces a full repaint.
+#[derive(Clone, PartialEq)]
+struct FrameKey {
+    size: (i32, i32),
+    scale_bits: u32,
+    font_pt_bits: u32,
+    palette: TerminalPalette,
+    term_cfg: TerminalConfig,
+    theme_bits: [String; 5],
+    active_tab: usize,
+    active_pane: PaneId,
+    window_focused: bool,
+    dragging_divider: Option<SplitId>,
+    dragging_scrollbar: Option<PaneId>,
+    hovered_divider: Option<SplitId>,
+    hovered_scrollbar: Option<PaneId>,
+    panes: Vec<PaneLayout>,
+    dividers: Vec<DividerLayout>,
+    pane_state: Vec<Option<PaneStateKey>>,
+    overlay: bool,
+}
+
+/// Per-pane state that shifts or recolours the whole grid.
+#[derive(Clone, PartialEq)]
+struct PaneStateKey {
+    cols: usize,
+    rows: usize,
+    scroll_offset: usize,
+    alt_screen: bool,
+    selection: Option<(GridPos, GridPos)>,
+    cursor_shape_override: Option<u8>,
+}
+
+impl PaneStateKey {
+    fn of(grid: &TerminalGrid) -> Self {
+        Self {
+            cols: grid.cols,
+            rows: grid.rows,
+            scroll_offset: grid.scroll_offset,
+            alt_screen: grid.is_alt_screen(),
+            selection: grid.normalized_selection(),
+            cursor_shape_override: grid.cursor_shape_override,
+        }
+    }
+}
+
+/// Everything the tab bar shows; a change repaints just the tab bar.
+#[derive(Clone, PartialEq)]
+struct TabbarKey {
+    titles: Vec<String>,
+    active_tab: usize,
+    hovered_tab: Option<TabBarHit>,
+    profile: String,
+    meta: (usize, usize, usize),
+}
+
+/// What the canvas currently shows.
+struct PaintCache {
+    frame: FrameKey,
+    tabbar: TabbarKey,
+    /// Parallel to `TermRenderer::pane_layouts`.
+    panes: Vec<PaneCache>,
+}
+
+#[derive(Default)]
+struct PaneCache {
+    rows: Vec<RowKey>,
+    scrollbar: Option<(UiRect, UiRect)>,
+}
+
+struct FrameCtx<'a> {
+    theme: &'a Theme,
+    term_cfg: &'a TerminalConfig,
+    palette: &'a TerminalPalette,
+    panes: &'a [(PaneId, &'a TerminalGrid)],
+    active_pane: PaneId,
+    window_focused: bool,
+    dragging_scrollbar: Option<PaneId>,
+    size_px: f32,
+    s: f32,
+    w: i32,
+    h: i32,
+    tab_h: i32,
+}
+
+struct RowStyle<'a> {
+    palette: &'a TerminalPalette,
+    bold_is_bright: bool,
+    cursor_vis: bool,
+    pane_focused: bool,
+    cursor_style: CursorStyle,
+    size_px: f32,
+    s: f32,
+    matches: Option<(&'a [SearchMatch], usize)>,
+}
+
+/// Half-open pixel rectangle `[x0, x1) × [y0, y1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Clip {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl Clip {
+    fn of(r: PaneRect) -> Self {
+        Self {
+            x0: r.x,
+            y0: r.y,
+            x1: r.right(),
+            y1: r.bottom(),
+        }
+    }
+
+    fn intersect(self, o: Clip) -> Clip {
+        Clip {
+            x0: self.x0.max(o.x0),
+            y0: self.y0.max(o.y0),
+            x1: self.x1.min(o.x1),
+            y1: self.y1.min(o.y1),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    fn area(self) -> u64 {
+        if self.is_empty() {
+            0
+        } else {
+            (self.x1 - self.x0) as u64 * (self.y1 - self.y0) as u64
+        }
+    }
+
+    fn to_rect(self) -> Rect {
+        Rect {
+            x: self.x0,
+            y: self.y0,
+            w: (self.x1 - self.x0).max(0),
+            h: (self.y1 - self.y0).max(0),
+        }
+    }
+}
+
+/// Pixel geometry of one pane. The text area `[rect.x, strip_x)` is cut into one band per
+/// painted row (the first and last band also cover the pane's top/bottom padding); the
+/// scrollbar lives in the strip `[strip_x, rect.right())`. Bands and strip tile the pane.
+#[derive(Debug, Clone, Copy)]
+struct PaneGeom {
+    rect: PaneRect,
+    ox: i32,
+    oy: i32,
+    pad_y: i32,
+    strip_x: i32,
+    /// Number of painted rows (= bands).
+    n: usize,
+    cw: i32,
+    ch: i32,
+}
+
+impl PaneGeom {
+    fn band_top(&self, b: usize) -> i32 {
+        if b == 0 {
+            self.rect.y
+        } else {
+            self.oy + b as i32 * self.ch
+        }
+    }
+
+    fn band_bottom(&self, b: usize) -> i32 {
+        if b + 1 >= self.n {
+            self.rect.bottom()
+        } else {
+            self.oy + (b as i32 + 1) * self.ch
+        }
+    }
+
+    /// Bands `a..=b` of the text area.
+    fn band_clip(&self, a: usize, b: usize) -> Clip {
+        Clip {
+            x0: self.rect.x,
+            y0: self.band_top(a),
+            x1: self.strip_x,
+            y1: self.band_bottom(b),
+        }
+    }
+
+    /// Where row `row` may paint: its own band and the two neighbouring ones (tall glyphs).
+    fn row_clip(&self, row: usize) -> Clip {
+        let last = self.n.saturating_sub(1);
+        self.band_clip(row.saturating_sub(1), (row + 1).min(last))
+    }
+
+    fn strip_clip(&self) -> Clip {
+        Clip {
+            x0: self.strip_x,
+            y0: self.rect.y,
+            x1: self.rect.right(),
+            y1: self.rect.bottom(),
+        }
+    }
+}
+
+/// Pane decorations painted below (accent bar) and above (inactive veil) the cells.
+struct PaneDeco {
+    multi_pane: bool,
+    is_active_pane: bool,
+    accent: Color,
+    accent_h: i32,
+}
+
+impl PaneDeco {
+    fn under(&self, canvas: &mut Canvas, clip: Clip, rect: PaneRect) {
+        if self.multi_pane && self.is_active_pane {
+            fill_clip(
+                canvas,
+                clip,
+                rect.x,
+                rect.y,
+                rect.w,
+                self.accent_h,
+                self.accent,
+            );
+        }
+    }
+
+    fn over(&self, canvas: &mut Canvas, clip: Clip, rect: PaneRect) {
+        if self.multi_pane && !self.is_active_pane {
+            fill_clip(canvas, clip, rect.x, rect.y, rect.w, rect.h, INACTIVE_VEIL);
+        }
+    }
+}
+
+fn accent_bar_h(s: f32) -> i32 {
+    (2.0 * s).round().max(2.0) as i32
+}
+
+/// Left edge and width of a pane's scrollbar.
+fn scrollbar_x(rect: PaneRect, s: f32) -> (f32, f32) {
+    let bar_w = (5.0 * s).round().max(4.0);
+    (rect.right() as f32 - bar_w - 3.0 * s, bar_w)
+}
+
+fn pane_scrollbar(
+    grid: &TerminalGrid,
+    rect: PaneRect,
+    pad_y: i32,
+    s: f32,
+) -> Option<ScrollbarMetrics> {
+    let sb_len = grid.scrollback.len();
+    if sb_len == 0 || grid.is_alt_screen() {
+        return None;
+    }
+    let track_y = (rect.y + pad_y) as f32;
+    let track_h = (rect.h - pad_y * 2).max(20) as f32;
+    let (bar_x, bar_w) = scrollbar_x(rect, s);
+    let top_offset = sb_len.saturating_sub(grid.scroll_offset);
+    ScrollbarMetrics::compute(
+        bar_x,
+        track_y,
+        bar_w,
+        track_h,
+        sb_len + grid.rows,
+        grid.rows,
+        top_offset,
+        24.0 * s,
+    )
+}
+
+fn row_key(grid: &TerminalGrid, row: usize, cursor_vis: bool) -> RowKey {
+    match grid.visible_row(row) {
+        Some(line) => {
+            // One cell past the last column: the wide-glyph check peeks at it.
+            let end = line.len().min(grid.cols + 1);
+            let cursor = (cursor_vis && grid.cursor_row == row).then_some(grid.cursor_col);
+            RowKey::new(true, &line[..end], cursor, row_selection(grid, row))
+        }
+        None => RowKey::new(false, &[], None, None),
+    }
+}
+
+/// Columns of `row` that `TerminalGrid::is_selected` reports, as an inclusive range.
+fn row_selection(grid: &TerminalGrid, row: usize) -> Option<(usize, usize)> {
+    let (start, end) = grid.normalized_selection()?;
+    if row < start.row || row > end.row {
+        return None;
+    }
+    let c0 = if row == start.row { start.col } else { 0 };
+    let c1 = if row == end.row { end.col } else { usize::MAX };
+    Some((c0, c1))
+}
+
+/// Marks whether any glyph of the row inks outside its cell vertically.
+fn fill_overflow(
+    atlas: &mut GlyphAtlas,
+    text: &mut TextEngine,
+    key: &mut RowKey,
+    cols: usize,
+    size_px: f32,
+) {
+    let cell_h = atlas.cell_h;
+    let y_off = atlas.glyph_y_offset;
+    let (mut up, mut down) = (false, false);
+    for cell in key.cells.iter().take(cols) {
+        if matches!(cell.ch, ' ' | '\0' | '\u{E0B0}' | '\u{E0B2}') {
+            continue;
+        }
+        let g = atlas.get_or_rasterize(text, cell.ch, size_px, cell.flags.bold, cell.flags.italic);
+        if g.width == 0 || g.height == 0 {
+            continue;
+        }
+        let top = g.offset_y + y_off;
+        up |= top < 0;
+        down |= top + g.height as i32 > cell_h;
+    }
+    key.overflow_up = up;
+    key.overflow_down = down;
+}
+
+/// `fill_rect_fast` restricted to `clip`.
+fn fill_clip(canvas: &mut Canvas, clip: Clip, x: i32, y: i32, w: i32, h: i32, color: Color) {
+    let r = clip.intersect(Clip {
+        x0: x,
+        y0: y,
+        x1: x + w,
+        y1: y + h,
+    });
+    if !r.is_empty() {
+        canvas.fill_rect_fast(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, color);
+    }
+}
+
+/// The premultiplied pixel `Canvas::clear(color)` writes.
+fn premul_bytes(color: Color) -> [u8; 4] {
+    let Some(mut px) = Canvas::new(1, 1) else {
+        return [color.r, color.g, color.b, color.a];
+    };
+    px.clear(color);
+    let b = px.as_rgba_bytes();
+    [b[0], b[1], b[2], b[3]]
+}
+
+/// Overwrites `clip` with one premultiplied pixel value (a clipped `Canvas::clear`).
+fn fill_exact(canvas: &mut Canvas, clip: Clip, px: [u8; 4]) {
+    let w = canvas.width() as i32;
+    let h = canvas.height() as i32;
+    let c = clip.intersect(Clip {
+        x0: 0,
+        y0: 0,
+        x1: w,
+        y1: h,
+    });
+    if c.is_empty() {
+        return;
+    }
+    let stride = w as usize * 4;
+    let data = canvas.as_rgba_bytes_mut();
+    for y in c.y0..c.y1 {
+        let start = y as usize * stride + c.x0 as usize * 4;
+        let end = y as usize * stride + c.x1 as usize * 4;
+        for chunk in data[start..end].as_chunks_mut::<4>().0 {
+            *chunk = px;
+        }
+    }
+}
+
+/// Moves the pixels of interior band `src` to interior band `dst` (same height).
+fn copy_band(canvas: &mut Canvas, geom: &PaneGeom, dst: usize, src: usize) {
+    let w = canvas.width() as i32;
+    let h = canvas.height() as i32;
+    let x0 = geom.rect.x.clamp(0, w) as usize;
+    let x1 = geom.strip_x.clamp(0, w) as usize;
+    let (sy, dy) = (geom.band_top(src), geom.band_top(dst));
+    let rows = geom.band_bottom(src) - sy;
+    if x1 <= x0 || rows != geom.band_bottom(dst) - dy || sy < 0 || dy < 0 {
+        return;
+    }
+    if sy + rows > h || dy + rows > h {
+        return;
+    }
+    let stride = w as usize * 4;
+    let len = (x1 - x0) * 4;
+    let data = canvas.as_rgba_bytes_mut();
+    for i in 0..rows {
+        let s_off = (sy + i) as usize * stride + x0 * 4;
+        let d_off = (dy + i) as usize * stride + x0 * 4;
+        data.copy_within(s_off..s_off + len, d_off);
+    }
+}
+
+/// Paints one grid row, touching only pixels inside `clip`.
+#[allow(clippy::too_many_arguments)]
+fn draw_row(
+    atlas: &mut GlyphAtlas,
+    text: &mut TextEngine,
+    canvas: &mut Canvas,
+    st: &RowStyle<'_>,
+    geom: &PaneGeom,
+    grid: &TerminalGrid,
+    row: usize,
+    clip: Clip,
+) {
+    if clip.is_empty() {
+        return;
+    }
+    let Some(line) = grid.visible_row(row) else {
+        return;
+    };
+    let palette = st.palette;
+    let s = st.s;
+    let cw = geom.cw;
+    let ch = geom.ch;
+    let ox = geom.ox;
+    let slot_right = geom.rect.right();
+    let cell_y = geom.oy + (row as i32) * ch;
+
+    // Pre-index search matches for this row (O(matches) once instead of O(cols*matches))
+    let mut row_matches: Vec<(usize, usize, bool)> = Vec::new();
+    if let Some((matches, active_idx)) = st.matches {
+        let abs_line = grid.abs_line_for_visible_row(row);
+        for (mi, m) in matches.iter().enumerate() {
+            if m.abs_line == abs_line {
+                row_matches.push((m.col_start, m.col_end, mi == active_idx));
+            }
+        }
+    }
+
+    for (col, &cell) in line.iter().enumerate().take(grid.cols) {
+        let cell_x = ox + (col as i32) * cw;
+        if cell_x + cw > slot_right {
+            break;
+        }
+
+        let is_cursor = st.cursor_vis && row == grid.cursor_row && col == grid.cursor_col;
+        // Right half of a double-width character: the left cell painted
+        // background and glyph across both columns already.
+        let is_spacer = cell.ch == WIDE_SPACER
+            && col > 0
+            && line[col - 1].ch != WIDE_SPACER
+            && line[col - 1].ch != ' ';
+        if is_spacer && !is_cursor {
+            continue;
+        }
+        let is_wide = cell.ch != WIDE_SPACER
+            && line.get(col + 1).is_some_and(|n| n.ch == WIDE_SPACER)
+            && cell_x + 2 * cw <= slot_right;
+        let fill_w = if is_wide { 2 * cw } else { cw };
+        let is_sel = grid.is_selected(row, col);
+
+        let mut match_kind: u8 = 0; // 1 = match, 2 = active match
+        for &(c0, c1, is_act) in &row_matches {
+            if col >= c0 && col < c1 {
+                match_kind = if is_act { 2 } else { 1 };
+                break;
+            }
+        }
+
+        let mut fg_col =
+            resolve_color(cell.fg, palette, true, cell.flags.bold && st.bold_is_bright);
+        let mut bg_col = resolve_color(cell.bg, palette, false, false);
+        if cell.flags.inverse {
+            std::mem::swap(&mut fg_col, &mut bg_col);
+        }
+        if cell.flags.dim {
+            fg_col = fg_col.with_alpha(155);
+        }
+
+        // Cell background fill (skip default bg unless inverted/selected/match/cursor!)
+        let is_block_cursor = is_cursor && st.pane_focused && st.cursor_style == CursorStyle::Block;
+        if is_block_cursor {
+            fill_clip(canvas, clip, cell_x, cell_y, fill_w, ch, palette.cursor);
+            fg_col = palette.bg.with_alpha(255);
+        } else {
+            if bg_col != palette.bg || cell.flags.inverse {
+                fill_clip(canvas, clip, cell_x, cell_y, fill_w, ch, bg_col);
+            }
+            if match_kind == 2 {
+                fill_clip(canvas, clip, cell_x, cell_y, fill_w, ch, palette.accent);
+                fg_col = palette.bg.with_alpha(255);
+            } else if match_kind == 1 {
+                fill_clip(
+                    canvas,
+                    clip,
+                    cell_x,
+                    cell_y,
+                    fill_w,
+                    ch,
+                    Color::rgba(229, 160, 67, 130),
+                );
+            }
+            if is_sel {
+                fill_clip(
+                    canvas,
+                    clip,
+                    cell_x,
+                    cell_y,
+                    fill_w,
+                    ch,
+                    palette.selection_bg,
+                );
+            }
+        }
+
+        if cell.ch != ' ' && cell.ch != '\0' {
+            if matches!(cell.ch, '\u{E0B0}' | '\u{E0B2}') {
+                draw_powerline_triangle(
+                    canvas,
+                    clip,
+                    cell_x,
+                    cell_y,
+                    cw,
+                    ch,
+                    fg_col,
+                    cell.ch == '\u{E0B0}',
+                );
+            } else {
+                let glyph_y_offset = atlas.glyph_y_offset;
+                let glyph = atlas.get_or_rasterize(
+                    text,
+                    cell.ch,
+                    st.size_px,
+                    cell.flags.bold,
+                    cell.flags.italic,
+                );
+                if glyph.width > 0 && glyph.height > 0 {
+                    canvas.blit_alpha_mask_clipped(
+                        &glyph.mask,
+                        glyph.width,
+                        glyph.height,
+                        cell_x + glyph.offset_x,
+                        cell_y + glyph.offset_y + glyph_y_offset,
+                        clip.x0,
+                        clip.y0,
+                        clip.x1,
+                        clip.y1,
+                        fg_col,
+                    );
+                }
+            }
+        }
+
+        if cell.flags.underline {
+            let line_t = (1.0 * s).round().max(1.0) as i32;
+            fill_clip(
+                canvas,
+                clip,
+                cell_x,
+                cell_y + ch - line_t - 1,
+                fill_w,
+                line_t,
+                fg_col,
+            );
+        }
+        if cell.flags.strikethrough {
+            let line_t = (1.0 * s).round().max(1.0) as i32;
+            fill_clip(
+                canvas,
+                clip,
+                cell_x,
+                cell_y + ch / 2,
+                fill_w,
+                line_t,
+                fg_col,
+            );
+        }
+
+        // Non-block focused cursor (Beam / Underline) and unfocused cursor indicator
+        if is_cursor && st.pane_focused {
+            let t = (2.0 * s).round().max(2.0) as i32;
+            match st.cursor_style {
+                CursorStyle::Block => {}
+                CursorStyle::Beam => {
+                    fill_clip(canvas, clip, cell_x, cell_y, t, ch, palette.cursor);
+                }
+                CursorStyle::Underline => {
+                    fill_clip(canvas, clip, cell_x, cell_y + ch - t, cw, t, palette.cursor);
+                }
+            }
+        } else if is_cursor && !st.pane_focused {
+            let t = (1.0 * s).round().max(1.0) as i32;
+            fill_clip(canvas, clip, cell_x, cell_y, cw, t, palette.cursor);
+            fill_clip(canvas, clip, cell_x, cell_y + ch - t, cw, t, palette.cursor);
+            fill_clip(canvas, clip, cell_x, cell_y, t, ch, palette.cursor);
+            fill_clip(canvas, clip, cell_x + cw - t, cell_y, t, ch, palette.cursor);
+        }
+    }
+}
+
 fn resolve_color(c: TermColor, palette: &TerminalPalette, is_fg: bool, bold_bright: bool) -> Color {
     match c {
         TermColor::DefaultFg => palette.fg,
@@ -1178,8 +2060,10 @@ fn resolve_color(c: TermColor, palette: &TerminalPalette, is_fg: bool, bold_brig
 
 /// Renders crisp, full-cell-height anti-aliased Powerline triangles (`U+E0B0` / `U+E0B2`)
 /// so Agnoster/Powerline prompts have zero vertical seams at any font or line-height.
+#[allow(clippy::too_many_arguments)]
 fn draw_powerline_triangle(
     canvas: &mut Canvas,
+    clip: Clip,
     x: i32,
     y: i32,
     w: i32,
@@ -1190,29 +2074,463 @@ fn draw_powerline_triangle(
     if w <= 0 || h <= 0 || color.a == 0 {
         return;
     }
+    let in_clip = |px: i32, py: i32| px >= clip.x0 && px < clip.x1 && py >= clip.y0 && py < clip.y1;
     let mid = (h as f32) * 0.5;
     for dy in 0..h {
+        let py = y + dy;
+        if py < clip.y0 || py >= clip.y1 {
+            continue;
+        }
         let frac = (1.0 - ((dy as f32 + 0.5) - mid).abs() / mid).clamp(0.0, 1.0);
         let edge = frac * (w as f32);
         let full = (edge.floor() as i32).clamp(0, w);
         let rem = edge - full as f32;
-        let py = y + dy;
         if points_right {
             if full > 0 {
-                canvas.fill_rect_fast(x, py, full, 1, color);
+                fill_clip(canvas, clip, x, py, full, 1, color);
             }
-            if full < w && rem > 0.02 {
+            if full < w && rem > 0.02 && in_clip(x + full, py) {
                 let aa = ((color.a as f32) * rem).round().clamp(0.0, 255.0) as u8;
                 canvas.blend_pixel(x + full, py, color.with_alpha(aa));
             }
         } else {
             if full > 0 {
-                canvas.fill_rect_fast(x + w - full, py, full, 1, color);
+                fill_clip(canvas, clip, x + w - full, py, full, 1, color);
             }
-            if full < w && rem > 0.02 {
+            if full < w && rem > 0.02 && in_clip(x + w - full - 1, py) {
                 let aa = ((color.a as f32) * rem).round().clamp(0.0, 255.0) as u8;
                 canvas.blend_pixel(x + w - full - 1, py, color.with_alpha(aa));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::split::SplitAxis;
+
+    const W: u32 = 1200;
+    const H: u32 = 760;
+
+    struct Scene {
+        text: TextEngine,
+        theme: Theme,
+        cfg: TerminalConfig,
+        palette: TerminalPalette,
+        scale: f32,
+        font_pt: f32,
+        titles: Vec<String>,
+        focused: bool,
+    }
+
+    impl Scene {
+        fn new(scale: f32, line_height: f32) -> Self {
+            let theme_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../themes/catppuccin-mocha.toml");
+            let theme = Theme::from_file(theme_path).expect("load test theme");
+            let cfg = TerminalConfig {
+                line_height,
+                ..TerminalConfig::default()
+            };
+            let palette = TerminalPalette::from_preset_or_theme(None, &theme, cfg.opacity);
+            let font_pt = cfg.font_size;
+            Self {
+                text: TextEngine::new(),
+                theme,
+                cfg,
+                palette,
+                scale,
+                font_pt,
+                titles: vec!["shell".to_string()],
+                focused: true,
+            }
+        }
+
+        fn grid_for(&mut self, tree: &SplitNode, pane: PaneId) -> TerminalGrid {
+            let mut r = TermRenderer::new();
+            r.ensure_font_metrics(
+                &mut self.text,
+                &self.theme,
+                &self.cfg,
+                self.font_pt,
+                self.scale,
+            );
+            let (panes, _) = TermRenderer::compute_layout_for_tree(tree, W, H, self.scale);
+            let rect = panes.iter().find(|p| p.pane_id == pane).unwrap().rect;
+            let (cols, rows) = r.compute_grid_dims_for_rect(rect, self.scale);
+            TerminalGrid::new(cols, rows)
+        }
+
+        fn render(
+            &mut self,
+            r: &mut TermRenderer,
+            canvas: &mut Canvas,
+            tree: &SplitNode,
+            grids: &[(PaneId, &TerminalGrid)],
+            active: PaneId,
+        ) -> FrameDamage {
+            r.render(
+                canvas,
+                &mut self.text,
+                &self.theme,
+                &self.cfg,
+                &self.palette,
+                &self.titles,
+                0,
+                tree,
+                grids,
+                active,
+                None,
+                None,
+                None,
+                None,
+                false,
+                self.font_pt,
+                "Default",
+                self.focused,
+                self.scale,
+                false,
+            )
+        }
+
+        /// Renders incrementally into `canvas` and checks the result against a from-scratch
+        /// repaint, and that every changed pixel lies inside the reported damage.
+        fn step(
+            &mut self,
+            r: &mut TermRenderer,
+            canvas: &mut Canvas,
+            tree: &SplitNode,
+            grids: &[(PaneId, &TerminalGrid)],
+            active: PaneId,
+        ) -> FrameDamage {
+            let before = canvas.as_rgba_bytes().to_vec();
+            let damage = self.render(r, canvas, tree, grids, active);
+
+            let mut fresh = TermRenderer::new();
+            let mut want = Canvas::new(W, H).unwrap();
+            self.render(&mut fresh, &mut want, tree, grids, active);
+            if let Some(i) = first_diff(canvas.as_rgba_bytes(), want.as_rgba_bytes()) {
+                panic!(
+                    "incremental frame differs from full repaint at ({}, {}); damage {damage:?}",
+                    i % W as usize,
+                    i / W as usize
+                );
+            }
+
+            if let FrameDamage::Rects(rects) = &damage {
+                let after = canvas.as_rgba_bytes();
+                for (i, (a, b)) in before
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(after.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    if a != b {
+                        let (x, y) = ((i % W as usize) as f64, (i / W as usize) as f64);
+                        assert!(
+                            rects.iter().any(|r| r.contains(x, y)),
+                            "pixel ({x}, {y}) changed outside damage {rects:?}"
+                        );
+                    }
+                }
+            }
+            damage
+        }
+    }
+
+    fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
+        a.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0)
+            .position(|(x, y)| x != y)
+    }
+
+    fn feed(grid: &mut TerminalGrid, data: &[u8]) {
+        vte::Parser::new().advance(grid, data);
+    }
+
+    fn fill_screen(grid: &mut TerminalGrid) {
+        for i in 0..grid.rows - 1 {
+            feed(
+                grid,
+                format!(
+                    "\x1b[3{}mline {i:03} \x1b[1mbold\x1b[0m Åg|jy 日本 \u{E0B0} {}\r\n",
+                    i % 8,
+                    "x".repeat(i % 30)
+                )
+                .as_bytes(),
+            );
+        }
+        feed(grid, b"$ ");
+    }
+
+    fn band_count(d: &FrameDamage) -> usize {
+        match d {
+            FrameDamage::Full => usize::MAX,
+            FrameDamage::Rects(r) => r.len(),
+        }
+    }
+
+    #[test]
+    fn single_line_update_repaints_only_that_row() {
+        let mut scene = Scene::new(1.0, 1.0);
+        let tree = SplitNode::leaf(1);
+        let mut grid = scene.grid_for(&tree, 1);
+        fill_screen(&mut grid);
+        // A status line clock in the middle of the screen (like tmux/htop do), cursor parked.
+        feed(&mut grid, b"\x1b[?25l\x1b[10;1H12:00:00");
+        let mut r = TermRenderer::new();
+        let mut canvas = Canvas::new(W, H).unwrap();
+        assert_eq!(
+            scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1),
+            FrameDamage::Full
+        );
+        let full = r.last_stats;
+        let glyph = r
+            .atlas
+            .get_or_rasterize(&mut scene.text, 'l', 14.0, false, false);
+        assert!(glyph.width > 0, "no monospace font available for the test");
+
+        feed(&mut grid, b"\x1b[10;1H12:00:01");
+        let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        let part = r.last_stats;
+        assert!(!part.full);
+        assert_eq!(band_count(&d), 1, "{d:?}");
+        let FrameDamage::Rects(rects) = &d else {
+            unreachable!()
+        };
+        assert!(rects[0].h <= r.atlas.cell_h * 3, "{rects:?}");
+        eprintln!(
+            "single-line update: full {} px, incremental rendered {} px, damaged {} px ({:.1}%)",
+            full.rendered_px,
+            part.rendered_px,
+            part.damaged_px,
+            100.0 * part.damaged_px as f64 / full.damaged_px as f64
+        );
+        assert!(part.damaged_px * 20 < full.damaged_px);
+
+        // Nothing changed: no damage at all.
+        let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert!(d.is_empty(), "{d:?}");
+    }
+
+    #[test]
+    fn typing_and_cursor_moves_match_full_repaint() {
+        let mut scene = Scene::new(1.0, 1.0);
+        let tree = SplitNode::leaf(1);
+        let mut grid = scene.grid_for(&tree, 1);
+        fill_screen(&mut grid);
+        let mut r = TermRenderer::new();
+        let mut canvas = Canvas::new(W, H).unwrap();
+        scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        for chunk in [
+            &b"l"[..],
+            b"s -la",
+            b"\x1b[5;7H",
+            b"\x1b[7mINV\x1b[0m",
+            b"\x1b[1;1H\x1b[2K",
+            b"\x1b[20;3H\x1b[4munder\x1b[9mstrike\x1b[0m",
+            "\x1b[12;40H😀日".as_bytes(),
+            b"\x1b[38;2;255;0;0m\x1b[48;5;22mrgb\x1b[0m",
+            b"\x1b[?25l",
+            b"\x1b[?25h\x1b[3;3H",
+        ] {
+            feed(&mut grid, chunk);
+            let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+            assert_ne!(d, FrameDamage::Full);
+        }
+    }
+
+    #[test]
+    fn scrolling_output_copies_rows_instead_of_repainting() {
+        let mut scene = Scene::new(1.0, 1.0);
+        let tree = SplitNode::leaf(1);
+        let mut grid = scene.grid_for(&tree, 1);
+        fill_screen(&mut grid);
+        let mut r = TermRenderer::new();
+        let mut canvas = Canvas::new(W, H).unwrap();
+        scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        let full = r.last_stats;
+        for i in 0..6 {
+            // `tail -f`: one or several new lines per frame at the bottom.
+            for j in 0..=i % 3 {
+                feed(&mut grid, format!("\r\nlog {i}.{j} Åg| entry").as_bytes());
+            }
+            scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+            let st = r.last_stats;
+            assert!(!st.full);
+            assert!(st.copied_px > 0, "{st:?}");
+            assert!(st.rendered_px * 3 < full.rendered_px, "{st:?}");
+        }
+        eprintln!(
+            "scroll by one line: full {} px rendered; incremental {} px rendered + {} px copied",
+            full.rendered_px, r.last_stats.rendered_px, r.last_stats.copied_px
+        );
+    }
+
+    #[test]
+    fn scroll_regions_and_clears_match_full_repaint() {
+        let mut scene = Scene::new(1.0, 1.0);
+        let tree = SplitNode::leaf(1);
+        let mut grid = scene.grid_for(&tree, 1);
+        fill_screen(&mut grid);
+        let mut r = TermRenderer::new();
+        let mut canvas = Canvas::new(W, H).unwrap();
+        scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        for chunk in [
+            // Scroll region rows 4..12, new lines at its bottom (vim/less style).
+            &b"\x1b[4;12r\x1b[12;1H\nregion A\nregion B"[..],
+            b"\x1b[4;1H\x1bMreverse",
+            b"\x1b[r\x1b[2J\x1b[Hcleared",
+            b"\x1b[?1049halt screen\x1b[10;10Hhi",
+            b"\x1b[?1049l",
+        ] {
+            feed(&mut grid, chunk);
+            scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        }
+    }
+
+    #[test]
+    fn tight_line_height_glyph_overflow_matches_full_repaint() {
+        let mut scene = Scene::new(1.0, 0.85);
+        let tree = SplitNode::leaf(1);
+        let mut grid = scene.grid_for(&tree, 1);
+        fill_screen(&mut grid);
+        let mut r = TermRenderer::new();
+        let mut canvas = Canvas::new(W, H).unwrap();
+        scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        for chunk in [
+            &b"\x1b[8;1H\x1b[2K"[..],
+            "\x1b[8;1HÅÄÖ gjpqy ||| ÉÈ".as_bytes(),
+            b"\x1b[9;1H\x1b[2K",
+            b"\r\nscroll\r\nscroll",
+        ] {
+            feed(&mut grid, chunk);
+            scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        }
+    }
+
+    #[test]
+    fn split_panes_and_fractional_scale_match_full_repaint() {
+        let mut scene = Scene::new(1.5, 1.0);
+        let mut tree = SplitNode::leaf(1);
+        assert!(tree.split_leaf(1, 2, 1, SplitAxis::SideBySide));
+        let mut a = scene.grid_for(&tree, 1);
+        let mut b = scene.grid_for(&tree, 2);
+        fill_screen(&mut a);
+        fill_screen(&mut b);
+        let mut r = TermRenderer::new();
+        let mut canvas = Canvas::new(W, H).unwrap();
+        scene.step(&mut r, &mut canvas, &tree, &[(1, &a), (2, &b)], 1);
+        for i in 0..4 {
+            // Output in the inactive (veiled) pane and in the active one.
+            feed(&mut b, format!("\r\nbg job {i}").as_bytes());
+            feed(&mut a, format!("\x1b[2;2Htick {i}").as_bytes());
+            let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &a), (2, &b)], 1);
+            assert_ne!(d, FrameDamage::Full);
+        }
+    }
+
+    #[test]
+    fn frame_wide_changes_repaint_everything() {
+        let mut scene = Scene::new(1.0, 1.0);
+        let tree = SplitNode::leaf(1);
+        let mut grid = scene.grid_for(&tree, 1);
+        fill_screen(&mut grid);
+        let mut r = TermRenderer::new();
+        let mut canvas = Canvas::new(W, H).unwrap();
+        scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+
+        grid.selection = Some((GridPos { row: 1, col: 2 }, GridPos { row: 3, col: 5 }));
+        let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert_eq!(d, FrameDamage::Full, "selection");
+
+        feed(&mut grid, b"\r\nmore\r\nmore\r\nmore\r\nmore");
+        scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        grid.scroll_view(3);
+        assert_eq!(grid.scroll_offset, 3);
+        let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert_eq!(d, FrameDamage::Full, "scrollback view");
+        grid.scroll_view(-3);
+        scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+
+        scene.focused = false;
+        let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert_eq!(d, FrameDamage::Full, "focus");
+
+        scene.font_pt += 1.0;
+        let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert_eq!(d, FrameDamage::Full, "font size");
+
+        scene.palette.bg = Color::rgba(1, 2, 3, 255);
+        let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert_eq!(d, FrameDamage::Full, "theme");
+
+        // A title change only repaints the tab bar.
+        scene.titles = vec!["vim".to_string()];
+        let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        let FrameDamage::Rects(rects) = &d else {
+            panic!("title change should be partial: {d:?}");
+        };
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].y, 0);
+
+        r.invalidate();
+        let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert_eq!(d, FrameDamage::Full, "invalidate");
+    }
+
+    /// Timing comparison; run with
+    /// `cargo test -p vexel-term --release -- --ignored --nocapture paint_timing`.
+    #[test]
+    #[ignore]
+    fn paint_timing() {
+        let mut scene = Scene::new(1.0, 1.0);
+        let tree = SplitNode::leaf(1);
+        let mut grid = scene.grid_for(&tree, 1);
+        fill_screen(&mut grid);
+        let mut r = TermRenderer::new();
+        let mut canvas = Canvas::new(W, H).unwrap();
+        scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        let n = 200;
+
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            feed(
+                &mut grid,
+                format!("\x1b[10;1H12:00:{:02}", i % 60).as_bytes(),
+            );
+            r.invalidate();
+            scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        }
+        let full = t.elapsed() / n;
+
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            feed(
+                &mut grid,
+                format!("\x1b[10;1H12:01:{:02}", i % 60).as_bytes(),
+            );
+            scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        }
+        let line = t.elapsed() / n;
+
+        let rows = grid.rows;
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            feed(
+                &mut grid,
+                format!("\x1b[{rows};1H\r\nlog line {i}").as_bytes(),
+            );
+            scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        }
+        let scroll = t.elapsed() / n;
+        eprintln!(
+            "{W}x{H}, {}x{} cells: full repaint {full:?}, one-line update {line:?}, one-line scroll {scroll:?}",
+            grid.cols, grid.rows
+        );
     }
 }

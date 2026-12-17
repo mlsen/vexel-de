@@ -4,7 +4,7 @@ use vte::{Params, Perform};
 
 const MAX_SCROLLBACK: usize = 5000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TermColor {
     DefaultFg,
     DefaultBg,
@@ -12,7 +12,7 @@ pub enum TermColor {
     Rgb(u8, u8, u8),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct CellFlags {
     pub bold: bool,
     pub dim: bool,
@@ -22,7 +22,7 @@ pub struct CellFlags {
     pub strikethrough: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Cell {
     pub ch: char,
     pub fg: TermColor,
@@ -58,7 +58,7 @@ pub struct SearchMatch {
     pub col_end: usize, // exclusive
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GridPos {
     pub row: usize,
     pub col: usize,

@@ -1,3 +1,4 @@
+mod damage;
 mod grid;
 mod palette;
 mod pty;
@@ -37,7 +38,10 @@ use smithay_client_toolkit::{
         },
         WaylandSurface,
     },
-    shm::{slot::SlotPool, Shm, ShmHandler},
+    shm::{
+        slot::{Buffer, SlotPool},
+        Shm, ShmHandler,
+    },
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -59,6 +63,7 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
+use crate::damage::{FrameDamage, StaleRegion};
 use crate::grid::{GridPos, SearchMatch, TerminalGrid};
 use crate::palette::TerminalPalette;
 use crate::pty::Pty;
@@ -246,6 +251,17 @@ impl TabSession {
     }
 }
 
+/// A `wl_shm` buffer kept across frames, so a frame only rewrites what changed in it.
+struct ShmBuffer {
+    buffer: Buffer,
+    /// Canvas regions this buffer hasn't received yet.
+    stale: StaleRegion,
+}
+
+/// Buffers rotate while the compositor still holds the last one; more than this means it
+/// isn't releasing them and we just allocate a fresh one per frame.
+const MAX_SHM_BUFFERS: usize = 3;
+
 struct TermApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -259,6 +275,8 @@ struct TermApp {
 
     window: Window,
     pool: SlotPool,
+    shm_buffers: Vec<ShmBuffer>,
+    shm_buffers_key: Option<(u32, u32, wl_shm::Format)>,
     width: u32,
     height: u32,
     scale: vexel_ui::SurfaceScale,
@@ -1338,13 +1356,6 @@ impl TermApp {
         if self.settings_modal.open {
             self.ensure_mono_fonts();
         }
-        let Ok((buffer, shm_canvas)) =
-            self.pool
-                .create_buffer(phys_w as i32, phys_h as i32, stride, shm_fmt)
-        else {
-            warn!("failed to allocate wl_shm buffer for vexel-term");
-            return;
-        };
 
         let tab_titles: Vec<String> = self
             .tabs
@@ -1375,6 +1386,7 @@ impl TermApp {
             .unwrap_or(true);
         if needs_new_canvas {
             self.canvas = Canvas::new(phys_w, phys_h);
+            self.renderer.invalidate();
         }
 
         let modal_rows = if self.settings_modal.open {
@@ -1384,6 +1396,7 @@ impl TermApp {
             Vec::new()
         };
 
+        let mut damage = FrameDamage::Full;
         if let Some(ref mut canvas) = self.canvas {
             if let Some(tab) = self.tabs.get(self.active_tab) {
                 let pane_grids: Vec<(PaneId, &TerminalGrid)> =
@@ -1397,7 +1410,7 @@ impl TermApp {
                 } else {
                     None
                 };
-                self.renderer.render(
+                damage = self.renderer.render(
                     canvas,
                     &mut self.text_engine,
                     &self.theme,
@@ -1417,6 +1430,8 @@ impl TermApp {
                     &self.app_cfg.active_profile,
                     self.focused,
                     buf_scale,
+                    // The settings modal is painted over the frame below.
+                    self.settings_modal.open,
                 );
             }
             if self.settings_modal.open {
@@ -1438,15 +1453,85 @@ impl TermApp {
                     &modal_rows,
                 );
             }
-            canvas.write_wl_shm_argb8888(shm_canvas);
+        }
+        let Some(canvas) = self.canvas.as_ref() else {
+            return;
+        };
+        if damage.is_empty() {
+            // Nothing visible changed (e.g. a TUI rewrote identical cells): skip the commit.
+            self.dirty = false;
+            return;
+        }
+
+        // Pick a buffer the compositor has released; every kept buffer first learns what this
+        // frame changed, since it has to catch up on that before its next use.
+        let key = (phys_w, phys_h, shm_fmt);
+        if self.shm_buffers_key != Some(key) {
+            self.shm_buffers.clear();
+            self.shm_buffers_key = Some(key);
+        }
+        for buf in &mut self.shm_buffers {
+            buf.stale.add(&damage);
+        }
+        let free = self
+            .shm_buffers
+            .iter()
+            .position(|b| b.buffer.canvas(&mut self.pool).is_some());
+        let idx = match free {
+            Some(idx) => idx,
+            None => {
+                let Ok((buffer, _)) =
+                    self.pool
+                        .create_buffer(phys_w as i32, phys_h as i32, stride, shm_fmt)
+                else {
+                    warn!("failed to allocate wl_shm buffer for vexel-term");
+                    // This frame never reaches the screen; don't let the next one assume it did.
+                    self.renderer.invalidate();
+                    return;
+                };
+                if self.shm_buffers.len() >= MAX_SHM_BUFFERS {
+                    // All still held by the compositor; dropping is safe (destroyed on release).
+                    self.shm_buffers.remove(0);
+                }
+                self.shm_buffers.push(ShmBuffer {
+                    buffer,
+                    stale: StaleRegion::Full,
+                });
+                self.shm_buffers.len() - 1
+            }
+        };
+        let shm_buf = &mut self.shm_buffers[idx];
+        let stale = std::mem::take(&mut shm_buf.stale);
+        let Some(dst) = shm_buf.buffer.canvas(&mut self.pool) else {
+            warn!("vexel-term wl_shm buffer unexpectedly busy");
+            shm_buf.stale = StaleRegion::Full;
+            self.renderer.invalidate();
+            return;
+        };
+        match &stale {
+            StaleRegion::Full => canvas.write_wl_shm_argb8888(dst),
+            StaleRegion::Rects(rects) => {
+                for r in rects {
+                    canvas.write_wl_shm_argb8888_rect(dst, r.x, r.y, r.w, r.h);
+                }
+            }
         }
 
         let surface = self.window.wl_surface();
         self.scale.apply(surface, self.width, self.height);
-        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        match &damage {
+            FrameDamage::Full => surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32),
+            FrameDamage::Rects(rects) => {
+                for r in rects {
+                    surface.damage_buffer(r.x, r.y, r.w, r.h);
+                }
+            }
+        }
         surface.frame(qh, surface.clone());
-        if let Err(err) = buffer.attach_to(surface) {
+        if let Err(err) = shm_buf.buffer.attach_to(surface) {
             warn!(error = ?err, "failed to attach vexel-term buffer");
+            shm_buf.stale = StaleRegion::Full;
+            self.renderer.invalidate();
             return;
         }
         surface.commit();
@@ -1551,6 +1636,8 @@ impl WindowHandler for TermApp {
         if let Some(pane) = self.active_pane_mut() {
             let _ = pane.drain_pty();
         }
+        // A configure must be answered by a commit; repaint fully so there's always damage.
+        self.renderer.invalidate();
         self.dirty = true;
         self.draw(qh);
     }
@@ -3076,6 +3163,8 @@ fn main() {
         data_device_manager,
         window,
         pool,
+        shm_buffers: Vec::new(),
+        shm_buffers_key: None,
         width: init_w,
         height: init_h,
         scale,
