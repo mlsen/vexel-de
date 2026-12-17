@@ -169,6 +169,11 @@ impl VexelState {
         ":0".to_string()
     }
 
+    /// True for the WM of a real login session (DRM backend, no greeter).
+    pub(crate) fn owns_graphical_session() -> bool {
+        std::env::var("VEXEL_SESSION_BACKEND").as_deref() == Ok("drm")
+    }
+
     fn bootstrap_session_daemons(&mut self) {
         std::env::set_var("XDG_CURRENT_DESKTOP", "VEXEL");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
@@ -220,6 +225,15 @@ impl VexelState {
         self.apply_session_env(&mut dbus_cmd);
         let _ = dbus_cmd.status();
 
+        // A real (DRM) session activates graphical-session.target through vexel-session.target;
+        // xdg-desktop-portal refuses to start without it. Nested/winit runs leave the
+        // host session's targets alone.
+        if Self::owns_graphical_session() {
+            let _ = Command::new("systemctl")
+                .args(["--user", "--no-block", "start", "vexel-session.target"])
+                .status();
+        }
+
         // Restart already-running portals in the background so hot-reloading WM never leaves
         // xdg-desktop-portal-wlr/gtk bound to a dead Wayland socket.
         let _ = Command::new("systemctl")
@@ -228,6 +242,8 @@ impl VexelState {
                 "try-restart",
                 "xdg-desktop-portal-wlr.service",
                 "xdg-desktop-portal-gtk.service",
+                // Its file picker inherits WAYLAND_DISPLAY from the running portal.
+                "xdg-desktop-portal-vexel.service",
                 "xdg-desktop-portal.service",
             ])
             .spawn();

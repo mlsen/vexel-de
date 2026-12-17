@@ -3115,6 +3115,12 @@ impl Drop for VexelState {
                 let _ = child.wait();
             }
         }
+        // Ends graphical-session.target, so portals bound to this display stop too.
+        if self.greeter_cmd.is_none() && Self::owns_graphical_session() {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "--no-block", "stop", "vexel-session.target"])
+                .status();
+        }
     }
 }
 

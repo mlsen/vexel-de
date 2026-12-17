@@ -352,6 +352,18 @@ in
     # Users page in VEXEL Settings creates/changes accounts through AccountsService.
     services.accounts-daemon.enable = lib.mkDefault true;
 
+    # Started by vexel-wm once the session environment is exported (and stopped when it
+    # exits). It pulls in graphical-session.target, which xdg-desktop-portal requires
+    # (Requisite=): without it every portal call (file dialogs, screenshots, screen
+    # sharing, colour scheme) failed with "Dependency failed".
+    systemd.user.targets.vexel-session = {
+      description = "VEXEL DE graphical session";
+      documentation = [ "man:systemd.special(7)" ];
+      bindsTo = [ "graphical-session.target" ];
+      wants = [ "graphical-session-pre.target" ];
+      after = [ "graphical-session-pre.target" ];
+    };
+
     # Ensure standard XDG user directories (~/Downloads, ~/Documents, ~/Pictures, ...) exist on first login
     systemd.user.services.vexel-xdg-user-dirs = {
       description = "Update XDG user directories for VEXEL DE";
