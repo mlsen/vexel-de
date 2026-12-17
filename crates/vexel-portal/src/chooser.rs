@@ -54,9 +54,13 @@ impl ChooserArgs {
         if self.directory {
             argv.push("--directory".into());
         }
+        // `--flag=value` in one argument: a value starting with `-` (a file name
+        // like "-notes.txt", a title like "--- Export ---") would otherwise be
+        // parsed as an unknown flag and the dialog would not open.
         let mut push = |flag: &str, value: OsString| {
-            argv.push(flag.into());
-            argv.push(value);
+            let mut arg = OsString::from(format!("{flag}="));
+            arg.push(value);
+            argv.push(arg);
         };
         if !self.title.is_empty() {
             push("--title", self.title.clone().into());
@@ -89,26 +93,69 @@ impl ChooserArgs {
     }
 }
 
-/// `LABEL|glob:*.png;mime:image/png` — unknown rule kinds are dropped.
+/// Percent-escapes the separators of the picker's filter/choice syntax (and of its
+/// `choice ID VALUE` output lines), so apps' labels and ids can contain them.
+pub fn escape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' | '|' | ';' | '=' | ' ' | '\n' | '\r' => {
+                out.push_str(&format!("%{:02X}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Inverse of [`escape_field`] (as the picker writes its output).
+pub fn unescape_field(s: &str) -> String {
+    let raw = s.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(h), Some(l)) = (hex(raw[i + 1]), hex(raw[i + 2])) {
+                out.push((h << 4 | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `LABEL|glob:*.png;mime:image/png` — unknown rule kinds are dropped; label and
+/// patterns are [`escape_field`]ed.
 fn encode_filter((label, rules): &Filter) -> String {
     let rules: Vec<String> = rules
         .iter()
         .filter_map(|(kind, pattern)| match kind {
-            0 => Some(format!("glob:{pattern}")),
-            1 => Some(format!("mime:{pattern}")),
+            0 => Some(format!("glob:{}", escape_field(pattern))),
+            1 => Some(format!("mime:{}", escape_field(pattern))),
             _ => None,
         })
         .collect();
-    format!("{label}|{}", rules.join(";"))
+    format!("{}|{}", escape_field(label), rules.join(";"))
 }
 
-/// `ID|LABEL|DEFAULT|optid=optlabel;optid2=optlabel2` (empty option list = checkbox).
+/// `ID|LABEL|DEFAULT|optid=optlabel;optid2=optlabel2` (empty option list = checkbox),
+/// every field [`escape_field`]ed.
 fn encode_choice((id, label, options, default): &Choice) -> String {
     let options: Vec<String> = options
         .iter()
-        .map(|(oid, olabel)| format!("{oid}={olabel}"))
+        .map(|(oid, olabel)| format!("{}={}", escape_field(oid), escape_field(olabel)))
         .collect();
-    format!("{id}|{label}|{default}|{}", options.join(";"))
+    format!(
+        "{}|{}|{}|{}",
+        escape_field(id),
+        escape_field(label),
+        escape_field(default),
+        options.join(";")
+    )
 }
 
 /// Index of `current` in `filters`; a filter that is not in the list gets appended (the
@@ -148,7 +195,8 @@ pub fn parse_output(stdout: &str) -> ChooserOutput {
         } else if let Some(rest) = line.strip_prefix("choice ") {
             let (id, value) = rest.split_once(' ').unwrap_or((rest, ""));
             if !id.is_empty() {
-                out.choices.push((id.to_string(), value.to_string()));
+                out.choices
+                    .push((unescape_field(id), unescape_field(value)));
             }
         }
     }
@@ -209,12 +257,17 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// SaveFiles: the (NUL-terminated) proposed names, reduced to their last path component so
-/// an app can't smuggle `../` past the folder the user picked.
+/// an app can't smuggle `../` past the folder the user picked. One name per entry: apps
+/// map the returned URIs by position, so an unusable name (empty, `..`) becomes "file"
+/// instead of being dropped.
 pub fn decode_file_names(files: &[Vec<u8>]) -> Vec<OsString> {
     files
         .iter()
-        .filter_map(|f| decode_path_bytes(f))
-        .filter_map(|p| p.file_name().map(OsStr::to_os_string))
+        .map(|f| {
+            decode_path_bytes(f)
+                .and_then(|p| p.file_name().map(OsStr::to_os_string))
+                .unwrap_or_else(|| OsString::from("file"))
+        })
         .collect()
 }
 
@@ -223,16 +276,19 @@ pub fn unique_name(name: &OsStr, taken: impl Fn(&OsStr) -> bool) -> OsString {
     if !taken(name) {
         return name.to_os_string();
     }
+    // Built from bytes: non-UTF-8 names keep their bytes.
     let path = Path::new(name);
-    let stem = path.file_stem().unwrap_or(name).to_string_lossy();
-    let ext = path.extension().map(|e| e.to_string_lossy());
+    let stem = path.file_stem().unwrap_or(name).as_bytes();
+    let ext = path.extension().map(OsStr::as_bytes);
     (2..)
         .map(|n| {
-            let candidate = match &ext {
-                Some(ext) => format!("{stem} ({n}).{ext}"),
-                None => format!("{stem} ({n})"),
-            };
-            OsString::from(candidate)
+            let mut candidate = stem.to_vec();
+            candidate.extend_from_slice(format!(" ({n})").as_bytes());
+            if let Some(ext) = ext {
+                candidate.push(b'.');
+                candidate.extend_from_slice(ext);
+            }
+            OsString::from_vec(candidate)
         })
         .find(|candidate| !taken(candidate))
         .expect("unbounded range")
@@ -320,24 +376,15 @@ mod tests {
                 "--choose",
                 "open",
                 "--multiple",
-                "--title",
-                "Bilder öffnen",
-                "--accept-label",
-                "_Öffnen",
-                "--current-folder",
-                "/home/ml/Bilder",
-                "--filter",
-                "Bilder|glob:*.png;glob:*.jpg;mime:image/png",
-                "--filter",
-                "Alle|glob:*",
-                "--current-filter",
-                "1",
-                "--choice",
-                "enc|Kodierung|utf8|utf8=UTF-8;latin1=Latin-1",
-                "--choice",
-                "ro|Schreibgeschützt|false|",
-                "--parent-window",
-                "wayland:abc",
+                "--title=Bilder öffnen",
+                "--accept-label=_Öffnen",
+                "--current-folder=/home/ml/Bilder",
+                "--filter=Bilder|glob:*.png;glob:*.jpg;mime:image/png",
+                "--filter=Alle|glob:*",
+                "--current-filter=1",
+                "--choice=enc|Kodierung|utf8|utf8=UTF-8;latin1=Latin-1",
+                "--choice=ro|Schreibgeschützt|false|",
+                "--parent-window=wayland:abc",
             ])
         );
     }
@@ -357,10 +404,8 @@ mod tests {
             os(&[
                 "--choose",
                 "save",
-                "--current-name",
-                "Brief.odt",
-                "--current-file",
-                "/tmp/Brief.odt",
+                "--current-name=Brief.odt",
+                "--current-file=/tmp/Brief.odt",
             ])
         );
     }
@@ -381,7 +426,35 @@ mod tests {
             current_folder: Some(dir.clone()),
             ..Default::default()
         };
-        assert_eq!(args.to_argv()[3], dir.into_os_string());
+        let mut want = OsString::from("--current-folder=");
+        want.push(dir);
+        assert_eq!(args.to_argv()[2], want);
+    }
+
+    #[test]
+    fn dash_values_and_separators_survive() {
+        let args = ChooserArgs {
+            mode: Mode::Save,
+            current_name: Some("-notes.txt".into()),
+            choices: vec![(
+                "id x".into(),
+                "Lab|el".into(),
+                vec![("o=1".into(), "L;1".into())],
+                "o=1".into(),
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            args.to_argv(),
+            os(&[
+                "--choose",
+                "save",
+                "--current-name=-notes.txt",
+                "--choice=id%20x|Lab%7Cel|o%3D1|o%3D1=L%3B1",
+            ])
+        );
+        let out = parse_output("choice id%20x o%3D1\n");
+        assert_eq!(out.choices, vec![("id x".into(), "o=1".into())]);
     }
 
     #[test]
@@ -432,7 +505,11 @@ mod tests {
             b"\0".to_vec(),
             b"..\0".to_vec(),
         ];
-        assert_eq!(decode_file_names(&files), os(&["a.txt", "passwd"]));
+        // One name per entry: apps map the URIs by position.
+        assert_eq!(
+            decode_file_names(&files),
+            os(&["a.txt", "passwd", "file", "file"])
+        );
     }
 
     #[test]

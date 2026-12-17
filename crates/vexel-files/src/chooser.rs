@@ -88,39 +88,59 @@ pub struct ChooseOpts {
     pub choices: Vec<Choice>,
 }
 
-/// `LABEL|glob:*.png;mime:image/png`
+/// `%XX` escapes in a filter/choice field (the portal escapes `%|;=`, space and
+/// line breaks).
+fn unescape(s: &str) -> String {
+    String::from_utf8_lossy(&crate::dnd::percent_decode_bytes(s.as_bytes())).into_owned()
+}
+
+/// Inverse of [`unescape`] for the `choice ID VALUE` output lines.
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' | '|' | ';' | '=' | ' ' | '\n' | '\r' => {
+                out.push_str(&format!("%{:02X}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `LABEL|glob:*.png;mime:image/png`, fields percent-escaped.
 pub fn parse_filter(s: &str) -> Option<Filter> {
     let (label, rules) = s.rsplit_once('|')?;
     let rules = rules
         .split(';')
         .filter_map(|r| {
             if let Some(g) = r.strip_prefix("glob:") {
-                Some(Rule::Glob(g.to_lowercase()))
+                Some(Rule::Glob(unescape(g).to_lowercase()))
             } else {
-                r.strip_prefix("mime:").map(|m| Rule::Mime(m.to_string()))
+                r.strip_prefix("mime:").map(|m| Rule::Mime(unescape(m)))
             }
         })
         .collect();
     Some(Filter {
-        label: label.to_string(),
+        label: unescape(label),
         rules,
     })
 }
 
-/// `ID|LABEL|DEFAULT|optid=optlabel;optid2=optlabel2`
+/// `ID|LABEL|DEFAULT|optid=optlabel;optid2=optlabel2`, fields percent-escaped.
 pub fn parse_choice(s: &str) -> Option<Choice> {
     let mut parts = s.splitn(4, '|');
-    let id = parts.next()?.to_string();
-    let label = parts.next()?.to_string();
-    let default = parts.next()?.to_string();
+    let id = unescape(parts.next()?);
+    let label = unescape(parts.next()?);
+    let default = unescape(parts.next()?);
     let options: Vec<(String, String)> = parts
         .next()
         .unwrap_or("")
         .split(';')
         .filter(|o| !o.is_empty())
         .map(|o| match o.split_once('=') {
-            Some((a, b)) => (a.to_string(), b.to_string()),
-            None => (o.to_string(), o.to_string()),
+            Some((a, b)) => (unescape(a), unescape(b)),
+            None => (unescape(o), unescape(o)),
         })
         .collect();
     if id.is_empty() {
@@ -141,17 +161,80 @@ pub fn parse_choice(s: &str) -> Option<Choice> {
     })
 }
 
-/// Case-insensitive glob with `*` and `?` (the patterns portals pass).
-pub fn glob_match(pattern: &str, name: &str) -> bool {
+enum GlobTok {
+    Star,
+    Any,
+    Lit(char),
+    /// `[...]` / `[!...]`: ranges (single chars are `c-c`), negated.
+    Class(Vec<(char, char)>, bool),
+}
+
+impl GlobTok {
+    fn matches(&self, c: char) -> bool {
+        match self {
+            GlobTok::Star => false,
+            GlobTok::Any => true,
+            GlobTok::Lit(l) => *l == c,
+            GlobTok::Class(ranges, neg) => {
+                ranges.iter().any(|(a, b)| (*a..=*b).contains(&c)) != *neg
+            }
+        }
+    }
+}
+
+fn glob_tokens(pattern: &str) -> Vec<GlobTok> {
     let p: Vec<char> = pattern.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '*' => out.push(GlobTok::Star),
+            '?' => out.push(GlobTok::Any),
+            '[' => {
+                let mut j = i + 1;
+                let neg = matches!(p.get(j), Some('!' | '^'));
+                if neg {
+                    j += 1;
+                }
+                let start = j;
+                let mut ranges = Vec::new();
+                // `]` right after `[` / `[!` is a literal member.
+                while j < p.len() && (p[j] != ']' || j == start) {
+                    if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+                        ranges.push((p[j], p[j + 2]));
+                        j += 3;
+                    } else {
+                        ranges.push((p[j], p[j]));
+                        j += 1;
+                    }
+                }
+                if j < p.len() {
+                    out.push(GlobTok::Class(ranges, neg));
+                    i = j;
+                } else {
+                    // No closing bracket: a literal `[`.
+                    out.push(GlobTok::Lit('['));
+                }
+            }
+            c => out.push(GlobTok::Lit(c)),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Case-insensitive glob with `*`, `?` and `[...]` classes (GTK sends suffix filters
+/// as `*.[pP][nN][gG]`). `pattern` is expected in lowercase.
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    let p = glob_tokens(pattern);
     let n: Vec<char> = name.to_lowercase().chars().collect();
     let (mut pi, mut ni) = (0, 0);
     let (mut star, mut mark) = (None, 0);
     while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+        if pi < p.len() && !matches!(p[pi], GlobTok::Star) && p[pi].matches(n[ni]) {
             pi += 1;
             ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && matches!(p[pi], GlobTok::Star) {
             star = Some(pi);
             mark = ni;
             pi += 1;
@@ -163,7 +246,7 @@ pub fn glob_match(pattern: &str, name: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && matches!(p[pi], GlobTok::Star) {
         pi += 1;
     }
     pi == p.len()
@@ -228,7 +311,7 @@ pub fn output(paths: &[PathBuf], opts: &ChooseOpts) -> String {
         out.push_str(&format!("filter {}\n", opts.current_filter));
     }
     for c in &opts.choices {
-        out.push_str(&format!("choice {} {}\n", c.id, c.value));
+        out.push_str(&format!("choice {} {}\n", escape(&c.id), escape(&c.value)));
     }
     out
 }
@@ -246,6 +329,37 @@ pub fn start_dir(opts: &ChooseOpts) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glob_classes_as_gtk_sends_them() {
+        let f = parse_filter("Bilder|glob:*.[pP][nN][gG];glob:*.[jJ][pP]?[gG]").unwrap();
+        assert!(f.matches("Foto.PNG"));
+        assert!(f.matches("foto.png"));
+        assert!(f.matches("a.jpeg"));
+        assert!(!f.matches("a.txt"));
+        assert!(glob_match("[!.]*", "a"));
+        assert!(!glob_match("[!.]*", ".hidden"));
+        assert!(glob_match("img[0-9].png", "img7.png"));
+        assert!(glob_match("[]a]", "]"));
+        assert!(glob_match("a[b", "a[b"));
+    }
+
+    #[test]
+    fn escaped_fields_roundtrip() {
+        let c = parse_choice("id%20x|Lab%7Cel|o%3D1|o%3D1=L%3B1;b=B").unwrap();
+        assert_eq!(c.id, "id x");
+        assert_eq!(c.label, "Lab|el");
+        assert_eq!(c.options[0], ("o=1".to_string(), "L;1".to_string()));
+        assert_eq!(c.value, "o=1");
+        let f = parse_filter("A%7CB|glob:*%3B*").unwrap();
+        assert_eq!(f.label, "A|B");
+        assert!(f.matches("a;b"));
+        let opts = ChooseOpts {
+            choices: vec![c],
+            ..Default::default()
+        };
+        assert_eq!(output(&[], &opts), "choice id%20x o%3D1\n");
+    }
 
     #[test]
     fn parses_contract() {

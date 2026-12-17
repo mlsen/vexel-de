@@ -1657,6 +1657,15 @@ impl FilesApp {
         if entry.is_dir {
             self.navigate_active(entry.path);
         } else if self.chooser.is_some() {
+            // Save mode, Enter in the list: save under the highlighted file's name
+            // (arrow keys do not fill the name field, so it may hold another one).
+            if self.chooser.as_ref().is_some_and(|o| o.save) && !self.chooser_name_focus {
+                let (pane, row) = {
+                    let t = self.tab();
+                    (t.active_pane, t.active().selected)
+                };
+                self.chooser_pick_name(pane, row);
+            }
             self.chooser_accept();
         } else {
             match open_with_default_app(&entry.path) {
@@ -5428,11 +5437,11 @@ fn main() {
 
     let conn = Connection::connect_to_env().unwrap_or_else(|e| {
         error!(error = %e, "failed to connect to WAYLAND_DISPLAY");
-        std::process::exit(1);
+        std::process::exit(2);
     });
     let (globals, mut event_queue) = registry_queue_init(&conn).unwrap_or_else(|e| {
         error!(error = %e, "failed to initialize Wayland registry");
-        std::process::exit(1);
+        std::process::exit(2);
     });
     let qh = event_queue.handle();
 
@@ -5588,7 +5597,7 @@ fn main() {
 
     if let Err(err) = event_queue.roundtrip(&mut app) {
         error!(error = %err, "initial Wayland roundtrip failed");
-        std::process::exit(1);
+        std::process::exit(2);
     }
 
     info!("vexel-files ready (list + icon grid + async thumbnails + SMB/NFS + dual-pane)");
@@ -5752,6 +5761,15 @@ fn main() {
     }
 
     if app.chooser.is_some() {
-        std::process::exit(if app.chooser_accepted { 0 } else { 1 });
+        // 0 = accepted, 1 = cancelled by the user, 2 = failed (the portal reports
+        // it as an error, not as a cancel): startup errors above exit with 2, and
+        // leaving the loop without `exit` means the compositor went away.
+        std::process::exit(if app.chooser_accepted {
+            0
+        } else if app.exit {
+            1
+        } else {
+            2
+        });
     }
 }
