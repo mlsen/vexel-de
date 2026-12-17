@@ -5,10 +5,11 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use crate::waker::WakeSender;
 
 #[derive(Debug, Clone)]
 pub enum AuthResult {
@@ -201,7 +202,7 @@ pub struct FingerprintVerifier {
 impl FingerprintVerifier {
     /// Starts the verifier thread. The enrolled-prints check runs inside that thread, so a
     /// slow fprintd can never delay locking the screen.
-    pub fn spawn(username: String, tx: Sender<FingerprintEvent>) -> Self {
+    pub fn spawn(username: String, tx: WakeSender<FingerprintEvent>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let thread = {
@@ -270,7 +271,7 @@ fn run_verifier(
     username: &str,
     stop: &AtomicBool,
     child_slot: &Mutex<Option<Child>>,
-    tx: &Sender<FingerprintEvent>,
+    tx: &WakeSender<FingerprintEvent>,
 ) {
     if !has_enrolled_fingerprints(username) || stop.load(Ordering::Acquire) {
         return;

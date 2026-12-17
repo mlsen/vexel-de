@@ -1,4 +1,5 @@
 mod auth;
+mod waker;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -32,7 +33,7 @@ use smithay_client_toolkit::{
     },
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
@@ -54,6 +55,8 @@ use crate::auth::{
 const BTN_LEFT: u32 = 0x110;
 /// Frame interval of the busy spinner while PAM checks the password.
 const BUSY_FRAME: Duration = Duration::from_millis(100);
+/// Frame interval of the error shake animation.
+const SHAKE_FRAME: Duration = Duration::from_millis(16);
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 enum LockSurfaceKind {
@@ -131,7 +134,8 @@ struct LockApp {
 
     clock_hm: String,
     clock_date: String,
-    last_clock_tick: Instant,
+    /// Wall-clock second (Unix time) of the next clock-minute refresh.
+    clock_next_minute: i64,
 
     text_engine: TextEngine,
     pointer: Option<wl_pointer::WlPointer>,
@@ -163,6 +167,51 @@ impl LockApp {
         if let Some(s) = self.surfaces.get_mut(idx) {
             s.dirty = true;
         }
+    }
+
+    /// `poll()` timeout derived from the next real deadline; -1 (block) when idle.
+    /// Wayland input, worker results (eventfd) and the clock minute (timerfd) wake the
+    /// loop through their fds.
+    fn poll_timeout_ms(&self, has_clock_timer: bool) -> i32 {
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        let mut consider = |t: Instant| next = Some(next.map_or(t, |n: Instant| n.min(t)));
+        if self.error_shake_start.is_some() {
+            // Shake animation: ~60 fps until it has settled.
+            consider(now + SHAKE_FRAME);
+        }
+        if self.checking {
+            consider(self.last_busy_frame + BUSY_FRAME);
+        }
+        if let Some(until) = self.error_until {
+            consider(until);
+        }
+        if !has_clock_timer {
+            let secs = (self.clock_next_minute - unix_now()).max(0) as u64;
+            consider(now + Duration::from_secs(secs));
+        }
+        let mut ms = match next {
+            // Round up so we do not wake a millisecond early and spin.
+            Some(t) => t
+                .saturating_duration_since(now)
+                .as_micros()
+                .div_ceil(1000)
+                .min(i32::MAX as u128) as i32,
+            None => -1,
+        };
+        let mut cap = |c: i32| {
+            if ms < 0 || c < ms {
+                ms = c;
+            }
+        };
+        if !self.checking && self.key_repeater.is_active() {
+            cap(self.key_repeater.poll_timeout_ms(i32::MAX));
+        }
+        if waker::fd().is_none() && (self.checking || self.fprint.is_some()) {
+            // No eventfd: worker results can only be noticed by polling.
+            cap(BUSY_FRAME.as_millis() as i32);
+        }
+        ms
     }
 
     fn switch_kb_layout(&mut self) {
@@ -241,7 +290,7 @@ impl LockApp {
         let mut pw = self.password_input.text().to_string();
         self.password_input.clear();
         let demo = self.demo_password.clone();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = waker::channel();
         self.auth_rx = Some(rx);
 
         if let Err(err) = thread::Builder::new()
@@ -833,15 +882,23 @@ fn query_wm_theme() -> Option<Theme> {
     resp.result.and_then(|v| serde_json::from_value(v).ok())
 }
 
-fn current_clock_strings() -> (String, String) {
+/// Precise wall-clock seconds (`time()` is coarse and can lag a few ms behind the
+/// `CLOCK_REALTIME` timerfd, which would show the old minute right at the boundary).
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn current_clock_strings(now: i64) -> (String, String) {
     extern "C" {
         fn tzset();
     }
-    let mut now: libc::time_t = 0;
+    let now = now as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
         tzset();
-        libc::time(&mut now);
         libc::localtime_r(&now, &mut tm);
     }
 
@@ -1324,7 +1381,7 @@ fn main() {
     } else {
         None
     };
-    let (clock_hm, clock_date) = current_clock_strings();
+    let (clock_hm, clock_date) = current_clock_strings(unix_now());
 
     // Send the lock request now, before anything that could take time (fprintd may need
     // seconds to activate): the screen must be locked first, also at lock-before-suspend.
@@ -1335,7 +1392,7 @@ fn main() {
     let username = current_username();
     // The verifier checks for enrolled prints on its own thread, never on this one.
     let (fprint, fprint_rx) = if demo_password.is_none() {
-        let (ftx, frx) = mpsc::channel();
+        let (ftx, frx) = waker::channel();
         (
             Some(FingerprintVerifier::spawn(username.clone(), ftx)),
             Some(frx),
@@ -1383,7 +1440,7 @@ fn main() {
 
         clock_hm,
         clock_date,
-        last_clock_tick: Instant::now(),
+        clock_next_minute: waker::next_minute(unix_now()),
 
         text_engine: TextEngine::new(),
         pointer: None,
@@ -1399,10 +1456,24 @@ fn main() {
 
     info!("vexel-lock active on {} output(s)", app.surfaces.len());
 
+    let clock_timer = waker::MinuteTimer::new();
+    clock_timer.arm_at(app.clock_next_minute);
+    let mut loop_turns: u64 = 0;
+    let mut loop_turns_since = Instant::now();
+
     while !app.unlocked {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
             error!("Wayland dispatch error: {e}");
             break;
+        }
+        // Before the channels below are drained, so a result sent meanwhile wakes us again.
+        waker::drain();
+        loop_turns += 1;
+        if loop_turns_since.elapsed() >= Duration::from_secs(60) {
+            let secs = loop_turns_since.elapsed().as_secs();
+            debug!("event loop: {loop_turns} turns in {secs} s");
+            loop_turns = 0;
+            loop_turns_since = Instant::now();
         }
 
         if !app.checking {
@@ -1520,9 +1591,13 @@ fn main() {
             }
         }
 
-        if app.last_clock_tick.elapsed() >= Duration::from_secs(1) {
-            app.last_clock_tick = Instant::now();
-            let (hm, date) = current_clock_strings();
+        // The clock shows minutes: refresh at each minute boundary (timerfd, also fires
+        // after resume and when the wall clock is set). Timezone changes show up then too.
+        let now_unix = unix_now();
+        if clock_timer.take_fired() || now_unix >= app.clock_next_minute {
+            app.clock_next_minute = waker::next_minute(now_unix);
+            clock_timer.arm_at(app.clock_next_minute);
+            let (hm, date) = current_clock_strings(now_unix);
             if hm != app.clock_hm || date != app.clock_date {
                 app.clock_hm = hm;
                 app.clock_date = date;
@@ -1549,23 +1624,26 @@ fn main() {
         let _ = conn.flush();
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let idle_ms = if app.error_shake_start.is_some() {
-                16
-            } else if app.checking {
-                BUSY_FRAME
-                    .saturating_sub(app.last_busy_frame.elapsed())
-                    .as_millis() as i32
-                    + 1
-            } else {
-                1000
-            };
-            let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
-            let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            let mut pfds = [
+                libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: waker::fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: clock_timer.fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let poll_ms = app.poll_timeout_ms(clock_timer.fd().is_some());
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
+            let pfd = pfds[0];
             if ret > 0 {
                 if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     drop(guard);
