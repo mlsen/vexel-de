@@ -90,8 +90,14 @@ pub fn save(list: &[Bookmark]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let old = fs::read_to_string(&path).unwrap_or_default();
-    let tmp = path.with_extension("vexel-tmp");
+    // Only a missing file counts as empty; any other read error must not lead to
+    // the file being replaced by our list alone.
+    let old = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let tmp = path.with_extension(format!("vexel-tmp-{}", std::process::id()));
     fs::write(&tmp, render(&old, list))?;
     fs::rename(tmp, path)
 }

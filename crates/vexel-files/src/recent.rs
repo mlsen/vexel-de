@@ -263,7 +263,16 @@ pub fn add(path: &Path) {
     }
     let mime = crate::mime::MimeDb::global().type_for_path(path);
     let uri = crate::mime::file_uri(path);
-    let xml = fs::read_to_string(xbel_path()).unwrap_or_default();
+    // Only a missing file counts as empty: on any other read error (not UTF-8, I/O,
+    // permissions) writing would replace every other app's history.
+    let xml = match fs::read_to_string(xbel_path()) {
+        Ok(xml) => xml,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            tracing::warn!("recently-used.xbel not readable, not recording: {e}");
+            return;
+        }
+    };
     let _ = write_atomic(&with_added(&xml, &uri, &mime, now_secs()));
 }
 
