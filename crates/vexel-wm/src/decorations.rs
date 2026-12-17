@@ -534,6 +534,12 @@ fn app_badge_label(app_id: &str, title: &str) -> String {
     if id.contains("settings") {
         return "ST".to_string();
     }
+    if id.contains("disk") {
+        return "DK".to_string();
+    }
+    if id.contains("store") {
+        return "PK".to_string();
+    }
     if id.contains("shot") {
         return "SS".to_string();
     }
@@ -1531,6 +1537,8 @@ pub fn push_alt_tab_overlay(
                 .min(at.entries.len() - max_cards)
         };
         let slice = &at.entries[start..start + max_cards];
+        let has_more_left = start > 0;
+        let has_more_right = start + max_cards < at.entries.len();
 
         let inner_w = buf_w as f32 - pad * 2.0;
         let gap = gap_log as f32 * s;
@@ -1541,6 +1549,35 @@ pub fn push_alt_tab_overlay(
         let row_x0 = (buf_w as f32 - total_row_w) * 0.5;
         let row_y = pad * 0.5 + hdr_h + 4.0 * s;
         let ch = card_h_log as f32 * s;
+
+        // Subtle left / right overflow chevrons when more than `max_cards` windows exist
+        let mid_y = row_y + ch * 0.5;
+        let chev_h = 8.0 * s;
+        let chev_w = 5.0 * s;
+        if has_more_left {
+            let cx = (pad * 0.5).max(6.0 * s);
+            canvas.draw_polyline_aa(
+                &[
+                    (cx + chev_w * 0.5, mid_y - chev_h),
+                    (cx - chev_w * 0.5, mid_y),
+                    (cx + chev_w * 0.5, mid_y + chev_h),
+                ],
+                2.0 * s,
+                c_accent,
+            );
+        }
+        if has_more_right {
+            let cx = (buf_w as f32 - pad * 0.5).min(buf_w as f32 - 6.0 * s);
+            canvas.draw_polyline_aa(
+                &[
+                    (cx - chev_w * 0.5, mid_y - chev_h),
+                    (cx + chev_w * 0.5, mid_y),
+                    (cx - chev_w * 0.5, mid_y + chev_h),
+                ],
+                2.0 * s,
+                c_accent,
+            );
+        }
 
         for (i, entry) in slice.iter().enumerate() {
             let abs_idx = start + i;

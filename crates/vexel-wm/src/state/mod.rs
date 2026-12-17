@@ -2820,9 +2820,16 @@ impl VexelState {
             .unwrap_or_else(|| self.output_scale_f64());
         Self::set_surface_tree_preferred_scale(surface.wl_surface(), scale_f64);
         let window = Window::new_wayland_window(surface);
-        let offset = (self.cascade_step % 8) * 34;
+        let step_in_col = self.cascade_step % 6;
+        let col_stride = (area.size.w / 3).clamp(240, 480);
+        let max_cols = if area.size.w >= 1400 { 2 } else { 1 };
+        let col = (self.cascade_step / 6) % max_cols;
         self.cascade_step += 1;
-        let loc = Point::from((area.loc.x + 48 + offset, area.loc.y + tb_h + 36 + offset));
+        let max_x_off = (area.size.w - 720).max(0);
+        let max_y_off = (area.size.h - tb_h - 460).max(0);
+        let x_off = (col * col_stride + step_in_col * 34).min(max_x_off);
+        let y_off = (step_in_col * 34).min(max_y_off);
+        let loc = Point::from((area.loc.x + 48 + x_off, area.loc.y + tb_h + 36 + y_off));
 
         self.space.map_element(window.clone(), loc, true);
         self.trigger_window_anim(&window, 0.0, 14.0);

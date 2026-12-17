@@ -648,10 +648,20 @@ impl TermApp {
     }
 
     fn update_window_title(&mut self) {
-        let desired = self
+        let raw = self
             .active_pane_ref()
             .map(|p| p.grid.title.clone())
-            .unwrap_or_else(|| "vexel-term".to_string());
+            .unwrap_or_default();
+        let trimmed = raw.trim();
+        let desired = if trimmed.is_empty() {
+            "VEXEL Terminal".to_string()
+        } else if trimmed.to_ascii_lowercase().contains("terminal")
+            || trimmed.to_ascii_lowercase().contains("vexel-term")
+        {
+            trimmed.to_string()
+        } else {
+            format!("Terminal — {trimmed}")
+        };
         if desired != self.last_title {
             self.last_title = desired.clone();
             self.window.set_title(desired);
