@@ -434,8 +434,28 @@ pub fn render_theme_wallpaper(
                 }
             }
 
-            // Tiny ordered dither to completely eliminate 8-bit gradient banding
-            let dither = (((x ^ y) & 1) as f32 - 0.5) * 0.5;
+            // 4x4 Bayer ordered dither spanning [0, 1) before u8 truncation to eliminate
+            // 8-bit gradient banding across shallow dark radial glows while keeping exact
+            // integer endpoints (0.0 -> 0, 255.0 -> 255) noise-free.
+            const BAYER_4X4: [f32; 16] = [
+                0.5 / 16.0,
+                8.5 / 16.0,
+                2.5 / 16.0,
+                10.5 / 16.0,
+                12.5 / 16.0,
+                4.5 / 16.0,
+                14.5 / 16.0,
+                6.5 / 16.0,
+                3.5 / 16.0,
+                11.5 / 16.0,
+                1.5 / 16.0,
+                9.5 / 16.0,
+                15.5 / 16.0,
+                7.5 / 16.0,
+                13.5 / 16.0,
+                5.5 / 16.0,
+            ];
+            let dither = BAYER_4X4[(((y & 3) << 2) | (x & 3)) as usize];
             let off = row_off + (x as usize) * 4;
             data[off] = (r + dither).clamp(0.0, 255.0) as u8;
             data[off + 1] = (g + dither).clamp(0.0, 255.0) as u8;
