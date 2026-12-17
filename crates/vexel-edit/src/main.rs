@@ -1,4 +1,5 @@
 mod editor;
+mod project_search;
 mod syntax;
 mod ui;
 
@@ -47,8 +48,7 @@ use wayland_client::{
 };
 
 use crate::editor::{
-    read_wayland_clipboard, scan_project_files, search_project, EditorBuffer, ProjectEntry,
-    ProjectHit, VimMode,
+    read_wayland_clipboard, scan_project_files, EditorBuffer, ProjectEntry, ProjectHit, VimMode,
 };
 use crate::ui::{EditHit, EditRenderer, ProjectSearchOverlay};
 
@@ -98,6 +98,8 @@ struct EditApp {
     proj_search_hits: Vec<ProjectHit>,
     proj_search_sel: usize,
     proj_search_debounce: Option<Instant>,
+    /// Runs project searches on a worker thread (was synchronous on every keystroke).
+    proj_search: project_search::ProjectSearch,
     cmd_input: TextInput,
 
     cua_mode: bool,
@@ -546,6 +548,8 @@ impl EditApp {
             match sym {
                 Keysym::Escape => {
                     self.proj_search_open = false;
+                    self.proj_search_debounce = None;
+                    self.proj_search.cancel();
                     self.dirty = true;
                     return false;
                 }
@@ -617,7 +621,8 @@ impl EditApp {
                     self.proj_search_input.focused = true;
                     self.proj_search_input.select_all();
                     let q = self.proj_search_input.text().to_string();
-                    self.proj_search_hits = search_project(&self.project_root, &q, 60);
+                    self.proj_search_debounce = None;
+                    self.proj_search.start(self.project_root.clone(), q);
                     self.proj_search_sel = 0;
                     self.dirty = true;
                     return false;
@@ -1765,6 +1770,8 @@ impl PointerHandler for EditApp {
                         if let Some(draw_res) = self.renderer.proj_search_input_draw {
                             if draw_res.action_rect.is_some_and(|r| r.contains(px, py)) {
                                 self.proj_search_input.clear();
+                                self.proj_search_debounce = None;
+                                self.proj_search.cancel();
                                 self.proj_search_hits.clear();
                                 self.proj_search_sel = 0;
                                 self.dirty = true;
@@ -2127,6 +2134,7 @@ fn main() {
         proj_search_hits: Vec::new(),
         proj_search_sel: 0,
         proj_search_debounce: None,
+        proj_search: project_search::ProjectSearch::new(),
         cmd_input: TextInput::new(),
         cua_mode: app_cfg.cua_mode,
         app_cfg,
@@ -2176,10 +2184,13 @@ fn main() {
             if Instant::now() >= at {
                 app.proj_search_debounce = None;
                 let q = app.proj_search_input.text().to_string();
-                app.proj_search_hits = search_project(&app.project_root, &q, 60);
-                app.proj_search_sel = 0;
-                app.dirty = true;
+                app.proj_search.start(app.project_root.clone(), q);
             }
+        }
+        if let Some(hits) = app.proj_search.poll() {
+            app.proj_search_hits = hits;
+            app.proj_search_sel = 0;
+            app.dirty = true;
         }
 
         if let Some(until) = app.status_until {
@@ -2219,20 +2230,50 @@ fn main() {
         }
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let base_ms = if app.dirty && app.frame_pending_since.is_some() {
-                16
-            } else if app.proj_search_debounce.is_some() {
-                40
+            let mut pfds = [
+                libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: app.proj_search.wake_fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: app.appearance.fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // Sleep until the next real deadline; the fds above wake us for everything else.
+            let now = Instant::now();
+            let mut deadlines: Vec<Instant> = Vec::with_capacity(3);
+            if let Some(since) = app
+                .frame_pending_since
+                .filter(|_| app.dirty && app.configured)
+            {
+                // Fallback re-render when the frame callback does not come back.
+                deadlines.push(since + Duration::from_millis(33));
+            }
+            deadlines.extend(app.proj_search_debounce);
+            deadlines.extend(app.status_until);
+            let mut base_ms = if app.appearance.fd().is_none() {
+                4_000
             } else {
-                300
+                60_000
             };
+            if app.proj_search.pending && app.proj_search.wake_fd().is_none() {
+                base_ms = 40;
+            }
+            if let Some(next) = deadlines.into_iter().min() {
+                let ms = next.saturating_duration_since(now).as_millis() as i32 + 1;
+                base_ms = base_ms.min(ms);
+            }
             let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
-            let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
+            let pfd = pfds[0];
             if ret > 0 {
                 if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     drop(guard);

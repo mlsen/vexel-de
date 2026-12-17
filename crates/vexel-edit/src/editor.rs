@@ -1142,7 +1142,14 @@ pub fn scan_project_files(root: &Path, max_entries: usize) -> Vec<ProjectEntry> 
     out
 }
 
-pub fn search_project(root: &Path, query: &str, max_hits: usize) -> Vec<ProjectHit> {
+/// Case-insensitive line search over the project. Runs on a worker thread; `cancelled` is
+/// checked between files so a newer query aborts a stale one quickly.
+pub fn search_project(
+    root: &Path,
+    query: &str,
+    max_hits: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<ProjectHit> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return Vec::new();
@@ -1150,6 +1157,9 @@ pub fn search_project(root: &Path, query: &str, max_hits: usize) -> Vec<ProjectH
     let files = scan_project_files(root, 400);
     let mut hits = Vec::new();
     for entry in files {
+        if cancelled() {
+            return Vec::new();
+        }
         if entry.is_dir {
             continue;
         }
