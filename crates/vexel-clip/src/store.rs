@@ -20,7 +20,7 @@ fn current_uid_suffix() -> String {
     format!("-{uid}")
 }
 
-fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -31,6 +31,12 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
     f.flush()?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     Ok(())
+}
+
+/// Removes a stored clipboard image together with its cached thumbnail.
+fn remove_image_files(path: &std::path::Path) {
+    let _ = fs::remove_file(crate::thumb::thumb_path(path));
+    let _ = fs::remove_file(path);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,7 +275,7 @@ impl ClipStore {
             if let Some(idx) = self.entries.iter().rposition(|e| !e.pinned) {
                 let removed = self.entries.remove(idx);
                 if let ClipContent::Image { path, .. } = removed.content {
-                    let _ = fs::remove_file(path);
+                    remove_image_files(&path);
                 }
             } else {
                 break;
@@ -338,6 +344,10 @@ impl ClipStore {
         if write_private_file(&path, png_bytes).is_err() {
             return false;
         }
+        // Pre-scaled thumbnail for the popup (decoding a 4K PNG there costs 50-150 ms).
+        if let Some(t) = crate::thumb::make_from_png(png_bytes) {
+            let _ = write_private_file(&crate::thumb::thumb_path(&path), &crate::thumb::encode(&t));
+        }
         self.entries.insert(
             0,
             ClipEntry {
@@ -367,7 +377,7 @@ impl ClipStore {
         if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
             let removed = self.entries.remove(pos);
             if let ClipContent::Image { path, .. } = removed.content {
-                let _ = fs::remove_file(path);
+                remove_image_files(&path);
             }
             self.save();
         }
@@ -379,7 +389,7 @@ impl ClipStore {
             if e.pinned {
                 keep.push(e);
             } else if let ClipContent::Image { path, .. } = e.content {
-                let _ = fs::remove_file(path);
+                remove_image_files(&path);
             }
         }
         self.entries = keep;
@@ -393,7 +403,7 @@ impl ClipStore {
             if let Some(idx) = self.entries.iter().rposition(|e| !e.pinned) {
                 let removed = self.entries.remove(idx);
                 if let ClipContent::Image { path, .. } = removed.content {
-                    let _ = fs::remove_file(path);
+                    remove_image_files(&path);
                 }
             } else {
                 break;

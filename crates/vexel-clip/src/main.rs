@@ -1,4 +1,5 @@
 mod store;
+mod thumb;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -34,9 +35,9 @@ use vexel_protocol::{
     app_config_display_path, ClipAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
 };
 use vexel_ui::{
-    decode_png_thumbnail, send_desktop_notification, ui_layout_scale, Canvas, Color, IconPixmap,
-    InputKey, KeyRepeater, ScrollbarMetrics, SettingRow, SettingsModalHit, SettingsModalState,
-    TextAlign, TextEngine, TextInput, TextInputEvent, TextStyle, UiRect,
+    send_desktop_notification, ui_layout_scale, Canvas, Color, IconPixmap, InputKey, KeyRepeater,
+    ScrollbarMetrics, SettingRow, SettingsModalHit, SettingsModalState, TextAlign, TextEngine,
+    TextInput, TextInputEvent, TextStyle, UiRect,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -604,11 +605,10 @@ impl ClipApp {
                 let mut left_used_w = 34.0 * s;
                 let mut img_dims: Option<(u32, u32)> = None;
                 if let ClipContent::Image { ref path, .. } = entry.content {
-                    let cached = self.thumb_cache.entry(entry.id).or_insert_with(|| {
-                        std::fs::read(path)
-                            .ok()
-                            .and_then(|bytes| decode_png_thumbnail(&bytes, (52.0 * s) as u32))
-                    });
+                    let cached = self
+                        .thumb_cache
+                        .entry(entry.id)
+                        .or_insert_with(|| thumb::load(path, (52.0 * s) as u32));
                     if let Some((pix, ow, oh)) = cached {
                         img_dims = Some((*ow, *oh));
                         let thumb_h = (row_h - 14.0 * s).max(24.0);
@@ -1438,10 +1438,16 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle = if app.confirm_clear_at.is_some() {
-                200
-            } else {
-                1000
+            // Only the "confirm clear" timeout is timer-driven; everything else arrives over
+            // the Wayland fd, so block until then.
+            let idle = match app.confirm_clear_at {
+                Some(at) => {
+                    (Duration::from_secs(4)
+                        .saturating_sub(at.elapsed())
+                        .as_millis() as i32)
+                        + 2
+                }
+                None => 60_000,
             };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
