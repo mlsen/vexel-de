@@ -249,8 +249,8 @@ impl TaskMgrRenderer {
             tx += tab_w + 6.0 * s;
         }
 
-        // Freeze / Resume live sampling pill (`Space`)
-        let frz_lbl = if st.paused_refresh { "▶" } else { "⏸" };
+        // Freeze / Resume live sampling pill (`Space`) — drawn as crisp vector glyphs
+        // instead of Unicode `⏸` (U+23F8) so cosmic-text doesn't fall back across Noto fonts.
         let frz_w = 28.0 * s;
         let frz_hov = st.hovered == Some(TaskMgrHit::ToggleFreeze);
         canvas.fill_rounded_rect(
@@ -278,31 +278,49 @@ impl TaskMgrRenderer {
                 if st.paused_refresh { c_warn } else { c_border },
             );
         }
-        text.draw_text(
-            canvas,
-            frz_lbl,
-            tx as i32,
-            tab_y as i32,
-            frz_w as i32,
-            tab_h as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 12.0 * s,
-                bold: true,
-                color: if st.paused_refresh {
-                    c_warn
-                } else {
-                    c_text_sec
-                },
-                align: TextAlign::Center,
-                ..Default::default()
-            },
-        );
+        let icon_col = if st.paused_refresh {
+            c_warn
+        } else {
+            c_text_sec
+        };
+        let icx = tx + frz_w * 0.5;
+        let icy = tab_y + tab_h * 0.5;
+        if st.paused_refresh {
+            // Play triangle
+            let h = 5.0 * s;
+            let w_tri = 7.0 * s;
+            let x0 = icx - w_tri * 0.4;
+            let steps = (h * 2.0).ceil().max(2.0) as i32;
+            for i in 0..=steps {
+                let dy = -h + (i as f32 / steps as f32) * (2.0 * h);
+                let frac = 1.0 - (dy.abs() / h).clamp(0.0, 1.0);
+                let span = (w_tri * frac).max(1.0);
+                canvas.fill_rect(x0, icy + dy, span, 1.2, icon_col);
+            }
+        } else {
+            // Pause double bars
+            let bw = (2.4 * s).max(2.0);
+            let bh = 10.0 * s;
+            let gap = 2.6 * s;
+            canvas.fill_rounded_rect(
+                icx - gap * 0.5 - bw,
+                icy - bh * 0.5,
+                bw,
+                bh,
+                1.0 * s,
+                icon_col,
+            );
+            canvas.fill_rounded_rect(icx + gap * 0.5, icy - bh * 0.5, bw, bh, 1.0 * s, icon_col);
+        }
         self.push_hit(tx, tab_y, frz_w, tab_h, TaskMgrHit::ToggleFreeze);
         tx += frz_w + 6.0 * s;
 
-        // Right-side live summary pills (CPU / RAM / VEXEL DE PSS)
-        let de_mib = st.snapshot.vexel_pss_kib as f64 / 1024.0;
+        // Right-side live summary pills (CPU / RAM / Core VEXEL DE PSS)
+        let de_mib = if st.snapshot.vexel_core_pss_kib > 0 {
+            st.snapshot.vexel_core_pss_kib as f64 / 1024.0
+        } else {
+            st.snapshot.vexel_pss_kib as f64 / 1024.0
+        };
         let de_color = if de_mib <= 50.0 {
             c_ok
         } else if de_mib <= 80.0 {
@@ -950,11 +968,12 @@ impl TaskMgrRenderer {
                 },
             );
 
-            // Command line
+            // Command line (shorten `/nix/store/<hash>-` prefixes so binaries & args are readable)
             let cmd_x = st_x + col_st_w + 6.0 * s;
+            let cmd_disp = shorten_nix_cmdline(&proc_e.cmdline);
             text.draw_text(
                 canvas,
-                &proc_e.cmdline,
+                &cmd_disp,
                 cmd_x as i32,
                 ry as i32,
                 (col_cmd_w - 6.0 * s) as i32,
@@ -1405,16 +1424,29 @@ impl TaskMgrRenderer {
             .iter()
             .filter(|p| p.is_vexel())
             .collect();
+        let core_procs: Vec<&ProcEntry> = vexel_procs
+            .iter()
+            .copied()
+            .filter(|p| p.is_vexel_core())
+            .collect();
+        let core_pss_kib: u64 = core_procs.iter().map(|p| p.display_mem_kib()).sum();
         let total_pss_kib: u64 = vexel_procs.iter().map(|p| p.display_mem_kib()).sum();
         let total_rss_kib: u64 = vexel_procs.iter().map(|p| p.rss_kib).sum();
         // max(0.0): an empty f32 sum is -0.0, which formats as "-0.0%"
         let total_cpu: f32 = vexel_procs.iter().map(|p| p.cpu_pct).sum::<f32>().max(0.0);
+        // Evaluate the 50 MiB core-DE budget against core daemons (`wm + shell + polkit`)
+        // when present so opening user apps (including Task Manager itself) does not distort it.
+        let budget_measured_mib = if core_pss_kib > 0 {
+            core_pss_kib as f64 / 1024.0
+        } else {
+            total_pss_kib as f64 / 1024.0
+        };
         let total_pss_mib = total_pss_kib as f64 / 1024.0;
         let budget_mib = 50.0_f64;
 
-        let budget_col = if total_pss_mib <= budget_mib {
+        let budget_col = if budget_measured_mib <= budget_mib {
             c_ok
-        } else if total_pss_mib <= 80.0 {
+        } else if budget_measured_mib <= 80.0 {
             c_warn
         } else {
             c_err
@@ -1446,7 +1478,7 @@ impl TaskMgrRenderer {
             },
         );
 
-        let badge = if total_pss_mib <= budget_mib {
+        let badge = if budget_measured_mib <= budget_mib {
             vexel_i18n::t("taskmgr.budget_ok")
         } else {
             vexel_i18n::t("taskmgr.budget_over")
@@ -1487,15 +1519,26 @@ impl TaskMgrRenderer {
             },
         );
 
-        let summary_line = vexel_i18n::tf(
-            "taskmgr.vexel_summary",
-            &[
-                ("pss", &vexel_i18n::format_decimal(total_pss_mib, 1)),
-                ("rss", &format_kib(total_rss_kib)),
-                ("cpu", &vexel_i18n::format_decimal(total_cpu as f64, 1)),
-                ("count", &vexel_procs.len().to_string()),
-            ],
-        );
+        let summary_line = if core_pss_kib > 0 && core_pss_kib != total_pss_kib {
+            format!(
+                "Core DE {} MiB PSS · All VEXEL {} MiB PSS ({} RSS) · {}% CPU · {} proc",
+                vexel_i18n::format_decimal(budget_measured_mib, 1),
+                vexel_i18n::format_decimal(total_pss_mib, 1),
+                format_kib(total_rss_kib),
+                vexel_i18n::format_decimal(total_cpu as f64, 1),
+                vexel_procs.len(),
+            )
+        } else {
+            vexel_i18n::tf(
+                "taskmgr.vexel_summary",
+                &[
+                    ("pss", &vexel_i18n::format_decimal(total_pss_mib, 1)),
+                    ("rss", &format_kib(total_rss_kib)),
+                    ("cpu", &vexel_i18n::format_decimal(total_cpu as f64, 1)),
+                    ("count", &vexel_procs.len().to_string()),
+                ],
+            )
+        };
         text.draw_text(
             canvas,
             &summary_line,
@@ -1518,8 +1561,8 @@ impl TaskMgrRenderer {
         let bar_y = card_y + 66.0 * s;
         let bar_w = card_w - 28.0 * s;
         let bar_h = 16.0 * s;
-        let scale_max_mib = 100.0_f64.max(total_pss_mib * 1.15);
-        let fill_frac = (total_pss_mib / scale_max_mib).clamp(0.0, 1.0) as f32;
+        let scale_max_mib = 100.0_f64.max(budget_measured_mib * 1.25);
+        let fill_frac = (budget_measured_mib / scale_max_mib).clamp(0.0, 1.0) as f32;
         let target_frac = (budget_mib / scale_max_mib).clamp(0.0, 1.0) as f32;
 
         canvas.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 5.0 * s, c_border.with_alpha(95));
@@ -1780,9 +1823,10 @@ impl TaskMgrRenderer {
                 },
             );
             x += c_thr + 8.0 * s;
+            let cmd_disp = shorten_nix_cmdline(&proc_e.cmdline);
             text.draw_text(
                 canvas,
-                &proc_e.cmdline,
+                &cmd_disp,
                 x as i32,
                 ry as i32,
                 c_cmd as i32,
@@ -2195,10 +2239,18 @@ fn draw_history_graph(
         let fill_col = accent.with_alpha(58);
         let top_col = accent;
 
-        // Sample per x-pixel with linear interpolation across the 60s history
+        // Right-align actual collected samples across the 60s window so startup
+        // never shows a synthetic 0% cliff before samples have arrived.
+        let total_slots = (crate::metrics::HISTORY_LEN.max(n) - 1).max(1) as f32;
+        let span_px = (((n - 1) as f32 / total_slots) * (gw - 1).max(1) as f32)
+            .round()
+            .max(1.0) as i32;
+        let start_px = (gw - 1 - span_px).max(0);
+        let draw_w = (gw - 1 - start_px).max(1) as f32;
+
         let mut prev_py: Option<i32> = None;
-        for px in 0..gw {
-            let t = (px as f32 / (gw - 1).max(1) as f32) * (n - 1) as f32;
+        for px in start_px..gw {
+            let t = ((px - start_px) as f32 / draw_w) * (n - 1) as f32;
             let idx = (t.floor() as usize).min(n - 2);
             let frac = t - idx as f32;
             let v0 = history[idx].clamp(0.0, 100.0);
@@ -2219,6 +2271,14 @@ fn draw_history_graph(
             canvas.fill_rect_fast(x0 + px, ly0, 1, (ly1 - ly0).max(2), top_col);
             prev_py = Some(py);
         }
+    } else if n == 1 {
+        let val = history[0].clamp(0.0, 100.0);
+        let py = y0 + gh - 1 - ((val / 100.0) * (gh - 2) as f32).round() as i32;
+        let fill_h = (y0 + gh - py).max(0);
+        if fill_h > 0 {
+            canvas.fill_rect_fast(x0 + gw - 2, py, 2, fill_h, accent.with_alpha(58));
+        }
+        canvas.fill_rect_fast(x0 + gw - 2, py, 2, 2, accent);
     }
 
     // Subtle chart frame
@@ -2226,4 +2286,47 @@ fn draw_history_graph(
     canvas.fill_rect_fast(x0, y0 + gh - 1, gw, 1, border);
     canvas.fill_rect_fast(x0, y0, 1, gh, border);
     canvas.fill_rect_fast(x0 + gw - 1, y0, 1, gh, border);
+}
+
+/// Shortens `/nix/store/<32-char-hash>-<pkg>/bin/<exe>` prefixes in command lines so the
+/// actual executable name and flags remain visible in the Command column on NixOS.
+fn shorten_nix_cmdline(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, tok) in raw.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if let Some(rest) = tok.strip_prefix("/nix/store/") {
+            if let Some((_, after_hash)) = rest.split_once('-') {
+                // For the executable itself (idx == 0), prefer `bin/exe` or bare `exe`
+                if idx == 0 {
+                    if let Some((_, bin_tail)) = after_hash.split_once("/bin/") {
+                        let clean = bin_tail
+                            .strip_prefix('.')
+                            .and_then(|s| s.strip_suffix("-wrapped"))
+                            .unwrap_or(bin_tail);
+                        out.push_str(clean);
+                        continue;
+                    }
+                    if let Some((_, libexec_tail)) = after_hash.split_once("/libexec/") {
+                        out.push_str(libexec_tail);
+                        continue;
+                    }
+                }
+                out.push_str(after_hash);
+                continue;
+            }
+        } else if idx == 0 {
+            if let Some(base) = tok.strip_prefix("/run/current-system/sw/bin/") {
+                out.push_str(base);
+                continue;
+            }
+        }
+        out.push_str(tok);
+    }
+    if out.is_empty() {
+        raw.to_string()
+    } else {
+        out
+    }
 }

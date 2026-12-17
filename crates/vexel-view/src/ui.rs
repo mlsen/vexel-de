@@ -1233,17 +1233,177 @@ fn draw_toolbar(
         has_img,
     );
     rx -= (4.0 * s).round() as i32;
-    push_btn(&mut rx, "⇅", ViewHit::FlipV, false, false, has_img);
-    push_btn(&mut rx, "⇄", ViewHit::FlipH, false, false, has_img);
-    push_btn(
+    // Draw FlipV, FlipH, RotateRight and RotateLeft with native vector glyphs instead of
+    // Unicode `⇅`/`⇄`/`↻`/`↺` so cosmic-text never falls back to system Noto fonts.
+    let mut push_icon_btn =
+        |rx: &mut i32,
+         text_suffix: Option<&str>,
+         hit: ViewHit,
+         enabled: bool,
+         draw_icon: fn(&mut Canvas, f32, f32, f32, Color)| {
+            let icon_box = (16.0 * s).round() as i32;
+            let suffix_w = text_suffix
+                .map(|lbl| {
+                    text.measure_width(
+                        lbl,
+                        TextStyle {
+                            font_family: Some(&pal.ui_font),
+                            monospace: false,
+                            size: pal.small_sz,
+                            bold: true,
+                            color: pal.text_pri,
+                            align: TextAlign::Left,
+                        },
+                    )
+                    .ceil() as i32
+                        + (4.0 * s).round() as i32
+                })
+                .unwrap_or(0);
+            let bw =
+                (icon_box + suffix_w + (14.0 * s).round() as i32).max((34.0 * s).round() as i32);
+            *rx -= bw;
+            let r = Rect {
+                x: *rx,
+                y: btn_y,
+                w: bw,
+                h: btn_h,
+            };
+            let hov = enabled && hovered == Some(hit);
+            let fill = if hov { pal.hover_bg } else { pal.bar_bg };
+            canvas.fill_rounded_rect(
+                r.x as f32, r.y as f32, r.w as f32, r.h as f32, pal.r_sm, fill,
+            );
+            canvas.stroke_rounded_rect(
+                r.x as f32,
+                r.y as f32,
+                r.w as f32,
+                r.h as f32,
+                pal.r_sm,
+                pal.line_t as f32,
+                pal.border,
+            );
+            let fg = if enabled { pal.text_pri } else { pal.text_mut };
+            let content_w = icon_box + suffix_w;
+            let start_x = r.x as f32 + (r.w - content_w) as f32 * 0.5;
+            let icx = start_x + icon_box as f32 * 0.5;
+            let icy = r.y as f32 + r.h as f32 * 0.5;
+            draw_icon(canvas, icx, icy, s, fg);
+            if let Some(lbl) = text_suffix {
+                let tx = (start_x + icon_box as f32 + (3.0 * s)).round() as i32;
+                text.draw_text(
+                    canvas,
+                    lbl,
+                    tx,
+                    r.y,
+                    (r.x + r.w - tx).max(1),
+                    r.h,
+                    TextStyle {
+                        font_family: Some(&pal.ui_font),
+                        monospace: false,
+                        size: pal.small_sz,
+                        bold: false,
+                        color: fg,
+                        align: TextAlign::Left,
+                    },
+                );
+            }
+            if enabled {
+                hit_zones.push((r, hit));
+            }
+            *rx -= gap;
+        };
+
+    fn draw_flip_v(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, col: Color) {
+        let sw = (1.5 * s).max(1.2);
+        let h = 5.2 * s;
+        let ah = 2.6 * s;
+        canvas.draw_line_aa(cx, cy - h, cx, cy + h, sw, col);
+        canvas.draw_polyline_aa(
+            &[(cx - ah, cy - h + ah), (cx, cy - h), (cx + ah, cy - h + ah)],
+            sw,
+            col,
+        );
+        canvas.draw_polyline_aa(
+            &[(cx - ah, cy + h - ah), (cx, cy + h), (cx + ah, cy + h - ah)],
+            sw,
+            col,
+        );
+    }
+
+    fn draw_flip_h(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, col: Color) {
+        let sw = (1.5 * s).max(1.2);
+        let w = 5.2 * s;
+        let ah = 2.6 * s;
+        canvas.draw_line_aa(cx - w, cy, cx + w, cy, sw, col);
+        canvas.draw_polyline_aa(
+            &[(cx - w + ah, cy - ah), (cx - w, cy), (cx - w + ah, cy + ah)],
+            sw,
+            col,
+        );
+        canvas.draw_polyline_aa(
+            &[(cx + w - ah, cy - ah), (cx + w, cy), (cx + w - ah, cy + ah)],
+            sw,
+            col,
+        );
+    }
+
+    fn draw_rotate_cw(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, col: Color) {
+        let sw = (1.5 * s).max(1.2);
+        let r = 4.6 * s;
+        let mut pts = Vec::with_capacity(14);
+        // 270 deg arc ending at top-right (-45 deg)
+        for i in 0..=12 {
+            let a = std::f32::consts::FRAC_PI_4 + (i as f32 / 12.0) * (1.5 * std::f32::consts::PI);
+            pts.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+        canvas.draw_polyline_aa(&pts, sw, col);
+        if let Some(&(ex, ey)) = pts.last() {
+            let ah = 2.6 * s;
+            canvas.draw_polyline_aa(
+                &[(ex - ah, ey - 0.5 * s), (ex, ey), (ex + 0.5 * s, ey - ah)],
+                sw,
+                col,
+            );
+        }
+    }
+
+    fn draw_rotate_ccw(canvas: &mut Canvas, cx: f32, cy: f32, s: f32, col: Color) {
+        let sw = (1.5 * s).max(1.2);
+        let r = 4.6 * s;
+        let mut pts = Vec::with_capacity(14);
+        // 270 deg CCW arc ending at top-left (-135 deg)
+        for i in 0..=12 {
+            let a = 3.0 * std::f32::consts::FRAC_PI_4
+                - (i as f32 / 12.0) * (1.5 * std::f32::consts::PI);
+            pts.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+        canvas.draw_polyline_aa(&pts, sw, col);
+        if let Some(&(ex, ey)) = pts.last() {
+            let ah = 2.6 * s;
+            canvas.draw_polyline_aa(
+                &[(ex + ah, ey - 0.5 * s), (ex, ey), (ex - 0.5 * s, ey - ah)],
+                sw,
+                col,
+            );
+        }
+    }
+
+    push_icon_btn(&mut rx, None, ViewHit::FlipV, has_img, draw_flip_v);
+    push_icon_btn(&mut rx, None, ViewHit::FlipH, has_img, draw_flip_h);
+    push_icon_btn(
         &mut rx,
-        "↻ 90°",
+        Some("90°"),
         ViewHit::RotateRight,
-        false,
-        false,
         has_img,
+        draw_rotate_cw,
     );
-    push_btn(&mut rx, "↺ 90°", ViewHit::RotateLeft, false, false, has_img);
+    push_icon_btn(
+        &mut rx,
+        Some("90°"),
+        ViewHit::RotateLeft,
+        has_img,
+        draw_rotate_ccw,
+    );
 
     // Center-left: Current Filename + "*" modified indicator
     let name_w = (rx - lx - (8.0 * s).round() as i32).max(40);

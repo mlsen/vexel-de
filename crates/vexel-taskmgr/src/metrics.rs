@@ -94,7 +94,7 @@ pub fn control_user_service(unit: &str, action: &str) -> Result<(), String> {
     }
 }
 
-const HISTORY_LEN: usize = 60;
+pub const HISTORY_LEN: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcSortCol {
@@ -125,6 +125,15 @@ impl ProcEntry {
     pub fn is_vexel(&self) -> bool {
         self.name.starts_with("vexel-")
     }
+
+    /// Core always-running desktop environment daemons covered by the 50 MiB DE budget
+    /// (excludes on-demand user apps like `vexel-taskmgr`, `vexel-files`, `vexel-view`, etc.).
+    pub fn is_vexel_core(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "vexel-wm" | "vexel-shell" | "vexel-polkit"
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -148,6 +157,7 @@ pub struct SystemSnapshot {
     pub total_procs: usize,
     pub total_threads: u32,
     pub vexel_pss_kib: u64,
+    pub vexel_core_pss_kib: u64,
     pub processes: Vec<ProcEntry>,
     pub cpu_history: VecDeque<f32>,
     pub mem_history: VecDeque<f32>,
@@ -171,12 +181,8 @@ impl MetricsSampler {
         let num_cpus = cores.len().max(1) as f32;
         let kernel_str = read_kernel_release();
 
-        let mut cpu_history = VecDeque::with_capacity(HISTORY_LEN);
-        let mut mem_history = VecDeque::with_capacity(HISTORY_LEN);
-        for _ in 0..HISTORY_LEN {
-            cpu_history.push_back(0.0);
-            mem_history.push_back(0.0);
-        }
+        let cpu_history = VecDeque::with_capacity(HISTORY_LEN);
+        let mem_history = VecDeque::with_capacity(HISTORY_LEN);
 
         Self {
             prev_total: total,
@@ -234,6 +240,7 @@ impl MetricsSampler {
         let mut all_procs = Vec::with_capacity(256);
         let mut total_threads: u32 = 0;
         let mut vexel_pss_kib: u64 = 0;
+        let mut vexel_core_pss_kib: u64 = 0;
 
         if let Ok(entries) = fs::read_dir("/proc") {
             for entry in entries.flatten() {
@@ -257,7 +264,11 @@ impl MetricsSampler {
                     if proc_entry.is_vexel() {
                         let pss = read_proc_pss_kib(pid);
                         proc_entry.pss_kib = pss;
-                        vexel_pss_kib += pss.unwrap_or(proc_entry.rss_kib);
+                        let mem = pss.unwrap_or(proc_entry.rss_kib);
+                        vexel_pss_kib += mem;
+                        if proc_entry.is_vexel_core() {
+                            vexel_core_pss_kib += mem;
+                        }
                     }
                     new_proc_ticks.insert(pid, ticks);
                     all_procs.push(proc_entry);
@@ -297,6 +308,7 @@ impl MetricsSampler {
             total_procs,
             total_threads,
             vexel_pss_kib,
+            vexel_core_pss_kib,
             processes: filtered,
             cpu_history: self.cpu_history.clone(),
             mem_history: self.mem_history.clone(),
