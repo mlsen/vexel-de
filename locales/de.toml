@@ -175,7 +175,7 @@ pp_balanced = "Ausgewogen"
 pp_perf = "Leistung"
 
 [shell.overlay]
-launcher_placeholder = "Apps, Befehle, Fenster oder Rechnungen suchen…"
+launcher_placeholder = "Apps, Befehle, Fenster oder Rechenaufgaben suchen…"
 launcher_footer = "↑↓ Auswahl   ↵ Ausführen   : Emoji   > Cmd   @ Fenster   = Rechnen   ESC"
 emoji_placeholder = "Emoji suchen (z. B. rakete, rust, herz, daumen)…"
 emoji_footer = "↑↓ Auswahl   ↵ Emoji in Zwischenablage kopieren   ESC"
