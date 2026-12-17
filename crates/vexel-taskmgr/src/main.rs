@@ -52,7 +52,8 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(1000);
 /// No frame callback for this long means the window is not visible (minimised/occluded).
 /// Poll cap when nothing is pending (all wakeups come from fds).
 const IDLE_BLOCK_MS: i32 = 60_000;
-const HIDDEN_AFTER: Duration = Duration::from_millis(1000);
+// Longer than vexel-wm's ~1 s frame-callback throttle for hidden windows.
+const HIDDEN_AFTER: Duration = Duration::from_millis(3000);
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 fn parse_initial_tab() -> TaskMgrTab {

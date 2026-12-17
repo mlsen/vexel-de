@@ -187,6 +187,10 @@ pub struct MetricsSampler {
     prev_total: CpuTicks,
     prev_cores: Vec<CpuTicks>,
     prev_proc_ticks: HashMap<i32, u64>,
+    /// Total CPU ticks at the last process scan: the denominator for per-process
+    /// CPU%, which must span the same interval as `prev_proc_ticks` (samples on
+    /// the Services tab update `prev_total` without scanning processes).
+    proc_scan_total: u64,
     page_size_kib: u64,
     num_cpus: f32,
     kernel_str: String,
@@ -201,6 +205,7 @@ impl MetricsSampler {
     pub fn new() -> Self {
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
         let (total, cores) = read_cpu_ticks();
+        let proc_scan_total = total.total;
         let num_cpus = cores.len().max(1) as f32;
         let kernel_str = read_kernel_release();
 
@@ -211,6 +216,7 @@ impl MetricsSampler {
             prev_total: total,
             prev_cores: cores,
             prev_proc_ticks: HashMap::new(),
+            proc_scan_total,
             page_size_kib: page_size / 1024,
             num_cpus,
             kernel_str,
@@ -230,7 +236,8 @@ impl MetricsSampler {
         scan_procs: bool,
     ) -> SystemSnapshot {
         let (cur_total, cur_cores) = read_cpu_ticks();
-        let total_delta = cur_total.total.saturating_sub(self.prev_total.total);
+        let total_delta = cur_total.total.saturating_sub(self.proc_scan_total);
+        let cur_total_ticks = cur_total.total;
         let cpu_total_pct = calc_cpu_pct(&self.prev_total, &cur_total);
 
         let mut per_core_pct = Vec::with_capacity(cur_cores.len());
@@ -337,6 +344,7 @@ impl MetricsSampler {
             self.pss_cache
                 .retain(|pid, _| new_proc_ticks.contains_key(pid));
             self.prev_proc_ticks = new_proc_ticks;
+            self.proc_scan_total = cur_total_ticks;
             self.sample_count = self.sample_count.wrapping_add(1);
         }
         let total_procs = all_procs.len();
