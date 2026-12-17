@@ -163,6 +163,26 @@ pub struct SystemSnapshot {
     pub mem_history: VecDeque<f32>,
 }
 
+/// PSS (`smaps_rollup`) is read only every this many samples: reading it walks the
+/// target's whole VMA tree under its `mmap_lock` (incl. the compositor's).
+const PSS_EVERY_N_SAMPLES: u64 = 5;
+
+/// Per-process data that never changes for a given (pid, starttime): display name +
+/// command line, so `/proc/<pid>/cmdline` is read once per process instead of every second.
+struct ProcIdentity {
+    starttime: u64,
+    /// Kernel comm at the time of reading; changes on `exec`, which invalidates the entry.
+    comm: String,
+    name: String,
+    cmdline: String,
+}
+
+struct PssCacheEntry {
+    starttime: u64,
+    pss_kib: Option<u64>,
+    sampled_at: u64,
+}
+
 pub struct MetricsSampler {
     prev_total: CpuTicks,
     prev_cores: Vec<CpuTicks>,
@@ -172,6 +192,9 @@ pub struct MetricsSampler {
     kernel_str: String,
     cpu_history: VecDeque<f32>,
     mem_history: VecDeque<f32>,
+    identities: HashMap<i32, ProcIdentity>,
+    pss_cache: HashMap<i32, PssCacheEntry>,
+    sample_count: u64,
 }
 
 impl MetricsSampler {
@@ -193,6 +216,9 @@ impl MetricsSampler {
             kernel_str,
             cpu_history,
             mem_history,
+            identities: HashMap::new(),
+            pss_cache: HashMap::new(),
+            sample_count: 0,
         }
     }
 
@@ -201,6 +227,7 @@ impl MetricsSampler {
         sort_col: ProcSortCol,
         sort_asc: bool,
         filter: &str,
+        scan_procs: bool,
     ) -> SystemSnapshot {
         let (cur_total, cur_cores) = read_cpu_ticks();
         let total_delta = cur_total.total.saturating_sub(self.prev_total.total);
@@ -242,7 +269,14 @@ impl MetricsSampler {
         let mut vexel_pss_kib: u64 = 0;
         let mut vexel_core_pss_kib: u64 = 0;
 
-        if let Ok(entries) = fs::read_dir("/proc") {
+        // `scan_procs == false` (e.g. Services tab): only the system totals are refreshed; the
+        // per-process fields stay empty and the caller keeps its previous list.
+        let entries = if scan_procs {
+            fs::read_dir("/proc").ok()
+        } else {
+            None
+        };
+        if let Some(entries) = entries {
             for entry in entries.flatten() {
                 let fname = entry.file_name();
                 let Some(s) = fname.to_str() else {
@@ -251,7 +285,9 @@ impl MetricsSampler {
                 let Ok(pid) = s.parse::<i32>() else {
                     continue;
                 };
-                if let Some((mut proc_entry, ticks)) = read_proc_entry(pid, self.page_size_kib) {
+                if let Some((mut proc_entry, ticks, starttime)) =
+                    read_proc_entry(pid, self.page_size_kib, &mut self.identities)
+                {
                     total_threads = total_threads.saturating_add(proc_entry.threads);
                     if let Some(&prev_t) = self.prev_proc_ticks.get(&pid) {
                         if total_delta > 0 {
@@ -262,7 +298,26 @@ impl MetricsSampler {
                         }
                     }
                     if proc_entry.is_vexel() {
-                        let pss = read_proc_pss_kib(pid);
+                        let sample_no = self.sample_count;
+                        let cached = self.pss_cache.get(&pid).filter(|c| {
+                            c.starttime == starttime
+                                && sample_no.saturating_sub(c.sampled_at) < PSS_EVERY_N_SAMPLES
+                        });
+                        let pss = match cached {
+                            Some(c) => c.pss_kib,
+                            None => {
+                                let pss = read_proc_pss_kib(pid);
+                                self.pss_cache.insert(
+                                    pid,
+                                    PssCacheEntry {
+                                        starttime,
+                                        pss_kib: pss,
+                                        sampled_at: sample_no,
+                                    },
+                                );
+                                pss
+                            }
+                        };
                         proc_entry.pss_kib = pss;
                         let mem = pss.unwrap_or(proc_entry.rss_kib);
                         vexel_pss_kib += mem;
@@ -275,7 +330,15 @@ impl MetricsSampler {
                 }
             }
         }
-        self.prev_proc_ticks = new_proc_ticks;
+        if scan_procs {
+            // Forget exited processes (a reused pid gets a new starttime anyway).
+            self.identities
+                .retain(|pid, _| new_proc_ticks.contains_key(pid));
+            self.pss_cache
+                .retain(|pid, _| new_proc_ticks.contains_key(pid));
+            self.prev_proc_ticks = new_proc_ticks;
+            self.sample_count = self.sample_count.wrapping_add(1);
+        }
         let total_procs = all_procs.len();
 
         let q = filter.trim().to_ascii_lowercase();
@@ -484,7 +547,11 @@ fn display_name(comm: &str, cmdline: Option<&str>) -> String {
     comm.to_string()
 }
 
-fn read_proc_entry(pid: i32, page_size_kib: u64) -> Option<(ProcEntry, u64)> {
+fn read_proc_entry(
+    pid: i32,
+    page_size_kib: u64,
+    identities: &mut HashMap<i32, ProcIdentity>,
+) -> Option<(ProcEntry, u64, u64)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
@@ -501,28 +568,44 @@ fn read_proc_entry(pid: i32, page_size_kib: u64) -> Option<(ProcEntry, u64)> {
     let utime: u64 = fields[11].parse().unwrap_or(0);
     let stime: u64 = fields[12].parse().unwrap_or(0);
     let threads: u32 = fields[17].parse().unwrap_or(1);
+    let starttime: u64 = fields[19].parse().unwrap_or(0);
     let rss_pages: u64 = fields[21].parse().unwrap_or(0);
     let rss_kib = rss_pages.saturating_mul(page_size_kib);
 
-    let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
-        .ok()
-        .map(|bytes| {
-            bytes
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .filter(|s| !s.is_empty());
-    let name = display_name(comm, cmdline.as_deref());
-    let cmdline = cmdline.unwrap_or_else(|| format!("[{name}]"));
+    let fresh = identities
+        .get(&pid)
+        .is_some_and(|id| id.starttime == starttime && id.comm == comm);
+    if !fresh {
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()
+            .map(|bytes| {
+                bytes
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|s| !s.is_empty());
+        let name = display_name(comm, cmdline.as_deref());
+        let cmdline = cmdline.unwrap_or_else(|| format!("[{name}]"));
+        identities.insert(
+            pid,
+            ProcIdentity {
+                starttime,
+                comm: comm.to_string(),
+                name,
+                cmdline,
+            },
+        );
+    }
+    let ident = identities.get(&pid)?;
 
     Some((
         ProcEntry {
             pid,
-            name,
-            cmdline,
+            name: ident.name.clone(),
+            cmdline: ident.cmdline.clone(),
             state,
             cpu_pct: 0.0,
             rss_kib,
@@ -530,6 +613,7 @@ fn read_proc_entry(pid: i32, page_size_kib: u64) -> Option<(ProcEntry, u64)> {
             threads,
         },
         utime.saturating_add(stime),
+        starttime,
     ))
 }
 
@@ -612,7 +696,7 @@ mod tests {
         assert!(pct > 55.0 && pct < 65.0);
 
         let mut sampler = MetricsSampler::new();
-        let snap = sampler.sample(ProcSortCol::Mem, false, "");
+        let snap = sampler.sample(ProcSortCol::Mem, false, "", true);
         assert!(snap.mem_total_kib > 0);
         assert!(!snap.processes.is_empty());
         assert!(!snap.per_core_pct.is_empty());

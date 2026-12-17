@@ -49,6 +49,10 @@ use crate::ui::{ConfirmSignal, RenderState, TaskMgrHit, TaskMgrRenderer, TaskMgr
 
 const BTN_LEFT: u32 = 0x110;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(1000);
+/// No frame callback for this long means the window is not visible (minimised/occluded).
+/// Poll cap when nothing is pending (all wakeups come from fds).
+const IDLE_BLOCK_MS: i32 = 60_000;
+const HIDDEN_AFTER: Duration = Duration::from_millis(1000);
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 fn parse_initial_tab() -> TaskMgrTab {
@@ -114,7 +118,13 @@ struct TaskMgrApp {
     last_sample: Instant,
     /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
     appearance: vexel_ui::AppearanceWatcher,
+    /// When the oldest still-unanswered frame callback was requested. Stays put across
+    /// fallback re-renders, so a window that gets no callbacks (minimised / occluded) is
+    /// detected after `HIDDEN_AFTER` and stops sampling.
     frame_pending_since: Option<Instant>,
+    last_commit: Instant,
+    /// The last sample skipped the per-process scan (Services tab).
+    procs_stale: bool,
 
     text_engine: TextEngine,
     renderer: TaskMgrRenderer,
@@ -140,21 +150,43 @@ impl TaskMgrApp {
     }
 
     fn resample_now(&mut self) {
-        let full = self.sampler.sample(self.sort_col, self.sort_asc, "");
-        self.all_processes = full.processes.clone();
-        self.snapshot = full;
-        if !self.filter_input.text().trim().is_empty() {
-            self.apply_filter_from_cache();
+        // The Services tab shows only the header totals: skip the per-process /proc walk.
+        let scan_procs = self.tab != TaskMgrTab::Services;
+        let mut full = self
+            .sampler
+            .sample(self.sort_col, self.sort_asc, "", scan_procs);
+        if scan_procs {
+            // `snapshot.processes` holds the full list while no filter is active, so there
+            // is no second copy to clone every second (see `apply_filter_from_cache`).
+            self.all_processes.clear();
+            self.snapshot = full;
+            if !self.filter_input.text().trim().is_empty() {
+                self.apply_filter_from_cache();
+            }
+            self.procs_stale = false;
+        } else {
+            self.procs_stale = true;
+            full.processes = std::mem::take(&mut self.snapshot.processes);
+            full.total_procs = self.snapshot.total_procs;
+            full.total_threads = self.snapshot.total_threads;
+            full.vexel_pss_kib = self.snapshot.vexel_pss_kib;
+            full.vexel_core_pss_kib = self.snapshot.vexel_core_pss_kib;
+            self.snapshot = full;
         }
         self.last_sample = Instant::now();
         self.clamp_selection_and_scroll();
         self.dirty = true;
     }
 
+    /// `all_processes` is the unfiltered master list only while a filter is active; with no
+    /// filter it is empty and `snapshot.processes` is the full list.
     fn apply_filter_from_cache(&mut self) {
+        if self.all_processes.is_empty() {
+            self.all_processes = std::mem::take(&mut self.snapshot.processes);
+        }
         let q = self.filter_input.text().trim().to_ascii_lowercase();
         let mut procs: Vec<ProcEntry> = if q.is_empty() {
-            self.all_processes.clone()
+            std::mem::take(&mut self.all_processes)
         } else {
             self.all_processes
                 .iter()
@@ -508,9 +540,14 @@ impl TaskMgrApp {
     }
 
     fn can_draw_now(&self) -> bool {
+        self.frame_pending_since.is_none()
+            || self.last_commit.elapsed() >= Duration::from_millis(33)
+    }
+
+    /// No frame callback for a while: the compositor is not showing the window.
+    fn window_hidden(&self) -> bool {
         self.frame_pending_since
-            .map(|t| t.elapsed() >= Duration::from_millis(33))
-            .unwrap_or(true)
+            .is_some_and(|t| t.elapsed() >= HIDDEN_AFTER)
     }
 
     fn render(&mut self, qh: &QueueHandle<Self>) {
@@ -598,7 +635,9 @@ impl TaskMgrApp {
         surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
         surf.frame(qh, surf.clone());
         surf.commit();
-        self.frame_pending_since = Some(Instant::now());
+        let now = Instant::now();
+        self.frame_pending_since.get_or_insert(now);
+        self.last_commit = now;
         self.dirty = false;
     }
 }
@@ -1214,8 +1253,8 @@ fn main() {
         Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
     });
     let mut sampler = MetricsSampler::new();
-    let snapshot = sampler.sample(ProcSortCol::Cpu, false, "");
-    let all_processes = snapshot.processes.clone();
+    let snapshot = sampler.sample(ProcSortCol::Cpu, false, "", true);
+    let all_processes = Vec::new();
     let first_pid = snapshot.processes.first().map(|p| p.pid);
     let mut filter_input = TextInput::new();
     filter_input.focused = false;
@@ -1264,6 +1303,8 @@ fn main() {
         last_sample: Instant::now(),
         appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
+        last_commit: Instant::now(),
+        procs_stale: false,
 
         text_engine: TextEngine::new(),
         renderer: TaskMgrRenderer::new(),
@@ -1292,8 +1333,14 @@ fn main() {
             app.handle_repeat_key(sym, utf8.as_deref());
         }
 
-        // Periodic 1s /proc telemetry sample (skipped while paused/frozen)
-        if !app.paused_refresh && app.last_sample.elapsed() >= SAMPLE_INTERVAL {
+        // Periodic 1s /proc telemetry sample (skipped while paused/frozen or not visible;
+        // the first frame callback after being shown again triggers a fresh sample).
+        let hidden = app.window_hidden();
+        if !app.paused_refresh
+            && !hidden
+            && (app.last_sample.elapsed() >= SAMPLE_INTERVAL
+                || (app.procs_stale && app.tab != TaskMgrTab::Services))
+        {
             app.resample_now();
         }
 
@@ -1317,25 +1364,48 @@ fn main() {
             break;
         }
 
-        let base_ms = if app.dirty && app.frame_pending_since.is_some() {
-            16
-        } else if app.paused_refresh {
-            300
+        // Sleep until the next real deadline; the Wayland and appearance fds wake us early.
+        let mut deadline_ms = if app.appearance.fd().is_some() {
+            IDLE_BLOCK_MS
         } else {
-            let rem = SAMPLE_INTERVAL
-                .saturating_sub(app.last_sample.elapsed())
-                .as_millis() as i32;
-            rem.clamp(25, 250)
+            // No inotify: AppearanceWatcher falls back to timed polling.
+            4_000
         };
-        let timeout_ms = app.key_repeater.poll_timeout_ms(base_ms);
+        let mut wait_for = |d: Duration| {
+            deadline_ms = deadline_ms.min(d.as_millis().min(i32::MAX as u128) as i32 + 1);
+        };
+        if app.dirty && app.configured && app.frame_pending_since.is_some() {
+            // Fallback re-render if the frame callback does not come back in time.
+            wait_for(Duration::from_millis(33).saturating_sub(app.last_commit.elapsed()));
+        }
+        if let Some(since) = app.frame_pending_since.filter(|_| !hidden) {
+            // Re-check visibility once the callback is overdue.
+            wait_for(HIDDEN_AFTER.saturating_sub(since.elapsed()));
+        }
+        if !app.paused_refresh && !hidden {
+            wait_for(SAMPLE_INTERVAL.saturating_sub(app.last_sample.elapsed()));
+        }
+        if let Some(until) = app.status_until {
+            wait_for(until.saturating_duration_since(Instant::now()));
+        }
+        let timeout_ms = app.key_repeater.poll_timeout_ms(deadline_ms);
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            let mut pfds = [
+                libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: app.appearance.fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ret =
+                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+            let pfd = pfds[0];
             if ret > 0 {
                 if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     drop(guard);

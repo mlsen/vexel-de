@@ -1520,13 +1520,15 @@ impl TaskMgrRenderer {
         );
 
         let summary_line = if core_pss_kib > 0 && core_pss_kib != total_pss_kib {
-            format!(
-                "Core DE {} MiB PSS · All VEXEL {} MiB PSS ({} RSS) · {}% CPU · {} proc",
-                vexel_i18n::format_decimal(budget_measured_mib, 1),
-                vexel_i18n::format_decimal(total_pss_mib, 1),
-                format_kib(total_rss_kib),
-                vexel_i18n::format_decimal(total_cpu as f64, 1),
-                vexel_procs.len(),
+            vexel_i18n::tf(
+                "taskmgr.vexel_summary_core",
+                &[
+                    ("core", &vexel_i18n::format_decimal(budget_measured_mib, 1)),
+                    ("pss", &vexel_i18n::format_decimal(total_pss_mib, 1)),
+                    ("rss", &format_kib(total_rss_kib)),
+                    ("cpu", &vexel_i18n::format_decimal(total_cpu as f64, 1)),
+                    ("count", &vexel_procs.len().to_string()),
+                ],
             )
         } else {
             vexel_i18n::tf(
