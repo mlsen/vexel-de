@@ -345,6 +345,15 @@ impl PaneState {
         }
         match scan_directory(&self.dir) {
             Ok(mut all) => {
+                if self.dir == trash::home_trash().files {
+                    // The trash place shows every trash (USB sticks and other drives
+                    // keep their own .Trash-UID), as the count and "Empty" do.
+                    for t in trash::all_trash_dirs().into_iter().skip(1) {
+                        if let Ok(more) = scan_directory(&t.files) {
+                            all.extend(more);
+                        }
+                    }
+                }
                 if trash::is_trash_files_dir(&self.dir) {
                     trash::annotate(&mut all);
                 }

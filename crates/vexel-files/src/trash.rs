@@ -213,12 +213,24 @@ fn deletion_secs(d: &str) -> Option<i64> {
 /// Shows where trashed items came from and when they were deleted (the date
 /// replaces the modification time, so "sort by date" sorts by deletion).
 pub fn annotate(entries: &mut [FileEntry]) {
-    let Some(t) = entries.first().and_then(|e| trash_of_item(&e.path)) else {
-        return;
-    };
+    // Entries may come from several trashes (the trash view merges them all).
+    let mut trashes: Vec<TrashDir> = Vec::new();
     for e in entries.iter_mut() {
         let Some(name) = e.path.file_name() else {
             continue;
+        };
+        let Some(parent) = e.path.parent() else {
+            continue;
+        };
+        let t = match trashes.iter().find(|t| t.files == parent) {
+            Some(t) => t.clone(),
+            None => match trash_of_item(&e.path) {
+                Some(t) => {
+                    trashes.push(t.clone());
+                    t
+                }
+                None => continue,
+            },
         };
         let Ok(content) = fs::read_to_string(t.info_file(&name.to_string_lossy())) else {
             continue;
