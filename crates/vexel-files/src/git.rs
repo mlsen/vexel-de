@@ -199,17 +199,28 @@ fn apply_overrides(cmd: &mut Command, overrides: &[(String, String)]) {
 }
 
 /// Filter driver names defined by the repository itself, from
-/// `git config --show-scope -z --get-regexp ^filter\.`: NUL-separated pairs
-/// of `scope` and `key\nvalue`.
+/// `git config --show-scope -z --get-regexp ^filter\.`: NUL-separated pairs of
+/// `scope` and `key\nvalue`. A repository entry identical to one in the user's or
+/// system config (`git lfs install --local` writes the same commands as the global
+/// install) is trusted and keeps working.
 fn repo_filter_names(out: &[u8]) -> Vec<String> {
-    let mut names = Vec::new();
+    let mut entries: Vec<(&[u8], String, String)> = Vec::new();
     let mut recs = out.split(|&b| b == 0);
     while let (Some(scope), Some(entry)) = (recs.next(), recs.next()) {
-        if !matches!(scope, b"local" | b"worktree") {
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        entries.push((scope, key.to_string(), value.to_string()));
+    }
+    let trusted = |key: &str, value: &str| {
+        entries
+            .iter()
+            .any(|(scope, k, v)| matches!(*scope, b"global" | b"system") && k == key && v == value)
+    };
+    let mut names = Vec::new();
+    for (scope, key, value) in &entries {
+        if !matches!(*scope, b"local" | b"worktree") || trusted(key, value) {
             continue;
         }
-        let entry = String::from_utf8_lossy(entry);
-        let key = entry.split('\n').next().unwrap_or_default();
         if let Some((name, _var)) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.')) {
             names.push(name.to_string());
         }
@@ -424,6 +435,11 @@ mod tests {
     fn repo_filter_names_only_from_repo_scopes() {
         let out = b"global\0filter.lfs.clean\ngit-lfs clean -- %f\0local\0filter.evil.clean\ntouch x\0worktree\0filter.a.b.process\ny\0local\0core.bare\nfalse\0";
         assert_eq!(repo_filter_names(out), vec!["evil", "a.b"]);
+        // Same command as the user's global git-lfs: trusted. Different: not.
+        let lfs = b"global\0filter.lfs.clean\ngit-lfs clean -- %f\0local\0filter.lfs.clean\ngit-lfs clean -- %f\0local\0filter.lfs.smudge\nsh evil\0";
+        assert_eq!(repo_filter_names(lfs), vec!["lfs"]);
+        let same = b"global\0filter.lfs.clean\ngit-lfs clean -- %f\0local\0filter.lfs.clean\ngit-lfs clean -- %f\0";
+        assert!(repo_filter_names(same).is_empty());
     }
 
     #[test]
