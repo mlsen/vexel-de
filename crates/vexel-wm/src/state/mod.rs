@@ -168,8 +168,29 @@ pub struct TitleCacheKey {
     pub pressed_btn: u8,
     pub theme_id: String,
     pub scale_milli: u32,
-    /// Quantized (x/16, y/16) position when Frosted Fluent backdrop blur is active, else (0, 0).
-    pub blur_pos_q: (i32, i32),
+    /// Frosted Fluent: the backdrop lives in its own texture (`TitlebarTextCache::backdrop`),
+    /// so this canvas leaves the titlebar fill transparent.
+    pub frosted: bool,
+}
+
+/// Cache key of the frosted titlebar backdrop: only this layer depends on the window position,
+/// so dragging a window re-samples the blurred wallpaper without redrawing title, icon or buttons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleBackdropKey {
+    pub width: i32,
+    pub height: i32,
+    pub focused: bool,
+    pub rounded: bool,
+    pub scale_milli: u32,
+    /// Quantized (x/32, y/32) canvas position.
+    pub pos_q: (i32, i32),
+    /// The blurred wallpaper sampled (also covers theme and wallpaper switches).
+    pub wallpaper: WallpaperCacheKey,
+}
+
+pub struct TitleBackdrop {
+    pub key: TitleBackdropKey,
+    pub buffer: TextureBuffer<GlesTexture>,
 }
 
 #[derive(Default)]
@@ -191,6 +212,7 @@ pub struct WindowAnim {
 pub struct TitlebarTextCache {
     pub key: TitleCacheKey,
     pub buffer: TextureBuffer<GlesTexture>,
+    pub backdrop: Option<TitleBackdrop>,
 }
 
 /// Persistent `SolidColorBuffer` pool per window so Smithay's `OutputDamageTracker` sees

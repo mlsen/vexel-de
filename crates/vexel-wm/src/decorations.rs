@@ -23,8 +23,8 @@ use vexel_protocol::{Appearance, SnapZone, Theme};
 use vexel_ui::{render_theme_wallpaper, Canvas, Color, TextAlign, TextStyle};
 
 use crate::state::{
-    parse_hex_rgba, AltTabCache, AltTabCacheKey, DecodedWallpaper, TitleCacheKey, TitlebarBtn,
-    TitlebarTextCache, VexelState, WallpaperCacheKey,
+    parse_hex_rgba, AltTabCache, AltTabCacheKey, DecodedWallpaper, TitleBackdrop, TitleBackdropKey,
+    TitleCacheKey, TitlebarBtn, TitlebarTextCache, VexelState, WallpaperCacheKey,
 };
 
 render_elements! {
@@ -710,12 +710,31 @@ pub fn push_window_chrome(
             _ => 0,
         };
 
-        let blur_pos_q = if is_fluent {
-            (canvas_loc.x / 32, canvas_loc.y / 32)
-        } else {
-            (0, 0)
-        };
         let scale_milli = (tb_scale as u32) * 1000;
+        let out_logical =
+            state.output_geometry_or_default(state.output_for_window(window).as_ref());
+        let (target_wp_w, target_wp_h) = wallpaper_px_size(out_logical.size, scale);
+        // Frosted Fluent backdrop (blurred wallpaper under a tint): best match for this output.
+        let blurred_key = if is_fluent {
+            state
+                .blurred_wallpaper_cache
+                .keys()
+                .find(|k| {
+                    k.theme_id == state.theme.meta.id
+                        && k.width == target_wp_w
+                        && k.height == target_wp_h
+                })
+                .or_else(|| {
+                    state
+                        .blurred_wallpaper_cache
+                        .keys()
+                        .find(|k| k.theme_id == state.theme.meta.id)
+                })
+                .cloned()
+        } else {
+            None
+        };
+        let frosted = blurred_key.is_some();
 
         // Zero-allocation cache hit check against borrowed window title/app_id strings
         let needs_rebuild = match state.title_cache.get(win_key) {
@@ -728,7 +747,7 @@ pub fn push_window_chrome(
                     && c.key.hover_btn == hover_btn
                     && c.key.pressed_btn == pressed_btn
                     && c.key.scale_milli == scale_milli
-                    && c.key.blur_pos_q == blur_pos_q
+                    && c.key.frosted == frosted
                     && c.key.theme_id == state.theme.meta.id =>
             {
                 window
@@ -783,7 +802,7 @@ pub fn push_window_chrome(
                 pressed_btn,
                 theme_id: state.theme.meta.id.clone(),
                 scale_milli,
-                blur_pos_q,
+                frosted,
             };
             if let Some(mut canvas) = Canvas::new(buf_w, buf_h) {
                 let s = tb_scale as f32;
@@ -841,38 +860,8 @@ pub fn push_window_chrome(
                     (border_col[2] * 255.0).round() as u8,
                     (border_col[3] * 255.0).round() as u8,
                 );
-                let out_logical =
-                    state.output_geometry_or_default(state.output_for_window(window).as_ref());
-                let (target_wp_w, target_wp_h) = wallpaper_px_size(out_logical.size, scale);
-                let blurred_match = if is_fluent {
-                    state
-                        .blurred_wallpaper_cache
-                        .iter()
-                        .find(|(k, _)| {
-                            k.theme_id == state.theme.meta.id
-                                && k.width == target_wp_w
-                                && k.height == target_wp_h
-                        })
-                        .or_else(|| {
-                            state
-                                .blurred_wallpaper_cache
-                                .iter()
-                                .find(|(k, _)| k.theme_id == state.theme.meta.id)
-                        })
-                        .map(|(_, c)| c)
-                } else {
-                    None
-                };
-                if let Some(blurred_wp) = blurred_match {
-                    let ow = out_logical.size.w.max(1) as f32;
-                    let oh = out_logical.size.h.max(1) as f32;
-                    let local_x = (canvas_loc.x - out_logical.loc.x) as f32;
-                    let local_y = (canvas_loc.y - out_logical.loc.y) as f32;
-                    let u0 = (local_x / ow).clamp(0.0, 1.0);
-                    let v0 = (local_y / oh).clamp(0.0, 1.0);
-                    let u1 = ((local_x + canvas_w as f32) / ow).clamp(0.0, 1.0);
-                    let v1 = ((local_y + canvas_h as f32) / oh).clamp(0.0, 1.0);
-                    canvas.fill_frosted_backdrop(blurred_wp, u0, v0, u1, v1, tb_bg, radius, false);
+                if frosted {
+                    // Backdrop is drawn as its own texture below (position-dependent).
                 } else if rounded {
                     // Inset opaque-border fills to the stroke centerline so anti-aliased outer
                     // corners stay crisp without a dark background fringe.
@@ -1099,11 +1088,13 @@ pub fn push_window_chrome(
                     None,
                 ) {
                     Ok(tex) => {
+                        let backdrop = state.title_cache.remove(win_key).and_then(|c| c.backdrop);
                         state.title_cache.insert(
                             win_key.clone(),
                             TitlebarTextCache {
                                 key: cache_key,
                                 buffer: tex,
+                                backdrop,
                             },
                         );
                     }
@@ -1112,19 +1103,99 @@ pub fn push_window_chrome(
             }
         }
 
+        // Frosted backdrop layer: re-sampled when the window moves (32 px steps) without
+        // touching the title/icon/button layer above it.
+        if let Some(wp_key) = blurred_key {
+            let bd_key = TitleBackdropKey {
+                width: canvas_w,
+                height: canvas_h,
+                focused: is_focused,
+                rounded,
+                scale_milli,
+                pos_q: (canvas_loc.x / 32, canvas_loc.y / 32),
+                wallpaper: wp_key,
+            };
+            let stale = state
+                .title_cache
+                .get(win_key)
+                .is_some_and(|c| c.backdrop.as_ref().is_none_or(|b| b.key != bd_key));
+            if stale {
+                let built = state
+                    .blurred_wallpaper_cache
+                    .get(&bd_key.wallpaper)
+                    .and_then(|blurred_wp| {
+                        let mut canvas = Canvas::new(buf_w, buf_h)?;
+                        canvas.clear(Color::TRANSPARENT);
+                        let s = tb_scale as f32;
+                        let h = buf_h as f32;
+                        let tb_hex = if is_focused {
+                            &state.theme.colors.titlebar
+                        } else {
+                            &state.theme.colors.titlebar_inactive
+                        };
+                        let tb_bg = Color::from_hex_or(tb_hex, Color::rgba(24, 27, 36, 255))
+                            .with_alpha(if is_focused { 214 } else { 184 });
+                        let radius = if rounded {
+                            (top_radius as f32 * s).min(h * 0.48)
+                        } else {
+                            0.0
+                        };
+                        let ow = out_logical.size.w.max(1) as f32;
+                        let oh = out_logical.size.h.max(1) as f32;
+                        let local_x = (canvas_loc.x - out_logical.loc.x) as f32;
+                        let local_y = (canvas_loc.y - out_logical.loc.y) as f32;
+                        let u0 = (local_x / ow).clamp(0.0, 1.0);
+                        let v0 = (local_y / oh).clamp(0.0, 1.0);
+                        let u1 = ((local_x + canvas_w as f32) / ow).clamp(0.0, 1.0);
+                        let v1 = ((local_y + canvas_h as f32) / oh).clamp(0.0, 1.0);
+                        canvas.fill_frosted_backdrop(
+                            blurred_wp, u0, v0, u1, v1, tb_bg, radius, false,
+                        );
+                        TextureBuffer::from_memory(
+                            renderer,
+                            canvas.as_rgba_bytes(),
+                            Fourcc::Abgr8888,
+                            (buf_w as i32, buf_h as i32),
+                            false,
+                            tb_scale,
+                            Transform::Normal,
+                            None,
+                        )
+                        .map_err(|err| {
+                            tracing::warn!(error = ?err, "failed to upload titlebar backdrop")
+                        })
+                        .ok()
+                    });
+                if let Some(cached) = state.title_cache.get_mut(win_key) {
+                    cached.backdrop = built.map(|buffer| TitleBackdrop {
+                        key: bd_key,
+                        buffer,
+                    });
+                }
+            }
+        } else if let Some(cached) = state.title_cache.get_mut(win_key) {
+            cached.backdrop = None;
+        }
+
         if let Some(cached) = state.title_cache.get(win_key) {
-            out.push(VexelRenderElement::Texture(
-                TextureRenderElement::from_texture_buffer(
-                    canvas_loc
-                        .to_physical_precise_round::<_, i32>(scale)
-                        .to_f64(),
-                    &cached.buffer,
-                    None,
-                    None,
-                    None,
-                    Kind::Unspecified,
-                ),
-            ));
+            let loc = canvas_loc
+                .to_physical_precise_round::<_, i32>(scale)
+                .to_f64();
+            // Front-to-back: title/icon/buttons first, frosted backdrop underneath.
+            for buffer in
+                std::iter::once(&cached.buffer).chain(cached.backdrop.as_ref().map(|b| &b.buffer))
+            {
+                out.push(VexelRenderElement::Texture(
+                    TextureRenderElement::from_texture_buffer(
+                        loc,
+                        buffer,
+                        None,
+                        None,
+                        None,
+                        Kind::Unspecified,
+                    ),
+                ));
+            }
         }
     }
 
