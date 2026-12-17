@@ -46,6 +46,10 @@ use crate::viz::VizMode;
 
 const BTN_LEFT: u32 = 0x110;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
+/// Busy spinner / scan progress frame interval (~8 fps).
+const SPINNER_FRAME: Duration = Duration::from_millis(125);
+/// Poll cap when nothing is pending (all wakeups come from fds).
+const IDLE_BLOCK_MS: i32 = 60_000;
 
 #[derive(Debug, Clone)]
 enum PendingConfirm {
@@ -123,6 +127,9 @@ struct DiskApp {
     snapshots: Vec<HomeSnapshot>,
     snapshots_loaded: bool,
     last_spinner_tick: Instant,
+    /// Only the footer (spinner / scan counters) changed: re-render, damage just the footer.
+    footer_tick: bool,
+    last_footer_rect: Option<(i32, i32, i32, i32)>,
 
     status_msg: String,
     status_is_err: bool,
@@ -499,12 +506,12 @@ impl DiskApp {
                     files,
                     dirs,
                 } => {
+                    // Shown with the next (throttled) footer tick, not as a full repaint.
                     if let Some(ref mut prog) = self.scanning {
                         if prog.path == path {
                             prog.bytes = bytes;
                             prog.files = files;
                             prog.dirs = dirs;
-                            self.dirty = true;
                         }
                     }
                 }
@@ -692,10 +699,17 @@ impl DiskApp {
         let surf = self.window.wl_surface();
         self.scale.apply(surf, self.width, self.height);
         surf.attach(Some(buffer.wl_buffer()), 0, 0);
-        surf.damage_buffer(0, 0, pw as i32, ph as i32);
+        let rect = self.renderer.footer_rect;
+        let footer_only = self.footer_tick && !self.dirty && rect == self.last_footer_rect;
+        match rect.filter(|_| footer_only) {
+            Some((x, y, w, h)) => surf.damage_buffer(x, y, w, h),
+            None => surf.damage_buffer(0, 0, pw as i32, ph as i32),
+        }
+        self.last_footer_rect = rect;
         surf.frame(qh, surf.clone());
         surf.commit();
         self.dirty = false;
+        self.footer_tick = false;
         self.frame_pending_since = Some(Instant::now());
     }
 
@@ -1241,6 +1255,8 @@ fn main() {
         snapshots: Vec::new(),
         snapshots_loaded: false,
         last_spinner_tick: Instant::now(),
+        footer_tick: false,
+        last_footer_rect: None,
 
         status_msg: String::new(),
         status_is_err: false,
@@ -1277,11 +1293,15 @@ fn main() {
 
         app.poll_worker();
 
-        if (app.scanning.is_some() || app.cleanup_busy.is_some())
-            && app.last_spinner_tick.elapsed() >= Duration::from_millis(33)
+        // Spinner + scan counters: ~8 fps, footer damage only, and only once the previous
+        // frame was shown (no frame callback = hidden window = no animation).
+        let busy = app.scanning.is_some() || app.cleanup_busy.is_some();
+        if busy
+            && app.frame_pending_since.is_none()
+            && app.last_spinner_tick.elapsed() >= SPINNER_FRAME
         {
             app.last_spinner_tick = Instant::now();
-            app.dirty = true;
+            app.footer_tick = true;
         }
 
         if let Some(until) = app.status_until {
@@ -1294,7 +1314,7 @@ fn main() {
 
         app.poll_theme();
 
-        if app.dirty && app.configured && app.can_draw_now() {
+        if (app.dirty || app.footer_tick) && app.configured && app.can_draw_now() {
             app.render(&qh);
         }
 
@@ -1303,13 +1323,28 @@ fn main() {
             break;
         }
 
-        let base_timeout = if app.dirty && app.frame_pending_since.is_some() {
-            16
-        } else if app.scanning.is_some() || app.cleanup_busy.is_some() {
-            33
-        } else {
+        // Sleep until the next real deadline; Wayland, worker and appearance fds wake us.
+        let now = Instant::now();
+        let mut deadlines: Vec<Instant> = Vec::with_capacity(3);
+        if let Some(since) = app.frame_pending_since.filter(|_| app.dirty) {
+            // Fallback re-render when the frame callback does not come back.
+            deadlines.push(since + Duration::from_millis(33));
+        }
+        if busy && app.frame_pending_since.is_none() {
+            deadlines.push(app.last_spinner_tick + SPINNER_FRAME);
+        }
+        deadlines.extend(app.status_until);
+        let mut base_timeout = if app.worker.wake_fd().is_none() {
             300
+        } else if app.appearance.fd().is_none() {
+            4_000
+        } else {
+            IDLE_BLOCK_MS
         };
+        if let Some(next) = deadlines.into_iter().min() {
+            let ms = next.saturating_duration_since(now).as_millis() as i32 + 1;
+            base_timeout = base_timeout.min(ms);
+        }
         let timeout_ms = app.key_repeater.poll_timeout_ms(base_timeout);
 
         if let Some(guard) = event_queue.prepare_read() {
@@ -1325,8 +1360,13 @@ fn main() {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: app.appearance.fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
-            let nfds = if wake_fd.is_some() { 2 } else { 1 };
+            let nfds = pfds.len() as libc::nfds_t;
             let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
             if ret > 0 {
                 if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {

@@ -111,6 +111,9 @@ pub struct DiskRenderer {
     pub list_scrollbar: Option<ScrollbarMetrics>,
     pub visible_rows: usize,
     pub render_scale: f32,
+    /// Physical `(x, y, w, h)` of the footer status bar (spinner + scan progress), so busy
+    /// ticks can damage just that strip.
+    pub footer_rect: Option<(i32, i32, i32, i32)>,
 }
 
 impl DiskRenderer {
@@ -124,6 +127,7 @@ impl DiskRenderer {
             list_scrollbar: None,
             visible_rows: 8,
             render_scale: 1.0,
+            footer_rect: None,
         }
     }
 
@@ -631,6 +635,7 @@ impl DiskRenderer {
         // 3. Bottom Footer Bar (Status / Scan Progress + Action Buttons)
         // -----------------------------------------------------------------
         let foot_y = h - footer_h;
+        self.footer_rect = Some((main_x, foot_y, main_w, footer_h));
         canvas.fill_rect(
             main_x as f32,
             foot_y as f32,

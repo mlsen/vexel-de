@@ -50,6 +50,10 @@ use crate::ui::{ModalInfo, RenderView, StoreHit, StoreRenderer, StoreTab};
 
 const BTN_LEFT: u32 = 0x110;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
+/// Busy spinner frame interval (~8 fps).
+const SPINNER_FRAME: Duration = Duration::from_millis(125);
+/// Poll cap when nothing is pending (all wakeups come from fds).
+const IDLE_BLOCK_MS: i32 = 60_000;
 
 #[derive(Debug, Clone)]
 enum PendingConfirm {
@@ -119,6 +123,9 @@ struct StoreApp {
     busy_label: Option<String>,
     busy_started: Option<Instant>,
     last_spinner_tick: Instant,
+    /// Only the busy spinner advanced: re-render but damage just its rect.
+    spinner_tick: bool,
+    last_spinner_rect: Option<(i32, i32, i32, i32)>,
     logs: Vec<String>,
     log_scroll: Option<usize>,
     status_msg: String,
@@ -915,12 +922,19 @@ impl StoreApp {
             let surface = self.window.wl_surface();
             self.scale.apply(surface, self.width, self.height);
             let _ = buffer.attach_to(surface);
-            surface.damage_buffer(0, 0, bw as i32, bh as i32);
+            let rect = self.renderer.spinner_rect;
+            let spinner_only = self.spinner_tick && !self.dirty && rect == self.last_spinner_rect;
+            match rect.filter(|_| spinner_only) {
+                Some((x, y, w, h)) => surface.damage_buffer(x, y, w, h),
+                None => surface.damage_buffer(0, 0, bw as i32, bh as i32),
+            }
+            self.last_spinner_rect = rect;
             surface.frame(qh, surface.clone());
             surface.commit();
             self.frame_pending_since = Some(Instant::now());
         }
         self.dirty = false;
+        self.spinner_tick = false;
     }
 }
 
@@ -1519,6 +1533,8 @@ fn main() {
         busy_label: None,
         busy_started: None,
         last_spinner_tick: Instant::now(),
+        spinner_tick: false,
+        last_spinner_rect: None,
         logs: Vec::new(),
         log_scroll: None,
         status_msg: String::new(),
@@ -1566,10 +1582,14 @@ fn main() {
             }
         }
 
-        if app.busy_label.is_some() && app.last_spinner_tick.elapsed() >= Duration::from_millis(33)
+        // Busy spinner: ~8 fps, spinner-rect damage only, and only once the previous frame
+        // was shown (no frame callback = hidden window = no animation).
+        if app.busy_label.is_some()
+            && app.frame_pending_since.is_none()
+            && app.last_spinner_tick.elapsed() >= SPINNER_FRAME
         {
             app.last_spinner_tick = Instant::now();
-            app.dirty = true;
+            app.spinner_tick = true;
         }
 
         if let Some(until) = app.status_until {
@@ -1582,7 +1602,7 @@ fn main() {
 
         app.poll_theme();
 
-        if app.dirty && app.configured && app.can_draw_now() {
+        if (app.dirty || app.spinner_tick) && app.configured && app.can_draw_now() {
             app.render(&qh);
         }
 
@@ -1591,15 +1611,29 @@ fn main() {
             break;
         }
 
-        let base_timeout = if app.dirty && app.frame_pending_since.is_some() {
-            16
-        } else if app.busy_label.is_some() {
-            33
-        } else if app.search_debounce.is_some() {
-            50
-        } else {
+        // Sleep until the next real deadline; Wayland, worker and appearance fds wake us.
+        let now = Instant::now();
+        let mut deadlines: Vec<Instant> = Vec::with_capacity(4);
+        if let Some(since) = app.frame_pending_since.filter(|_| app.dirty) {
+            // Fallback re-render when the frame callback does not come back.
+            deadlines.push(since + Duration::from_millis(33));
+        }
+        if app.busy_label.is_some() && app.frame_pending_since.is_none() {
+            deadlines.push(app.last_spinner_tick + SPINNER_FRAME);
+        }
+        deadlines.extend(app.search_debounce);
+        deadlines.extend(app.status_until);
+        let mut base_timeout = if app.worker.wake_fd().is_none() {
             300
+        } else if app.appearance.fd().is_none() {
+            4_000
+        } else {
+            IDLE_BLOCK_MS
         };
+        if let Some(next) = deadlines.into_iter().min() {
+            let ms = next.saturating_duration_since(now).as_millis() as i32 + 1;
+            base_timeout = base_timeout.min(ms);
+        }
         let timeout_ms = app.key_repeater.poll_timeout_ms(base_timeout);
 
         if let Some(guard) = event_queue.prepare_read() {
@@ -1615,8 +1649,13 @@ fn main() {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: app.appearance.fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
-            let nfds = if wake_fd.is_some() { 2 } else { 1 };
+            let nfds = pfds.len() as libc::nfds_t;
             let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
             if ret > 0 {
                 if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {

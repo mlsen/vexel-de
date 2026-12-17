@@ -119,6 +119,8 @@ pub struct StoreRenderer {
     pub list_scrollbar: Option<ScrollbarMetrics>,
     pub log_scrollbar: Option<ScrollbarMetrics>,
     pub log_box_rect: Option<HitRect>,
+    /// Physical `(x, y, w, h)` of the footer busy spinner, for spinner-only partial damage.
+    pub spinner_rect: Option<(i32, i32, i32, i32)>,
 }
 
 impl StoreRenderer {
@@ -131,6 +133,7 @@ impl StoreRenderer {
             list_scrollbar: None,
             log_scrollbar: None,
             log_box_rect: None,
+            spinner_rect: None,
         }
     }
 
@@ -162,6 +165,7 @@ impl StoreRenderer {
         self.list_scrollbar = None;
         self.log_scrollbar = None;
         self.log_box_rect = None;
+        self.spinner_rect = None;
         self.render_scale = buf_scale;
 
         let w = canvas.width() as i32;
@@ -1401,6 +1405,13 @@ impl StoreRenderer {
             let sp_r = (6.0 * s).max(4.5);
             let cx = text_x as f32 + sp_r;
             let cy = foot_y as f32 + footer_h as f32 * 0.5;
+            let ext = (sp_r + 2.0 * s + 2.0).ceil() as i32;
+            self.spinner_rect = Some((
+                cx.round() as i32 - ext,
+                cy.round() as i32 - ext,
+                ext * 2,
+                ext * 2,
+            ));
             draw_spinner(
                 canvas,
                 cx,
