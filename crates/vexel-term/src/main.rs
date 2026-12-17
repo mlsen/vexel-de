@@ -653,14 +653,13 @@ impl TermApp {
             .map(|p| p.grid.title.clone())
             .unwrap_or_default();
         let trimmed = raw.trim();
-        let desired = if trimmed.is_empty() {
-            "VEXEL Terminal".to_string()
-        } else if trimmed.to_ascii_lowercase().contains("terminal")
-            || trimmed.to_ascii_lowercase().contains("vexel-term")
-        {
+        // The grid's default title is "vexel-term" (no OSC title set yet).
+        let desired = if trimmed.is_empty() || trimmed == "vexel-term" {
+            vexel_i18n::t("term.window_title")
+        } else if trimmed.to_ascii_lowercase().contains("terminal") {
             trimmed.to_string()
         } else {
-            format!("Terminal — {trimmed}")
+            vexel_i18n::tf("term.window_title_with", &[("title", trimmed)])
         };
         if desired != self.last_title {
             self.last_title = desired.clone();
@@ -3059,7 +3058,7 @@ fn main() {
     let surface = compositor_state.create_surface(&qh);
     let scale = vexel_ui::FractionalScaling::bind(&globals, &qh).surface(&surface, &qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title("vexel-term");
+    window.set_title(vexel_i18n::t("term.window_title"));
     window.set_app_id("vexel-term");
     window.set_min_size(Some((360, 220)));
     window.commit();
@@ -3111,7 +3110,7 @@ fn main() {
         text_engine: TextEngine::new(),
         renderer: TermRenderer::new(),
         canvas: None,
-        last_title: "vexel-term".to_string(),
+        last_title: vexel_i18n::t("term.window_title"),
         appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
         pointer: None,
@@ -3239,7 +3238,7 @@ fn main() {
 
         if let Some(guard) = event_queue.prepare_read() {
             let total_panes: usize = app.tabs.iter().map(|t| t.panes.len()).sum();
-            let mut fds = Vec::with_capacity(1 + total_panes);
+            let mut fds = Vec::with_capacity(2 + total_panes);
             fds.push(libc::pollfd {
                 fd: guard.connection_fd().as_raw_fd(),
                 events: libc::POLLIN,
@@ -3255,10 +3254,22 @@ fn main() {
                 }
             }
 
+            // Theme/locale changes wake us via the appearance inotify fd.
+            fds.push(libc::pollfd {
+                fd: app.appearance.fd().unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+
+            // Nothing in the terminal is timer-driven when idle: PTY output, Wayland events
+            // and appearance changes all arrive on the fds above, so block.
             let base_ms = if app.dirty && (app.frame_pending_since.is_some() || sync_hold) {
                 16
+            } else if app.appearance.fd().is_none() {
+                // AppearanceWatcher falls back to timed polling without inotify.
+                4_000
             } else {
-                500
+                60_000
             };
             let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
             let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_ms) };

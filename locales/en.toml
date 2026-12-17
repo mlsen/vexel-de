@@ -1195,6 +1195,8 @@ written_lines = "\"{path}\" {lines} lines written"
 
 [term]
 search_placeholder = "Search..."
+window_title = "VEXEL Terminal"
+window_title_with = "Terminal — {title}"
 
 [store]
 window_title = "VEXEL Store"
