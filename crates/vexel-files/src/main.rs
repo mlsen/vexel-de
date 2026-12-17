@@ -206,6 +206,43 @@ enum FileOpEvent {
     },
 }
 
+/// How long navigation waits on the UI thread for a folder's listing before it
+/// leaves the old listing up and lets the read finish in the background.
+const LOAD_WAIT: Duration = Duration::from_millis(40);
+/// A navigation still loading after this shows a spinner and "Opening …".
+const LOADING_HINT_AFTER: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadKind {
+    /// A new folder (pushed onto the history), or the same one again.
+    Open,
+    Back,
+    Forward,
+    /// Re-read the shown folder (first listing, error state).
+    Refresh,
+}
+
+/// A navigation whose listing is still being read ([`scan_worker::ListingJob`]).
+/// The pane keeps showing its old folder until it is in.
+#[derive(Clone)]
+struct PendingLoad {
+    job: Arc<scan_worker::ListingJob>,
+    kind: LoadKind,
+    /// Entry to select once the listing is in (the folder one came up from, a
+    /// search hit's file, a typed file path).
+    select: Option<PathBuf>,
+    /// File dialog: pick `select` once it is shown selected.
+    accept: bool,
+}
+
+/// A navigation that finished (see [`PaneState::poll_load`]).
+struct LoadDone {
+    /// False if it was dropped (the target is no folder).
+    applied: bool,
+    /// The dialog should pick this file if it is the selected entry now.
+    accept: Option<PathBuf>,
+}
+
 #[derive(Clone)]
 struct PaneState {
     dir: PathBuf,
@@ -231,6 +268,8 @@ struct PaneState {
     /// [`scan_worker::next_seq`] stamp of the listing shown; a background rescan only
     /// replaces an older one.
     loaded_seq: u64,
+    /// Navigation in progress; latest wins.
+    loading: Option<PendingLoad>,
 }
 
 impl PaneState {
@@ -259,8 +298,10 @@ impl PaneState {
             view_mode,
             git: None,
             loaded_seq: 0,
+            loading: None,
         };
-        p.reload(show_hidden);
+        let dir = p.dir.clone();
+        p.begin_load(dir, LoadKind::Refresh, None, false, show_hidden);
         p
     }
 
@@ -345,8 +386,16 @@ impl PaneState {
         };
     }
 
-    /// Re-reads the directory from disk (navigation, refresh, after file operations).
+    /// Re-reads the directory from disk, synchronously (refresh, after file
+    /// operations). Navigation goes through [`Self::begin_load`].
     fn reload(&mut self, show_hidden: bool) {
+        if self
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.kind == LoadKind::Refresh)
+        {
+            self.loading = None;
+        }
         self.restart_git();
         self.loaded_seq = scan_worker::next_seq();
         if recent::is_recent(&self.dir) {
@@ -434,7 +483,11 @@ impl PaneState {
     /// Falls back to [`Self::reload`] if the cache does not belong to the current directory.
     fn refilter(&mut self, show_hidden: bool) {
         if self.scanned_dir.as_deref() != Some(self.dir.as_path()) {
-            self.reload(show_hidden);
+            // Nothing cached (error, not read yet): read again, off the UI thread.
+            if self.loading.is_none() {
+                let dir = self.dir.clone();
+                self.begin_load(dir, LoadKind::Refresh, None, false, show_hidden);
+            }
             return;
         }
         self.apply_view(show_hidden);
@@ -476,58 +529,192 @@ impl PaneState {
         }
     }
 
+    /// Starts reading `target` for navigation. A normal folder is in within
+    /// [`LOAD_WAIT`] and shown right away; otherwise the pane keeps its old listing
+    /// and [`Self::poll_load`] shows the new one when it arrives. A newer navigation
+    /// replaces this one. Returns true if it finished here.
+    fn begin_load(
+        &mut self,
+        target: PathBuf,
+        kind: LoadKind,
+        select: Option<PathBuf>,
+        accept: bool,
+        show_hidden: bool,
+    ) -> bool {
+        if recent::is_recent(&target) {
+            // Not a folder on disk: the list comes from recently-used.xbel.
+            self.loading = None;
+            self.commit_nav(target, kind);
+            self.reload(show_hidden);
+            if let Some(path) = &select {
+                self.select_path(path);
+            }
+            return true;
+        }
+        let job = scan_worker::ListingJob::start(target);
+        let loaded = job.wait(LOAD_WAIT);
+        let load = PendingLoad {
+            job,
+            kind,
+            select,
+            accept,
+        };
+        match loaded {
+            Some(loaded) => {
+                self.loading = None;
+                self.finish_load(load, loaded, show_hidden);
+                true
+            }
+            None => {
+                self.loading = Some(load);
+                false
+            }
+        }
+    }
+
+    /// Shows the pending navigation once its listing is in.
+    fn poll_load(&mut self, show_hidden: bool) -> Option<LoadDone> {
+        let loaded = self.loading.as_ref()?.job.result()?;
+        let load = self.loading.take()?;
+        let accept = load.select.clone().filter(|_| load.accept);
+        let applied = self.finish_load(load, loaded, show_hidden);
+        Some(LoadDone {
+            applied,
+            accept: accept.filter(|_| applied),
+        })
+    }
+
+    /// The folder being loaded, once it has taken long enough to say so.
+    fn loading_hint(&self) -> Option<&Path> {
+        self.loading
+            .as_ref()
+            .filter(|l| l.job.started.elapsed() >= LOADING_HINT_AFTER)
+            .map(|l| l.job.dir.as_path())
+    }
+
+    /// When the "Opening …" hint of a pending navigation is due.
+    fn loading_hint_due(&self) -> Option<Instant> {
+        let due = self.loading.as_ref()?.job.started + LOADING_HINT_AFTER;
+        (due > Instant::now()).then_some(due)
+    }
+
+    fn finish_load(
+        &mut self,
+        load: PendingLoad,
+        loaded: scan_worker::Loaded,
+        show_hidden: bool,
+    ) -> bool {
+        let target = load.job.dir.clone();
+        match load.kind {
+            // As before the move off the UI thread: opening a non-folder is a no-op.
+            LoadKind::Open if !loaded.is_dir => return false,
+            // A synchronous reload came in after this read started.
+            LoadKind::Refresh if target != self.dir || load.job.seq <= self.loaded_seq => {
+                return false
+            }
+            _ => {}
+        }
+        self.commit_nav(target, load.kind);
+        self.loaded_seq = load.job.seq;
+        self.restart_git();
+        self.apply_listing(loaded.result, show_hidden);
+        if let Some(path) = &load.select {
+            self.select_path(path);
+        }
+        true
+    }
+
+    /// Moves the pane to `target` (history, reset view); the listing follows.
+    fn commit_nav(&mut self, target: PathBuf, kind: LoadKind) {
+        match kind {
+            LoadKind::Open => {
+                if target == self.dir {
+                    return;
+                }
+                self.history_back.push(self.dir.clone());
+                self.history_fwd.clear();
+            }
+            LoadKind::Back => {
+                if self.history_back.last() == Some(&target) {
+                    self.history_back.pop();
+                }
+                self.history_fwd.push(self.dir.clone());
+            }
+            LoadKind::Forward => {
+                if self.history_fwd.last() == Some(&target) {
+                    self.history_fwd.pop();
+                }
+                self.history_back.push(self.dir.clone());
+            }
+            LoadKind::Refresh => return,
+        }
+        self.dir = target;
+        self.selected = 0;
+        self.scroll = 0;
+        self.filter.clear();
+    }
+
+    fn select_path(&mut self, path: &Path) {
+        if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+            self.select_single(idx);
+        }
+    }
+
+    /// `mount` is about to go away: a pane in it goes home, a navigation into it
+    /// is dropped.
+    fn leave_mount(&mut self, mount: &Path, home: &Path, show_hidden: bool) {
+        if self
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.job.dir.starts_with(mount))
+        {
+            self.loading = None;
+        }
+        if self.dir.starts_with(mount) {
+            self.navigate(home.to_path_buf(), show_hidden);
+        }
+    }
+
+    /// Back / Forward while a folder is still loading just stay where one is.
+    fn cancel_open_load(&mut self) -> bool {
+        if self
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.kind != LoadKind::Refresh)
+        {
+            self.loading = None;
+            return true;
+        }
+        false
+    }
+
     fn navigate(&mut self, target: PathBuf, show_hidden: bool) {
-        if !target.is_dir() && !recent::is_recent(&target) {
-            return;
-        }
-        if target != self.dir {
-            self.history_back.push(self.dir.clone());
-            self.history_fwd.clear();
-            self.dir = target;
-            self.selected = 0;
-            self.scroll = 0;
-            self.filter.clear();
-        }
-        self.reload(show_hidden);
+        self.begin_load(target, LoadKind::Open, None, false, show_hidden);
     }
 
     fn go_back(&mut self, show_hidden: bool) {
-        if let Some(prev) = self.history_back.pop() {
-            self.history_fwd.push(self.dir.clone());
-            self.dir = prev;
-            self.selected = 0;
-            self.scroll = 0;
-            self.filter.clear();
-            self.reload(show_hidden);
+        if self.cancel_open_load() {
+            return;
+        }
+        if let Some(prev) = self.history_back.last().cloned() {
+            self.begin_load(prev, LoadKind::Back, None, false, show_hidden);
         }
     }
 
     fn go_forward(&mut self, show_hidden: bool) {
-        if let Some(next) = self.history_fwd.pop() {
-            self.history_back.push(self.dir.clone());
-            self.dir = next;
-            self.selected = 0;
-            self.scroll = 0;
-            self.filter.clear();
-            self.reload(show_hidden);
+        if self.cancel_open_load() {
+            return;
+        }
+        if let Some(next) = self.history_fwd.last().cloned() {
+            self.begin_load(next, LoadKind::Forward, None, false, show_hidden);
         }
     }
 
+    /// To the parent folder, with the folder one came from selected.
     fn go_up(&mut self, show_hidden: bool) {
         if let Some(parent) = self.dir.parent().map(PathBuf::from) {
-            let child_name = self
-                .dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned());
-            self.navigate(parent, show_hidden);
-            if let Some(name) = child_name {
-                if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
-                    self.selected = idx;
-                    self.selected_set.clear();
-                    self.selected_set.insert(idx);
-                    self.selection_anchor = Some(idx);
-                }
-            }
+            let child = self.dir.clone();
+            self.begin_load(parent, LoadKind::Open, Some(child), false, show_hidden);
         }
     }
 
@@ -816,6 +1003,7 @@ impl FilesApp {
             || self.archive_in_flight > 0
             || !self.jobs.is_empty()
             || self.search_in_flight
+            || self.loading_hint().is_some()
             || self.dialog_busy()
             || self
                 .panel_preview
@@ -1457,6 +1645,12 @@ impl FilesApp {
     }
 
     fn navigate_active(&mut self, target: PathBuf) {
+        self.navigate_active_select(target, None, false);
+    }
+
+    /// Opens `target` in the active pane and selects `select` in it once its
+    /// listing is in; with `accept` a file dialog then picks it.
+    fn navigate_active_select(&mut self, target: PathBuf, select: Option<PathBuf>, accept: bool) {
         // A name search belongs to the folder it started in. The cancelled thread
         // sends no SearchDone, so the busy state ends here.
         if let Some(c) = self.name_search_cancel.take() {
@@ -1466,11 +1660,74 @@ impl FilesApp {
         let show = self.show_hidden;
         let (vis, cols) = self.active_pane_dims();
         self.thumbs.bump_generation();
+        let accept_path = select.clone().filter(|_| accept);
         let p = self.tab_mut().active_mut();
-        p.navigate(target, show);
+        let done = p.begin_load(target, LoadKind::Open, select, accept, show);
         p.ensure_selected_visible(vis, cols);
-        self.refresh_free_space();
+        // Still loading: `drain_loads` finishes the rest (free space would stat a
+        // folder that may hang).
+        if done {
+            self.refresh_free_space();
+            if let Some(path) = accept_path {
+                self.accept_if_selected(&path);
+            }
+        }
         self.dirty = true;
+    }
+
+    /// Shows navigation listings that came in since the last turn.
+    fn drain_loads(&mut self) {
+        let show = self.show_hidden;
+        let mut active_changed = false;
+        let mut accept = None;
+        for (t_idx, tab) in self.tabs.iter_mut().enumerate() {
+            let active_pane = tab.active_pane;
+            for (p_idx, pane) in tab.panes.iter_mut().enumerate() {
+                let Some(done) = pane.poll_load(show) else {
+                    continue;
+                };
+                self.dirty = true;
+                if !done.applied || t_idx != self.active_tab {
+                    continue;
+                }
+                let vis = self.renderer.visible_rows_per_pane[p_idx].max(1);
+                let cols = if pane.view_mode == ViewMode::Icons {
+                    self.renderer.grid_cols_per_pane[p_idx].max(1)
+                } else {
+                    1
+                };
+                pane.ensure_selected_visible(vis, cols);
+                if p_idx == active_pane {
+                    active_changed = true;
+                    accept = done.accept;
+                }
+            }
+        }
+        if active_changed {
+            // Thumbnails queued for the old listing are not wanted any more.
+            self.thumbs.bump_generation();
+            self.refresh_free_space();
+        }
+        if let Some(path) = accept {
+            self.accept_if_selected(&path);
+        }
+    }
+
+    /// File dialog (open mode): picks `path` (typed into the address bar) once its
+    /// folder is shown and it really is the selected entry (a filter may hide it).
+    fn accept_if_selected(&mut self, path: &Path) {
+        let selected = {
+            let p = self.tab().active();
+            p.entries.get(p.selected).is_some_and(|e| e.path == path)
+        };
+        if self.chooser.as_ref().is_some_and(|o| !o.directory) && selected {
+            self.chooser_accept();
+        }
+    }
+
+    /// The folder the active pane is loading, once that takes noticeably long.
+    fn loading_hint(&self) -> Option<&Path> {
+        self.tab().active().loading_hint()
     }
 
     fn save_app_cfg(&mut self) {
@@ -1841,19 +2098,11 @@ impl FilesApp {
             return false;
         }
         let name = name.to_string_lossy().into_owned();
-        self.navigate_active(parent.to_path_buf());
-        self.select_entry_by_name(&name);
+        // Accept only once the file really is the selected entry (a filter may hide it).
+        let accept = !save && self.chooser.as_ref().is_some_and(|o| !o.directory);
+        self.navigate_active_select(parent.to_path_buf(), Some(path.to_path_buf()), accept);
         if save {
             self.set_chooser_name(&name);
-            return true;
-        }
-        // Accept only if the file really is the selected entry (a filter may hide it).
-        let selected = {
-            let p = self.tab().active();
-            p.entries.get(p.selected).is_some_and(|e| e.path == path)
-        };
-        if self.chooser.as_ref().is_some_and(|o| !o.directory) && selected {
-            self.chooser_accept();
         }
         true
     }
@@ -1958,9 +2207,7 @@ impl FilesApp {
         let show = self.show_hidden;
         for tab in &mut self.tabs {
             for pane in &mut tab.panes {
-                if pane.dir.starts_with(&mnt.mount_point) {
-                    pane.navigate(home.clone(), show);
-                }
+                pane.leave_mount(&mnt.mount_point, &home, show);
             }
         }
         self.set_status(vexel_i18n::tf(
@@ -2047,9 +2294,7 @@ impl FilesApp {
                     let home = home_dir();
                     for tab in &mut self.tabs {
                         for pane in &mut tab.panes {
-                            if pane.dir.starts_with(&mount_point) {
-                                pane.navigate(home.clone(), show);
-                            }
+                            pane.leave_mount(&mount_point, &home, show);
                         }
                     }
                     self.refresh_free_space();
@@ -2556,8 +2801,8 @@ impl FilesApp {
         let show = self.show_hidden;
         for tab in &mut self.tabs {
             for pane in &mut tab.panes {
-                if mounts.iter().any(|m| pane.dir.starts_with(m)) {
-                    pane.navigate(home.clone(), show);
+                for m in &mounts {
+                    pane.leave_mount(m, &home, show);
                 }
             }
         }
@@ -2954,10 +3199,8 @@ impl FilesApp {
                         self.search_gen = self.search_gen.wrapping_add(1);
                         self.input_mode = InputMode::None;
                         self.input.clear();
-                        self.navigate_active(dir.to_path_buf());
-                        if let Some(name) = name {
-                            self.select_entry_by_name(&name);
-                        }
+                        let select = name.map(|_| p.clone());
+                        self.navigate_active_select(dir.to_path_buf(), select, false);
                     }
                 }
             }
@@ -3838,6 +4081,7 @@ impl FilesApp {
         consider(self.status_msg_until);
         consider(self.content_due);
         consider(self.dir_watch.next_deadline());
+        consider(self.tab().active().loading_hint_due());
         let mut ms = match next {
             // Round up so the loop does not wake a millisecond early and spin.
             Some(t) => t
@@ -3879,6 +4123,13 @@ impl FilesApp {
         let factor = self.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
 
+        let loading_msg = self.loading_hint().map(|dir| {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+            vexel_i18n::tf("files.status.loading_dir", &[("name", &name)])
+        });
         let is_busy = self.is_busy();
         let busy_elapsed = if is_busy {
             Some(self.busy_since.elapsed().as_secs_f32())
@@ -3975,8 +4226,14 @@ impl FilesApp {
             }
         });
 
-        let can_back = !tab.active().history_back.is_empty();
-        let can_fwd = !tab.active().history_fwd.is_empty();
+        // Back / Forward also cancel a navigation that is still loading.
+        let loading = tab
+            .active()
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.kind != LoadKind::Refresh);
+        let can_back = loading || !tab.active().history_back.is_empty();
+        let can_fwd = loading || !tab.active().history_fwd.is_empty();
 
         let drag_label_owned: Option<(String, usize)> =
             self.drag_source.as_ref().and_then(|(_, paths, press_pos)| {
@@ -4079,7 +4336,7 @@ impl FilesApp {
                 can_fwd,
                 self.input_mode,
                 &mut self.input,
-                &self.status_msg,
+                loading_msg.as_deref().unwrap_or(&self.status_msg),
                 &self.free_space_str,
                 clip_desc.as_deref(),
                 self.context_menu.as_ref(),
@@ -5825,6 +6082,7 @@ fn main() {
         app.drain_drive_events();
         app.drain_places();
         app.drain_rescans();
+        app.drain_loads();
 
         let busy = app.is_busy();
         if (busy && last_busy_redraw.elapsed() >= BUSY_FRAME) || (was_busy && !busy) {
@@ -5964,5 +6222,98 @@ fn main() {
         } else {
             2
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_tree(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("vexel-nav-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/inner")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("b/file.txt"), "x").unwrap();
+        root
+    }
+
+    fn names(p: &PaneState) -> Vec<String> {
+        p.entries.iter().map(|e| e.name.clone()).collect()
+    }
+
+    #[test]
+    fn navigation_history_and_up_selection() {
+        let root = temp_tree("hist");
+        let mut p =
+            PaneState::new_with_sort(root.clone(), false, ViewMode::List, SortColumn::Name, true);
+        assert_eq!(names(&p), ["a", "b"]);
+        p.navigate(root.join("b"), false);
+        assert_eq!(p.dir, root.join("b"));
+        assert_eq!(names(&p), ["file.txt"]);
+        assert_eq!(p.history_back, std::slice::from_ref(&root));
+        // A file is no folder: no-op, as before.
+        p.navigate(root.join("b/file.txt"), false);
+        assert_eq!(p.dir, root.join("b"));
+        assert_eq!(p.history_back.len(), 1);
+        p.go_up(false);
+        assert_eq!(p.dir, root);
+        assert_eq!(p.entries[p.selected].name, "b");
+        p.go_back(false);
+        assert_eq!(p.dir, root.join("b"));
+        p.go_forward(false);
+        assert_eq!(p.dir, root);
+        assert!(p.loading.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_load_applies_later_and_latest_wins() {
+        let root = temp_tree("pending");
+        let mut p =
+            PaneState::new_with_sort(root.clone(), false, ViewMode::List, SortColumn::Name, true);
+        // A slow folder: the pane keeps its listing while the read is pending.
+        let slow = scan_worker::ListingJob::start(root.join("a"));
+        p.loading = Some(PendingLoad {
+            job: slow.clone(),
+            kind: LoadKind::Open,
+            select: Some(root.join("a/inner")),
+            accept: false,
+        });
+        assert!(slow.wait(Duration::from_secs(10)).is_some());
+        assert_eq!(p.dir, root);
+        let done = p.poll_load(false).expect("finished");
+        assert!(done.applied);
+        assert_eq!(p.dir, root.join("a"));
+        assert_eq!(p.entries[p.selected].name, "inner");
+        assert_eq!(p.history_back, std::slice::from_ref(&root));
+
+        // Superseded: a newer navigation replaces the pending one, the old
+        // result is never applied.
+        let stale = scan_worker::ListingJob::start(root.join("b"));
+        p.loading = Some(PendingLoad {
+            job: stale.clone(),
+            kind: LoadKind::Open,
+            select: None,
+            accept: false,
+        });
+        p.navigate(root.clone(), false);
+        assert!(stale.wait(Duration::from_secs(10)).is_some());
+        assert!(p.poll_load(false).is_none());
+        assert_eq!(p.dir, root);
+
+        // Back while a folder is loading cancels it and stays.
+        p.loading = Some(PendingLoad {
+            job: scan_worker::ListingJob::start(root.join("b")),
+            kind: LoadKind::Open,
+            select: None,
+            accept: false,
+        });
+        let back_len = p.history_back.len();
+        p.go_back(false);
+        assert!(p.loading.is_none());
+        assert_eq!(p.dir, root);
+        assert_eq!(p.history_back.len(), back_len);
+        let _ = fs::remove_dir_all(&root);
     }
 }

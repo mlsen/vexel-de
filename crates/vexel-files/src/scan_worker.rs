@@ -1,11 +1,19 @@
-//! Background re-reads of directories that changed on disk (inotify).
+//! Directory reads off the UI thread.
 //!
-//! A download or an unpack in a big folder makes the watcher report a change every
+//! [`ScanWorker`]: re-reads of directories that changed on disk (inotify). A
+//! download or an unpack in a big folder makes the watcher report a change every
 //! 1.5 s; re-reading it on the UI thread would stall typing and scrolling each time.
 //! These reloads run here instead, the pane keeps its old listing until the new one
-//! arrives. Navigation and reloads after the app's own operations stay synchronous:
-//! code right after them relies on the new listing (selecting the pasted file, the
-//! folder one came from, ...).
+//! arrives.
+//!
+//! [`ListingJob`]: navigation. Each one reads on its own thread, so a hung mount
+//! (NFS, sshfs) neither freezes the window nor holds up the next navigation. The
+//! pane waits a few milliseconds for it (a normal folder is in by then and opens as
+//! before), otherwise keeps its old listing until the job is done; a newer
+//! navigation replaces the job (latest wins).
+//!
+//! Reloads after the app's own operations stay synchronous: code right after them
+//! relies on the new listing (selecting the pasted file, ...).
 //!
 //! Ordering: every listing a pane takes over is stamped with a sequence number drawn
 //! *before* its scan started ([`next_seq`]). A background result only replaces a
@@ -16,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::fs_ops::{scan_directory, FileEntry};
 
@@ -143,10 +152,106 @@ impl ScanWorker {
     }
 }
 
+/// What a [`ListingJob`] found.
+#[derive(Clone)]
+pub struct Loaded {
+    /// False if the target is no folder (navigating there is a no-op).
+    pub is_dir: bool,
+    pub result: Result<Vec<FileEntry>, String>,
+}
+
+type Slot = Arc<(Mutex<Option<Loaded>>, Condvar)>;
+
+/// One directory read for navigation, on its own thread (see the module docs).
+pub struct ListingJob {
+    pub dir: PathBuf,
+    /// [`next_seq`] stamp drawn before the read started.
+    pub seq: u64,
+    pub started: Instant,
+    slot: Slot,
+}
+
+impl ListingJob {
+    pub fn start(dir: PathBuf) -> Arc<Self> {
+        let seq = next_seq();
+        let slot: Slot = Arc::new((Mutex::new(None), Condvar::new()));
+        let job = Arc::new(Self {
+            dir: dir.clone(),
+            seq,
+            started: Instant::now(),
+            slot: Arc::clone(&slot),
+        });
+        let read = move || Loaded {
+            is_dir: dir.is_dir(),
+            result: scan_listing(&dir),
+        };
+        let finish = |slot: &Slot, loaded: Loaded| {
+            let (lock, cvar) = &**slot;
+            if let Ok(mut g) = lock.lock() {
+                *g = Some(loaded);
+            }
+            cvar.notify_all();
+        };
+        let thread_slot = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name("vexel-listing".into())
+            .spawn(move || {
+                finish(&thread_slot, read());
+                crate::waker::wake();
+            });
+        if let Err(e) = spawned {
+            // No thread: the closure was dropped unrun. Report it as a read error
+            // rather than blocking the UI thread on the folder.
+            finish(
+                &slot,
+                Loaded {
+                    is_dir: true,
+                    result: Err(e.to_string()),
+                },
+            );
+        }
+        job
+    }
+
+    /// The result, once the read is done.
+    pub fn result(&self) -> Option<Loaded> {
+        self.slot.0.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Waits up to `timeout` for the result.
+    pub fn wait(&self, timeout: Duration) -> Option<Loaded> {
+        let (lock, cvar) = &*self.slot;
+        let g = lock.lock().ok()?;
+        let (g, _) = cvar.wait_timeout_while(g, timeout, |r| r.is_none()).ok()?;
+        g.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+
+    #[test]
+    fn listing_job_reads_off_thread_and_flags_non_dirs() {
+        let dir = std::env::temp_dir().join(format!("vexel-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.txt"), "x").unwrap();
+
+        let before = next_seq();
+        let job = ListingJob::start(dir.clone());
+        assert!(job.seq > before);
+        let got = job.wait(Duration::from_secs(10)).expect("listing");
+        assert!(got.is_dir);
+        let names: Vec<_> = got.result.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["b.txt"]);
+        assert!(job.result().is_some());
+
+        let file = ListingJob::start(dir.join("b.txt"));
+        let got = file.wait(Duration::from_secs(10)).expect("result");
+        assert!(!got.is_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rescans_in_background_with_increasing_stamps() {
