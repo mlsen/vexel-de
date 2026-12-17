@@ -343,6 +343,9 @@ pub fn trash(path: &Path) -> Result<PathBuf, String> {
     } else {
         env::current_dir().map_err(|e| e.to_string())?.join(path)
     };
+    if crate::fs_ops::is_mount_point(&path) {
+        return Err(vexel_i18n::t("files.trash.err_mount_point"));
+    }
     let t = trash_for(&path);
     t.ensure().map_err(|e| e.to_string())?;
     let base = path

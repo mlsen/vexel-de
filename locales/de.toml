@@ -946,6 +946,7 @@ err_move = "Konnte nicht in den Papierkorb verschieben: {error}"
 err_no_info = "Ursprungsort unbekannt (keine .trashinfo)"
 banner_one = "Papierkorb · 1 Element"
 empty_msg_one = "1 Element wird endgültig gelöscht. Das lässt sich nicht rückgängig machen."
+err_mount_point = "Ein eingehängtes Laufwerk kann nicht in den Papierkorb. Zum Entfernen bitte aushängen."
 
 [files.drives]
 mounting = "{name} wird eingehängt …"

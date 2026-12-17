@@ -1105,7 +1105,8 @@ impl FilesApp {
         let mut errs = Vec::new();
         match op {
             UndoOp::Rename { from, to } => {
-                if let Err(e) = fs::rename(&to, &from) {
+                // Never replace whatever has appeared under the old name since.
+                if let Err(e) = fs_ops::rename_noreplace(&to, &from) {
                     errs.push(e.to_string());
                 }
             }
@@ -3236,7 +3237,8 @@ impl FilesApp {
                             .parent()
                             .map(|p| p.join(&text))
                             .unwrap_or_else(|| self.tab().active().dir.join(&text));
-                        match fs::rename(&entry.path, &dst) {
+                        // rename(2) would silently replace an existing entry of that name.
+                        match fs_ops::rename_noreplace(&entry.path, &dst) {
                             Ok(()) => {
                                 self.push_undo(UndoOp::Rename {
                                     from: entry.path.clone(),

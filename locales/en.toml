@@ -946,6 +946,7 @@ err_move = "Could not move to the trash: {error}"
 err_no_info = "Original location unknown (no .trashinfo)"
 banner_one = "Trash · 1 item"
 empty_msg_one = "1 item will be deleted for good. This cannot be undone."
+err_mount_point = "A mounted drive cannot be moved to the trash. Unmount it to remove it."
 
 [files.drives]
 mounting = "Mounting {name} …"

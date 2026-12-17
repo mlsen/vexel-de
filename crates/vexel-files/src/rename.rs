@@ -149,7 +149,12 @@ pub fn check(dir: &Path, olds: &[String], news: &[String]) -> Vec<Option<Problem
         .map(|(old, new)| {
             if new.trim().is_empty() {
                 Some(Problem::Empty)
-            } else if new.contains('/') || new.contains('\0') || new == "." || new == ".." {
+            } else if new.contains('/')
+                || new.contains('\0')
+                || new == "."
+                || new == ".."
+                || new.len() > 255
+            {
                 Some(Problem::Invalid)
             } else if count.get(&new.to_lowercase()).copied().unwrap_or(0) > 1 {
                 Some(Problem::Duplicate)
@@ -170,46 +175,65 @@ fn same_ignoring_case(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-/// Renames `pairs` (`from`, `to`) via temporary names, so swaps work. On error the
-/// already moved entries are put back where possible.
+/// Renames `pairs` (`from`, `to`) via temporary names, so swaps and shifts work.
+/// Nothing is ever overwritten: the final step refuses existing targets. On error
+/// every entry goes back to its temporary name first and only then to its old
+/// name, so a rollback cannot clobber another entry either.
 pub fn apply(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    use crate::fs_ops::rename_noreplace;
     let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    // (from, tmp, to)
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     for (i, (from, to)) in pairs.iter().enumerate() {
         let dir = from.parent().unwrap_or(Path::new("."));
-        let tmp = dir.join(format!(".vexel-rename-{pid}-{i}"));
-        if let Err(e) = fs::rename(from, &tmp) {
-            for (f, t, _) in staged.iter().rev() {
-                let _ = fs::rename(t, f);
-            }
-            return Err(format!("{}: {e}", from.display()));
+        let tmp = dir.join(format!(".vexel-rename-{pid}-{nanos}-{i}"));
+        if let Err(e) = rename_noreplace(from, &tmp) {
+            let stuck = roll_back(&[], &staged);
+            return Err(with_stuck(format!("{}: {e}", from.display()), stuck));
         }
         staged.push((from.clone(), tmp, to.clone()));
     }
-    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (from, tmp, to) in &staged {
-        if fs::symlink_metadata(to).is_ok() {
-            // Appeared meanwhile: roll everything back.
-            for (f, t) in done.iter().rev() {
-                let _ = fs::rename(t, f);
-            }
-            for (f, t, _) in staged.iter().rev() {
-                let _ = fs::rename(t, f);
-            }
-            return Err(format!("{}: exists", to.display()));
+    for (n, (_, tmp, to)) in staged.iter().enumerate() {
+        if let Err(e) = rename_noreplace(tmp, to) {
+            let stuck = roll_back(&staged[..n], &staged);
+            return Err(with_stuck(format!("{}: {e}", to.display()), stuck));
         }
-        if let Err(e) = fs::rename(tmp, to) {
-            for (f, t) in done.iter().rev() {
-                let _ = fs::rename(t, f);
-            }
-            for (f, t, _) in staged.iter().rev() {
-                let _ = fs::rename(t, f);
-            }
-            return Err(format!("{}: {e}", to.display()));
-        }
-        done.push((from.clone(), to.clone()));
     }
     Ok(())
+}
+
+/// Undoes a partial [`apply`]: entries in `done` (already at `to`) go back to
+/// their temporary names, then every staged entry from its temporary name to
+/// `from`. Returns the temporary paths that could not be moved back.
+fn roll_back(
+    done: &[(PathBuf, PathBuf, PathBuf)],
+    staged: &[(PathBuf, PathBuf, PathBuf)],
+) -> Vec<PathBuf> {
+    use crate::fs_ops::rename_noreplace;
+    let mut stuck = Vec::new();
+    for (_, tmp, to) in done.iter().rev() {
+        if rename_noreplace(to, tmp).is_err() {
+            stuck.push(to.clone());
+        }
+    }
+    for (from, tmp, _) in staged.iter().rev() {
+        if fs::symlink_metadata(tmp).is_ok() && rename_noreplace(tmp, from).is_err() {
+            stuck.push(tmp.clone());
+        }
+    }
+    stuck
+}
+
+fn with_stuck(msg: String, stuck: Vec<PathBuf>) -> String {
+    if stuck.is_empty() {
+        return msg;
+    }
+    let list: Vec<String> = stuck.iter().map(|p| p.display().to_string()).collect();
+    format!("{msg} (not restored: {})", list.join(", "))
 }
 
 #[cfg(test)]
@@ -298,6 +322,35 @@ mod tests {
         .is_err());
         assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), "B");
         assert!(!dir.join("d").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_shift_rolls_back_without_losing_files() {
+        let dir = std::env::temp_dir().join(format!("vexel-rename-rb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (n, c) in [("a", "A"), ("b", "B"), ("d", "D")] {
+            fs::write(dir.join(n), c).unwrap();
+        }
+        let long = "x".repeat(300);
+        let pairs = vec![
+            (dir.join("a"), dir.join("b")),
+            (dir.join("b"), dir.join("c")),
+            (dir.join("d"), dir.join(&long)),
+        ];
+        assert!(apply(&pairs).is_err());
+        assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(dir.join("b")).unwrap(), "B");
+        assert_eq!(fs::read_to_string(dir.join("d")).unwrap(), "D");
+        assert!(!dir.join("c").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "no temp files left");
+
+        // A target that appears meanwhile is never overwritten.
+        fs::write(dir.join("e"), "E").unwrap();
+        assert!(apply(&[(dir.join("a"), dir.join("e"))]).is_err());
+        assert_eq!(fs::read_to_string(dir.join("e")).unwrap(), "E");
+        assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), "A");
         let _ = fs::remove_dir_all(&dir);
     }
 }

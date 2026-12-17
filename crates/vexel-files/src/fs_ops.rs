@@ -559,13 +559,90 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     copy_recursive_inner(src, dst, 0)
 }
 
-pub fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
-    if fs::rename(src, dst).is_ok() {
+/// Renames `src` to `dst` but never replaces an existing `dst` (`renameat2` with
+/// `RENAME_NOREPLACE`; filesystems without it get an exists check first).
+/// A case-only rename on a case-insensitive filesystem (same file) is allowed.
+pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let c_src = CString::new(src.as_os_str().as_bytes())?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())?;
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
         return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    let same_file = || match (fs::symlink_metadata(src), fs::symlink_metadata(dst)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    };
+    match err.raw_os_error() {
+        Some(libc::EEXIST) if same_file() => fs::rename(src, dst),
+        // Some FUSE and network filesystems do not support the flag.
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => {
+            if fs::symlink_metadata(dst).is_ok() && !same_file() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            fs::rename(src, dst)
+        }
+        _ => Err(err),
+    }
+}
+
+/// True when `path` is the root of a mounted filesystem (its device differs from
+/// its parent's). Such folders cannot be moved or trashed: copying them away and
+/// deleting the contents would empty the drive.
+pub fn is_mount_point(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    match path.parent().map(fs::metadata) {
+        Some(Ok(parent)) => parent.dev() != meta.dev(),
+        _ => true,
+    }
+}
+
+/// Moves `src` to `dst` without replacing anything at `dst`. Only when the two are
+/// on different filesystems (EXDEV) does it copy and then delete the source; any
+/// other rename error is returned as is.
+pub fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
+    match rename_noreplace(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+        Err(e) => return Err(e),
+    }
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    if is_mount_point(src) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "is a mount point",
+        ));
     }
     // Cross-filesystem fallback: copy + delete (never follow symlinks!)
     let meta = fs::symlink_metadata(src)?;
-    copy_recursive(src, dst)?;
+    if let Err(e) = copy_recursive(src, dst) {
+        // dst did not exist before: drop the partial copy, keep the source.
+        let _ = if fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(dst)
+        } else {
+            fs::remove_file(dst)
+        };
+        return Err(e);
+    }
     if meta.is_dir() && !meta.file_type().is_symlink() {
         fs::remove_dir_all(src)?;
     } else {
