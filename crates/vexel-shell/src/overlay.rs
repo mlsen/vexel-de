@@ -78,6 +78,99 @@ pub enum OverlayAction {
     PowerAction(&'static str),
 }
 
+/// Vertical layout of the launcher result list (physical px of the last render), used to
+/// work out how many rows really fit below the section headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListMetrics {
+    pub top: i32,
+    pub bottom: i32,
+    pub row_h: i32,
+    pub row_gap: i32,
+    pub sec_h: i32,
+    pub sec_gap: i32,
+}
+
+impl ListMetrics {
+    /// Launcher list geometry for a given layout scale and canvas height.
+    fn launcher(s: f32, canvas_h: i32) -> Self {
+        let px = |v: f32| (v * s).round() as i32;
+        let head_h = px(54.0);
+        let foot_y = canvas_h - px(36.0);
+        Self {
+            top: head_h + px(6.0),
+            bottom: foot_y - px(2.0),
+            row_h: px(44.0),
+            row_gap: px(2.0),
+            sec_h: px(21.0),
+            sec_gap: px(3.0),
+        }
+    }
+}
+
+/// Number of rows (at least 1) that fit when drawing `sections` from the top, inserting a
+/// header whenever the section changes. Mirrors the launcher render loop exactly.
+fn rows_that_fit(m: &ListMetrics, sections: impl Iterator<Item = OverlaySection>) -> usize {
+    let mut cy = m.top;
+    let mut last: Option<OverlaySection> = None;
+    let mut n = 0;
+    for sec in sections {
+        if last != Some(sec) {
+            if last.is_some() {
+                cy += m.sec_gap;
+            }
+            if cy + m.sec_h + m.row_h > m.bottom {
+                break;
+            }
+            cy += m.sec_h;
+            last = Some(sec);
+        }
+        if cy + m.row_h > m.bottom {
+            break;
+        }
+        n += 1;
+        cy += m.row_h + m.row_gap;
+    }
+    n.max(1)
+}
+
+/// Orders scored results by relevance while keeping each section contiguous: sections are
+/// ordered by their best score (ties: fixed section order), items within a section by score.
+fn rank_results(mut results: Vec<(i32, OverlayItem)>) -> Vec<OverlayItem> {
+    let best = |sec: OverlaySection, results: &[(i32, OverlayItem)]| {
+        results
+            .iter()
+            .filter(|(_, i)| i.section == sec)
+            .map(|(sc, _)| *sc)
+            .max()
+            .unwrap_or(i32::MIN)
+    };
+    let sections = [
+        OverlaySection::Calc,
+        OverlaySection::App,
+        OverlaySection::Window,
+        OverlaySection::Command,
+        OverlaySection::Emoji,
+    ];
+    let best_scores: Vec<(OverlaySection, i32)> = sections
+        .iter()
+        .map(|&sec| (sec, best(sec, &results)))
+        .collect();
+    let sec_best = |sec: OverlaySection| {
+        best_scores
+            .iter()
+            .find(|(s, _)| *s == sec)
+            .map_or(i32::MIN, |(_, b)| *b)
+    };
+    results.sort_by_key(|(score, item)| {
+        (
+            std::cmp::Reverse(sec_best(item.section)),
+            item.section.sort_rank(),
+            std::cmp::Reverse(*score),
+        )
+    });
+    results.into_iter().map(|(_, i)| i).collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct OverlayItem {
     pub badge: String,
@@ -110,6 +203,8 @@ pub struct OverlayState {
     pub hovered_mode: Option<usize>,
     pub dragging_item: Option<usize>,
     pub render_scale: f32,
+    /// Launcher list geometry from the last render (initially the 1x default).
+    pub list_metrics: ListMetrics,
 }
 
 impl OverlayState {
@@ -168,36 +263,53 @@ impl OverlayState {
             hovered_mode: None,
             dragging_item: None,
             render_scale: 2.0,
+            list_metrics: ListMetrics::launcher(1.0, 424),
         };
         st.rebuild_items(apps, windows);
         st
     }
 
-    pub fn visible_rows(&self) -> usize {
+    /// Rows drawn when the list starts at `offset` (launcher: depends on section headers).
+    fn rows_fitting_from(&self, offset: usize) -> usize {
         match self.kind {
-            OverlayKind::Launcher | OverlayKind::Emoji => 6,
+            OverlayKind::Launcher | OverlayKind::Emoji => rows_that_fit(
+                &self.list_metrics,
+                self.items.iter().skip(offset).map(|i| i.section),
+            ),
             OverlayKind::StartMenu => 8,
         }
     }
 
+    pub fn visible_rows(&self) -> usize {
+        self.rows_fitting_from(self.scroll_offset)
+    }
+
+    /// Smallest scroll offset from which the last item is still drawn.
+    fn max_scroll_offset(&self) -> usize {
+        let len = self.items.len();
+        (0..len)
+            .find(|&off| off + self.rows_fitting_from(off) >= len)
+            .unwrap_or(0)
+    }
+
     pub fn ensure_selected_visible(&mut self) {
-        let vis = self.visible_rows();
-        if self.items.len() <= vis {
+        if self.items.is_empty() {
             self.scroll_offset = 0;
             return;
         }
         if self.selected < self.scroll_offset {
             self.scroll_offset = self.selected;
-        } else if self.selected >= self.scroll_offset + vis {
-            self.scroll_offset = self.selected + 1 - vis;
         }
-        let max_off = self.items.len().saturating_sub(vis);
-        self.scroll_offset = self.scroll_offset.min(max_off);
+        while self.scroll_offset < self.selected
+            && self.selected >= self.scroll_offset + self.rows_fitting_from(self.scroll_offset)
+        {
+            self.scroll_offset += 1;
+        }
+        self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
-        let vis = self.visible_rows();
-        let max_off = self.items.len().saturating_sub(vis);
+        let max_off = self.max_scroll_offset();
         if max_off == 0 {
             self.scroll_offset = 0;
             return;
@@ -607,11 +719,11 @@ impl OverlayState {
             }
         }
 
-        if !q.is_empty() {
-            results
-                .sort_by_key(|(score, item)| (item.section.sort_rank(), std::cmp::Reverse(*score)));
-        }
-        self.items = results.into_iter().map(|(_, i)| i).collect();
+        self.items = if q.is_empty() {
+            results.into_iter().map(|(_, i)| i).collect()
+        } else {
+            rank_results(results)
+        };
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
         self.scroll_offset = 0;
         self.ensure_selected_visible();
@@ -909,7 +1021,12 @@ impl OverlayState {
         );
 
         rx -= (10.0 * s).round() as i32;
-        let run_lbl = vexel_i18n::t("shell.overlay.kbd_run");
+        // Enter copies in emoji/calc mode; it only "runs" things otherwise.
+        let run_lbl = if matches!(mode_str, "EMOJI" | "CALC") {
+            vexel_i18n::t("shell.overlay.action_copy")
+        } else {
+            vexel_i18n::t("shell.overlay.kbd_run")
+        };
         let run_style = TextStyle {
             font_family: Some(&ui_font),
             monospace: false,
@@ -1025,15 +1142,26 @@ impl OverlayState {
         }
 
         // ── Results List (Grouped Sections + Calm Raycast Rows) ──────────────
-        let list_y = head_h + (6.0 * s).round() as i32;
+        let metrics = ListMetrics::launcher(s, h);
+        if metrics != self.list_metrics {
+            // Scale changed since the last layout: re-fit the scroll window to the new rows.
+            self.list_metrics = metrics;
+            self.ensure_selected_visible();
+        }
+        let list_y = metrics.top;
         let list_h = (foot_y - list_y - (6.0 * s).round() as i32).max(40);
-        let row_h = (44.0 * s).round() as i32;
-        let row_gap = (2.0 * s).round() as i32;
-        let sec_h = (21.0 * s).round() as i32;
+        let row_h = metrics.row_h;
+        let row_gap = metrics.row_gap;
+        let sec_h = metrics.sec_h;
         let row_pad = (8.0 * s).round() as i32;
 
         if self.items.is_empty() {
-            let empty_txt = vexel_i18n::t("shell.overlay.no_matches");
+            // "= " (e.g. after clicking the Calc pill) is not a miss yet: explain what to type.
+            let empty_txt = if self.input.text().trim() == "=" {
+                vexel_i18n::t("shell.overlay.calc_hint")
+            } else {
+                vexel_i18n::t("shell.overlay.no_matches")
+            };
             text.draw_text(
                 canvas,
                 &empty_txt,
@@ -1055,7 +1183,7 @@ impl OverlayState {
 
         let tile_s = (30.0 * s).round() as i32;
         let vis = self.visible_rows();
-        let has_sb = self.items.len() > vis;
+        let has_sb = self.max_scroll_offset() > 0;
         let sb_pad = if has_sb { (10.0 * s).round() as i32 } else { 0 };
         let mut cy = list_y;
         let mut last_sec: Option<OverlaySection> = None;
@@ -1069,9 +1197,9 @@ impl OverlayState {
         {
             if last_sec != Some(item.section) {
                 if last_sec.is_some() {
-                    cy += (3.0 * s).round() as i32;
+                    cy += metrics.sec_gap;
                 }
-                if cy + sec_h + row_h > foot_y - (2.0 * s).round() as i32 {
+                if cy + sec_h + row_h > metrics.bottom {
                     break;
                 }
                 let sec_label = item.section.label();
@@ -1095,7 +1223,7 @@ impl OverlayState {
                 last_sec = Some(item.section);
             }
 
-            if cy + row_h > foot_y - (2.0 * s).round() as i32 {
+            if cy + row_h > metrics.bottom {
                 break;
             }
 
@@ -1757,10 +1885,34 @@ impl OverlayState {
             sb.render(canvas, false, false, theme);
         }
 
-        // Right column: System links
+        // Right column: System links (filtered by the query like the app list)
         let link_h = (28.0 * s).round() as i32;
-        for (idx, (label, tag, _)) in self.right_items.iter().enumerate() {
-            let ry = start_y + (idx as i32) * (link_h + (2.0 * s) as i32);
+        let query = self.input.text().trim().to_string();
+        let label_style = |hovered: bool| TextStyle {
+            font_family: Some(&ui_font),
+            monospace: false,
+            size: 11.2 * s,
+            bold: false,
+            color: if hovered { text_pri } else { text_sec },
+            align: TextAlign::Left,
+        };
+        let tag_style = TextStyle {
+            font_family: Some(&mono_font),
+            monospace: true,
+            size: 9.5 * s,
+            bold: false,
+            color: text_mut,
+            align: TextAlign::Right,
+        };
+        let shown = self
+            .right_items
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, _, _))| {
+                query.is_empty() || substring_score(&query, label).is_some()
+            });
+        for (row, (idx, (label, tag, _))) in shown.enumerate() {
+            let ry = start_y + (row as i32) * (link_h + (2.0 * s) as i32);
             if ry + link_h > foot_y - 2 {
                 break;
             }
@@ -1780,45 +1932,42 @@ impl OverlayState {
                     hover_col,
                 );
             }
-            let tag_w = (44.0 * s) as i32;
-            text.draw_text(
-                canvas,
-                label,
-                rect.x + (6.0 * s) as i32,
-                rect.y,
-                rect.w - tag_w - (10.0 * s) as i32,
-                rect.h,
-                TextStyle {
-                    font_family: Some(&ui_font),
-                    monospace: false,
-                    size: 11.2 * s,
-                    bold: false,
-                    color: if self.hovered_right == Some(idx) {
-                        text_pri
-                    } else {
-                        text_sec
-                    },
-                    align: TextAlign::Left,
-                },
-            );
-            text.draw_text(
-                canvas,
-                tag,
-                rect.x + rect.w - tag_w - (4.0 * s) as i32,
-                rect.y,
-                tag_w,
-                rect.h,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: 9.5 * s,
-                    bold: false,
-                    color: text_mut,
-                    align: TextAlign::Right,
-                },
-            );
+            let lbl_style = label_style(self.hovered_right == Some(idx));
+            let lbl_x = rect.x + (6.0 * s) as i32;
+            let inner_w = rect.x + rect.w - (4.0 * s) as i32 - lbl_x;
+            let tag_w = if tag.is_empty() {
+                0
+            } else {
+                text.measure_width(tag, tag_style).ceil() as i32
+            };
+            let label_w = text.measure_width(label, lbl_style).ceil() as i32;
+            let (label_avail, show_tag) =
+                system_link_layout(inner_w, label_w, tag_w, (8.0 * s).round() as i32);
+            text.draw_text_ellipsized(canvas, label, lbl_x, rect.y, label_avail, rect.h, lbl_style);
+            if show_tag {
+                text.draw_text(
+                    canvas,
+                    tag,
+                    rect.x + rect.w - tag_w - (4.0 * s) as i32,
+                    rect.y,
+                    tag_w,
+                    rect.h,
+                    tag_style,
+                );
+            }
             self.hit_right.push((rect, idx));
         }
+    }
+}
+
+/// Lays out one start-menu SYSTEM row: returns the label width and whether the shortcut
+/// hint is drawn. The hint is never clipped; if label + hint don't both fit, the hint is
+/// dropped and the label gets the whole row (ellipsized if even that is too narrow).
+fn system_link_layout(inner_w: i32, label_w: i32, tag_w: i32, gap: i32) -> (i32, bool) {
+    if tag_w > 0 && label_w + gap + tag_w <= inner_w {
+        (inner_w - gap - tag_w, true)
+    } else {
+        (inner_w.max(0), false)
     }
 }
 
@@ -2125,6 +2274,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn item(section: OverlaySection, title: &str) -> OverlayItem {
+        OverlayItem {
+            badge: String::new(),
+            icon_name: String::new(),
+            icon_kind: LauncherIconKind::App,
+            section,
+            title: title.into(),
+            subtitle: String::new(),
+            tag: "APP",
+            is_calc: false,
+            action: OverlayAction::ShowDesktop,
+        }
+    }
+
+    #[test]
+    fn section_headers_reduce_the_rows_that_fit() {
+        use OverlaySection::*;
+        let m = ListMetrics::launcher(1.0, 424);
+        assert_eq!(rows_that_fit(&m, [App; 8].into_iter()), 6);
+        assert_eq!(
+            rows_that_fit(&m, [App, App, App, Window, Window, Window].into_iter()),
+            6
+        );
+        // Three headers eat the space of the 6th row.
+        assert_eq!(
+            rows_that_fit(&m, [App, App, Window, Window, Command, Command].into_iter()),
+            5
+        );
+    }
+
+    #[test]
+    fn selected_row_is_always_within_the_drawn_rows() {
+        use OverlaySection::*;
+        let mut state = OverlayState::new(OverlayKind::Launcher, &[], &[]);
+        state.items = [App, App, Window, Window, Command, Command, Command, Emoji]
+            .iter()
+            .enumerate()
+            .map(|(i, sec)| item(*sec, &format!("item {i}")))
+            .collect();
+        for sel in 0..state.items.len() {
+            state.selected = sel;
+            state.ensure_selected_visible();
+            assert!(state.scroll_offset <= sel);
+            assert!(
+                sel < state.scroll_offset + state.visible_rows(),
+                "row {sel} not drawn (offset {}, rows {})",
+                state.scroll_offset,
+                state.visible_rows()
+            );
+        }
+        // Scrolling to the end still shows the last item.
+        state.scroll_by(100);
+        assert!(state.items.len() <= state.scroll_offset + state.visible_rows());
+    }
+
+    #[test]
+    fn strongest_section_is_listed_first() {
+        let ranked = rank_results(vec![
+            (366, item(OverlaySection::App, "Firefox Web Browser")),
+            (570, item(OverlaySection::Command, "Restart (Reboot)")),
+            (300, item(OverlaySection::App, "Other")),
+        ]);
+        let titles: Vec<&str> = ranked.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Restart (Reboot)", "Firefox Web Browser", "Other"],
+            "sections ordered by best score, items grouped per section"
+        );
+    }
+
+    #[test]
+    fn reboot_command_beats_weak_fuzzy_app_match() {
+        let apps = vec![DesktopApp {
+            name: "Firefox Web Browser".into(),
+            alt_names: vec!["firefox".into()],
+            comment: "Browse the World Wide Web".into(),
+            keywords: "Internet WWW Browser Web Explorer".into(),
+            exec: "firefox".into(),
+            icon: "firefox".into(),
+            desktop_id: "firefox".into(),
+            badge: "FF".into(),
+        }];
+        let mut state = OverlayState::new(OverlayKind::Launcher, &apps, &[]);
+        state.input.set_text("reb");
+        state.rebuild_items(&apps, &[]);
+        assert_eq!(state.items[0].section, OverlaySection::Command);
+        assert!(matches!(
+            state.items[0].action,
+            OverlayAction::PowerAction("reboot")
+        ));
     }
 
     #[test]

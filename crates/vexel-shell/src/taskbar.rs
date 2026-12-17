@@ -826,7 +826,27 @@ impl TaskbarState {
         cursor_x += start_w + gap;
 
         // 2. Launcher Trigger Pill ("Suchen..." + kbd chip like Mockup `.tb-search-btn`)
-        let search_w = (146.0 * s).round() as i32;
+        let search_lbl = vexel_i18n::t("shell.search_placeholder");
+        let search_lbl_style = TextStyle {
+            font_family: Some(&ui_font),
+            monospace: false,
+            size: small_size,
+            bold: false,
+            color: text_mut,
+            align: TextAlign::Left,
+        };
+        let kbd_style = TextStyle {
+            font_family: Some(&mono_font),
+            monospace: true,
+            size: (small_size * 0.78).max(8.5),
+            bold: false,
+            color: text_sec,
+            align: TextAlign::Center,
+        };
+        const SEARCH_HINT: &str = "Super+Space";
+        let lbl_w = text.measure_width(&search_lbl, search_lbl_style).ceil() as i32;
+        let hint_w = text.measure_width(SEARCH_HINT, kbd_style).ceil() as i32;
+        let (search_w, kbd_w) = search_pill_layout(lbl_w, hint_w, s);
         if self.config.show_search && cursor_x + search_w + 120 < right_boundary {
             let search_rect = HitRect {
                 x: cursor_x,
@@ -856,66 +876,49 @@ impl TaskbarState {
                 1.0,
                 s_border,
             );
-            let kbd_w = (50.0 * s).round() as i32;
             let kbd_h = (search_rect.h - (8.0 * s).round() as i32).max(12);
             let kbd_x = search_rect.x + search_rect.w - kbd_w - (5.0 * s).round() as i32;
             let kbd_y = search_rect.y + (search_rect.h - kbd_h) / 2;
-            let kbd_bg = if self.theme.meta.appearance == Appearance::Light {
-                Color::rgba(227, 231, 239, 255)
-            } else if is_fluent {
-                Color::rgba(255, 255, 255, 22)
+            if kbd_w > 0 {
+                let kbd_bg = if self.theme.meta.appearance == Appearance::Light {
+                    Color::rgba(227, 231, 239, 255)
+                } else if is_fluent {
+                    Color::rgba(255, 255, 255, 22)
+                } else {
+                    Color::rgba(32, 37, 50, 255)
+                };
+                canvas.fill_rounded_rect(
+                    kbd_x as f32,
+                    kbd_y as f32,
+                    kbd_w as f32,
+                    kbd_h as f32,
+                    (3.0 * s).clamp(2.0, 5.0),
+                    kbd_bg,
+                );
+                canvas.stroke_rounded_rect(
+                    kbd_x as f32,
+                    kbd_y as f32,
+                    kbd_w as f32,
+                    kbd_h as f32,
+                    (3.0 * s).clamp(2.0, 5.0),
+                    1.0,
+                    border,
+                );
+                text.draw_text(canvas, SEARCH_HINT, kbd_x, kbd_y, kbd_w, kbd_h, kbd_style);
+            }
+            let lbl_right = if kbd_w > 0 {
+                kbd_x
             } else {
-                Color::rgba(32, 37, 50, 255)
+                search_rect.x + search_rect.w
             };
-            canvas.fill_rounded_rect(
-                kbd_x as f32,
-                kbd_y as f32,
-                kbd_w as f32,
-                kbd_h as f32,
-                (3.0 * s).clamp(2.0, 5.0),
-                kbd_bg,
-            );
-            canvas.stroke_rounded_rect(
-                kbd_x as f32,
-                kbd_y as f32,
-                kbd_w as f32,
-                kbd_h as f32,
-                (3.0 * s).clamp(2.0, 5.0),
-                1.0,
-                border,
-            );
-            text.draw_text(
-                canvas,
-                "Sup+Sp",
-                kbd_x,
-                kbd_y,
-                kbd_w,
-                kbd_h,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: (small_size * 0.78).max(8.5),
-                    bold: false,
-                    color: text_sec,
-                    align: TextAlign::Center,
-                },
-            );
-            let search_lbl = vexel_i18n::t("shell.search_placeholder");
-            text.draw_text(
+            text.draw_text_ellipsized(
                 canvas,
                 &search_lbl,
                 search_rect.x + (8.0 * s).round() as i32,
                 search_rect.y,
-                (kbd_x - search_rect.x - (10.0 * s).round() as i32).max(24),
+                (lbl_right - search_rect.x - (10.0 * s).round() as i32).max(24),
                 search_rect.h,
-                TextStyle {
-                    font_family: Some(&ui_font),
-                    monospace: false,
-                    size: small_size,
-                    bold: false,
-                    color: text_mut,
-                    align: TextAlign::Left,
-                },
+                search_lbl_style,
             );
             self.hit_zones.push((search_rect, TaskbarHit::LauncherBtn));
             cursor_x += search_w + gap;
@@ -1464,6 +1467,22 @@ impl TaskbarState {
                 } else {
                     text_sec
                 };
+                let lbl_style = TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: (ui_size * 0.94).max(10.5),
+                    bold: win.focused && !win.minimized,
+                    color: lbl_col,
+                    align: TextAlign::Left,
+                };
+                // Display only: when the title doesn't fit, drop the shared "VEXEL " brand
+                // prefix so "VEXEL Settings" / "VEXEL Store" stay distinguishable.
+                let label = match short_vexel_title(label) {
+                    Some(short) if text.measure_width(label, lbl_style).ceil() as i32 > lbl_w => {
+                        short
+                    }
+                    _ => label,
+                };
 
                 text.draw_text_ellipsized(
                     canvas,
@@ -1472,14 +1491,7 @@ impl TaskbarState {
                     rect.y,
                     lbl_w,
                     rect.h - 2,
-                    TextStyle {
-                        font_family: Some(&ui_font),
-                        monospace: false,
-                        size: (ui_size * 0.94).max(10.5),
-                        bold: win.focused && !win.minimized,
-                        color: lbl_col,
-                        align: TextAlign::Left,
-                    },
+                    lbl_style,
                 );
 
                 self.task_rects.push((win.id, rect));
@@ -1573,6 +1585,30 @@ fn app_badge(app_id: &str, title: &str) -> String {
 /// Computes an aspect-preserving, optically balanced destination rect inside `container`
 /// for a normalized tray icon pixmap. Heavy full-bleed square/circular icons receive a
 /// subtle optical weight reduction so they visually match lighter symbolic glyphs.
+/// `"VEXEL Settings"` → `Some("Settings")`; `None` if there is no brand prefix to drop.
+fn short_vexel_title(title: &str) -> Option<&str> {
+    let rest = title.strip_prefix("VEXEL ")?.trim_start();
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// Width of the taskbar search pill and of its shortcut keycap (`0` = hint hidden).
+///
+/// The pill grows from 146 to at most 176 logical px so label + "Super+Space" both fit
+/// unclipped; if they still don't (long translation / big font), the keycap is dropped.
+fn search_pill_layout(label_w: i32, hint_w: i32, s: f32) -> (i32, i32) {
+    let px = |v: f32| (v * s).round() as i32;
+    let base_w = px(146.0);
+    let max_w = px(176.0);
+    let kbd_w = hint_w + px(12.0);
+    // left pad + label + gap + keycap + right pad
+    let needed = px(8.0) + label_w + px(8.0) + kbd_w + px(5.0);
+    if needed <= max_w {
+        (base_w.max(needed), kbd_w)
+    } else {
+        (base_w, 0)
+    }
+}
+
 fn fit_tray_icon_rect(
     container: HitRect,
     pix_w: u32,
@@ -1606,6 +1642,27 @@ fn fit_tray_icon_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_vexel_title_drops_brand_prefix_only() {
+        assert_eq!(short_vexel_title("VEXEL Settings"), Some("Settings"));
+        assert_eq!(short_vexel_title("VEXEL Store"), Some("Store"));
+        assert_eq!(short_vexel_title("VEXEL "), None);
+        assert_eq!(short_vexel_title("Firefox"), None);
+        assert_eq!(short_vexel_title("VEXELFoo"), None);
+    }
+
+    #[test]
+    fn search_pill_shows_full_hint_or_none() {
+        // Fits: pill widens as needed, keycap keeps its measured width.
+        let (w, kbd) = search_pill_layout(50, 60, 1.0);
+        assert_eq!(kbd, 72);
+        assert!((8 + 50 + 8 + 72 + 5..=176).contains(&w));
+        // Short label: base width.
+        assert_eq!(search_pill_layout(20, 40, 1.0).0, 146);
+        // Too long: hint dropped instead of an abbreviated/clipped keycap.
+        assert_eq!(search_pill_layout(120, 60, 1.0), (146, 0));
+    }
 
     #[test]
     fn fits_tray_icons_with_aspect_preservation_and_optical_balance() {

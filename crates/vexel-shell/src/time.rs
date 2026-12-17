@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TzStamp {
@@ -17,6 +17,11 @@ struct TzStamp {
 
 static TZ_LOCK: Mutex<Option<TzStamp>> = Mutex::new(None);
 static TIME_DIRTY: AtomicBool = AtomicBool::new(false);
+/// Last time [`take_time_or_tz_changed`] stat'ed `/etc/localtime` (rate limit, see below).
+static LAST_FS_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+/// The main loop wakes on every input event; the on-disk timezone check (readlink + lstat +
+/// env lookup) only needs to run occasionally — `timedate1` signals stay immediate.
+const FS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 fn current_tz_stamp() -> TzStamp {
     let tz_env = std::env::var("TZ").ok();
@@ -39,10 +44,19 @@ pub fn mark_time_changed() {
 /// Returns `true` if `timedate1` signaled a change or `/etc/localtime` / `$TZ` changed on disk.
 pub fn take_time_or_tz_changed() -> bool {
     let signaled = TIME_DIRTY.swap(false, Ordering::AcqRel);
+    if signaled {
+        return true;
+    }
+    {
+        let mut last = LAST_FS_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < FS_CHECK_INTERVAL) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
     let stamp = current_tz_stamp();
     let guard = TZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tz_diff = guard.as_ref() != Some(&stamp);
-    signaled || tz_diff
+    guard.as_ref() != Some(&stamp)
 }
 
 extern "C" {

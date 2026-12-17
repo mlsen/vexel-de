@@ -1468,11 +1468,15 @@ impl ShellApp {
             self.sync_toast_surface(qh);
             self.last_toast_tick = Instant::now();
         } else if self.toast_stack.is_some()
+            && self.notifications.has_timed_toasts()
             && self.last_toast_tick.elapsed() >= Duration::from_millis(500)
         {
+            // Countdown bars only: repaint when a bar actually moved by >= 1 px.
             self.last_toast_tick = Instant::now();
-            if let Some(ts) = &mut self.toast_stack {
-                ts.dirty = true;
+            if self.notifications.progress_bars_changed() {
+                if let Some(ts) = &mut self.toast_stack {
+                    ts.dirty = true;
+                }
             }
         }
     }
@@ -2944,8 +2948,13 @@ fn main() {
                 app.next_timer_ms()
             };
             if app.toast_stack.is_some() {
-                let since = app.last_toast_tick.elapsed().as_millis() as i32;
-                idle_ms = idle_ms.min((500 - since).max(10));
+                if app.notifications.has_timed_toasts() {
+                    let since = app.last_toast_tick.elapsed().as_millis() as i32;
+                    idle_ms = idle_ms.min((500 - since).max(10));
+                }
+                if let Some(left) = app.notifications.until_next_expiry() {
+                    idle_ms = idle_ms.min((left.as_millis().min(i32::MAX as u128) as i32).max(10));
+                }
             }
             if app.pending_thumb.is_some() {
                 idle_ms = idle_ms.min(8);

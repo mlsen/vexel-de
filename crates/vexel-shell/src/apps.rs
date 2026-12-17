@@ -321,6 +321,12 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
         return None;
     }
 
+    // Binary name for search aliases: the app's own binary, never the `vexel-term -e`
+    // wrapper (otherwise every Terminal=true app, e.g. htop, matches "term" like a terminal).
+    let exec_base = raw_exec
+        .split_whitespace()
+        .next()
+        .map(|bin| bin.rsplit('/').next().unwrap_or(bin).to_string());
     let final_exec = if terminal {
         format!("vexel-term -e {raw_exec}")
     } else {
@@ -375,8 +381,7 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
             kw_parts.push(v.replace(';', " "));
         }
     }
-    if let Some(bin) = final_exec.split_whitespace().next() {
-        let base = bin.rsplit('/').next().unwrap_or(bin);
+    if let Some(base) = &exec_base {
         push_unique_term(&mut alt_names, &name, base);
     }
 
@@ -513,11 +518,13 @@ pub fn score_desktop_app(query: &str, app: &DesktopApp) -> Option<i32> {
     if !app.desktop_id.is_empty() {
         consider(fuzzy_score(q, &app.desktop_id), 60);
     }
+    // Description/keyword-only hits rank clearly below any substring/word-prefix hit in a
+    // name (name word prefix >= ~650+bonus, comment word match <= ~850-len-250).
     if !app.comment.is_empty() {
-        consider(substring_score(q, &app.comment), 0);
+        consider(substring_score(q, &app.comment), -250);
     }
     if !app.keywords.is_empty() {
-        consider(substring_score(q, &app.keywords), -20);
+        consider(substring_score(q, &app.keywords), -270);
     }
     best
 }
@@ -565,6 +572,54 @@ mod tests {
         assert!(score_desktop_app("Taschenrechner", &app).is_some());
         assert!(score_desktop_app("math", &app).is_some());
 
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn name_matches_outrank_description_and_keyword_hits() {
+        let app = |name: &str, comment: &str, keywords: &str, alt: &[&str]| DesktopApp {
+            name: name.into(),
+            alt_names: alt.iter().map(|a| a.to_string()).collect(),
+            comment: comment.into(),
+            keywords: keywords.into(),
+            exec: String::new(),
+            icon: String::new(),
+            desktop_id: String::new(),
+            badge: String::new(),
+        };
+        let term = app("VEXEL Terminal", "Shell", "", &["Terminal"]);
+        let foot = app(
+            "Terminal (foot)",
+            "Wayland terminal",
+            "terminal shell",
+            &["foot"],
+        );
+        let htop = app(
+            "Htop",
+            "Show system processes in a terminal",
+            "term system process",
+            &["htop"],
+        );
+        let t = score_desktop_app("term", &term).unwrap();
+        let f = score_desktop_app("term", &foot).unwrap();
+        let h = score_desktop_app("term", &htop).unwrap();
+        assert!(t > h && f > h, "terminal {t} / foot {f} must beat htop {h}");
+    }
+
+    #[test]
+    fn terminal_apps_are_not_aliased_to_the_terminal_wrapper() {
+        let dir = std::env::temp_dir().join("vexel-shell-apps-test-term");
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("htop.desktop");
+        fs::write(
+            &file,
+            "[Desktop Entry]\nType=Application\nName=Htop\nComment=Show System Processes\nExec=htop\nTerminal=true\n",
+        )
+        .unwrap();
+        let app = parse_desktop_file(&file).expect("parsed desktop app");
+        assert_eq!(app.exec, "vexel-term -e htop");
+        assert!(!app.alt_names.iter().any(|a| a.contains("vexel-term")));
+        assert!(score_desktop_app("term", &app).is_none());
         let _ = fs::remove_file(&file);
     }
 

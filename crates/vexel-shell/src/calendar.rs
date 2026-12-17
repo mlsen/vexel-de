@@ -544,7 +544,9 @@ impl CalendarState {
                 let fg = if is_today {
                     accent_txt
                 } else if !in_month {
-                    text_mut
+                    // Clearly dimmer than weekend days (text_sec), which sit close to
+                    // text_muted in most themes.
+                    text_mut.with_alpha(115)
                 } else if dow >= 5 {
                     text_sec
                 } else {

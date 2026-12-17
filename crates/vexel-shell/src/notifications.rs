@@ -46,6 +46,8 @@ pub struct NotificationItem {
     pub timestamp: String,
     pub created_at: Instant,
     pub expires_at: Instant,
+    /// `expire_timeout == 0`: stays until dismissed, so no countdown bar (and no ticking).
+    pub persistent: bool,
     pub toast_dismissed: bool,
 }
 
@@ -221,6 +223,27 @@ pub struct NotificationStore {
     pub hovered_toast_id: Option<u32>,
     pub hit_zones: Vec<(HitRect, ToastHit)>,
     pub render_scale: f32,
+    /// Countdown bars of the last render: `(id, full width px, drawn width px)`.
+    bar_widths: Vec<(u32, i32, i32)>,
+}
+
+/// Fraction of the toast lifetime still remaining (1.0 = just shown, 0.0 = expiring).
+fn remaining_frac(item: &NotificationItem, now: Instant) -> f32 {
+    let total = item
+        .expires_at
+        .saturating_duration_since(item.created_at)
+        .as_secs_f32()
+        .max(0.1);
+    let rem = item
+        .expires_at
+        .saturating_duration_since(now)
+        .as_secs_f32()
+        .clamp(0.0, total);
+    (rem / total).clamp(0.0, 1.0)
+}
+
+fn bar_px(full_w: i32, frac: f32) -> i32 {
+    (full_w as f32 * frac).round() as i32
 }
 
 impl NotificationStore {
@@ -231,6 +254,7 @@ impl NotificationStore {
             hovered_toast_id: None,
             hit_zones: Vec::new(),
             render_scale: 2.0,
+            bar_widths: Vec::new(),
         }
     }
 
@@ -280,6 +304,7 @@ impl NotificationStore {
             timestamp: ts,
             created_at: now,
             expires_at: now + dur,
+            persistent: timeout_ms == 0,
             toast_dismissed: self.dnd && urgency != Urgency::Critical,
         };
 
@@ -319,6 +344,35 @@ impl NotificationStore {
             .filter(|n| !n.toast_dismissed && n.expires_at > now)
             .take(3)
             .collect()
+    }
+
+    /// Whether any visible toast shows a countdown bar (i.e. needs periodic ticks).
+    pub fn has_timed_toasts(&self) -> bool {
+        self.active_toasts().iter().any(|n| !n.persistent)
+    }
+
+    /// Time until the earliest visible toast expires (for the poll timeout).
+    pub fn until_next_expiry(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.active_toasts()
+            .iter()
+            .map(|n| n.expires_at.saturating_duration_since(now))
+            .min()
+    }
+
+    /// `true` if a countdown bar would be drawn at least 1 px shorter/longer than in the last
+    /// render (or a timed toast has not been rendered yet).
+    pub fn progress_bars_changed(&self) -> bool {
+        let now = Instant::now();
+        self.active_toasts()
+            .iter()
+            .filter(|n| !n.persistent)
+            .any(
+                |n| match self.bar_widths.iter().find(|(id, _, _)| *id == n.id) {
+                    Some(&(_, full_w, drawn)) => bar_px(full_w, remaining_frac(n, now)) != drawn,
+                    None => true,
+                },
+            )
     }
 
     pub fn expire_toasts(&mut self) -> bool {
@@ -391,6 +445,7 @@ impl NotificationStore {
         buf_scale: f32,
     ) {
         self.hit_zones.clear();
+        self.bar_widths.clear();
         self.render_scale = buf_scale;
         let s = vexel_ui::ui_layout_scale(buf_scale);
 
@@ -637,29 +692,21 @@ impl NotificationStore {
                 self.hit_zones.push((btn_rect, ToastHit::Action(item.id)));
             }
 
-            // Subtle remaining-time progress line along bottom
-            let total = item
-                .expires_at
-                .saturating_duration_since(item.created_at)
-                .as_secs_f32()
-                .max(0.1);
-            let rem = item
-                .expires_at
-                .saturating_duration_since(now)
-                .as_secs_f32()
-                .clamp(0.0, total);
-            let frac = (rem / total).clamp(0.0, 1.0);
-            let bar_x = content_x as f32;
-            let bar_w = (w - content_x - pad) as f32 * frac;
-            let bar_h = (2.0 * s).max(2.0);
-            canvas.fill_rounded_rect(
-                bar_x,
-                (y + card_h) as f32 - (5.0 * s),
-                bar_w,
-                bar_h,
-                bar_h * 0.5,
-                stripe_col.with_alpha(150),
-            );
+            // Subtle remaining-time progress line along bottom (not for persistent toasts)
+            if !item.persistent {
+                let full_w = w - content_x - pad;
+                let bar_w = bar_px(full_w, remaining_frac(item, now));
+                self.bar_widths.push((item.id, full_w, bar_w));
+                let bar_h = (2.0 * s).max(2.0);
+                canvas.fill_rounded_rect(
+                    content_x as f32,
+                    (y + card_h) as f32 - (5.0 * s),
+                    bar_w as f32,
+                    bar_h,
+                    bar_h * 0.5,
+                    stripe_col.with_alpha(150),
+                );
+            }
 
             let card_hit = if item.action.is_some() {
                 ToastHit::Action(item.id)
