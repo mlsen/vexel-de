@@ -3238,7 +3238,7 @@ fn main() {
 
         if let Some(guard) = event_queue.prepare_read() {
             let total_panes: usize = app.tabs.iter().map(|t| t.panes.len()).sum();
-            let mut fds = Vec::with_capacity(2 + total_panes);
+            let mut fds = Vec::with_capacity(2 + 2 * total_panes);
             fds.push(libc::pollfd {
                 fd: guard.connection_fd().as_raw_fd(),
                 events: libc::POLLIN,
@@ -3251,6 +3251,14 @@ fn main() {
                         events: libc::POLLIN | libc::POLLHUP,
                         revents: 0,
                     });
+                    // Child exit; without it we'd only notice on the next wakeup.
+                    if let Some(pidfd) = pane.pty.pidfd() {
+                        fds.push(libc::pollfd {
+                            fd: pidfd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        });
+                    }
                 }
             }
 

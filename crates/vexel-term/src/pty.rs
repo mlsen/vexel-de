@@ -9,6 +9,9 @@ pub struct Pty {
     master: OwnedFd,
     child_pid: libc::pid_t,
     exited: AtomicBool,
+    /// Readable once the child exits. The PTY alone doesn't tell: a background
+    /// process (`firefox & disown; exit`) keeps the slave open, so no POLLHUP.
+    pidfd: Option<OwnedFd>,
 }
 
 impl Pty {
@@ -128,15 +131,24 @@ impl Pty {
             libc::close(slave_fd);
         }
 
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        let pidfd = (pidfd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(pidfd as RawFd) });
+
         Ok(Self {
             master: unsafe { OwnedFd::from_raw_fd(master_fd) },
             child_pid: pid,
             exited: AtomicBool::new(false),
+            pidfd,
         })
     }
 
     pub fn raw_fd(&self) -> RawFd {
         self.master.as_raw_fd()
+    }
+
+    /// pidfd of the child (pidfd_open, Linux 5.3+), for the poll set.
+    pub fn pidfd(&self) -> Option<RawFd> {
+        self.pidfd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     pub fn read_nonblocking(&self, buf: &mut [u8]) -> io::Result<usize> {
