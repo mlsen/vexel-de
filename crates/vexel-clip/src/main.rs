@@ -367,7 +367,9 @@ impl ClipApp {
         let c_bg = if is_fluent {
             c_bg_raw.with_alpha(232)
         } else {
-            c_bg_raw.with_alpha(250)
+            // Opaque without blur: a translucent panel lets the text of the
+            // window underneath shine through.
+            c_bg_raw
         };
         let c_surf = Color::from_hex_or(&self.theme.colors.surface, Color::rgba(28, 33, 44, 255));
         let c_border = if is_fluent {
