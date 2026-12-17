@@ -499,6 +499,57 @@ impl Canvas {
         }
     }
 
+    /// Blits a straight-alpha RGBA image 1:1 (colour glyphs) inside a clip rect,
+    /// scaled by `opacity` (0–255), onto the premultiplied RGBA buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_rgba_clipped(
+        &mut self,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        dst_x: i32,
+        dst_y: i32,
+        clip_x0: i32,
+        clip_y0: i32,
+        clip_x1: i32,
+        clip_y1: i32,
+        opacity: u8,
+    ) {
+        if w == 0 || h == 0 || opacity == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+            return;
+        }
+        let cw = self.pixmap.width() as i32;
+        let ch = self.pixmap.height() as i32;
+        let x0 = clip_x0.max(0).max(dst_x);
+        let y0 = clip_y0.max(0).max(dst_y);
+        let x1 = clip_x1.min(cw).min(dst_x + w as i32);
+        let y1 = clip_y1.min(ch).min(dst_y + h as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let data = self.pixmap.data_mut();
+        let op = opacity as u32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let si = (((py - dst_y) as usize) * w as usize + (px - dst_x) as usize) * 4;
+                let mut sa = rgba[si + 3] as u32;
+                if op != 255 {
+                    sa = div255(sa * op);
+                }
+                if sa == 0 {
+                    continue;
+                }
+                let di = ((py as usize) * cw as usize + px as usize) * 4;
+                let inv = 255 - sa;
+                for c in 0..3 {
+                    let s = div255(rgba[si + c] as u32 * sa);
+                    data[di + c] = (s + div255(data[di + c] as u32 * inv)).min(255) as u8;
+                }
+                data[di + 3] = (sa + div255(data[di + 3] as u32 * inv)).min(255) as u8;
+            }
+        }
+    }
+
     /// Fast alpha-mask glyph blit directly onto the premultiplied RGBA buffer.
     pub fn blit_alpha_mask(
         &mut self,

@@ -364,7 +364,65 @@ struct CachedLabel {
     width: u32,
     height: u32,
     mask: Vec<u8>,
+    /// Straight-alpha RGBA pixels of colour glyphs (emoji), same size as `mask`.
+    /// Those pixels are zero in `mask`, so the label keeps its tint elsewhere.
+    color: Option<Vec<u8>>,
     last_used: u64,
+}
+
+/// Sentinel base colour for label rasterization: monochrome glyphs come back in
+/// exactly this colour, anything else is a colour glyph (e.g. Noto Color Emoji).
+const MASK_SENTINEL: Color = Color {
+    r: 1,
+    g: 2,
+    b: 3,
+    a: 255,
+};
+
+impl CachedLabel {
+    fn bytes(&self) -> usize {
+        self.mask.len() + self.color.as_ref().map_or(0, Vec::len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit(
+        &self,
+        canvas: &mut Canvas,
+        x: i32,
+        y: i32,
+        cx0: i32,
+        cy0: i32,
+        cx1: i32,
+        cy1: i32,
+        tint: Color,
+    ) {
+        canvas.blit_alpha_mask_clipped(
+            &self.mask,
+            self.width,
+            self.height,
+            x,
+            y,
+            cx0,
+            cy0,
+            cx1,
+            cy1,
+            tint,
+        );
+        if let Some(rgba) = &self.color {
+            canvas.blit_rgba_clipped(
+                rgba,
+                self.width,
+                self.height,
+                x,
+                y,
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+                tint.a,
+            );
+        }
+    }
 }
 
 /// Pre-rasterized single-cell alpha mask for ultra-fast monospace terminal grid rendering.
@@ -732,7 +790,7 @@ impl TextEngine {
         let (_, median, _) = ticks.select_nth_unstable(mid);
         let cutoff = *median;
         self.label_cache.retain(|_, v| v.last_used > cutoff);
-        self.label_cache_bytes = self.label_cache.values().map(|v| v.mask.len()).sum();
+        self.label_cache_bytes = self.label_cache.values().map(CachedLabel::bytes).sum();
         self.eviction_count = self.eviction_count.wrapping_add(1);
         // Only reset SwashCache every 8 label evictions to avoid frame hitches while still bounding RAM.
         if self.eviction_count.is_multiple_of(8) {
@@ -777,16 +835,20 @@ impl TextEngine {
         let mut max_y = i32::MIN;
         let mut samples = std::mem::take(&mut self.samples_scratch);
         samples.clear();
+        // Colour glyph pixels (emoji): (x, y, [r, g, b, a]).
+        let mut color_samples: Vec<(i32, i32, [u8; 4])> = Vec::new();
 
         buffer.draw(
             &mut self.font_system,
             &mut self.swash_cache,
-            Color::WHITE.to_cosmic(),
+            MASK_SENTINEL.to_cosmic(),
             |gx, gy, w, h, color| {
                 let a = color.a();
                 if a == 0 {
                     return;
                 }
+                let is_color = (color.r(), color.g(), color.b())
+                    != (MASK_SENTINEL.r, MASK_SENTINEL.g, MASK_SENTINEL.b);
                 for dy in 0..h as i32 {
                     let py = gy + dy;
                     for dx in 0..w as i32 {
@@ -795,7 +857,11 @@ impl TextEngine {
                         min_y = min_y.min(py);
                         max_x = max_x.max(px);
                         max_y = max_y.max(py);
-                        samples.push((px, py, a));
+                        if is_color {
+                            color_samples.push((px, py, [color.r(), color.g(), color.b(), a]));
+                        } else {
+                            samples.push((px, py, a));
+                        }
                     }
                 }
             },
@@ -804,7 +870,7 @@ impl TextEngine {
         self.cache_tick = self.cache_tick.wrapping_add(1);
         let tick = self.cache_tick;
 
-        if samples.is_empty() {
+        if samples.is_empty() && color_samples.is_empty() {
             self.samples_scratch = samples;
             return CachedLabel {
                 text_w,
@@ -814,6 +880,7 @@ impl TextEngine {
                 width: 0,
                 height: 0,
                 mask: Vec::new(),
+                color: None,
                 last_used: tick,
             };
         }
@@ -827,6 +894,19 @@ impl TextEngine {
                 mask[idx] = a;
             }
         }
+        let color = if color_samples.is_empty() {
+            None
+        } else {
+            let mut rgba = vec![0u8; (width * height) as usize * 4];
+            for &(px, py, c) in &color_samples {
+                let idx = ((py - min_y) as u32 * width + (px - min_x) as u32) as usize;
+                mask[idx] = 0;
+                if c[3] >= rgba[idx * 4 + 3] {
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&c);
+                }
+            }
+            Some(rgba)
+        };
         if samples.capacity() > 65_536 {
             samples = Vec::with_capacity(512);
         }
@@ -840,6 +920,7 @@ impl TextEngine {
             width,
             height,
             mask,
+            color,
             last_used: tick,
         }
     }
@@ -1010,10 +1091,8 @@ impl TextEngine {
                     TextAlign::Right => x + (max_w as f32 - cached.text_w).round() as i32,
                 };
                 let offset_y = y + ((max_h as f32 - cached.line_h) * 0.5).round() as i32;
-                canvas.blit_alpha_mask_clipped(
-                    &cached.mask,
-                    cached.width,
-                    cached.height,
+                cached.blit(
+                    canvas,
                     offset_x + cached.offset_x,
                     offset_y + cached.offset_y,
                     x,
@@ -1032,10 +1111,8 @@ impl TextEngine {
                 TextAlign::Right => x + (max_w as f32 - cached.text_w).round() as i32,
             };
             let offset_y = y + ((max_h as f32 - cached.line_h) * 0.5).round() as i32;
-            canvas.blit_alpha_mask_clipped(
-                &cached.mask,
-                cached.width,
-                cached.height,
+            cached.blit(
+                canvas,
                 offset_x + cached.offset_x,
                 offset_y + cached.offset_y,
                 x,
@@ -1044,12 +1121,12 @@ impl TextEngine {
                 y + max_h,
                 style.color,
             );
-            self.label_cache_bytes += cached.mask.len();
+            self.label_cache_bytes += cached.bytes();
             if let Some(old) = self
                 .label_cache
                 .insert(Self::cache_key(text, &style), cached)
             {
-                self.label_cache_bytes = self.label_cache_bytes.saturating_sub(old.mask.len());
+                self.label_cache_bytes = self.label_cache_bytes.saturating_sub(old.bytes());
             }
             return;
         }
