@@ -7,6 +7,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -278,6 +279,33 @@ enum Abort {
 }
 
 impl Worker {
+    /// FIFOs are recreated (reading one would block until a writer appears);
+    /// sockets and device nodes are skipped, they cannot be copied as data.
+    fn copy_special(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        meta: &fs::Metadata,
+        replace: bool,
+    ) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        self.progress.done_items += 1;
+        if !meta.file_type().is_fifo() {
+            tracing::info!(path = %src.display(), "skipped special file while copying");
+            return Ok(());
+        }
+        if replace {
+            let _ = remove_any(dst);
+        }
+        let c = std::ffi::CString::new(dst.as_os_str().as_bytes())?;
+        let mode = meta.permissions().mode() & 0o7777;
+        if unsafe { libc::mkfifo(c.as_ptr(), mode as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
@@ -295,9 +323,15 @@ impl Worker {
     fn ask(&mut self, src: &Path, dst: &Path) -> ConflictChoice {
         let src_info = EntryInfo::of(src);
         let dst_info = EntryInfo::of(dst);
-        let is_dir = dst_info.as_ref().is_some_and(|i| i.is_dir)
-            && src_info.as_ref().is_some_and(|i| i.is_dir);
-        let policy = if is_dir {
+        let src_dir = src_info.as_ref().is_some_and(|i| i.is_dir);
+        let dst_dir = dst_info.as_ref().is_some_and(|i| i.is_dir);
+        let is_dir = src_dir && dst_dir;
+        // A file against a folder (or the reverse) is always asked: "replace all"
+        // given for files must not silently delete whole folders.
+        let mixed = src_dir != dst_dir;
+        let policy = if mixed {
+            None
+        } else if is_dir {
             self.policy_dir
         } else {
             self.policy_file
@@ -322,7 +356,7 @@ impl Worker {
         if choice == ConflictChoice::Cancel {
             self.cancel.store(true, Ordering::SeqCst);
         }
-        if all {
+        if all && !mixed {
             if is_dir {
                 self.policy_dir = Some(choice);
             } else {
@@ -365,12 +399,22 @@ impl Worker {
             let Some(name) = src.file_name().map(|n| n.to_os_string()) else {
                 continue;
             };
-            if src == &spec.dst_dir || spec.dst_dir.starts_with(src) {
+            if src == &spec.dst_dir || spec.dst_dir.starts_with(src) || inside(&spec.dst_dir, src) {
                 res.errors
                     .push(vexel_i18n::t("files.status.cannot_move_into_self"));
                 continue;
             }
-            if spec.is_move && src.parent() == Some(spec.dst_dir.as_path()) {
+            let same_place = src.parent() == Some(spec.dst_dir.as_path())
+                || same_entry(src, &spec.dst_dir.join(&name));
+            if spec.is_move && same_place {
+                continue;
+            }
+            if spec.is_move && crate::fs_ops::is_mount_point(src) {
+                res.errors.push(format!(
+                    "{}: {}",
+                    name.to_string_lossy(),
+                    vexel_i18n::t("files.trash.err_mount_point")
+                ));
                 continue;
             }
             if let Some(p) = src.parent() {
@@ -384,7 +428,7 @@ impl Worker {
             let mut replace = false;
             if fs::symlink_metadata(&dst).is_ok() {
                 // Copying onto itself (paste / duplicate in the same folder): always keep both.
-                let choice = if !spec.is_move && src.parent() == Some(spec.dst_dir.as_path()) {
+                let choice = if !spec.is_move && same_place {
                     ConflictChoice::KeepBoth
                 } else {
                     self.ask(src, &dst)
@@ -455,6 +499,9 @@ impl Worker {
                 let child_dst = dst.join(entry.file_name());
                 let mut child_replace = false;
                 let mut target = child_dst.clone();
+                if same_entry(&entry.path(), &child_dst) {
+                    continue;
+                }
                 if fs::symlink_metadata(&child_dst).is_ok() {
                     match self.ask(&entry.path(), &child_dst) {
                         ConflictChoice::Cancel => return Err(Abort::Cancelled),
@@ -472,6 +519,9 @@ impl Worker {
             let _ = fs::remove_dir(src);
             return Ok(Ok(()));
         }
+        if same_entry(src, dst) {
+            return Ok(Ok(()));
+        }
         if replace {
             if let Err(e) = remove_any(dst) {
                 return Ok(Err(e));
@@ -485,11 +535,19 @@ impl Worker {
                 Ok(Ok(()))
             }
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                // Other filesystem: copy, then delete the source.
-                if let Err(e) = self.copy_tree(src, dst, false, 0)? {
-                    return Ok(Err(e));
+                // Other filesystem: copy, then delete the source. A failed or cancelled
+                // copy is removed again (dst did not exist or was just replaced).
+                match self.copy_tree(src, dst, false, 0) {
+                    Ok(Ok(())) => Ok(remove_any(src)),
+                    Ok(Err(e)) => {
+                        let _ = remove_any(dst);
+                        Ok(Err(e))
+                    }
+                    Err(abort) => {
+                        let _ = remove_any(dst);
+                        Err(abort)
+                    }
                 }
-                Ok(remove_any(src))
             }
             Err(e) => Ok(Err(e)),
         }
@@ -530,17 +588,18 @@ impl Worker {
                     "cannot copy a directory into itself",
                 )));
             }
-            let dst_exists = fs::symlink_metadata(dst).is_ok();
-            if dst_exists && !fs::metadata(dst).map(|m| m.is_dir()).unwrap_or(false) {
-                // A file is in the way of a directory: replacing removes it.
+            let mut dst_exists = fs::symlink_metadata(dst).is_ok();
+            if dst_exists && !fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir()) {
+                // A file (or a symlink, which is not followed) is in the way of a
+                // directory: replacing removes it.
                 if let Err(e) = remove_any(dst) {
                     return Ok(Err(e));
                 }
+                dst_exists = false;
             }
             if let Err(e) = fs::create_dir_all(dst) {
                 return Ok(Err(e));
             }
-            let _ = fs::set_permissions(dst, meta.permissions());
             self.progress.done_items += 1;
             let rd = match fs::read_dir(src) {
                 Ok(rd) => rd,
@@ -569,7 +628,16 @@ impl Worker {
                     return Ok(Err(e));
                 }
             }
+            // Only now: a read-only source folder (e.g. from /nix/store) would
+            // otherwise make its copy read-only before the children are in.
+            // An existing folder we merged into keeps its permissions.
+            if !dst_exists {
+                let _ = fs::set_permissions(dst, meta.permissions());
+            }
             return Ok(Ok(()));
+        }
+        if !meta.file_type().is_file() {
+            return Ok(self.copy_special(src, dst, &meta, replace));
         }
         self.copy_file(src, dst, &meta, replace)
     }
@@ -583,13 +651,20 @@ impl Worker {
     ) -> Result<io::Result<()>, Abort> {
         // Write next to the target and rename at the end: a cancelled or failed copy never
         // leaves a half file under the real name, and a replace is atomic.
-        let tmp = partial_path(dst);
+        let tmp = partial_path(dst, self.id);
         let res = (|| -> Result<io::Result<()>, Abort> {
             let mut input = match File::open(src) {
                 Ok(f) => f,
                 Err(e) => return Ok(Err(e)),
             };
-            let mut output = match File::create(&tmp) {
+            // Exclusive (a second copy of the same name gets its own temp file) and
+            // private until the real permissions are set at the end.
+            let mut output = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+            {
                 Ok(f) => f,
                 Err(e) => return Ok(Err(e)),
             };
@@ -621,12 +696,22 @@ impl Worker {
         })();
         match res {
             Ok(Ok(())) => {
-                if !replace && fs::symlink_metadata(dst).is_ok() {
-                    let _ = fs::remove_file(&tmp);
-                    return Ok(Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "target appeared while copying",
-                    )));
+                if !replace {
+                    self.progress.done_items += 1;
+                    let res = crate::fs_ops::rename_noreplace(&tmp, dst).map_err(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "target appeared while copying",
+                            )
+                        } else {
+                            e
+                        }
+                    });
+                    if res.is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                    return Ok(res);
                 }
                 if replace
                     && fs::symlink_metadata(dst)
@@ -649,12 +734,36 @@ impl Worker {
     }
 }
 
-fn partial_path(dst: &Path) -> PathBuf {
+/// Temp name next to `dst`, unique per process, job and call.
+fn partial_path(dst: &Path, job: u64) -> PathBuf {
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let name = dst
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    dst.with_file_name(format!(".{name}.vexel-part"))
+    dst.with_file_name(format!(
+        ".{name}.{}-{job}-{n}.vexel-part",
+        std::process::id()
+    ))
+}
+
+/// Same file or folder (device + inode), e.g. reached through a symlinked folder.
+fn same_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// `dir` is `src` or lies below it once symlinks are resolved.
+fn inside(dir: &Path, src: &Path) -> bool {
+    match (fs::canonicalize(dir), fs::canonicalize(src)) {
+        (Ok(d), Ok(s)) => fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()) && d.starts_with(s),
+        _ => false,
+    }
 }
 
 fn remove_any(path: &Path) -> io::Result<()> {
@@ -870,5 +979,77 @@ mod tests {
         assert!(res.cancelled);
         assert_eq!(fs::read_to_string(b.join("2")).unwrap(), "old");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn move_through_symlinked_folder_onto_itself_keeps_the_file() {
+        let root = tmpdir("selfmove");
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/a.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let spec = JobSpec {
+            sources: vec![root.join("link/a.txt")],
+            dst_dir: root.join("real"),
+            is_move: true,
+        };
+        let (r, asked) = run(spec, (ConflictChoice::Replace, true));
+        assert_eq!(asked, 0);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(fs::read_to_string(root.join("real/a.txt")).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replace_all_for_files_still_asks_before_replacing_a_folder() {
+        let root = tmpdir("mixed");
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(dst.join("b/inner")).unwrap();
+        fs::write(src.join("a"), "new a").unwrap();
+        fs::write(src.join("b"), "file b").unwrap();
+        fs::write(dst.join("a"), "old a").unwrap();
+        fs::write(dst.join("b/inner/keep"), "folder content").unwrap();
+        let spec = JobSpec {
+            sources: vec![src.join("a"), src.join("b")],
+            dst_dir: dst.clone(),
+            is_move: false,
+        };
+        // "Replace, for all" on the first question; the folder must still be asked.
+        let (_, asked) = run(spec, (ConflictChoice::Replace, true));
+        assert_eq!(asked, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copies_read_only_folders_and_fifos() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let root = tmpdir("ro");
+        let src = root.join("ro");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/f"), "x").unwrap();
+        let c = std::ffi::CString::new(src.join("pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        fs::set_permissions(src.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
+        let dst = root.join("dst");
+        fs::create_dir_all(&dst).unwrap();
+        let spec = JobSpec {
+            sources: vec![src.clone()],
+            dst_dir: dst.clone(),
+            is_move: false,
+        };
+        let (r, _) = run(spec, (ConflictChoice::Cancel, true));
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(fs::read_to_string(dst.join("ro/sub/f")).unwrap(), "x");
+        assert!(fs::symlink_metadata(dst.join("ro/pipe"))
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        let mode = fs::metadata(dst.join("ro")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555);
+        for d in [&src, &src.join("sub"), &dst.join("ro"), &dst.join("ro/sub")] {
+            let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o755));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
