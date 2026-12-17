@@ -370,6 +370,10 @@ pub struct VexelState {
     pub should_exit: bool,
 
     pub text_engine: TextEngine,
+    /// App icons for titlebars and Alt+Tab (icon-theme lookups cached per name/size).
+    pub icon_loader: vexel_ui::IconLoader,
+    /// app_id → resolved Freedesktop icon name (desktop-entry lookups happen once per app).
+    pub app_icon_names: HashMap<String, Option<String>>,
     pub title_cache: HashMap<WindowKey, TitlebarTextCache>,
     pub chrome_cache: HashMap<WindowKey, WindowChromeBuffers>,
     pub alt_tab_cache: Option<AltTabCache>,
@@ -672,6 +676,8 @@ impl VexelState {
             greeter_pid: None,
             should_exit: false,
             text_engine: TextEngine::new(),
+            icon_loader: vexel_ui::IconLoader::new(),
+            app_icon_names: HashMap::new(),
             title_cache: HashMap::new(),
             chrome_cache: HashMap::new(),
             alt_tab_cache: None,
@@ -1359,6 +1365,27 @@ impl VexelState {
         if let Some(meta) = self.window_meta.get_mut(&key) {
             meta.ssd = ssd;
         }
+    }
+
+    /// The themed app icon for `app_id`, rasterized at `px` physical pixels, or `None` when
+    /// the icon theme has nothing for it (callers fall back to the two-letter badge).
+    pub fn app_icon(&mut self, app_id: &str, px: u32) -> Option<vexel_ui::IconPixmap> {
+        let key = app_id.trim().to_ascii_lowercase();
+        if key.is_empty() || px == 0 {
+            return None;
+        }
+        let name = self
+            .app_icon_names
+            .entry(key)
+            .or_insert_with(|| vexel_ui::app_icon_name(app_id))
+            .clone()?;
+        let appearance = self.theme.meta.appearance;
+        self.icon_loader
+            .set_preferred_theme(Some(self.theme.effective_icon_theme(appearance)));
+        let is_dark = appearance == vexel_protocol::theme::Appearance::Dark;
+        let tint =
+            vexel_ui::Color::from_hex_or(&self.theme.colors.text_primary, vexel_ui::Color::WHITE);
+        self.icon_loader.load(&name, None, is_dark, false, px, tint)
     }
 
     pub fn window_title_and_app_id(window: &Window) -> (String, String) {

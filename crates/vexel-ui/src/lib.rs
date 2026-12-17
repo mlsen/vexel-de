@@ -14,7 +14,9 @@ pub use appearance::AppearanceWatcher;
 pub use canvas::Canvas;
 pub use color::Color;
 pub use fractional::{FractionalScaleHandler, FractionalScaling, SurfaceScale};
-pub use icons::{decode_png_thumbnail, IconLoader, IconPixmap};
+pub use icons::{
+    app_icon_name, builtin_app_icon_name, decode_png_thumbnail, IconLoader, IconPixmap,
+};
 pub use repeat::KeyRepeater;
 pub use settings_modal::{SettingRow, SettingsModalHit, SettingsModalState};
 pub use text::{RasterizedGlyph, TextAlign, TextEngine, TextStyle};

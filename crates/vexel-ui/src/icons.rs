@@ -852,6 +852,87 @@ impl IconCacheLookup for BorrowedIconKey<'_> {
     }
 }
 
+/// Freedesktop icon names of the built-in VEXEL apps, keyed by their Wayland app_id
+/// (same names the shell's start menu and taskbar use).
+pub fn builtin_app_icon_name(app_id: &str) -> Option<&'static str> {
+    let id = app_id.trim().to_ascii_lowercase();
+    let short = id.strip_prefix("vexel-").unwrap_or(&id);
+    Some(match short {
+        "term" => "utilities-terminal",
+        "files" => "system-file-manager",
+        "view" => "image-x-generic",
+        "taskmgr" => "utilities-system-monitor",
+        "settings" => "preferences-system",
+        "shot" => "applets-screenshooter",
+        "clip" => "edit-paste",
+        "edit" => "accessories-text-editor",
+        "store" => "system-software-install",
+        "disk" => "drive-harddisk",
+        _ => return None,
+    })
+}
+
+fn xdg_application_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(home) = env::var("HOME") {
+        let home_path = PathBuf::from(&home);
+        dirs.push(home_path.join(".local/share/applications"));
+        dirs.push(home_path.join(".nix-profile/share/applications"));
+        dirs.push(home_path.join(".local/state/nix/profiles/profile/share/applications"));
+    }
+    if let Ok(xdg) = env::var("XDG_DATA_DIRS") {
+        for part in xdg.split(':').filter(|s| !s.is_empty()) {
+            dirs.push(PathBuf::from(part).join("applications"));
+        }
+    }
+    dirs.push(PathBuf::from("/usr/share/applications"));
+    dirs.push(PathBuf::from("/run/current-system/sw/share/applications"));
+    dirs
+}
+
+/// Reads `Icon=` from the `[Desktop Entry]` group of a `.desktop` file.
+fn desktop_entry_icon(contents: &str) -> Option<String> {
+    let mut in_entry = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if in_entry {
+            if let Some(v) = line.strip_prefix("Icon=") {
+                let v = v.trim();
+                return (!v.is_empty()).then(|| v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the icon name for a window's app_id: built-in VEXEL apps first, then the
+/// matching `<app_id>.desktop` entry's `Icon=`, else the app_id itself (many apps ship an
+/// icon named after their app_id, e.g. `firefox`).
+pub fn app_icon_name(app_id: &str) -> Option<String> {
+    let id = app_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    if let Some(name) = builtin_app_icon_name(id) {
+        return Some(name.to_string());
+    }
+    let lower = id.to_ascii_lowercase();
+    for dir in xdg_application_dirs() {
+        for stem in [id, lower.as_str()] {
+            if let Ok(contents) = fs::read_to_string(dir.join(format!("{stem}.desktop"))) {
+                if let Some(icon) = desktop_entry_icon(&contents) {
+                    return Some(icon);
+                }
+            }
+        }
+    }
+    Some(id.to_string())
+}
+
 /// Caching Freedesktop icon resolver + rasterizer shared across taskbar, tray, start menu & launcher.
 #[derive(Default)]
 pub struct IconLoader {
@@ -1042,6 +1123,23 @@ impl IconLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_builtin_and_desktop_entry_icon_names() {
+        assert_eq!(
+            builtin_app_icon_name("vexel-files"),
+            Some("system-file-manager")
+        );
+        assert_eq!(
+            builtin_app_icon_name("VEXEL-Term"),
+            Some("utilities-terminal")
+        );
+        assert_eq!(builtin_app_icon_name("firefox"), None);
+        let entry = "[Desktop Entry]\nName=X\nIcon=foo-bar\n[Desktop Action new]\nIcon=other\n";
+        assert_eq!(desktop_entry_icon(entry), Some("foo-bar".into()));
+        let action_only = "[Desktop Action new]\nIcon=other\n[Desktop Entry]\nName=X\n";
+        assert_eq!(desktop_entry_icon(action_only), None);
+    }
 
     #[test]
     fn renders_raster_images_embedded_in_svg() {

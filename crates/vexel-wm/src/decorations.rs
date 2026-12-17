@@ -513,6 +513,16 @@ pub fn push_wallpaper(
     }
 }
 
+/// Scales an icon of `w`×`h` to fit a `box_px` square, keeping its aspect ratio.
+fn fit_icon(w: u32, h: u32, box_px: u32) -> (i32, i32) {
+    let longest = w.max(h).max(1) as f32;
+    let k = box_px as f32 / longest;
+    (
+        ((w as f32 * k).round() as i32).max(1),
+        ((h as f32 * k).round() as i32).max(1),
+    )
+}
+
 fn app_badge_label(app_id: &str, title: &str) -> String {
     let id = app_id.to_ascii_lowercase();
     if id.contains("term")
@@ -911,34 +921,52 @@ pub fn push_window_chrome(
                 let badge_h = (tb_h as f32 * 0.62).clamp(16.0, 22.0) * s;
                 let badge_w = badge_h * 1.18;
                 let badge_y = pad_y + (inner_h - badge_h) * 0.5;
-                let badge_bg = if is_focused {
-                    accent.with_alpha(if is_light { 34 } else { 46 })
+                // Themed app icon (same icon the taskbar shows); the monospace badge pill
+                // is only the fallback for apps the icon theme knows nothing about.
+                let icon_px = badge_h.round() as u32;
+                let slot_w = if let Some(icon) = state.app_icon(&app_id, icon_px) {
+                    let (dw, dh) = fit_icon(icon.width, icon.height, icon_px);
+                    let ix = (badge_x + (badge_h - dw as f32) * 0.5).round() as i32;
+                    let iy = (badge_y + (badge_h - dh as f32) * 0.5).round() as i32;
+                    let mut rgba = icon.rgba;
+                    if !is_focused {
+                        // Unfocused windows: fade the icon like the title text.
+                        for px in rgba.as_chunks_mut::<4>().0 {
+                            px[3] = (px[3] as u16 * 170 / 255) as u8;
+                        }
+                    }
+                    canvas.draw_rgba_scaled_smooth(&rgba, icon.width, icon.height, ix, iy, dw, dh);
+                    badge_h
                 } else {
-                    accent.with_alpha(20)
+                    let badge_bg = if is_focused {
+                        accent.with_alpha(if is_light { 34 } else { 46 })
+                    } else {
+                        accent.with_alpha(20)
+                    };
+                    canvas.fill_rounded_rect(badge_x, badge_y, badge_w, badge_h, 4.0 * s, badge_bg);
+                    let badge_lbl = app_badge_label(&app_id, &display_title);
+                    let mono_family = state.theme.typography.mono_font.clone();
+                    state.text_engine.draw_text(
+                        &mut canvas,
+                        &badge_lbl,
+                        badge_x as i32,
+                        badge_y as i32,
+                        badge_w as i32,
+                        badge_h as i32,
+                        TextStyle {
+                            font_family: Some(&mono_family),
+                            monospace: true,
+                            size: (badge_h * 0.52).clamp(13.0, 24.0),
+                            bold: true,
+                            color: if is_focused { accent } else { fg_sec },
+                            align: TextAlign::Center,
+                        },
+                    );
+                    badge_w
                 };
-                canvas.fill_rounded_rect(badge_x, badge_y, badge_w, badge_h, 4.0 * s, badge_bg);
-
-                let badge_lbl = app_badge_label(&app_id, &display_title);
-                let mono_family = state.theme.typography.mono_font.clone();
-                state.text_engine.draw_text(
-                    &mut canvas,
-                    &badge_lbl,
-                    badge_x as i32,
-                    badge_y as i32,
-                    badge_w as i32,
-                    badge_h as i32,
-                    TextStyle {
-                        font_family: Some(&mono_family),
-                        monospace: true,
-                        size: (badge_h * 0.52).clamp(13.0, 24.0),
-                        bold: true,
-                        color: if is_focused { accent } else { fg_sec },
-                        align: TextAlign::Center,
-                    },
-                );
 
                 // Window title text
-                let title_x = (badge_x + badge_w + 8.0 * s).round() as i32;
+                let title_x = (badge_x + slot_w + 8.0 * s).round() as i32;
                 let min_rel_x = (pad_x + (layout.min_btn.loc.x - layout.titlebar.loc.x) as f32 * s)
                     .round() as i32;
                 let title_w = (min_rel_x - 8 * tb_scale - title_x).max(0);
@@ -1627,39 +1655,63 @@ pub fn push_alt_tab_overlay(
                 let dy = (prev_y + (prev_h - dh as f32) * 0.5).round() as i32;
                 canvas.draw_rgba_rounded(rgba, *tw, *th, dx, dy, dw, dh, 5.0 * s);
 
-                // Compact corner app badge pill over live preview
-                let pill_w = 24.0 * s;
-                let pill_h = 16.0 * s;
-                let pill_x = prev_x + prev_w - pill_w - 4.0 * s;
-                let pill_y = prev_y + prev_h - pill_h - 4.0 * s;
-                canvas.fill_rounded_rect(
-                    pill_x,
-                    pill_y,
-                    pill_w,
-                    pill_h,
-                    4.0 * s,
-                    if is_sel {
-                        c_accent
-                    } else {
-                        c_bg.with_alpha(220)
-                    },
-                );
-                state.text_engine.draw_text(
-                    &mut canvas,
-                    &badge,
-                    pill_x as i32,
-                    pill_y as i32,
-                    pill_w as i32,
-                    pill_h as i32,
-                    TextStyle {
-                        font_family: Some(&mono_font),
-                        monospace: true,
-                        size: 9.0 * s,
-                        bold: true,
-                        color: if is_sel { badge_fg } else { c_text },
-                        align: TextAlign::Center,
-                    },
-                );
+                // Compact corner app icon (or badge pill) over the live preview
+                let corner = 20.0 * s;
+                if let Some(icon) = state.app_icon(&entry.app_id, corner.round() as u32) {
+                    let (dw, dh) = fit_icon(icon.width, icon.height, corner.round() as u32);
+                    let ix = (prev_x + prev_w - corner - 5.0 * s + (corner - dw as f32) * 0.5)
+                        .round() as i32;
+                    let iy = (prev_y + prev_h - corner - 5.0 * s + (corner - dh as f32) * 0.5)
+                        .round() as i32;
+                    canvas.draw_rgba_scaled_smooth(
+                        &icon.rgba,
+                        icon.width,
+                        icon.height,
+                        ix,
+                        iy,
+                        dw,
+                        dh,
+                    );
+                } else {
+                    let pill_w = 24.0 * s;
+                    let pill_h = 16.0 * s;
+                    let pill_x = prev_x + prev_w - pill_w - 4.0 * s;
+                    let pill_y = prev_y + prev_h - pill_h - 4.0 * s;
+                    canvas.fill_rounded_rect(
+                        pill_x,
+                        pill_y,
+                        pill_w,
+                        pill_h,
+                        4.0 * s,
+                        if is_sel {
+                            c_accent
+                        } else {
+                            c_bg.with_alpha(220)
+                        },
+                    );
+                    state.text_engine.draw_text(
+                        &mut canvas,
+                        &badge,
+                        pill_x as i32,
+                        pill_y as i32,
+                        pill_w as i32,
+                        pill_h as i32,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: 9.0 * s,
+                            bold: true,
+                            color: if is_sel { badge_fg } else { c_text },
+                            align: TextAlign::Center,
+                        },
+                    );
+                }
+            } else if let Some(icon) = state.app_icon(&entry.app_id, (40.0 * s).round() as u32) {
+                // Minimized / no thumbnail: large centered app icon
+                let (dw, dh) = fit_icon(icon.width, icon.height, (40.0 * s).round() as u32);
+                let ix = (prev_x + (prev_w - dw as f32) * 0.5).round() as i32;
+                let iy = (prev_y + (prev_h - dh as f32) * 0.5).round() as i32;
+                canvas.draw_rgba_scaled_smooth(&icon.rgba, icon.width, icon.height, ix, iy, dw, dh);
             } else {
                 // Large centered app badge fallback
                 let b_sz = 36.0 * s;
