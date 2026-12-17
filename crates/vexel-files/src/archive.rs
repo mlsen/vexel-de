@@ -629,7 +629,7 @@ impl ZipWriter<'_> {
                 .collect();
             children.sort();
             for c in children {
-                let child_name = format!("{name}/{}", c.to_string_lossy());
+                let child_name = format!("{name}/{}", zip_name(&c));
                 self.add_tree(&path.join(&c), &child_name)?;
             }
         } else if meta.is_file() {
@@ -741,6 +741,20 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
+/// Entry name for a file name. Zip names are UTF-8 here; bytes that are not valid
+/// UTF-8 become `%XX` (a lossy U+FFFD made different files collide).
+fn zip_name(name: &std::ffi::OsStr) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for chunk in name.as_bytes().utf8_chunks() {
+        out.push_str(chunk.valid());
+        for b in chunk.invalid() {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn write_zip(sources: &[PathBuf], out: &Path, ctx: &mut TaskCtx) -> Result<(), String> {
     let file = File::create(out).map_err(|e| e.to_string())?;
     let mut zw = ZipWriter {
@@ -752,7 +766,7 @@ fn write_zip(sources: &[PathBuf], out: &Path, ctx: &mut TaskCtx) -> Result<(), S
     for s in sources {
         let name = s
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(zip_name)
             .ok_or_else(|| vexel_i18n::t("files.err.invalid_source"))?;
         zw.add_tree(s, &name)?;
     }
@@ -1003,6 +1017,15 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_names_keep_invalid_bytes_apart() {
+        use std::os::unix::ffi::OsStrExt;
+        let a = zip_name(std::ffi::OsStr::from_bytes(b"x\xff"));
+        let b = zip_name(std::ffi::OsStr::from_bytes(b"x\xfe"));
+        assert_eq!((a.as_str(), b.as_str()), ("x%FF", "x%FE"));
+        assert_eq!(zip_name(std::ffi::OsStr::new("ü.txt")), "ü.txt");
+    }
     use std::sync::mpsc;
 
     fn ctx() -> TaskCtx {
