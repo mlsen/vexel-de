@@ -1,4 +1,5 @@
 mod auth;
+mod tz;
 mod waker;
 
 use std::io::{BufRead, BufReader, Write};
@@ -891,14 +892,11 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Local time strings; the timezone is kept current by [`tz::TzWatch`].
 fn current_clock_strings(now: i64) -> (String, String) {
-    extern "C" {
-        fn tzset();
-    }
     let now = now as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
-        tzset();
         libc::localtime_r(&now, &mut tm);
     }
 
@@ -1381,6 +1379,8 @@ fn main() {
     } else {
         None
     };
+    // Before the first clock string: may drop a stale session $TZ (see tz.rs).
+    let mut tz_watch = tz::TzWatch::new();
     let (clock_hm, clock_date) = current_clock_strings(unix_now());
 
     // Send the lock request now, before anything that could take time (fprintd may need
@@ -1593,8 +1593,11 @@ fn main() {
 
         // The clock shows minutes: refresh at each minute boundary (timerfd, also fires
         // after resume and when the wall clock is set). Timezone changes show up then too.
+        // The clock is always shown while locked; `check` is rate-limited to one look at
+        // /etc/localtime per 5 s on wakeups we get anyway.
+        let zone_changed = tz_watch.check();
         let now_unix = unix_now();
-        if clock_timer.take_fired() || now_unix >= app.clock_next_minute {
+        if clock_timer.take_fired() || zone_changed || now_unix >= app.clock_next_minute {
             app.clock_next_minute = waker::next_minute(now_unix);
             clock_timer.arm_at(app.clock_next_minute);
             let (hm, date) = current_clock_strings(now_unix);
