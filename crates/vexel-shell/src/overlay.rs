@@ -1316,7 +1316,10 @@ impl OverlayState {
                         tile_s,
                         tile_s,
                         TextStyle {
-                            font_family: None,
+                            // Ask for the colour font explicitly: DejaVu Sans and Inter
+                            // carry monochrome glyphs for some emoji (😍, ❤) and win the
+                            // normal fallback.
+                            font_family: Some("Noto Color Emoji"),
                             monospace: false,
                             size: 16.5 * s,
                             bold: false,
