@@ -29,6 +29,7 @@ pub enum SysEvent {
     Media,
     Audio,
     Power,
+    Time,
 }
 
 /// Which status sources are currently covered by live change notifications.
@@ -39,6 +40,7 @@ pub struct EventCoverage {
     pub media: AtomicBool,
     pub audio: AtomicBool,
     pub power: AtomicBool,
+    pub time: AtomicBool,
 }
 
 impl EventCoverage {
@@ -66,6 +68,8 @@ const PPD_RULE: &str = "type='signal',interface='org.freedesktop.DBus.Properties
     member='PropertiesChanged',path='/net/hadess/PowerProfiles'";
 const PPD_UPOWER_RULE: &str = "type='signal',interface='org.freedesktop.DBus.Properties',\
     member='PropertiesChanged',path='/org/freedesktop/UPower/PowerProfiles'";
+const TIMEDATE_RULE: &str = "type='signal',interface='org.freedesktop.DBus.Properties',\
+    member='PropertiesChanged',path='/org/freedesktop/timedate1'";
 const MPRIS_PROPS_RULE: &str = "type='signal',interface='org.freedesktop.DBus.Properties',\
     member='PropertiesChanged',path='/org/mpris/MediaPlayer2'";
 const MPRIS_OWNER_RULE: &str = "type='signal',sender='org.freedesktop.DBus',\
@@ -94,6 +98,7 @@ where
                     (BLUEZ_RULE, &cov.bluetooth),
                     (PPD_RULE, &cov.power),
                     (PPD_UPOWER_RULE, &cov.power),
+                    (TIMEDATE_RULE, &cov.time),
                 ];
                 watch_bus(conn, &flags, classify_system_signal, &*emit);
                 for (_, flag) in flags {
@@ -211,6 +216,9 @@ pub fn classify_system_props(
             if hit(&["ActiveProfile"]) =>
         {
             Some(SysEvent::Power)
+        }
+        "org.freedesktop.timedate1" if hit(&["Timezone", "LocalRTC", "NTP", "TimeUSec"]) => {
+            Some(SysEvent::Time)
         }
         _ => None,
     }
@@ -372,6 +380,14 @@ mod tests {
         assert_eq!(
             classify_system_props("org.bluez.Adapter1", &HashMap::new(), &["Powered".into()]),
             Some(SysEvent::Bluetooth)
+        );
+        assert_eq!(
+            classify_system_props(
+                "org.freedesktop.timedate1",
+                &HashMap::new(),
+                &["Timezone".into()]
+            ),
+            Some(SysEvent::Time)
         );
     }
 }

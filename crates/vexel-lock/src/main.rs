@@ -801,10 +801,16 @@ fn query_wm_theme() -> Option<Theme> {
 }
 
 fn current_clock_strings() -> (String, String) {
+    extern "C" {
+        fn tzset();
+    }
     let mut now: libc::time_t = 0;
-    unsafe { libc::time(&mut now) };
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&now, &mut tm) };
+    unsafe {
+        tzset();
+        libc::time(&mut now);
+        libc::localtime_r(&now, &mut tm);
+    }
 
     let hm = vexel_i18n::format_time(tm.tm_hour.max(0) as u32, tm.tm_min.max(0) as u32);
     // tm_wday: 0=Sun..6=Sat -> weekday_mon0: 0=Mon..6=Sun

@@ -439,8 +439,10 @@ fn make_badge(name: &str) -> String {
     }
 }
 
-/// Simple fuzzy score (higher = better match, None = no match).
-pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
+/// Contiguous / word-boundary score (no scattered subsequence matching).
+/// Used for long descriptions & keywords so short queries like `"set"` do not
+/// falsely match unrelated descriptions containing `s ... e ... t`.
+pub fn substring_score(query: &str, haystack: &str) -> Option<i32> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Some(0);
@@ -452,7 +454,6 @@ pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
     if h.starts_with(&q) {
         return Some(750 - h.len() as i32);
     }
-    // Exact or prefix match on any word boundary (e.g. "Settings" inside "VEXEL Settings")
     let mut best_word: Option<i32> = None;
     for word in h.split(|c: char| !c.is_alphanumeric()) {
         if word.is_empty() {
@@ -467,9 +468,16 @@ pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
     if let Some(ws) = best_word {
         return Some(ws);
     }
-    if let Some(pos) = h.find(&q) {
-        return Some(500 - pos as i32 * 2);
+    h.find(&q).map(|pos| 500 - pos as i32 * 2)
+}
+
+/// Simple fuzzy score (higher = better match, None = no match).
+pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
+    if let Some(s) = substring_score(query, haystack) {
+        return Some(s);
     }
+    let q = query.trim().to_lowercase();
+    let h = haystack.to_lowercase();
     // Ordered subsequence fuzzy match
     let mut hi = h.chars();
     let mut matched = 0;
@@ -506,10 +514,10 @@ pub fn score_desktop_app(query: &str, app: &DesktopApp) -> Option<i32> {
         consider(fuzzy_score(q, &app.desktop_id), 60);
     }
     if !app.comment.is_empty() {
-        consider(fuzzy_score(q, &app.comment), 0);
+        consider(substring_score(q, &app.comment), 0);
     }
     if !app.keywords.is_empty() {
-        consider(fuzzy_score(q, &app.keywords), -20);
+        consider(substring_score(q, &app.keywords), -20);
     }
     best
 }
@@ -558,5 +566,24 @@ mod tests {
         assert!(score_desktop_app("math", &app).is_some());
 
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn comment_subsequence_does_not_create_false_positives() {
+        let app = DesktopApp {
+            name: "VEXEL Task Manager".into(),
+            alt_names: vec![],
+            comment: "Processes, live CPU/RAM graphs & VEXEL PSS telemetry".into(),
+            keywords: "system;monitor;".into(),
+            exec: "vexel-taskmgr".into(),
+            icon: "utilities-system-monitor".into(),
+            desktop_id: "vexel-taskmgr".into(),
+            badge: "TM".into(),
+        };
+        assert!(
+            score_desktop_app("set", &app).is_none(),
+            "'set' must not falsely match unrelated description via scattered subsequence"
+        );
+        assert!(score_desktop_app("telemetry", &app).is_some());
     }
 }

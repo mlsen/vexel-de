@@ -16,16 +16,12 @@ pub enum CalendarHit {
 }
 
 pub fn local_today_ymd() -> (i32, u32, u32) {
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        (
-            tm.tm_year + 1900,
-            (tm.tm_mon + 1).clamp(1, 12) as u32,
-            tm.tm_mday.clamp(1, 31) as u32,
-        )
-    }
+    let tm = crate::time::local_now_tm();
+    (
+        tm.tm_year + 1900,
+        (tm.tm_mon + 1).clamp(1, 12) as u32,
+        tm.tm_mday.clamp(1, 31) as u32,
+    )
 }
 
 pub fn is_leap_year(year: i32) -> bool {

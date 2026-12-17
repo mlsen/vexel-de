@@ -3440,55 +3440,57 @@ impl QuickSettingsState {
                 align: TextAlign::Left,
             },
         );
-        let mic_muted = self
-            .audio_snapshot
-            .default_source()
-            .map(|d| d.muted)
-            .unwrap_or(false);
-        let mic_rect = HitRect {
-            x: pad + inner_w - mic_btn_w,
-            y: y - (2.0 * s).round() as i32,
-            w: mic_btn_w,
-            h: lbl_h + (4.0 * s).round() as i32,
-        };
-        let mic_hov = self.hovered == Some(QuickSettingsHit::AudioToggleMicMute);
-        if mic_hov {
-            canvas.fill_rounded_rect(
-                mic_rect.x as f32,
-                mic_rect.y as f32,
-                mic_rect.w as f32,
-                mic_rect.h as f32,
-                tile_r,
-                hover_bg,
-            );
-        }
-        let mic_lbl = if mic_muted {
-            vexel_i18n::t("shell.quick_settings.audio_mic_muted")
-        } else {
-            vexel_i18n::t("shell.quick_settings.audio_mic_on")
-        };
-        text.draw_text(
-            canvas,
-            &mic_lbl,
-            mic_rect.x,
-            mic_rect.y,
-            mic_rect.w,
-            mic_rect.h,
-            TextStyle {
-                font_family: Some(ui_font),
-                monospace: false,
-                size: small_sz,
-                bold: true,
-                color: if mic_muted {
-                    Color::from_hex_or(&theme.colors.err, Color::WHITE)
-                } else {
-                    accent
+        if !self.audio_snapshot.sources.is_empty() {
+            let mic_muted = self
+                .audio_snapshot
+                .default_source()
+                .map(|d| d.muted)
+                .unwrap_or(false);
+            let mic_rect = HitRect {
+                x: pad + inner_w - mic_btn_w,
+                y: y - (2.0 * s).round() as i32,
+                w: mic_btn_w,
+                h: lbl_h + (4.0 * s).round() as i32,
+            };
+            let mic_hov = self.hovered == Some(QuickSettingsHit::AudioToggleMicMute);
+            if mic_hov {
+                canvas.fill_rounded_rect(
+                    mic_rect.x as f32,
+                    mic_rect.y as f32,
+                    mic_rect.w as f32,
+                    mic_rect.h as f32,
+                    tile_r,
+                    hover_bg,
+                );
+            }
+            let mic_lbl = if mic_muted {
+                vexel_i18n::t("shell.quick_settings.audio_mic_muted")
+            } else {
+                vexel_i18n::t("shell.quick_settings.audio_mic_on")
+            };
+            text.draw_text(
+                canvas,
+                &mic_lbl,
+                mic_rect.x,
+                mic_rect.y,
+                mic_rect.w,
+                mic_rect.h,
+                TextStyle {
+                    font_family: Some(ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: true,
+                    color: if mic_muted {
+                        Color::from_hex_or(&theme.colors.err, Color::WHITE)
+                    } else {
+                        accent
+                    },
+                    align: TextAlign::Right,
                 },
-                align: TextAlign::Right,
-            },
-        );
-        self.hit_zones
-            .push((mic_rect, QuickSettingsHit::AudioToggleMicMute));
+            );
+            self.hit_zones
+                .push((mic_rect, QuickSettingsHit::AudioToggleMicMute));
+        }
         y += lbl_h + (6.0 * s).round() as i32;
 
         if self.audio_snapshot.sources.is_empty() {

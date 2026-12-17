@@ -547,7 +547,7 @@ impl ShellApp {
         let entries = vec![
             PopupMenuEntry::Item {
                 label: vexel_i18n::t("shell.menu.open_terminal"),
-                shortcut: Some("Sup+Ret".into()),
+                shortcut: Some("Super+Return".into()),
                 enabled: true,
                 checked: false,
                 danger: false,
@@ -555,7 +555,7 @@ impl ShellApp {
             },
             PopupMenuEntry::Item {
                 label: vexel_i18n::t("shell.menu.open_files"),
-                shortcut: Some("Sup+E".into()),
+                shortcut: Some("Super+E".into()),
                 enabled: true,
                 checked: false,
                 danger: false,
@@ -580,7 +580,7 @@ impl ShellApp {
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item {
                 label: vexel_i18n::t("shell.menu.settings_themes"),
-                shortcut: Some("Sup+I".into()),
+                shortcut: Some("Super+I".into()),
                 enabled: true,
                 checked: false,
                 danger: false,
@@ -597,7 +597,7 @@ impl ShellApp {
             },
             PopupMenuEntry::Item {
                 label: vexel_i18n::t("shell.menu.reload_config"),
-                shortcut: Some("Sup+Sh+R".into()),
+                shortcut: Some("Super+Shift+R".into()),
                 enabled: true,
                 checked: false,
                 danger: false,
@@ -606,7 +606,7 @@ impl ShellApp {
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item {
                 label: vexel_i18n::t("shell.menu.lock_screen"),
-                shortcut: Some("Sup+L".into()),
+                shortcut: Some("Super+L".into()),
                 enabled: true,
                 checked: false,
                 danger: false,
@@ -1588,8 +1588,9 @@ impl ShellApp {
             self.last_theme_poll = Instant::now();
             self.sync_theme_from_wm();
         }
-        // Wall clock (not Instant): stays correct across suspend/resume and time jumps.
-        if wall_clock_secs() / 60 != self.clock_minute {
+        // Wall clock (not Instant): stays correct across suspend/resume, time jumps, and
+        // live timezone changes (`timedate1` D-Bus signal or `/etc/localtime` update).
+        if wall_clock_secs() / 60 != self.clock_minute || crate::time::take_time_or_tz_changed() {
             self.update_clock();
         }
         self.update_telemetry();

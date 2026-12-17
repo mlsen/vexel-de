@@ -70,23 +70,18 @@ impl OverlayState {
             ),
             (
                 vexel_i18n::t("shell.overlay.quick_launcher"),
-                "Sup+Sp".into(),
+                "Super+Space".into(),
                 OverlayAction::OpenLauncher,
             ),
             (
                 vexel_i18n::t("shell.overlay.show_desktop"),
-                "WM".into(),
+                String::new(),
                 OverlayAction::ShowDesktop,
             ),
             (
                 vexel_i18n::t("shell.overlay.reload_config"),
-                "KDL".into(),
+                "Super+Shift+R".into(),
                 OverlayAction::Reload,
-            ),
-            (
-                vexel_i18n::t("shell.overlay.lock_screen"),
-                "Super+L".into(),
-                OverlayAction::Spawn("vexel-lock".into()),
             ),
         ];
 

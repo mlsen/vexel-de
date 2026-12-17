@@ -922,8 +922,12 @@ impl TaskbarState {
         }
 
         // 2a. Virtual Desktop Switcher Pills (1..=desktop_count)
+        // Auto-show whenever the user switches away from desktop 1 or places windows on
+        // multiple desktops so windows moved to another desktop are never "stranded".
         let desk_count = self.desktop_state.count.clamp(1, 9);
-        if self.config.show_desktops && desk_count > 1 {
+        let auto_show_desktops =
+            self.desktop_state.active > 1 || self.desktop_state.occupied.len() > 1;
+        if (self.config.show_desktops || auto_show_desktops) && desk_count > 1 {
             let pill_w = (22.0 * s).round() as i32;
             let pill_gap = (3.0 * s).round() as i32;
             let total_desk_w = (desk_count as i32) * pill_w + ((desk_count as i32) - 1) * pill_gap;

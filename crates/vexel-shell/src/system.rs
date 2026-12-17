@@ -232,6 +232,10 @@ impl SystemWorker {
                             SysEvent::Media => ev_media = true,
                             SysEvent::Audio => ev_audio = true,
                             SysEvent::Power => ev_power = true,
+                            SysEvent::Time => {
+                                crate::time::mark_time_changed();
+                                crate::wake::notify();
+                            }
                         },
                         SysCmd::SetVolume(v) => pending_vol = Some(v),
                         SysCmd::ToggleMute => toggle_mute = !toggle_mute,
