@@ -1,0 +1,1908 @@
+<!DOCTYPE html>
+<html lang="de" data-theme="frappe">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VEXEL Launcher — Redesign-Vorschläge</title>
+  <style>
+    /* =====================================================================
+       VEXEL DE — CATPPUCCIN THEME TOKENS (1:1 aus themes/*.toml)
+       ===================================================================== */
+    :root,
+    [data-theme="frappe"] {
+      --bg: #303446;
+      --surface: #383c4e;
+      --surface-elevated: #414559;
+      --titlebar: #292c3c;
+      --crust: #232634;
+      --border: #51576d;
+      --border-soft: rgba(198, 208, 245, 0.10);
+      --border-hairline: rgba(198, 208, 245, 0.07);
+      --accent: #ca9ee6;
+      --accent-soft: rgba(202, 158, 230, 0.14);
+      --accent-soft-strong: rgba(202, 158, 230, 0.22);
+      --accent-border: rgba(202, 158, 230, 0.35);
+      --accent-text: #232634;
+      --text-primary: #c6d0f5;
+      --text-secondary: #b5bde3;
+      --text-muted: #8c94b5;
+      --ok: #a6d189;
+      --ok-soft: rgba(166, 209, 137, 0.14);
+      --warn: #e5c890;
+      --warn-soft: rgba(229, 200, 144, 0.14);
+      --err: #f28f91;
+      --err-soft: rgba(242, 143, 145, 0.14);
+      --info: #85c1dc;
+      --info-soft: rgba(133, 193, 220, 0.14);
+      --highlight-top: rgba(255, 255, 255, 0.065);
+      --shadow-launcher: 0 28px 70px rgba(14, 16, 26, 0.58), 0 6px 20px rgba(14, 16, 26, 0.36);
+      --shadow-pill: 0 18px 44px rgba(14, 16, 26, 0.50), 0 4px 12px rgba(14, 16, 26, 0.30);
+      --wallpaper: radial-gradient(circle at 22% 24%, #454363 0%, #373752 38%, #2c2d42 75%, #242538 100%);
+      --panel-bg: rgba(41, 44, 60, 0.94);
+      --panel-bg-solid: #292c3c;
+      --panel-sub: rgba(35, 38, 52, 0.72);
+      --kbd-bg: rgba(255, 255, 255, 0.06);
+      --kbd-border: rgba(255, 255, 255, 0.12);
+    }
+
+    [data-theme="mocha"] {
+      --bg: #1e1e2e;
+      --surface: #313244;
+      --surface-elevated: #3b3d52;
+      --titlebar: #181825;
+      --crust: #11111b;
+      --border: #45475a;
+      --border-soft: rgba(205, 214, 244, 0.10);
+      --border-hairline: rgba(205, 214, 244, 0.06);
+      --accent: #cba6f7;
+      --accent-soft: rgba(203, 166, 247, 0.14);
+      --accent-soft-strong: rgba(203, 166, 247, 0.22);
+      --accent-border: rgba(203, 166, 247, 0.36);
+      --accent-text: #11111b;
+      --text-primary: #cdd6f4;
+      --text-secondary: #adb5d1;
+      --text-muted: #7f849c;
+      --ok: #a6e3a1;
+      --ok-soft: rgba(166, 227, 161, 0.14);
+      --warn: #f9e2af;
+      --warn-soft: rgba(249, 226, 175, 0.14);
+      --err: #f38ba8;
+      --err-soft: rgba(243, 139, 168, 0.14);
+      --info: #74c7ec;
+      --info-soft: rgba(116, 199, 236, 0.14);
+      --highlight-top: rgba(255, 255, 255, 0.055);
+      --shadow-launcher: 0 30px 80px rgba(5, 5, 12, 0.72), 0 8px 24px rgba(5, 5, 12, 0.45);
+      --shadow-pill: 0 20px 50px rgba(5, 5, 12, 0.62), 0 4px 14px rgba(5, 5, 12, 0.38);
+      --wallpaper: radial-gradient(circle at 20% 20%, #32284a 0%, #201f34 45%, #151523 100%);
+      --panel-bg: rgba(24, 24, 37, 0.94);
+      --panel-bg-solid: #181825;
+      --panel-sub: rgba(17, 17, 27, 0.72);
+      --kbd-bg: rgba(255, 255, 255, 0.06);
+      --kbd-border: rgba(255, 255, 255, 0.11);
+    }
+
+    [data-theme="macchiato"] {
+      --bg: #24273a;
+      --surface: #363a4f;
+      --surface-elevated: #40455e;
+      --titlebar: #1e2030;
+      --crust: #181926;
+      --border: #494d64;
+      --border-soft: rgba(202, 211, 245, 0.10);
+      --border-hairline: rgba(202, 211, 245, 0.065);
+      --accent: #c6a0f6;
+      --accent-soft: rgba(198, 160, 246, 0.14);
+      --accent-soft-strong: rgba(198, 160, 246, 0.22);
+      --accent-border: rgba(198, 160, 246, 0.36);
+      --accent-text: #181926;
+      --text-primary: #cad3f5;
+      --text-secondary: #aeb6d6;
+      --text-muted: #8087a2;
+      --ok: #a6da95;
+      --ok-soft: rgba(166, 218, 149, 0.14);
+      --warn: #eed49f;
+      --warn-soft: rgba(238, 212, 159, 0.14);
+      --err: #ed8796;
+      --err-soft: rgba(237, 135, 150, 0.14);
+      --info: #7dc4e4;
+      --info-soft: rgba(125, 196, 228, 0.14);
+      --highlight-top: rgba(255, 255, 255, 0.06);
+      --shadow-launcher: 0 28px 74px rgba(10, 11, 20, 0.65), 0 6px 20px rgba(10, 11, 20, 0.4);
+      --shadow-pill: 0 18px 46px rgba(10, 11, 20, 0.56), 0 4px 12px rgba(10, 11, 20, 0.34);
+      --wallpaper: radial-gradient(circle at 25% 22%, #3a3457 0%, #282a40 42%, #1b1d2e 100%);
+      --panel-bg: rgba(30, 32, 48, 0.94);
+      --panel-bg-solid: #1e2030;
+      --panel-sub: rgba(24, 25, 38, 0.72);
+      --kbd-bg: rgba(255, 255, 255, 0.06);
+      --kbd-border: rgba(255, 255, 255, 0.11);
+    }
+
+    [data-theme="latte"] {
+      --bg: #eff1f5;
+      --surface: #e6e9ef;
+      --surface-elevated: #ffffff;
+      --titlebar: #dce0e8;
+      --crust: #dce0e8;
+      --border: #bcc0cc;
+      --border-soft: rgba(76, 79, 105, 0.13);
+      --border-hairline: rgba(76, 79, 105, 0.08);
+      --accent: #8839ef;
+      --accent-soft: rgba(136, 57, 239, 0.10);
+      --accent-soft-strong: rgba(136, 57, 239, 0.17);
+      --accent-border: rgba(136, 57, 239, 0.32);
+      --accent-text: #ffffff;
+      --text-primary: #4c4f69;
+      --text-secondary: #5c5f77;
+      --text-muted: #7c7f93;
+      --ok: #2c7a20;
+      --ok-soft: rgba(44, 122, 32, 0.11);
+      --warn: #a66300;
+      --warn-soft: rgba(166, 99, 0, 0.11);
+      --err: #d20f39;
+      --err-soft: rgba(210, 15, 57, 0.11);
+      --info: #0f6f82;
+      --info-soft: rgba(15, 111, 130, 0.11);
+      --highlight-top: rgba(255, 255, 255, 0.85);
+      --shadow-launcher: 0 24px 60px rgba(76, 79, 105, 0.18), 0 4px 16px rgba(76, 79, 105, 0.10);
+      --shadow-pill: 0 16px 38px rgba(76, 79, 105, 0.15), 0 3px 10px rgba(76, 79, 105, 0.08);
+      --wallpaper: radial-gradient(circle at 20% 18%, #e2daf5 0%, #dde4f2 48%, #cfd7e8 100%);
+      --panel-bg: rgba(245, 247, 251, 0.94);
+      --panel-bg-solid: #f5f7fb;
+      --panel-sub: rgba(230, 233, 239, 0.78);
+      --kbd-bg: rgba(76, 79, 105, 0.06);
+      --kbd-border: rgba(76, 79, 105, 0.16);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--wallpaper);
+      color: var(--text-primary);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      -webkit-font-smoothing: antialiased;
+      transition: background 220ms ease, color 180ms ease;
+    }
+
+    .mono {
+      font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
+    }
+
+    /* =====================================================================
+       TOP SHOWCASE CONTROL BAR
+       ===================================================================== */
+    .showcase-bar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 20px;
+      background: var(--panel-sub);
+      backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .bar-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .bar-label {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-right: 4px;
+    }
+
+    .bar-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 140ms ease;
+    }
+
+    .bar-btn:hover {
+      background: var(--surface);
+      color: var(--text-primary);
+    }
+
+    .bar-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent-border);
+      font-weight: 600;
+    }
+
+    .bar-sep {
+      width: 1px;
+      height: 18px;
+      background: var(--border-soft);
+      margin: 0 4px;
+    }
+
+    /* =====================================================================
+       MAIN STAGE
+       ===================================================================== */
+    .stage {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 36px 24px 64px;
+      gap: 28px;
+    }
+
+    .stage-single {
+      width: 100%;
+      max-width: 820px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 24px;
+    }
+
+    .stage-grid {
+      width: 100%;
+      max-width: 1480px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(600px, 1fr));
+      gap: 34px;
+      align-items: start;
+    }
+
+    .grid-cell {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .grid-cell-head {
+      width: 100%;
+      max-width: 640px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 4px;
+    }
+
+    .grid-cell-title {
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .grid-cell-tag {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    /* =====================================================================
+       DESIGN RATIONALE CARD (below focused launcher)
+       ===================================================================== */
+    .notes-card {
+      width: 100%;
+      max-width: 680px;
+      background: var(--panel-sub);
+      border: 1px solid var(--border-soft);
+      border-radius: 12px;
+      padding: 16px 20px;
+      backdrop-filter: blur(12px);
+    }
+
+    .notes-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .notes-title {
+      font-size: 13.5px;
+      font-weight: 650;
+      color: var(--text-primary);
+    }
+
+    .notes-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 99px;
+      background: var(--ok-soft);
+      color: var(--ok);
+    }
+
+    .notes-list {
+      list-style: none;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 8px 18px;
+      font-size: 12.5px;
+      line-height: 1.48;
+      color: var(--text-secondary);
+    }
+
+    .notes-list li {
+      position: relative;
+      padding-left: 14px;
+    }
+
+    .notes-list li::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 7px;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+
+    /* =====================================================================
+       SHARED UI MICRO-ELEMENTS
+       ===================================================================== */
+    kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 20px;
+      height: 20px;
+      padding: 0 5px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      background: var(--kbd-bg);
+      border: 1px solid var(--kbd-border);
+      border-radius: 5px;
+      line-height: 1;
+    }
+
+    .ico-tile {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .ico-tile svg {
+      width: 16px;
+      height: 16px;
+      stroke-width: 2;
+      fill: none;
+      stroke: currentColor;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .ico-app { background: var(--accent-soft); color: var(--accent); }
+    .ico-cmd { background: var(--warn-soft); color: var(--warn); }
+    .ico-win { background: var(--info-soft); color: var(--info); }
+    .ico-calc { background: var(--ok-soft); color: var(--ok); }
+    .ico-pwr { background: var(--err-soft); color: var(--err); }
+    .ico-emoji { background: var(--surface); font-size: 16px; }
+
+    .match-hl {
+      color: var(--accent);
+      font-weight: 700;
+    }
+
+    .search-input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 15.5px;
+      font-weight: 450;
+      min-width: 0;
+    }
+
+    .search-input::placeholder {
+      color: var(--text-muted);
+    }
+
+    .clear-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 120ms, color 120ms;
+    }
+    .clear-btn:hover {
+      background: var(--surface-elevated);
+      color: var(--text-primary);
+    }
+
+    .empty-state {
+      padding: 44px 20px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    /* =====================================================================
+       TOAST FEEDBACK
+       ===================================================================== */
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      background: var(--panel-bg-solid);
+      border: 1px solid var(--accent-border);
+      color: var(--text-primary);
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      box-shadow: var(--shadow-pill);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: all 180ms ease;
+      z-index: 200;
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* =====================================================================
+       PROPOSAL A — "RAYCAST / LINEAR MINIMAL"
+       Zero box-in-box borders, grouped sections, left accent bar, clean kbd
+       ===================================================================== */
+    .l-a {
+      width: 100%;
+      max-width: 620px;
+      background: var(--panel-bg);
+      border: 1px solid var(--border-soft);
+      border-radius: 14px;
+      box-shadow: var(--shadow-launcher), inset 0 1px 0 var(--highlight-top);
+      overflow: hidden;
+      backdrop-filter: blur(22px);
+    }
+
+    .l-a-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 15px 18px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .l-a-search-ico {
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+
+    .l-a-mode-chip {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .l-a-body {
+      padding: 8px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+
+    .l-a-sec {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      padding: 8px 10px 5px;
+    }
+    .l-a-sec:first-child { padding-top: 4px; }
+
+    .l-a-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 9px 12px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: background 110ms ease;
+    }
+
+    .l-a-row:hover {
+      background: rgba(255, 255, 255, 0.035);
+    }
+
+    .l-a-row.selected {
+      background: var(--accent-soft);
+    }
+
+    .l-a-row.selected::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 8px;
+      bottom: 8px;
+      width: 3px;
+      border-radius: 0 3px 3px 0;
+      background: var(--accent);
+    }
+
+    .l-a-info {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .l-a-title {
+      font-size: 13.5px;
+      font-weight: 560;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .l-a-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .l-a-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .l-a-action-hint {
+      display: none;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 550;
+      color: var(--accent);
+    }
+    .l-a-row.selected .l-a-action-hint { display: inline-flex; }
+    .l-a-row.selected .l-a-tag { display: none; }
+
+    .l-a-tag {
+      font-size: 10.5px;
+      font-weight: 550;
+      color: var(--text-muted);
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--surface);
+    }
+
+    .l-a-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 14px;
+      background: var(--panel-sub);
+      border-top: 1px solid var(--border-hairline);
+      gap: 10px;
+    }
+
+    .l-a-modes {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .mode-pill {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 550;
+      padding: 3px 7px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 120ms;
+    }
+    .mode-pill:hover {
+      background: var(--surface);
+      color: var(--text-primary);
+    }
+    .mode-pill.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .kbd-hints {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .kbd-hints span {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    /* =====================================================================
+       PROPOSAL B — "SPLIT INSPECTOR / SPOTLIGHT PRO"
+       Filter tab strip + 2-column list & rich live context preview pane
+       ===================================================================== */
+    .l-b {
+      width: 100%;
+      max-width: 720px;
+      background: var(--panel-bg);
+      border: 1px solid var(--border-soft);
+      border-radius: 14px;
+      box-shadow: var(--shadow-launcher), inset 0 1px 0 var(--highlight-top);
+      overflow: hidden;
+      backdrop-filter: blur(22px);
+    }
+
+    .l-b-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 14px 18px 10px;
+    }
+
+    .l-b-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 14px 10px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .l-b-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 550;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 120ms;
+    }
+
+    .l-b-tab:hover {
+      background: var(--surface);
+      color: var(--text-primary);
+    }
+
+    .l-b-tab.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 650;
+    }
+
+    .l-b-split {
+      display: grid;
+      grid-template-columns: 1.2fr 0.85fr;
+      min-height: 300px;
+      max-height: 340px;
+    }
+
+    .l-b-list {
+      padding: 8px;
+      overflow-y: auto;
+      border-right: 1px solid var(--border-hairline);
+    }
+
+    .l-b-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: background 100ms;
+    }
+
+    .l-b-row:hover {
+      background: rgba(255, 255, 255, 0.035);
+    }
+
+    .l-b-row.selected {
+      background: var(--accent-soft-strong);
+    }
+
+    .l-b-row .ico-tile {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+    }
+
+    .l-b-row .ico-tile svg { width: 14px; height: 14px; }
+
+    .l-b-title {
+      flex: 1;
+      font-size: 13px;
+      font-weight: 540;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .l-b-kind {
+      font-size: 10px;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .l-b-inspector {
+      padding: 20px 18px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      background: var(--panel-sub);
+    }
+
+    .l-b-insp-top {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 12px;
+    }
+
+    .l-b-insp-icon {
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: inset 0 1px 0 var(--highlight-top);
+    }
+    .l-b-insp-icon svg { width: 24px; height: 24px; stroke-width: 1.9; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
+
+    .l-b-insp-title {
+      font-size: 15.5px;
+      font-weight: 680;
+      color: var(--text-primary);
+      line-height: 1.25;
+    }
+
+    .l-b-insp-desc {
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-secondary);
+    }
+
+    .l-b-meta {
+      width: 100%;
+      margin-top: 4px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11px;
+    }
+
+    .l-b-meta-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .l-b-meta-k { color: var(--text-muted); }
+    .l-b-meta-v {
+      color: var(--text-secondary);
+      text-align: right;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .l-b-primary-btn {
+      width: 100%;
+      margin-top: 14px;
+      padding: 8px 12px;
+      border: none;
+      border-radius: 8px;
+      background: var(--accent);
+      color: var(--accent-text);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 680;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      cursor: pointer;
+      transition: filter 120ms;
+    }
+    .l-b-primary-btn:hover { filter: brightness(1.07); }
+
+    .l-b-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 16px;
+      border-top: 1px solid var(--border-hairline);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    /* =====================================================================
+       PROPOSAL C — "FLOATING PILL & DETACHED RESULTS"
+       Separate elevated search capsule + floating results card below
+       ===================================================================== */
+    .l-c {
+      width: 100%;
+      max-width: 600px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .l-c-pill {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 13px 16px;
+      background: var(--panel-bg);
+      border: 1px solid var(--border-soft);
+      border-radius: 16px;
+      box-shadow: var(--shadow-pill), inset 0 1px 0 var(--highlight-top);
+      backdrop-filter: blur(22px);
+      transition: border-color 150ms ease, box-shadow 150ms ease;
+    }
+
+    .l-c-pill:focus-within {
+      border-color: var(--accent-border);
+      box-shadow: var(--shadow-pill), 0 0 0 3px var(--accent-soft), inset 0 1px 0 var(--highlight-top);
+    }
+
+    .l-c-prefix-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .l-c-prefix {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: var(--surface);
+      color: var(--text-muted);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 120ms;
+    }
+    .l-c-prefix:hover { color: var(--text-primary); background: var(--surface-elevated); }
+    .l-c-prefix.active {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .l-c-card {
+      background: var(--panel-bg);
+      border: 1px solid var(--border-soft);
+      border-radius: 16px;
+      box-shadow: var(--shadow-launcher), inset 0 1px 0 var(--highlight-top);
+      overflow: hidden;
+      backdrop-filter: blur(22px);
+    }
+
+    .l-c-list {
+      padding: 8px;
+      max-height: 325px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .l-c-row {
+      display: flex;
+      align-items: center;
+      gap: 13px;
+      padding: 10px 12px;
+      border-radius: 11px;
+      cursor: pointer;
+      transition: background 110ms ease, transform 100ms ease;
+    }
+
+    .l-c-row:hover {
+      background: rgba(255, 255, 255, 0.035);
+    }
+
+    .l-c-row.selected {
+      background: var(--surface-elevated);
+      box-shadow: inset 0 1px 0 var(--highlight-top);
+    }
+
+    .l-c-row .ico-tile {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+    }
+
+    .l-c-row.selected .l-c-title {
+      color: var(--text-primary);
+    }
+
+    .l-c-title {
+      font-size: 13.5px;
+      font-weight: 580;
+      color: var(--text-primary);
+    }
+
+    .l-c-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 1px;
+    }
+
+    .l-c-pill-badge {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 99px;
+      background: var(--surface);
+      color: var(--text-secondary);
+    }
+
+    .l-c-row.selected .l-c-pill-badge {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .l-c-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 16px;
+      border-top: 1px solid var(--border-hairline);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    /* =====================================================================
+       PROPOSAL D — "VEXEL POWER COMPACT (HYBRID)"
+       Pinned Quick-Bar (empty) + Live Calc Banner + High-Density Inline Rows
+       ===================================================================== */
+    .l-d {
+      width: 100%;
+      max-width: 600px;
+      background: var(--panel-bg-solid);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: var(--shadow-launcher), inset 0 1px 0 var(--highlight-top);
+      overflow: hidden;
+    }
+
+    .l-d-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 14px;
+      background: var(--crust);
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .l-d-prompt {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+
+    .l-d-pinned {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 6px;
+      padding: 10px 10px 8px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: rgba(0, 0, 0, 0.08);
+    }
+
+    .l-d-pin {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 5px;
+      padding: 9px 6px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: var(--surface);
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: all 120ms;
+    }
+    .l-d-pin:hover {
+      background: var(--surface-elevated);
+      border-color: var(--accent-border);
+      color: var(--text-primary);
+    }
+    .l-d-pin span {
+      font-size: 10.5px;
+      font-weight: 560;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 100%;
+    }
+
+    .l-d-calc-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      margin: 8px 8px 2px;
+      border-radius: 9px;
+      background: var(--ok-soft);
+      border: 1px solid rgba(166, 209, 137, 0.30);
+    }
+
+    .l-d-calc-expr {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .l-d-calc-res {
+      font-size: 20px;
+      font-weight: 750;
+      color: var(--ok);
+    }
+
+    .l-d-list {
+      padding: 6px 8px 8px;
+      max-height: 315px;
+      overflow-y: auto;
+    }
+
+    .l-d-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 7px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 95ms;
+    }
+
+    .l-d-row:hover { background: rgba(255, 255, 255, 0.035); }
+
+    .l-d-row.selected {
+      background: var(--surface-elevated);
+    }
+
+    .l-d-dot {
+      width: 3px;
+      height: 18px;
+      border-radius: 3px;
+      background: transparent;
+      flex-shrink: 0;
+    }
+    .l-d-row.selected .l-d-dot.dot-app { background: var(--accent); }
+    .l-d-row.selected .l-d-dot.dot-cmd { background: var(--warn); }
+    .l-d-row.selected .l-d-dot.dot-win { background: var(--info); }
+    .l-d-row.selected .l-d-dot.dot-calc { background: var(--ok); }
+    .l-d-row.selected .l-d-dot.dot-pwr { background: var(--err); }
+    .l-d-row.selected .l-d-dot.dot-emoji { background: var(--accent); }
+
+    .l-d-inline {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .l-d-title {
+      font-size: 13px;
+      font-weight: 580;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+
+    .l-d-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .l-d-badge {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+    .b-app { background: var(--accent-soft); color: var(--accent); }
+    .b-cmd { background: var(--warn-soft); color: var(--warn); }
+    .b-win { background: var(--info-soft); color: var(--info); }
+    .b-calc { background: var(--ok-soft); color: var(--ok); }
+    .b-pwr { background: var(--err-soft); color: var(--err); }
+    .b-emoji { background: var(--surface); color: var(--text-secondary); }
+
+    .l-d-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 14px;
+      background: var(--crust);
+      border-top: 1px solid var(--border-hairline);
+      font-size: 10.5px;
+      color: var(--text-muted);
+    }
+
+    /* =====================================================================
+       CURRENT (BEFORE) MINI-PREVIEW FOR COMPARISON
+       ===================================================================== */
+    .l-old {
+      width: 100%;
+      max-width: 580px;
+      background: #292c3c;
+      border: 1.5px solid #ca9ee6;
+      border-radius: 10px;
+      overflow: hidden;
+      opacity: 0.92;
+    }
+    .l-old-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px;
+      background: #303446;
+      border-bottom: 1px solid #51576d;
+    }
+    .l-old-box {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border: 1.5px solid #ca9ee6;
+      border-radius: 6px;
+      padding: 6px 10px;
+      color: #c6d0f5;
+      font-size: 14px;
+    }
+    .l-old-pill {
+      font-size: 10px;
+      font-weight: 700;
+      color: #ca9ee6;
+      border: 1px solid #ca9ee6;
+      background: rgba(202, 158, 230, 0.16);
+      padding: 4px 10px;
+      border-radius: 99px;
+    }
+
+    @media (max-width: 720px) {
+      .stage-grid { grid-template-columns: 1fr; }
+      .l-b-split { grid-template-columns: 1fr; }
+      .l-b-inspector { display: none; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- TOP CONTROLS -->
+  <header class="showcase-bar">
+    <div class="bar-group">
+      <span class="bar-label">Vorschlag</span>
+      <button class="bar-btn active" data-view="a">A · Raycast Minimal</button>
+      <button class="bar-btn" data-view="b">B · Split Inspector</button>
+      <button class="bar-btn" data-view="c">C · Floating Pill</button>
+      <button class="bar-btn" data-view="d">D · Power Compact</button>
+      <span class="bar-sep"></span>
+      <button class="bar-btn" data-view="all">Alle 4 vergleichen</button>
+    </div>
+
+    <div class="bar-group">
+      <span class="bar-label">Szenario</span>
+      <button class="bar-btn active" data-query="taskm">"taskm"</button>
+      <button class="bar-btn" data-query="">Start (Leer)</button>
+      <button class="bar-btn" data-query="= 1920 / 1.15">= Rechner</button>
+      <button class="bar-btn" data-query="@">@ Fenster</button>
+      <button class="bar-btn" data-query=":">: Emoji</button>
+    </div>
+
+    <div class="bar-group">
+      <span class="bar-label">Theme</span>
+      <button class="bar-btn active" data-theme-btn="frappe">Frappé</button>
+      <button class="bar-btn" data-theme-btn="mocha">Mocha</button>
+      <button class="bar-btn" data-theme-btn="macchiato">Macchiato</button>
+      <button class="bar-btn" data-theme-btn="latte">Latte</button>
+    </div>
+  </header>
+
+  <!-- MAIN STAGE -->
+  <main class="stage" id="stage"></main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    /* =====================================================================
+       MOCK DATA (real VEXEL DE apps, commands, windows, emojis)
+       ===================================================================== */
+    const ICONS = {
+      search: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`,
+      pulse: `<svg viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 5 14 2.5-7H21"/></svg>`,
+      term: `<svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`,
+      files: `<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
+      settings: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+      edit: `<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`,
+      scale: `<svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`,
+      desktop: `<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
+      window: `<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/><circle cx="7" cy="6.5" r="0.8" fill="currentColor"/><circle cx="10" cy="6.5" r="0.8" fill="currentColor"/></svg>`,
+      calc: `<svg viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="12" x2="10" y2="12"/><line x1="14" y1="12" x2="16" y2="12"/><line x1="8" y1="16" x2="10" y2="16"/><line x1="14" y1="16" x2="16" y2="16"/></svg>`,
+      lock: `<svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`,
+      x: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`
+    };
+
+    const CATALOG = [
+      { id: "taskmgr", type: "app", section: "Anwendungen", title: "VEXEL Task Manager", subtitle: "Processes, live CPU/RAM graphs & VEXEL PSS telemetry", icon: "pulse", exec: "vexel-taskmgr", shortcut: "Ctrl+Shift+Esc", actionLabel: "Öffnen" },
+      { id: "term", type: "app", section: "Anwendungen", title: "VEXEL Terminal", subtitle: "GPU-beschleunigtes Terminal mit Tabs & Splits", icon: "term", exec: "vexel-term", shortcut: "Super+Enter", actionLabel: "Öffnen" },
+      { id: "files", type: "app", section: "Anwendungen", title: "VEXEL Files", subtitle: "Kompakter Dateimanager mit Git-Status & Mounts", icon: "files", exec: "vexel-files", shortcut: "Super+E", actionLabel: "Öffnen" },
+      { id: "settings", type: "app", section: "Anwendungen", title: "VEXEL Settings", subtitle: "Darstellung, Themes, Displays, Eingabe & Netzwerk", icon: "settings", exec: "vexel-settings", shortcut: "Super+I", actionLabel: "Öffnen" },
+      { id: "edit", type: "app", section: "Anwendungen", title: "VEXEL Edit", subtitle: "Leichtgewichtiger Code- & Texteditor", icon: "edit", exec: "vexel-edit", shortcut: "—", actionLabel: "Öffnen" },
+
+      { id: "win-1", type: "win", section: "Offene Fenster", title: "VEXEL Terminal — ~/Code/vexel", subtitle: "Workspace 1 · aktiv", icon: "window", exec: "Focus #104", shortcut: "Alt+Tab", actionLabel: "Fokussieren" },
+      { id: "win-2", type: "win", section: "Offene Fenster", title: "Files — /home/ml/Code/vexel-de", subtitle: "Workspace 1 · links angedockt", icon: "window", exec: "Focus #108", shortcut: "Alt+Tab", actionLabel: "Fokussieren" },
+      { id: "win-3", type: "win", section: "Offene Fenster", title: "VEXEL Task Manager — System", subtitle: "Workspace 2 · 42% RAM", icon: "window", exec: "Focus #112", shortcut: "Alt+Tab", actionLabel: "Fokussieren" },
+
+      { id: "cmd-s100", type: "cmd", section: "Systembefehle", title: "Scale: 100% (1.0)", subtitle: "vexel-ctl ui scale 1.0", icon: "scale", exec: "vexel-ctl ui scale 1.0", shortcut: "—", actionLabel: "Ausführen" },
+      { id: "cmd-s125", type: "cmd", section: "Systembefehle", title: "Scale: 125% (1.25)", subtitle: "vexel-ctl ui scale 1.25", icon: "scale", exec: "vexel-ctl ui scale 1.25", shortcut: "—", actionLabel: "Ausführen" },
+      { id: "cmd-s140", type: "cmd", section: "Systembefehle", title: "Scale: 140% (1.4)", subtitle: "vexel-ctl ui scale 1.4", icon: "scale", exec: "vexel-ctl ui scale 1.4", shortcut: "—", actionLabel: "Ausführen" },
+      { id: "cmd-desk", type: "cmd", section: "Systembefehle", title: "Show Desktop", subtitle: "Alle Fenster minimieren oder wiederherstellen", icon: "desktop", exec: "vexel-ctl wm show-desktop", shortcut: "Super+D", actionLabel: "Ausführen" },
+      { id: "cmd-lock", type: "pwr", section: "Systembefehle", title: "Bildschirm sperren", subtitle: "Sitzung sofort mit vexel-lock sperren", icon: "lock", exec: "vexel-lock", shortcut: "Super+L", actionLabel: "Sperren" }
+    ];
+
+    const EMOJIS = [
+      { id: "em-1", type: "emoji", section: "Emojis", emoji: "🔥", title: "Fire", subtitle: ":fire · hot, lit, flame", exec: "In Zwischenablage kopieren", shortcut: "↵", actionLabel: "Kopieren" },
+      { id: "em-2", type: "emoji", section: "Emojis", emoji: "🚀", title: "Rocket", subtitle: ":rocket · launch, fast, ship", exec: "In Zwischenablage kopieren", shortcut: "↵", actionLabel: "Kopieren" },
+      { id: "em-3", type: "emoji", section: "Emojis", emoji: "✨", title: "Sparkles", subtitle: ":sparkles · clean, magic, polish", exec: "In Zwischenablage kopieren", shortcut: "↵", actionLabel: "Kopieren" },
+      { id: "em-4", type: "emoji", section: "Emojis", emoji: "⚡", title: "High Voltage", subtitle: ":zap · lightning, fast, rust", exec: "In Zwischenablage kopieren", shortcut: "↵", actionLabel: "Kopieren" },
+      { id: "em-5", type: "emoji", section: "Emojis", emoji: "🎉", title: "Party Popper", subtitle: ":tada · celebrate, release", exec: "In Zwischenablage kopieren", shortcut: "↵", actionLabel: "Kopieren" },
+      { id: "em-6", type: "emoji", section: "Emojis", emoji: "🧠", title: "Brain", subtitle: ":brain · smart, idea, think", exec: "In Zwischenablage kopieren", shortcut: "↵", actionLabel: "Kopieren" }
+    ];
+
+    const PINNED = [
+      { title: "Terminal", icon: "term", type: "app", id: "term" },
+      { title: "Files", icon: "files", type: "app", id: "files" },
+      { title: "Task Mgr", icon: "pulse", type: "app", id: "taskmgr" },
+      { title: "Settings", icon: "settings", type: "app", id: "settings" },
+      { title: "Lock", icon: "lock", type: "pwr", id: "cmd-lock" }
+    ];
+
+    const DESIGN_NOTES = {
+      a: {
+        title: "Vorschlag A — Raycast / Linear Minimal",
+        badge: "Empfehlung · Sehr gut in vexel-ui umsetzbar",
+        bullets: [
+          "Kein Box-in-Box mehr: Die gesamte Kopfzeile ist das randlose Suchfeld — der doppelte lila Rahmen entfällt komplett.",
+          "Sektionen statt Mischmasch: Klare Trennung in „Anwendungen“, „Systembefehle“ & „Offene Fenster“ statt lose gestapelter Treffer.",
+          "Ruhige Selektion: Sanfter Accent-Tint + 3px linker Indikatorbalken statt harter Outline um die ganze Zeile, rechts kontextuelles „Öffnen ↵“.",
+          "Interaktiver Footer: Klickbare Modus-Pills links (All / > / @ / : / =) und echte Keycaps rechts statt rohem Monospace-Text."
+        ]
+      },
+      b: {
+        title: "Vorschlag B — Split Inspector (Spotlight Pro)",
+        badge: "Ideal für Power-User & Befehle",
+        bullets: [
+          "Tab-Leiste direkt unter der Suche macht alle Launcher-Modi (Apps, Befehle, Fenster, Emoji, Rechner) sofort sichtbar und per Klick erreichbar.",
+          "Rechte Detail-Spalte entlastet die Liste: Zeilen bleiben einzeilig und kompakt, während rechts Beschreibung, CLI-Befehl & Shortcut groß lesbar sind.",
+          "Perfekt für Rechner-Ergebnisse, lange Command-Flags (vexel-ctl ...) und spätere Features wie Clipboard- oder Datei-Vorschau.",
+          "Klare Primäraktion unten rechts (z. B. „Öffnen ↵“ / „Kopieren ↵“) gibt sofortiges visuelles Gewicht."
+        ]
+      },
+      c: {
+        title: "Vorschlag C — Floating Pill & Detached Results",
+        badge: "Modernster Desktop-Look",
+        bullets: [
+          "Bricht bewusst mit dem klassischen „Rofi/dmenu-Kasten“: Suchkapsel und Ergebnis-Card schweben mit 10px Luft getrennt übereinander.",
+          "Deutliche Tiefenwirkung durch weiche Schatten, feine Hairline-Ränder und dezentes Top-Highlight — komplett ohne grelle Neon-Rahmen.",
+          "Kompakte Modus-Tasten (>, @, :, =) direkt rechts in der Suchkapsel für schnelles Umschalten per Maus oder Tastatur.",
+          "Sehr großzügige Zeilenhöhen & abgerundete Icon-Kacheln — wirkt auch bei 125–160% Skalierung extrem edel."
+        ]
+      },
+      d: {
+        title: "Vorschlag D — Vexel Power Compact (Hybrid)",
+        badge: "Höchste Informationsdichte",
+        bullets: [
+          "Im leeren Startzustand zeigt eine 5er-Quick-Access-Leiste die wichtigsten Apps/Aktionen auf einen Klick; beim Tippen verschwindet sie automatisch.",
+          "Dediziertes Live-Rechner-Banner direkt unter der Suche, sobald eine Formel erkannt wird — Ergebnis sofort groß lesbar.",
+          "Titel & Subtitel sitzen einzeilig nebeneinander mit farbcodiertem linken Akzentstrich (Mauve = App, Info = Fenster, Warn = Befehl, Ok = Calc).",
+          "Flache, gestochen scharfe Geometrie ohne Blur-Abhängigkeit — passt 1:1 zu Vexels kompaktem Windows-/Productivity-Stil."
+        ]
+      }
+    };
+
+    /* =====================================================================
+       APP STATE
+       ===================================================================== */
+    const state = {
+      view: "a",       // 'a' | 'b' | 'c' | 'd' | 'all'
+      theme: "frappe",
+      query: "taskm",
+      selectedIndex: 0
+    };
+
+    function evalMath(raw) {
+      const cleaned = raw.trim().replace(/^=\s*/, "");
+      if (!cleaned || !/^[0-9+\-*/().,%\s]+$/.test(cleaned)) return null;
+      if (!/[+\-*/]/.test(cleaned) && !raw.trim().startsWith("=")) return null;
+      try {
+        const expr = cleaned.replace(/,/g, ".");
+        const val = Function(`"use strict"; return (${expr})`)();
+        if (typeof val === "number" && Number.isFinite(val)) {
+          return Number.isInteger(val) ? String(val) : Number(val.toFixed(4)).toString();
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    function detectMode(q) {
+      const t = q.trim();
+      if (t.startsWith(":")) return "EMOJI";
+      if (t.startsWith(">")) return "CMD";
+      if (t.startsWith("@")) return "WIN";
+      if (t.startsWith("=") || evalMath(t) !== null) return "CALC";
+      return "ALL";
+    }
+
+    function getItems(q) {
+      const t = q.trim();
+      const mode = detectMode(t);
+      const calcVal = evalMath(t);
+
+      if (mode === "EMOJI") {
+        const needle = t.slice(1).trim().toLowerCase();
+        return EMOJIS.filter(e => !needle || (e.title + " " + e.subtitle).toLowerCase().includes(needle));
+      }
+
+      if (mode === "CALC") {
+        const expr = t.replace(/^=\s*/, "") || "1920 / 1.15";
+        const res = calcVal ?? evalMath(expr) ?? "…";
+        return [
+          {
+            id: "calc-main",
+            type: "calc",
+            section: "Rechner",
+            title: `= ${res}`,
+            subtitle: `${expr} · Enter zum Kopieren`,
+            icon: "calc",
+            exec: res,
+            shortcut: "↵",
+            actionLabel: "Kopieren",
+            expr,
+            res
+          },
+          {
+            id: "calc-hex",
+            type: "calc",
+            section: "Rechner",
+            title: `Gerundet: ${Math.round(Number(res) || 0)}`,
+            subtitle: `Integer-Wert von ${expr}`,
+            icon: "calc",
+            exec: String(Math.round(Number(res) || 0)),
+            shortcut: "Shift+↵",
+            actionLabel: "Kopieren"
+          }
+        ];
+      }
+
+      if (mode === "WIN") {
+        const needle = t.slice(1).trim().toLowerCase();
+        return CATALOG.filter(i => i.type === "win" && (!needle || (i.title + " " + i.subtitle).toLowerCase().includes(needle)));
+      }
+
+      if (mode === "CMD") {
+        const needle = t.slice(1).trim().toLowerCase();
+        return CATALOG.filter(i => (i.type === "cmd" || i.type === "pwr") && (!needle || (i.title + " " + i.subtitle).toLowerCase().includes(needle)));
+      }
+
+      if (!t) {
+        return [
+          CATALOG[0], CATALOG[1], CATALOG[2], CATALOG[3],
+          CATALOG[5], CATALOG[8], CATALOG[11]
+        ];
+      }
+
+      // Filter with clean fuzzy-ish match (and keep a few secondary commands if 'taskm' to show grouping cleanly)
+      const needle = t.toLowerCase();
+      const exact = CATALOG.filter(i => (i.title + " " + i.subtitle).toLowerCase().includes(needle));
+      if (needle === "taskm") {
+        // Replicate user's screenshot context with cleaner relevance + 1 open window + 2 commands
+        return [
+          CATALOG[0],
+          CATALOG[7],
+          CATALOG[8],
+          CATALOG[9],
+          CATALOG[11]
+        ];
+      }
+      return exact;
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+    }
+
+    function highlight(text, q) {
+      const needle = q.trim().replace(/^[:>@=]\s*/, "");
+      const safe = escapeHtml(text);
+      if (!needle || needle.length < 2) return safe;
+      const idx = safe.toLowerCase().indexOf(needle.toLowerCase());
+      if (idx === -1) return safe;
+      return safe.slice(0, idx) + `<span class="match-hl">${safe.slice(idx, idx + needle.length)}</span>` + safe.slice(idx + needle.length);
+    }
+
+    function renderIconTile(item, extraClass = "") {
+      if (item.type === "emoji") {
+        return `<span class="ico-tile ico-emoji ${extraClass}">${item.emoji}</span>`;
+      }
+      return `<span class="ico-tile ico-${item.type} ${extraClass}">${ICONS[item.icon] || ICONS.term}</span>`;
+    }
+
+    function tagLabel(type) {
+      return { app: "App", cmd: "Befehl", win: "Fenster", calc: "Rechner", pwr: "System", emoji: "Emoji" }[type] || "Item";
+    }
+
+    /* =====================================================================
+       RENDERERS FOR PROPOSALS A, B, C, D
+       ===================================================================== */
+    function renderProposalA(items, mode, sel) {
+      let lastSec = "";
+      const rowsHtml = items.length ? items.map((item, idx) => {
+        const secHtml = item.section !== lastSec ? `<div class="l-a-sec">${item.section}</div>` : "";
+        lastSec = item.section;
+        return `${secHtml}
+          <div class="l-a-row ${idx === sel ? "selected" : ""}" data-idx="${idx}">
+            ${renderIconTile(item)}
+            <div class="l-a-info">
+              <div class="l-a-title">${highlight(item.title, state.query)}</div>
+              <div class="l-a-sub">${escapeHtml(item.subtitle)}</div>
+            </div>
+            <div class="l-a-right">
+              <span class="l-a-tag">${tagLabel(item.type)}</span>
+              <span class="l-a-action-hint">${item.actionLabel} <kbd>↵</kbd></span>
+            </div>
+          </div>`;
+      }).join("") : `<div class="empty-state">Keine Treffer für „${escapeHtml(state.query)}“</div>`;
+
+      return `
+        <section class="l-a" data-launcher="a">
+          <div class="l-a-head">
+            <span class="l-a-search-ico">${ICONS.search}</span>
+            <input class="search-input" type="text" value="${escapeHtml(state.query)}" placeholder="Apps, Befehle, Fenster oder Rechnungen suchen…" />
+            ${state.query ? `<button class="clear-btn" data-clear title="Leeren">${ICONS.x}</button>` : ""}
+            <span class="l-a-mode-chip mono">${mode}</span>
+          </div>
+          <div class="l-a-body">${rowsHtml}</div>
+          <div class="l-a-foot">
+            <div class="l-a-modes">
+              <button class="mode-pill ${mode === "ALL" ? "active" : ""}" data-prefix="">All</button>
+              <button class="mode-pill ${mode === "CMD" ? "active" : ""}" data-prefix="> ">&gt; Cmd</button>
+              <button class="mode-pill ${mode === "WIN" ? "active" : ""}" data-prefix="@ ">@ Win</button>
+              <button class="mode-pill ${mode === "EMOJI" ? "active" : ""}" data-prefix=": ">: Emoji</button>
+              <button class="mode-pill ${mode === "CALC" ? "active" : ""}" data-prefix="= ">= Calc</button>
+            </div>
+            <div class="kbd-hints">
+              <span><kbd>↑</kbd><kbd>↓</kbd></span>
+              <span><kbd>↵</kbd> Start</span>
+              <span><kbd>Esc</kbd></span>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    function renderProposalB(items, mode, sel) {
+      const activeItem = items[sel] || items[0] || null;
+      const rowsHtml = items.length ? items.map((item, idx) => `
+        <div class="l-b-row ${idx === sel ? "selected" : ""}" data-idx="${idx}">
+          ${renderIconTile(item)}
+          <span class="l-b-title">${highlight(item.title, state.query)}</span>
+          <span class="l-b-kind">${tagLabel(item.type)}</span>
+        </div>`).join("") : `<div class="empty-state">Keine Treffer</div>`;
+
+      const inspHtml = activeItem ? `
+        <div class="l-b-insp-top">
+          <div class="l-b-insp-icon ico-${activeItem.type}">
+            ${activeItem.type === "emoji" ? `<span style="font-size:26px">${activeItem.emoji}</span>` : (ICONS[activeItem.icon] || ICONS.term)}
+          </div>
+          <div>
+            <div class="l-b-insp-title">${escapeHtml(activeItem.title)}</div>
+            <div class="l-b-insp-desc" style="margin-top:4px">${escapeHtml(activeItem.subtitle)}</div>
+          </div>
+          <div class="l-b-meta">
+            <div class="l-b-meta-row"><span class="l-b-meta-k">Typ</span><span class="l-b-meta-v">${tagLabel(activeItem.type)}</span></div>
+            <div class="l-b-meta-row"><span class="l-b-meta-k">Befehl</span><span class="l-b-meta-v mono">${escapeHtml(activeItem.exec)}</span></div>
+            <div class="l-b-meta-row"><span class="l-b-meta-k">Shortcut</span><span class="l-b-meta-v mono">${escapeHtml(activeItem.shortcut)}</span></div>
+          </div>
+        </div>
+        <button class="l-b-primary-btn" data-run="${sel}">${activeItem.actionLabel} <kbd style="background:rgba(0,0,0,0.16);border-color:transparent;color:inherit">↵</kbd></button>
+      ` : `<div class="empty-state">Kein Element ausgewählt</div>`;
+
+      return `
+        <section class="l-b" data-launcher="b">
+          <div class="l-b-head">
+            <span class="l-a-search-ico">${ICONS.search}</span>
+            <input class="search-input" type="text" value="${escapeHtml(state.query)}" placeholder="Suchen oder Präfix eingeben (>, @, :, =)…" />
+            ${state.query ? `<button class="clear-btn" data-clear title="Leeren">${ICONS.x}</button>` : ""}
+          </div>
+          <div class="l-b-tabs">
+            <button class="l-b-tab ${mode === "ALL" ? "active" : ""}" data-prefix="">Alle</button>
+            <button class="l-b-tab ${mode === "CMD" ? "active" : ""}" data-prefix="> ">Befehle <span class="mono" style="opacity:.65">&gt;</span></button>
+            <button class="l-b-tab ${mode === "WIN" ? "active" : ""}" data-prefix="@ ">Fenster <span class="mono" style="opacity:.65">@</span></button>
+            <button class="l-b-tab ${mode === "EMOJI" ? "active" : ""}" data-prefix=": ">Emoji <span class="mono" style="opacity:.65">:</span></button>
+            <button class="l-b-tab ${mode === "CALC" ? "active" : ""}" data-prefix="= ">Rechner <span class="mono" style="opacity:.65">=</span></button>
+          </div>
+          <div class="l-b-split">
+            <div class="l-b-list">${rowsHtml}</div>
+            <aside class="l-b-inspector">${inspHtml}</aside>
+          </div>
+          <div class="l-b-foot">
+            <span>${items.length} Ergebnisse</span>
+            <div class="kbd-hints">
+              <span><kbd>↑</kbd><kbd>↓</kbd> Auswählen</span>
+              <span><kbd>Tab</kbd> Modus</span>
+              <span><kbd>Esc</kbd> Schließen</span>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    function renderProposalC(items, mode, sel) {
+      const rowsHtml = items.length ? items.map((item, idx) => `
+        <div class="l-c-row ${idx === sel ? "selected" : ""}" data-idx="${idx}">
+          ${renderIconTile(item)}
+          <div class="l-a-info">
+            <div class="l-c-title">${highlight(item.title, state.query)}</div>
+            <div class="l-c-sub">${escapeHtml(item.subtitle)}</div>
+          </div>
+          <span class="l-c-pill-badge">${idx === sel ? `${item.actionLabel} ↵` : tagLabel(item.type)}</span>
+        </div>`).join("") : `<div class="empty-state">Keine passenden Einträge gefunden</div>`;
+
+      return `
+        <section class="l-c" data-launcher="c">
+          <div class="l-c-pill">
+            <span class="l-a-search-ico">${ICONS.search}</span>
+            <input class="search-input" type="text" value="${escapeHtml(state.query)}" placeholder="Was möchtest du öffnen oder ausführen?" />
+            ${state.query ? `<button class="clear-btn" data-clear title="Leeren">${ICONS.x}</button>` : ""}
+            <div class="l-c-prefix-group">
+              <button class="l-c-prefix ${mode === "CMD" ? "active" : ""}" data-prefix="> " title="Befehle">&gt;</button>
+              <button class="l-c-prefix ${mode === "WIN" ? "active" : ""}" data-prefix="@ " title="Fenster">@</button>
+              <button class="l-c-prefix ${mode === "EMOJI" ? "active" : ""}" data-prefix=": " title="Emoji">:</button>
+              <button class="l-c-prefix ${mode === "CALC" ? "active" : ""}" data-prefix="= " title="Rechner">=</button>
+            </div>
+          </div>
+          <div class="l-c-card">
+            <div class="l-c-list">${rowsHtml}</div>
+            <div class="l-c-foot">
+              <span>VEXEL Launcher · ${items.length} Treffer</span>
+              <div class="kbd-hints">
+                <span><kbd>↑</kbd><kbd>↓</kbd></span>
+                <span><kbd>↵</kbd></span>
+                <span><kbd>Esc</kbd></span>
+              </div>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    function renderProposalD(items, mode, sel) {
+      const showPinned = !state.query.trim();
+      const calcVal = evalMath(state.query);
+      const calcBanner = (mode === "CALC" && calcVal !== null) ? `
+        <div class="l-d-calc-banner">
+          <div>
+            <div class="l-d-calc-expr mono">${escapeHtml(state.query.replace(/^=\s*/, ""))}</div>
+            <div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">Enter zum Kopieren in die Zwischenablage</div>
+          </div>
+          <div class="l-d-calc-res mono">${escapeHtml(calcVal)}</div>
+        </div>` : "";
+
+      const pinnedHtml = showPinned ? `
+        <div class="l-d-pinned">
+          ${PINNED.map(p => `
+            <button class="l-d-pin" data-quick="${escapeHtml(p.title)}">
+              <span class="ico-tile ico-${p.type}" style="width:28px;height:28px;border-radius:7px">${ICONS[p.icon]}</span>
+              <span>${p.title}</span>
+            </button>`).join("")}
+        </div>` : "";
+
+      const rowsHtml = items.length ? items.map((item, idx) => `
+        <div class="l-d-row ${idx === sel ? "selected" : ""}" data-idx="${idx}">
+          <span class="l-d-dot dot-${item.type}"></span>
+          ${renderIconTile(item, "")}
+          <div class="l-d-inline">
+            <span class="l-d-title">${highlight(item.title, state.query)}</span>
+            <span class="l-d-sub">${escapeHtml(item.subtitle)}</span>
+          </div>
+          <span class="l-d-badge b-${item.type} mono">${item.type.toUpperCase()}</span>
+        </div>`).join("") : `<div class="empty-state">Keine Treffer</div>`;
+
+      return `
+        <section class="l-d" data-launcher="d">
+          <div class="l-d-head">
+            <span class="l-d-prompt mono">${mode}</span>
+            <input class="search-input" style="font-size:14.5px" type="text" value="${escapeHtml(state.query)}" placeholder="Suchen… (> Befehl · @ Fenster · : Emoji · = Calc)" />
+            ${state.query ? `<button class="clear-btn" data-clear title="Leeren">${ICONS.x}</button>` : ""}
+          </div>
+          ${pinnedHtml}
+          ${calcBanner}
+          <div class="l-d-list">${rowsHtml}</div>
+          <div class="l-d-foot">
+            <div class="l-a-modes">
+              <button class="mode-pill ${mode === "ALL" ? "active" : ""}" data-prefix="">All</button>
+              <button class="mode-pill ${mode === "CMD" ? "active" : ""}" data-prefix="> ">&gt; Cmd</button>
+              <button class="mode-pill ${mode === "WIN" ? "active" : ""}" data-prefix="@ ">@ Win</button>
+              <button class="mode-pill ${mode === "EMOJI" ? "active" : ""}" data-prefix=": ">: Emoji</button>
+              <button class="mode-pill ${mode === "CALC" ? "active" : ""}" data-prefix="= ">= Calc</button>
+            </div>
+            <div class="kbd-hints">
+              <span><kbd>↑↓</kbd></span>
+              <span><kbd>↵</kbd></span>
+              <span><kbd>Esc</kbd></span>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    function renderNotes(key) {
+      const n = DESIGN_NOTES[key];
+      return `
+        <div class="notes-card">
+          <div class="notes-head">
+            <span class="notes-title">${n.title}</span>
+            <span class="notes-badge">${n.badge}</span>
+          </div>
+          <ul class="notes-list">
+            ${n.bullets.map(b => `<li>${b}</li>`).join("")}
+          </ul>
+        </div>`;
+    }
+
+    /* =====================================================================
+       RENDER & INTERACTIVITY
+       ===================================================================== */
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => el.classList.remove("show"), 2000);
+    }
+
+    function render(preserveFocus = false) {
+      const stage = document.getElementById("stage");
+      const items = getItems(state.query);
+      if (state.selectedIndex >= items.length) state.selectedIndex = Math.max(0, items.length - 1);
+      const mode = detectMode(state.query);
+
+      // Track active input selection if typing
+      const activeEl = document.activeElement;
+      const activeLauncher = activeEl && activeEl.classList.contains("search-input")
+        ? activeEl.closest("[data-launcher]")?.dataset.launcher
+        : null;
+      const caret = activeLauncher ? activeEl.selectionStart : null;
+
+      if (state.view === "all") {
+        stage.innerHTML = `
+          <div class="stage-grid">
+            <div class="grid-cell">
+              <div class="grid-cell-head">
+                <span class="grid-cell-title">A · Raycast Minimal</span>
+                <span class="grid-cell-tag">Randlose Suche · Sektionen · Empfehlung</span>
+              </div>
+              ${renderProposalA(items, mode, state.selectedIndex)}
+            </div>
+            <div class="grid-cell">
+              <div class="grid-cell-head">
+                <span class="grid-cell-title">B · Split Inspector</span>
+                <span class="grid-cell-tag">Mode-Tabs · 2-Spalten-Vorschau</span>
+              </div>
+              ${renderProposalB(items, mode, state.selectedIndex)}
+            </div>
+            <div class="grid-cell">
+              <div class="grid-cell-head">
+                <span class="grid-cell-title">C · Floating Pill</span>
+                <span class="grid-cell-tag">Abgesetzte Suchkapsel · Luftig</span>
+              </div>
+              ${renderProposalC(items, mode, state.selectedIndex)}
+            </div>
+            <div class="grid-cell">
+              <div class="grid-cell-head">
+                <span class="grid-cell-title">D · Vexel Power Compact</span>
+                <span class="grid-cell-tag">Quick-Access · Live-Calc-Banner · Kompakt</span>
+              </div>
+              ${renderProposalD(items, mode, state.selectedIndex)}
+            </div>
+          </div>`;
+      } else {
+        const map = { a: renderProposalA, b: renderProposalB, c: renderProposalC, d: renderProposalD };
+        stage.innerHTML = `
+          <div class="stage-single">
+            ${map[state.view](items, mode, state.selectedIndex)}
+            ${renderNotes(state.view)}
+          </div>`;
+      }
+
+      bindStageEvents(items);
+
+      if (preserveFocus && activeLauncher) {
+        const inp = stage.querySelector(`[data-launcher="${activeLauncher}"] .search-input`);
+        if (inp) {
+          inp.focus();
+          if (caret !== null) inp.setSelectionRange(caret, caret);
+        }
+      }
+    }
+
+    function bindStageEvents(items) {
+      const stage = document.getElementById("stage");
+
+      stage.querySelectorAll(".search-input").forEach(inp => {
+        inp.addEventListener("input", e => {
+          state.query = e.target.value;
+          state.selectedIndex = 0;
+          syncQueryButtons();
+          render(true);
+        });
+        inp.addEventListener("keydown", e => {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            if (items.length) state.selectedIndex = (state.selectedIndex + 1) % items.length;
+            render(true);
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            if (items.length) state.selectedIndex = (state.selectedIndex - 1 + items.length) % items.length;
+            render(true);
+          } else if (e.key === "Enter" && items[state.selectedIndex]) {
+            e.preventDefault();
+            const it = items[state.selectedIndex];
+            showToast(`${it.actionLabel}: ${it.title}`);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            state.query = "";
+            state.selectedIndex = 0;
+            syncQueryButtons();
+            render(true);
+          }
+        });
+      });
+
+      stage.querySelectorAll("[data-clear]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.query = "";
+          state.selectedIndex = 0;
+          syncQueryButtons();
+          render(false);
+        });
+      });
+
+      stage.querySelectorAll("[data-prefix]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const pref = btn.dataset.prefix;
+          state.query = pref === "= " ? "= 1920 / 1.15" : pref;
+          state.selectedIndex = 0;
+          syncQueryButtons();
+          render(false);
+          const inp = stage.querySelector(".search-input");
+          if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        });
+      });
+
+      stage.querySelectorAll("[data-idx]").forEach(row => {
+        row.addEventListener("click", () => {
+          const idx = Number(row.dataset.idx);
+          if (state.selectedIndex === idx && items[idx]) {
+            showToast(`${items[idx].actionLabel}: ${items[idx].title}`);
+          } else {
+            state.selectedIndex = idx;
+            render(false);
+          }
+        });
+      });
+
+      stage.querySelectorAll("[data-run]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const it = items[Number(btn.dataset.run)];
+          if (it) showToast(`${it.actionLabel}: ${it.title}`);
+        });
+      });
+
+      stage.querySelectorAll("[data-quick]").forEach(btn => {
+        btn.addEventListener("click", () => showToast(`Öffnen: ${btn.dataset.quick}`));
+      });
+    }
+
+    function syncQueryButtons() {
+      document.querySelectorAll("[data-query]").forEach(b => {
+        b.classList.toggle("active", b.dataset.query === state.query);
+      });
+    }
+
+    // Top bar wiring
+    document.querySelectorAll("[data-view]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.view = btn.dataset.view;
+        document.querySelectorAll("[data-view]").forEach(b => b.classList.toggle("active", b === btn));
+        render(false);
+      });
+    });
+
+    document.querySelectorAll("[data-query]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.query = btn.dataset.query;
+        state.selectedIndex = 0;
+        syncQueryButtons();
+        render(false);
+      });
+    });
+
+    document.querySelectorAll("[data-theme-btn]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.theme = btn.dataset.themeBtn;
+        document.documentElement.setAttribute("data-theme", state.theme);
+        document.querySelectorAll("[data-theme-btn]").forEach(b => b.classList.toggle("active", b === btn));
+      });
+    });
+
+    render(false);
+  </script>
+</body>
+</html>
