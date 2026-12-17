@@ -925,12 +925,10 @@ impl TaskbarState {
         }
 
         // 2a. Virtual Desktop Switcher Pills (1..=desktop_count)
-        // Auto-show whenever the user switches away from desktop 1 or places windows on
-        // multiple desktops so windows moved to another desktop are never "stranded".
+        // Only when `taskbar { show-desktops true }`: with the switch off there are no
+        // pills, no hit zones and no reserved width (desktop shortcuts keep working).
         let desk_count = self.desktop_state.count.clamp(1, 9);
-        let auto_show_desktops =
-            self.desktop_state.active > 1 || self.desktop_state.occupied.len() > 1;
-        if (self.config.show_desktops || auto_show_desktops) && desk_count > 1 {
+        if self.config.show_desktops && desk_count > 1 {
             let pill_w = (22.0 * s).round() as i32;
             let pill_gap = (3.0 * s).round() as i32;
             let total_desk_w = (desk_count as i32) * pill_w + ((desk_count as i32) - 1) * pill_gap;
@@ -1749,6 +1747,37 @@ mod tests {
             .hit_zones
             .iter()
             .any(|(_, h)| *h == TaskbarHit::LayoutBtn));
+
+        // Switched config off: no pills even on another desktop with windows spread
+        // over several desktops, and the pinned/task area starts where it would anyway.
+        tb.pinned_apps = vec![PinnedAppEntry {
+            config_key: "vexel-term".into(),
+            name: "Terminal".into(),
+            exec: "vexel-term".into(),
+            badge: ">_".into(),
+            icon: None,
+            fill_ratio_milli: 0,
+        }];
+        let first_pin_x = |tb: &TaskbarState| {
+            tb.hit_zones
+                .iter()
+                .find(|(_, h)| matches!(h, TaskbarHit::PinnedBtn(_)))
+                .map(|(r, _)| r.x)
+                .expect("pinned app hit rect")
+        };
+        tb.render(&mut canvas, &mut text, 2.0);
+        let before = first_pin_x(&tb);
+        tb.desktop_state = DesktopStateInfo {
+            active: 3,
+            count: 4,
+            occupied: vec![1, 3],
+        };
+        tb.render(&mut canvas, &mut text, 2.0);
+        assert!(!tb
+            .hit_zones
+            .iter()
+            .any(|(_, h)| matches!(h, TaskbarHit::DesktopBtn(_))));
+        assert_eq!(first_pin_x(&tb), before);
 
         // Multiple keyboard layouts -> Auto shows layout pill
         tb.kb_layout_count = 2;
