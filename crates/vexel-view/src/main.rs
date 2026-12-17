@@ -1,5 +1,6 @@
 mod loader;
 mod ui;
+mod waker;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -106,6 +107,8 @@ struct ViewApp {
     images: Vec<PathBuf>,
     index: usize,
     prefetcher: ImagePrefetcher,
+    /// Signalled by the decode thread after each finished image; part of the poll set.
+    decode_waker: waker::Waker,
     /// Shared with the prefetch LRU and the undo stack: switching images or pushing an
     /// undo step never deep-copies the (potentially hundreds of MB) RGBA buffer.
     current_img: Option<Arc<DecodedImage>>,
@@ -440,18 +443,31 @@ impl ViewApp {
         None
     }
 
-    fn prefetch_neighbors(&mut self) {
+    /// Rebuilds the decode queue for the current position: the current image first (when
+    /// `need_current`), then the neighbours in zap direction. Older queued requests are
+    /// dropped, so holding ← / → never makes the landed-on image wait behind stale ones.
+    fn schedule_decodes(&mut self, need_current: bool) {
         let len = self.images.len();
-        if len <= 1 {
-            return;
+        let current = if need_current {
+            self.images.get(self.index).cloned()
+        } else {
+            None
+        };
+        let mut neighbours = Vec::with_capacity(4);
+        if len > 1 {
+            let dir = if self.zap_dir < 0 { -1isize } else { 1isize };
+            for off in [dir, dir * 2, dir * 3, -dir] {
+                let idx = ((self.index as isize + off).rem_euclid(len as isize)) as usize;
+                if idx != self.index && !neighbours.contains(&self.images[idx]) {
+                    neighbours.push(self.images[idx].clone());
+                }
+            }
         }
-        let dir = if self.zap_dir < 0 { -1isize } else { 1isize };
-        let offsets: &[isize] = &[dir, dir * 2, dir * 3, -dir];
-        for &off in offsets {
-            let idx = ((self.index as isize + off).rem_euclid(len as isize)) as usize;
-            let p = self.images[idx].clone();
-            self.prefetcher.request_prefetch(&p);
-        }
+        self.prefetcher.schedule(current.as_deref(), &neighbours);
+    }
+
+    fn prefetch_neighbors(&mut self) {
+        self.schedule_decodes(false);
     }
 
     fn load_current(&mut self, sync_fallback: bool) {
@@ -509,8 +525,7 @@ impl ViewApp {
             self.prefetch_neighbors();
         } else {
             self.loading = true;
-            self.prefetcher.request_prefetch(&path);
-            self.prefetch_neighbors();
+            self.schedule_decodes(true);
             self.dirty = true;
         }
     }
@@ -901,6 +916,56 @@ impl ViewApp {
         self.frame_pending_since
             .map(|t| t.elapsed() >= Duration::from_millis(33))
             .unwrap_or(true)
+    }
+
+    /// `poll()` timeout derived from the next real deadline; -1 (block) when idle.
+    /// Decode results, theme changes and Wayland events wake the loop through their fds.
+    fn poll_timeout_ms(&self) -> i32 {
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        let mut consider = |t: Instant| next = Some(next.map_or(t, |n: Instant| n.min(t)));
+        if let Some((_, next_at, _)) = self.held_nav {
+            consider(next_at);
+        }
+        if self.dirty {
+            match self.frame_pending_since {
+                // Frame-callback fallback in `can_draw_now`.
+                Some(since) => consider(since + Duration::from_millis(33)),
+                // Drawing failed (no buffer, ...): retry like the old idle poll did.
+                // Before the first configure, that event wakes us.
+                None if self.configured => consider(now + Duration::from_millis(300)),
+                None => {}
+            }
+        }
+        if self.slideshow && !self.modified {
+            consider(
+                self.slideshow_last + Duration::from_secs(self.app_cfg.slideshow_secs.clamp(1, 60)),
+            );
+        }
+        if let Some(until) = self.status_until {
+            consider(until);
+        }
+        let mut ms = match next {
+            // Round up so we do not wake a millisecond early and spin.
+            Some(t) => t
+                .saturating_duration_since(now)
+                .as_micros()
+                .div_ceil(1000)
+                .min(i32::MAX as u128) as i32,
+            None => -1,
+        };
+        let mut cap = |c: i32| {
+            if ms < 0 || c < ms {
+                ms = c;
+            }
+        };
+        if self.loading && self.decode_waker.fd().is_none() {
+            cap(8);
+        }
+        if let Some(c) = self.appearance.max_sleep_ms() {
+            cap(c);
+        }
+        ms
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>) {
@@ -1785,6 +1850,7 @@ fn main() {
     let initial_auto_fit = app_cfg.auto_fit;
     let initial_show_info = app_cfg.show_info;
 
+    let decode_waker = waker::Waker::new();
     let mut app = ViewApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -1805,7 +1871,11 @@ fn main() {
         settings_modal: SettingsModalState::new(),
         images,
         index,
-        prefetcher: ImagePrefetcher::spawn(16),
+        prefetcher: ImagePrefetcher::spawn(16, {
+            let w = decode_waker.clone();
+            move || w.wake()
+        }),
+        decode_waker,
         current_img: None,
         loading: false,
         error_msg: None,
@@ -1869,6 +1939,7 @@ fn main() {
             break;
         }
 
+        app.decode_waker.drain();
         app.drain_prefetcher();
         app.process_key_repeat();
 
@@ -1904,26 +1975,33 @@ fn main() {
         }
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let poll_ms = if app.held_nav.is_some()
-                || app.loading
-                || (app.dirty && app.frame_pending_since.is_some())
-            {
-                8
-            } else {
-                300
-            };
-            let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            let wl_fd = guard.connection_fd().as_raw_fd();
+            let mut pfds = [
+                libc::pollfd {
+                    fd: wl_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: app.decode_waker.fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: app.appearance.fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let poll_ms = app.poll_timeout_ms();
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
+            let wl = pfds[0].revents;
             if ret > 0 {
-                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                if (wl & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     drop(guard);
                     break;
                 }
-                if (pfd.revents & libc::POLLIN) != 0 {
+                if (wl & libc::POLLIN) != 0 {
                     if guard.read().is_err() {
                         break;
                     }

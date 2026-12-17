@@ -1,8 +1,8 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use image::{DynamicImage, ImageFormat, RgbaImage};
@@ -428,43 +428,110 @@ pub fn edited_copy_path(original: &Path) -> PathBuf {
     parent.join(format!("{stem}_copy{ext}"))
 }
 
-/// High-Performance Background Prefetcher & LRU Cache so ← / → zapping is instantaneous (< 2ms)!
+/// Work list of the decode thread. The main thread replaces `pending` wholesale on every
+/// navigation step, so requests for images the user already skipped past are dropped
+/// instead of being decoded in FIFO order ahead of the image they actually landed on.
+#[derive(Default)]
+struct DecodeQueue {
+    pending: VecDeque<PathBuf>,
+    shutdown: bool,
+}
+
+type DecodeShared = Arc<(Mutex<DecodeQueue>, Condvar)>;
+
+/// Background decoder + LRU cache so ← / → zapping is instant for prefetched neighbours.
 pub struct ImagePrefetcher {
-    req_tx: Sender<PathBuf>,
+    queue: DecodeShared,
     res_rx: Receiver<(PathBuf, Result<Arc<DecodedImage>, String>)>,
     cache: HashMap<PathBuf, Arc<DecodedImage>>,
     lru: VecDeque<PathBuf>,
-    in_flight: HashMap<PathBuf, ()>,
+    /// Paths handed to the worker whose result has not been drained yet (queued, being
+    /// decoded, or sitting in the result channel).
+    in_flight: HashSet<PathBuf>,
     max_entries: usize,
     max_bytes: usize,
     cached_bytes: usize,
 }
 
+impl Drop for ImagePrefetcher {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            q.shutdown = true;
+            q.pending.clear();
+        }
+        cvar.notify_all();
+    }
+}
+
 impl ImagePrefetcher {
-    pub fn spawn(max_entries: usize) -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<PathBuf>();
+    /// `wake` is called after every finished decode so the event loop can sleep on its fd.
+    pub fn spawn(max_entries: usize, wake: impl Fn() + Send + 'static) -> Self {
+        let queue: DecodeShared = Arc::new((Mutex::new(DecodeQueue::default()), Condvar::new()));
         let (res_tx, res_rx) = mpsc::channel::<(PathBuf, Result<Arc<DecodedImage>, String>)>();
 
+        let worker_queue = Arc::clone(&queue);
         let _ = thread::Builder::new()
             .name("vexel-img-decode".into())
-            .spawn(move || {
-                while let Ok(path) = req_rx.recv() {
-                    let res = decode_image_file(&path).map(Arc::new);
-                    if res_tx.send((path, res)).is_err() {
-                        break;
+            .spawn(move || loop {
+                let path = {
+                    let (lock, cvar) = &*worker_queue;
+                    let Ok(mut q) = lock.lock() else { return };
+                    loop {
+                        if q.shutdown {
+                            return;
+                        }
+                        if let Some(p) = q.pending.pop_front() {
+                            break p;
+                        }
+                        q = match cvar.wait(q) {
+                            Ok(q) => q,
+                            Err(_) => return,
+                        };
                     }
+                };
+                let res = decode_image_file(&path).map(Arc::new);
+                if res_tx.send((path, res)).is_err() {
+                    return;
                 }
+                wake();
             });
 
         Self {
-            req_tx,
+            queue,
             res_rx,
             cache: HashMap::new(),
             lru: VecDeque::new(),
-            in_flight: HashMap::new(),
+            in_flight: HashSet::new(),
             max_entries: max_entries.max(3),
             max_bytes: 256 * 1024 * 1024,
             cached_bytes: 0,
+        }
+    }
+
+    /// Replaces the decode queue: `current` (the image on screen) first, then `prefetch`
+    /// in priority order. Anything queued earlier that is not in the new list is dropped;
+    /// a decode already running is finished (and cached) but not restarted.
+    pub fn schedule(&mut self, current: Option<&Path>, prefetch: &[PathBuf]) {
+        let (lock, cvar) = &*self.queue;
+        let Ok(mut q) = lock.lock() else { return };
+        for stale in q.pending.drain(..) {
+            self.in_flight.remove(&stale);
+        }
+        for p in current
+            .into_iter()
+            .chain(prefetch.iter().map(PathBuf::as_path))
+        {
+            if self.cache.contains_key(p) || self.in_flight.contains(p) {
+                continue;
+            }
+            self.in_flight.insert(p.to_path_buf());
+            q.pending.push_back(p.to_path_buf());
+        }
+        let has_work = !q.pending.is_empty();
+        drop(q);
+        if has_work {
+            cvar.notify_one();
         }
     }
 
@@ -485,14 +552,6 @@ impl ImagePrefetcher {
     pub fn update_cached(&mut self, img: Arc<DecodedImage>) {
         let path = img.path.clone();
         self.insert(path, img);
-    }
-
-    pub fn request_prefetch(&mut self, path: &Path) {
-        if self.cache.contains_key(path) || self.in_flight.contains_key(path) {
-            return;
-        }
-        self.in_flight.insert(path.to_path_buf(), ());
-        let _ = self.req_tx.send(path.to_path_buf());
     }
 
     /// Drains finished background decodes and returns paths that arrived.
@@ -531,6 +590,35 @@ impl ImagePrefetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetcher_replaces_stale_requests_and_wakes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = Arc::clone(&wakes);
+        let mut pf = ImagePrefetcher::spawn(4, move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        });
+        let missing = |n: &str| PathBuf::from(format!("/nonexistent/vexel-{n}.png"));
+        pf.schedule(Some(&missing("a")), &[missing("b"), missing("c")]);
+        // Jump elsewhere: requests not started yet are dropped, the new one queued.
+        pf.schedule(Some(&missing("d")), &[]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while !seen.contains(&missing("d")) && std::time::Instant::now() < deadline {
+            seen.extend(pf.drain_ready().into_iter().map(|(p, r)| {
+                assert!(r.is_err());
+                p
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(seen.contains(&missing("d")));
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
+        // Nothing left in flight: dropped requests were forgotten, not leaked.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        pf.drain_ready();
+        assert!(pf.in_flight.is_empty());
+    }
 
     #[test]
     fn rotates_and_flips_pixels_losslessly() {
