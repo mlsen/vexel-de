@@ -384,7 +384,7 @@ pub struct SysControlWorker {
 impl SysControlWorker {
     pub fn spawn() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SysCmd>();
-        let (st_tx, st_rx) = mpsc::channel::<AudioNetStatus>();
+        let (st_tx, st_rx) = crate::waker::channel::<AudioNetStatus>();
 
         let _ = thread::Builder::new()
             .name("vexel-settings-sys".into())
@@ -500,7 +500,7 @@ pub struct NetworkWorker {
 impl NetworkWorker {
     pub fn spawn() -> Self {
         let (tx, cmd_rx) = mpsc::channel::<NetCmd>();
-        let (ev_tx, rx) = mpsc::channel::<NetEvent>();
+        let (ev_tx, rx) = crate::waker::channel::<NetEvent>();
 
         let _ = thread::Builder::new()
             .name("vexel-settings-net".into())
@@ -708,7 +708,7 @@ pub struct BluetoothWorker {
 impl BluetoothWorker {
     pub fn spawn() -> Self {
         let (tx, cmd_rx) = mpsc::channel::<BtCmd>();
-        let (ev_tx, rx) = mpsc::channel::<BtEvent>();
+        let (ev_tx, rx) = crate::waker::channel::<BtEvent>();
 
         let _ = thread::Builder::new()
             .name("vexel-settings-bt".into())
@@ -844,7 +844,7 @@ pub struct AudioWorker {
 impl AudioWorker {
     pub fn spawn() -> Self {
         let (tx, cmd_rx) = mpsc::channel::<AudioCmd>();
-        let (st_tx, rx) = mpsc::channel::<AudioSnapshot>();
+        let (st_tx, rx) = crate::waker::channel::<AudioSnapshot>();
 
         let _ = thread::Builder::new()
             .name("vexel-settings-audio".into())
@@ -954,7 +954,7 @@ pub struct PowerWorker {
 impl PowerWorker {
     pub fn spawn() -> Self {
         let (tx, cmd_rx) = mpsc::channel::<PowerCmd>();
-        let (ev_tx, rx) = mpsc::channel::<PowerEvent>();
+        let (ev_tx, rx) = crate::waker::channel::<PowerEvent>();
         let _ = thread::Builder::new()
             .name("vexel-settings-power".into())
             .spawn(move || {
@@ -1038,7 +1038,7 @@ pub struct TimeWorker {
 impl TimeWorker {
     pub fn spawn() -> Self {
         let (tx, cmd_rx) = mpsc::channel::<TimeCmd>();
-        let (ev_tx, rx) = mpsc::channel::<TimeEvent>();
+        let (ev_tx, rx) = crate::waker::channel::<TimeEvent>();
         let _ = thread::Builder::new()
             .name("vexel-settings-time".into())
             .spawn(move || {
@@ -1132,7 +1132,7 @@ pub struct ToolsWorker {
 impl ToolsWorker {
     pub fn spawn() -> Self {
         let (tx, cmd_rx) = mpsc::channel::<ToolsCmd>();
-        let (ev_tx, rx) = mpsc::channel::<ToolsEvent>();
+        let (ev_tx, rx) = crate::waker::channel::<ToolsEvent>();
         let _ = thread::Builder::new()
             .name("vexel-settings-tools".into())
             .spawn(move || {

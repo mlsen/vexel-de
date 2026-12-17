@@ -10,13 +10,14 @@ mod pages_tools;
 mod pages_users;
 mod ui;
 mod users;
+mod waker;
 mod wayland_handlers;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -40,7 +41,7 @@ use smithay_client_toolkit::{
     },
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::{
     BindAction, FontConfig, Keybind, Modifiers as VexelMods, OutputInfo, SnapZone, SystemStats,
@@ -78,6 +79,10 @@ use crate::ui::{
 };
 
 const BTN_LEFT: u32 = 0x110;
+/// Refresh interval of the sidebar WM summary (PSS, window count).
+const STATS_POLL: Duration = Duration::from_secs(10);
+/// Present anyway if a frame callback has not come back after this long.
+const FRAME_FALLBACK: Duration = Duration::from_millis(33);
 
 fn parse_page_arg() -> Option<String> {
     let mut args = std::env::args().skip(1);
@@ -191,7 +196,7 @@ struct SettingsApp {
     sidebar_scroll: f32,
     confirm_discard: bool,
     dragging_scrollbar: Option<(bool, f32)>,
-    wallpaper_tx: Sender<Option<String>>,
+    wallpaper_tx: waker::WakeSender<Option<String>>,
     wallpaper_rx: Receiver<Option<String>>,
     wallpaper_picking: bool,
 
@@ -266,7 +271,7 @@ impl SettingsApp {
             }
             users::UserOp::Delete { .. } => vexel_i18n::t("settings.users.done_delete"),
         };
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = waker::channel();
         self.users_state.busy = true;
         self.users_state.error = None;
         self.users_rx = Some(rx);
@@ -276,6 +281,64 @@ impl SettingsApp {
                 let _ = tx.send(users::run_op(&op).map(|()| done));
             });
         self.mark_dirty();
+    }
+
+    /// `poll()` timeout derived from the next real deadline; -1 (block) when idle.
+    /// Wayland events, worker results (eventfd), the control socket and theme changes
+    /// wake the loop through their fds.
+    fn poll_timeout_ms(&self) -> i32 {
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        let mut consider = |t: Instant| next = Some(next.map_or(t, |n: Instant| n.min(t)));
+        if self.dirty {
+            if self.frame_pending {
+                // Present without the frame callback after FRAME_FALLBACK (see main loop).
+                consider(self.last_commit + FRAME_FALLBACK);
+            } else if self.configured {
+                // Rendering failed (no buffer, ...): retry like the old idle poll did.
+                // Before the first configure, that event wakes us.
+                consider(now + Duration::from_millis(300));
+            }
+        }
+        if !self.frame_pending {
+            consider(self.last_poll + STATS_POLL);
+            if self.page == SettingsPage::DateTime {
+                // Live clock: wake right at the next second boundary.
+                let sub_us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_micros() as u64)
+                    .unwrap_or(0);
+                consider(now + Duration::from_micros(1_000_000 - sub_us + 1_000));
+            }
+        }
+        if let Some(until) = self.status_until {
+            consider(until);
+        }
+        let mut ms = match next {
+            // Round up so we do not wake a millisecond early and spin.
+            Some(t) => t
+                .saturating_duration_since(now)
+                .as_micros()
+                .div_ceil(1000)
+                .min(i32::MAX as u128) as i32,
+            None => -1,
+        };
+        let mut cap = |c: i32| {
+            if ms < 0 || c < ms {
+                ms = c;
+            }
+        };
+        if self.key_repeater.is_active() {
+            cap(self.key_repeater.poll_timeout_ms(i32::MAX));
+        }
+        if let Some(c) = self.appearance.max_sleep_ms() {
+            cap(c);
+        }
+        if waker::fd().is_none() {
+            // No eventfd: worker results can only be noticed by polling.
+            cap(300);
+        }
+        ms
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -1678,7 +1741,7 @@ impl SettingsApp {
                 if self.managed_nix_available && !self.managed_nix_busy {
                     let base = self.managed_nix_base.clone();
                     let cfg = self.managed_nix.clone();
-                    let (tx, rx) = mpsc::channel();
+                    let (tx, rx) = waker::channel();
                     self.managed_nix_busy = true;
                     self.managed_nix_rx = Some(rx);
                     self.set_status(vexel_i18n::t("settings.system.managed_applying"));
@@ -1992,7 +2055,7 @@ fn main() {
         (Vec::new(), Vec::new())
     };
 
-    let (wallpaper_tx, wallpaper_rx) = mpsc::channel::<Option<String>>();
+    let (wallpaper_tx, wallpaper_rx) = waker::channel::<Option<String>>();
     let mut search_input = TextInput::new();
     search_input.focused = false;
     let mut new_cmd_input = TextInput::new();
@@ -2131,8 +2194,8 @@ fn main() {
     info!("vexel-settings started (page={:?})", app.page);
 
     let mut last_clock_sec: i64 = unsafe { libc::time(std::ptr::null_mut()) };
-    // Last input / state change; worker replies are only polled quickly shortly after one.
-    let mut last_activity = Instant::now();
+    let mut loop_turns: u64 = 0;
+    let mut loop_turns_since = Instant::now();
 
     while !app.exit {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
@@ -2141,6 +2204,16 @@ fn main() {
         }
         if app.exit {
             break;
+        }
+        // Before the worker channels below are drained, so a result sent meanwhile
+        // leaves the eventfd readable for the next poll().
+        waker::drain();
+        loop_turns += 1;
+        if loop_turns_since.elapsed() >= Duration::from_secs(60) {
+            let secs = loop_turns_since.elapsed().as_secs();
+            debug!("event loop: {loop_turns} turns in {secs} s");
+            loop_turns = 0;
+            loop_turns_since = Instant::now();
         }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
@@ -2393,7 +2466,10 @@ fn main() {
             }
         }
 
-        if app.last_poll.elapsed() >= Duration::from_millis(10_000) {
+        // Sidebar WM summary (PSS, window count): refresh while the window is shown. A
+        // hidden window gets no frame callbacks, so `frame_pending` stays set and this
+        // (and the clock below) pause until it is shown again.
+        if !app.frame_pending && app.last_poll.elapsed() >= STATS_POLL {
             app.last_poll = Instant::now();
             if let Some(stats) = ipc_get_stats() {
                 let changed = app.stats.as_ref().is_none_or(|prev| {
@@ -2453,11 +2529,7 @@ fn main() {
             }
         }
 
-        if app.dirty && app.hover_damage_only.is_none() {
-            last_activity = Instant::now();
-        }
-        let can_present =
-            !app.frame_pending || app.last_commit.elapsed() >= Duration::from_millis(33);
+        let can_present = !app.frame_pending || app.last_commit.elapsed() >= FRAME_FALLBACK;
         if app.dirty && app.configured && can_present {
             app.render(&qh);
         }
@@ -2484,28 +2556,14 @@ fn main() {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: waker::fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
             let nfds = pfds.len() as libc::nfds_t;
-            let mut base_ms = if app.dirty && app.frame_pending {
-                8
-            } else if last_activity.elapsed() < Duration::from_secs(30) {
-                // Worker results arrive over channels without a wake fd: poll them quickly
-                // while something was going on recently ...
-                300
-            } else {
-                // ... and only lazily once the window has been idle for a while (theme and
-                // Wayland events still wake us immediately via their fds).
-                1000
-            };
-            if app.page == SettingsPage::DateTime && !app.frame_pending {
-                // Wake right at the next second boundary for the live clock.
-                let sub_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_millis() as i32)
-                    .unwrap_or(0);
-                base_ms = base_ms.min(1000 - sub_ms + 1);
-            }
-            let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
+            let poll_ms = app.poll_timeout_ms();
             let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
             if ret > 0 {
                 if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
@@ -2513,7 +2571,6 @@ fn main() {
                     break;
                 }
                 if (pfds[0].revents & libc::POLLIN) != 0 {
-                    last_activity = Instant::now();
                     if guard.read().is_err() {
                         break;
                     }
