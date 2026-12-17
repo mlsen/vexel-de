@@ -836,11 +836,9 @@ pub fn launch(app: &DesktopApp, files: &[PathBuf]) -> Result<(), String> {
         if let Some(dir) = files.first().and_then(|f| f.parent()) {
             cmd.current_dir(dir);
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => started = true,
+        cmd.stderr(Stdio::null());
+        match crate::fs_ops::spawn_detached(&mut cmd) {
+            Ok(()) => started = true,
             Err(e) => last_err = Some(format!("{}: {e}", argv[0])),
         }
     }

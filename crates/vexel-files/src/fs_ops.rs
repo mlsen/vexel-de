@@ -706,33 +706,47 @@ pub fn open_with_default_app(path: &Path) -> Result<String, String> {
         None
     };
     if let Some(bin) = fallback {
-        if Command::new(sibling_binary(bin)).arg(path).spawn().is_ok() {
+        if spawn_detached(Command::new(sibling_binary(bin)).arg(path)).is_ok() {
             return Ok(bin.to_string());
         }
     }
-    Command::new("xdg-open")
-        .arg(path)
-        .spawn()
+    spawn_detached(Command::new("xdg-open").arg(path))
         .map(|_| "xdg-open".to_string())
         .map_err(|e| e.to_string())
 }
 
+/// Starts an app that outlives this window: no stdin/stdout (in picker mode the
+/// portal reads our stdout until it closes, so a terminal started from the picker
+/// would hold up the answer), its own process group (the portal kills the picker's
+/// group on Close) and a thread that reaps it (no zombies while we keep running).
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("vexel-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 pub fn open_in_editor(path: &Path) -> bool {
-    Command::new(sibling_binary("vexel-edit"))
-        .arg(path)
-        .spawn()
-        .is_ok()
+    spawn_detached(Command::new(sibling_binary("vexel-edit")).arg(path)).is_ok()
 }
 
 pub fn open_terminal_in(dir: &Path) {
-    if Command::new(sibling_binary("vexel-term"))
-        .args(["--cwd", &dir.to_string_lossy()])
-        .spawn()
-        .is_ok()
+    if spawn_detached(
+        Command::new(sibling_binary("vexel-term")).args(["--cwd", &dir.to_string_lossy()]),
+    )
+    .is_ok()
     {
         return;
     }
-    let _ = Command::new("foot").current_dir(dir).spawn();
+    let _ = spawn_detached(Command::new("foot").current_dir(dir));
 }
 
 pub fn unique_dir_path(dest_dir: &Path, name: &str) -> PathBuf {
