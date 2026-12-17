@@ -61,26 +61,35 @@ pub struct DndIn {
     pub accepts: bool,
 }
 
-pub fn decode_uri(uri: &str) -> Option<PathBuf> {
-    let rest = uri.trim().strip_prefix("file://")?;
-    // Skip an optional host part (file://hostname/path).
-    let path = &rest[rest.find('/')?..];
-    let bytes = path.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// Decodes `%XX` escapes byte-wise; anything that is not a valid escape stays as is.
+pub fn percent_decode_bytes(input: &[u8]) -> Vec<u8> {
+    fn hex(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
+    let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&path[i + 1..i + 3], 16) {
-                out.push(b);
+    while i < input.len() {
+        if input[i] == b'%' && i + 2 < input.len() {
+            if let (Some(h), Some(l)) = (hex(input[i + 1]), hex(input[i + 2])) {
+                out.push(h << 4 | l);
                 i += 3;
                 continue;
             }
         }
-        out.push(bytes[i]);
+        out.push(input[i]);
         i += 1;
     }
+    out
+}
+
+pub fn decode_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    // Skip an optional host part (file://hostname/path).
+    let path = &rest[rest.find('/')?..];
     use std::os::unix::ffi::OsStringExt;
-    Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    Some(PathBuf::from(std::ffi::OsString::from_vec(
+        percent_decode_bytes(path.as_bytes()),
+    )))
 }
 
 /// Parses `text/uri-list` (or the URI lines of `x-special/gnome-copied-files`).
@@ -496,6 +505,18 @@ impl DataSourceHandler for FilesApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percent_decoding_is_byte_wise_and_never_panics() {
+        assert_eq!(percent_decode_bytes(b"a%20b%C3%BC"), "a bü".as_bytes());
+        // `%` before a multi-byte character used to panic (str slicing).
+        assert_eq!(percent_decode_bytes("%äx".as_bytes()), "%äx".as_bytes());
+        assert_eq!(decode_uri("file:///tmp/%ä"), Some(PathBuf::from("/tmp/%ä")));
+        // from_str_radix accepted a sign.
+        assert_eq!(percent_decode_bytes(b"%+1"), b"%+1");
+        assert_eq!(percent_decode_bytes(b"100%"), b"100%");
+        assert_eq!(percent_decode_bytes(b"%4"), b"%4");
+    }
 
     #[test]
     fn uri_roundtrip_and_parsing() {
