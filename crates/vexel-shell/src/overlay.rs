@@ -7,7 +7,7 @@ use vexel_ui::{
 
 use crate::apps::{find_app_for_id, fuzzy_score, score_desktop_app, substring_score, DesktopApp};
 use crate::calc::evaluate_math;
-use crate::emoji::search_emojis;
+use crate::emoji::{search_emojis, EmojiEntry};
 use crate::ipc_client;
 use crate::taskbar::HitRect;
 
@@ -131,6 +131,22 @@ fn rows_that_fit(m: &ListMetrics, sections: impl Iterator<Item = OverlaySection>
         cy += m.row_h + m.row_gap;
     }
     n.max(1)
+}
+
+/// One emoji result row: glyph, its name in the UI language, and the short copy hint
+/// (the search keywords are only matched, never shown).
+fn emoji_item(e: &EmojiEntry, locale: &str, copy_hint: &str) -> OverlayItem {
+    OverlayItem {
+        badge: e.glyph.to_string(),
+        icon_name: String::new(),
+        icon_kind: LauncherIconKind::Emoji,
+        section: OverlaySection::Emoji,
+        title: e.display_name(locale).to_string(),
+        subtitle: copy_hint.to_string(),
+        tag: "EMOJI",
+        is_calc: false,
+        action: OverlayAction::CopyEmoji(e.glyph.to_string()),
+    }
 }
 
 /// Orders scored results by relevance while keeping each section contiguous: sections are
@@ -556,19 +572,10 @@ impl OverlayState {
         if self.kind == OverlayKind::Emoji {
             let sub = q.strip_prefix(':').unwrap_or(q).trim();
             let copy_hint = vexel_i18n::t("shell.overlay.emoji_subtitle");
+            let locale = vexel_i18n::current_locale();
             self.items = search_emojis(sub)
                 .into_iter()
-                .map(|e| OverlayItem {
-                    badge: e.glyph.to_string(),
-                    icon_name: String::new(),
-                    icon_kind: LauncherIconKind::Emoji,
-                    section: OverlaySection::Emoji,
-                    title: e.name.to_string(),
-                    subtitle: format!("{} · {copy_hint}", e.keywords),
-                    tag: "EMOJI",
-                    is_calc: false,
-                    action: OverlayAction::CopyEmoji(e.glyph.to_string()),
-                })
+                .map(|e| emoji_item(e, &locale, &copy_hint))
                 .collect();
             self.selected = self.selected.min(self.items.len().saturating_sub(1));
             self.scroll_offset = 0;
@@ -579,19 +586,10 @@ impl OverlayState {
         // Launcher mode:
         if let Some(sub) = q.strip_prefix(':') {
             let copy_hint = vexel_i18n::t("shell.overlay.emoji_subtitle");
+            let locale = vexel_i18n::current_locale();
             self.items = search_emojis(sub.trim())
                 .into_iter()
-                .map(|e| OverlayItem {
-                    badge: e.glyph.to_string(),
-                    icon_name: String::new(),
-                    icon_kind: LauncherIconKind::Emoji,
-                    section: OverlaySection::Emoji,
-                    title: e.name.to_string(),
-                    subtitle: format!("{} · {copy_hint}", e.keywords),
-                    tag: "EMOJI",
-                    is_calc: false,
-                    action: OverlayAction::CopyEmoji(e.glyph.to_string()),
-                })
+                .map(|e| emoji_item(e, &locale, &copy_hint))
                 .collect();
             self.selected = self.selected.min(self.items.len().saturating_sub(1));
             self.scroll_offset = 0;
