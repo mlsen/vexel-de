@@ -1769,6 +1769,36 @@ impl FilesApp {
         self.spawn_file_batch(sources, dst_dir, is_cut, verb);
     }
 
+    /// A file path typed into the address bar: opens its folder with the file
+    /// selected. In a file dialog it picks the file (open mode) or takes its name
+    /// (save mode, also for a file that does not exist yet). False if there is
+    /// nothing to go to.
+    fn open_path_to_file(&mut self, path: &Path) -> bool {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        let save = self.chooser.as_ref().is_some_and(|o| o.save);
+        if !parent.is_dir() || !(path.exists() || save) {
+            return false;
+        }
+        let name = name.to_string_lossy().into_owned();
+        self.navigate_active(parent.to_path_buf());
+        self.select_entry_by_name(&name);
+        if save {
+            self.set_chooser_name(&name);
+            return true;
+        }
+        // Accept only if the file really is the selected entry (a filter may hide it).
+        let selected = {
+            let p = self.tab().active();
+            p.entries.get(p.selected).is_some_and(|e| e.path == path)
+        };
+        if self.chooser.as_ref().is_some_and(|o| !o.directory) && selected {
+            self.chooser_accept();
+        }
+        true
+    }
+
     fn select_entry_by_name(&mut self, name: &str) {
         let (vis, cols) = self.active_pane_dims();
         let pane = self.tab_mut().active_mut();
@@ -3189,7 +3219,7 @@ impl FilesApp {
                 };
                 if expanded.is_dir() {
                     self.navigate_active(expanded);
-                } else {
+                } else if !self.open_path_to_file(&expanded) {
                     self.set_status(vexel_i18n::tf(
                         "files.status.path_not_found",
                         &[("path", &text)],
