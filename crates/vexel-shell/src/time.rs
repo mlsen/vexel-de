@@ -3,6 +3,12 @@
 /// Tracks `/etc/localtime` (symlink target + mtime) and `$TZ` and invokes `libc::tzset()`
 /// whenever the system timezone changes, because glibc's `localtime_r` does not reload
 /// timezone data automatically after startup.
+///
+/// A session-wide `$TZ` (e.g. `TZ=Europe/Berlin` or `TZ=:/etc/localtime`) would pin the
+/// shell to the zone of login time: glibc's `tzset()` returns early while the `TZ` string is
+/// unchanged. Once `/etc/localtime` changes while the shell runs (timezone picked in Settings
+/// via `timedated`), the shell drops its inherited `$TZ` so it — and every app it launches
+/// afterwards — follows the system zone.
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -22,6 +28,19 @@ static LAST_FS_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 /// The main loop wakes on every input event; the on-disk timezone check (readlink + lstat +
 /// env lookup) only needs to run occasionally — `timedate1` signals stay immediate.
 const FS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+impl TzStamp {
+    /// `/etc/localtime` points elsewhere or was rewritten (ignores `$TZ`).
+    fn system_zone_differs(&self, other: &TzStamp) -> bool {
+        self.link != other.link || self.mtime != other.mtime
+    }
+}
+
+/// Whether `$TZ` must be dropped before `tzset()`: it is set, and the system zone changed
+/// since the last refresh. At startup (`prev == None`) an inherited `$TZ` is respected.
+fn should_drop_tz_env(prev: Option<&TzStamp>, now: &TzStamp) -> bool {
+    now.tz_env.is_some() && prev.is_some_and(|p| p.system_zone_differs(now))
+}
 
 fn current_tz_stamp() -> TzStamp {
     let tz_env = std::env::var("TZ").ok();
@@ -65,10 +84,18 @@ extern "C" {
 
 /// Returns the current local broken-down time, refreshing glibc's timezone cache when needed.
 pub fn local_now_tm() -> libc::tm {
-    let stamp = current_tz_stamp();
+    let mut stamp = current_tz_stamp();
     let mut guard = TZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         if guard.as_ref() != Some(&stamp) {
+            if should_drop_tz_env(guard.as_ref(), &stamp) {
+                // Care for the env mutation: the shell's own clock/calendar code is the only
+                // `$TZ` reader (all calls go through here, under `TZ_LOCK`); std's env and
+                // `Command` access are synchronized with `remove_var`, and glibc's `unsetenv`
+                // never frees the strings a concurrent C `getenv` could still be reading.
+                std::env::remove_var("TZ");
+                stamp.tz_env = None;
+            }
             tzset();
             *guard = Some(stamp);
         }
@@ -88,4 +115,36 @@ pub fn local_clock_strings() -> (String, String) {
         tm.tm_mday.max(1) as u32,
     );
     (time_str, date_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stamp(tz: Option<&str>, link: &str, mtime_secs: u64) -> TzStamp {
+        TzStamp {
+            tz_env: tz.map(str::to_string),
+            link: Some(PathBuf::from(link)),
+            mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime_secs)),
+        }
+    }
+
+    #[test]
+    fn inherited_tz_is_dropped_only_after_a_runtime_zone_change() {
+        let berlin = stamp(Some("Europe/Berlin"), "/etc/zoneinfo/Europe/Berlin", 10);
+        // Startup: respect the session's $TZ.
+        assert!(!should_drop_tz_env(None, &berlin));
+        // Nothing changed on disk.
+        assert!(!should_drop_tz_env(Some(&berlin), &berlin));
+        // Settings switched the system zone: the symlink target moved.
+        let tokyo = stamp(Some("Europe/Berlin"), "/etc/zoneinfo/Asia/Tokyo", 20);
+        assert!(should_drop_tz_env(Some(&berlin), &tokyo));
+        // Rewritten in place (same target, new mtime), e.g. with TZ=:/etc/localtime.
+        let colon = stamp(Some(":/etc/localtime"), "/etc/zoneinfo/Europe/Berlin", 10);
+        let rewritten = stamp(Some(":/etc/localtime"), "/etc/zoneinfo/Europe/Berlin", 30);
+        assert!(should_drop_tz_env(Some(&colon), &rewritten));
+        // No $TZ: plain tzset() already rereads /etc/localtime.
+        let unset = stamp(None, "/etc/zoneinfo/Asia/Tokyo", 20);
+        assert!(!should_drop_tz_env(Some(&berlin), &unset));
+    }
 }
