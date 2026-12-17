@@ -76,11 +76,7 @@ impl ClipEntry {
                     .unwrap_or("image.png");
                 let kb = (*bytes_len + 512) / 1024;
                 let img_lbl = vexel_i18n::t("ux.clip_image_png");
-                let hint_lbl = vexel_i18n::t("ux.clip_image_hint");
-                (
-                    format!("{img_lbl}: {name}"),
-                    format!("{kb} KiB · {hint_lbl}"),
-                )
+                (format!("{img_lbl}: {name}"), format!("{kb} KiB"))
             }
         }
     }

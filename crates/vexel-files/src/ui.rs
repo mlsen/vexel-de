@@ -1263,13 +1263,19 @@ impl FilesRenderer {
                 .network_proto
                 .map(|pr| format!("[{}]  ", pr.badge()))
                 .unwrap_or_default();
-            let counts = vexel_i18n::tf(
-                "files.status_counts",
-                &[
-                    ("dirs", &dirs.to_string()),
-                    ("files", &files.to_string()),
-                    ("size", &format_size(total_sz)),
-                ],
+            let dirs_lbl = if dirs == 1 {
+                vexel_i18n::t("files.unit_folder_one")
+            } else {
+                vexel_i18n::t("files.unit_folder_many")
+            };
+            let files_lbl = if files == 1 {
+                vexel_i18n::t("files.unit_file_one")
+            } else {
+                vexel_i18n::t("files.unit_file_many")
+            };
+            let counts = format!(
+                "{dirs} {dirs_lbl}, {files} {files_lbl} ({})",
+                format_size(total_sz)
             );
             let git_tag = p
                 .git
@@ -1683,30 +1689,47 @@ impl FilesRenderer {
 
                 let bx = r.x + (6.0 * s).round() as i32;
                 let by = r.y + (r.h - badge_s) / 2;
-                canvas.fill_rounded_rect(
+                let icon_col = if is_cur {
+                    accent
+                } else if dim {
+                    text_mut
+                } else {
+                    text_sec
+                };
+                if !draw_sidebar_place_icon(
+                    canvas,
+                    &place.badge,
                     bx as f32,
                     by as f32,
                     badge_s as f32,
-                    badge_s as f32,
-                    (3.0 * s).clamp(2.0, 6.0),
-                    if is_cur { accent } else { surface },
-                );
-                text.draw_text(
-                    canvas,
-                    &place.badge,
-                    bx,
-                    by,
-                    badge_s,
-                    badge_s,
-                    TextStyle {
-                        font_family: Some(&mono_font),
-                        monospace: true,
-                        size: (small_sz * 0.76).max(8.5),
-                        bold: true,
-                        color: if is_cur { accent_txt } else { accent },
-                        align: TextAlign::Center,
-                    },
-                );
+                    icon_col,
+                    s,
+                ) {
+                    canvas.fill_rounded_rect(
+                        bx as f32,
+                        by as f32,
+                        badge_s as f32,
+                        badge_s as f32,
+                        (3.0 * s).clamp(2.0, 6.0),
+                        if is_cur { accent } else { surface },
+                    );
+                    text.draw_text(
+                        canvas,
+                        &place.badge,
+                        bx,
+                        by,
+                        badge_s,
+                        badge_s,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: (small_sz * 0.76).max(8.5),
+                            bold: true,
+                            color: if is_cur { accent_txt } else { accent },
+                            align: TextAlign::Center,
+                        },
+                    );
+                }
                 let mut label_w = r.w - badge_s - (20.0 * s).round() as i32;
                 let mut right_edge = r.x + r.w - (8.0 * s).round() as i32;
                 if let Some(side) = side_hit {
@@ -2310,19 +2333,13 @@ impl FilesRenderer {
                 canvas.fill_rect_fast(px, body_y, line_t, body_h, border);
             }
 
-            // Column / Sort Header Row
-            canvas.fill_rect_fast(px, body_y, pw, hdr_h, surface);
-            canvas.fill_rect_fast(
-                px,
-                body_y + hdr_h - line_t,
-                pw,
-                line_t,
-                if dual_pane && is_active_pane {
-                    accent
-                } else {
-                    border
-                },
-            );
+            let show_col_header = pane.view_mode == ViewMode::List;
+            let show_pane_strip = dual_pane && !show_col_header;
+            let top_hdr_h = if show_col_header || show_pane_strip {
+                hdr_h
+            } else {
+                0
+            };
 
             let mod_w = if pw >= (520.0 * s) as i32 {
                 (132.0 * s).round() as i32
@@ -2338,84 +2355,151 @@ impl FilesRenderer {
             let sb_w = (10.0 * s).round() as i32;
             let name_w = (pw - size_w - kind_w - mod_w - sb_w - (12.0 * s).round() as i32).max(90);
 
-            let arrow = if pane.sort_asc { " ▲" } else { " ▼" };
-            let cols: [(SortColumn, String, i32, i32, TextAlign); 4] = [
-                (
-                    SortColumn::Name,
-                    vexel_i18n::t("files.col_name"),
-                    px + (10.0 * s).round() as i32,
-                    name_w,
-                    TextAlign::Left,
-                ),
-                (
-                    SortColumn::Size,
-                    vexel_i18n::t("files.col_size"),
-                    px + (10.0 * s).round() as i32 + name_w,
-                    size_w,
-                    TextAlign::Right,
-                ),
-                (
-                    SortColumn::Kind,
-                    vexel_i18n::t("files.col_type"),
-                    px + (10.0 * s).round() as i32 + name_w + size_w,
-                    kind_w,
-                    TextAlign::Center,
-                ),
-                (
-                    SortColumn::Modified,
-                    vexel_i18n::t("files.col_modified"),
-                    px + (10.0 * s).round() as i32 + name_w + size_w + kind_w,
-                    mod_w,
-                    TextAlign::Right,
-                ),
-            ];
-
-            for (col_id, label, cx, cw, align) in cols {
-                if cw <= 0 {
-                    continue;
-                }
-                let r = Rect {
-                    x: cx,
-                    y: body_y,
-                    w: cw,
-                    h: hdr_h,
-                };
-                let hit = UiHit::SortBy(p_idx, col_id);
-                if self.hovered.as_ref() == Some(&hit) {
-                    canvas.fill_rounded_rect(
-                        r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
+            if show_col_header {
+                // Column / Sort Header Row (List view only)
+                canvas.fill_rect_fast(px, body_y, pw, hdr_h, surface);
+                if dual_pane && is_active_pane {
+                    canvas.fill_rect_fast(
+                        px,
+                        body_y,
+                        pw,
+                        (2.0 * s).round().max(2.0) as i32,
+                        accent,
                     );
                 }
-                let txt = if pane.sort_col == col_id {
-                    format!("{label}{arrow}")
-                } else {
-                    label.to_string()
-                };
-                text.draw_text(
+                canvas.fill_rect_fast(
+                    px,
+                    body_y + hdr_h - line_t,
+                    pw,
+                    line_t,
+                    if dual_pane && is_active_pane {
+                        accent
+                    } else {
+                        border
+                    },
+                );
+
+                let arrow = if pane.sort_asc { " ▲" } else { " ▼" };
+                let cols: [(SortColumn, String, i32, i32, TextAlign); 4] = [
+                    (
+                        SortColumn::Name,
+                        vexel_i18n::t("files.col_name"),
+                        px + (10.0 * s).round() as i32,
+                        name_w,
+                        TextAlign::Left,
+                    ),
+                    (
+                        SortColumn::Size,
+                        vexel_i18n::t("files.col_size"),
+                        px + (10.0 * s).round() as i32 + name_w,
+                        size_w,
+                        TextAlign::Right,
+                    ),
+                    (
+                        SortColumn::Kind,
+                        vexel_i18n::t("files.col_type"),
+                        px + (10.0 * s).round() as i32 + name_w + size_w,
+                        kind_w,
+                        TextAlign::Center,
+                    ),
+                    (
+                        SortColumn::Modified,
+                        vexel_i18n::t("files.col_modified"),
+                        px + (10.0 * s).round() as i32 + name_w + size_w + kind_w,
+                        mod_w,
+                        TextAlign::Right,
+                    ),
+                ];
+
+                for (col_id, label, cx, cw, align) in cols {
+                    if cw <= 0 {
+                        continue;
+                    }
+                    let r = Rect {
+                        x: cx,
+                        y: body_y,
+                        w: cw,
+                        h: hdr_h,
+                    };
+                    let hit = UiHit::SortBy(p_idx, col_id);
+                    if self.hovered.as_ref() == Some(&hit) {
+                        canvas.fill_rounded_rect(
+                            r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
+                        );
+                    }
+                    let txt = if pane.sort_col == col_id {
+                        format!("{label}{arrow}")
+                    } else {
+                        label.to_string()
+                    };
+                    text.draw_text(
+                        canvas,
+                        &txt,
+                        r.x + (4.0 * s).round() as i32,
+                        r.y,
+                        (r.w - (8.0 * s).round() as i32).max(12),
+                        r.h,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: (small_sz * 0.92).max(9.5),
+                            bold: pane.sort_col == col_id,
+                            color: if pane.sort_col == col_id {
+                                accent
+                            } else {
+                                text_sec
+                            },
+                            align,
+                        },
+                    );
+                    self.hit_zones.push((r, hit));
+                }
+            } else if show_pane_strip {
+                // Dual-pane Icons view: show clean active-pane path strip instead of List columns
+                canvas.fill_rect_fast(px, body_y, pw, hdr_h, surface);
+                if is_active_pane {
+                    canvas.fill_rect_fast(
+                        px,
+                        body_y,
+                        pw,
+                        (2.0 * s).round().max(2.0) as i32,
+                        accent,
+                    );
+                }
+                canvas.fill_rect_fast(
+                    px,
+                    body_y + hdr_h - line_t,
+                    pw,
+                    line_t,
+                    if is_active_pane { accent } else { border },
+                );
+                let pane_label = pane
+                    .dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| pane.dir.to_string_lossy().into_owned());
+                text.draw_text_ellipsized(
                     canvas,
-                    &txt,
-                    r.x + (4.0 * s).round() as i32,
-                    r.y,
-                    (r.w - (8.0 * s).round() as i32).max(12),
-                    r.h,
+                    &pane_label,
+                    px + (10.0 * s).round() as i32,
+                    body_y,
+                    (pw - (20.0 * s).round() as i32).max(20),
+                    hdr_h,
                     TextStyle {
                         font_family: Some(&ui_font),
                         monospace: false,
                         size: (small_sz * 0.92).max(9.5),
-                        bold: pane.sort_col == col_id,
-                        color: if pane.sort_col == col_id {
-                            accent
-                        } else {
-                            text_sec
-                        },
-                        align,
+                        bold: is_active_pane,
+                        color: if is_active_pane { accent } else { text_sec },
+                        align: TextAlign::Left,
                     },
                 );
-                self.hit_zones.push((r, hit));
             }
 
-            let mut list_y = body_y + hdr_h;
-            let mut list_h = (body_h - hdr_h).max(20);
+            let mut list_y = body_y + top_hdr_h;
+            let mut list_h = (body_h - top_hdr_h).max(20);
 
             if let Some(banner) = pane.banner {
                 let bh = (36.0 * s).round() as i32;
@@ -4394,6 +4478,293 @@ fn git_color(
         Mark::Renamed => accent,
         Mark::Deleted | Mark::Conflict => err,
         Mark::Ignored => info,
+    }
+}
+
+/// Draws crisp minimalist vector sidebar icons (matching `vexel-settings`), returning `true`
+/// when handled or `false` to fall back to the 2-letter text pill for unknown badges.
+fn draw_sidebar_place_icon(
+    canvas: &mut Canvas,
+    badge: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    col: Color,
+    s: f32,
+) -> bool {
+    let cx = x + size * 0.5;
+    let cy = y + size * 0.5;
+    let r = (size * 0.36).max(4.5);
+    let sw = (1.35 * s).max(1.1);
+    match badge {
+        // Home: house silhouette
+        "HM" => {
+            canvas.draw_polyline_aa(
+                &[
+                    (cx - r, cy - r * 0.05),
+                    (cx, cy - r * 0.95),
+                    (cx + r, cy - r * 0.05),
+                ],
+                sw,
+                col,
+            );
+            canvas.draw_polyline_aa(
+                &[
+                    (cx - r * 0.68, cy - r * 0.05),
+                    (cx - r * 0.68, cy + r * 0.85),
+                    (cx + r * 0.68, cy + r * 0.85),
+                    (cx + r * 0.68, cy - r * 0.05),
+                ],
+                sw,
+                col,
+            );
+            true
+        }
+        // Recent: clock face
+        "RC" => {
+            let mut pts = Vec::with_capacity(17);
+            for i in 0..=16 {
+                let a = (i as f32 / 16.0) * std::f32::consts::TAU;
+                pts.push((cx + r * 0.88 * a.cos(), cy + r * 0.88 * a.sin()));
+            }
+            canvas.draw_polyline_aa(&pts, sw, col);
+            canvas.draw_polyline_aa(
+                &[(cx, cy - r * 0.52), (cx, cy), (cx + r * 0.42, cy + r * 0.2)],
+                sw,
+                col,
+            );
+            true
+        }
+        // Desktop: monitor frame + stand
+        "DK" => {
+            canvas.stroke_rounded_rect(
+                cx - r,
+                cy - r * 0.82,
+                r * 2.0,
+                r * 1.28,
+                (2.0 * s).max(1.5),
+                sw,
+                col,
+            );
+            canvas.draw_line_aa(cx, cy + r * 0.46, cx, cy + r * 0.85, sw, col);
+            canvas.draw_line_aa(
+                cx - r * 0.48,
+                cy + r * 0.85,
+                cx + r * 0.48,
+                cy + r * 0.85,
+                sw,
+                col,
+            );
+            true
+        }
+        // Documents: page outline + text lines
+        "DO" => {
+            canvas.stroke_rounded_rect(
+                cx - r * 0.72,
+                cy - r * 0.9,
+                r * 1.44,
+                r * 1.8,
+                (1.8 * s).max(1.2),
+                sw,
+                col,
+            );
+            canvas.draw_line_aa(
+                cx - r * 0.36,
+                cy - r * 0.3,
+                cx + r * 0.36,
+                cy - r * 0.3,
+                sw,
+                col,
+            );
+            canvas.draw_line_aa(
+                cx - r * 0.36,
+                cy + r * 0.1,
+                cx + r * 0.36,
+                cy + r * 0.1,
+                sw,
+                col,
+            );
+            canvas.draw_line_aa(
+                cx - r * 0.36,
+                cy + r * 0.5,
+                cx + r * 0.16,
+                cy + r * 0.5,
+                sw,
+                col,
+            );
+            true
+        }
+        // Downloads: down arrow + tray
+        "DL" => {
+            canvas.draw_line_aa(cx, cy - r * 0.85, cx, cy + r * 0.35, sw, col);
+            canvas.draw_polyline_aa(
+                &[
+                    (cx - r * 0.48, cy - r * 0.05),
+                    (cx, cy + r * 0.42),
+                    (cx + r * 0.48, cy - r * 0.05),
+                ],
+                sw,
+                col,
+            );
+            canvas.draw_polyline_aa(
+                &[
+                    (cx - r * 0.85, cy + r * 0.45),
+                    (cx - r * 0.85, cy + r * 0.82),
+                    (cx + r * 0.85, cy + r * 0.82),
+                    (cx + r * 0.85, cy + r * 0.45),
+                ],
+                sw,
+                col,
+            );
+            true
+        }
+        // Pictures: photo frame + mountain peak
+        "IM" => {
+            canvas.stroke_rounded_rect(
+                cx - r * 0.92,
+                cy - r * 0.76,
+                r * 1.84,
+                r * 1.52,
+                (2.0 * s).max(1.5),
+                sw,
+                col,
+            );
+            canvas.draw_polyline_aa(
+                &[
+                    (cx - r * 0.72, cy + r * 0.55),
+                    (cx - r * 0.18, cy - r * 0.08),
+                    (cx + r * 0.18, cy + r * 0.28),
+                    (cx + r * 0.46, cy + r * 0.02),
+                    (cx + r * 0.75, cy + r * 0.55),
+                ],
+                sw,
+                col,
+            );
+            true
+        }
+        // Code: `< >` brackets
+        "CD" => {
+            canvas.draw_polyline_aa(
+                &[
+                    (cx - r * 0.25, cy - r * 0.62),
+                    (cx - r * 0.88, cy),
+                    (cx - r * 0.25, cy + r * 0.62),
+                ],
+                sw,
+                col,
+            );
+            canvas.draw_polyline_aa(
+                &[
+                    (cx + r * 0.25, cy - r * 0.62),
+                    (cx + r * 0.88, cy),
+                    (cx + r * 0.25, cy + r * 0.62),
+                ],
+                sw,
+                col,
+            );
+            true
+        }
+        // Filesystem root / Drives: disk enclosure + LED dot
+        "/" | "HD" | "USB" | "DSK" => {
+            canvas.stroke_rounded_rect(
+                cx - r * 0.92,
+                cy - r * 0.52,
+                r * 1.84,
+                r * 1.04,
+                (2.2 * s).max(1.5),
+                sw,
+                col,
+            );
+            canvas.fill_rounded_rect(
+                cx + r * 0.34,
+                cy - r * 0.14,
+                r * 0.28,
+                r * 0.28,
+                r * 0.14,
+                col,
+            );
+            true
+        }
+        // Trash: bin lid + basket
+        "TR" => {
+            canvas.draw_line_aa(
+                cx - r * 0.82,
+                cy - r * 0.52,
+                cx + r * 0.82,
+                cy - r * 0.52,
+                sw,
+                col,
+            );
+            canvas.draw_line_aa(
+                cx - r * 0.3,
+                cy - r * 0.82,
+                cx + r * 0.3,
+                cy - r * 0.82,
+                sw,
+                col,
+            );
+            canvas.draw_polyline_aa(
+                &[
+                    (cx - r * 0.62, cy - r * 0.45),
+                    (cx - r * 0.5, cy + r * 0.82),
+                    (cx + r * 0.5, cy + r * 0.82),
+                    (cx + r * 0.62, cy - r * 0.45),
+                ],
+                sw,
+                col,
+            );
+            canvas.draw_line_aa(
+                cx - r * 0.18,
+                cy - r * 0.15,
+                cx - r * 0.14,
+                cy + r * 0.52,
+                sw,
+                col,
+            );
+            canvas.draw_line_aa(
+                cx + r * 0.18,
+                cy - r * 0.15,
+                cx + r * 0.14,
+                cy + r * 0.52,
+                sw,
+                col,
+            );
+            true
+        }
+        // Bookmarks: ribbon bookmark
+        "BM" => {
+            canvas.draw_polyline_aa(
+                &[
+                    (cx - r * 0.58, cy - r * 0.84),
+                    (cx + r * 0.58, cy - r * 0.84),
+                    (cx + r * 0.58, cy + r * 0.84),
+                    (cx, cy + r * 0.38),
+                    (cx - r * 0.58, cy + r * 0.84),
+                    (cx - r * 0.58, cy - r * 0.84),
+                ],
+                sw,
+                col,
+            );
+            true
+        }
+        // Music / Videos / generic folder
+        "MU" | "VD" => {
+            canvas.draw_polyline_aa(
+                &[
+                    (cx - r * 0.88, cy - r * 0.58),
+                    (cx - r * 0.25, cy - r * 0.58),
+                    (cx - r * 0.05, cy - r * 0.35),
+                    (cx + r * 0.88, cy - r * 0.35),
+                    (cx + r * 0.88, cy + r * 0.66),
+                    (cx - r * 0.88, cy + r * 0.66),
+                    (cx - r * 0.88, cy - r * 0.58),
+                ],
+                sw,
+                col,
+            );
+            true
+        }
+        _ => false,
     }
 }
 

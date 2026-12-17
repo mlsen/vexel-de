@@ -1087,14 +1087,30 @@ impl SettingsRenderer {
             );
             ny += nav_h + nav_gap;
         }
-        // Subtle sidebar scroll indicator when scrollable
+        // Clearly visible sidebar scroll indicator + subtle bottom cue when more items exist below
         if self.sidebar_max_scroll > 1.0 {
-            let track_x = sb_w - 4.0 * s;
+            let track_x = sb_w - 6.0 * s;
+            let track_w = 3.5 * s;
             let thumb_frac = (avail_nav_h / total_nav_h).clamp(0.15, 1.0);
-            let thumb_h = (avail_nav_h * thumb_frac).max(18.0 * s);
+            let thumb_h = (avail_nav_h * thumb_frac).max(20.0 * s);
             let scroll_frac = (sb_scroll_px / (total_nav_h - avail_nav_h).max(1.0)).clamp(0.0, 1.0);
             let thumb_y = nav_top + (avail_nav_h - thumb_h) * scroll_frac;
-            canvas.fill_rounded_rect(track_x, thumb_y, 2.5 * s, thumb_h, 1.5 * s, c_border);
+            canvas.fill_rounded_rect(
+                track_x,
+                nav_top + 2.0 * s,
+                track_w,
+                (avail_nav_h - 4.0 * s).max(1.0),
+                track_w * 0.5,
+                c_border.with_alpha(95),
+            );
+            canvas.fill_rounded_rect(
+                track_x,
+                thumb_y,
+                track_w,
+                thumb_h,
+                track_w * 0.5,
+                c_muted.with_alpha(190),
+            );
         }
 
         // Clip the scrolled nav list: repaint the header band above it and the footer band
@@ -1183,10 +1199,15 @@ impl SettingsRenderer {
                     align: TextAlign::Left,
                 },
             );
+            let win_summary_key = if stats.window_count == 1 {
+                "settings.sidebar_scale_window_one"
+            } else {
+                "settings.sidebar_scale_windows"
+            };
             text.draw_text(
                 canvas,
                 &vexel_i18n::tf(
-                    "settings.sidebar_scale_windows",
+                    win_summary_key,
                     &[
                         ("scale", &format!("{:.0}", stats.ui_scale * 100.0)),
                         ("count", &stats.window_count.to_string()),

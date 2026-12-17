@@ -2130,6 +2130,8 @@ fn main() {
 
     info!("vexel-settings started (page={:?})", app.page);
 
+    let mut last_clock_sec: i64 = unsafe { libc::time(std::ptr::null_mut()) };
+
     while !app.exit {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
             error!("Wayland dispatch error: {e}");
@@ -2426,6 +2428,14 @@ fn main() {
                     app.window.set_title(vexel_i18n::t("settings.window_title"));
                     app.mark_dirty();
                 }
+            }
+        }
+
+        if app.page == SettingsPage::DateTime {
+            let now_sec = unsafe { libc::time(std::ptr::null_mut()) };
+            if now_sec != last_clock_sec {
+                last_clock_sec = now_sec;
+                app.mark_dirty();
             }
         }
 

@@ -206,9 +206,15 @@ impl SettingsRenderer {
 
             let tx = rx + rad + 7.0 * s;
             let tw = (card_w - (tx - cx) - 7.0 * s).max(40.0 * s);
+            // Strip redundant "Catppuccin " prefix on compact 4-across cards so titles
+            // ("Frappé", "Macchiato", "Mocha", "Latte") never truncate at default width.
+            let card_title = choice
+                .name
+                .strip_prefix("Catppuccin ")
+                .unwrap_or(choice.name);
             text.draw_text_ellipsized(
                 canvas,
-                choice.name,
+                card_title,
                 tx.round() as i32,
                 (card_y + 72.0 * s).round() as i32,
                 tw.round() as i32,
@@ -1302,7 +1308,7 @@ impl SettingsRenderer {
                     cy,
                     (dd_x - x - 16.0 * s).max(100.0 * s),
                     row_h,
-                    &vexel_i18n::t("settings.displays.resolution"),
+                    vexel_i18n::t("settings.displays.resolution").trim_end_matches(':'),
                     None,
                     ui_font,
                     c_text,
@@ -1390,10 +1396,7 @@ impl SettingsRenderer {
                 cy,
                 (dd_x - x - 16.0 * s).max(100.0 * s),
                 row_h,
-                clean_label(&vexel_i18n::tf(
-                    "settings.appearance.global_scale",
-                    &[("pct", "")],
-                )),
+                &vexel_i18n::t("settings.displays.monitor_scale"),
                 Some(&mode_txt),
                 ui_font,
                 c_text,
@@ -1450,7 +1453,7 @@ impl SettingsRenderer {
                 cy,
                 (tabs_left - x - 16.0 * s).max(100.0 * s),
                 row_h,
-                &vexel_i18n::t("settings.displays.rotation"),
+                vexel_i18n::t("settings.displays.rotation").trim_end_matches(':'),
                 None,
                 ui_font,
                 c_text,

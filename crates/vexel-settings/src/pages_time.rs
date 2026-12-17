@@ -93,13 +93,16 @@ impl SettingsRenderer {
             ui_font,
         );
 
-        // Live Clock Hero Readout (flat Design B hairline strip)
+        // Live Clock Hero Readout (flat Design B hairline strip) — ticks every second via
+        // tzset() + localtime_r() so it stays live without spawning timedatectl every second.
         let mut cy = y + 40.0 * s;
-        let clock_str = if snap.local_time_str.is_empty() {
-            "...".to_string()
-        } else {
-            snap.local_time_str.clone()
-        };
+        let clock_str = live_local_clock_string().unwrap_or_else(|| {
+            if snap.local_time_str.is_empty() {
+                "...".to_string()
+            } else {
+                snap.local_time_str.clone()
+            }
+        });
         text.draw_text(
             canvas,
             &clock_str,
@@ -285,6 +288,14 @@ impl SettingsRenderer {
             let field_x = apply_x - 8.0 * s - field_w;
             let fy = cy + (row_h - 28.0 * s) * 0.5;
 
+            let manual_raw = vexel_i18n::t("settings.time.manual_hdr");
+            let (manual_title, manual_sub) = match manual_raw.split_once('(') {
+                Some((head, tail)) => (
+                    head.trim().trim_end_matches(':'),
+                    Some(tail.trim_end_matches([':', ')']).trim()),
+                ),
+                None => (manual_raw.trim().trim_end_matches(':'), None),
+            };
             self.draw_row_info(
                 canvas,
                 text,
@@ -293,8 +304,8 @@ impl SettingsRenderer {
                 cy,
                 (field_x - x - 14.0 * s).max(80.0 * s),
                 row_h,
-                &vexel_i18n::t("settings.time.manual_hdr"),
-                None,
+                manual_title,
+                manual_sub,
                 ui_font,
                 c_text,
                 c_muted,
@@ -409,6 +420,14 @@ impl SettingsRenderer {
             mono_font,
         );
         let tz_hdr = vexel_i18n::tf("settings.time.tz_hdr", &[("tz", &snap.timezone)]);
+        let tz_title = tz_hdr
+            .split('(')
+            .next()
+            .unwrap_or(&tz_hdr)
+            .split('·')
+            .next()
+            .unwrap_or(&tz_hdr)
+            .trim();
         self.draw_row_info(
             canvas,
             text,
@@ -417,14 +436,51 @@ impl SettingsRenderer {
             cy,
             (dd_x - x - 16.0 * s).max(100.0 * s),
             row_h,
-            tz_hdr.split('·').next().unwrap_or(&tz_hdr).trim(),
-            Some(&snap.timezone),
+            tz_title,
+            None,
             ui_font,
             c_text,
             c_muted,
         );
         cy += row_h;
         self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
+    }
+}
+
+/// Formats the current system local wall clock (`YYYY-MM-DD HH:MM:SS (TZ)`), refreshing
+/// glibc's timezone cache via `tzset()` so live timezone changes appear immediately.
+fn live_local_clock_string() -> Option<String> {
+    extern "C" {
+        fn tzset();
+    }
+    unsafe {
+        tzset();
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return None;
+        }
+        let tz_abbr = if !tm.tm_zone.is_null() {
+            std::ffi::CStr::from_ptr(tm.tm_zone)
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let base = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            (tm.tm_mon + 1).clamp(1, 12),
+            tm.tm_mday.clamp(1, 31),
+            tm.tm_hour.clamp(0, 23),
+            tm.tm_min.clamp(0, 59),
+            tm.tm_sec.clamp(0, 60),
+        );
+        Some(match tz_abbr {
+            Some(abbr) => format!("{base} ({abbr})"),
+            None => base,
+        })
     }
 }
 

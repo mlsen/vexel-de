@@ -816,9 +816,13 @@ impl StoreRenderer {
                         right_reserve = pill_w + (20.0 * s).round() as i32;
                     }
 
-                    // Title + attr
+                    // Title + attr (avoid gluing the placeholder `"nixpkgs"` version onto the name)
                     let title_line = if pkg.name.eq_ignore_ascii_case(&pkg.attr) {
-                        format!("{}  {}", pkg.name, pkg.version)
+                        if pkg.version.is_empty() || pkg.version.eq_ignore_ascii_case("nixpkgs") {
+                            pkg.name.clone()
+                        } else {
+                            format!("{}  {}", pkg.name, pkg.version)
+                        }
                     } else {
                         format!("{}  ({})", pkg.name, pkg.attr)
                     };
