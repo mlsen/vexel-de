@@ -112,6 +112,10 @@ pub fn decode_thumbnail(path: &Path, size: u64, is_remote: bool) -> Option<Thumb
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let meta = fs::metadata(path).ok();
+    // A FIFO named like an image would block the worker forever.
+    if !meta.as_ref().is_some_and(|m| m.is_file()) {
+        return None;
+    }
     if !is_thumbnailable_name(&name) {
         // External thumbnailers are too slow over the network.
         if is_remote {

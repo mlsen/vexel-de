@@ -194,6 +194,11 @@ impl MimeDb {
         if path.is_dir() {
             return DIRECTORY.into();
         }
+        // FIFOs, sockets and devices by kind, as shared-mime-info does: their name
+        // says nothing, and opening a FIFO to sniff it blocks until a writer appears.
+        if let Some(special) = fs::metadata(path).ok().and_then(|m| special_type(&m)) {
+            return special.into();
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -278,6 +283,23 @@ fn xml_unescape(s: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&amp;", "&")
+}
+
+/// `inode/*` type for anything that is not a regular file or directory.
+pub fn special_type(meta: &fs::Metadata) -> Option<&'static str> {
+    use std::os::unix::fs::FileTypeExt;
+    let t = meta.file_type();
+    if t.is_fifo() {
+        Some("inode/fifo")
+    } else if t.is_socket() {
+        Some("inode/socket")
+    } else if t.is_char_device() {
+        Some("inode/chardevice")
+    } else if t.is_block_device() {
+        Some("inode/blockdevice")
+    } else {
+        None
+    }
 }
 
 /// `text/plain` for empty files or UTF-8 text without NUL bytes, otherwise octet-stream.
@@ -852,6 +874,20 @@ pub fn launch(app: &DesktopApp, files: &[PathBuf]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fifos_are_typed_without_opening_them() {
+        let dir = std::env::temp_dir().join(format!("vexel-mime-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("pipe.txt");
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        // Would block forever if it opened the FIFO.
+        assert_eq!(MimeDb::global().type_for_path(&p), "inode/fifo");
+        assert!(crate::thumbs::decode_thumbnail(&p, 0, false).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn file_uri_matches_glib() {

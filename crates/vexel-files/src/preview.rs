@@ -122,6 +122,10 @@ fn load_content(path: &Path, max_px: u32) -> Content {
         }
         return Content::Dir { files, dirs };
     }
+    if !meta.is_file() {
+        // FIFOs and devices: reading would block (or never end).
+        return Content::None;
+    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

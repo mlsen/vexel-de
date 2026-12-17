@@ -5325,6 +5325,9 @@ struct PanelCache {
 
 /// Pixel size of an image from its header (cheap, no decoding).
 fn image_dims(path: &Path) -> Option<(u32, u32)> {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
     image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
