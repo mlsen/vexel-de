@@ -2334,13 +2334,10 @@ impl FilesRenderer {
                 canvas.fill_rect_fast(px, body_y, line_t, body_h, border);
             }
 
+            // List view: column headers (click sorts). Icon view: a strip with the
+            // pane's folder name (dual pane) and compact sort keys on the right.
             let show_col_header = pane.view_mode == ViewMode::List;
-            let show_pane_strip = dual_pane && !show_col_header;
-            let top_hdr_h = if show_col_header || show_pane_strip {
-                hdr_h
-            } else {
-                0
-            };
+            let top_hdr_h = hdr_h;
 
             let mod_w = if pw >= (520.0 * s) as i32 {
                 (132.0 * s).round() as i32
@@ -2455,10 +2452,11 @@ impl FilesRenderer {
                     );
                     self.hit_zones.push((r, hit));
                 }
-            } else if show_pane_strip {
-                // Dual-pane Icons view: show clean active-pane path strip instead of List columns
+            } else {
+                // Icon view: folder name (dual pane) + compact sort keys.
                 canvas.fill_rect_fast(px, body_y, pw, hdr_h, surface);
-                if is_active_pane {
+                let accent_edge = dual_pane && is_active_pane;
+                if accent_edge {
                     canvas.fill_rect_fast(
                         px,
                         body_y,
@@ -2472,31 +2470,99 @@ impl FilesRenderer {
                     body_y + hdr_h - line_t,
                     pw,
                     line_t,
-                    if is_active_pane { accent } else { border },
+                    if accent_edge { accent } else { border },
                 );
-                let pane_label = pane
-                    .dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|n| !n.is_empty())
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| pane.dir.to_string_lossy().into_owned());
-                text.draw_text_ellipsized(
-                    canvas,
-                    &pane_label,
-                    px + (10.0 * s).round() as i32,
-                    body_y,
-                    (pw - (20.0 * s).round() as i32).max(20),
-                    hdr_h,
-                    TextStyle {
-                        font_family: Some(&ui_font),
-                        monospace: false,
-                        size: (small_sz * 0.92).max(9.5),
-                        bold: is_active_pane,
-                        color: if is_active_pane { accent } else { text_sec },
-                        align: TextAlign::Left,
-                    },
-                );
+
+                let chip_style = |active: bool| TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: (small_sz * 0.92).max(9.5),
+                    bold: active,
+                    color: if active { accent } else { text_sec },
+                    align: TextAlign::Center,
+                };
+                let arrow = if pane.sort_asc { " ▲" } else { " ▼" };
+                let keys: [(SortColumn, &str); 4] = [
+                    (SortColumn::Name, "files.col_name"),
+                    (SortColumn::Size, "files.col_size"),
+                    (SortColumn::Kind, "files.col_type"),
+                    (SortColumn::Modified, "files.col_modified"),
+                ];
+                let chip_pad = (8.0 * s).round() as i32;
+                let chips: Vec<(SortColumn, String, i32)> = keys
+                    .iter()
+                    .map(|&(col_id, key)| {
+                        let active = pane.sort_col == col_id;
+                        let label = if active {
+                            format!("{}{arrow}", vexel_i18n::t(key))
+                        } else {
+                            vexel_i18n::t(key)
+                        };
+                        let w = text.measure_width(&label, chip_style(active)).ceil() as i32
+                            + 2 * chip_pad;
+                        (col_id, label, w)
+                    })
+                    .collect();
+                let edge = (6.0 * s).round() as i32;
+                let chips_w: i32 = chips.iter().map(|c| c.2).sum();
+                // Narrow pane: keep the sort keys, drop the folder name first.
+                let mut cx = (px + pw - edge - chips_w).max(px + edge);
+                let label_room = cx - px - (16.0 * s).round() as i32;
+                if dual_pane && label_room > (40.0 * s) as i32 {
+                    let pane_label = pane
+                        .dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|n| !n.is_empty())
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| pane.dir.to_string_lossy().into_owned());
+                    text.draw_text_ellipsized(
+                        canvas,
+                        &pane_label,
+                        px + (10.0 * s).round() as i32,
+                        body_y,
+                        label_room,
+                        hdr_h,
+                        TextStyle {
+                            font_family: Some(&ui_font),
+                            monospace: false,
+                            size: (small_sz * 0.92).max(9.5),
+                            bold: is_active_pane,
+                            color: if is_active_pane { accent } else { text_sec },
+                            align: TextAlign::Left,
+                        },
+                    );
+                }
+                let chip_h = (hdr_h - (6.0 * s).round() as i32).max(12);
+                let chip_y = body_y + (hdr_h - chip_h) / 2;
+                for (col_id, label, cw) in chips {
+                    if cx + cw > px + pw {
+                        break;
+                    }
+                    let r = Rect {
+                        x: cx,
+                        y: chip_y,
+                        w: cw,
+                        h: chip_h,
+                    };
+                    let hit = UiHit::SortBy(p_idx, col_id);
+                    if self.hovered.as_ref() == Some(&hit) {
+                        canvas.fill_rounded_rect(
+                            r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
+                        );
+                    }
+                    text.draw_text(
+                        canvas,
+                        &label,
+                        r.x,
+                        body_y,
+                        r.w,
+                        hdr_h,
+                        chip_style(pane.sort_col == col_id),
+                    );
+                    self.hit_zones.push((r, hit));
+                    cx += cw;
+                }
             }
 
             let mut list_y = body_y + top_hdr_h;
