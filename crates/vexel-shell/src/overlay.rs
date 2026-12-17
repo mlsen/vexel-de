@@ -5,7 +5,7 @@ use vexel_ui::{
     Canvas, Color, IconLoader, ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextStyle,
 };
 
-use crate::apps::{find_app_for_id, fuzzy_score, score_desktop_app, DesktopApp};
+use crate::apps::{find_app_for_id, fuzzy_score, score_desktop_app, substring_score, DesktopApp};
 use crate::calc::evaluate_math;
 use crate::emoji::search_emojis;
 use crate::ipc_client;
@@ -16,6 +16,53 @@ pub enum OverlayKind {
     Launcher,
     Emoji,
     StartMenu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlaySection {
+    Calc,
+    App,
+    Window,
+    Command,
+    Emoji,
+}
+
+impl OverlaySection {
+    fn sort_rank(self) -> u8 {
+        match self {
+            Self::Calc => 0,
+            Self::App => 1,
+            Self::Window => 2,
+            Self::Command => 3,
+            Self::Emoji => 4,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Calc => vexel_i18n::t("shell.overlay.section_calc"),
+            Self::App => vexel_i18n::t("shell.overlay.section_apps"),
+            Self::Window => vexel_i18n::t("shell.overlay.section_windows"),
+            Self::Command => vexel_i18n::t("shell.overlay.section_commands"),
+            Self::Emoji => vexel_i18n::t("shell.overlay.section_emojis"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherIconKind {
+    App,
+    Scale,
+    Desktop,
+    Reload,
+    Lock,
+    Logout,
+    Suspend,
+    Reboot,
+    PowerOff,
+    Window,
+    Calc,
+    Emoji,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +82,8 @@ pub enum OverlayAction {
 pub struct OverlayItem {
     pub badge: String,
     pub icon_name: String,
+    pub icon_kind: LauncherIconKind,
+    pub section: OverlaySection,
     pub title: String,
     pub subtitle: String,
     pub tag: &'static str,
@@ -54,8 +103,11 @@ pub struct OverlayState {
     pub hit_items: Vec<(HitRect, usize)>,
     pub hit_right: Vec<(HitRect, usize)>,
     pub hit_power: Vec<(HitRect, usize)>,
+    pub hit_modes: Vec<(HitRect, &'static str)>,
+    pub hit_clear: Option<HitRect>,
     pub hovered_right: Option<usize>,
     pub hovered_power: Option<usize>,
+    pub hovered_mode: Option<usize>,
     pub dragging_item: Option<usize>,
     pub render_scale: f32,
 }
@@ -109,8 +161,11 @@ impl OverlayState {
             hit_items: Vec::new(),
             hit_right: Vec::new(),
             hit_power: Vec::new(),
+            hit_modes: Vec::new(),
+            hit_clear: None,
             hovered_right: None,
             hovered_power: None,
+            hovered_mode: None,
             dragging_item: None,
             render_scale: 2.0,
         };
@@ -120,7 +175,7 @@ impl OverlayState {
 
     pub fn visible_rows(&self) -> usize {
         match self.kind {
-            OverlayKind::Launcher | OverlayKind::Emoji => 7,
+            OverlayKind::Launcher | OverlayKind::Emoji => 6,
             OverlayKind::StartMenu => 8,
         }
     }
@@ -171,7 +226,7 @@ impl OverlayState {
 
     pub fn logical_size(&self) -> (u32, u32) {
         let (w, h) = match self.kind {
-            OverlayKind::Launcher | OverlayKind::Emoji => (580, 390),
+            OverlayKind::Launcher | OverlayKind::Emoji => (620, 424),
             OverlayKind::StartMenu => (468, 412),
         };
         (
@@ -203,6 +258,7 @@ impl OverlayState {
         let mut results: Vec<(i32, OverlayItem)> = Vec::new();
 
         let cmd_item = |badge: &str,
+                        icon_kind: LauncherIconKind,
                         title: &str,
                         subtitle: &str,
                         tag: &'static str,
@@ -212,6 +268,8 @@ impl OverlayState {
                 OverlayItem {
                     badge: badge.into(),
                     icon_name: String::new(),
+                    icon_kind,
+                    section: OverlaySection::Command,
                     title: title.into(),
                     subtitle: subtitle.into(),
                     tag,
@@ -226,7 +284,8 @@ impl OverlayState {
             vec![
                 cmd_item(
                     "SC",
-                    "> Scale: 100% (1.0)",
+                    LauncherIconKind::Scale,
+                    "Scale: 100% (1.0)",
                     "vexel-ctl ui scale 1.0",
                     "CMD",
                     OverlayAction::SetScale(1.0),
@@ -234,7 +293,8 @@ impl OverlayState {
                 ),
                 cmd_item(
                     "SC",
-                    "> Scale: 125% (1.25)",
+                    LauncherIconKind::Scale,
+                    "Scale: 125% (1.25)",
                     "vexel-ctl ui scale 1.25",
                     "CMD",
                     OverlayAction::SetScale(1.25),
@@ -242,7 +302,8 @@ impl OverlayState {
                 ),
                 cmd_item(
                     "SC",
-                    "> Scale: 140% (1.4)",
+                    LauncherIconKind::Scale,
+                    "Scale: 140% (1.4)",
                     "vexel-ctl ui scale 1.4",
                     "CMD",
                     OverlayAction::SetScale(1.4),
@@ -250,7 +311,8 @@ impl OverlayState {
                 ),
                 cmd_item(
                     "SC",
-                    "> Scale: 160% (1.6)",
+                    LauncherIconKind::Scale,
+                    "Scale: 160% (1.6)",
                     "vexel-ctl ui scale 1.6",
                     "CMD",
                     OverlayAction::SetScale(1.6),
@@ -258,6 +320,7 @@ impl OverlayState {
                 ),
                 cmd_item(
                     "LK",
+                    LauncherIconKind::Lock,
                     &vexel_i18n::t("shell.overlay.cmd_lock"),
                     &vexel_i18n::t("shell.overlay.cmd_lock_sub"),
                     "PWR",
@@ -270,6 +333,7 @@ impl OverlayState {
                 ),
                 cmd_item(
                     "LO",
+                    LauncherIconKind::Logout,
                     &vexel_i18n::t("shell.overlay.cmd_logout"),
                     &vexel_i18n::t("shell.overlay.cmd_logout_sub"),
                     "PWR",
@@ -282,6 +346,7 @@ impl OverlayState {
                 ),
                 cmd_item(
                     "ZZ",
+                    LauncherIconKind::Suspend,
                     &vexel_i18n::t("shell.overlay.cmd_suspend"),
                     &vexel_i18n::t("shell.overlay.cmd_suspend_sub"),
                     "PWR",
@@ -294,6 +359,7 @@ impl OverlayState {
                 ),
                 cmd_item(
                     "RB",
+                    LauncherIconKind::Reboot,
                     &vexel_i18n::t("shell.overlay.cmd_reboot"),
                     &vexel_i18n::t("shell.overlay.cmd_reboot_sub"),
                     "PWR",
@@ -306,6 +372,7 @@ impl OverlayState {
                 ),
                 cmd_item(
                     "PW",
+                    LauncherIconKind::PowerOff,
                     &vexel_i18n::t("shell.overlay.cmd_poweroff"),
                     &vexel_i18n::t("shell.overlay.cmd_poweroff_sub"),
                     "PWR",
@@ -318,6 +385,7 @@ impl OverlayState {
                 ),
                 cmd_item(
                     "WM",
+                    LauncherIconKind::Desktop,
                     &vexel_i18n::t("shell.overlay.cmd_show_desktop"),
                     &vexel_i18n::t("shell.overlay.cmd_show_desktop_sub"),
                     "CMD",
@@ -330,6 +398,7 @@ impl OverlayState {
                 ),
                 cmd_item(
                     "RL",
+                    LauncherIconKind::Reload,
                     &vexel_i18n::t("shell.overlay.cmd_reload"),
                     &vexel_i18n::t("shell.overlay.cmd_reload_sub"),
                     "CMD",
@@ -351,6 +420,8 @@ impl OverlayState {
                         OverlayItem {
                             badge: app.badge.clone(),
                             icon_name: app.icon.clone(),
+                            icon_kind: LauncherIconKind::App,
+                            section: OverlaySection::App,
                             title: app.name.clone(),
                             subtitle: app.comment.clone(),
                             tag: "APP",
@@ -378,6 +449,8 @@ impl OverlayState {
                 .map(|e| OverlayItem {
                     badge: e.glyph.to_string(),
                     icon_name: String::new(),
+                    icon_kind: LauncherIconKind::Emoji,
+                    section: OverlaySection::Emoji,
                     title: e.name.to_string(),
                     subtitle: format!("{} · {copy_hint}", e.keywords),
                     tag: "EMOJI",
@@ -399,6 +472,8 @@ impl OverlayState {
                 .map(|e| OverlayItem {
                     badge: e.glyph.to_string(),
                     icon_name: String::new(),
+                    icon_kind: LauncherIconKind::Emoji,
+                    section: OverlaySection::Emoji,
                     title: e.name.to_string(),
                     subtitle: format!("{} · {copy_hint}", e.keywords),
                     tag: "EMOJI",
@@ -418,6 +493,8 @@ impl OverlayState {
                 OverlayItem {
                     badge: "=".into(),
                     icon_name: String::new(),
+                    icon_kind: LauncherIconKind::Calc,
+                    section: OverlaySection::Calc,
                     title: format!("{expr} = {formatted}"),
                     subtitle: vexel_i18n::t("shell.overlay.calc_subtitle"),
                     tag: "CALC",
@@ -430,8 +507,9 @@ impl OverlayState {
         if let Some(sub) = q.strip_prefix('>') {
             let sub = sub.trim();
             for (cmd, aliases) in cmds() {
-                let hay = format!("{} {} {}", cmd.title, cmd.subtitle, aliases);
-                if let Some(score) = fuzzy_score(sub, &hay) {
+                let title_score = fuzzy_score(sub, &cmd.title);
+                let meta_score = substring_score(sub, &format!("{} {}", cmd.subtitle, aliases));
+                if let Some(score) = title_score.into_iter().chain(meta_score).max() {
                     results.push((score, cmd));
                 }
             }
@@ -453,7 +531,9 @@ impl OverlayState {
                         OverlayItem {
                             badge: "@".into(),
                             icon_name,
-                            title: format!("@ {title}"),
+                            icon_kind: LauncherIconKind::Window,
+                            section: OverlaySection::Window,
+                            title,
                             subtitle: if w.minimized {
                                 vexel_i18n::t("shell.overlay.win_minimized")
                             } else {
@@ -474,6 +554,8 @@ impl OverlayState {
                         OverlayItem {
                             badge: app.badge.clone(),
                             icon_name: app.icon.clone(),
+                            icon_kind: LauncherIconKind::App,
+                            section: OverlaySection::App,
                             title: app.name.clone(),
                             subtitle: app.comment.clone(),
                             tag: "APP",
@@ -490,7 +572,7 @@ impl OverlayState {
                     } else {
                         w.app_id.clone()
                     };
-                    if let Some(score) = fuzzy_score(q, &format!("{title} {}", w.app_id)) {
+                    if let Some(score) = substring_score(q, &format!("{title} {}", w.app_id)) {
                         let icon_name = find_app_for_id(apps, &w.app_id)
                             .map(|a| a.icon.clone())
                             .unwrap_or_else(|| w.app_id.clone());
@@ -499,8 +581,14 @@ impl OverlayState {
                             OverlayItem {
                                 badge: "@".into(),
                                 icon_name,
-                                title: format!("@ {title}"),
-                                subtitle: vexel_i18n::t("shell.overlay.win_focus"),
+                                icon_kind: LauncherIconKind::Window,
+                                section: OverlaySection::Window,
+                                title,
+                                subtitle: if w.minimized {
+                                    vexel_i18n::t("shell.overlay.win_minimized")
+                                } else {
+                                    vexel_i18n::t("shell.overlay.win_focus")
+                                },
                                 tag: "WIN",
                                 is_calc: false,
                                 action: OverlayAction::FocusWindow(w.id),
@@ -509,9 +597,10 @@ impl OverlayState {
                     }
                 }
                 for (cmd, aliases) in cmds() {
-                    if let Some(score) =
-                        fuzzy_score(q, &format!("{} {} {}", cmd.title, cmd.subtitle, aliases))
-                    {
+                    let title_score = substring_score(q, &cmd.title);
+                    let meta_score = substring_score(q, &format!("{} {}", cmd.subtitle, aliases))
+                        .map(|s| s - 20);
+                    if let Some(score) = title_score.into_iter().chain(meta_score).max() {
                         results.push((score, cmd));
                     }
                 }
@@ -519,7 +608,8 @@ impl OverlayState {
         }
 
         if !q.is_empty() {
-            results.sort_by_key(|a| std::cmp::Reverse(a.0));
+            results
+                .sort_by_key(|(score, item)| (item.section.sort_rank(), std::cmp::Reverse(*score)));
         }
         self.items = results.into_iter().map(|(_, i)| i).collect();
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
@@ -568,6 +658,23 @@ impl OverlayState {
         None
     }
 
+    pub fn hit_test_mode(&self, px: f64, py: f64) -> Option<(usize, &'static str)> {
+        let s = self.render_scale as f64;
+        for (idx, (rect, prefix)) in self.hit_modes.iter().enumerate() {
+            if rect.contains(px * s, py * s) {
+                return Some((idx, *prefix));
+            }
+        }
+        None
+    }
+
+    pub fn hit_test_clear(&self, px: f64, py: f64) -> bool {
+        let s = self.render_scale as f64;
+        self.hit_clear
+            .map(|rect| rect.contains(px * s, py * s))
+            .unwrap_or(false)
+    }
+
     pub fn render(
         &mut self,
         canvas: &mut Canvas,
@@ -579,6 +686,8 @@ impl OverlayState {
         self.hit_items.clear();
         self.hit_right.clear();
         self.hit_power.clear();
+        self.hit_modes.clear();
+        self.hit_clear = None;
         self.render_scale = buf_scale;
 
         let layout_s = vexel_ui::ui_layout_scale(buf_scale);
@@ -600,69 +709,84 @@ impl OverlayState {
     ) {
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
+        let is_dark = theme.meta.appearance == Appearance::Dark;
 
-        let bg = Color::from_hex_or(&theme.colors.bg, Color::rgba(20, 23, 31, 255));
-        let surface = Color::from_hex_or(&theme.colors.surface, Color::rgba(26, 30, 40, 255));
-        let border = Color::from_hex_or(&theme.colors.border, Color::rgba(40, 45, 59, 255));
-        let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
-        let ok_col = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
+        let bg = Color::from_hex_or(&theme.colors.bg, Color::rgba(30, 30, 46, 255));
+        let surface = Color::from_hex_or(&theme.colors.surface, Color::rgba(49, 50, 68, 255));
+        let titlebar = Color::from_hex_or(&theme.colors.titlebar, bg);
+        let crust = Color::from_hex_or(&theme.colors.titlebar_inactive, titlebar);
+        let border = Color::from_hex_or(&theme.colors.border, Color::rgba(69, 71, 90, 255));
+        let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(203, 166, 247, 255));
+        let ok_col = Color::from_hex_or(&theme.colors.ok, Color::rgba(166, 227, 161, 255));
+        let warn_col = Color::from_hex_or(&theme.colors.warn, Color::rgba(249, 226, 175, 255));
+        let err_col = Color::from_hex_or(&theme.colors.err, Color::rgba(243, 139, 168, 255));
+        let info_col = Color::from_hex_or(&theme.colors.info, Color::rgba(116, 199, 236, 255));
         let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
         let text_sec = Color::from_hex_or(
             &theme.colors.text_secondary,
-            Color::rgba(154, 163, 181, 255),
+            Color::rgba(173, 181, 209, 255),
         );
-        let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
+        let text_mut =
+            Color::from_hex_or(&theme.colors.text_muted, Color::rgba(140, 148, 181, 255));
 
         let ui_font = theme.typography.ui_font.clone();
         let mono_font = theme.typography.mono_font.clone();
-        let radius = (theme.geometry.popover_radius as f32 * s).max(6.0);
 
+        // Modern Raycast-style radius & calm tonal surfaces (no neon outer outline)
+        let radius = (14.0 * s).max(theme.geometry.popover_radius as f32 * s);
         let is_fluent = theme.effects.blur_radius > 0;
-        let bg_draw = if is_fluent { bg.with_alpha(228) } else { bg };
-        let surf_draw = if is_fluent {
-            surface.with_alpha(210)
+        let base_panel = if is_dark { titlebar } else { bg };
+        let base_foot = if is_dark { crust } else { surface };
+        let panel_bg = if is_fluent {
+            base_panel.with_alpha(238)
         } else {
-            surface
+            base_panel
         };
-        let pop_border = if is_fluent {
-            Color::rgba(158, 184, 236, 70)
+        let foot_bg = if is_fluent {
+            base_foot.with_alpha(222)
         } else {
-            accent
+            base_foot
+        };
+        let outer_border = if is_dark {
+            border.with_alpha(150)
+        } else {
+            border.with_alpha(200)
+        };
+        let hairline = if is_dark {
+            text_pri.with_alpha(22)
+        } else {
+            text_pri.with_alpha(24)
+        };
+        let top_highlight = if is_dark {
+            Color::rgba(255, 255, 255, 18)
+        } else {
+            Color::rgba(255, 255, 255, 190)
         };
 
-        let head_h = (52.0 * s).round() as i32;
-        let foot_h = (30.0 * s).round() as i32;
+        let head_h = (54.0 * s).round() as i32;
+        let foot_h = (36.0 * s).round() as i32;
         let foot_y = h - foot_h;
-        let border_w = (1.5 * s).max(2.0);
-        let (fill_inset, fill_r) = if pop_border.a == 255 {
-            let ins = border_w * 0.5;
-            (ins, (radius - ins).max(0.0))
-        } else {
-            (0.0, radius)
-        };
+        let border_w = s.max(1.0);
+        let fill_inset = border_w * 0.5;
+        let fill_r = (radius - fill_inset).max(0.0);
         let fill_w = (w as f32 - fill_inset * 2.0).max(0.0);
-        let div_x = border_w * 0.5;
-        let div_w = (w as f32 - border_w).max(0.0);
+        let div_x = border_w;
+        let div_w = (w as f32 - border_w * 2.0).max(0.0);
 
         canvas.clear(Color::TRANSPARENT);
+        // Main panel surface (header + body seamlessly unified)
         canvas.fill_rounded_rect_corners(
             fill_inset,
             fill_inset,
             fill_w,
-            (head_h as f32 - fill_inset).max(0.0),
+            (foot_y as f32 - fill_inset).max(0.0),
             fill_r,
             fill_r,
             0.0,
             0.0,
-            surf_draw,
+            panel_bg,
         );
-        canvas.fill_rect(
-            fill_inset,
-            head_h as f32,
-            fill_w,
-            (foot_y - head_h).max(0) as f32,
-            bg_draw,
-        );
+        // Subtle darker footer strip
         canvas.fill_rounded_rect_corners(
             fill_inset,
             foot_y as f32,
@@ -672,80 +796,75 @@ impl OverlayState {
             0.0,
             fill_r,
             fill_r,
-            surf_draw,
+            foot_bg,
         );
-        canvas.fill_rect(div_x, head_h as f32, div_w, s.max(1.0), border);
-        canvas.fill_rect(div_x, foot_y as f32, div_w, s.max(1.0), border);
-        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, border_w, pop_border);
+        // Hairline horizontal dividers
+        canvas.fill_rect(div_x, head_h as f32, div_w, s.max(1.0), hairline);
+        canvas.fill_rect(div_x, foot_y as f32, div_w, s.max(1.0), hairline);
+        // Subtle inner top highlight (inset cleanly between corners)
+        if (w as f32) > radius * 2.0 + 4.0 {
+            canvas.fill_rect(
+                radius,
+                border_w,
+                w as f32 - radius * 2.0,
+                s.max(1.0),
+                top_highlight,
+            );
+        }
+        // Subtle 1px outer frame
+        canvas.stroke_rounded_rect(0.0, 0.0, w as f32, h as f32, radius, border_w, outer_border);
 
-        // Top search bar content
-
-        let pad = (14.0 * s).round() as i32;
-        text.draw_text(
+        // ── Header: Borderless Search Bar ────────────────────────────────────
+        let pad_x = (18.0 * s).round() as i32;
+        let search_ico_r = 5.4 * s;
+        let search_cx = pad_x as f32 + search_ico_r + 1.0 * s;
+        let search_cy = head_h as f32 * 0.5 - 1.0 * s;
+        draw_search_icon(
             canvas,
-            ">",
-            pad,
-            0,
-            (22.0 * s).round() as i32,
-            head_h,
-            TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: 18.0 * s,
-                bold: true,
-                color: accent,
-                align: TextAlign::Left,
-            },
-        );
-
-        let pill_w = (48.0 * s).round() as i32;
-        let pill_h = (22.0 * s).round() as i32;
-        let pill_x = w - pad - pill_w;
-        let pill_y = (head_h - pill_h) / 2;
-        canvas.fill_rounded_rect(
-            pill_x as f32,
-            pill_y as f32,
-            pill_w as f32,
-            pill_h as f32,
-            pill_h as f32 * 0.5,
-            accent.with_alpha(45),
-        );
-        canvas.stroke_rounded_rect(
-            pill_x as f32,
-            pill_y as f32,
-            pill_w as f32,
-            pill_h as f32,
-            pill_h as f32 * 0.5,
-            s.max(1.0),
+            search_cx,
+            search_cy,
+            search_ico_r,
+            (1.8 * s).max(1.4),
             accent,
         );
-        text.draw_text(
-            canvas,
-            self.mode_label(),
-            pill_x,
-            pill_y,
-            pill_w,
-            pill_h,
-            TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: 10.0 * s,
-                bold: true,
-                color: accent,
-                align: TextAlign::Center,
-            },
-        );
 
-        let input_x = pad + (24.0 * s).round() as i32;
-        let input_w = (pill_x - input_x - pad).max(40);
+        // Soft tinted mode chip on right (no harsh outline)
+        let mode_str = self.mode_label();
+        let mode_style = TextStyle {
+            font_family: Some(&mono_font),
+            monospace: true,
+            size: 10.0 * s,
+            bold: true,
+            color: accent,
+            align: TextAlign::Center,
+        };
+        let chip_w = (text.measure_width(mode_str, mode_style) + 16.0 * s)
+            .round()
+            .max(38.0 * s) as i32;
+        let chip_h = (22.0 * s).round() as i32;
+        let chip_x = w - pad_x - chip_w;
+        let chip_y = (head_h - chip_h) / 2;
+        canvas.fill_rounded_rect(
+            chip_x as f32,
+            chip_y as f32,
+            chip_w as f32,
+            chip_h as f32,
+            6.0 * s,
+            accent.with_alpha(if is_dark { 36 } else { 28 }),
+        );
+        text.draw_text(canvas, mode_str, chip_x, chip_y, chip_w, chip_h, mode_style);
+
+        // Borderless TextInput spanning between search icon and mode chip
+        let input_x = pad_x + (26.0 * s).round() as i32;
+        let input_w = (chip_x - input_x - (10.0 * s).round() as i32).max(40);
         let placeholder = if self.kind == OverlayKind::Emoji {
             vexel_i18n::t("shell.overlay.emoji_placeholder")
         } else {
             vexel_i18n::t("shell.overlay.launcher_placeholder")
         };
-        let inp_h = (head_h - (10.0 * s).round() as i32).max((26.0 * s).round() as i32);
+        let inp_h = (head_h - (10.0 * s).round() as i32).max((28.0 * s).round() as i32);
         let inp_y = (head_h - inp_h) / 2;
-        self.input.render(
+        let draw_res = self.input.render_borderless(
             canvas,
             text,
             input_x as f32,
@@ -755,38 +874,162 @@ impl OverlayState {
             s,
             theme,
             &placeholder,
-            14.5 * s,
+            15.0 * s,
             None,
         );
+        self.hit_clear = draw_res.action_rect.map(|r| HitRect {
+            x: r.x.round() as i32,
+            y: r.y.round() as i32,
+            w: r.w.round() as i32,
+            h: r.h.round() as i32,
+        });
 
-        // Footer bar content
-        let footer_txt = if self.kind == OverlayKind::Emoji {
-            vexel_i18n::t("shell.overlay.emoji_footer")
+        // ── Footer: Clickable Mode Pills (left) + Crisp <kbd> Keycaps (right) ─
+        let foot_pad = (14.0 * s).round() as i32;
+        let kbd_bg = if is_dark {
+            Color::rgba(255, 255, 255, 16)
         } else {
-            vexel_i18n::t("shell.overlay.launcher_footer")
+            Color::rgba(76, 79, 105, 16)
         };
-        text.draw_text(
-            canvas,
-            &footer_txt,
-            pad,
-            foot_y,
-            w - pad * 2,
-            foot_h,
-            TextStyle {
-                font_family: Some(&mono_font),
-                monospace: true,
-                size: 10.0 * s,
-                bold: false,
-                color: text_sec,
-                align: TextAlign::Left,
-            },
+        let kbd_border = if is_dark {
+            Color::rgba(255, 255, 255, 34)
+        } else {
+            Color::rgba(76, 79, 105, 42)
+        };
+        let kbd_h = (20.0 * s).round() as i32;
+        let kbd_y = foot_y + (foot_h - kbd_h) / 2;
+
+        // Right-aligned keycap hints: [↑][↓]   [↵] Start   [Esc]
+        let mut rx = w - foot_pad;
+        let esc_w = measure_kbd_chip(text, "Esc", &mono_font, s);
+        rx -= esc_w;
+        draw_kbd_chip(
+            canvas, text, rx, kbd_y, esc_w, kbd_h, "Esc", &mono_font, s, kbd_bg, kbd_border,
+            text_sec,
         );
 
-        // Results list
-        let list_y = head_h + (8.0 * s).round() as i32;
+        rx -= (10.0 * s).round() as i32;
+        let run_lbl = vexel_i18n::t("shell.overlay.kbd_run");
+        let run_style = TextStyle {
+            font_family: Some(&ui_font),
+            monospace: false,
+            size: 10.5 * s,
+            bold: false,
+            color: text_mut,
+            align: TextAlign::Left,
+        };
+        let run_w = text.measure_width(&run_lbl, run_style).ceil() as i32;
+        rx -= run_w;
+        text.draw_text(canvas, &run_lbl, rx, foot_y, run_w, foot_h, run_style);
+        rx -= (4.0 * s).round() as i32;
+        let ret_w = measure_kbd_chip(text, "↵", &mono_font, s);
+        rx -= ret_w;
+        draw_kbd_chip(
+            canvas, text, rx, kbd_y, ret_w, kbd_h, "↵", &mono_font, s, kbd_bg, kbd_border, text_sec,
+        );
+
+        rx -= (10.0 * s).round() as i32;
+        let dn_w = measure_kbd_chip(text, "↓", &mono_font, s);
+        rx -= dn_w;
+        draw_kbd_chip(
+            canvas, text, rx, kbd_y, dn_w, kbd_h, "↓", &mono_font, s, kbd_bg, kbd_border, text_sec,
+        );
+        rx -= (3.0 * s).round() as i32;
+        let up_w = measure_kbd_chip(text, "↑", &mono_font, s);
+        rx -= up_w;
+        draw_kbd_chip(
+            canvas, text, rx, kbd_y, up_w, kbd_h, "↑", &mono_font, s, kbd_bg, kbd_border, text_sec,
+        );
+
+        // Left side of footer: clickable mode filter pills (Launcher) or emoji hint (Emoji)
+        let left_max_x = rx - (10.0 * s).round() as i32;
+        if self.kind == OverlayKind::Emoji {
+            let em_hint = vexel_i18n::t("shell.overlay.emoji_subtitle");
+            text.draw_text_ellipsized(
+                canvas,
+                &em_hint,
+                foot_pad,
+                foot_y,
+                (left_max_x - foot_pad).max(40),
+                foot_h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: 10.5 * s,
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Left,
+                },
+            );
+        } else {
+            let modes: [(&str, String, &'static str); 5] = [
+                ("ALL", vexel_i18n::t("shell.overlay.mode_all"), ""),
+                ("CMD", vexel_i18n::t("shell.overlay.mode_cmd"), "> "),
+                ("WIN", vexel_i18n::t("shell.overlay.mode_win"), "@ "),
+                ("EMOJI", vexel_i18n::t("shell.overlay.mode_emoji"), ": "),
+                ("CALC", vexel_i18n::t("shell.overlay.mode_calc"), "= "),
+            ];
+            let pill_h = (22.0 * s).round() as i32;
+            let pill_y = foot_y + (foot_h - pill_h) / 2;
+            let mut mx = foot_pad;
+            for (m_idx, (m_key, m_label, m_prefix)) in modes.iter().enumerate() {
+                let is_active = mode_str == *m_key;
+                let is_hov = self.hovered_mode == Some(m_idx);
+                let style = TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: 10.5 * s,
+                    bold: is_active,
+                    color: if is_active {
+                        accent
+                    } else if is_hov {
+                        text_pri
+                    } else {
+                        text_mut
+                    },
+                    align: TextAlign::Center,
+                };
+                let pw = (text.measure_width(m_label, style) + 14.0 * s).round() as i32;
+                if mx + pw > left_max_x {
+                    break;
+                }
+                let rect = HitRect {
+                    x: mx,
+                    y: pill_y,
+                    w: pw,
+                    h: pill_h,
+                };
+                if is_active {
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        6.0 * s,
+                        accent.with_alpha(if is_dark { 38 } else { 28 }),
+                    );
+                } else if is_hov {
+                    canvas.fill_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        6.0 * s,
+                        surface.with_alpha(190),
+                    );
+                }
+                text.draw_text(canvas, m_label, rect.x, rect.y, rect.w, rect.h, style);
+                self.hit_modes.push((rect, *m_prefix));
+                mx += pw + (4.0 * s).round() as i32;
+            }
+        }
+
+        // ── Results List (Grouped Sections + Calm Raycast Rows) ──────────────
+        let list_y = head_h + (6.0 * s).round() as i32;
         let list_h = (foot_y - list_y - (6.0 * s).round() as i32).max(40);
-        let row_h = (42.0 * s).round() as i32;
-        let row_gap = (3.0 * s).round() as i32;
+        let row_h = (44.0 * s).round() as i32;
+        let row_gap = (2.0 * s).round() as i32;
+        let sec_h = (21.0 * s).round() as i32;
         let row_pad = (8.0 * s).round() as i32;
 
         if self.items.is_empty() {
@@ -794,9 +1037,9 @@ impl OverlayState {
             text.draw_text(
                 canvas,
                 &empty_txt,
-                pad,
+                pad_x,
                 list_y,
-                w - pad * 2,
+                w - pad_x * 2,
                 list_h,
                 TextStyle {
                     font_family: Some(&ui_font),
@@ -810,25 +1053,55 @@ impl OverlayState {
             return;
         }
 
-        let badge_s = (26.0 * s).round() as i32;
+        let tile_s = (30.0 * s).round() as i32;
         let vis = self.visible_rows();
         let has_sb = self.items.len() > vis;
         let sb_pad = if has_sb { (10.0 * s).round() as i32 } else { 0 };
-        for (vis_idx, (idx, item)) in self
+        let mut cy = list_y;
+        let mut last_sec: Option<OverlaySection> = None;
+
+        for (idx, item) in self
             .items
             .iter()
             .enumerate()
             .skip(self.scroll_offset)
             .take(vis)
-            .enumerate()
         {
-            let ry = list_y + (vis_idx as i32) * (row_h + row_gap);
-            if ry + row_h > foot_y - 2 {
+            if last_sec != Some(item.section) {
+                if last_sec.is_some() {
+                    cy += (3.0 * s).round() as i32;
+                }
+                if cy + sec_h + row_h > foot_y - (2.0 * s).round() as i32 {
+                    break;
+                }
+                let sec_label = item.section.label();
+                text.draw_text(
+                    canvas,
+                    &sec_label,
+                    row_pad + (10.0 * s).round() as i32,
+                    cy,
+                    w - row_pad * 2 - sb_pad - (16.0 * s).round() as i32,
+                    sec_h,
+                    TextStyle {
+                        font_family: Some(&ui_font),
+                        monospace: false,
+                        size: 9.8 * s,
+                        bold: true,
+                        color: text_mut,
+                        align: TextAlign::Left,
+                    },
+                );
+                cy += sec_h;
+                last_sec = Some(item.section);
+            }
+
+            if cy + row_h > foot_y - (2.0 * s).round() as i32 {
                 break;
             }
+
             let rect = HitRect {
                 x: row_pad,
-                y: ry,
+                y: cy,
                 w: w - row_pad * 2 - sb_pad,
                 h: row_h,
             };
@@ -840,31 +1113,35 @@ impl OverlayState {
                     rect.y as f32,
                     rect.w as f32,
                     rect.h as f32,
-                    5.0 * s,
-                    accent.with_alpha(46),
+                    9.0 * s,
+                    accent.with_alpha(if is_dark { 38 } else { 26 }),
                 );
-                canvas.stroke_rounded_rect(
+                // Left 3px accent indicator bar (stays cleanly inside the 9px corner curve)
+                let bar_w = (3.0 * s).max(2.0);
+                let bar_inset = 9.0 * s;
+                canvas.fill_rounded_rect_corners(
                     rect.x as f32,
-                    rect.y as f32,
-                    rect.w as f32,
-                    rect.h as f32,
-                    5.0 * s,
-                    s.max(1.0),
+                    rect.y as f32 + bar_inset,
+                    bar_w,
+                    (rect.h as f32 - bar_inset * 2.0).max(8.0),
+                    0.0,
+                    bar_w,
+                    bar_w,
+                    0.0,
                     accent,
                 );
             }
 
-            // Real app icon if available, else styled 2-letter badge
-            let bx = rect.x + (8.0 * s).round() as i32;
-            let by = rect.y + (rect.h - badge_s) / 2;
-            let is_dark = theme.meta.appearance == Appearance::Dark;
+            // Icon tile (real app icon or semantic soft-tinted vector glyph)
+            let bx = rect.x + (12.0 * s).round() as i32;
+            let by = rect.y + (rect.h - tile_s) / 2;
             let resolved_icon = if !item.icon_name.is_empty() {
                 icons.load_ref(&item.icon_name, None, is_dark, false, 48, text_pri)
             } else {
                 None
             };
             if let Some(pix) = resolved_icon {
-                let icon_s = ((20.0 * s).round() as i32).clamp(14, badge_s);
+                let icon_s = ((24.0 * s).round() as i32).clamp(16, tile_s);
                 let scale = (icon_s as f32 / pix.width.max(1) as f32)
                     .min(icon_s as f32 / pix.height.max(1) as f32);
                 let dw = (pix.width as f32 * scale).round().max(1.0) as i32;
@@ -873,94 +1150,154 @@ impl OverlayState {
                     &pix.rgba,
                     pix.width,
                     pix.height,
-                    bx + (badge_s - dw) / 2,
-                    by + (badge_s - dh) / 2,
+                    bx + (tile_s - dw) / 2,
+                    by + (tile_s - dh) / 2,
                     dw,
                     dh,
                 );
             } else {
-                let is_emoji = item.tag == "EMOJI";
-                let badge_col = if item.is_calc { ok_col } else { accent };
+                let tile_alpha = if is_dark { 36 } else { 28 };
+                let (tile_bg, glyph_col) = match item.icon_kind {
+                    LauncherIconKind::App => (accent.with_alpha(tile_alpha), accent),
+                    LauncherIconKind::Scale
+                    | LauncherIconKind::Desktop
+                    | LauncherIconKind::Reload => (warn_col.with_alpha(tile_alpha), warn_col),
+                    LauncherIconKind::Lock
+                    | LauncherIconKind::Logout
+                    | LauncherIconKind::Suspend
+                    | LauncherIconKind::Reboot
+                    | LauncherIconKind::PowerOff => (err_col.with_alpha(tile_alpha), err_col),
+                    LauncherIconKind::Window => (info_col.with_alpha(tile_alpha), info_col),
+                    LauncherIconKind::Calc => (ok_col.with_alpha(tile_alpha), ok_col),
+                    LauncherIconKind::Emoji => (surface.with_alpha(200), text_pri),
+                };
                 canvas.fill_rounded_rect(
                     bx as f32,
                     by as f32,
-                    badge_s as f32,
-                    badge_s as f32,
-                    4.0 * s,
-                    surface,
+                    tile_s as f32,
+                    tile_s as f32,
+                    8.0 * s,
+                    tile_bg,
                 );
-                canvas.stroke_rounded_rect(
-                    bx as f32,
-                    by as f32,
-                    badge_s as f32,
-                    badge_s as f32,
-                    4.0 * s,
-                    s.max(1.0),
-                    if item.is_calc { ok_col } else { border },
-                );
-                text.draw_text(
-                    canvas,
-                    &item.badge,
-                    bx,
-                    by,
-                    badge_s,
-                    badge_s,
-                    TextStyle {
-                        font_family: if is_emoji { None } else { Some(&mono_font) },
-                        monospace: !is_emoji,
-                        size: if is_emoji { 16.5 * s } else { 10.5 * s },
-                        bold: !is_emoji,
-                        color: if is_emoji { text_pri } else { badge_col },
-                        align: TextAlign::Center,
-                    },
-                );
+                if item.icon_kind == LauncherIconKind::Emoji {
+                    text.draw_text(
+                        canvas,
+                        &item.badge,
+                        bx,
+                        by,
+                        tile_s,
+                        tile_s,
+                        TextStyle {
+                            font_family: None,
+                            monospace: false,
+                            size: 16.5 * s,
+                            bold: false,
+                            color: text_pri,
+                            align: TextAlign::Center,
+                        },
+                    );
+                } else if item.icon_kind == LauncherIconKind::App {
+                    text.draw_text(
+                        canvas,
+                        &item.badge,
+                        bx,
+                        by,
+                        tile_s,
+                        tile_s,
+                        TextStyle {
+                            font_family: Some(&mono_font),
+                            monospace: true,
+                            size: 10.5 * s,
+                            bold: true,
+                            color: glyph_col,
+                            align: TextAlign::Center,
+                        },
+                    );
+                } else {
+                    draw_launcher_glyph(canvas, item.icon_kind, bx, by, tile_s, s, glyph_col);
+                }
             }
 
-            // Tag pill right
-            let tag_w = (44.0 * s).round() as i32;
-            let tag_h = (18.0 * s).round() as i32;
-            let tag_x = rect.x + rect.w - (10.0 * s).round() as i32 - tag_w;
-            let tag_y = rect.y + (rect.h - tag_h) / 2;
-            canvas.fill_rounded_rect(
-                tag_x as f32,
-                tag_y as f32,
-                tag_w as f32,
-                tag_h as f32,
-                3.0 * s,
-                surface,
-            );
-            text.draw_text(
-                canvas,
-                item.tag,
-                tag_x,
-                tag_y,
-                tag_w,
-                tag_h,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: 9.5 * s,
+            // Right side: inline "Öffnen ↵" hint on selected row, calm category chip otherwise
+            let right_edge = rect.x + rect.w - (12.0 * s).round() as i32;
+            let right_start_x = if is_sel {
+                let action_lbl = match item.tag {
+                    "APP" => vexel_i18n::t("shell.overlay.action_open"),
+                    "WIN" => vexel_i18n::t("shell.overlay.action_focus"),
+                    "CALC" | "EMOJI" => vexel_i18n::t("shell.overlay.action_copy"),
+                    _ => vexel_i18n::t("shell.overlay.action_run"),
+                };
+                let act_style = TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: 10.8 * s,
                     bold: true,
-                    color: text_sec,
+                    color: accent,
+                    align: TextAlign::Right,
+                };
+                let mini_h = (18.0 * s).round() as i32;
+                let mini_w = measure_kbd_chip(text, "↵", &mono_font, s);
+                let mini_x = right_edge - mini_w;
+                let mini_y = rect.y + (rect.h - mini_h) / 2;
+                draw_kbd_chip(
+                    canvas, text, mini_x, mini_y, mini_w, mini_h, "↵", &mono_font, s, kbd_bg,
+                    kbd_border, accent,
+                );
+                let act_w = text.measure_width(&action_lbl, act_style).ceil() as i32;
+                let act_x = mini_x - (5.0 * s).round() as i32 - act_w;
+                text.draw_text(canvas, &action_lbl, act_x, rect.y, act_w, rect.h, act_style);
+                act_x
+            } else {
+                let tag_txt = match item.tag {
+                    "APP" => vexel_i18n::t("shell.overlay.tag_app"),
+                    "CMD" => vexel_i18n::t("shell.overlay.tag_cmd"),
+                    "WIN" => vexel_i18n::t("shell.overlay.tag_win"),
+                    "CALC" => vexel_i18n::t("shell.overlay.tag_calc"),
+                    "PWR" => vexel_i18n::t("shell.overlay.tag_pwr"),
+                    "EMOJI" => vexel_i18n::t("shell.overlay.tag_emoji"),
+                    other => other.to_string(),
+                };
+                let tag_style = TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: 10.2 * s,
+                    bold: false,
+                    color: text_mut,
                     align: TextAlign::Center,
-                },
-            );
+                };
+                let tag_w = (text.measure_width(&tag_txt, tag_style) + 14.0 * s)
+                    .round()
+                    .max(36.0 * s) as i32;
+                let tag_h = (19.0 * s).round() as i32;
+                let tag_x = right_edge - tag_w;
+                let tag_y = rect.y + (rect.h - tag_h) / 2;
+                canvas.fill_rounded_rect(
+                    tag_x as f32,
+                    tag_y as f32,
+                    tag_w as f32,
+                    tag_h as f32,
+                    5.0 * s,
+                    surface.with_alpha(if is_dark { 175 } else { 210 }),
+                );
+                text.draw_text(canvas, &tag_txt, tag_x, tag_y, tag_w, tag_h, tag_style);
+                tag_x
+            };
 
             // Title & subtitle
-            let tx = bx + badge_s + (10.0 * s).round() as i32;
-            let tw = (tag_x - tx - (10.0 * s).round() as i32).max(20);
-            let top_h = (rect.h as f32 * 0.56).round() as i32;
+            let tx = bx + tile_s + (12.0 * s).round() as i32;
+            let tw = (right_start_x - tx - (10.0 * s).round() as i32).max(20);
+            let top_h = (rect.h as f32 * 0.54).round() as i32;
             text.draw_text_ellipsized(
                 canvas,
                 &item.title,
                 tx,
-                rect.y + (2.0 * s).round() as i32,
+                rect.y + (3.0 * s).round() as i32,
                 tw,
                 top_h,
                 TextStyle {
                     font_family: Some(if item.is_calc { &mono_font } else { &ui_font }),
                     monospace: item.is_calc,
-                    size: 13.0 * s,
+                    size: 13.2 * s,
                     bold: true,
                     color: if item.is_calc { ok_col } else { text_pri },
                     align: TextAlign::Left,
@@ -970,26 +1307,27 @@ impl OverlayState {
                 canvas,
                 &item.subtitle,
                 tx,
-                rect.y + top_h - (2.0 * s).round() as i32,
+                rect.y + top_h - (1.0 * s).round() as i32,
                 tw,
                 rect.h - top_h,
                 TextStyle {
                     font_family: Some(&ui_font),
                     monospace: false,
-                    size: 10.5 * s,
+                    size: 11.0 * s,
                     bold: false,
-                    color: text_sec,
+                    color: if is_sel { text_sec } else { text_mut },
                     align: TextAlign::Left,
                 },
             );
 
             self.hit_items.push((rect, idx));
+            cy += row_h + row_gap;
         }
 
         if let Some(sb) = ScrollbarMetrics::compute(
             (w - (8.0 * s).round() as i32) as f32,
             list_y as f32,
-            (4.0 * s).max(3.0),
+            (3.5 * s).max(3.0),
             list_h as f32,
             self.items.len(),
             vis,
@@ -1484,6 +1822,202 @@ impl OverlayState {
     }
 }
 
+fn draw_search_icon(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, sw: f32, color: Color) {
+    canvas.draw_arc(cx, cy, r, 0.0, std::f32::consts::TAU, sw, color);
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    let x0 = cx + (r + sw * 0.15) * d;
+    let y0 = cy + (r + sw * 0.15) * d;
+    let handle = r * 0.72;
+    canvas.draw_line_aa(x0, y0, x0 + handle * d, y0 + handle * d, sw, color);
+}
+
+fn measure_kbd_chip(text: &mut TextEngine, label: &str, mono_font: &str, s: f32) -> i32 {
+    let style = TextStyle {
+        font_family: Some(mono_font),
+        monospace: true,
+        size: 9.6 * s,
+        bold: true,
+        color: Color::WHITE,
+        align: TextAlign::Center,
+    };
+    (text.measure_width(label, style) + 10.0 * s)
+        .round()
+        .max(20.0 * s) as i32
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_kbd_chip(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    mono_font: &str,
+    s: f32,
+    bg: Color,
+    border: Color,
+    fg: Color,
+) {
+    let r = 5.0 * s;
+    canvas.fill_rounded_rect(x as f32, y as f32, w as f32, h as f32, r, bg);
+    canvas.stroke_rounded_rect(
+        x as f32,
+        y as f32,
+        w as f32,
+        h as f32,
+        r,
+        s.max(1.0),
+        border,
+    );
+    text.draw_text(
+        canvas,
+        label,
+        x,
+        y,
+        w,
+        h,
+        TextStyle {
+            font_family: Some(mono_font),
+            monospace: true,
+            size: 9.6 * s,
+            bold: true,
+            color: fg,
+            align: TextAlign::Center,
+        },
+    );
+}
+
+fn draw_launcher_glyph(
+    canvas: &mut Canvas,
+    kind: LauncherIconKind,
+    bx: i32,
+    by: i32,
+    tile_s: i32,
+    s: f32,
+    col: Color,
+) {
+    let cx = bx as f32 + tile_s as f32 * 0.5;
+    let cy = by as f32 + tile_s as f32 * 0.5;
+    let sw = (1.65 * s).max(1.3);
+    let u = tile_s as f32 * 0.25; // ~7.5px logical half-extent
+
+    match kind {
+        LauncherIconKind::Scale => {
+            // Crisp monitor + stand
+            let mw = u * 2.1;
+            let mh = u * 1.45;
+            let mx = cx - mw * 0.5;
+            let my = cy - mh * 0.5 - u * 0.22;
+            canvas.stroke_rounded_rect(mx, my, mw, mh, 2.2 * s, sw, col);
+            canvas.draw_line_aa(cx, my + mh, cx, my + mh + u * 0.42, sw, col);
+            canvas.draw_line_aa(
+                cx - u * 0.55,
+                my + mh + u * 0.42,
+                cx + u * 0.55,
+                my + mh + u * 0.42,
+                sw,
+                col,
+            );
+        }
+        LauncherIconKind::Desktop | LauncherIconKind::Window => {
+            // Window frame with top titlebar line
+            let rw = u * 2.05;
+            let rh = u * 1.7;
+            let rx = cx - rw * 0.5;
+            let ry = cy - rh * 0.5;
+            canvas.stroke_rounded_rect(rx, ry, rw, rh, 2.5 * s, sw, col);
+            let bar_y = ry + rh * 0.34;
+            canvas.draw_line_aa(
+                rx + sw * 0.5,
+                bar_y,
+                rx + rw - sw * 0.5,
+                bar_y,
+                sw * 0.85,
+                col,
+            );
+        }
+        LauncherIconKind::Reload | LauncherIconKind::Reboot => {
+            // Circular refresh arc + arrowhead
+            let r = u * 0.88;
+            canvas.draw_arc(cx, cy, r, -0.55, std::f32::consts::TAU * 0.78, sw, col);
+            let tip_x = cx + r * (-0.55_f32).cos();
+            let tip_y = cy + r * (-0.55_f32).sin();
+            canvas.draw_line_aa(tip_x, tip_y, tip_x - u * 0.48, tip_y + u * 0.08, sw, col);
+            canvas.draw_line_aa(tip_x, tip_y, tip_x - u * 0.02, tip_y - u * 0.48, sw, col);
+        }
+        LauncherIconKind::Lock => {
+            // Padlock body + top shackle
+            let bw = u * 1.55;
+            let bh = u * 1.15;
+            let lx = cx - bw * 0.5;
+            let ly = cy - u * 0.1;
+            canvas.stroke_rounded_rect(lx, ly, bw, bh, 2.0 * s, sw, col);
+            canvas.draw_arc(
+                cx,
+                ly,
+                u * 0.48,
+                std::f32::consts::PI,
+                std::f32::consts::PI,
+                sw,
+                col,
+            );
+        }
+        LauncherIconKind::Logout => {
+            // Door bracket + right-pointing arrow
+            let l = cx - u * 0.85;
+            let t = cy - u * 0.85;
+            let b = cy + u * 0.85;
+            canvas.draw_polyline_aa(
+                &[(cx - u * 0.15, t), (l, t), (l, b), (cx - u * 0.15, b)],
+                sw,
+                col,
+            );
+            let tip = cx + u * 0.9;
+            canvas.draw_line_aa(cx - u * 0.25, cy, tip, cy, sw, col);
+            canvas.draw_line_aa(tip, cy, tip - u * 0.42, cy - u * 0.42, sw, col);
+            canvas.draw_line_aa(tip, cy, tip - u * 0.42, cy + u * 0.42, sw, col);
+        }
+        LauncherIconKind::Suspend => {
+            // Crescent moon arc
+            let r = u * 0.88;
+            canvas.draw_arc(cx, cy, r, 0.35, std::f32::consts::TAU * 0.68, sw, col);
+            canvas.draw_arc(
+                cx + u * 0.32,
+                cy - u * 0.28,
+                r * 0.72,
+                0.85,
+                std::f32::consts::PI * 0.78,
+                sw * 0.9,
+                col,
+            );
+        }
+        LauncherIconKind::PowerOff => {
+            // Power ring (top gap) + vertical stem
+            let r = u * 0.86;
+            canvas.draw_arc(
+                cx,
+                cy + u * 0.06,
+                r,
+                -std::f32::consts::FRAC_PI_2 + 0.55,
+                std::f32::consts::TAU - 1.10,
+                sw,
+                col,
+            );
+            canvas.draw_line_aa(cx, cy - u * 0.95, cx, cy - u * 0.12, sw, col);
+        }
+        LauncherIconKind::Calc => {
+            // Crisp equals / calculator symbol
+            let half = u * 0.78;
+            let off = u * 0.36;
+            canvas.draw_line_aa(cx - half, cy - off, cx + half, cy - off, sw * 1.15, col);
+            canvas.draw_line_aa(cx - half, cy + off, cx + half, cy + off, sw * 1.15, col);
+        }
+        LauncherIconKind::App | LauncherIconKind::Emoji => {}
+    }
+}
+
 /// Executes an overlay action. Returns `true` if the overlay should close, or `Some(OverlayKind)` to switch.
 pub fn execute_action(action: OverlayAction, current_query: &mut String) -> Option<OverlayKind> {
     match action {
@@ -1535,6 +2069,8 @@ mod tests {
                 .expect("parse catppuccin-mocha theme"),
             Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml"))
                 .expect("parse catppuccin-frappe theme"),
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-latte.toml"))
+                .expect("parse catppuccin-latte theme"),
         ];
         let mut text = TextEngine::new();
         let mut icons = IconLoader::new();
@@ -1546,6 +2082,14 @@ mod tests {
                 let (pw, ph) = (lw * 2, lh * 2);
                 let mut canvas = Canvas::new(pw, ph).unwrap();
                 state.render(&mut canvas, &mut text, &mut icons, theme, 2.0);
+
+                if kind == OverlayKind::Launcher {
+                    assert_eq!(
+                        state.hit_modes.len(),
+                        5,
+                        "expected 5 clickable mode pills in launcher footer"
+                    );
+                }
 
                 let data = canvas.as_rgba_bytes();
                 let alpha_at = |x: u32, y: u32| data[((y * pw + x) * 4 + 3) as usize];
@@ -1581,5 +2125,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn launcher_query_avoids_false_positive_commands_and_groups_sections() {
+        let apps = vec![DesktopApp {
+            name: "VEXEL Task Manager".into(),
+            alt_names: vec![],
+            comment: "Processes, live CPU/RAM graphs & VEXEL PSS telemetry".into(),
+            keywords: "system;monitor;".into(),
+            exec: "vexel-taskmgr".into(),
+            icon: "utilities-system-monitor".into(),
+            desktop_id: "vexel-taskmgr".into(),
+            badge: "TM".into(),
+        }];
+        let mut state = OverlayState::new(OverlayKind::Launcher, &apps, &[]);
+        state.input.set_text("taskm");
+        state.rebuild_items(&apps, &[]);
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].title, "VEXEL Task Manager");
+        assert_eq!(state.items[0].section, OverlaySection::App);
+
+        // Prefix '>' searches commands cleanly without leading '>' in titles
+        state.input.set_text("> scale");
+        state.rebuild_items(&apps, &[]);
+        assert!(!state.items.is_empty());
+        assert!(state
+            .items
+            .iter()
+            .all(|i| i.section == OverlaySection::Command && !i.title.starts_with('>')));
     }
 }

@@ -1370,8 +1370,22 @@ impl PointerHandler for ShellApp {
                                 if ov.state.selected != idx
                                     || ov.state.hovered_right.is_some()
                                     || ov.state.hovered_power.is_some()
+                                    || ov.state.hovered_mode.is_some()
                                 {
                                     ov.state.selected = idx;
+                                    ov.state.hovered_right = None;
+                                    ov.state.hovered_power = None;
+                                    ov.state.hovered_mode = None;
+                                    ov.dirty = true;
+                                }
+                            } else if let Some((m_idx, _)) =
+                                ov.state.hit_test_mode(event.position.0, event.position.1)
+                            {
+                                if ov.state.hovered_mode != Some(m_idx)
+                                    || ov.state.hovered_right.is_some()
+                                    || ov.state.hovered_power.is_some()
+                                {
+                                    ov.state.hovered_mode = Some(m_idx);
                                     ov.state.hovered_right = None;
                                     ov.state.hovered_power = None;
                                     ov.dirty = true;
@@ -1381,9 +1395,11 @@ impl PointerHandler for ShellApp {
                             {
                                 if ov.state.hovered_power != Some(p_idx)
                                     || ov.state.hovered_right.is_some()
+                                    || ov.state.hovered_mode.is_some()
                                 {
                                     ov.state.hovered_power = Some(p_idx);
                                     ov.state.hovered_right = None;
+                                    ov.state.hovered_mode = None;
                                     ov.dirty = true;
                                 }
                             } else {
@@ -1391,9 +1407,11 @@ impl PointerHandler for ShellApp {
                                     ov.state.hit_test_right(event.position.0, event.position.1);
                                 if r_idx != ov.state.hovered_right
                                     || ov.state.hovered_power.is_some()
+                                    || ov.state.hovered_mode.is_some()
                                 {
                                     ov.state.hovered_right = r_idx;
                                     ov.state.hovered_power = None;
+                                    ov.state.hovered_mode = None;
                                     ov.dirty = true;
                                 }
                             }
@@ -1401,10 +1419,13 @@ impl PointerHandler for ShellApp {
                     }
                     PointerEventKind::Leave { .. } => {
                         if let Some(ov) = &mut self.overlay {
-                            if ov.state.hovered_right.is_some() || ov.state.hovered_power.is_some()
+                            if ov.state.hovered_right.is_some()
+                                || ov.state.hovered_power.is_some()
+                                || ov.state.hovered_mode.is_some()
                             {
                                 ov.state.hovered_right = None;
                                 ov.state.hovered_power = None;
+                                ov.state.hovered_mode = None;
                                 ov.dirty = true;
                             }
                         }
@@ -1463,6 +1484,38 @@ impl PointerHandler for ShellApp {
                     PointerEventKind::Press {
                         button: BTN_LEFT, ..
                     } => {
+                        let clear_hit = self
+                            .overlay
+                            .as_ref()
+                            .map(|ov| ov.state.hit_test_clear(event.position.0, event.position.1))
+                            .unwrap_or(false);
+                        if clear_hit {
+                            if let Some(ov) = &mut self.overlay {
+                                ov.state.input.clear();
+                                ov.state.selected = 0;
+                                ov.state.rebuild_items(&self.apps, &self.all_windows);
+                                ov.dirty = true;
+                            }
+                            continue;
+                        }
+                        let mode_hit = self.overlay.as_ref().and_then(|ov| {
+                            ov.state
+                                .hit_test_mode(event.position.0, event.position.1)
+                                .map(|(_, prefix)| prefix)
+                        });
+                        if let Some(prefix) = mode_hit {
+                            if let Some(ov) = &mut self.overlay {
+                                if prefix.is_empty() {
+                                    ov.state.input.clear();
+                                } else {
+                                    ov.state.input.set_text(prefix);
+                                }
+                                ov.state.selected = 0;
+                                ov.state.rebuild_items(&self.apps, &self.all_windows);
+                                ov.dirty = true;
+                            }
+                            continue;
+                        }
                         let power_act = self.overlay.as_ref().and_then(|ov| {
                             ov.state
                                 .hit_test_power(event.position.0, event.position.1)

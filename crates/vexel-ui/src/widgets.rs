@@ -652,6 +652,71 @@ impl TextInput {
         font_size: f32,
         caps_lock_warning: Option<&str>,
     ) -> TextInputDrawResult {
+        self.render_internal(
+            canvas,
+            text_engine,
+            x,
+            y,
+            w,
+            h,
+            scale,
+            theme,
+            placeholder,
+            font_size,
+            caps_lock_warning,
+            true,
+        )
+    }
+
+    /// Renders the input without a surrounding box or border (e.g., for command-palette headers),
+    /// while keeping full caret, selection, horizontal scroll, and right-side clear button support.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_borderless(
+        &mut self,
+        canvas: &mut Canvas,
+        text_engine: &mut TextEngine,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        scale: f32,
+        theme: &Theme,
+        placeholder: &str,
+        font_size: f32,
+        caps_lock_warning: Option<&str>,
+    ) -> TextInputDrawResult {
+        self.render_internal(
+            canvas,
+            text_engine,
+            x,
+            y,
+            w,
+            h,
+            scale,
+            theme,
+            placeholder,
+            font_size,
+            caps_lock_warning,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_internal(
+        &mut self,
+        canvas: &mut Canvas,
+        text_engine: &mut TextEngine,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        scale: f32,
+        theme: &Theme,
+        placeholder: &str,
+        font_size: f32,
+        caps_lock_warning: Option<&str>,
+        draw_frame: bool,
+    ) -> TextInputDrawResult {
         let bg = Color::from_hex(&theme.colors.bg).unwrap_or(Color::rgba(20, 23, 31, 255));
         let surface =
             Color::from_hex(&theme.colors.surface).unwrap_or(Color::rgba(26, 30, 40, 255));
@@ -664,35 +729,45 @@ impl TextInput {
             Color::from_hex(&theme.colors.text_muted).unwrap_or(Color::rgba(96, 105, 125, 255));
         let warn = Color::from_hex(&theme.colors.warn).unwrap_or(Color::rgba(229, 160, 67, 255));
 
-        let r = (5.0 * scale).min(h * 0.35);
-        canvas.fill_rounded_rect(x, y, w, h, r, bg);
-        canvas.stroke_rounded_rect(
-            x,
-            y,
-            w,
-            h,
-            r,
-            if self.focused {
-                1.5 * scale
-            } else {
-                1.0 * scale
-            },
-            if self.focused { accent } else { border },
-        );
+        if draw_frame {
+            let r = (5.0 * scale).min(h * 0.35);
+            canvas.fill_rounded_rect(x, y, w, h, r, bg);
+            canvas.stroke_rounded_rect(
+                x,
+                y,
+                w,
+                h,
+                r,
+                if self.focused {
+                    1.5 * scale
+                } else {
+                    1.0 * scale
+                },
+                if self.focused { accent } else { border },
+            );
+        }
 
-        let pad_x = 10.0 * scale;
-        let mut right_reserved = pad_x;
+        let pad_x = if draw_frame { 10.0 * scale } else { 0.0 };
+        let mut right_reserved = if draw_frame { pad_x } else { 4.0 * scale };
         let mut action_rect = None;
 
         // Right-side action button: eye toggle in password mode, or clear `×` when non-empty.
         if self.masked || !self.text.is_empty() {
-            let btn_w = (26.0 * scale).min(h - 4.0 * scale);
-            let btn_h = (h - 6.0 * scale).max(16.0 * scale);
-            let bx = x + w - pad_x * 0.5 - btn_w;
+            let btn_w = if draw_frame {
+                (26.0 * scale).min(h - 4.0 * scale)
+            } else {
+                (22.0 * scale).min(h - 4.0 * scale)
+            };
+            let btn_h = if draw_frame {
+                (h - 6.0 * scale).max(16.0 * scale)
+            } else {
+                btn_w
+            };
+            let bx = x + w - if draw_frame { pad_x * 0.5 } else { 0.0 } - btn_w;
             let by = y + (h - btn_h) * 0.5;
             let rect = UiRect::new(bx, by, btn_w, btn_h);
             action_rect = Some(rect);
-            right_reserved = (x + w - bx) + 4.0 * scale;
+            right_reserved = (x + w - bx) + 6.0 * scale;
 
             let label = if self.masked {
                 if self.revealed {
@@ -703,7 +778,14 @@ impl TextInput {
             } else {
                 "×"
             };
-            canvas.fill_rounded_rect(bx, by, btn_w, btn_h, 4.0 * scale, surface.with_alpha(170));
+            canvas.fill_rounded_rect(
+                bx,
+                by,
+                btn_w,
+                btn_h,
+                if draw_frame { 4.0 * scale } else { 6.0 * scale },
+                surface.with_alpha(if draw_frame { 170 } else { 150 }),
+            );
             text_engine.draw_text(
                 canvas,
                 label,
@@ -714,7 +796,11 @@ impl TextInput {
                 TextStyle {
                     font_family: Some(&theme.typography.ui_font),
                     monospace: false,
-                    size: font_size * 0.95,
+                    size: if draw_frame {
+                        font_size * 0.95
+                    } else {
+                        font_size * 0.88
+                    },
                     bold: false,
                     color: if self.masked && self.revealed {
                         accent
