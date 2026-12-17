@@ -805,17 +805,39 @@ fn read_entries(f: &mut File) -> io::Result<Vec<ZipEntry>> {
     Ok(out)
 }
 
-/// Relative path inside the target, or `None` for names that would escape it.
-fn safe_rel(name: &str) -> Option<PathBuf> {
+/// Relative path inside the target (empty for `./`), or `None` for names that would
+/// escape it. `\\` separates only in archives from non-Unix hosts: on Linux it is a
+/// valid file name character.
+fn safe_rel(name: &str, unix: bool) -> Option<PathBuf> {
     let mut out = PathBuf::new();
-    for c in name.split(['/', '\\']) {
+    let parts: Vec<&str> = if unix {
+        name.split('/').collect()
+    } else {
+        name.split(['/', '\\']).collect()
+    };
+    for c in parts {
         match c {
             "" | "." => {}
             ".." => return None,
             c => out.push(c),
         }
     }
-    (!out.as_os_str().is_empty()).then_some(out)
+    Some(out)
+}
+
+/// No folder on the way from `dest` to `rel` (exclusive) is a symlink, so creating
+/// `rel` cannot land outside `dest` through a link extracted earlier.
+fn parents_are_real(dest: &Path, rel: &Path) -> bool {
+    let mut at = dest.to_path_buf();
+    let mut comps: Vec<_> = rel.components().collect();
+    comps.pop();
+    for c in comps {
+        at.push(c);
+        if fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Extracts a zip archive into `dest` (an empty staging directory).
@@ -825,11 +847,17 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     let entries = read_entries(&mut f).map_err(|e| e.to_string())?;
     let mut links = Vec::new();
     for e in entries {
-        let Some(rel) = safe_rel(&e.name) else {
+        let Some(rel) = safe_rel(&e.name, e.mode.is_some()) else {
             return Err(format!("{}: unsafe path in archive", e.name));
         };
         let target = dest.join(&rel);
         let is_dir = e.name.ends_with('/') || e.mode.is_some_and(|m| m & 0o170000 == 0o040000);
+        if rel.as_os_str().is_empty() {
+            if is_dir {
+                continue; // "./" as written by bsdtar
+            }
+            return Err(format!("{}: unsafe path in archive", e.name));
+        }
         if is_dir {
             fs::create_dir_all(&target).map_err(|er| er.to_string())?;
             continue;
@@ -856,7 +884,7 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
         if e.mode.is_some_and(|m| m & 0o170000 == 0o120000) {
             let mut t = Vec::new();
             reader.read_to_end(&mut t).map_err(|er| er.to_string())?;
-            links.push((target, String::from_utf8_lossy(&t).into_owned()));
+            links.push((rel, String::from_utf8_lossy(&t).into_owned()));
             continue;
         }
         if let Some(parent) = target.parent() {
@@ -888,8 +916,14 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
             let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m & 0o777));
         }
     }
-    // Links last, so no entry can be written through one.
-    for (at, to) in links {
+    // Links last, so no file can be written through one; a link whose folders
+    // include an earlier link (`a` -> /x, then `a/b` -> ...) would be created
+    // outside the target and is refused.
+    for (rel, to) in links {
+        if !parents_are_real(dest, &rel) {
+            return Err(format!("{}: unsafe path in archive", rel.display()));
+        }
+        let at = dest.join(&rel);
         if let Some(parent) = at.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -906,6 +940,38 @@ mod tests {
     fn ctx() -> TaskCtx {
         let (tx, _rx) = mpsc::channel();
         crate::fileops::test_task_ctx(tx)
+    }
+
+    #[test]
+    fn zip_links_cannot_lead_out_of_the_target() {
+        let root = std::env::temp_dir().join(format!("vexel-zipslip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dest, outside) = (root.join("src"), root.join("dest"), root.join("outside"));
+        for d in [&src, &dest, &outside] {
+            fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, src.join("l1")).unwrap();
+        std::os::unix::fs::symlink("PWNED", src.join("l2")).unwrap();
+        let zip = root.join("evil.zip");
+        let mut c = ctx();
+        let mut zw = ZipWriter {
+            w: BufWriter::new(File::create(&zip).unwrap()),
+            pos: 0,
+            entries: Vec::new(),
+            ctx: &mut c,
+        };
+        let m1 = fs::symlink_metadata(src.join("l1")).unwrap();
+        let m2 = fs::symlink_metadata(src.join("l2")).unwrap();
+        zw.add_symlink("a", &src.join("l1"), &m1).unwrap();
+        zw.add_symlink("a/newdir/planted", &src.join("l2"), &m2)
+            .unwrap();
+        zw.finish().unwrap();
+        assert!(extract_zip(&zip, &dest).is_err());
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "nothing outside"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -943,8 +1009,17 @@ mod tests {
             fs::read_link(back.join("src/link")).unwrap(),
             PathBuf::from("a.txt")
         );
-        assert!(safe_rel("../etc/passwd").is_none());
-        assert_eq!(safe_rel("./a//b/"), Some(PathBuf::from("a/b")));
+        assert!(safe_rel("../etc/passwd", true).is_none());
+        assert_eq!(safe_rel("./a//b/", true), Some(PathBuf::from("a/b")));
+        assert_eq!(safe_rel("./", true), Some(PathBuf::new()));
+        assert_eq!(
+            safe_rel("back\\slash", true),
+            Some(PathBuf::from("back\\slash"))
+        );
+        assert_eq!(
+            safe_rel("win\\dir\\f", false),
+            Some(PathBuf::from("win/dir/f"))
+        );
         if let Some(py) = crate::mime::find_program("python3") {
             let check = Command::new(py)
                 .args([
