@@ -1695,41 +1695,51 @@ impl OverlayState {
             border,
         );
 
+        // Section headers only above sections that show something: while filtering, a
+        // column without matches must not keep an orphaned APPS / SYSTEM title.
+        let query = self.input.text().trim().to_string();
+        let shown_system: Vec<usize> = self
+            .right_items
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, _, _))| {
+                query.is_empty() || substring_score(&query, label).is_some()
+            })
+            .map(|(idx, _)| idx)
+            .collect();
         let sec_h = (22.0 * s).round() as i32;
-        let sec_apps = vexel_i18n::t("shell.overlay.section_apps");
-        text.draw_text(
-            canvas,
-            &sec_apps,
-            pad,
-            body_y + (4.0 * s) as i32,
-            split_x - pad * 2,
-            sec_h,
-            TextStyle {
-                font_family: Some(&ui_font),
-                monospace: false,
-                size: 9.5 * s,
-                bold: true,
-                color: text_mut,
-                align: TextAlign::Left,
-            },
-        );
-        let sec_sys = vexel_i18n::t("shell.overlay.section_system");
-        text.draw_text(
-            canvas,
-            &sec_sys,
-            split_x + pad,
-            body_y + (4.0 * s) as i32,
-            w - split_x - pad * 2,
-            sec_h,
-            TextStyle {
-                font_family: Some(&ui_font),
-                monospace: false,
-                size: 9.5 * s,
-                bold: true,
-                color: text_mut,
-                align: TextAlign::Left,
-            },
-        );
+        let sec_style = TextStyle {
+            font_family: Some(&ui_font),
+            monospace: false,
+            size: 9.5 * s,
+            bold: true,
+            color: text_mut,
+            align: TextAlign::Left,
+        };
+        if !self.items.is_empty() {
+            let sec_apps = vexel_i18n::t("shell.overlay.section_apps");
+            text.draw_text(
+                canvas,
+                &sec_apps,
+                pad,
+                body_y + (4.0 * s) as i32,
+                split_x - pad * 2,
+                sec_h,
+                sec_style,
+            );
+        }
+        if !shown_system.is_empty() {
+            let sec_sys = vexel_i18n::t("shell.overlay.section_system");
+            text.draw_text(
+                canvas,
+                &sec_sys,
+                split_x + pad,
+                body_y + (4.0 * s) as i32,
+                w - split_x - pad * 2,
+                sec_h,
+                sec_style,
+            );
+        }
 
         // Left column: Apps (scrollable + empty state!)
         let row_h = (36.0 * s).round() as i32;
@@ -1888,7 +1898,6 @@ impl OverlayState {
 
         // Right column: System links (filtered by the query like the app list)
         let link_h = (28.0 * s).round() as i32;
-        let query = self.input.text().trim().to_string();
         let label_style = |hovered: bool| TextStyle {
             font_family: Some(&ui_font),
             monospace: false,
@@ -1905,14 +1914,8 @@ impl OverlayState {
             color: text_mut,
             align: TextAlign::Right,
         };
-        let shown = self
-            .right_items
-            .iter()
-            .enumerate()
-            .filter(|(_, (label, _, _))| {
-                query.is_empty() || substring_score(&query, label).is_some()
-            });
-        for (row, (idx, (label, tag, _))) in shown.enumerate() {
+        for (row, &idx) in shown_system.iter().enumerate() {
+            let (label, tag, _) = &self.right_items[idx];
             let ry = start_y + (row as i32) * (link_h + (2.0 * s) as i32);
             if ry + link_h > foot_y - 2 {
                 break;
@@ -2275,6 +2278,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn start_menu_hides_headers_of_sections_without_matches() {
+        let theme = Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml"))
+            .expect("parse catppuccin-mocha theme");
+        let mut text = TextEngine::new();
+        let mut icons = IconLoader::new();
+        let apps = [DesktopApp {
+            name: "Terminal".into(),
+            comment: String::new(),
+            exec: "vexel-term".into(),
+            badge: ">_".into(),
+            icon: String::new(),
+            desktop_id: "vexel-term.desktop".into(),
+            alt_names: Vec::new(),
+            keywords: String::new(),
+        }];
+
+        // Header strips: APPS on the left, SYSTEM on the right of the column split.
+        let mut header_has_ink = |query: &str| -> (bool, bool) {
+            let mut state = OverlayState::new(OverlayKind::StartMenu, &apps, &[]);
+            state.input.set_text(query);
+            state.rebuild_items(&apps, &[]);
+            let (lw, lh) = state.logical_size();
+            let (pw, ph) = (lw * 2, lh * 2);
+            let mut canvas = Canvas::new(pw, ph).unwrap();
+            state.render(&mut canvas, &mut text, &mut icons, &theme, 2.0);
+            let scale = vexel_ui::ui_layout_scale(2.0);
+            let data = canvas.as_rgba_bytes();
+            let px = |x: u32, y: u32| {
+                let o = ((y * pw + x) * 4) as usize;
+                [data[o], data[o + 1], data[o + 2], data[o + 3]]
+            };
+            let body_y = (40.0 * scale).round() as u32 + 1;
+            let y0 = body_y + (4.0 * scale) as u32;
+            let y1 = y0 + (22.0 * scale).round() as u32;
+            let split_x = (pw as f32 * 0.56).round() as u32;
+            let pad = (10.0 * scale).round() as u32;
+            let ink = |x0: u32, x1: u32| {
+                let bg = px(x0, y0);
+                (y0..y1).any(|y| (x0..x1).any(|x| px(x, y) != bg))
+            };
+            (ink(pad, split_x - pad), ink(split_x + pad, pw - pad))
+        };
+
+        assert_eq!(header_has_ink(""), (true, true));
+        // An app matches, no system link does: no orphaned SYSTEM header.
+        assert_eq!(header_has_ink("terminal"), (true, false));
+        // Nothing matches: neither header (the "no matches" hint stands alone).
+        assert_eq!(header_has_ink("zzqxv"), (false, false));
     }
 
     fn item(section: OverlaySection, title: &str) -> OverlayItem {
