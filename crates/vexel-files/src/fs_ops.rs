@@ -100,7 +100,7 @@ impl PlaceKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SidebarPlace {
     pub label: String,
     pub badge: String,

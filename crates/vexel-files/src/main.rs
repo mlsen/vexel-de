@@ -12,14 +12,17 @@ mod fs_ops;
 mod git;
 mod mime;
 mod network;
+mod places_watch;
 mod preview;
 mod props;
 mod recent;
 mod rename;
+mod scan_worker;
 mod search;
 mod thumbs;
 mod trash;
 mod ui;
+mod waker;
 mod xdg_thumbs;
 
 use std::collections::{HashSet, VecDeque};
@@ -79,7 +82,7 @@ use wayland_client::{
 use crate::fs_ops::{
     discover_sidebar_places, extract_archive, filter_and_sort_entries, format_size,
     free_space_bytes, home_dir, is_archive_path, move_entry, move_to_trash, open_in_editor,
-    open_terminal_in, open_with_default_app, permanent_delete, restore_from_trash, scan_directory,
+    open_terminal_in, open_with_default_app, permanent_delete, restore_from_trash,
     search_recursive, FileEntry, PlaceKind, SidebarPlace, SortColumn,
 };
 use crate::network::{
@@ -225,6 +228,9 @@ struct PaneState {
     view_mode: ViewMode,
     /// `git status` of `dir` when it is inside a work tree.
     git: Option<Arc<git::GitJob>>,
+    /// [`scan_worker::next_seq`] stamp of the listing shown; a background rescan only
+    /// replaces an older one.
+    loaded_seq: u64,
 }
 
 impl PaneState {
@@ -252,6 +258,7 @@ impl PaneState {
             error: None,
             view_mode,
             git: None,
+            loaded_seq: 0,
         };
         p.reload(show_hidden);
         p
@@ -330,33 +337,49 @@ impl PaneState {
         }
     }
 
-    /// Re-reads the directory from disk (navigation, refresh, after file operations).
-    fn reload(&mut self, show_hidden: bool) {
+    fn restart_git(&mut self) {
         self.git = if recent::is_recent(&self.dir) || trash::is_trash_files_dir(&self.dir) {
             None
         } else {
             git::GitJob::start(&self.dir, self.git.as_ref())
         };
+    }
+
+    /// Re-reads the directory from disk (navigation, refresh, after file operations).
+    fn reload(&mut self, show_hidden: bool) {
+        self.restart_git();
+        self.loaded_seq = scan_worker::next_seq();
         if recent::is_recent(&self.dir) {
             self.scanned = recent::entries(true);
             self.scanned_dir = Some(self.dir.clone());
             self.apply_view(show_hidden);
             return;
         }
-        match scan_directory(&self.dir) {
-            Ok(mut all) => {
-                if self.dir == trash::home_trash().files {
-                    // The trash place shows every trash (USB sticks and other drives
-                    // keep their own .Trash-UID), as the count and "Empty" do.
-                    for t in trash::all_trash_dirs().into_iter().skip(1) {
-                        if let Ok(more) = scan_directory(&t.files) {
-                            all.extend(more);
-                        }
-                    }
-                }
-                if trash::is_trash_files_dir(&self.dir) {
-                    trash::annotate(&mut all);
-                }
+        let listing = scan_worker::scan_listing(&self.dir);
+        self.apply_listing(listing, show_hidden);
+    }
+
+    /// Takes over a background rescan of `dir` (see [`scan_worker`]) unless the pane
+    /// was reloaded since it was requested. Keeps the selection like
+    /// [`Self::reload_keep_selection`]. Returns whether the listing changed.
+    fn apply_rescan(
+        &mut self,
+        listing: Result<Vec<FileEntry>, String>,
+        seq: u64,
+        show_hidden: bool,
+    ) -> bool {
+        if seq <= self.loaded_seq {
+            return false;
+        }
+        self.restart_git();
+        self.loaded_seq = seq;
+        self.keep_selection(|p| p.apply_listing(listing, show_hidden));
+        true
+    }
+
+    fn apply_listing(&mut self, listing: Result<Vec<FileEntry>, String>, show_hidden: bool) {
+        match listing {
+            Ok(all) => {
                 self.scanned = all;
                 self.scanned_dir = Some(self.dir.clone());
                 self.apply_view(show_hidden);
@@ -378,6 +401,11 @@ impl PaneState {
     /// entries (by path: the merged trash view can hold two entries of one name)
     /// so a refresh does not drop a multi-selection.
     fn reload_keep_selection(&mut self, show_hidden: bool) {
+        self.keep_selection(|p| p.reload(show_hidden));
+    }
+
+    /// Runs `update` (which replaces the listing) and restores the multi-selection.
+    fn keep_selection(&mut self, update: impl FnOnce(&mut Self)) {
         let selected: HashSet<PathBuf> = self
             .selected_set
             .iter()
@@ -386,7 +414,7 @@ impl PaneState {
         let anchor = self
             .selection_anchor
             .and_then(|i| self.entries.get(i).map(|e| e.path.clone()));
-        self.reload(show_hidden);
+        update(self);
         if selected.len() > 1 {
             self.selected_set = self
                 .entries
@@ -599,6 +627,8 @@ struct FilesApp {
     app_cfg: FilesAppConfig,
     settings_modal: SettingsModalState,
     places: Vec<SidebarPlace>,
+    /// Places from the background worker (everything but drives); see `compose_places`.
+    places_base: Vec<SidebarPlace>,
     net_mounts: Vec<NetworkMount>,
     net_bookmarks: Vec<NetworkBookmark>,
     tabs: Vec<TabData>,
@@ -675,9 +705,12 @@ struct FilesApp {
     last_title: String,
     /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
     appearance: vexel_ui::AppearanceWatcher,
-    last_mounts_poll: Instant,
+    /// Recomputes sidebar places / network mounts off the UI thread on change.
+    places_watch: places_watch::PlacesWatcher,
     /// inotify on the directories shown in the panes.
     dir_watch: dir_watch::DirWatcher,
+    /// Re-reads directories changed on disk off the UI thread.
+    rescan: scan_worker::ScanWorker,
 
     text_engine: TextEngine,
     renderer: FilesRenderer,
@@ -1251,9 +1284,10 @@ impl FilesApp {
         while let Ok(ev) = self.job_rx.try_recv() {
             match ev {
                 fileops::JobEvent::Progress { job_id, progress } => {
+                    // No redraw here: the main loop repaints busy state every
+                    // `BUSY_FRAME`, which is all a progress bar needs.
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
                         job.progress = progress;
-                        self.dirty = true;
                     }
                 }
                 fileops::JobEvent::Conflict(q) => {
@@ -1383,19 +1417,40 @@ impl FilesApp {
             .unwrap_or_else(|| "—".to_string());
     }
 
+    /// Asks the places worker for a fresh sidebar / mount list. Never blocks: a
+    /// bookmark on a dead network share must not freeze the window.
     fn refresh_mounts(&mut self) {
-        let next_mounts = discover_network_mounts();
-        let next_places = self.compose_places();
-        if next_mounts != self.net_mounts {
-            self.net_mounts = next_mounts;
+        self.places_watch.request();
+    }
+
+    /// Applies finished background rescans (directories changed on disk).
+    fn drain_rescans(&mut self) {
+        let show = self.show_hidden;
+        for r in self.rescan.take_ready() {
+            let mut changed = false;
+            for tab in &mut self.tabs {
+                for pane in tab.panes.iter_mut().filter(|p| p.dir == r.dir) {
+                    changed |= pane.apply_rescan(r.result.clone(), r.seq, show);
+                }
+            }
+            if changed {
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Takes over a new snapshot from the places worker, if one arrived.
+    fn drain_places(&mut self) {
+        let Some(snap) = self.places_watch.take_latest() else {
+            return;
+        };
+        if snap.net_mounts != self.net_mounts {
+            self.net_mounts = snap.net_mounts;
             self.dirty = true;
         }
-        if next_places.len() != self.places.len()
-            || next_places
-                .iter()
-                .zip(self.places.iter())
-                .any(|(a, b)| a.path != b.path || a.detail != b.detail || a.label != b.label)
-        {
+        self.places_base = snap.base;
+        let next_places = self.compose_places();
+        if next_places != self.places {
             self.places = next_places;
             self.dirty = true;
         }
@@ -2442,24 +2497,9 @@ impl FilesApp {
     }
 
     /// Sidebar places plus UDisks2 volumes (which replace the plain mount entries).
+    /// No filesystem access: the rest comes from the places worker.
     fn compose_places(&self) -> Vec<SidebarPlace> {
-        let mut places = discover_sidebar_places();
-        places.insert(
-            1.min(places.len()),
-            SidebarPlace::new(
-                vexel_i18n::t("files.place_recent"),
-                "RC",
-                recent::recent_dir(),
-            ),
-        );
-        for b in bookmarks::load() {
-            places.push(SidebarPlace {
-                kind: PlaceKind::Bookmark {
-                    missing: !b.path.is_dir(),
-                },
-                ..SidebarPlace::new(b.display_name(), "BM", b.path)
-            });
-        }
+        let mut places = self.places_base.clone();
         places.retain(|p| {
             !self
                 .drives
@@ -3387,6 +3427,7 @@ impl FilesApp {
                     query: q,
                     hits,
                 });
+                crate::waker::wake();
             });
     }
 
@@ -3432,6 +3473,7 @@ impl FilesApp {
                         query: q,
                         hits,
                     });
+                    crate::waker::wake();
                 });
         }
     }
@@ -3464,6 +3506,7 @@ impl FilesApp {
             .spawn(move || {
                 let result = extract_archive(&archive_path, &dest_dir);
                 let _ = tx.send(ArchiveEvent::Extracted { dest_dir, result });
+                crate::waker::wake();
             });
     }
 
@@ -3755,7 +3798,9 @@ impl FilesApp {
         if let Some(locale_info) = query_wm_locale() {
             if locale_info.active != vexel_i18n::current_locale() {
                 vexel_i18n::set_locale(&locale_info.active);
-                self.places = discover_sidebar_places();
+                // Labels are translated by the worker; until it answers the old
+                // ones stay.
+                self.refresh_mounts();
                 self.dirty = true;
             }
         }
@@ -3766,6 +3811,64 @@ impl FilesApp {
             None => true,
             Some(since) => since.elapsed() >= Duration::from_millis(34),
         }
+    }
+
+    /// `poll()` timeout from the next real deadline; -1 (block) when nothing is due.
+    /// Wayland events, worker results ([`waker`]), theme changes and directory
+    /// changes wake the loop through their fds. `busy_frame` is when the next
+    /// progress / spinner frame is due while background work runs.
+    fn poll_timeout_ms(&self, busy_frame: Option<Instant>) -> i32 {
+        let now = Instant::now();
+        let mut next: Option<Instant> = busy_frame;
+        let mut consider = |t: Option<Instant>| {
+            if let Some(t) = t {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+        };
+        if self.dirty {
+            consider(Some(match self.frame_pending_since {
+                // Frame-callback fallback in `can_draw_now`.
+                Some(since) => since + Duration::from_millis(34),
+                // Drawing was not possible (not configured yet, no buffer): retry soon;
+                // before the first configure the event itself wakes us.
+                None if self.configured => now + Duration::from_millis(16),
+                None => now + Duration::from_secs(3600),
+            }));
+        }
+        consider(self.status_msg_until);
+        consider(self.content_due);
+        consider(self.dir_watch.next_deadline());
+        let mut ms = match next {
+            // Round up so the loop does not wake a millisecond early and spin.
+            Some(t) => t
+                .saturating_duration_since(now)
+                .as_micros()
+                .div_ceil(1000)
+                .min(i32::MAX as u128) as i32,
+            None => -1,
+        };
+        let mut cap = |c: i32| {
+            if ms < 0 || c < ms {
+                ms = c;
+            }
+        };
+        let repeat = self.key_repeater.poll_timeout_ms(i32::MAX);
+        if repeat < i32::MAX {
+            cap(repeat);
+        }
+        if let Some(c) = self.appearance.max_sleep_ms() {
+            cap(c);
+        }
+        if self.thumbs.has_in_flight() {
+            // Results wake us via `waker`; this only bounds the delay should a wake-up
+            // ever be missed (or no eventfd exist).
+            cap(if waker::fd().is_some() { 500 } else { 60 });
+        }
+        if waker::fd().is_none() {
+            // No eventfd: background results are only seen by polling.
+            cap(250);
+        }
+        ms
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>) {
@@ -5473,6 +5576,11 @@ fn load_initial_theme() -> Theme {
     })
 }
 
+/// Spinner / progress frame interval while background work runs (8 fps): the copy
+/// progress (sent every 80 ms) and the spinner need no more, and every frame is a
+/// full-window repaint.
+const BUSY_FRAME: Duration = Duration::from_millis(125);
+
 fn main() {
     vexel_ui::mem::tune_allocator();
     tracing_subscriber::fmt()
@@ -5514,7 +5622,16 @@ fn main() {
     let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
 
     let theme = load_initial_theme();
-    let places = discover_sidebar_places();
+    // Bookmarks (whose targets may sit on a dead share) follow from the places worker.
+    let mut places = discover_sidebar_places();
+    places.insert(
+        1.min(places.len()),
+        SidebarPlace::new(
+            vexel_i18n::t("files.place_recent"),
+            "RC",
+            recent::recent_dir(),
+        ),
+    );
     let net_mounts = discover_network_mounts();
     let net_bookmarks = load_bookmarks();
     let (net_tx, net_rx) = mpsc::channel::<NetworkEvent>();
@@ -5576,6 +5693,7 @@ fn main() {
         theme,
         app_cfg,
         settings_modal: SettingsModalState::new(),
+        places_base: places.clone(),
         places,
         net_mounts,
         net_bookmarks,
@@ -5642,8 +5760,9 @@ fn main() {
         free_space_str: "—".to_string(),
         last_title: "VEXEL Files".to_string(),
         appearance: vexel_ui::AppearanceWatcher::new(),
-        last_mounts_poll: Instant::now(),
+        places_watch: places_watch::PlacesWatcher::spawn(),
         dir_watch: dir_watch::DirWatcher::new(),
+        rescan: scan_worker::ScanWorker::spawn(),
         text_engine: TextEngine::new(),
         renderer: FilesRenderer::new(),
         canvas: None,
@@ -5693,6 +5812,8 @@ fn main() {
             break;
         }
 
+        // Reset before draining, so a result sent meanwhile wakes the next poll.
+        waker::drain();
         if app.thumbs.drain_ready() {
             app.dirty = true;
         }
@@ -5702,10 +5823,11 @@ fn main() {
         app.drain_job_events();
         app.drain_dnd_events();
         app.drain_drive_events();
+        app.drain_places();
+        app.drain_rescans();
 
         let busy = app.is_busy();
-        if (busy && last_busy_redraw.elapsed() >= Duration::from_millis(60)) || (was_busy && !busy)
-        {
+        if (busy && last_busy_redraw.elapsed() >= BUSY_FRAME) || (was_busy && !busy) {
             // One more frame when background work ends, so its final state shows.
             last_busy_redraw = Instant::now();
             app.dirty = true;
@@ -5760,10 +5882,18 @@ fn main() {
         }));
         for dir in app.dir_watch.take_changed() {
             let show = app.show_hidden;
+            // Re-read in the background; the old listing stays until it arrives.
+            let shown = app
+                .tabs
+                .iter()
+                .any(|t| t.panes.iter().any(|p| p.dir == dir));
+            let async_ok = shown && app.rescan.request(dir.clone());
             for tab in &mut app.tabs {
                 for pane in tab.panes.iter_mut() {
                     if pane.dir == dir {
-                        pane.reload_keep_selection(show);
+                        if !async_ok {
+                            pane.reload_keep_selection(show);
+                        }
                     } else if pane.git.as_ref().and_then(|g| g.git_dir.as_deref())
                         == Some(dir.as_path())
                     {
@@ -5778,11 +5908,6 @@ fn main() {
             app.dirty = true;
         }
 
-        if app.last_mounts_poll.elapsed() >= Duration::from_secs(5) {
-            app.last_mounts_poll = Instant::now();
-            app.refresh_mounts();
-        }
-
         if app.dirty && app.can_draw_now() {
             app.draw(&qh);
         }
@@ -5792,26 +5917,30 @@ fn main() {
         }
 
         if let Some(guard) = event_queue.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
+            let wl_fd = guard.connection_fd().as_raw_fd();
+            let watch_fd = |fd: Option<i32>| libc::pollfd {
+                fd: fd.unwrap_or(-1),
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let base_timeout = if app.dirty {
-                16
-            } else if app.thumbs.has_in_flight() || app.is_busy() {
-                60
-            } else {
-                350
-            };
-            let poll_ms = app.key_repeater.poll_timeout_ms(base_timeout);
-            let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            let mut pfds = [
+                watch_fd(Some(wl_fd)),
+                watch_fd(waker::fd()),
+                watch_fd(app.appearance.fd()),
+                watch_fd(app.dir_watch.fd()),
+            ];
+            // Fresh `is_busy`: a job started by this turn's input needs its frames too
+            // (progress events do not wake the loop).
+            let poll_ms =
+                app.poll_timeout_ms(app.is_busy().then_some(last_busy_redraw + BUSY_FRAME));
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
+            let wl = pfds[0].revents;
             if ret > 0 {
-                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                if (wl & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     drop(guard);
                     break;
                 }
-                if (pfd.revents & libc::POLLIN) != 0 {
+                if (wl & libc::POLLIN) != 0 {
                     if guard.read().is_err() {
                         break;
                     }

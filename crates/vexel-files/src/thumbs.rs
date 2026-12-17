@@ -380,6 +380,7 @@ impl ThumbnailCache {
                         // Skip stale jobs from previous directories immediately.
                         if job.generation != gen.load(Ordering::Relaxed) {
                             let _ = tx.send((job.key, DecodeOutcome::Cancelled));
+                            crate::waker::wake();
                             continue;
                         }
                         let outcome =
@@ -390,6 +391,7 @@ impl ThumbnailCache {
                         if tx.send((job.key, outcome)).is_err() {
                             break;
                         }
+                        crate::waker::wake();
                     }
                 });
         }

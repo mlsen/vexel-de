@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use crate::thumbs::{is_thumbnailable_name, ThumbBitmap};
 
@@ -35,15 +35,82 @@ pub struct Preview {
     cell: Arc<OnceLock<Content>>,
 }
 
+/// A queued preview. It holds the result cell weakly: once the UI drops every clone of
+/// the [`Preview`] (selection moved on), the job is skipped instead of decoded.
+struct Job {
+    path: PathBuf,
+    max_px: u32,
+    cell: Weak<OnceLock<Content>>,
+}
+
+type JobQueue = (Mutex<Vec<Job>>, Condvar);
+
+/// The single preview worker. Newest request first: holding an arrow key decodes the
+/// image the selection ends on next, not every image passed on the way, and never
+/// many at once.
+fn worker_queue() -> Option<&'static JobQueue> {
+    static QUEUE: OnceLock<Option<&'static JobQueue>> = OnceLock::new();
+    *QUEUE.get_or_init(|| {
+        let q: &'static JobQueue = Box::leak(Box::new((Mutex::new(Vec::new()), Condvar::new())));
+        std::thread::Builder::new()
+            .name("vexel-preview".into())
+            .spawn(move || run_worker(q))
+            .ok()
+            .map(|_| q)
+    })
+}
+
+fn run_worker(q: &'static JobQueue) {
+    let (lock, cvar) = q;
+    loop {
+        let job = {
+            let Ok(mut jobs) = lock.lock() else { return };
+            loop {
+                jobs.retain(|j| j.cell.strong_count() > 0);
+                if let Some(j) = jobs.pop() {
+                    break j;
+                }
+                jobs = match cvar.wait(jobs) {
+                    Ok(j) => j,
+                    Err(_) => return,
+                };
+            }
+        };
+        let Some(cell) = job.cell.upgrade() else {
+            continue;
+        };
+        let _ = cell.set(load_content(&job.path, job.max_px));
+        drop(cell);
+        crate::waker::wake();
+    }
+}
+
 impl Preview {
     pub fn load(path: PathBuf, max_px: u32) -> Self {
         let cell = Arc::new(OnceLock::new());
-        let (p, c) = (path.clone(), cell.clone());
-        let _ = std::thread::Builder::new()
-            .name("vexel-preview".into())
-            .spawn(move || {
-                let _ = c.set(load_content(&p, max_px));
-            });
+        let job = Job {
+            path: path.clone(),
+            max_px,
+            cell: Arc::downgrade(&cell),
+        };
+        match worker_queue() {
+            Some((lock, cvar)) => {
+                if let Ok(mut jobs) = lock.lock() {
+                    jobs.push(job);
+                }
+                cvar.notify_one();
+            }
+            None => {
+                // No worker thread: load inline on a one-off thread as before.
+                let c = cell.clone();
+                let _ = std::thread::Builder::new()
+                    .name("vexel-preview".into())
+                    .spawn(move || {
+                        let _ = c.set(load_content(&job.path, job.max_px));
+                        crate::waker::wake();
+                    });
+            }
+        }
         Self { path, cell }
     }
 
@@ -154,6 +221,28 @@ fn load_content(path: &Path, max_px: u32) -> Content {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_loads_the_latest_and_skips_dropped_requests() {
+        let base = std::env::temp_dir().join(format!("vexel-preview-w-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let (a, b) = (base.join("a.txt"), base.join("b.txt"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let first = Preview::load(a, 64);
+        let weak = Arc::downgrade(&first.cell);
+        drop(first);
+        let second = Preview::load(b, 64);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while second.content().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = fs::remove_dir_all(&base);
+        assert!(matches!(second.content(), Some(Content::Text { text, .. }) if text == "b"));
+        // The dropped request is not kept alive by the queue.
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn text_excerpt_and_binary() {

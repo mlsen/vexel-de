@@ -240,6 +240,7 @@ impl FilesApp {
                     paths,
                     is_cut,
                 });
+                crate::waker::wake();
             }
         });
         true
@@ -413,6 +414,7 @@ impl DataDeviceHandler for FilesApp {
                     paths,
                     is_move,
                 });
+                crate::waker::wake();
             }
         });
     }

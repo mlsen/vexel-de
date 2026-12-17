@@ -549,6 +549,7 @@ impl FilesRenderer {
         let text_mut = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(96, 105, 125, 255));
         let ok_col = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
         let warn_col = Color::from_hex_or(&theme.colors.warn, Color::rgba(229, 160, 67, 255));
+        let folder_col = Color::from_hex_or(theme.colors.folder_color(), warn_col);
         let err_col = Color::from_hex_or(&theme.colors.err, Color::rgba(229, 91, 105, 255));
         let info_col = Color::from_hex_or(&theme.colors.info, Color::rgba(92, 168, 246, 255));
 
@@ -2205,7 +2206,7 @@ impl FilesRenderer {
                         y + (box_h - fh) / 2,
                         fw,
                         fh,
-                        warn_col,
+                        folder_col,
                         s,
                     );
                 }
@@ -2692,7 +2693,7 @@ impl FilesRenderer {
                     }
 
                     let badge_col = kind_color(
-                        entry.kind, accent, warn_col, ok_col, err_col, info_col, text_sec,
+                        entry.kind, accent, folder_col, ok_col, err_col, info_col, text_sec,
                     );
                     let bx = px + (10.0 * s).round() as i32;
 
@@ -2731,7 +2732,7 @@ impl FilesRenderer {
                                 fy + (2.0 * s).round() as i32,
                                 slot_w - (8.0 * s).round() as i32,
                                 slot_h - (4.0 * s).round() as i32,
-                                warn_col,
+                                folder_col,
                                 s,
                             );
                         } else {
@@ -3076,7 +3077,7 @@ impl FilesRenderer {
                         let prev_y = ty_tile + prev_pad_top;
 
                         let badge_col = kind_color(
-                            entry.kind, accent, warn_col, ok_col, err_col, info_col, text_sec,
+                            entry.kind, accent, folder_col, ok_col, err_col, info_col, text_sec,
                         );
 
                         let mut drew_thumb = false;
@@ -3111,7 +3112,7 @@ impl FilesRenderer {
                                     (fw as f32 * 0.76).round().min(prev_h as f32 * 0.86) as i32;
                                 let fx = prev_x + (prev_w - fw) / 2;
                                 let fy = prev_y + (prev_h - fh) / 2;
-                                draw_folder_icon(canvas, fx, fy, fw, fh, warn_col, s);
+                                draw_folder_icon(canvas, fx, fy, fw, fh, folder_col, s);
                             } else {
                                 let doc_h = (prev_h as f32 * 0.88).round() as i32;
                                 let doc_w = ((doc_h as f32 * 0.78).round() as i32).min(prev_w);
@@ -4171,14 +4172,14 @@ impl FilesRenderer {
 fn kind_color(
     kind: EntryKind,
     accent: Color,
-    warn_col: Color,
+    folder_col: Color,
     ok_col: Color,
     err_col: Color,
     info_col: Color,
     text_sec: Color,
 ) -> Color {
     match kind {
-        EntryKind::Dir => warn_col,
+        EntryKind::Dir => folder_col,
         EntryKind::Code => accent,
         EntryKind::Config => info_col,
         EntryKind::Image => ok_col,

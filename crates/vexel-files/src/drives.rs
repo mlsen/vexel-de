@@ -173,7 +173,9 @@ pub fn spawn_watcher(tx: Sender<DriveEvent>) {
                 if let Ok(v) = list(conn) {
                     if last.as_ref() != Some(&v) {
                         last = Some(v.clone());
-                        return tx.send(DriveEvent::List(v)).is_ok();
+                        let ok = tx.send(DriveEvent::List(v)).is_ok();
+                        crate::waker::wake();
+                        return ok;
                     }
                 }
                 true
@@ -233,6 +235,7 @@ pub fn mount(vol: Volume, tx: Sender<DriveEvent>) {
             },
             Err(e) => DriveEvent::Failed(e),
         });
+        crate::waker::wake();
     });
 }
 
@@ -269,6 +272,7 @@ pub fn unmount(vol: Volume, eject: bool, all: Vec<Volume>, tx: Sender<DriveEvent
             },
             Err(e) => DriveEvent::Failed(e),
         });
+        crate::waker::wake();
     });
 }
 

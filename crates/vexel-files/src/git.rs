@@ -130,6 +130,7 @@ impl GitJob {
         std::thread::spawn(move || {
             let view = run_status(&run_dir).map(|out| parse(&out, &prefix));
             let _ = cell.set(view);
+            crate::waker::wake();
         });
         let git_dir = resolve_git_dir(&root.join(".git"));
         Some(Arc::new(GitJob {

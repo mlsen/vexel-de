@@ -419,7 +419,7 @@ pub fn parse_gvfs_entry_name(name: &str, full_path: PathBuf) -> Option<NetworkMo
     None
 }
 
-fn gvfs_runtime_dir() -> PathBuf {
+pub(crate) fn gvfs_runtime_dir() -> PathBuf {
     if let Ok(rt) = env::var("XDG_RUNTIME_DIR") {
         if !rt.is_empty() {
             return PathBuf::from(rt).join("gvfs");
@@ -1001,9 +1001,11 @@ pub fn spawn_mount_task(req: ConnectRequest, tx: Sender<NetworkEvent>) {
                         label,
                         bookmark,
                     });
+                    crate::waker::wake();
                 }
                 Err(e) => {
                     let _ = tx.send(NetworkEvent::MountError(e));
+                    crate::waker::wake();
                 }
             }
         });
@@ -1018,9 +1020,11 @@ pub fn spawn_unmount_task(mount: NetworkMount, tx: Sender<NetworkEvent>) {
                     mount_point: mount.mount_point,
                     label: mount.label,
                 });
+                crate::waker::wake();
             }
             Err(e) => {
                 let _ = tx.send(NetworkEvent::UnmountError(e));
+                crate::waker::wake();
             }
         });
 }
@@ -1043,9 +1047,11 @@ pub fn spawn_discover_shares_task(
                         host,
                         shares,
                     });
+                    crate::waker::wake();
                 }
                 Err(e) => {
                     let _ = tx.send(NetworkEvent::DiscoverError(e));
+                    crate::waker::wake();
                 }
             }
         });

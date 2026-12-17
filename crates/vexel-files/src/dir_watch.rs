@@ -86,6 +86,19 @@ impl DirWatcher {
         }
     }
 
+    /// The inotify fd, for the main loop's `poll()` set (readable on events).
+    pub fn fd(&self) -> Option<std::os::fd::RawFd> {
+        self.fd.as_ref().map(|f| f.as_raw_fd())
+    }
+
+    /// When the earliest pending change settles, i.e. `take_changed` has something.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pending
+            .values()
+            .map(|(first, last)| (*last + SETTLE).min(*first + MAX_DELAY))
+            .min()
+    }
+
     /// Directories whose contents changed and have settled; non-blocking.
     pub fn take_changed(&mut self) -> Vec<PathBuf> {
         self.drain_events(Instant::now());

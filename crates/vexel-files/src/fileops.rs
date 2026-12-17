@@ -180,6 +180,7 @@ pub fn spawn_job(id: u64, spec: JobSpec, verb: String, events: Sender<JobEvent>)
             };
             let result = w.run(spec);
             let _ = w.events.send(JobEvent::Done(result));
+            crate::waker::wake();
         });
     JobHandle {
         id,
@@ -239,6 +240,7 @@ where
             let mut result = task(&mut ctx);
             result.job_id = id;
             let _ = ctx.events.send(JobEvent::Done(result));
+            crate::waker::wake();
         });
     JobHandle {
         id,
@@ -339,6 +341,7 @@ impl Worker {
             src_info,
             dst_info,
         }));
+        crate::waker::wake();
         let asked_at = Instant::now();
         let (choice, all) = self
             .answers
