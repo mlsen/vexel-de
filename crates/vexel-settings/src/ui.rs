@@ -375,8 +375,11 @@ pub struct SettingsRenderer {
     pub confirm_rects: Option<(UiRect, UiRect)>,
     pub cmd_input_draw: Option<TextInputDrawResult>,
     pub search_input_draw: Option<TextInputDrawResult>,
-    content_clip_top: f32,
-    content_clip_bottom: f32,
+    /// Physical rect `(x, y, w, h)` of the live clock readout on the Date & Time page
+    /// (clipped to the visible content pane), so the 1 Hz tick damages only that strip.
+    pub clock_rect: Option<(i32, i32, i32, i32)>,
+    pub(crate) content_clip_top: f32,
+    pub(crate) content_clip_bottom: f32,
     content_raw_bottom: f32,
 }
 
@@ -404,6 +407,7 @@ impl SettingsRenderer {
             confirm_rects: None,
             cmd_input_draw: None,
             search_input_draw: None,
+            clock_rect: None,
             content_clip_top: 0.0,
             content_clip_bottom: 10000.0,
             content_raw_bottom: 0.0,
@@ -554,6 +558,7 @@ impl SettingsRenderer {
         self.confirm_rects = None;
         self.cmd_input_draw = None;
         self.search_input_draw = None;
+        self.clock_rect = None;
         self.content_raw_bottom = 0.0;
 
         let w = canvas.width() as f32;

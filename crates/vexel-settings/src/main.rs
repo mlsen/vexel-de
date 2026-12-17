@@ -2131,6 +2131,8 @@ fn main() {
     info!("vexel-settings started (page={:?})", app.page);
 
     let mut last_clock_sec: i64 = unsafe { libc::time(std::ptr::null_mut()) };
+    // Last input / state change; worker replies are only polled quickly shortly after one.
+    let mut last_activity = Instant::now();
 
     while !app.exit {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
@@ -2431,11 +2433,15 @@ fn main() {
             }
         }
 
-        if app.page == SettingsPage::DateTime {
+        // Live clock: tick only once the previous frame callback came back (a hidden or
+        // minimised window gets none, so it stops ticking) and damage just the clock strip.
+        if app.page == SettingsPage::DateTime && !app.frame_pending {
             let now_sec = unsafe { libc::time(std::ptr::null_mut()) };
             if now_sec != last_clock_sec {
                 last_clock_sec = now_sec;
-                app.mark_dirty();
+                if let Some(rect) = app.renderer.clock_rect {
+                    app.mark_hover_dirty(Some(rect));
+                }
             }
         }
 
@@ -2447,6 +2453,9 @@ fn main() {
             }
         }
 
+        if app.dirty && app.hover_damage_only.is_none() {
+            last_activity = Instant::now();
+        }
         let can_present =
             !app.frame_pending || app.last_commit.elapsed() >= Duration::from_millis(33);
         if app.dirty && app.configured && can_present {
@@ -2470,13 +2479,32 @@ fn main() {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: app.appearance.fd().unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
-            let nfds = if ctl_listener.is_some() { 2 } else { 1 };
-            let base_ms = if app.dirty && app.frame_pending {
+            let nfds = pfds.len() as libc::nfds_t;
+            let mut base_ms = if app.dirty && app.frame_pending {
                 8
-            } else {
+            } else if last_activity.elapsed() < Duration::from_secs(30) {
+                // Worker results arrive over channels without a wake fd: poll them quickly
+                // while something was going on recently ...
                 300
+            } else {
+                // ... and only lazily once the window has been idle for a while (theme and
+                // Wayland events still wake us immediately via their fds).
+                1000
             };
+            if app.page == SettingsPage::DateTime && !app.frame_pending {
+                // Wake right at the next second boundary for the live clock.
+                let sub_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_millis() as i32)
+                    .unwrap_or(0);
+                base_ms = base_ms.min(1000 - sub_ms + 1);
+            }
             let poll_ms = app.key_repeater.poll_timeout_ms(base_ms);
             let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_ms) };
             if ret > 0 {
@@ -2485,6 +2513,7 @@ fn main() {
                     break;
                 }
                 if (pfds[0].revents & libc::POLLIN) != 0 {
+                    last_activity = Instant::now();
                     if guard.read().is_err() {
                         break;
                     }

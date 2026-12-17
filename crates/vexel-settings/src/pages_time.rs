@@ -103,13 +103,24 @@ impl SettingsRenderer {
                 snap.local_time_str.clone()
             }
         });
+        let clock_h = (28.0 * s).round();
+        let clip_y0 = cy.round().max(self.content_clip_top);
+        let clip_y1 = (cy.round() + clock_h).min(self.content_clip_bottom);
+        if clip_y1 > clip_y0 {
+            self.clock_rect = Some((
+                x.round() as i32,
+                clip_y0.floor() as i32,
+                w.round() as i32,
+                (clip_y1 - clip_y0).ceil() as i32,
+            ));
+        }
         text.draw_text(
             canvas,
             &clock_str,
             x.round() as i32,
             cy.round() as i32,
             w.round() as i32,
-            (28.0 * s).round() as i32,
+            clock_h as i32,
             TextStyle {
                 font_family: mono_font,
                 monospace: true,
@@ -447,8 +458,9 @@ impl SettingsRenderer {
     }
 }
 
-/// Formats the current system local wall clock (`YYYY-MM-DD HH:MM:SS (TZ)`), refreshing
-/// glibc's timezone cache via `tzset()` so live timezone changes appear immediately.
+/// Formats the current system local wall clock in the active locale (date + time with
+/// seconds + zone abbreviation), refreshing glibc's timezone cache via `tzset()` so live
+/// timezone changes appear immediately.
 fn live_local_clock_string() -> Option<String> {
     extern "C" {
         fn tzset();
@@ -468,20 +480,32 @@ fn live_local_clock_string() -> Option<String> {
         } else {
             None
         };
-        let base = format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        let date = vexel_i18n::format_date(
             tm.tm_year + 1900,
-            (tm.tm_mon + 1).clamp(1, 12),
-            tm.tm_mday.clamp(1, 31),
-            tm.tm_hour.clamp(0, 23),
-            tm.tm_min.clamp(0, 59),
-            tm.tm_sec.clamp(0, 60),
+            (tm.tm_mon + 1).clamp(1, 12) as u32,
+            tm.tm_mday.clamp(1, 31) as u32,
         );
+        let time = time_with_seconds(
+            tm.tm_hour.clamp(0, 23) as u32,
+            tm.tm_min.clamp(0, 59) as u32,
+            tm.tm_sec.clamp(0, 60) as u32,
+        );
+        let base = format!("{date} {time}");
         Some(match tz_abbr {
             Some(abbr) => format!("{base} ({abbr})"),
             None => base,
         })
     }
+}
+
+/// `vexel_i18n::format_time` (24 h or 12 h with AM/PM per locale) extended by `:SS`.
+fn time_with_seconds(hour: u32, minute: u32, second: u32) -> String {
+    let mut t = vexel_i18n::format_time(hour, minute);
+    let mm = format!(":{minute:02}");
+    if let Some(pos) = t.find(&mm) {
+        t.insert_str(pos + mm.len(), &format!(":{second:02}"));
+    }
+    t
 }
 
 /// NTP cannot be switched on: timedated runs but knows no NTP service (e.g. timesyncd disabled).
