@@ -341,6 +341,9 @@ impl ClipStore {
         let id = self.next_id.max(1);
         self.next_id = id + 1;
         let path = dir.join(format!("clip-{id}.png"));
+        // Ids restart after a store reset: never pair this image with an older
+        // image's thumbnail if making the new one fails.
+        let _ = fs::remove_file(crate::thumb::thumb_path(&path));
         if write_private_file(&path, png_bytes).is_err() {
             return false;
         }
