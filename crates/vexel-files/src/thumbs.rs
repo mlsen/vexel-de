@@ -196,7 +196,7 @@ fn decode_own(
     limits.max_image_height = Some(MAX_IMAGE_DIM);
     limits.max_alloc = Some(256 * 1024 * 1024);
     decode_reader.limits(limits);
-    let img = decode_reader.decode().ok()?;
+    let img = decode_oriented(decode_reader)?;
 
     let (orig_w, orig_h) = (img.width(), img.height());
     if orig_w == 0 || orig_h == 0 {
@@ -249,6 +249,21 @@ fn decode_own(
     })
 }
 
+/// Decodes and applies the EXIF orientation (phone photos are stored sideways with
+/// a rotate tag; the shared thumbnail cache must hold them upright, like other apps).
+fn decode_oriented<R: std::io::BufRead + std::io::Seek>(
+    reader: ImageReader<R>,
+) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    Some(img)
+}
+
 /// Decodes an image scaled to fit `max_px` (for the preview), with the same
 /// size limits as thumbnails.
 pub fn decode_image_max(path: &Path, max_px: u32) -> Option<ThumbBitmap> {
@@ -279,7 +294,7 @@ pub fn decode_image_max(path: &Path, max_px: u32) -> Option<ThumbBitmap> {
     limits.max_image_height = Some(MAX_IMAGE_DIM);
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
-    let img = reader.decode().ok()?;
+    let img = decode_oriented(reader)?;
     if (img.width() as u64) * (img.height() as u64) > MAX_IMAGE_PIXELS {
         return None;
     }
@@ -507,6 +522,28 @@ impl Drop for ThumbnailCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exif_orientation_is_applied() {
+        use image::ImageEncoder;
+        let dir = std::env::temp_dir().join(format!("vexel-exif-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("sideways.png");
+        let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 10, 10, 255]));
+        let mut enc = image::codecs::png::PngEncoder::new(fs::File::create(&p).unwrap());
+        // TIFF header + one IFD entry: Orientation (0x0112) = 6 (rotate 90° CW).
+        let exif = vec![
+            0x49, 0x49, 0x2A, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0,
+            0, 0,
+        ];
+        enc.set_exif_metadata(exif).unwrap();
+        enc.write_image(img.as_raw(), 40, 20, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let shown = decode_image_max(&p, 512).unwrap();
+        assert_eq!((shown.width, shown.height), (20, 40));
+        let _ = fs::remove_dir_all(&dir);
+    }
     use image::{ImageBuffer, Rgba};
     use std::time::{Duration, Instant};
 

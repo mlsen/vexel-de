@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufWriter, Cursor};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -120,6 +121,13 @@ fn read_valid(thumb: &Path, uri: &str, mtime: u64) -> Option<RgbaImage> {
         }
     }
     Some(image::load_from_memory(&bytes).ok()?.to_rgba8())
+}
+
+/// `dir` is a real directory (no symlink) of ours that nobody else can access.
+fn owned_private_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(dir)
+        .is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0)
 }
 
 fn private_dir(dir: &Path) -> bool {
@@ -381,8 +389,15 @@ fn expand(exec: &str, path: &Path, uri: &str, out: &Path, px: u32) -> Vec<String
 
 /// Runs the external thumbnailer for `path` and returns its image.
 pub fn run_thumbnailer(t: &Thumbnailer, path: &Path, uri: &str, px: u32) -> Option<RgbaImage> {
-    let dir = std::env::temp_dir().join(format!("vexel-thumb-{}", std::process::id()));
-    if !private_dir(&dir) {
+    // The thumbnailer writes the PNG there: in /tmp another user could pre-create the
+    // (predictable) folder or a symlink, so prefer the private runtime dir and check
+    // ownership either way.
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("vexel-thumb-{}", std::process::id()));
+    if !private_dir(&dir) || !owned_private_dir(&dir) {
         return None;
     }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -390,11 +405,14 @@ pub fn run_thumbnailer(t: &Thumbnailer, path: &Path, uri: &str, px: u32) -> Opti
     let out = dir.join(format!("{n}.png"));
     let args = expand(&t.exec, path, uri, &out, px);
     let (prog, rest) = args.split_first()?;
+    // Own process group: on timeout the whole group goes (thumbnailer scripts run
+    // their real work in a child that would otherwise keep running).
     let mut child = Command::new(prog)
         .args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
     let start = Instant::now();
@@ -402,6 +420,8 @@ pub fn run_thumbnailer(t: &Thumbnailer, path: &Path, uri: &str, px: u32) -> Opti
         match child.try_wait() {
             Ok(Some(st)) => break st.success(),
             Ok(None) if start.elapsed() > THUMBNAILER_TIMEOUT => {
+                // SAFETY: kill(2) on the group we created above.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
                 break false;
