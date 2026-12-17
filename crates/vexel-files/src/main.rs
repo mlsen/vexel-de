@@ -375,28 +375,29 @@ impl PaneState {
     }
 
     /// Re-reads the directory after an outside change, keeping the selected
-    /// entries (by name) so a refresh does not drop a multi-selection.
+    /// entries (by path: the merged trash view can hold two entries of one name)
+    /// so a refresh does not drop a multi-selection.
     fn reload_keep_selection(&mut self, show_hidden: bool) {
-        let selected: HashSet<String> = self
+        let selected: HashSet<PathBuf> = self
             .selected_set
             .iter()
-            .filter_map(|&i| self.entries.get(i).map(|e| e.name.clone()))
+            .filter_map(|&i| self.entries.get(i).map(|e| e.path.clone()))
             .collect();
         let anchor = self
             .selection_anchor
-            .and_then(|i| self.entries.get(i).map(|e| e.name.clone()));
+            .and_then(|i| self.entries.get(i).map(|e| e.path.clone()));
         self.reload(show_hidden);
         if selected.len() > 1 {
             self.selected_set = self
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| selected.contains(&e.name))
+                .filter(|(_, e)| selected.contains(&e.path))
                 .map(|(i, _)| i)
                 .collect();
             self.selected_set.insert(self.selected);
-            if let Some(name) = anchor {
-                self.selection_anchor = self.entries.iter().position(|e| e.name == name);
+            if let Some(path) = anchor {
+                self.selection_anchor = self.entries.iter().position(|e| e.path == path);
             }
         }
     }
@@ -412,7 +413,8 @@ impl PaneState {
     }
 
     fn apply_view(&mut self, show_hidden: bool) {
-        let prev_name = self.entries.get(self.selected).map(|e| e.name.clone());
+        // By path: the merged trash view can hold two entries of one name.
+        let prev_path = self.entries.get(self.selected).map(|e| e.path.clone());
         let list = filter_and_sort_entries(
             &self.scanned,
             show_hidden,
@@ -429,8 +431,8 @@ impl PaneState {
         }
         self.error = None;
         self.selected_set.clear();
-        if let Some(name) = prev_name {
-            if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
+        if let Some(path) = prev_path {
+            if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
                 self.selected = idx;
             } else {
                 self.selected = self.selected.min(self.entries.len().saturating_sub(1));
@@ -1400,9 +1402,11 @@ impl FilesApp {
     }
 
     fn navigate_active(&mut self, target: PathBuf) {
-        // A name search belongs to the folder it started in.
+        // A name search belongs to the folder it started in. The cancelled thread
+        // sends no SearchDone, so the busy state ends here.
         if let Some(c) = self.name_search_cancel.take() {
             c.store(true, AtomicOrdering::Relaxed);
+            self.search_in_flight = false;
         }
         let show = self.show_hidden;
         let (vis, cols) = self.active_pane_dims();
@@ -3322,6 +3326,8 @@ impl FilesApp {
         }
         if let Some(c) = self.name_search_cancel.take() {
             c.store(true, AtomicOrdering::Relaxed);
+            // A cancelled name search sends no SearchDone.
+            self.search_in_flight = false;
         }
         self.content_due = None;
     }
