@@ -97,6 +97,17 @@ pub struct ThemeColors {
     pub warn: String,
     pub err: String,
     pub info: String,
+    /// Folder icon colour. Optional: falls back to `warn`, which light themes
+    /// darken for text contrast (too brown for a folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+impl ThemeColors {
+    /// The folder icon colour: `folder` if set, else `warn`.
+    pub fn folder_color(&self) -> &str {
+        self.folder.as_deref().unwrap_or(&self.warn)
+    }
 }
 
 impl Theme {
