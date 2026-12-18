@@ -37,6 +37,7 @@ pub const BTN_HASH: u32 = 10;
 pub const BTN_COPY_HASH: u32 = 11;
 pub const BTN_OPEN_WITH: u32 = 12;
 pub const BTN_OPEN: u32 = 13;
+pub const BTN_VERSIONS: u32 = 16;
 
 pub const LIST_MAIN: u32 = 1;
 pub const TOGGLE_MATCH_CASE: u32 = 5;
@@ -185,6 +186,8 @@ pub struct PropsDlg {
     measure: Option<crate::props::Measure>,
     hash: Option<crate::props::HashJob>,
     pub error: Option<String>,
+    /// Snapshots may hold older versions (offers "Previous versions").
+    versions: bool,
 }
 
 impl PropsDlg {
@@ -218,6 +221,9 @@ impl PropsDlg {
             default_app,
             hash: None,
             error: None,
+            versions: single
+                .as_ref()
+                .is_some_and(|p| crate::snapshot_ui::has_versions(p)),
         }
     }
 
@@ -402,12 +408,20 @@ fn props_view(d: &PropsDlg) -> DialogView<'static> {
             ));
         }
     }
+    if d.versions {
+        buttons.push(DlgButton::new(
+            BTN_VERSIONS,
+            t("files.snap.menu"),
+            BtnKind::Normal,
+        ));
+    }
     buttons.push(DlgButton::new(BTN_OK, t("common.close"), BtnKind::Primary));
     DialogView {
         title: t("files.props.title"),
         rows,
+        // Room for the extra button next to hash / open with.
+        width: if d.versions { 660.0 } else { 540.0 },
         buttons,
-        width: 540.0,
     }
 }
 
@@ -777,6 +791,7 @@ pub enum DialogKind {
         apply_all: bool,
     },
     OpenWith(OpenWithDlg),
+    Versions(Box<crate::snapshot_ui::VersionsDlg>),
 }
 
 pub struct DialogState {
@@ -892,6 +907,7 @@ impl DialogKind {
             },
             DialogKind::Conflict { q, apply_all } => conflict_view(q, *apply_all),
             DialogKind::OpenWith(d) => open_with_view(d),
+            DialogKind::Versions(d) => crate::snapshot_ui::versions_view(d),
         }
     }
 }
@@ -1125,6 +1141,7 @@ impl FilesApp {
             },
             DialogKind::Conflict { .. } => self.conflict_event(state, ev),
             DialogKind::OpenWith(_) => self.open_with_event(state, ev),
+            DialogKind::Versions(_) => self.versions_event(state, ev),
         };
         match next {
             Some(st) => self.dialog = Some(st),
@@ -1184,6 +1201,12 @@ impl FilesApp {
                     DialogState::new(DialogKind::OpenWith(OpenWithDlg::new(paths)))
                         .with_inputs(&[""]),
                 );
+                return self.dialog.take();
+            }
+            DlgEvent::Button(BTN_VERSIONS) => {
+                let path = d.paths[0].clone();
+                self.dialog_layout = Default::default();
+                self.versions_dialog(path);
                 return self.dialog.take();
             }
             DlgEvent::Toggle(TOGGLE_EXEC) => {

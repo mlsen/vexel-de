@@ -20,6 +20,8 @@ mod recent;
 mod rename;
 mod scan_worker;
 mod search;
+mod snapshot_ui;
+mod snapshots;
 mod thumbs;
 mod trash;
 mod ui;
@@ -204,6 +206,11 @@ enum FileOpEvent {
         root: PathBuf,
         query: String,
         hits: Vec<FileEntry>,
+    },
+    /// Version list for the "previous versions" dialog.
+    Versions {
+        gen: u64,
+        result: Result<snapshots::VersionList, String>,
     },
 }
 
@@ -1431,15 +1438,7 @@ impl FilesApp {
         is_move: bool,
         verb: String,
     ) {
-        if sources.is_empty() {
-            return;
-        }
-        self.next_job_id += 1;
-        if self.jobs.is_empty() {
-            self.busy_since = Instant::now();
-        }
-        let job = fileops::spawn_job(
-            self.next_job_id,
+        self.spawn_spec(
             fileops::JobSpec {
                 sources,
                 dst_dir,
@@ -1447,8 +1446,28 @@ impl FilesApp {
                 dst_name: None,
             },
             verb,
-            self.job_tx.clone(),
         );
+    }
+
+    fn spawn_spec(&mut self, mut spec: fileops::JobSpec, verb: String) {
+        if spec.sources.is_empty() {
+            return;
+        }
+        // Snapshots are read-only: moving out of one copies (a move would copy
+        // and then fail to delete the source).
+        if spec.is_move
+            && spec
+                .sources
+                .iter()
+                .any(|p| snapshot_ui::snapshot_of(p).is_some())
+        {
+            spec.is_move = false;
+        }
+        self.next_job_id += 1;
+        if self.jobs.is_empty() {
+            self.busy_since = Instant::now();
+        }
+        let job = fileops::spawn_job(self.next_job_id, spec, verb, self.job_tx.clone());
         self.jobs.push(job);
         self.status_msg.clear();
         self.status_msg_until = None;
@@ -1582,6 +1601,7 @@ impl FilesApp {
                         ));
                     }
                 }
+                FileOpEvent::Versions { gen, result } => self.versions_loaded(gen, result),
             }
         }
     }
@@ -2445,6 +2465,15 @@ impl FilesApp {
                 true,
                 false,
             ));
+            if snapshot_ui::snapshot_of(&entry.path).is_some() {
+                v.push(item(
+                    ContextAction::SnapshotRestore,
+                    &vexel_i18n::t("files.snap.restore"),
+                    "",
+                    true,
+                    false,
+                ));
+            }
             if entry.is_dir {
                 v.push(item(
                     ContextAction::OpenInNewTab,
@@ -2606,6 +2635,15 @@ impl FilesApp {
                 false,
             ));
             v.push(ContextMenuEntry::Separator);
+            if snapshot_ui::has_versions(&entry.path) {
+                v.push(item(
+                    ContextAction::PreviousVersions,
+                    &vexel_i18n::t("files.snap.menu"),
+                    "",
+                    true,
+                    false,
+                ));
+            }
             v.push(item(
                 ContextAction::Properties,
                 &vexel_i18n::t("files.props.menu"),
@@ -2634,7 +2672,8 @@ impl FilesApp {
             } else {
                 vexel_i18n::t("files.ctx.thumbs_unchecked")
             };
-            vec![
+            let folder_versions = snapshot_ui::has_versions(&self.tab().active().dir);
+            let mut v = vec![
                 item(
                     ContextAction::NewFolder,
                     &vexel_i18n::t("files.ctx.new_folder"),
@@ -2723,14 +2762,24 @@ impl FilesApp {
                     false,
                 ),
                 ContextMenuEntry::Separator,
-                item(
-                    ContextAction::Properties,
-                    &vexel_i18n::t("files.props.menu_folder"),
+            ];
+            if folder_versions {
+                v.push(item(
+                    ContextAction::PreviousVersions,
+                    &vexel_i18n::t("files.snap.menu_folder"),
                     "",
                     true,
                     false,
-                ),
-            ]
+                ));
+            }
+            v.push(item(
+                ContextAction::Properties,
+                &vexel_i18n::t("files.props.menu_folder"),
+                "",
+                true,
+                false,
+            ));
+            v
         };
 
         self.context_menu = Some(ContextMenuState {
@@ -2879,7 +2928,7 @@ impl FilesApp {
             }
             return Some(PaneBanner { text, buttons });
         }
-        None
+        self.snapshot_banner(&pane.dir)
     }
 
     fn banner_action(&mut self, pane_idx: usize, id: u32) {
@@ -2890,6 +2939,8 @@ impl FilesApp {
         match id {
             BANNER_RESTORE => self.restore_selected(),
             BANNER_EMPTY_TRASH => self.request_empty_trash(),
+            snapshot_ui::BANNER_SNAP_RESTORE => self.restore_selected_from_snapshot(),
+            snapshot_ui::BANNER_SNAP_ORIGINAL => self.goto_snapshot_original(),
             _ => {}
         }
     }
@@ -3273,6 +3324,11 @@ impl FilesApp {
                 self.refilter_active_tab();
             }
             ContextAction::Restore => self.restore_selected(),
+            ContextAction::SnapshotRestore => self.restore_selected_from_snapshot(),
+            ContextAction::PreviousVersions => {
+                let path = target.unwrap_or_else(|| self.tab().active().dir.clone());
+                self.versions_dialog(path);
+            }
             ContextAction::Properties => {
                 let paths = match target {
                     Some(p) => {
@@ -3345,7 +3401,7 @@ impl FilesApp {
             return self.request_permanent_delete_selected();
         }
         let entries = self.tab().active().selected_entries();
-        if entries.is_empty() {
+        if entries.is_empty() || self.refuse_in_snapshot(entries.iter().map(|e| &e.path)) {
             return;
         }
         let mut trashed_pairs = Vec::new();
@@ -3394,6 +3450,9 @@ impl FilesApp {
             .into_iter()
             .map(|e| e.path)
             .collect();
+        if self.refuse_in_snapshot(paths.iter()) {
+            return;
+        }
         if !paths.is_empty() {
             self.pending_delete = Some(paths);
             self.renderer.hovered_confirm = None;

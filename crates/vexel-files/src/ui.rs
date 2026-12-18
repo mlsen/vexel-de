@@ -55,6 +55,9 @@ pub enum ContextAction {
     Trash,
     PermanentDelete,
     Restore,
+    /// Copy entries of a snapshot back to their live places.
+    SnapshotRestore,
+    PreviousVersions,
     EmptyTrash,
     AddBookmark,
     RemoveBookmark,

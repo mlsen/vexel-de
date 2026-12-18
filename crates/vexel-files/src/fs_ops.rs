@@ -483,7 +483,7 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
 /// `name` split where a ` (n)` goes: before the extension, and before the whole
 /// double extension for compressed tars (`a.tar.gz` → `a (1).tar.gz`, so it is still
 /// recognised as an archive).
-fn split_for_suffix(name: &str) -> (String, String) {
+pub(crate) fn split_for_suffix(name: &str) -> (String, String) {
     let lower = name.to_lowercase();
     for double in [
         ".tar.gz",
