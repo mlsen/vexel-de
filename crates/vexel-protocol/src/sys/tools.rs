@@ -223,6 +223,12 @@ pub struct DiskDevice {
     pub removable: bool,
     pub transport: String,
     pub partitions: Vec<DiskPartition>,
+    /// Holds something the running system needs (see [`system_disk_flags`]): Settings never
+    /// offers to format or overwrite it.
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,7 +305,180 @@ fn collect_partitions(node: &Value, removable_parent: bool, out: &mut Vec<DiskPa
     }
 }
 
+/// Where udisks (and udiskie) mount removable media for a user. Anything mounted
+/// elsewhere (`/`, `/boot`, `/nix`, `/home`, `/var`, `/iso` of the live medium, `[SWAP]`,
+/// fstab mounts like `/data`, ...) belongs to the running system.
+pub fn is_user_mountpoint(mp: &str) -> bool {
+    ["/run/media/", "/media/"]
+        .iter()
+        .any(|p| mp.len() > p.len() && mp.starts_with(p))
+}
+
+fn json_str<'a>(node: &'a Value, key: &str) -> &'a str {
+    node.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// `MOUNTPOINTS` (all mounts, e.g. btrfs subvolumes) plus the legacy `MOUNTPOINT` column.
+fn node_mountpoints(node: &Value) -> Vec<&str> {
+    let mut mps: Vec<&str> = node
+        .get("mountpoints")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|m| m.as_str()).collect())
+        .unwrap_or_default();
+    let single = json_str(node, "mountpoint");
+    if !single.is_empty() && !mps.contains(&single) {
+        mps.push(single);
+    }
+    mps.retain(|m| !m.is_empty());
+    mps
+}
+
+/// Devices `/etc/fstab` refers to, by the ways it can name them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FstabRefs {
+    pub uuids: HashSet<String>,
+    pub labels: HashSet<String>,
+    pub partuuids: HashSet<String>,
+    pub paths: HashSet<String>,
+}
+
+/// fstab escapes blanks as `\040` (octal); `/dev/disk/by-label` names use `\x20` (hex).
+fn unescape_fstab(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let digits = |r: std::ops::Range<usize>, radix| {
+            std::str::from_utf8(&b[r])
+                .ok()
+                .and_then(|d| u8::from_str_radix(d, radix).ok())
+        };
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1] == b'x' {
+            if let Some(v) = digits(i + 2..i + 4, 16) {
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        }
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(u8::is_ascii_digit) {
+            if let Some(v) = digits(i + 1..i + 4, 8) {
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn parse_fstab_refs(fstab: &str) -> FstabRefs {
+    let mut refs = FstabRefs::default();
+    for line in fstab.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(src) = line.split_whitespace().next() else {
+            continue;
+        };
+        let src = unescape_fstab(src);
+        let (set, val) = if let Some(v) = src.strip_prefix("UUID=") {
+            (&mut refs.uuids, v)
+        } else if let Some(v) = src.strip_prefix("LABEL=") {
+            (&mut refs.labels, v)
+        } else if let Some(v) = src.strip_prefix("PARTUUID=") {
+            (&mut refs.partuuids, v)
+        } else if let Some(v) = src.strip_prefix("/dev/disk/by-uuid/") {
+            (&mut refs.uuids, v)
+        } else if let Some(v) = src.strip_prefix("/dev/disk/by-label/") {
+            (&mut refs.labels, v)
+        } else if let Some(v) = src.strip_prefix("/dev/disk/by-partuuid/") {
+            (&mut refs.partuuids, v)
+        } else if src.starts_with("/dev/") {
+            (&mut refs.paths, src.as_str())
+        } else {
+            continue;
+        };
+        let val = val.trim_matches('"');
+        if !val.is_empty() {
+            set.insert(val.to_ascii_lowercase());
+        }
+    }
+    refs
+}
+
+fn fstab_names(node: &Value, fstab: &FstabRefs) -> bool {
+    let low = |k: &str| json_str(node, k).to_ascii_lowercase();
+    let hit = |set: &HashSet<String>, v: String| !v.is_empty() && set.contains(&v);
+    hit(&fstab.uuids, low("uuid"))
+        || hit(&fstab.labels, low("label"))
+        || hit(&fstab.partuuids, low("partuuid"))
+        || hit(&fstab.paths, low("path"))
+}
+
+/// UUIDs of btrfs filesystems mounted somewhere outside the removable-media folders. A
+/// multi-device btrfs shows its mount on one member only; the others count by UUID.
+fn system_btrfs_uuids(node: &Value, out: &mut HashSet<String>) {
+    if json_str(node, "fstype") == "btrfs"
+        && node_mountpoints(node)
+            .iter()
+            .any(|m| !is_user_mountpoint(m))
+    {
+        let uuid = json_str(node, "uuid");
+        if !uuid.is_empty() {
+            out.insert(uuid.to_string());
+        }
+    }
+    for ch in node
+        .get("children")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+    {
+        system_btrfs_uuids(ch, out);
+    }
+}
+
+/// `node` or anything stacked on it (partitions, LUKS, LVM, RAID: lsblk lists a holder
+/// under every device it sits on) is in use by the running system.
+fn node_is_system(node: &Value, fstab: &FstabRefs, sys_btrfs: &HashSet<String>) -> bool {
+    let fstype = json_str(node, "fstype");
+    if node_mountpoints(node)
+        .iter()
+        .any(|m| !is_user_mountpoint(m))
+        || fstype == "zfs_member"
+        || fstab_names(node, fstab)
+        || (fstype == "btrfs" && sys_btrfs.contains(json_str(node, "uuid")))
+    {
+        return true;
+    }
+    node.get("children")
+        .and_then(|c| c.as_array())
+        .is_some_and(|c| c.iter().any(|ch| node_is_system(ch, fstab, sys_btrfs)))
+}
+
+/// For each top-level lsblk device: whether it holds a mounted system path (`/`, `/boot`,
+/// `/nix`, `/home`, `/var`, ...), active swap, the live medium (`/iso`), a ZFS pool
+/// member, a device named in `/etc/fstab`, or a LUKS/LVM/RAID/btrfs stack under any of
+/// those. Only disks for which this is `false` may be formatted or overwritten.
+pub fn system_disk_flags(devs: &[Value], fstab: &str) -> Vec<bool> {
+    let fstab = parse_fstab_refs(fstab);
+    let mut sys_btrfs = HashSet::new();
+    for d in devs {
+        system_btrfs_uuids(d, &mut sys_btrfs);
+    }
+    devs.iter()
+        .map(|d| node_is_system(d, &fstab, &sys_btrfs))
+        .collect()
+}
+
 pub fn parse_lsblk_json(json_str: &str) -> DisksSnapshot {
+    parse_lsblk_json_with_fstab(json_str, "")
+}
+
+pub fn parse_lsblk_json_with_fstab(json_str: &str, fstab: &str) -> DisksSnapshot {
     let mut snap = DisksSnapshot::default();
     let Ok(val) = serde_json::from_str::<Value>(json_str) else {
         return snap;
@@ -307,7 +486,8 @@ pub fn parse_lsblk_json(json_str: &str) -> DisksSnapshot {
     let Some(devs) = val.get("blockdevices").and_then(|v| v.as_array()) else {
         return snap;
     };
-    for d in devs {
+    let system = system_disk_flags(devs, fstab);
+    for (d, system) in devs.iter().zip(system) {
         let kind = d.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let name = d.get("name").and_then(|v| v.as_str()).unwrap_or("");
         if kind != "disk"
@@ -342,6 +522,8 @@ pub fn parse_lsblk_json(json_str: &str) -> DisksSnapshot {
                 .unwrap_or("")
                 .to_uppercase(),
             partitions,
+            system,
+            read_only: json_bool(d.get("ro")),
         });
     }
     snap
@@ -354,7 +536,7 @@ pub fn query_disks_snapshot() -> DisksSnapshot {
             "-J",
             "-b",
             "-o",
-            "NAME,PATH,MODEL,SIZE,RM,TRAN,FSTYPE,LABEL,MOUNTPOINT,FSUSED,FSSIZE,TYPE",
+            "NAME,PATH,MODEL,SIZE,RM,RO,TRAN,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINT,MOUNTPOINTS,FSUSED,FSSIZE,TYPE",
         ],
         Duration::from_secs(2),
     ) else {
@@ -363,7 +545,8 @@ pub fn query_disks_snapshot() -> DisksSnapshot {
     if !out.status.success() {
         return DisksSnapshot::default();
     }
-    parse_lsblk_json(&String::from_utf8_lossy(&out.stdout))
+    let fstab = fs::read_to_string("/etc/fstab").unwrap_or_default();
+    parse_lsblk_json_with_fstab(&String::from_utf8_lossy(&out.stdout), &fstab)
 }
 
 pub fn mount_partition(dev_path: &str) -> Result<String, String> {
@@ -641,5 +824,173 @@ mod tests {
             snap.devices[1].partitions.is_empty(),
             "blank disk has no volume"
         );
+    }
+
+    fn flags(raw: &str, fstab: &str) -> Vec<(String, bool)> {
+        let snap = parse_lsblk_json_with_fstab(raw, fstab);
+        snap.devices
+            .into_iter()
+            .map(|d| (d.name, d.system))
+            .collect()
+    }
+
+    fn disk(name: &str, children: &str) -> String {
+        format!(
+            r#"{{"name": "{name}", "path": "/dev/{name}", "size": 1000, "rm": false,
+                "type": "disk", "mountpoints": [null], "children": [{children}]}}"#
+        )
+    }
+
+    fn wrap(disks: &[String]) -> String {
+        format!(r#"{{"blockdevices": [{}]}}"#, disks.join(","))
+    }
+
+    #[test]
+    fn user_mountpoints() {
+        assert!(is_user_mountpoint("/run/media/ml/STICK"));
+        assert!(is_user_mountpoint("/media/ml/BACKUP"));
+        for sys in [
+            "/",
+            "/boot",
+            "/boot/efi",
+            "/nix",
+            "/home",
+            "/var",
+            "/iso",
+            "[SWAP]",
+        ] {
+            assert!(!is_user_mountpoint(sys), "{sys}");
+        }
+        assert!(!is_user_mountpoint("/run/media/"));
+        assert!(!is_user_mountpoint("/mnt/usb"));
+        assert!(!is_user_mountpoint("/run/mediafoo"));
+    }
+
+    #[test]
+    fn plain_root_boot_and_swap_disks_are_system() {
+        let raw = wrap(&[
+            disk(
+                "nvme0n1",
+                r#"{"name": "nvme0n1p1", "path": "/dev/nvme0n1p1", "type": "part", "fstype": "vfat",
+                    "mountpoints": ["/boot"]},
+                   {"name": "nvme0n1p2", "path": "/dev/nvme0n1p2", "type": "part", "fstype": "ext4",
+                    "mountpoint": "/", "mountpoints": ["/"]}"#,
+            ),
+            disk(
+                "sda",
+                r#"{"name": "sda1", "path": "/dev/sda1", "type": "part", "fstype": "swap",
+                    "mountpoints": ["[SWAP]"]}"#,
+            ),
+            disk(
+                "sdb",
+                r#"{"name": "sdb1", "path": "/dev/sdb1", "type": "part", "fstype": "exfat",
+                    "mountpoints": ["/run/media/ml/STICK"]}"#,
+            ),
+            disk("sdc", ""),
+        ]);
+        assert_eq!(
+            flags(&raw, ""),
+            [
+                ("nvme0n1".into(), true),
+                ("sda".into(), true),
+                ("sdb".into(), false),
+                ("sdc".into(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn luks_lvm_and_btrfs_subvolumes_under_system_mounts() {
+        // nvme: ESP at /boot/efi on p1; p2 is LUKS → LVM → root / home.
+        let luks = r#"{"name": "nvme0n1p1", "path": "/dev/nvme0n1p1", "type": "part",
+                        "fstype": "vfat", "mountpoints": ["/boot/efi"]},
+                      {"name": "nvme0n1p2", "path": "/dev/nvme0n1p2", "type": "part",
+                       "fstype": "crypto_LUKS", "mountpoints": [null], "children": [
+                         {"name": "cryptroot", "path": "/dev/mapper/cryptroot", "type": "crypt",
+                          "fstype": "LVM2_member", "mountpoints": [null], "children": [
+                            {"name": "vg-home", "path": "/dev/mapper/vg-home", "type": "lvm",
+                             "fstype": "ext4", "mountpoints": ["/home"]}]}]}"#;
+        // Only the LUKS stack, no ESP: still system through the nested /home.
+        let nested_only = r#"{"name": "sdd1", "path": "/dev/sdd1", "type": "part",
+                       "fstype": "crypto_LUKS", "mountpoints": [null], "children": [
+                         {"name": "c", "path": "/dev/mapper/c", "type": "crypt",
+                          "fstype": "LVM2_member", "mountpoints": [null], "children": [
+                            {"name": "vg-var", "path": "/dev/mapper/vg-var", "type": "lvm",
+                             "fstype": "xfs", "mountpoints": ["/var"]}]}]}"#;
+        // btrfs with subvolumes: mountpoints lists every mount; legacy column only one.
+        let btrfs = r#"{"name": "sde1", "path": "/dev/sde1", "type": "part", "fstype": "btrfs",
+                        "uuid": "aaaa", "mountpoint": "/run/media/ml/x",
+                        "mountpoints": ["/run/media/ml/x", "/nix"]}"#;
+        // Second member of the same multi-device btrfs shows no mount at all.
+        let btrfs_member = r#"{"name": "sdf1", "path": "/dev/sdf1", "type": "part",
+                        "fstype": "btrfs", "uuid": "aaaa", "mountpoints": [null]}"#;
+        // A locked LUKS stick and an inactive LVM PV are fine to format.
+        let locked = r#"{"name": "sdg1", "path": "/dev/sdg1", "type": "part",
+                         "fstype": "crypto_LUKS", "mountpoints": [null]}"#;
+        let raw = wrap(&[
+            disk("nvme0n1", luks),
+            disk("sdd", nested_only),
+            disk("sde", btrfs),
+            disk("sdf", btrfs_member),
+            disk("sdg", locked),
+        ]);
+        let got: Vec<bool> = flags(&raw, "").into_iter().map(|(_, s)| s).collect();
+        assert_eq!(got, [true, true, true, true, false]);
+    }
+
+    #[test]
+    fn live_medium_fstab_entries_and_zfs_are_system() {
+        // NixOS live ISO: the stick's partition is mounted at /iso.
+        let iso = r#"{"name": "sdb1", "path": "/dev/sdb1", "type": "part", "fstype": "iso9660",
+                      "label": "nixos-vexel", "mountpoints": ["/iso"]}"#;
+        // Unmounted, but configured in /etc/fstab (by UUID, by label, by path).
+        let by_uuid = r#"{"name": "sdc1", "path": "/dev/sdc1", "type": "part", "fstype": "ext4",
+                          "uuid": "B9D92082-b4ed", "mountpoints": [null]}"#;
+        let by_label = r#"{"name": "sdd1", "path": "/dev/sdd1", "type": "part", "fstype": "ext4",
+                           "label": "my data", "mountpoints": [null]}"#;
+        let by_path = r#"{"name": "sde1", "path": "/dev/sde1", "type": "part", "fstype": "vfat",
+                          "mountpoints": [null]}"#;
+        let zfs = r#"{"name": "sdf1", "path": "/dev/sdf1", "type": "part",
+                      "fstype": "zfs_member", "mountpoints": [null]}"#;
+        let fstab = "\
+# comment
+/dev/disk/by-uuid/b9d92082-b4ed /data ext4 defaults,nofail 0 2
+LABEL=my\\040data /srv ext4 defaults 0 2
+/dev/sde1 /mnt/x vfat noauto 0 0
+tmpfs /tmp tmpfs defaults 0 0
+";
+        let raw = wrap(&[
+            disk("sdb", iso),
+            disk("sdc", by_uuid),
+            disk("sdd", by_label),
+            disk("sde", by_path),
+            disk("sdf", zfs),
+        ]);
+        let got: Vec<bool> = flags(&raw, fstab).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(got, [true, true, true, true, true]);
+        // Without the fstab only the live medium and the ZFS member stay protected.
+        let got: Vec<bool> = flags(&raw, "").into_iter().map(|(_, s)| s).collect();
+        assert_eq!(got, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn filesystem_on_whole_disk_mounted_as_root_is_system() {
+        let raw = r#"{"blockdevices": [
+            {"name": "vda", "path": "/dev/vda", "size": 8589934592, "rm": false, "ro": false,
+             "fstype": "ext4", "mountpoint": "/", "type": "disk"},
+            {"name": "sr0", "path": "/dev/sr0", "size": 1000, "rm": true, "ro": true, "type": "disk"}
+        ]}"#;
+        let snap = parse_lsblk_json(raw);
+        assert!(snap.devices[0].system);
+        assert!(!snap.devices[1].system && snap.devices[1].read_only);
+    }
+
+    #[test]
+    fn fstab_unescapes_label_names() {
+        let refs = parse_fstab_refs(
+            "/dev/disk/by-label/USB\\x20STICK /a vfat 0 0\nPARTUUID=\"ABC\" /b ext4 0 0\n",
+        );
+        assert!(refs.labels.contains("usb stick"));
+        assert!(refs.partuuids.contains("abc"));
     }
 }
