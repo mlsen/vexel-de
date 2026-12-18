@@ -15,8 +15,8 @@ use vexel_protocol::sys::network::{self, NetworkSnapshot};
 use vexel_protocol::sys::power::{self, PowerProfile, PowerSnapshot};
 use vexel_protocol::sys::tools::{self, DefaultAppSlot, DisksSnapshot, PrintersSnapshot};
 use vexel_protocol::{
-    IpcMethod, IpcRequest, IpcResponse, OutputInfo, OutputTransform, SystemStats, Theme,
-    VexelConfig, WindowInfo,
+    IpcMethod, IpcRequest, IpcResponse, NightLightMethod, OutputInfo, OutputTransform, SystemStats,
+    Theme, VexelConfig, WindowInfo,
 };
 
 const CATPPUCCIN_FRAPPE_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
@@ -160,6 +160,14 @@ pub fn ipc_get_stats() -> Option<SystemStats> {
     send_ipc(IpcMethod::GetStats)
         .ok()
         .and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// How the running compositor applies Night Light (`None` when it can't be asked).
+pub fn ipc_night_light_method() -> Option<NightLightMethod> {
+    send_ipc(IpcMethod::GetNightLight)
+        .ok()
+        .and_then(|v| serde_json::from_value::<vexel_protocol::NightLightInfo>(v).ok())
+        .map(|info| info.method)
 }
 
 pub fn ipc_list_outputs() -> Vec<OutputInfo> {

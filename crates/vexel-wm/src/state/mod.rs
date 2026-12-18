@@ -81,8 +81,8 @@ use smithay::{
 use tracing::{error, info, warn};
 use vexel_protocol::{
     ColorSchemePreference, DebugSnapshot, DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse,
-    KeyboardLayoutInfo, LayerSurfaceInfo, LocaleStateInfo, NightLightInfo, PointerConfig, SnapZone,
-    SystemStats, Theme, VexelConfig, VrrMode, WindowInfo,
+    KeyboardLayoutInfo, LayerSurfaceInfo, LocaleStateInfo, NightLightInfo, NightLightMethod,
+    PointerConfig, SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowInfo,
 };
 use vexel_ui::TextEngine;
 
@@ -340,6 +340,8 @@ pub struct VexelState {
     pub night_light_enabled: bool,
     pub night_light_temp_k: u32,
     pub night_light_dirty: bool,
+    /// Set by the DRM backend after applying the gamma LUT; stays `Unsupported` when nested.
+    pub night_light_method: NightLightMethod,
     pub vrr_mode: VrrMode,
     pub vrr_dirty: bool,
     pub last_vrr_active: bool,
@@ -663,6 +665,7 @@ impl VexelState {
             night_light_enabled,
             night_light_temp_k,
             night_light_dirty: true,
+            night_light_method: NightLightMethod::Unsupported,
             vrr_mode,
             vrr_dirty: true,
             last_vrr_active: false,

@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use vexel_protocol::{
-    Appearance, ColorSchemePreference, KeyboardLayoutVisibility, OutputTransform, VrrMode,
+    Appearance, ColorSchemePreference, KeyboardLayoutVisibility, NightLightMethod, OutputTransform,
+    VrrMode,
 };
 use vexel_ui::{
     render_theme_wallpaper, Canvas, Color, ScrollbarMetrics, TextAlign, TextEngine, TextInput,
@@ -1545,7 +1546,11 @@ impl SettingsRenderer {
         );
 
         // Night Light Switch
-        let nl_desc = vexel_i18n::t("settings.displays.night_light_desc");
+        let nl_desc = vexel_i18n::t(match st.night_light_method {
+            Some(NightLightMethod::Shader) => "settings.displays.night_light_shader",
+            Some(NightLightMethod::Unsupported) => "settings.displays.night_light_unsupported",
+            Some(NightLightMethod::Hardware) | None => "settings.displays.night_light_desc",
+        });
         cy = self.draw_switch_row(
             canvas,
             text,
@@ -1602,7 +1607,7 @@ impl SettingsRenderer {
             (sl_left - x - 16.0 * s).max(100.0 * s),
             row_h,
             &vexel_i18n::tf(
-                "settings.displays.night_light_hdr",
+                "settings.displays.night_light_temp",
                 &[("temp", &temp.to_string())],
             ),
             None,

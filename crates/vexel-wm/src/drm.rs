@@ -46,11 +46,15 @@ use smithay::{
 use tracing::{error, info, warn};
 
 use crate::cursors::CursorAtlas;
-use crate::decorations::{capture_missing_alt_tab_thumbs, fulfill_pending_window_thumb};
+use crate::decorations::{
+    capture_missing_alt_tab_thumbs, fulfill_pending_window_thumb, VexelRenderElement,
+};
 use crate::input::{process_input_event, release_all_pressed_keys};
+use crate::night_light::NightLightTint;
 use crate::screencopy::fulfill_screencopies_offscreen;
-use crate::state::{build_gamma_lut, VexelState};
+use crate::state::{build_gamma_lut, kelvin_to_rgb_gains, VexelState};
 use crate::winit::collect_output_elements;
+use vexel_protocol::NightLightMethod;
 
 type VexelDrmCompositor =
     DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
@@ -77,6 +81,9 @@ struct DrmOutputSurface {
     waiting_vblank: bool,
     last_queue: Instant,
     presentation_feedback: Option<smithay::desktop::utils::OutputPresentationFeedback>,
+    /// The CRTC took the Night Light gamma LUT; when false the renderer tints instead.
+    gamma_hw: bool,
+    night_tint: NightLightTint,
 }
 
 fn connector_is_vrr_capable(drm: &DrmDevice, conn: connector::Handle) -> bool {
@@ -139,18 +146,22 @@ fn take_output_presentation_feedback(
     feedback
 }
 
-fn apply_crtc_gamma(drm: &DrmDevice, crtc: crtc::Handle, enabled: bool, temp_k: u32) {
+/// Programs the Night Light gamma LUT; returns false when the CRTC has none or refuses it,
+/// so the renderer has to tint the frame instead (see `night_light`).
+fn apply_crtc_gamma(drm: &DrmDevice, crtc: crtc::Handle, enabled: bool, temp_k: u32) -> bool {
     let Ok(info) = drm.get_crtc(crtc) else {
-        return;
+        return false;
     };
     let len = info.gamma_length() as usize;
     if len < 2 {
-        return;
+        return false;
     }
     let (r, g, b) = build_gamma_lut(len, enabled, temp_k);
     if let Err(err) = drm.set_gamma(crtc, &r, &g, &b) {
         warn!(crtc = ?crtc, error = %err, "failed to apply DRM CRTC gamma LUT");
+        return false;
     }
+    true
 }
 
 fn apply_crtc_vrr(drm: &DrmDevice, crtc: crtc::Handle, enable: bool) {
@@ -851,6 +862,8 @@ pub fn run_drm_backend(
             waiting_vblank: false,
             last_queue: Instant::now(),
             presentation_feedback: None,
+            gamma_hw: true,
+            night_tint: NightLightTint::default(),
         });
     }
 
@@ -1012,13 +1025,30 @@ pub fn run_drm_backend(
         // Apply Night-Light DRM CRTC Gamma-LUT when toggled or temperature changed
         if state.night_light_dirty {
             state.night_light_dirty = false;
-            for s in &surfaces {
-                apply_crtc_gamma(
+            for s in &mut surfaces {
+                let hw = apply_crtc_gamma(
                     &drm,
                     s.crtc,
                     state.night_light_enabled,
                     state.night_light_temp_k,
                 );
+                if hw != s.gamma_hw {
+                    info!(
+                        output = %s.output.name(),
+                        method = if hw { "gamma LUT" } else { "renderer tint" },
+                        "night light method"
+                    );
+                }
+                s.gamma_hw = hw;
+            }
+            state.night_light_method = if surfaces.iter().all(|s| s.gamma_hw) {
+                NightLightMethod::Hardware
+            } else {
+                NightLightMethod::Shader
+            };
+            // The tint is a render element: repaint so toggling shows up right away.
+            if surfaces.iter().any(|s| !s.gamma_hw) {
+                state.mark_dirty();
             }
         }
 
@@ -1364,6 +1394,8 @@ pub fn run_drm_backend(
                         waiting_vblank: false,
                         last_queue: Instant::now(),
                         presentation_feedback: None,
+                        gamma_hw: true,
+                        night_tint: NightLightTint::default(),
                     });
                     state.dpms_dirty = true;
                     state.night_light_dirty = true;
@@ -1591,6 +1623,20 @@ pub fn run_drm_backend(
                     clear_color,
                     sc_with_cursor,
                 );
+            }
+
+            // Night Light without a gamma LUT: tint the frame in the renderer. It goes on top
+            // of everything (cursor included, like the LUT) but after the screenshot and
+            // screencopy captures, which must stay untinted. Planes would bypass the tint, so
+            // this frame is composited entirely on the primary plane.
+            let mut frame_flags = frame_flags;
+            if state.night_light_enabled && !s.gamma_hw {
+                let size = s.output.current_transform().transform_size(s.phys_size);
+                let gains = kelvin_to_rgb_gains(state.night_light_temp_k);
+                if let Some(tint) = s.night_tint.element(size, gains) {
+                    elements.insert(0, VexelRenderElement::Tint(tint));
+                    frame_flags = FrameFlags::empty();
+                }
             }
 
             // On virtual/software DRM drivers (bochs-drm, virtio-gpu 2D, llvmpipe/kms_swrast),

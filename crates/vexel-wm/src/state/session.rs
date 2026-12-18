@@ -639,6 +639,7 @@ impl VexelState {
             enabled: self.night_light_enabled,
             temp_k: self.night_light_temp_k,
             vrr: self.vrr_mode,
+            method: self.night_light_method,
         }
     }
 

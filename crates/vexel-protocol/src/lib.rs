@@ -22,8 +22,9 @@ pub use config::{
 };
 pub use ipc::{
     decode_vxsh_rgba, DebugSnapshot, DesktopStateInfo, IpcError, IpcMethod, IpcRequest,
-    IpcResponse, KeyboardLayoutInfo, LayerSurfaceInfo, LocaleStateInfo, NightLightInfo, OutputInfo,
-    OutputModeInfo, OutputTransform, SnapZone, SystemStats, VrrMode, WindowInfo,
+    IpcResponse, KeyboardLayoutInfo, LayerSurfaceInfo, LocaleStateInfo, NightLightInfo,
+    NightLightMethod, OutputInfo, OutputModeInfo, OutputTransform, SnapZone, SystemStats, VrrMode,
+    WindowInfo,
 };
 pub use managed_nix::{
     apply_managed_nix, is_managed_nix_pristine, is_vexel_os_managed_available, managed_service,

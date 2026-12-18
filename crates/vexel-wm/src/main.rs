@@ -6,6 +6,7 @@ mod grabs;
 mod handlers;
 mod input;
 mod ipc;
+mod night_light;
 mod protocols;
 mod screencopy;
 mod signals;

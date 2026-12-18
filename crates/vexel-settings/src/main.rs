@@ -44,8 +44,8 @@ use smithay_client_toolkit::{
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::{
-    BindAction, FontConfig, Keybind, Modifiers as VexelMods, OutputInfo, SnapZone, SystemStats,
-    Theme, VexelConfig, WindowRule,
+    BindAction, FontConfig, Keybind, Modifiers as VexelMods, NightLightMethod, OutputInfo,
+    SnapZone, SystemStats, Theme, VexelConfig, WindowRule,
 };
 use vexel_ui::{
     query_wm_locale, Canvas, InputKey, KeyRepeater, ScrollbarHit, TextEngine, TextInput,
@@ -59,11 +59,11 @@ use wayland_client::{
 
 use crate::backend::{
     bind_settings_socket, bundled_theme_choices, fallback_theme, ipc_get_stats, ipc_get_theme,
-    ipc_list_outputs, ipc_reload, ipc_set_locale, ipc_set_output_config, ipc_set_output_scale,
-    ipc_set_scale, ipc_set_theme, ipc_spawn, load_active_config, read_host_info,
-    settings_socket_path, try_forward_to_running_instance, AudioNetStatus, AudioWorker,
-    BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, PowerEvent, PowerWorker,
-    SysControlWorker, ThemeChoice, TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
+    ipc_list_outputs, ipc_night_light_method, ipc_reload, ipc_set_locale, ipc_set_output_config,
+    ipc_set_output_scale, ipc_set_scale, ipc_set_theme, ipc_spawn, load_active_config,
+    read_host_info, settings_socket_path, try_forward_to_running_instance, AudioNetStatus,
+    AudioWorker, BluetoothWorker, BtEvent, HostInfo, NetEvent, NetworkWorker, PowerEvent,
+    PowerWorker, SysControlWorker, ThemeChoice, TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
 };
 use crate::design_b::DropdownId;
 use crate::pages_audio::AudioPageState;
@@ -143,6 +143,7 @@ struct SettingsApp {
 
     outputs: Vec<OutputInfo>,
     selected_output: usize,
+    night_light_method: Option<NightLightMethod>,
     stats: Option<SystemStats>,
     host: HostInfo,
     audio_net: AudioNetStatus,
@@ -352,6 +353,7 @@ impl SettingsApp {
             self.theme = t;
         }
         self.stats = ipc_get_stats();
+        self.night_light_method = ipc_night_light_method();
         let outs = ipc_list_outputs();
         if !outs.is_empty() {
             self.outputs = outs;
@@ -1908,6 +1910,7 @@ impl SettingsApp {
             page: self.page,
             outputs: &self.outputs,
             selected_output: self.selected_output,
+            night_light_method: self.night_light_method,
             stats: self.stats.as_ref(),
             host: &self.host,
             audio_net: &self.audio_net,
@@ -2091,6 +2094,7 @@ fn main() {
 
         outputs: ipc_list_outputs(),
         selected_output: 0,
+        night_light_method: ipc_night_light_method(),
         stats: initial_stats,
         host: read_host_info(),
         audio_net: AudioNetStatus::default(),

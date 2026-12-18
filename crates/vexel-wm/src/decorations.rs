@@ -33,6 +33,7 @@ render_elements! {
     Memory = MemoryRenderBufferRenderElement<GlesRenderer>,
     Texture = TextureRenderElement<GlesTexture>,
     Solid = SolidColorRenderElement,
+    Tint = crate::night_light::NightLightTintElement,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

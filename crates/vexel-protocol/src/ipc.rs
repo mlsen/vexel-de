@@ -108,11 +108,27 @@ pub enum VrrMode {
     Always,
 }
 
+/// How the compositor applies Night Light on the current outputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NightLightMethod {
+    /// The display controller's gamma LUT (no rendering cost).
+    #[default]
+    Hardware,
+    /// At least one output has no gamma LUT (virtio-gpu, some ARM panels): the compositor
+    /// multiplies the finished frame with the colour gains while rendering.
+    Shader,
+    /// Nothing can apply it (nested session inside another compositor).
+    Unsupported,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NightLightInfo {
     pub enabled: bool,
     pub temp_k: u32,
     pub vrr: VrrMode,
+    #[serde(default)]
+    pub method: NightLightMethod,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
