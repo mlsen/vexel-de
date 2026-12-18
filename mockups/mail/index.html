@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="de" data-theme="mocha">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VEXEL Mail — Designvorschläge</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-variant="a">
+
+<!-- ======================= Icon-Sprite ======================= -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-mail" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></symbol>
+    <symbol id="i-pen" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-spam" viewBox="0 0 24 24"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86z"/><path d="M12 8v4"/><path d="M12 16h.01"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2z"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
+    <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9 17 4 12l5-5"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></symbol>
+    <symbol id="i-replyall" viewBox="0 0 24 24"><path d="m7 17-5-5 5-5"/><path d="m12 17-5-5 5-5"/><path d="M22 18v-2a4 4 0 0 0-4-4H7"/></symbol>
+    <symbol id="i-forward" viewBox="0 0 24 24"><path d="m15 17 5-5-5-5"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/></symbol>
+    <symbol id="i-flag" viewBox="0 0 24 24"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><path d="M4 22v-7"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-tag" viewBox="0 0 24 24"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-cal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="i-min" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-max" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M22 3H2l8 9.46V19l4 2v-8.54z"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/></symbol>
+    <symbol id="i-eyeoff" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.53 13.53 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><path d="m2 2 20 20"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+    <symbol id="i-snooze" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M5 3 2 6"/><path d="m22 6-3-3"/><path d="M10 10h4l-4 5h4"/></symbol>
+  </defs>
+</svg>
+
+<!-- ======================= Präsentationsleiste ======================= -->
+<header class="deck">
+  <h1><svg class="i"><use href="#i-mail"/></svg> VEXEL Mail — Designvorschläge</h1>
+
+  <span class="lbl">Variante</span>
+  <div class="seg" id="seg-variant">
+    <button data-set-variant="a" aria-pressed="true">A · Drei Spalten</button>
+    <button data-set-variant="b">B · Konversationen</button>
+    <button data-set-variant="c">C · Kompakt &amp; Tastatur</button>
+  </div>
+
+  <span class="lbl">Theme</span>
+  <div class="seg" id="seg-theme">
+    <button data-set-theme="mocha" aria-pressed="true">Mocha</button>
+    <button data-set-theme="macchiato">Macchiato</button>
+    <button data-set-theme="frappe">Frappé</button>
+    <button data-set-theme="latte">Latte</button>
+  </div>
+
+  <span class="lbl">ui_scale</span>
+  <div class="seg" id="seg-scale">
+    <button data-set-scale="1">1.0</button>
+    <button data-set-scale="1.15" aria-pressed="true">1.15</button>
+    <button data-set-scale="1.25">1.25</button>
+  </div>
+
+  <p class="note" id="note"></p>
+</header>
+
+<main class="desk">
+  <div class="stage">
+
+  <!-- =====================================================================
+       VARIANTE A — Drei Spalten (Ordner | Liste | Lesebereich)
+       ===================================================================== -->
+  <section class="variant va" data-v="a">
+    <div class="window focused">
+      <div class="titlebar">
+        <span class="app-ico"><svg class="i"><use href="#i-mail"/></svg></span>
+        <span class="t">Posteingang <span>— Alle Konten · 14 ungelesen</span></span>
+        <span class="spacer"></span>
+        <div class="wc">
+          <button><svg class="i"><use href="#i-min"/></svg></button>
+          <button><svg class="i"><use href="#i-max"/></svg></button>
+          <button class="close"><svg class="i"><use href="#i-x"/></svg></button>
+        </div>
+      </div>
+      <div class="win-body">
+        <div class="toolbar">
+          <button class="btn primary big"><svg class="i"><use href="#i-pen"/></svg> Neue Nachricht <span class="kbd">N</span></button>
+          <div class="search"><svg class="i sm"><use href="#i-search"/></svg><span class="ph">In allen Konten suchen …</span><span class="kbd">Strg K</span></div>
+          <button class="btn icon" title="Antworten"><svg class="i"><use href="#i-reply"/></svg></button>
+          <button class="btn icon" title="Allen antworten"><svg class="i"><use href="#i-replyall"/></svg></button>
+          <button class="btn icon" title="Weiterleiten"><svg class="i"><use href="#i-forward"/></svg></button>
+          <span class="sep-v"></span>
+          <button class="btn icon" title="Archivieren (E)"><svg class="i"><use href="#i-archive"/></svg></button>
+          <button class="btn icon" title="Löschen (Entf)"><svg class="i"><use href="#i-trash"/></svg></button>
+          <button class="btn icon" title="Spam"><svg class="i"><use href="#i-spam"/></svg></button>
+          <button class="btn icon" title="Verschieben"><svg class="i"><use href="#i-folder"/></svg></button>
+          <div class="right">
+            <span class="sync"><span class="led"></span>Alle Konten aktuell · Push aktiv</span>
+            <button class="btn icon" title="Abrufen (F5)"><svg class="i"><use href="#i-refresh"/></svg></button>
+            <button class="btn icon" title="Einstellungen"><svg class="i"><use href="#i-sliders"/></svg></button>
+          </div>
+        </div>
+
+        <div class="cols">
+          <!-- Ordnerleiste -->
+          <aside class="side scroll">
+            <div class="nav on"><svg class="i"><use href="#i-layers"/></svg>Alle Posteingänge<span class="count unread">14</span></div>
+            <div class="nav"><svg class="i"><use href="#i-star"/></svg>Markiert<span class="count">3</span></div>
+            <div class="nav"><svg class="i"><use href="#i-snooze"/></svg>Zurückgestellt<span class="count">2</span></div>
+            <div class="nav"><svg class="i"><use href="#i-file"/></svg>Alle Entwürfe<span class="count">1</span></div>
+
+            <div class="grp"><span class="acct-dot acct-work"></span>Firma<span class="proto">M365</span></div>
+            <div class="nav"><svg class="i"><use href="#i-inbox"/></svg>Posteingang<span class="count unread">9</span></div>
+            <div class="nav"><svg class="i"><use href="#i-send"/></svg>Gesendet</div>
+            <div class="nav"><svg class="i"><use href="#i-archive"/></svg>Archiv</div>
+            <div class="nav"><svg class="i"><use href="#i-spam"/></svg>Junk-E-Mail<span class="count">4</span></div>
+            <div class="nav"><svg class="i"><use href="#i-trash"/></svg>Gelöschte Elemente</div>
+            <div class="nav"><svg class="i fold"><use href="#i-folder"/></svg>Projekte<svg class="i xs" style="margin-left:auto"><use href="#i-down"/></svg></div>
+            <div class="nav sub"><svg class="i fold"><use href="#i-folder"/></svg>Rahmenvertrag 2027<span class="count unread">2</span></div>
+            <div class="nav sub"><svg class="i fold"><use href="#i-folder"/></svg>Serverumzug</div>
+
+            <div class="grp"><span class="acct-dot acct-home"></span>Privat<span class="proto">IMAP</span></div>
+            <div class="nav"><svg class="i"><use href="#i-inbox"/></svg>Posteingang<span class="count unread">5</span></div>
+            <div class="nav"><svg class="i"><use href="#i-send"/></svg>Gesendet</div>
+            <div class="nav"><svg class="i"><use href="#i-archive"/></svg>Archiv</div>
+            <div class="nav"><svg class="i"><use href="#i-trash"/></svg>Papierkorb</div>
+
+            <div class="foot">
+              <span class="sync"><span class="led"></span>Firma · Graph-Push</span>
+              <span class="sync"><span class="led"></span>Privat · IMAP IDLE</span>
+            </div>
+          </aside>
+
+          <!-- Nachrichtenliste -->
+          <section class="list">
+            <div class="list-head">
+              <h2>Alle Posteingänge</h2>
+              <div class="tabs"><span class="on">Alle</span><span>Ungelesen</span><span>Anhänge</span></div>
+              <button class="btn icon" title="Filter"><svg class="i sm"><use href="#i-filter"/></svg></button>
+            </div>
+            <div class="scroll" style="flex:1">
+              <div class="day">Heute</div>
+              <div class="msg unread sel">
+                <span class="dot"></span>
+                <span class="from">Jana Weber</span>
+                <span class="when">09:42</span>
+                <span class="subj"><span class="s">Angebot Q1: Rückfragen zum Rahmenvertrag</span></span>
+                <span class="snip">Danke für das Angebot. Bevor wir unterschreiben, hätten wir noch drei Punkte …</span>
+                <span class="flags"><svg class="i xs flag fill"><use href="#i-flag"/></svg><svg class="i xs"><use href="#i-clip"/></svg><span class="acct-dot acct-work"></span></span>
+              </div>
+              <div class="msg unread">
+                <span class="dot"></span>
+                <span class="from">Tobias Klein, Sarah Becker</span>
+                <span class="when">08:51</span>
+                <span class="subj"><span class="n">4</span><span class="s">Re: Termin Serverumzug Freitag</span></span>
+                <span class="snip">Passt für mich. Ich bringe die Ersatzplatten mit, dann können wir direkt …</span>
+                <span class="flags"><span class="acct-dot acct-work"></span></span>
+              </div>
+              <div class="msg unread">
+                <span class="dot"></span>
+                <span class="from">Sarah Becker</span>
+                <span class="when">08:30</span>
+                <span class="subj"><svg class="i xs" style="color:var(--info)"><use href="#i-cal"/></svg><span class="s">Einladung: Jour fixe Vertrieb (Mo 10:00)</span></span>
+                <span class="snip">Montag, 21. Dezember · 10:00–10:45 · Besprechungsraum 2 / Teams</span>
+                <span class="flags"><span class="acct-dot acct-work"></span></span>
+              </div>
+              <div class="msg">
+                <span class="dot"></span>
+                <span class="from">build-bot</span>
+                <span class="when">08:12</span>
+                <span class="subj"><span class="s">[vexel-de] Checks erfolgreich auf main</span></span>
+                <span class="snip">fmt ✓ · clippy ✓ · test ✓ — 3 min 41 s</span>
+                <span class="flags"><span class="acct-dot acct-home"></span></span>
+              </div>
+              <div class="msg unread">
+                <span class="dot"></span>
+                <span class="from">Lena Hoffmann</span>
+                <span class="when">07:12</span>
+                <span class="subj"><span class="s">Fotos vom Wochenende 📸</span></span>
+                <span class="snip">Hier die Bilder vom Weihnachtsmarkt – das mit dem Glühwein ist mein Favorit</span>
+                <span class="flags"><svg class="i xs"><use href="#i-clip"/></svg><span class="acct-dot acct-home"></span></span>
+              </div>
+
+              <div class="day">Gestern</div>
+              <div class="msg">
+                <span class="dot"></span>
+                <span class="from">Marco Schulz</span>
+                <span class="when">Do 17:04</span>
+                <span class="subj"><span class="s">Kurze Frage zur Urlaubsplanung</span></span>
+                <span class="snip">Kannst du mir sagen, ob die Tage zwischen den Jahren schon eingetragen sind?</span>
+                <span class="flags"><span class="acct-dot acct-work"></span></span>
+              </div>
+              <div class="msg">
+                <span class="dot"></span>
+                <span class="from">IT-Support</span>
+                <span class="when">Do 14:20</span>
+                <span class="subj"><span class="s">Wartungsfenster Exchange am Samstag</span></span>
+                <span class="snip">Am Samstag zwischen 06:00 und 09:00 Uhr kann es zu kurzen Unterbrechungen …</span>
+                <span class="flags"><span class="acct-dot acct-work"></span></span>
+              </div>
+              <div class="msg">
+                <span class="dot"></span>
+                <span class="from">Stadtwerke</span>
+                <span class="when">Do 09:31</span>
+                <span class="subj"><span class="s">Ihre Abschlagsrechnung Januar</span></span>
+                <span class="snip">Im Anhang finden Sie Ihre Rechnung als PDF. Der Betrag wird am 2. Januar …</span>
+                <span class="flags"><svg class="i xs"><use href="#i-clip"/></svg><span class="acct-dot acct-home"></span></span>
+              </div>
+
+              <div class="day">Diese Woche</div>
+              <div class="msg">
+                <span class="dot"></span>
+                <span class="from">Sarah Becker</span>
+                <span class="when">Mo 16:48</span>
+                <span class="subj"><span class="s">Protokoll Teammeeting 14.12.</span></span>
+                <span class="snip">Anbei das Protokoll. Offene Punkte sind gelb markiert, bitte bis Freitag …</span>
+                <span class="flags"><svg class="i xs"><use href="#i-clip"/></svg><span class="acct-dot acct-work"></span></span>
+              </div>
+              <div class="msg">
+                <span class="dot"></span>
+                <span class="from">Wochenrückblick Technik</span>
+                <span class="when">Mo 06:00</span>
+                <span class="subj"><span class="s">Die Woche: Wayland, Rust 1.94 und ein neuer Kernel</span></span>
+                <span class="snip">Externe Bilder blockiert · 12 Links</span>
+                <span class="flags"><span class="acct-dot acct-home"></span></span>
+              </div>
+            </div>
+          </section>
+
+          <!-- Lesebereich -->
+          <section class="read">
+            <div class="read-actions">
+              <button class="btn"><svg class="i"><use href="#i-reply"/></svg>Antworten</button>
+              <button class="btn"><svg class="i"><use href="#i-replyall"/></svg>Allen</button>
+              <button class="btn"><svg class="i"><use href="#i-forward"/></svg>Weiterleiten</button>
+              <div class="right">
+                <span class="chip tag t-info"><svg class="i xs"><use href="#i-tag"/></svg>Vertrieb</span>
+                <button class="btn icon" title="Zurückstellen"><svg class="i"><use href="#i-snooze"/></svg></button>
+                <button class="btn icon" title="Archivieren"><svg class="i"><use href="#i-archive"/></svg></button>
+                <button class="btn icon" title="Mehr"><svg class="i"><use href="#i-more"/></svg></button>
+              </div>
+            </div>
+            <div class="scroll" style="flex:1">
+              <div class="read-inner">
+                <h1>Angebot Q1: Rückfragen zum Rahmenvertrag</h1>
+                <div class="hdr">
+                  <span class="av c1">JW</span>
+                  <div class="who">
+                    <b>Jana Weber</b> <span class="addr">&lt;j.weber@beispiel-gmbh.example&gt;</span><br />
+                    <span class="to">An: mich · Cc: Marco Schulz</span>
+                  </div>
+                  <div class="meta">
+                    Fr, 18. Dez 2026, 09:42<br />
+                    <span class="verified"><svg class="i xs"><use href="#i-shield"/></svg>Absender bestätigt</span>
+                  </div>
+                </div>
+
+                <div class="mail-body">
+                  <p>Hallo,</p>
+                  <p>danke für das Angebot. Bevor wir unterschreiben, hätten wir noch drei Punkte:</p>
+                  <ol>
+                    <li><b>Laufzeit:</b> Können wir statt 24 Monaten mit 12 Monaten und Verlängerungsoption starten?</li>
+                    <li><b>SLA (Anlage 2):</b> Gilt die Reaktionszeit von 4 Stunden auch am Wochenende?</li>
+                    <li><b>Rechnung:</b> Quartalsweise statt monatlich wäre für unsere Buchhaltung einfacher.</li>
+                  </ol>
+                  <p>Wenn das passt, schicken wir die Unterlagen noch vor Weihnachten unterschrieben zurück.</p>
+                  <p>Viele Grüße<br />Jana Weber</p>
+                  <p class="sig">Einkauf · Beispiel GmbH<br />Tel. 0000 123456-12</p>
+                </div>
+
+                <div class="atts">
+                  <div class="attach">
+                    <span class="ft">PDF</span>
+                    <div class="meta"><b>Angebot_Q1_v3_Anmerkungen.pdf</b><span>412 KB · 6 Seiten</span></div>
+                    <button class="btn icon" title="Speichern"><svg class="i"><use href="#i-download"/></svg></button>
+                  </div>
+                  <div class="attach">
+                    <span class="ft xls">XLSX</span>
+                    <div class="meta"><b>Mengengerüst_2027.xlsx</b><span>38 KB</span></div>
+                    <button class="btn icon" title="Speichern"><svg class="i"><use href="#i-download"/></svg></button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =====================================================================
+       VARIANTE B — Konversationen (Leiste | Threads | Verlauf + Schnellantwort)
+       ===================================================================== -->
+  <section class="variant vb" data-v="b">
+    <div class="window focused">
+      <div class="titlebar">
+        <span class="app-ico"><svg class="i"><use href="#i-mail"/></svg></span>
+        <span class="t">Re: Termin Serverumzug Freitag <span>— Firma</span></span>
+        <span class="spacer"></span>
+        <div class="wc">
+          <button><svg class="i"><use href="#i-min"/></svg></button>
+          <button><svg class="i"><use href="#i-max"/></svg></button>
+          <button class="close"><svg class="i"><use href="#i-x"/></svg></button>
+        </div>
+      </div>
+      <div class="win-body">
+        <div class="cols">
+          <!-- Icon-Leiste -->
+          <nav class="rail">
+            <div class="r compose" title="Neue Nachricht (N)"><svg class="i"><use href="#i-pen"/></svg></div>
+            <div class="r on" title="Posteingang"><svg class="i"><use href="#i-inbox"/></svg><span class="b">14</span></div>
+            <div class="r" title="Markiert"><svg class="i"><use href="#i-star"/></svg></div>
+            <div class="r" title="Zurückgestellt"><svg class="i"><use href="#i-snooze"/></svg></div>
+            <div class="r" title="Gesendet"><svg class="i"><use href="#i-send"/></svg></div>
+            <div class="r" title="Archiv"><svg class="i"><use href="#i-archive"/></svg></div>
+            <div class="r" title="Ordner"><svg class="i"><use href="#i-folder"/></svg></div>
+            <div class="div"></div>
+            <div class="acc all" title="Alle Konten"><svg class="i sm"><use href="#i-layers"/></svg></div>
+            <div class="acc work on" title="Firma (Microsoft 365)">F</div>
+            <div class="acc home" title="Privat (IMAP)">P</div>
+            <div class="bottom">
+              <div class="r" title="Einstellungen"><svg class="i"><use href="#i-sliders"/></svg></div>
+            </div>
+          </nav>
+
+          <!-- Konversationsliste -->
+          <section class="threads">
+            <div class="th-head">
+              <div class="row">
+                <h2>Posteingang</h2>
+                <span class="chip"><span class="acct-dot acct-work"></span>Firma</span>
+                <span style="margin-left:auto" class="sync"><span class="led"></span>Push</span>
+              </div>
+              <div class="search"><svg class="i sm"><use href="#i-search"/></svg><span class="ph">Suchen oder Befehl …</span><span class="kbd">/</span></div>
+              <div class="filters">
+                <span class="chip on">Alle</span>
+                <span class="chip">Ungelesen · 9</span>
+                <span class="chip">An mich</span>
+                <span class="chip">Mit Anhang</span>
+              </div>
+            </div>
+            <div class="scroll" style="flex:1; padding-bottom:8px">
+              <div class="day">Heute</div>
+              <div class="thread unread sel">
+                <div class="avwrap"><span class="av c2">TK</span><span class="acct-dot acct-work"></span></div>
+                <div class="body">
+                  <div class="l1"><span class="ppl">Tobias, Sarah <em>&amp; ich</em></span><span class="when">08:51</span></div>
+                  <div class="subj">Re: Termin Serverumzug Freitag</div>
+                  <div class="snip">Passt für mich. Ich bringe die Ersatzplatten mit, dann können wir direkt nach dem Backup anfangen.</div>
+                  <div class="l4"><span class="chip">4 Nachrichten</span><span class="chip tag t-warn">Projekt</span></div>
+                </div>
+              </div>
+              <div class="thread unread">
+                <div class="avwrap"><span class="av c1">JW</span><span class="acct-dot acct-work"></span></div>
+                <div class="body">
+                  <div class="l1"><span class="ppl">Jana Weber</span><span class="when">09:42</span></div>
+                  <div class="subj">Angebot Q1: Rückfragen zum Rahmenvertrag</div>
+                  <div class="snip">Danke für das Angebot. Bevor wir unterschreiben, hätten wir noch drei Punkte: Laufzeit, SLA …</div>
+                  <div class="l4"><span class="chip"><svg class="i xs"><use href="#i-clip"/></svg>2</span><span class="chip tag t-info">Vertrieb</span></div>
+                </div>
+              </div>
+              <div class="thread unread">
+                <div class="avwrap"><span class="av c5">SB</span><span class="acct-dot acct-work"></span></div>
+                <div class="body">
+                  <div class="l1"><span class="ppl">Sarah Becker</span><span class="when">08:30</span></div>
+                  <div class="subj">Einladung: Jour fixe Vertrieb</div>
+                  <div class="snip">Mo, 21. Dez · 10:00–10:45 · Besprechungsraum 2 / Teams</div>
+                  <div class="l4"><span class="chip tag"><svg class="i xs"><use href="#i-cal"/></svg>Zusagen?</span></div>
+                </div>
+              </div>
+
+              <div class="day">Gestern</div>
+              <div class="thread">
+                <div class="avwrap"><span class="av c3">MS</span><span class="acct-dot acct-work"></span></div>
+                <div class="body">
+                  <div class="l1"><span class="ppl">Marco Schulz</span><span class="when">Do</span></div>
+                  <div class="subj">Kurze Frage zur Urlaubsplanung</div>
+                  <div class="snip">Kannst du mir sagen, ob die Tage zwischen den Jahren schon eingetragen sind?</div>
+                </div>
+              </div>
+              <div class="thread">
+                <div class="avwrap"><span class="av c6">IT</span><span class="acct-dot acct-work"></span></div>
+                <div class="body">
+                  <div class="l1"><span class="ppl">IT-Support</span><span class="when">Do</span></div>
+                  <div class="subj">Wartungsfenster Exchange am Samstag</div>
+                  <div class="snip">Am Samstag zwischen 06:00 und 09:00 Uhr kann es zu kurzen Unterbrechungen kommen.</div>
+                </div>
+              </div>
+              <div class="thread">
+                <div class="avwrap"><span class="av c5">SB</span><span class="acct-dot acct-work"></span></div>
+                <div class="body">
+                  <div class="l1"><span class="ppl">Sarah Becker <em>&amp; 5 weitere</em></span><span class="when">Mo</span></div>
+                  <div class="subj">Protokoll Teammeeting 14.12.</div>
+                  <div class="snip">Anbei das Protokoll. Offene Punkte sind gelb markiert, bitte bis Freitag ergänzen.</div>
+                  <div class="l4"><span class="stack"><span class="av xs c5">SB</span><span class="av xs c2">TK</span><span class="av xs c3">MS</span></span><span class="chip">7 Nachrichten</span></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Konversation -->
+          <section class="conv">
+            <div class="conv-head">
+              <div>
+                <h1>Re: Termin Serverumzug Freitag</h1>
+                <div class="sub"><svg class="i xs"><use href="#i-users"/></svg>Tobias Klein, Sarah Becker, ich · 4 Nachrichten · <span class="chip tag t-warn">Projekt</span></div>
+              </div>
+              <div class="acts">
+                <button class="btn icon" title="Markieren"><svg class="i"><use href="#i-star"/></svg></button>
+                <button class="btn icon" title="Zurückstellen"><svg class="i"><use href="#i-snooze"/></svg></button>
+                <button class="btn icon" title="Archivieren (E)"><svg class="i"><use href="#i-archive"/></svg></button>
+                <button class="btn icon" title="Löschen"><svg class="i"><use href="#i-trash"/></svg></button>
+                <button class="btn icon" title="Mehr"><svg class="i"><use href="#i-more"/></svg></button>
+              </div>
+            </div>
+
+            <div class="conv-list scroll">
+              <div class="card collapsed">
+                <span class="av s c2">TK</span><b>Tobias Klein</b>
+                <span class="sn">Moin zusammen, der Umzug der beiden Hosts ins neue Rack steht. Wie wäre Freitag ab 14 Uhr?</span>
+                <span class="t">Mi 11:20</span>
+              </div>
+              <div class="card collapsed mine">
+                <span class="av s c5">ICH</span><b>Ich</b>
+                <span class="sn">Freitag geht. Backup läuft Donnerstagnacht durch, ich prüfe morgens die Wiederherstellung.</span>
+                <span class="t">Mi 12:02</span>
+              </div>
+              <div class="card collapsed">
+                <span class="av s c5">SB</span><b>Sarah Becker</b>
+                <span class="sn">Ich kann ab 15 Uhr dazukommen. Brauchen wir neue Patchkabel?</span>
+                <span class="t">Do 09:14</span>
+              </div>
+
+              <div class="card open">
+                <div class="ch">
+                  <span class="av c2">TK</span>
+                  <div class="who"><b>Tobias Klein</b><div>an Sarah Becker, mich</div></div>
+                  <span class="t">Heute 08:51</span>
+                  <button class="btn icon"><svg class="i sm"><use href="#i-reply"/></svg></button>
+                  <button class="btn icon"><svg class="i sm"><use href="#i-more"/></svg></button>
+                </div>
+                <div class="cb mail-body">
+                  <p>Passt für mich. Ich bringe die Ersatzplatten mit, dann können wir direkt nach dem Backup anfangen.</p>
+                  <p>Patchkabel haben wir genug, aber wir brauchen noch zwei Kaltgerätekabel (C13/C14). Sarah, kannst du die aus dem Lager mitbringen?</p>
+                  <p>Grobe Reihenfolge:</p>
+                  <ol>
+                    <li>14:00 Dienste stoppen, letzter Snapshot</li>
+                    <li>14:30 Abbau, Umzug, Verkabelung</li>
+                    <li>16:00 Hochfahren, Checks, Monitoring grün?</li>
+                  </ol>
+                  <p>Gruß<br />Tobias</p>
+                  <div class="quote">Am Do., 17.12. um 09:14 schrieb Sarah Becker: Ich kann ab 15 Uhr dazukommen …</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="quick focus">
+              <div class="to"><svg class="i xs"><use href="#i-replyall"/></svg>Allen antworten · Tobias Klein, Sarah Becker <span style="margin-left:auto">Als Firma</span></div>
+              <div class="ta">Super, dann so. Ich stelle um 13:45 die Wartungsseite ein.<span class="caret"></span></div>
+              <div class="bar">
+                <button class="btn icon" title="Anhang"><svg class="i sm"><use href="#i-clip"/></svg></button>
+                <button class="btn icon" title="Bild"><svg class="i sm"><use href="#i-image"/></svg></button>
+                <button class="btn icon" title="Link"><svg class="i sm"><use href="#i-link"/></svg></button>
+                <button class="btn" title="Im Fenster öffnen">Erweitern</button>
+                <div class="right">
+                  <span class="muted" style="font-size:11.5px">Entwurf gespeichert</span>
+                  <button class="btn primary"><svg class="i sm"><use href="#i-send"/></svg>Senden <span class="kbd">Strg ↵</span></button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =====================================================================
+       VARIANTE C — Kompakt & Tastatur (Baum | Tabelle / Vorschau unten) + Composer
+       ===================================================================== -->
+  <section class="variant vc" data-v="c">
+    <div class="window main">
+      <div class="titlebar">
+        <span class="app-ico"><svg class="i"><use href="#i-mail"/></svg></span>
+        <span class="t">Firma / Posteingang <span>— 9 ungelesen · 1.284 Nachrichten</span></span>
+        <span class="spacer"></span>
+        <div class="wc">
+          <button><svg class="i"><use href="#i-min"/></svg></button>
+          <button><svg class="i"><use href="#i-max"/></svg></button>
+          <button class="close"><svg class="i"><use href="#i-x"/></svg></button>
+        </div>
+      </div>
+      <div class="win-body">
+        <div class="cmd">
+          <button class="btn icon" title="Seitenleiste (Strg B)"><svg class="i"><use href="#i-panel"/></svg></button>
+          <div class="search focus">
+            <svg class="i sm"><use href="#i-search"/></svg>
+            <span class="tok">in:<i>Firma/Posteingang</i></span>
+            <span class="tok">is:<i>ungelesen</i></span>
+            <span class="q">serverumzug</span>
+            <span class="ph"></span>
+            <span class="kbd">Esc</span>
+          </div>
+          <button class="btn outline"><svg class="i sm"><use href="#i-pen"/></svg>Neu <span class="kbd">C</span></button>
+          <button class="btn icon" title="Abrufen"><svg class="i"><use href="#i-refresh"/></svg></button>
+          <button class="btn icon" title="Einstellungen"><svg class="i"><use href="#i-sliders"/></svg></button>
+        </div>
+
+        <div class="cols">
+          <aside class="tree scroll">
+            <div class="nav"><svg class="i"><use href="#i-layers"/></svg>Alle Posteingänge<span class="count unread">14</span></div>
+            <div class="nav"><svg class="i"><use href="#i-star"/></svg>Markiert<span class="count">3</span></div>
+            <div class="acc"><span class="acct-dot acct-work"></span>Firma<span class="proto">M365</span></div>
+            <div class="nav on sub"><svg class="i"><use href="#i-inbox"/></svg>Posteingang<span class="count unread">9</span></div>
+            <div class="nav sub"><svg class="i"><use href="#i-file"/></svg>Entwürfe<span class="count">1</span></div>
+            <div class="nav sub"><svg class="i"><use href="#i-send"/></svg>Gesendet</div>
+            <div class="nav sub"><svg class="i"><use href="#i-archive"/></svg>Archiv</div>
+            <div class="nav sub"><svg class="i fold"><use href="#i-folder"/></svg>Projekte</div>
+            <div class="nav sub"><svg class="i"><use href="#i-spam"/></svg>Junk<span class="count">4</span></div>
+            <div class="nav sub"><svg class="i"><use href="#i-trash"/></svg>Gelöscht</div>
+            <div class="acc"><span class="acct-dot acct-home"></span>Privat<span class="proto">IMAP</span></div>
+            <div class="nav sub"><svg class="i"><use href="#i-inbox"/></svg>INBOX<span class="count unread">5</span></div>
+            <div class="nav sub"><svg class="i"><use href="#i-send"/></svg>Sent</div>
+            <div class="nav sub"><svg class="i"><use href="#i-archive"/></svg>Archive</div>
+            <div class="nav sub"><svg class="i fold"><use href="#i-folder"/></svg>Rechnungen</div>
+            <div class="nav sub"><svg class="i"><use href="#i-trash"/></svg>Trash</div>
+            <div class="acc"><span class="acct-dot" style="background:var(--text-3)"></span>Gespeicherte Suchen</div>
+            <div class="nav sub"><svg class="i"><use href="#i-search"/></svg>has:anhang größer:5M</div>
+            <div class="nav sub"><svg class="i"><use href="#i-search"/></svg>from:@kunde.example</div>
+          </aside>
+
+          <div class="split">
+            <div class="scroll">
+              <table class="tbl">
+                <colgroup>
+                  <col style="width:22px"><col style="width:22px"><col style="width:22px"><col style="width:170px"><col><col style="width:130px"><col style="width:58px"><col style="width:92px">
+                </colgroup>
+                <thead>
+                  <tr><th></th><th></th><th></th><th>Von</th><th>Betreff</th><th>Schlagworte</th><th style="text-align:right">Größe</th><th class="sort" style="text-align:right">Datum</th></tr>
+                </thead>
+                <tbody>
+                  <tr class="unread cur"><td class="ic"><span class="ud"></span></td><td class="ic"></td><td class="ic"></td><td class="from">Tobias Klein (4)</td><td class="sj"><b>Re: Termin Serverumzug Freitag</b> <span>— Passt für mich. Ich bringe die Ersatzplatten mit …</span></td><td><span class="tg"><span class="chip tag t-warn">Projekt</span></span></td><td class="sz">18K</td><td class="dt">08:51</td></tr>
+                  <tr class="unread"><td class="ic"><span class="ud"></span></td><td class="ic"><svg class="i xs flag fill"><use href="#i-flag"/></svg></td><td class="ic"><svg class="i xs"><use href="#i-clip"/></svg></td><td class="from">Jana Weber</td><td class="sj"><b>Angebot Q1: Rückfragen zum Rahmenvertrag</b> <span>— Danke für das Angebot. Bevor wir …</span></td><td><span class="tg"><span class="chip tag t-info">Vertrieb</span></span></td><td class="sz">460K</td><td class="dt">09:42</td></tr>
+                  <tr class="unread marked"><td class="ic"><span class="ud"></span></td><td class="ic"></td><td class="ic"><svg class="i xs" style="color:var(--info)"><use href="#i-cal"/></svg></td><td class="from">Sarah Becker</td><td class="sj"><b>Einladung: Jour fixe Vertrieb</b> <span>— Mo 21.12. 10:00–10:45</span></td><td></td><td class="sz">9K</td><td class="dt">08:30</td></tr>
+                  <tr class="marked"><td class="ic"></td><td class="ic"></td><td class="ic"></td><td class="from">IT-Support</td><td class="sj"><b>Wartungsfenster Exchange am Samstag</b> <span>— Am Samstag zwischen 06:00 und …</span></td><td></td><td class="sz">6K</td><td class="dt">Do 14:20</td></tr>
+                  <tr><td class="ic"></td><td class="ic"></td><td class="ic"></td><td class="from">Marco Schulz</td><td class="sj"><b>Kurze Frage zur Urlaubsplanung</b> <span>— Kannst du mir sagen, ob …</span></td><td></td><td class="sz">4K</td><td class="dt">Do 17:04</td></tr>
+                  <tr><td class="ic"></td><td class="ic"><svg class="i xs star fill"><use href="#i-star"/></svg></td><td class="ic"><svg class="i xs"><use href="#i-clip"/></svg></td><td class="from">Sarah Becker (7)</td><td class="sj"><b>Protokoll Teammeeting 14.12.</b> <span>— Anbei das Protokoll …</span></td><td><span class="tg"><span class="chip tag">Intern</span></span></td><td class="sz">212K</td><td class="dt">Mo 16:48</td></tr>
+                  <tr><td class="ic"></td><td class="ic"></td><td class="ic"></td><td class="from">Personalabteilung</td><td class="sj"><b>Erinnerung: Resturlaub bis 31.03.</b> <span>— Bitte beachtet …</span></td><td></td><td class="sz">5K</td><td class="dt">Mo 10:12</td></tr>
+                  <tr><td class="ic"></td><td class="ic"></td><td class="ic"><svg class="i xs"><use href="#i-clip"/></svg></td><td class="from">Jana Weber</td><td class="sj"><b>Angebot Q1</b> <span>— Wie besprochen anbei unser …</span></td><td><span class="tg"><span class="chip tag t-info">Vertrieb</span></span></td><td class="sz">1,2M</td><td class="dt">11.12.</td></tr>
+                  <tr><td class="ic"></td><td class="ic"></td><td class="ic"></td><td class="from">Tobias Klein</td><td class="sj"><b>Rack-Belegung neu</b> <span>— Ich habe die Tabelle aktualisiert …</span></td><td><span class="tg"><span class="chip tag t-warn">Projekt</span></span></td><td class="sz">22K</td><td class="dt">10.12.</td></tr>
+                  <tr><td class="ic"></td><td class="ic"></td><td class="ic"></td><td class="from">IT-Support</td><td class="sj"><b>Neue MFA-Pflicht ab Januar</b> <span>— Ab dem 1. Januar …</span></td><td></td><td class="sz">7K</td><td class="dt">09.12.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="grip"></div>
+            <div class="preview">
+              <div class="pv-head">
+                <span class="k">Betreff</span><span class="v subj">Re: Termin Serverumzug Freitag</span>
+                <div class="acts">
+                  <button class="btn" title="Antworten (R)"><svg class="i sm"><use href="#i-reply"/></svg><span class="kbd">R</span></button>
+                  <button class="btn" title="Allen antworten (Shift R)"><svg class="i sm"><use href="#i-replyall"/></svg><span class="kbd">⇧R</span></button>
+                  <button class="btn" title="Archivieren (E)"><svg class="i sm"><use href="#i-archive"/></svg><span class="kbd">E</span></button>
+                </div>
+                <span class="k">Von</span><span class="v">Tobias Klein &lt;t.klein@firma.example&gt; <span class="verified" style="margin-left:6px"><svg class="i xs"><use href="#i-shield"/></svg>DKIM · SPF</span></span>
+                <span class="k">An</span><span class="v">Sarah Becker, mich · <span class="muted">Fr 18.12.2026 08:51</span></span>
+              </div>
+              <div class="pv-body scroll" style="flex:1">
+                <div class="mail-body">
+                  <p>Passt für mich. Ich bringe die Ersatzplatten mit, dann können wir direkt nach dem Backup anfangen.</p>
+                  <p>Patchkabel haben wir genug, aber wir brauchen noch zwei Kaltgerätekabel (C13/C14). Sarah, kannst du die aus dem Lager mitbringen?</p>
+                  <p>Gruß<br />Tobias</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="statusbar">
+          <span class="sync"><span class="led"></span>Firma · Graph</span>
+          <span class="sync"><span class="led busy"></span>Privat · lade 412/1.090 <span class="prog"><i></i></span></span>
+          <span>2 ausgewählt</span>
+          <div class="keys">
+            <span><span class="kbd">j</span><span class="kbd">k</span>nächste/vorige</span>
+            <span><span class="kbd">x</span>auswählen</span>
+            <span><span class="kbd">e</span>archivieren</span>
+            <span><span class="kbd">#</span>löschen</span>
+            <span><span class="kbd">g i</span>Posteingang</span>
+            <span><span class="kbd">?</span>alle Tasten</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Composer als eigenes vexel-Fenster -->
+    <div class="window composer focused" id="composer">
+      <div class="titlebar">
+        <span class="app-ico"><svg class="i"><use href="#i-pen"/></svg></span>
+        <span class="t">Antwort: Re: Termin Serverumzug Freitag</span>
+        <span class="spacer"></span>
+        <div class="wc">
+          <button><svg class="i"><use href="#i-min"/></svg></button>
+          <button><svg class="i"><use href="#i-max"/></svg></button>
+          <button class="close" id="composer-close"><svg class="i"><use href="#i-x"/></svg></button>
+        </div>
+      </div>
+      <div class="win-body">
+        <div class="fields">
+          <div class="f"><span class="k">Von</span><span class="v"><span class="from"><span class="acct-dot acct-work"></span>ich@firma.example <svg class="i xs"><use href="#i-down"/></svg></span></span></div>
+          <div class="f"><span class="k">An</span><span class="v">
+            <span class="rcpt"><span class="av xs c2">TK</span>Tobias Klein<svg class="i xs"><use href="#i-x"/></svg></span>
+            <span class="rcpt"><span class="av xs c5">SB</span>Sarah Becker<svg class="i xs"><use href="#i-x"/></svg></span>
+          </span><span class="r"><span>Cc</span><span>Bcc</span></span></div>
+          <div class="f"><span class="k">Betreff</span><span class="v">Re: Termin Serverumzug Freitag</span></div>
+        </div>
+        <div class="fmt">
+          <button class="btn icon g">B</button>
+          <button class="btn icon" style="font-style:italic;font-family:Georgia,serif">I</button>
+          <button class="btn icon" style="text-decoration:underline">U</button>
+          <span class="sep-v"></span>
+          <button class="btn icon"><svg class="i sm"><use href="#i-list"/></svg></button>
+          <button class="btn icon"><svg class="i sm"><use href="#i-link"/></svg></button>
+          <button class="btn icon"><svg class="i sm"><use href="#i-image"/></svg></button>
+          <div class="seg2"><span>Nur Text</span><span class="on">Formatiert</span></div>
+        </div>
+        <div class="ed scroll">
+          <p>Super, dann so. Ich stelle um 13:45 die Wartungsseite ein und gebe Bescheid, sobald alles gestoppt ist.<span class="caret"></span></p>
+          <p class="sig">-- <br />Viele Grüße<br />IT · Firma</p>
+        </div>
+        <div class="foot">
+          <button class="btn icon" title="Anhang"><svg class="i"><use href="#i-clip"/></svg></button>
+          <button class="btn icon" title="Signieren/Verschlüsseln"><svg class="i"><use href="#i-lock"/></svg></button>
+          <span class="saved">Entwurf auf Server gespeichert · 09:58</span>
+          <div class="right">
+            <button class="btn"><svg class="i sm"><use href="#i-trash"/></svg>Verwerfen</button>
+            <span class="split-btn">
+              <button class="btn primary"><svg class="i sm"><use href="#i-send"/></svg>Senden <span class="kbd">Strg ↵</span></button>
+              <button class="btn primary" title="Später senden"><svg class="i xs"><use href="#i-down"/></svg></button>
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  </div>
+
+  <!-- Taskleiste nur als Kontext -->
+  <footer class="taskbar">
+    <span class="start"><svg class="i" style="width:20px;height:20px"><use href="#i-grid"/></svg></span>
+    <span class="task on"><svg class="i sm"><use href="#i-mail"/></svg>Mail<span class="badge">14</span></span>
+    <span class="task"><svg class="i sm"><use href="#i-folder"/></svg>Files</span>
+    <span class="task">&gt;_ Terminal</span>
+    <div class="tray">
+      <span class="sync"><span class="led"></span></span>
+      <div class="clock">10:02<small>Fr 18.12.</small></div>
+    </div>
+  </footer>
+</main>
+
+<script>
+  const notes = {
+    a: "<b>A · Drei Spalten.</b> Klassisch wie Thunderbird/Outlook: Konten-Baum links, Liste nach Tagen gruppiert, Lesebereich rechts. Am wenigsten Umgewöhnung, gut ab 1440 px Breite. Vereinter Posteingang über alle Konten, Kontofarbe als Punkt.",
+    b: "<b>B · Konversationen.</b> Schmale Icon-Leiste statt Ordnerbaum, Threads als Karten, Verlauf zum Aufklappen, Schnellantwort direkt unter dem Verlauf. Ruhiger und luftiger, gut für viel Hin und Her; Ordner sind eine Ebene tiefer.",
+    c: "<b>C · Kompakt &amp; Tastatur.</b> Dichte Tabelle mit Spalten (sortierbar), Vorschau unten, Suchleiste mit Filter-Token (in:, is:, from:, has:), Statusleiste mit Sync und Tastenkürzeln (j/k, e, #). Composer als eigenes vexel-Fenster (×: schließen, Strg ↵: senden)."
+  };
+
+  function press(group, attr, value) {
+    document.querySelectorAll(`#${group} button`).forEach(b =>
+      b.setAttribute("aria-pressed", String(b.dataset[attr] === value)));
+  }
+
+  function setVariant(v) {
+    document.body.dataset.variant = v;
+    press("seg-variant", "setVariant", v);
+    document.getElementById("note").innerHTML = notes[v];
+  }
+  function setTheme(t) {
+    document.documentElement.dataset.theme = t;
+    press("seg-theme", "setTheme", t);
+  }
+  function setScale(s) {
+    document.documentElement.style.setProperty("--scale", s);
+    press("seg-scale", "setScale", s);
+  }
+
+  document.addEventListener("click", e => {
+    const b = e.target.closest("button[data-set-variant],button[data-set-theme],button[data-set-scale]");
+    if (b) {
+      if (b.dataset.setVariant) setVariant(b.dataset.setVariant);
+      if (b.dataset.setTheme) setTheme(b.dataset.setTheme);
+      if (b.dataset.setScale) setScale(b.dataset.setScale);
+      return;
+    }
+    // Auswahl in Listen (nur Optik)
+    const row = e.target.closest(".msg, .thread, .tbl tbody tr");
+    if (row) {
+      row.parentElement.querySelectorAll(".sel, .cur").forEach(r => r.classList.remove("sel", "cur"));
+      row.classList.add(row.matches("tr") ? "cur" : "sel");
+      row.classList.remove("unread");
+    }
+    if (e.target.closest("#composer-close")) {
+      document.getElementById("composer").style.display = "none";
+      document.querySelector(".vc .window.main").classList.add("focused");
+    }
+    const nav = e.target.closest(".nav");
+    if (nav) {
+      nav.closest("aside").querySelectorAll(".nav.on").forEach(n => n.classList.remove("on"));
+      nav.classList.add("on");
+    }
+  });
+
+  // Tasten: 1/2/3 Variante, t Theme durchschalten, c Composer zeigen
+  document.addEventListener("keydown", e => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (["1", "2", "3"].includes(e.key)) setVariant({1: "a", 2: "b", 3: "c"}[e.key]);
+    if (e.key === "t") {
+      const order = ["mocha", "macchiato", "frappe", "latte"];
+      setTheme(order[(order.indexOf(document.documentElement.dataset.theme) + 1) % order.length]);
+    }
+    if (e.key === "c" && document.body.dataset.variant === "c") {
+      document.getElementById("composer").style.display = "";
+      document.querySelector(".vc .window.main").classList.remove("focused");
+    }
+  });
+
+  const params = new URLSearchParams(location.search);
+  setVariant(params.get("v") || "a");
+  setTheme(params.get("theme") || "mocha");
+</script>
+</body>
+</html>
