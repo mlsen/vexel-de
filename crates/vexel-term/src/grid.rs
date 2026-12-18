@@ -823,6 +823,13 @@ impl Perform for TerminalGrid {
             return;
         }
 
+        // Any other intermediate makes it a different command: fish sends `CSI > 4;1 m`
+        // (modifyOtherKeys) before every prompt, kitty-keyboard apps `CSI > 1 u` / `CSI < u`.
+        // Read as plain SGR / restore-cursor they underline the prompt or jump the cursor.
+        if !intermediates.is_empty() && !(action == 'q' && intermediates == b" ") {
+            return;
+        }
+
         match action {
             'A' => {
                 self.wrap_pending = false;
@@ -1096,6 +1103,15 @@ mod tests {
         assert_eq!(grid.cells[0][0].fg, TermColor::Rgb(76, 139, 245));
         assert_eq!(grid.cells[0][6].ch, 'W');
         assert!(!grid.cells[0][6].flags.bold);
+    }
+
+    #[test]
+    fn ignores_csi_with_unknown_intermediates() {
+        let mut grid = TerminalGrid::new(20, 4);
+        feed(&mut grid, b"ab\x1b[s\x1b[>4;1m\x1b[>1u\x1b[<u\x1b[=1;1uX");
+        assert_eq!(grid.cells[0][2].ch, 'X');
+        assert!(!grid.cells[0][2].flags.underline);
+        assert!(!grid.cells[0][2].flags.bold);
     }
 
     #[test]
