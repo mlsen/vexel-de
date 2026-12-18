@@ -4,6 +4,8 @@ use vexel_protocol::sys::tools::{
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::design_b::{ActionBtnStyle, DropdownId, DropdownItem};
+use crate::disks::FsKind;
+use crate::pages_disks::{actions_allowed, part_formattable, DiskDialog, DiskForm, Pal};
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
 
 #[derive(Debug, Clone, Default)]
@@ -16,6 +18,9 @@ pub struct ToolsPageState {
     pub printers_loaded_once: bool,
     pub disks: DisksSnapshot,
     pub disks_loading: bool,
+    pub disk_dlg: DiskDialog,
+    /// `CanFormat` per file system: `Some(tool)` when UDisks lacks that mkfs program.
+    pub fs_support: Vec<(FsKind, Option<String>)>,
 }
 
 impl SettingsRenderer {
@@ -784,10 +789,25 @@ impl SettingsRenderer {
         c_muted: Color,
         c_ok: Color,
         c_warn: Color,
+        c_err: Color,
     ) {
         let ui_font = Some(st.theme.typography.ui_font.as_str());
         let mono_font = Some(st.theme.typography.mono_font.as_str());
         let snap = &st.tools.disks;
+        let dlg = &st.tools.disk_dlg;
+        let pal = Pal {
+            bg: c_bg,
+            surface: c_surface,
+            border: c_border,
+            accent: c_accent,
+            accent_txt: c_accent_txt,
+            text: c_text,
+            text_sec: c_text_sec,
+            muted: c_muted,
+            ok: c_ok,
+            err: c_err,
+        };
+        let busy = dlg.busy();
 
         text.draw_text(
             canvas,
@@ -865,31 +885,71 @@ impl SettingsRenderer {
             if !dev.transport.is_empty() {
                 hdr.push_str(&format!("  ({})", dev.transport));
             }
-            if dev.removable {
-                let ej_hit = SettingsHit::DiskEject(dev.path.clone());
-                self.draw_action_btn(
+            if dev.system {
+                hdr.push_str(&format!(
+                    "  ·  {}",
+                    vexel_i18n::t("settings.disks.system_tag")
+                ));
+            }
+            let form_here = dlg.form.disk() == Some(dev.path.as_str());
+            // While a job runs, the drive it works on offers nothing else.
+            let job_here = busy && form_here;
+            let actions = actions_allowed(dev) && !busy;
+
+            // Header buttons, right to left.
+            let bh = 24.0 * s;
+            let by = cy - 4.0 * s;
+            let mut bx = x + w;
+            let mut hdr_btn = |me: &mut Self,
+                               canvas: &mut Canvas,
+                               text: &mut TextEngine,
+                               bw: f32,
+                               label: String,
+                               style: ActionBtnStyle,
+                               hit: SettingsHit| {
+                bx -= bw;
+                me.disk_btn(
                     canvas,
                     text,
                     s,
-                    x + w - 108.0 * s,
-                    cy - 4.0 * s,
+                    st,
+                    &pal,
+                    (bx, by, bw, bh),
+                    &label,
+                    style,
+                    hit,
+                );
+                bx -= 8.0 * s;
+            };
+            if dev.removable && !job_here {
+                hdr_btn(
+                    self,
+                    canvas,
+                    text,
                     108.0 * s,
-                    24.0 * s,
-                    &vexel_i18n::t("settings.disks.eject"),
+                    vexel_i18n::t("settings.disks.eject"),
                     ActionBtnStyle::Danger,
-                    st.hovered == Some(&ej_hit),
-                    ej_hit,
-                    c_bg,
-                    c_surface,
-                    c_border,
-                    c_accent,
-                    c_accent_txt,
-                    c_text,
-                    c_text_sec,
-                    c_muted,
-                    c_ok,
-                    c_warn,
-                    ui_font,
+                    SettingsHit::DiskEject(dev.path.clone()),
+                );
+            }
+            if actions {
+                hdr_btn(
+                    self,
+                    canvas,
+                    text,
+                    118.0 * s,
+                    vexel_i18n::t("settings.disks.format"),
+                    ActionBtnStyle::Secondary,
+                    SettingsHit::DiskOpenFormat(dev.path.clone(), None),
+                );
+                hdr_btn(
+                    self,
+                    canvas,
+                    text,
+                    142.0 * s,
+                    vexel_i18n::t("settings.disks.write_image"),
+                    ActionBtnStyle::Secondary,
+                    SettingsHit::DiskOpenWrite(dev.path.clone()),
                 );
             }
             cy = self.draw_section_header(
@@ -898,12 +958,41 @@ impl SettingsRenderer {
                 s,
                 x,
                 cy,
-                if dev.removable { w - 118.0 * s } else { w },
+                (bx - x - 2.0 * s).max(120.0 * s),
                 &hdr,
                 ui_font,
                 c_accent,
                 c_border,
             );
+            if !dev.system && dev.partitions.is_empty() {
+                text.draw_text(
+                    canvas,
+                    &vexel_i18n::t("settings.disks.empty_disk"),
+                    x as i32,
+                    (cy + 6.0 * s) as i32,
+                    w as i32,
+                    (20.0 * s) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.0 * s,
+                        color: c_muted,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+                cy += 28.0 * s;
+            }
+
+            // Whole-disk form (or the running job) right under the header.
+            let disk_level = form_here
+                && (busy
+                    || matches!(
+                        dlg.form,
+                        DiskForm::Format { part: None, .. } | DiskForm::Write { .. }
+                    ));
+            if disk_level {
+                cy = self.disk_form_card(canvas, text, s, x, cy, w, st, &pal, dev);
+            }
 
             for part in &dev.partitions {
                 let rh = 54.0 * s;
@@ -935,42 +1024,55 @@ impl SettingsRenderer {
                     part.mountpoint.as_str(),
                     "/" | "/boot" | "/nix" | "/home" | "/var/log"
                 );
-                let right_reserve =
-                    if !is_sys_mount && !part.fstype.is_empty() && part.fstype != "swap" {
-                        let hit = SettingsHit::DiskToggleMount(part.path.clone(), mounted);
-                        let lbl = if mounted {
-                            vexel_i18n::t("settings.disks.unmount")
-                        } else {
-                            vexel_i18n::t("settings.disks.mount")
-                        };
-                        self.draw_action_btn(
-                            canvas,
-                            text,
-                            s,
+                let mut right_reserve = 0.0;
+                if !job_here && !is_sys_mount && !part.fstype.is_empty() && part.fstype != "swap" {
+                    let hit = SettingsHit::DiskToggleMount(part.path.clone(), mounted);
+                    let lbl = if mounted {
+                        vexel_i18n::t("settings.disks.unmount")
+                    } else {
+                        vexel_i18n::t("settings.disks.mount")
+                    };
+                    self.disk_btn(
+                        canvas,
+                        text,
+                        s,
+                        st,
+                        &pal,
+                        (
                             x + w - 102.0 * s,
                             cy + (rh - 26.0 * s) * 0.5,
                             102.0 * s,
                             26.0 * s,
-                            &lbl,
-                            ActionBtnStyle::Secondary,
-                            st.hovered == Some(&hit),
-                            hit,
-                            c_bg,
-                            c_surface,
-                            c_border,
-                            c_accent,
-                            c_accent_txt,
-                            c_text,
-                            c_text_sec,
-                            c_muted,
-                            c_ok,
-                            c_warn,
-                            ui_font,
-                        );
-                        116.0 * s
-                    } else {
-                        0.0
-                    };
+                        ),
+                        &lbl,
+                        ActionBtnStyle::Secondary,
+                        hit,
+                    );
+                    right_reserve = 112.0 * s;
+                }
+                if actions && part_formattable(dev, &part.path) {
+                    let bw = 112.0 * s;
+                    self.disk_btn(
+                        canvas,
+                        text,
+                        s,
+                        st,
+                        &pal,
+                        (
+                            x + w - right_reserve - bw,
+                            cy + (rh - 26.0 * s) * 0.5,
+                            bw,
+                            26.0 * s,
+                        ),
+                        &vexel_i18n::t("settings.disks.format"),
+                        ActionBtnStyle::Ghost,
+                        SettingsHit::DiskOpenFormat(dev.path.clone(), Some(part.path.clone())),
+                    );
+                    right_reserve += bw + 10.0 * s;
+                }
+                if right_reserve > 0.0 {
+                    right_reserve += 4.0 * s;
+                }
 
                 let text_w = (w - right_reserve).max(100.0 * s);
                 text.draw_text_ellipsized(
@@ -1029,9 +1131,19 @@ impl SettingsRenderer {
                     }
                 }
                 cy += rh;
+                if !busy
+                    && dlg.form
+                        == (DiskForm::Format {
+                            disk: dev.path.clone(),
+                            part: Some(part.path.clone()),
+                        })
+                {
+                    cy = self.disk_form_card(canvas, text, s, x, cy, w, st, &pal, dev);
+                }
                 self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
             cy += 18.0 * s;
         }
+        self.track_bottom(cy);
     }
 }

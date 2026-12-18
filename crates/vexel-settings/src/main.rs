@@ -1,8 +1,10 @@
 mod backend;
 mod design_b;
+mod disks;
 mod pages_audio;
 mod pages_bt;
 mod pages_core;
+mod pages_disks;
 mod pages_net;
 mod pages_power;
 mod pages_time;
@@ -68,6 +70,7 @@ use crate::backend::{
 use crate::design_b::DropdownId;
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
+use crate::pages_disks::{actions_allowed, DiskForm, DiskJob};
 use crate::pages_net::{NetPageState, NetTextField};
 use crate::pages_power::PowerPageState;
 use crate::pages_time::{TimePageState, TimeTextField};
@@ -163,6 +166,10 @@ struct SettingsApp {
     users_state: UsersPageState,
     /// Result of the AccountsService call running on a worker thread: status text or error.
     users_rx: Option<Receiver<Result<String, String>>>,
+    /// Progress and result of the format / image write running on a worker thread.
+    disk_job_rx: Option<Receiver<disks::DiskJobEvent>>,
+    /// The image file picker (`vexel-files --choose`): path, `None` = cancelled.
+    disk_pick_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
     managed_nix: vexel_protocol::VexelManagedConfig,
     /// State of `vexel-managed.nix` when it was last read; Apply merges only the user's
     /// changes relative to this onto the live file.
@@ -280,6 +287,45 @@ impl SettingsApp {
             .name("vexel-users-op".into())
             .spawn(move || {
                 let _ = tx.send(users::run_op(&op).map(|()| done));
+            });
+        self.mark_dirty();
+    }
+
+    /// Runs a format / image write off the UI thread; polkit may ask for a password.
+    fn start_disk_job(&mut self, op: disks::DiskOp) {
+        if self.tools_state.disk_dlg.busy() {
+            return;
+        }
+        let job = DiskJob {
+            phase: vexel_i18n::t("settings.disks.phase_start"),
+            ..Default::default()
+        };
+        let cancel = job.cancel.clone();
+        let (tx, rx) = waker::channel();
+        self.tools_state.disk_dlg.job = Some(job);
+        self.tools_state.disk_dlg.error = None;
+        self.tools_state.disk_dlg.label_focused = false;
+        self.disk_job_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("vexel-disk-job".into())
+            .spawn(move || {
+                let res = disks::run_op(&op, &tx, &cancel);
+                let _ = tx.send(disks::DiskJobEvent::Done(res));
+            });
+        self.mark_dirty();
+    }
+
+    fn start_image_pick(&mut self) {
+        if self.tools_state.disk_dlg.picking {
+            return;
+        }
+        self.tools_state.disk_dlg.picking = true;
+        let (tx, rx) = waker::channel();
+        self.disk_pick_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("vexel-disk-pick".into())
+            .spawn(move || {
+                let _ = tx.send(disks::pick_image());
             });
         self.mark_dirty();
     }
@@ -434,6 +480,7 @@ impl SettingsApp {
         self.time_state.focused_field = None;
         self.tools_state.autostart_focused = false;
         self.users_state.focused = None;
+        self.tools_state.disk_dlg.label_focused = false;
         if p == SettingsPage::Users {
             self.users_state.users = users::list_users();
         }
@@ -537,6 +584,11 @@ impl SettingsApp {
     }
 
     fn request_exit(&mut self) {
+        // Closing mid-write would leave a half-written drive behind.
+        if self.tools_state.disk_dlg.busy() {
+            self.set_status(vexel_i18n::t("settings.disks.busy_exit"));
+            return;
+        }
         self.sync_unsaved();
         if self.unsaved {
             self.confirm_discard = true;
@@ -563,6 +615,9 @@ impl SettingsApp {
         }
         if !matches!(hit, SettingsHit::UsersFocus(_)) {
             self.users_state.focused = None;
+        }
+        if !matches!(hit, SettingsHit::DiskFocusLabel) {
+            self.tools_state.disk_dlg.label_focused = false;
         }
         self.search_input.focused = false;
         if !matches!(
@@ -1415,6 +1470,111 @@ impl SettingsApp {
                 self.tools_worker.eject_disk(path);
                 self.mark_dirty();
             }
+            SettingsHit::DiskOpenFormat(disk, part) => {
+                let dlg = &mut self.tools_state.disk_dlg;
+                if !dlg.busy() {
+                    if let Some(dev) = self
+                        .tools_state
+                        .disks
+                        .devices
+                        .iter()
+                        .find(|d| d.path == disk)
+                    {
+                        if actions_allowed(dev) {
+                            dlg.open(
+                                DiskForm::Format { disk, part },
+                                dev,
+                                &self.tools_state.fs_support,
+                            );
+                        }
+                    }
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::DiskOpenWrite(disk) => {
+                let dlg = &mut self.tools_state.disk_dlg;
+                if !dlg.busy() {
+                    if let Some(dev) = self
+                        .tools_state
+                        .disks
+                        .devices
+                        .iter()
+                        .find(|d| d.path == disk)
+                    {
+                        if actions_allowed(dev) {
+                            dlg.open(DiskForm::Write { disk }, dev, &self.tools_state.fs_support);
+                            self.start_image_pick();
+                        }
+                    }
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::DiskSetFs(fs) => {
+                let dlg = &mut self.tools_state.disk_dlg;
+                let missing = self
+                    .tools_state
+                    .fs_support
+                    .iter()
+                    .any(|(f, m)| *f == fs && m.is_some());
+                if !missing && !dlg.busy() {
+                    dlg.fs = fs;
+                    dlg.error = None;
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::DiskFocusLabel => {
+                self.tools_state.disk_dlg.label_focused = true;
+                self.mark_dirty();
+            }
+            SettingsHit::DiskToggleErase => {
+                let dlg = &mut self.tools_state.disk_dlg;
+                dlg.erase = !dlg.erase;
+                self.mark_dirty();
+            }
+            SettingsHit::DiskPickImage => self.start_image_pick(),
+            SettingsHit::DiskFormCancel => {
+                if !self.tools_state.disk_dlg.busy() {
+                    self.tools_state.disk_dlg.close();
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::DiskFormNext => {
+                let dlg = &self.tools_state.disk_dlg;
+                if !dlg.busy() {
+                    match dlg.build_op(&self.tools_state.disks) {
+                        Ok(_) => {
+                            let dlg = &mut self.tools_state.disk_dlg;
+                            dlg.error = None;
+                            dlg.label_focused = false;
+                            dlg.confirm = true;
+                            dlg.confirm_on_danger = false;
+                        }
+                        Err(err) => self.tools_state.disk_dlg.error = Some(err),
+                    }
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::DiskConfirm => {
+                self.tools_state.disk_dlg.confirm = false;
+                // Built again from the current listing; it refuses system disks.
+                match self.tools_state.disk_dlg.build_op(&self.tools_state.disks) {
+                    Ok(op) => self.start_disk_job(op),
+                    Err(err) => self.tools_state.disk_dlg.error = Some(err),
+                }
+                self.mark_dirty();
+            }
+            SettingsHit::DiskConfirmCancel => {
+                self.tools_state.disk_dlg.confirm = false;
+                self.mark_dirty();
+            }
+            SettingsHit::DiskJobCancel => {
+                if let Some(job) = self.tools_state.disk_dlg.job.as_mut() {
+                    job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    job.cancelling = true;
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::DiskModalScrim => {}
             SettingsHit::RefreshAudioNet => {
                 self.sys_worker.refresh();
                 self.set_status(vexel_i18n::t("settings.status.audio_net_refreshed"));
@@ -2112,6 +2272,8 @@ fn main() {
         tools_state: ToolsPageState::default(),
         users_state: UsersPageState::default(),
         users_rx: None,
+        disk_job_rx: None,
+        disk_pick_rx: None,
         tools_worker: ToolsWorker::spawn(),
         managed_nix: managed_nix_initial.clone(),
         managed_nix_base: managed_nix_initial,
@@ -2418,10 +2580,23 @@ fn main() {
                 }
                 ToolsEvent::Disks(snap, msg) => {
                     app.tools_state.disks = snap;
+                    // The drive of the open form was unplugged: drop the form (and its
+                    // confirmation dialog) instead of leaving them invisible.
+                    let dlg = &mut app.tools_state.disk_dlg;
+                    if !dlg.busy()
+                        && dlg.form != DiskForm::None
+                        && dlg.device(&app.tools_state.disks).is_none()
+                    {
+                        dlg.close();
+                    }
                     app.tools_state.disks_loading = false;
                     if let Some(m) = msg {
                         app.set_status(m);
                     }
+                    app.mark_dirty();
+                }
+                ToolsEvent::FsSupport(list) => {
+                    app.tools_state.fs_support = list;
                     app.mark_dirty();
                 }
                 ToolsEvent::Error(err) => {
@@ -2430,6 +2605,102 @@ fn main() {
                     app.tools_state.disks_loading = false;
                     app.set_status(err);
                 }
+            }
+        }
+        if let Some(ref rx) = app.disk_pick_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    app.disk_pick_rx = None;
+                    let dlg = &mut app.tools_state.disk_dlg;
+                    dlg.picking = false;
+                    match res {
+                        Ok(Some(path)) => match std::fs::metadata(&path) {
+                            Ok(meta) if meta.is_file() => {
+                                let size = meta.len();
+                                dlg.error = dlg.device(&app.tools_state.disks).and_then(|d| {
+                                    disks::check_image_size(size, d.size_bytes).err()
+                                });
+                                dlg.image = Some((path, size));
+                            }
+                            Ok(_) => {
+                                dlg.error = Some(vexel_i18n::t("settings.disks.err_image_not_file"))
+                            }
+                            Err(e) => {
+                                dlg.error = Some(vexel_i18n::tf(
+                                    "settings.disks.err_io",
+                                    &[("detail", &e.to_string())],
+                                ))
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(err) => dlg.error = Some(err),
+                    }
+                    app.mark_dirty();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    app.disk_pick_rx = None;
+                    app.tools_state.disk_dlg.picking = false;
+                    app.mark_dirty();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if app.disk_job_rx.is_some() {
+            let mut finished: Option<Result<String, String>> = None;
+            let mut changed = false;
+            if let Some(ref rx) = app.disk_job_rx {
+                loop {
+                    let ev = rx.try_recv();
+                    changed |= ev.is_ok();
+                    match ev {
+                        Ok(disks::DiskJobEvent::Phase(phase)) => {
+                            if let Some(job) = app.tools_state.disk_dlg.job.as_mut() {
+                                job.phase = phase;
+                            }
+                        }
+                        Ok(disks::DiskJobEvent::Progress {
+                            done,
+                            total,
+                            cancellable,
+                        }) => {
+                            if let Some(job) = app.tools_state.disk_dlg.job.as_mut() {
+                                job.done = done;
+                                job.total = total;
+                                job.cancellable = cancellable;
+                            }
+                        }
+                        Ok(disks::DiskJobEvent::Done(res)) => {
+                            finished = Some(res);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            finished = Some(Err(vexel_i18n::tf(
+                                "settings.disks.err_failed",
+                                &[("detail", "worker stopped")],
+                            )));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(res) = finished {
+                app.disk_job_rx = None;
+                app.tools_state.disk_dlg.job = None;
+                match res {
+                    Ok(msg) => {
+                        app.tools_state.disk_dlg.close();
+                        app.set_status(msg);
+                    }
+                    // Keep the form so the user sees why and can retry.
+                    Err(err) => app.tools_state.disk_dlg.error = Some(err),
+                }
+                app.tools_state.disks_loading = true;
+                app.tools_worker.refresh_disks();
+                changed = true;
+            }
+            if changed {
+                app.mark_dirty();
             }
         }
         if let Some(ref rx) = app.users_rx {

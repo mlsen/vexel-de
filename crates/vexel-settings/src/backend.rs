@@ -1115,6 +1115,8 @@ pub enum ToolsEvent {
     DefaultApps(Vec<DefaultAppSlot>, Option<String>),
     Printers(PrintersSnapshot, Option<String>),
     Disks(DisksSnapshot, Option<String>),
+    /// Which file systems UDisks can create (sent once, with the first disk refresh).
+    FsSupport(Vec<(crate::disks::FsKind, Option<String>)>),
     Error(String),
 }
 
@@ -1144,6 +1146,7 @@ impl ToolsWorker {
         let _ = thread::Builder::new()
             .name("vexel-settings-tools".into())
             .spawn(move || {
+                let mut fs_support_sent = false;
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         ToolsCmd::RefreshApps => {
@@ -1218,6 +1221,11 @@ impl ToolsWorker {
                         ToolsCmd::RefreshDisks => {
                             let _ =
                                 ev_tx.send(ToolsEvent::Disks(tools::query_disks_snapshot(), None));
+                            if !fs_support_sent {
+                                fs_support_sent = true;
+                                let _ = ev_tx
+                                    .send(ToolsEvent::FsSupport(crate::disks::query_fs_support()));
+                            }
                         }
                         ToolsCmd::MountPart(p) => match tools::mount_partition(&p) {
                             Ok(m) => {

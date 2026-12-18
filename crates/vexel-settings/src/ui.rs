@@ -13,8 +13,10 @@ use vexel_ui::{
 
 use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
 use crate::design_b::{draw_sidebar_icon, DropdownId, PendingDropdown};
+use crate::disks::FsKind;
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
+use crate::pages_disks::Pal as DiskPal;
 use crate::pages_net::{NetPageState, NetTextField};
 use crate::pages_power::PowerPageState;
 use crate::pages_time::{TimePageState, TimeTextField};
@@ -244,6 +246,20 @@ pub enum SettingsHit {
     DisksRefresh,
     DiskToggleMount(String, bool),
     DiskEject(String),
+    /// Disk path, partition path (`None` = whole disk).
+    DiskOpenFormat(String, Option<String>),
+    DiskOpenWrite(String),
+    DiskSetFs(FsKind),
+    DiskFocusLabel,
+    DiskToggleErase,
+    DiskPickImage,
+    DiskFormNext,
+    DiskFormCancel,
+    DiskConfirm,
+    DiskConfirmCancel,
+    DiskJobCancel,
+    /// Scrim behind the confirmation dialog: swallows clicks.
+    DiskModalScrim,
     // Users
     UsersOpen(UserForm),
     UsersFocus(UserField),
@@ -889,6 +905,7 @@ impl SettingsRenderer {
                 c_muted,
                 c_ok,
                 c_warn,
+                c_err,
             ),
             SettingsPage::Users => self.render_users(
                 canvas,
@@ -1363,6 +1380,23 @@ impl SettingsRenderer {
             );
         }
 
+        // 3c. Disks: "all data will be lost" dialog
+        if st.page == SettingsPage::Disks && st.tools.disk_dlg.confirm {
+            let pal = DiskPal {
+                bg: c_bg,
+                surface: c_surface,
+                border: c_border,
+                accent: c_accent,
+                accent_txt: c_accent_txt,
+                text: c_text,
+                text_sec: c_text_sec,
+                muted: c_muted,
+                ok: c_ok,
+                err: c_err,
+            };
+            self.render_disk_confirm(canvas, text, w, h, s, st, &pal);
+        }
+
         // 4. Unsaved Changes Confirmation Modal
         if st.confirm_discard {
             let title = vexel_i18n::t("ux.confirm_unsaved_title");
@@ -1723,6 +1757,231 @@ mod tests {
             if page == SettingsPage::Appearance {
                 assert!(renderer.scale_slider_rect.is_some());
                 assert!(renderer.pending_dropdown.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn disks_page_offers_format_and_write_only_for_non_system_disks() {
+        use crate::pages_disks::{DiskForm, DiskJob};
+        use vexel_protocol::sys::tools::{DiskDevice, DiskPartition, DisksSnapshot};
+
+        let themes = bundled_theme_choices();
+        let theme = &themes[0].theme;
+        let config = VexelConfig::default();
+        let host = read_host_info();
+        let audio_net = AudioNetStatus::default();
+        let (net, bt, audio) = (
+            NetPageState::default(),
+            BtPageState::default(),
+            AudioPageState::default(),
+        );
+        let (power, time) = (PowerPageState::default(), TimePageState::default());
+        let users = UsersPageState::default();
+        let managed_nix = vexel_protocol::VexelManagedConfig::default();
+
+        let part = |path: &str, label: &str, fstype: &str, mp: &str| DiskPartition {
+            name: path.trim_start_matches("/dev/").into(),
+            path: path.into(),
+            label: label.into(),
+            fstype: fstype.into(),
+            size_bytes: 16 << 30,
+            fsused_bytes: None,
+            fssize_bytes: None,
+            mountpoint: mp.into(),
+            removable: false,
+        };
+        let mut tools = ToolsPageState {
+            disks: DisksSnapshot {
+                devices: vec![
+                    DiskDevice {
+                        name: "nvme0n1".into(),
+                        path: "/dev/nvme0n1".into(),
+                        model: "Samsung SSD 980".into(),
+                        size_bytes: 1 << 40,
+                        removable: false,
+                        transport: "NVME".into(),
+                        partitions: vec![
+                            part("/dev/nvme0n1p1", "", "vfat", "/boot"),
+                            part("/dev/nvme0n1p2", "", "ext4", "/"),
+                        ],
+                        system: true,
+                        read_only: false,
+                    },
+                    DiskDevice {
+                        name: "sdb".into(),
+                        path: "/dev/sdb".into(),
+                        model: "SanDisk Ultra".into(),
+                        size_bytes: 32 << 30,
+                        removable: true,
+                        transport: "USB".into(),
+                        partitions: vec![part("/dev/sdb1", "STICK", "vfat", "/run/media/ml/STICK")],
+                        system: false,
+                        read_only: false,
+                    },
+                ],
+            },
+            fs_support: FsKind::ALL
+                .iter()
+                .map(|&f| (f, (f == FsKind::Ntfs).then(|| "mkfs.ntfs".to_string())))
+                .collect(),
+            ..Default::default()
+        };
+        let stick = tools.disks.devices[1].clone();
+        tools.disk_dlg.open(
+            DiskForm::Format {
+                disk: "/dev/sdb".into(),
+                part: None,
+            },
+            &stick,
+            &tools.fs_support.clone(),
+        );
+
+        let mut canvas = Canvas::new(1040, 900).expect("canvas");
+        let mut text = TextEngine::new();
+        let mut renderer = SettingsRenderer::new();
+        let (mut search_in, mut cmd_in, mut dd_filter) =
+            (TextInput::new(), TextInput::new(), TextInput::new());
+        let is_system_action = |h: &SettingsHit| matches!(h, SettingsHit::DiskOpenFormat(d, _) | SettingsHit::DiskOpenWrite(d) if d == "/dev/nvme0n1");
+
+        for stage in ["form", "write", "confirm", "job"] {
+            match stage {
+                "write" => {
+                    tools.disk_dlg.open(
+                        DiskForm::Write {
+                            disk: "/dev/sdb".into(),
+                        },
+                        &stick,
+                        &[],
+                    );
+                    tools.disk_dlg.image =
+                        Some(("/home/ml/Downloads/vexel-live.iso".into(), 3 << 30));
+                }
+                "confirm" => tools.disk_dlg.confirm = true,
+                "job" => {
+                    tools.disk_dlg.confirm = false;
+                    tools.disk_dlg.job = Some(DiskJob {
+                        phase: "Wird überschrieben und formatiert…".into(),
+                        done: 12 << 30,
+                        total: 32 << 30,
+                        cancellable: true,
+                        ..Default::default()
+                    });
+                }
+                _ => {}
+            }
+            let st = UiState {
+                theme,
+                themes: &themes,
+                config: &config,
+                config_path: Path::new("/tmp/vexel.kdl"),
+                unsaved: false,
+                page: SettingsPage::Disks,
+                outputs: &[],
+                selected_output: 0,
+                night_light_method: None,
+                stats: None,
+                host: &host,
+                audio_net: &audio_net,
+                net: &net,
+                bt: &bt,
+                audio: &audio,
+                power: &power,
+                time: &time,
+                tools: &tools,
+                users: &users,
+                managed_nix: &managed_nix,
+                managed_nix_available: true,
+                managed_nix_dirty: false,
+                managed_nix_busy: false,
+                ui_fonts: &[],
+                mono_fonts: &[],
+                ui_font_page: 0,
+                mono_font_page: 0,
+                kb_scroll: 0,
+                capturing_row: None,
+                new_combo_label: "",
+                new_action_kind: NewActionKind::Spawn,
+                new_cmd_focused: false,
+                page_scroll: 0.0,
+                sidebar_scroll: 0.0,
+                open_dropdown: None,
+                dropdown_scroll: 0.0,
+                confirm_discard: false,
+                dragging_scrollbar: false,
+                search_query: "",
+                hovered: None,
+                status_msg: "",
+            };
+            renderer.render(
+                &mut canvas,
+                &mut text,
+                1.0,
+                &st,
+                &mut search_in,
+                &mut cmd_in,
+                &mut dd_filter,
+            );
+            if let Some(dir) = std::env::var_os("VEXEL_DUMP_DISKS") {
+                let mut ppm =
+                    format!("P6 {} {} 255\n", canvas.width(), canvas.height()).into_bytes();
+                for px in canvas.as_rgba_bytes().chunks(4) {
+                    ppm.extend_from_slice(&px[..3]);
+                }
+                std::fs::write(Path::new(&dir).join(format!("disks-{stage}.ppm")), ppm).unwrap();
+            }
+            let hits: Vec<&SettingsHit> = renderer.hits.iter().map(|h| &h.hit).collect();
+            assert!(
+                !hits.iter().any(|h| is_system_action(h)),
+                "{stage}: {hits:?}"
+            );
+            let has = |want: &SettingsHit| hits.contains(&want);
+            match stage {
+                "form" => {
+                    assert!(has(&SettingsHit::DiskOpenFormat("/dev/sdb".into(), None)));
+                    assert!(has(&SettingsHit::DiskOpenWrite("/dev/sdb".into())));
+                    assert!(has(&SettingsHit::DiskOpenFormat(
+                        "/dev/sdb".into(),
+                        Some("/dev/sdb1".into())
+                    )));
+                    assert!(has(&SettingsHit::DiskFormNext));
+                    assert!(has(&SettingsHit::DiskSetFs(FsKind::Exfat)));
+                    assert!(
+                        !has(&SettingsHit::DiskSetFs(FsKind::Ntfs)),
+                        "mkfs.ntfs missing"
+                    );
+                }
+                "write" => {
+                    assert!(has(&SettingsHit::DiskPickImage));
+                    assert!(has(&SettingsHit::DiskFormNext));
+                }
+                "confirm" => {
+                    // The scrim covers everything; only the two dialog buttons sit above it.
+                    let r = renderer
+                        .hits
+                        .iter()
+                        .find(|h| h.hit == SettingsHit::DiskConfirm)
+                        .expect("confirm button");
+                    assert_eq!(
+                        renderer.hit_test(r.x + 2.0, r.y + 2.0),
+                        Some(SettingsHit::DiskConfirm)
+                    );
+                    assert_eq!(
+                        renderer.hit_test(5.0, 5.0),
+                        Some(SettingsHit::DiskModalScrim)
+                    );
+                    assert!(tools.disk_dlg.confirm && !tools.disk_dlg.confirm_on_danger);
+                }
+                _ => {
+                    assert!(has(&SettingsHit::DiskJobCancel));
+                    assert!(
+                        !hits.iter().any(|h| matches!(
+                            h,
+                            SettingsHit::DiskOpenFormat(..) | SettingsHit::DiskOpenWrite(_)
+                        )),
+                        "no new jobs while one runs"
+                    );
+                }
             }
         }
     }

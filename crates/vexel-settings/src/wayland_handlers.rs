@@ -234,6 +234,29 @@ impl KeyboardHandler for SettingsApp {
             return;
         }
 
+        // 0a. Disks: "all data will be lost" dialog. Cancel has the focus first and Enter
+        // activates the focused button, so Enter alone never confirms.
+        if self.tools_state.disk_dlg.confirm {
+            match sym {
+                Keysym::Escape => self.handle_click(SettingsHit::DiskConfirmCancel, 0.0),
+                Keysym::Tab | Keysym::ISO_Left_Tab | Keysym::Left | Keysym::Right => {
+                    let dlg = &mut self.tools_state.disk_dlg;
+                    dlg.confirm_on_danger = !dlg.confirm_on_danger;
+                    self.mark_dirty();
+                }
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                    let hit = if self.tools_state.disk_dlg.confirm_on_danger {
+                        SettingsHit::DiskConfirm
+                    } else {
+                        SettingsHit::DiskConfirmCancel
+                    };
+                    self.handle_click(hit, 0.0);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // 0b. Open Dropdown Filter / Escape dismissal
         if self.open_dropdown.is_some() {
             if sym == Keysym::Escape {
@@ -451,6 +474,41 @@ impl KeyboardHandler for SettingsApp {
                         }
                         if changed {
                             self.users_state.after_edit(field);
+                            self.mark_dirty();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2b''. Disks page: file system label
+        if self.tools_state.disk_dlg.label_focused {
+            match sym {
+                Keysym::Escape | Keysym::Tab | Keysym::ISO_Left_Tab => {
+                    self.tools_state.disk_dlg.label_focused = false;
+                    self.mark_dirty();
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.handle_click(SettingsHit::DiskFormNext, 0.0);
+                }
+                Keysym::BackSpace => {
+                    self.tools_state.disk_dlg.label.pop();
+                    self.tools_state.disk_dlg.error = None;
+                    self.mark_dirty();
+                }
+                _ => {
+                    if let Some(ref utf8) = event.utf8 {
+                        let dlg = &mut self.tools_state.disk_dlg;
+                        let mut changed = false;
+                        for ch in utf8.chars() {
+                            if !ch.is_control() && dlg.label.chars().count() < 64 {
+                                dlg.label.push(ch);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            dlg.error = None;
                             self.mark_dirty();
                         }
                     }
@@ -966,7 +1024,7 @@ impl PointerHandler for SettingsApp {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
-                    if self.confirm_discard {
+                    if self.confirm_discard || self.tools_state.disk_dlg.confirm {
                         continue;
                     }
                     let step = if vertical.discrete != 0 {
