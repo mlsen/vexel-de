@@ -870,13 +870,16 @@ pub fn is_archive_path(path: &Path) -> bool {
         || lower.ends_with(".iso")
         || lower.ends_with(".cab")
         || lower.ends_with(".cpio")
+        || crate::unpack::is_volume_path(path)
 }
 
 fn archive_folder_stem(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("extracted");
+    let name = crate::unpack::strip_volume(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("extracted"),
+    );
+    let name = name.as_str();
     let lower = name.to_ascii_lowercase();
     for suffix in [
         ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4", ".tgz", ".txz", ".tbz2", ".tzst",
@@ -922,33 +925,61 @@ enum ToolAttempt {
     Ok,
     NotFound,
     Failed(String),
+    Cancelled,
 }
 
-fn run_extract_cmd(mut cmd: Command) -> ToolAttempt {
+/// Runs one extractor; kills it when `cancel` turns true.
+fn run_extract_cmd(mut cmd: Command, cancel: &dyn Fn() -> bool) -> ToolAttempt {
+    use std::io::Read;
     use std::process::Stdio;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    match cmd.output() {
-        Ok(out) if out.status.success() => ToolAttempt::Ok,
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ToolAttempt::NotFound,
+        Err(e) => return ToolAttempt::Failed(format!("Archiv-Tool Fehler: {e}")),
+    };
+    // Read stderr on the side: a chatty tool must not block on a full pipe.
+    let mut pipe = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {}
+            Err(e) => break Err(e),
+        }
+        if cancel() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return ToolAttempt::Cancelled;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    };
+    let stderr_bytes = reader.join().unwrap_or_default();
+    match status {
+        Ok(st) if st.success() => ToolAttempt::Ok,
+        Ok(st) => {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             let detail = stderr
                 .lines()
                 .map(str::trim)
                 .find(|l| !l.is_empty())
                 .unwrap_or("");
             if detail.is_empty() {
-                ToolAttempt::Failed(format!(
-                    "Entpacken fehlgeschlagen (Exit {:?})",
-                    out.status.code()
-                ))
+                ToolAttempt::Failed(format!("Entpacken fehlgeschlagen (Exit {:?})", st.code()))
             } else {
                 let short: String = detail.chars().take(90).collect();
                 ToolAttempt::Failed(format!("Entpacken fehlgeschlagen: {short}"))
             }
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => ToolAttempt::NotFound,
         Err(e) => ToolAttempt::Failed(format!("Archiv-Tool Fehler: {e}")),
     }
 }
@@ -1036,20 +1067,44 @@ fn build_extract_commands(archive: &Path, staging_dir: &Path) -> Vec<Command> {
 ///   moves that directory directly into `dest_dir` (no `foo/foo/` double-nesting).
 /// - Otherwise renames the staging directory to `<archive_stem>` (no tarbomb clutter).
 /// - Existing folders are never overwritten (`unique_dir_path`).
+/// - A later volume of a multi-volume set (`x.part2.rar`) extracts through the first.
 pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    extract_archive_with(archive, dest_dir, &|| false)
+}
+
+/// [`extract_archive`] that stops (and cleans up) once `cancel` returns true.
+pub fn extract_archive_with(
+    archive: &Path,
+    dest_dir: &Path,
+    cancel: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
     if !archive.is_file() {
         return Err("Archivdatei existiert nicht".into());
     }
+    let head = crate::unpack::volume_head(archive).ok_or_else(|| {
+        vexel_i18n::tf(
+            "files.unpack.first_volume_missing",
+            &[(
+                "name",
+                &archive.file_name().unwrap_or_default().to_string_lossy(),
+            )],
+        )
+    })?;
+    let archive = head.as_path();
     let staging_dir = create_extract_staging_dir(dest_dir)?;
 
     let mut succeeded = false;
     let mut first_failure: Option<String> = None;
 
     for cmd in build_extract_commands(archive, &staging_dir) {
-        match run_extract_cmd(cmd) {
+        match run_extract_cmd(cmd, cancel) {
             ToolAttempt::Ok => {
                 succeeded = true;
                 break;
+            }
+            ToolAttempt::Cancelled => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(vexel_i18n::t("files.compress.cancelled"));
             }
             ToolAttempt::NotFound => {}
             ToolAttempt::Failed(msg) => {

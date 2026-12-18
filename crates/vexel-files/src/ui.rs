@@ -50,6 +50,7 @@ pub enum ContextAction {
     Rename,
     CopyPath,
     ExtractArchive,
+    ExtractRecursive,
     CompressTarGz,
     RecursiveSearch,
     Trash,

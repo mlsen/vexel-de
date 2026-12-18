@@ -41,9 +41,14 @@ pub const BTN_VERSIONS: u32 = 16;
 
 pub const LIST_MAIN: u32 = 1;
 pub const TOGGLE_MATCH_CASE: u32 = 5;
+pub const TOGGLE_DELETE_ARCHIVES: u32 = 6;
 pub const CHIPS_MODE: u32 = 20;
 pub const CHIPS_CASE: u32 = 21;
 pub const CHIPS_FORMAT: u32 = 22;
+
+/// "Delete archives afterwards" as left last time in the recursive-extract dialog.
+static LAST_UNPACK_DELETE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Format picked last time in the compress dialog (index into `Format::ALL`).
 static LAST_FORMAT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -768,8 +773,58 @@ fn compress_view(d: &CompressDlg) -> DialogView<'static> {
     }
 }
 
+pub struct UnpackDlg {
+    pub sources: Vec<PathBuf>,
+    pub delete: bool,
+}
+
+fn unpack_view(d: &UnpackDlg) -> DialogView<'static> {
+    let what = if d.sources.len() == 1 {
+        file_name(&d.sources[0])
+    } else {
+        vexel_i18n::tf(
+            "files.open_with.n_files",
+            &[("count", &d.sources.len().to_string())],
+        )
+    };
+    let mut rows = vec![
+        DlgRow::Text(what, Tone::Normal),
+        DlgRow::Text(vexel_i18n::t("files.unpack.hint"), Tone::Muted),
+        DlgRow::Separator,
+        DlgRow::Toggle {
+            id: TOGGLE_DELETE_ARCHIVES,
+            label: vexel_i18n::t("files.unpack.delete"),
+            value: d.delete,
+        },
+    ];
+    if d.delete {
+        rows.push(DlgRow::Text(
+            vexel_i18n::t("files.unpack.delete_hint"),
+            Tone::Muted,
+        ));
+    }
+    DialogView {
+        title: vexel_i18n::t("files.unpack.title"),
+        rows,
+        buttons: vec![
+            DlgButton::new(BTN_CANCEL, vexel_i18n::t("common.cancel"), BtnKind::Normal),
+            DlgButton::new(
+                BTN_OK,
+                vexel_i18n::t("files.unpack.ok"),
+                if d.delete {
+                    BtnKind::Danger
+                } else {
+                    BtnKind::Primary
+                },
+            ),
+        ],
+        width: 520.0,
+    }
+}
+
 pub enum DialogKind {
     Compress(Box<CompressDlg>),
+    Unpack(Box<UnpackDlg>),
     BatchRename(Box<BatchRenameDlg>),
     Preview(Box<PreviewDlg>),
     Props(Box<PropsDlg>),
@@ -876,6 +931,7 @@ impl DialogKind {
     pub fn view(&self) -> DialogView<'_> {
         match self {
             DialogKind::Compress(d) => compress_view(d),
+            DialogKind::Unpack(d) => unpack_view(d),
             DialogKind::BatchRename(d) => batch_rename_view(d),
             DialogKind::Preview(d) => preview_view(d),
             DialogKind::Props(d) => props_view(d),
@@ -1116,6 +1172,7 @@ impl FilesApp {
         self.dirty = true;
         let next = match &state.kind {
             DialogKind::Compress(_) => self.compress_event(state, ev),
+            DialogKind::Unpack(_) => self.unpack_event(state, ev),
             DialogKind::BatchRename(_) => self.batch_rename_event(state, ev),
             DialogKind::Preview(_) => self.preview_event(state, ev),
             DialogKind::Props(_) => self.props_event(state, ev),
@@ -1373,6 +1430,34 @@ impl FilesApp {
             }
             _ => Some(state),
         }
+    }
+
+    fn unpack_event(&mut self, mut state: DialogState, ev: DlgEvent) -> Option<DialogState> {
+        let DialogKind::Unpack(d) = &mut state.kind else {
+            return Some(state);
+        };
+        match ev {
+            DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => None,
+            DlgEvent::Toggle(TOGGLE_DELETE_ARCHIVES) => {
+                d.delete = !d.delete;
+                Some(state)
+            }
+            DlgEvent::Submit | DlgEvent::Button(BTN_OK) => {
+                LAST_UNPACK_DELETE.store(d.delete, std::sync::atomic::Ordering::Relaxed);
+                let (sources, delete) = (std::mem::take(&mut d.sources), d.delete);
+                self.start_unpack(sources, delete);
+                None
+            }
+            _ => Some(state),
+        }
+    }
+
+    pub(crate) fn unpack_dialog(&mut self, sources: Vec<PathBuf>) {
+        let delete = LAST_UNPACK_DELETE.load(std::sync::atomic::Ordering::Relaxed);
+        self.open_dialog(DialogState::new(DialogKind::Unpack(Box::new(UnpackDlg {
+            sources,
+            delete,
+        }))));
     }
 
     pub(crate) fn compress_dialog(&mut self, sources: Vec<PathBuf>) {

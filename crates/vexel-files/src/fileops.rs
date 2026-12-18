@@ -103,6 +103,8 @@ pub struct JobResult {
     pub moved: Vec<(PathBuf, PathBuf)>,
     pub errors: Vec<String>,
     pub cancelled: bool,
+    /// Status line for the end of the job, instead of the generic one.
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +209,11 @@ pub struct TaskCtx {
 impl TaskCtx {
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// The flag behind [`Self::cancelled`], for code that cannot borrow the context.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
     }
 
     /// Sends the progress at most every [`PROGRESS_EVERY`] (always when `force`).

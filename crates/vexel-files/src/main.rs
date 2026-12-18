@@ -25,6 +25,7 @@ mod snapshots;
 mod thumbs;
 mod trash;
 mod ui;
+mod unpack;
 mod waker;
 mod xdg_thumbs;
 
@@ -1521,6 +1522,13 @@ impl FilesApp {
                             "files.ops.cancelled",
                             &[("count", &res.count.to_string())],
                         ));
+                    } else if let Some(line) = res.summary {
+                        if res.count == 1 {
+                            if let Some(name) = &res.first_name {
+                                self.select_entry_by_name(name);
+                            }
+                        }
+                        self.set_status(line);
                     } else if let Some(err) = res.errors.first() {
                         self.set_status(vexel_i18n::tf("files.status.error", &[("error", err)]));
                     } else if res.count == 1 {
@@ -2489,6 +2497,13 @@ impl FilesApp {
                     true,
                     false,
                 ));
+                v.push(item(
+                    ContextAction::ExtractRecursive,
+                    &vexel_i18n::t("files.ctx.extract_in_folder"),
+                    "Ctrl+Shift+E",
+                    true,
+                    false,
+                ));
             } else {
                 v.push(item(
                     ContextAction::OpenWith,
@@ -2502,6 +2517,13 @@ impl FilesApp {
                         ContextAction::ExtractArchive,
                         &vexel_i18n::t("files.ctx.extract_here"),
                         "Ctrl+E",
+                        true,
+                        false,
+                    ));
+                    v.push(item(
+                        ContextAction::ExtractRecursive,
+                        &vexel_i18n::t("files.ctx.extract_recursive"),
+                        "Ctrl+Shift+E",
                         true,
                         false,
                     ));
@@ -3234,6 +3256,7 @@ impl FilesApp {
                 }
             }
             ContextAction::ExtractArchive => self.extract_selected_archive(),
+            ContextAction::ExtractRecursive => self.extract_recursive_selected(),
             ContextAction::CompressTarGz => self.compress_selected(),
             ContextAction::RecursiveSearch => {
                 self.search_content = false;
@@ -3812,6 +3835,76 @@ impl FilesApp {
                 let _ = tx.send(ArchiveEvent::Extracted { dest_dir, result });
                 crate::waker::wake();
             });
+    }
+
+    /// Opens the recursive-extract dialog for the selected archives and folders.
+    fn extract_recursive_selected(&mut self) {
+        let sources: Vec<PathBuf> = self
+            .tab()
+            .active()
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.path)
+            .filter(|p| unpack::can_start(p))
+            .collect();
+        if sources.is_empty() {
+            self.set_status(vexel_i18n::t("files.status.no_archive_selected"));
+            return;
+        }
+        self.unpack_dialog(sources);
+    }
+
+    pub(crate) fn start_unpack(&mut self, sources: Vec<PathBuf>, delete: bool) {
+        let dirs: Vec<PathBuf> = sources
+            .iter()
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+        self.next_job_id += 1;
+        if self.jobs.is_empty() {
+            self.busy_since = Instant::now();
+        }
+        let job = fileops::spawn_task(
+            self.next_job_id,
+            vexel_i18n::t("files.unpack.verb"),
+            self.job_tx.clone(),
+            move |ctx| {
+                let (mut res, sum) = unpack::run(&sources, delete, ctx);
+                // The chosen archives' folders change too (deleted archives).
+                for d in dirs {
+                    if !res.dirs.contains(&d) {
+                        res.dirs.push(d);
+                    }
+                }
+                if !res.cancelled {
+                    let mut line = if delete {
+                        vexel_i18n::tf(
+                            "files.unpack.done_deleted",
+                            &[
+                                ("count", &sum.extracted.to_string()),
+                                ("deleted", &sum.deleted.to_string()),
+                            ],
+                        )
+                    } else {
+                        vexel_i18n::tf(
+                            "files.unpack.done",
+                            &[("count", &sum.extracted.to_string())],
+                        )
+                    };
+                    if let Some(err) = res.errors.first() {
+                        line.push_str(" · ");
+                        line.push_str(&vexel_i18n::tf(
+                            "files.unpack.failed",
+                            &[("count", &res.errors.len().to_string()), ("error", err)],
+                        ));
+                    }
+                    res.summary = Some(line);
+                }
+                res
+            },
+        );
+        self.jobs.push(job);
+        self.status_msg.clear();
+        self.dirty = true;
     }
 
     fn compress_selected(&mut self) {
@@ -4925,7 +5018,11 @@ impl KeyboardHandler for FilesApp {
                     }
                 }
                 Keysym::e | Keysym::E => {
-                    self.extract_selected_archive();
+                    if shift {
+                        self.extract_recursive_selected();
+                    } else {
+                        self.extract_selected_archive();
+                    }
                 }
                 Keysym::c | Keysym::C => self.copy_selected_to_clipboard(false),
                 Keysym::x | Keysym::X => self.copy_selected_to_clipboard(true),
