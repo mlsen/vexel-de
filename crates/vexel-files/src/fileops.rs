@@ -110,6 +110,9 @@ pub struct JobSpec {
     pub sources: Vec<PathBuf>,
     pub dst_dir: PathBuf,
     pub is_move: bool,
+    /// Name in `dst_dir` for a single source (restoring a snapshot version as a
+    /// copy); `None` keeps the source's name.
+    pub dst_name: Option<std::ffi::OsString>,
 }
 
 /// UI side of a running job.
@@ -391,7 +394,12 @@ impl Worker {
                 res.cancelled = true;
                 break;
             }
-            let Some(name) = src.file_name().map(|n| n.to_os_string()) else {
+            let Some(name) = spec
+                .dst_name
+                .clone()
+                .filter(|_| spec.sources.len() == 1)
+                .or_else(|| src.file_name().map(|n| n.to_os_string()))
+            else {
                 continue;
             };
             if src == &spec.dst_dir || spec.dst_dir.starts_with(src) || inside(&spec.dst_dir, src) {
@@ -858,6 +866,7 @@ mod tests {
                 sources: vec![src.clone()],
                 dst_dir: dst.clone(),
                 is_move: false,
+                dst_name: None,
             },
             (ConflictChoice::Skip, false),
         );
@@ -878,6 +887,59 @@ mod tests {
     }
 
     #[test]
+    fn restores_from_a_read_only_tree_under_a_new_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir("restore");
+        let snap = root.join("snap");
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("doc.txt"), "old").unwrap();
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        fs::File::options()
+            .write(true)
+            .open(snap.join("doc.txt"))
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        fs::set_permissions(snap.join("doc.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&snap, fs::Permissions::from_mode(0o555)).unwrap();
+        let live = root.join("live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("doc.txt"), "current").unwrap();
+        let (res, asked) = run(
+            JobSpec {
+                sources: vec![snap.join("doc.txt")],
+                dst_dir: live.clone(),
+                is_move: false,
+                dst_name: Some("doc (Snapshot).txt".into()),
+            },
+            (ConflictChoice::Cancel, false),
+        );
+        assert_eq!((asked, res.count), (0, 1));
+        assert_eq!(res.first_name.as_deref(), Some("doc (Snapshot).txt"));
+        let copy = live.join("doc (Snapshot).txt");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "old");
+        let meta = fs::metadata(&copy).unwrap();
+        assert_eq!(meta.modified().unwrap(), mtime);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+        assert_eq!(fs::read_to_string(live.join("doc.txt")).unwrap(), "current");
+        // Back under its own name: the existing file is asked about.
+        let (res, asked) = run(
+            JobSpec {
+                sources: vec![snap.join("doc.txt")],
+                dst_dir: live.clone(),
+                is_move: false,
+                dst_name: None,
+            },
+            (ConflictChoice::Replace, false),
+        );
+        assert_eq!((asked, res.count), (1, 1));
+        assert_eq!(fs::read_to_string(live.join("doc.txt")).unwrap(), "old");
+        assert!(snap.join("doc.txt").exists());
+        fs::set_permissions(&snap, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn conflict_answers_skip_replace_keep_both() {
         let root = tmpdir("conflict");
         let a = root.join("a");
@@ -890,6 +952,7 @@ mod tests {
             sources: vec![a.join("f.txt")],
             dst_dir: b.clone(),
             is_move: false,
+            dst_name: None,
         };
 
         let (res, asked) = run(spec.clone(), (ConflictChoice::Skip, false));
@@ -920,6 +983,7 @@ mod tests {
                 sources: vec![a.clone()],
                 dst_dir: root.join("b"),
                 is_move: true,
+                dst_name: None,
             },
             (ConflictChoice::Replace, true),
         );
@@ -935,6 +999,7 @@ mod tests {
                 sources: vec![root.join("a/solo")],
                 dst_dir: root.join("b"),
                 is_move: true,
+                dst_name: None,
             },
             (ConflictChoice::Skip, false),
         );
@@ -951,6 +1016,7 @@ mod tests {
                 sources: vec![root.join("x.md")],
                 dst_dir: root.clone(),
                 is_move: false,
+                dst_name: None,
             },
             (ConflictChoice::Cancel, false),
         );
@@ -975,6 +1041,7 @@ mod tests {
                 sources: vec![a.join("1"), a.join("2")],
                 dst_dir: b.clone(),
                 is_move: false,
+                dst_name: None,
             },
             (ConflictChoice::Cancel, false),
         );
@@ -994,6 +1061,7 @@ mod tests {
             sources: vec![root.join("link/a.txt")],
             dst_dir: root.join("real"),
             is_move: true,
+            dst_name: None,
         };
         let (r, asked) = run(spec, (ConflictChoice::Replace, true));
         assert_eq!(asked, 0);
@@ -1016,6 +1084,7 @@ mod tests {
             sources: vec![src.join("a"), src.join("b")],
             dst_dir: dst.clone(),
             is_move: false,
+            dst_name: None,
         };
         // "Replace, for all" on the first question; the folder must still be asked.
         let (_, asked) = run(spec, (ConflictChoice::Replace, true));
@@ -1040,6 +1109,7 @@ mod tests {
             sources: vec![src.clone()],
             dst_dir: dst.clone(),
             is_move: false,
+            dst_name: None,
         };
         let (r, _) = run(spec, (ConflictChoice::Cancel, true));
         assert!(r.errors.is_empty(), "{:?}", r.errors);
@@ -1070,6 +1140,7 @@ mod tests {
             sources: vec![src.join(&long), sock.clone()],
             dst_dir: dst.clone(),
             is_move: false,
+            dst_name: None,
         };
         let (r, _) = run(spec, (ConflictChoice::Cancel, true));
         assert_eq!(fs::read_to_string(dst.join(&long)).unwrap(), "v");

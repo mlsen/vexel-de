@@ -1444,6 +1444,7 @@ impl FilesApp {
                 sources,
                 dst_dir,
                 is_move,
+                dst_name: None,
             },
             verb,
             self.job_tx.clone(),
