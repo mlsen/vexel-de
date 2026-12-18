@@ -6,7 +6,7 @@ use crate::loader::DecodedImage;
 pub const TOOLBAR_H_LOGICAL: i32 = 38;
 pub const STATUSBAR_H_LOGICAL: i32 = 26;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -80,33 +80,33 @@ struct ChromeCacheKey {
     theme_gen: u64,
 }
 
-struct Palette {
-    surface: Color,
-    bar_bg: Color,
-    border: Color,
-    accent: Color,
-    accent_txt: Color,
-    text_pri: Color,
-    text_sec: Color,
-    text_mut: Color,
-    warn_col: Color,
-    err_col: Color,
-    hover_bg: Color,
-    checker_a: Color,
-    checker_b: Color,
-    vp_bg: Color,
-    ui_font: String,
-    mono_font: String,
-    ui_sz: f32,
-    small_sz: f32,
-    mono_sz: f32,
-    r_sm: f32,
-    line_t: i32,
-    s: f32,
+pub(crate) struct Palette {
+    pub(crate) surface: Color,
+    pub(crate) bar_bg: Color,
+    pub(crate) border: Color,
+    pub(crate) accent: Color,
+    pub(crate) accent_txt: Color,
+    pub(crate) text_pri: Color,
+    pub(crate) text_sec: Color,
+    pub(crate) text_mut: Color,
+    pub(crate) warn_col: Color,
+    pub(crate) err_col: Color,
+    pub(crate) hover_bg: Color,
+    pub(crate) checker_a: Color,
+    pub(crate) checker_b: Color,
+    pub(crate) vp_bg: Color,
+    pub(crate) ui_font: String,
+    pub(crate) mono_font: String,
+    pub(crate) ui_sz: f32,
+    pub(crate) small_sz: f32,
+    pub(crate) mono_sz: f32,
+    pub(crate) r_sm: f32,
+    pub(crate) line_t: i32,
+    pub(crate) s: f32,
 }
 
 impl Palette {
-    fn from_theme(theme: &Theme, buf_scale: f32) -> Self {
+    pub(crate) fn from_theme(theme: &Theme, buf_scale: f32) -> Self {
         let s = vexel_ui::ui_layout_scale(buf_scale);
         let bg = Color::from_hex_or(&theme.colors.bg, Color::rgba(16, 18, 24, 255));
         let is_light = theme.meta.appearance == Appearance::Light;

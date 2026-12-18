@@ -1,4 +1,10 @@
 mod loader;
+mod pdf;
+mod pdf_input;
+mod pdf_layout;
+mod pdf_text;
+mod pdf_ui;
+mod pdf_view;
 mod ui;
 mod waker;
 
@@ -51,6 +57,8 @@ use crate::loader::{
     decode_image_file, edited_copy_path, parse_basic_exif, scan_folder_images, DecodedImage,
     ImagePrefetcher,
 };
+use crate::pdf_ui::PdfRenderer;
+use crate::pdf_view::PdfView;
 use crate::ui::{RenderDamage, ViewHit, ViewRenderer};
 
 const BTN_LEFT: u32 = 0x110;
@@ -77,7 +85,7 @@ enum CropDrag {
     about = "VEXEL DE High-Performance Wayland Image Viewer & Quick Editor"
 )]
 struct Cli {
-    /// Image file or folder to open (defaults to ~/Pictures or current directory)
+    /// Image file, PDF or folder to open (defaults to ~/Pictures or current directory)
     #[arg(default_value = "")]
     path: String,
 }
@@ -152,6 +160,9 @@ struct ViewApp {
     modifiers: Modifiers,
     held_nav: Option<(Keysym, Instant, Instant)>,
     zap_dir: isize,
+    /// PDF mode: set when the app was opened on a PDF; images are then unused.
+    pdf: Option<PdfView>,
+    pdf_renderer: PdfRenderer,
     pointer_pos: (f64, f64),
     dragging: bool,
     drag_last_pos: (f64, f64),
@@ -550,6 +561,11 @@ impl ViewApp {
             return;
         }
         self.held_nav = Some((sym, now + Duration::from_millis(45), now));
+        if let Some(pdf) = self.pdf.as_mut() {
+            pdf_input::nav_key(pdf, sym, self.modifiers.shift);
+            self.dirty = true;
+            return;
+        }
         match sym {
             Keysym::Right | Keysym::space | Keysym::Page_Down => {
                 if self.modified {
@@ -875,7 +891,14 @@ impl ViewApp {
     }
 
     fn update_title(&mut self) {
-        let title = if let Some(ref img) = self.current_img {
+        let title = if let Some(ref pdf) = self.pdf {
+            let fname = pdf
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!("VEXEL View — {fname}")
+        } else if let Some(ref img) = self.current_img {
             let fname = img
                 .path
                 .file_name()
@@ -945,6 +968,9 @@ impl ViewApp {
         if let Some(until) = self.status_until {
             consider(until);
         }
+        if let Some(t) = self.pdf.as_ref().and_then(PdfView::next_deadline) {
+            consider(t);
+        }
         let mut ms = match next {
             // Round up so we do not wake a millisecond early and spin.
             Some(t) => t
@@ -1009,7 +1035,21 @@ impl ViewApp {
         };
 
         let mut damage = RenderDamage::Full;
-        if let Some(ref mut canvas) = self.canvas {
+        if let (Some(canvas), Some(pdf)) = (self.canvas.as_mut(), self.pdf.as_mut()) {
+            pdf.sync_window(phys_w, phys_h, self.scale.factor());
+            self.pdf_renderer.render(
+                canvas,
+                &mut self.text_engine,
+                &self.theme,
+                pdf,
+                &self.status_msg,
+                scale,
+            );
+            canvas.write_wl_shm_argb8888(&mut self.shm_argb);
+            self.shm_full_dirty = false;
+            let copy_len = shm_canvas.len().min(self.shm_argb.len());
+            shm_canvas[..copy_len].copy_from_slice(&self.shm_argb[..copy_len]);
+        } else if let Some(ref mut canvas) = self.canvas {
             damage = self.renderer.render(
                 canvas,
                 &mut self.text_engine,
@@ -1276,6 +1316,11 @@ impl KeyboardHandler for ViewApp {
             return;
         }
 
+        if self.pdf.is_some() {
+            self.pdf_press_key(&event);
+            return;
+        }
+
         if ctrl && !self.modifiers.alt && !shift && event.keysym == Keysym::comma {
             self.settings_modal.toggle();
             self.shm_full_dirty = true;
@@ -1440,6 +1485,12 @@ impl PointerHandler for ViewApp {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        if self.pdf.is_some() {
+            for event in events {
+                self.pdf_pointer_event(event);
+            }
+            return;
+        }
         let bs = self.scale.factor();
         for event in events {
             match event.kind {
@@ -1815,7 +1866,12 @@ fn main() {
 
     let cli = Cli::parse();
     let target = resolve_initial_target(&cli.path);
-    let (images, index) = scan_folder_images(&target);
+    let pdf_target = target.is_file() && pdf::is_pdf_path(&target);
+    let (images, index) = if pdf_target {
+        (Vec::new(), 0)
+    } else {
+        scan_folder_images(&target)
+    };
 
     let conn = Connection::connect_to_env().unwrap_or_else(|e| {
         error!(error = %e, "failed to connect to WAYLAND_DISPLAY");
@@ -1911,13 +1967,23 @@ fn main() {
         modifiers: Modifiers::default(),
         held_nav: None,
         zap_dir: 1,
+        pdf: None,
+        pdf_renderer: PdfRenderer::new(),
         pointer_pos: (init_w as f64 * 0.5, init_h as f64 * 0.5),
         dragging: false,
         drag_last_pos: (0.0, 0.0),
         last_click: None,
     };
 
-    app.load_current(true);
+    if pdf_target {
+        let wake = app.decode_waker.clone();
+        app.pdf = Some(PdfView::open(
+            target,
+            std::sync::Arc::new(move || wake.wake()),
+        ));
+    } else {
+        app.load_current(true);
+    }
 
     if let Err(err) = event_queue.roundtrip(&mut app) {
         error!(error = %err, "initial Wayland roundtrip failed");
@@ -1941,6 +2007,11 @@ fn main() {
 
         app.decode_waker.drain();
         app.drain_prefetcher();
+        if let Some(pdf) = app.pdf.as_mut() {
+            if pdf.poll_events() {
+                app.dirty = true;
+            }
+        }
         app.process_key_repeat();
 
         if app.slideshow
@@ -1961,6 +2032,15 @@ fn main() {
         }
 
         app.update_title();
+        if let Some(pdf) = app.pdf.as_mut() {
+            // Layout before requesting renders, so the first requests already use the
+            // real viewport (draw may be held back by a pending frame callback).
+            if app.configured {
+                let (pw, ph) = app.scale.buffer_size(app.width, app.height);
+                pdf.sync_window(pw, ph, app.scale.factor());
+            }
+            pdf.update_requests(Instant::now());
+        }
 
         if app.appearance.changed() {
             app.sync_theme_from_wm();
