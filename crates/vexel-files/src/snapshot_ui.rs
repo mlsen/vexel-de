@@ -71,16 +71,26 @@ fn state_line(s: &EntryState) -> String {
     }
 }
 
+/// snapper's cleanup algorithm / type in words: `timeline` snapshots are the automatic
+/// hourly ones, `number` the manual ones (`vexel-snapshot create`).
+fn kind_label(kind: &str) -> String {
+    match kind {
+        "timeline" => vexel_i18n::t("files.snap.kind_timeline"),
+        "number" => vexel_i18n::t("files.snap.kind_number"),
+        other => other.to_string(),
+    }
+}
+
 fn version_item(v: &Version) -> ListItem {
     let mut primary = format_timestamp(v.snap.date);
     let what = if v.snap.description.is_empty() {
-        &v.snap.kind
+        kind_label(&v.snap.kind)
     } else {
-        &v.snap.description
+        v.snap.description.clone()
     };
     if !what.is_empty() {
         primary.push_str(" · ");
-        primary.push_str(what);
+        primary.push_str(&what);
     }
     if v.same_older > 0 {
         primary.push(' ');

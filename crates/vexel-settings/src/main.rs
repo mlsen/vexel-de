@@ -218,6 +218,9 @@ struct SettingsApp {
     dragging_accel_slider: bool,
     status_msg: String,
     status_until: Option<Instant>,
+    /// One more disk rescan shortly after a format/write job: udiskie (or another
+    /// automounter) mounts the new file system only after the job has finished.
+    disk_rescan_at: Option<Instant>,
     last_poll: Instant,
     /// inotify watch on the WM appearance stamp (theme / locale changes).
     appearance: vexel_ui::AppearanceWatcher,
@@ -360,6 +363,9 @@ impl SettingsApp {
         }
         if let Some(until) = self.status_until {
             consider(until);
+        }
+        if let Some(at) = self.disk_rescan_at {
+            consider(at);
         }
         let mut ms = match next {
             // Round up so we do not wake a millisecond early and spin.
@@ -2316,6 +2322,7 @@ fn main() {
         dragging_accel_slider: false,
         status_msg: initial_status_msg,
         status_until: initial_status_until,
+        disk_rescan_at: None,
         last_poll: Instant::now(),
         appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending: false,
@@ -2697,6 +2704,7 @@ fn main() {
                 }
                 app.tools_state.disks_loading = true;
                 app.tools_worker.refresh_disks();
+                app.disk_rescan_at = Some(Instant::now() + Duration::from_millis(2500));
                 changed = true;
             }
             if changed {
@@ -2802,6 +2810,11 @@ fn main() {
                 app.status_msg.clear();
                 app.mark_dirty();
             }
+        }
+        if app.disk_rescan_at.is_some_and(|at| Instant::now() >= at) {
+            app.disk_rescan_at = None;
+            app.tools_state.disks_loading = true;
+            app.tools_worker.refresh_disks();
         }
 
         let can_present = !app.frame_pending || app.last_commit.elapsed() >= FRAME_FALLBACK;

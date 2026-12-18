@@ -111,7 +111,7 @@ impl FsKind {
     }
 
     /// Longest label the file system stores, in the unit it counts.
-    fn max_label(self) -> usize {
+    pub fn max_label(self) -> usize {
         match self {
             FsKind::Exfat => 15, // UTF-16 code units
             FsKind::Fat32 => 11, // bytes, ASCII only

@@ -595,7 +595,10 @@ impl SettingsRenderer {
             );
             text.draw_text_ellipsized(
                 canvas,
-                &vexel_i18n::tf("settings.disks.label_hint", &[("fs", dlg.fs.name())]),
+                &vexel_i18n::tf(
+                    "settings.disks.label_hint",
+                    &[("max", &dlg.fs.max_label().to_string())],
+                ),
                 (fx + label_w + field_w + 10.0 * s) as i32,
                 cy as i32,
                 (fw - label_w - field_w - 10.0 * s).max(0.0) as i32,
