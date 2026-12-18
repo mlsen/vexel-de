@@ -363,11 +363,11 @@ HELP
             cat > $out/share/applications/vexel-view.desktop <<EOF
             [Desktop Entry]
             Name=VEXEL View
-            Comment=Fast native image viewer
+            Comment=Fast native image and PDF viewer
             Exec=$out/bin/vexel-view %F
             Icon=image-x-generic
             Type=Application
-            MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;image/svg+xml;
+            MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;image/svg+xml;application/pdf;
             Categories=Graphics;Viewer;
             EOF
 
@@ -446,6 +446,10 @@ HELP
               extra_args=()
               if [ "$bin" = "vexel-files" ]; then
                 extra_args+=(--suffix PATH : "${pkgs.lib.makeBinPath archiveTools}")
+              fi
+              if [ "$bin" = "vexel-view" ]; then
+                # PDF mode: pdfinfo / pdftoppm / pdftotext.
+                extra_args+=(--suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.poppler-utils ]}")
               fi
               if [ "$bin" = "vexel-wm" ]; then
                 extra_args+=(--set-default XKB_CONFIG_ROOT "${pkgs.xkeyboard_config}/share/X11/xkb")

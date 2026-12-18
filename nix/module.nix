@@ -424,6 +424,7 @@ in
         "image/gif" = "vexel-view.desktop";
         "image/bmp" = "vexel-view.desktop";
         "image/svg+xml" = "vexel-view.desktop";
+        "application/pdf" = "vexel-view.desktop";
         "text/plain" = "vexel-edit.desktop";
         "text/markdown" = "vexel-edit.desktop";
         "application/json" = "vexel-edit.desktop";
