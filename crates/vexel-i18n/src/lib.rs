@@ -232,6 +232,32 @@ impl I18nState {
 
 static STATE: OnceLock<RwLock<I18nState>> = OnceLock::new();
 
+/// Catalogs an application brings along (`code`, TOML), laid over the built-in catalog of the
+/// same code in the order they were added. Overrides from locale directories still win.
+static APP_CATALOGS: RwLock<Vec<(String, &'static str)>> = RwLock::new(Vec::new());
+
+/// Adds an application's own strings, e.g. `[("en", include_str!("en.toml")), ("de", …)]`.
+/// An app outside this repo keeps its texts in its own catalogs this way and still follows the
+/// desktop's locale and formats. A code the desktop has no catalog for becomes a locale of its
+/// own. Takes effect at once, also when i18n was already initialized.
+pub fn add_app_catalogs(catalogs: &[(&str, &'static str)]) {
+    if let Ok(mut list) = APP_CATALOGS.write() {
+        list.extend(
+            catalogs
+                .iter()
+                .map(|&(code, raw)| (code.to_ascii_lowercase(), raw)),
+        );
+    }
+    let Some(lock) = STATE.get() else {
+        return;
+    };
+    let configured = lock.read().map(|s| s.configured.clone()).ok();
+    let new_state = I18nState::build_ignoring_env_override(configured.as_deref());
+    if let Ok(mut guard) = lock.write() {
+        *guard = new_state;
+    }
+}
+
 fn state_lock() -> &'static RwLock<I18nState> {
     STATE.get_or_init(|| RwLock::new(I18nState::build(None)))
 }
@@ -892,6 +918,16 @@ fn load_catalog(code: &str) -> Option<Catalog> {
         .find(|&&(c, _)| c == code_lc)
         .and_then(|&(_, raw)| Catalog::from_toml_str(raw).ok());
 
+    if let Ok(apps) = APP_CATALOGS.read() {
+        for (_, raw) in apps.iter().filter(|(c, _)| *c == code_lc) {
+            if let Some(ref mut existing) = catalog {
+                let _ = existing.overlay(raw);
+            } else if let Ok(parsed) = Catalog::from_toml_str(raw) {
+                catalog = Some(parsed);
+            }
+        }
+    }
+
     // Apply external overrides from lowest priority to highest priority
     let mut dirs = locale_search_dirs();
     dirs.reverse();
@@ -1087,5 +1123,22 @@ ui {
         );
         assert_eq!(format_decimal(12.5, 1), "12.5");
         assert_eq!(pick_desktop_localized(&entries, "Name"), Some("Files"));
+    }
+
+    #[test]
+    fn app_catalogs_overlay_the_builtin_ones() {
+        add_app_catalogs(&[
+            ("en", "[app_test]\ngreeting = \"Hello\"\nonly_en = \"English only\"\n"),
+            ("DE", "[app_test]\ngreeting = \"Hallo\"\n"),
+            ("xx", "[app_test]\ngreeting = \"Xx\"\n"),
+        ]);
+        let de = load_catalog("de").expect("de catalog");
+        assert_eq!(de.meta.code, "de", "the app catalog must not replace the meta");
+        assert_eq!(de.strings.get("app_test.greeting").map(String::as_str), Some("Hallo"));
+        assert!(de.strings.contains_key("common.cancel"), "built-in strings stay");
+        let en = load_catalog("en").expect("en catalog");
+        assert_eq!(en.strings.get("app_test.only_en").map(String::as_str), Some("English only"));
+        let xx = load_catalog("xx").expect("an app-only locale loads");
+        assert_eq!(xx.strings.get("app_test.greeting").map(String::as_str), Some("Xx"));
     }
 }
