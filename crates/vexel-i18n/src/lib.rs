@@ -6,8 +6,8 @@ use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
-const EMBEDDED_EN: &str = include_str!("../../../locales/en.toml");
-const EMBEDDED_DE: &str = include_str!("../../../locales/de.toml");
+const EMBEDDED_EN: &str = include_str!("../locales/en.toml");
+const EMBEDDED_DE: &str = include_str!("../locales/de.toml");
 
 const BUILTIN_LOCALES: &[(&str, &str)] = &[("en", EMBEDDED_EN), ("de", EMBEDDED_DE)];
 

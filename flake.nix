@@ -239,7 +239,6 @@ HELP
                 ./Cargo.lock
                 ./crates
                 ./themes
-                ./locales
                 ./config
               ];
             };
@@ -276,7 +275,7 @@ HELP
           postFixup = ''
             mkdir -p $out/share/vexel/themes $out/share/vexel/locales $out/share/wayland-sessions $out/share/applications
             cp -r themes/*.toml $out/share/vexel/themes/
-            cp -r locales/*.toml $out/share/vexel/locales/
+            cp -r crates/vexel-i18n/locales/*.toml $out/share/vexel/locales/
             cp config/vexel.kdl $out/share/vexel/vexel.kdl
             install -m 0755 ${devReload} $out/bin/vexel-dev-reload
 
