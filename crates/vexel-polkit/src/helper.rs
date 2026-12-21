@@ -78,6 +78,53 @@ pub fn current_session_id(conn: &zbus::blocking::Connection) -> Option<String> {
     None
 }
 
+/// Undoes GLib's `g_strescape`, which the helper applies to every PAM message it prints
+/// (`\n`, `\"`, and each non-ASCII byte as a three-digit octal escape, so "für" arrives
+/// as `f\303\274r`); libpolkit-agent reverses it with `g_strcompress`. The result is
+/// shown on a single line, so whitespace runs (including decoded newlines) collapse.
+fn unescape_helper_text(escaped: &str) -> String {
+    let bytes = escaped.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&esc) = bytes.get(i) else {
+            break; // lone trailing backslash
+        };
+        if matches!(esc, b'0'..=b'7') {
+            let mut value = 0u32;
+            let mut digits = 0;
+            while digits < 3 && matches!(bytes.get(i), Some(b'0'..=b'7')) {
+                value = value * 8 + u32::from(bytes[i] - b'0');
+                i += 1;
+                digits += 1;
+            }
+            out.push(value as u8);
+            continue;
+        }
+        out.push(match esc {
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 0x0b,
+            other => other, // `\\\\`, `\\"` and anything unknown stand for themselves
+        });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out)
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Runs the PAM line protocol (`PAM_PROMPT_ECHO_OFF`, `PAM_ERROR_MSG`, `SUCCESS`, `FAILURE`)
 /// over either a socket-activated polkit-128 stream or a spawned SUID `polkit-agent-helper-1`.
 fn run_pam_conversation<R: Read, W: Write>(
@@ -109,7 +156,10 @@ fn run_pam_conversation<R: Read, W: Write>(
                 break;
             }
         } else if let Some(msg) = trimmed.strip_prefix("PAM_ERROR_MSG ") {
-            last_err = msg.trim().to_string();
+            let msg = unescape_helper_text(msg);
+            if !msg.is_empty() {
+                last_err = msg;
+            }
         } else if trimmed == "SUCCESS" {
             succeeded = true;
             break;
@@ -300,6 +350,37 @@ mod tests {
         let uid = unsafe { libc::getuid() };
         let name = username_for_uid(uid);
         assert!(!name.is_empty());
+    }
+
+    #[test]
+    fn helper_messages_are_unescaped_like_g_strcompress() {
+        assert_eq!(
+            unescape_helper_text(r"Konto f\303\274r 10 Minuten gesperrt"),
+            "Konto für 10 Minuten gesperrt"
+        );
+        assert_eq!(
+            unescape_helper_text(r#"\"quoted\" back\\slash"#),
+            r#""quoted" back\slash"#
+        );
+        // Decoded line breaks and tabs must not reach the single-line error label.
+        assert_eq!(
+            unescape_helper_text(r"line one\nline\ttwo"),
+            "line one line two"
+        );
+        assert_eq!(unescape_helper_text(r"trailing\"), "trailing");
+        assert_eq!(unescape_helper_text("plain text"), "plain text");
+    }
+
+    #[test]
+    fn pam_error_message_is_reported_unescaped_on_failure() {
+        let helper_output = b"PAM_PROMPT_ECHO_OFF Passwort: \n\
+            PAM_ERROR_MSG Zu viele Fehlversuche \\342\\200\\223 Konto gesperrt\n\
+            FAILURE\n";
+        let mut sent = Vec::new();
+        let (ok, err) = run_pam_conversation(&helper_output[..], &mut sent, "geheim");
+        assert!(!ok);
+        assert_eq!(err, "Zu viele Fehlversuche – Konto gesperrt");
+        assert_eq!(sent, b"geheim\n");
     }
 
     #[test]
