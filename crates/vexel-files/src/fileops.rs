@@ -532,7 +532,12 @@ impl Worker {
         if same_entry(src, dst) {
             return Ok(Ok(()));
         }
-        if replace {
+        // A file (or link) replacing a file is one atomic rename. Removing the target
+        // first would lose it when the move then fails (source folder not writable,
+        // copy to another drive cancelled, ...). Only a folder that is in the way, or
+        // a file in the way of a folder, has to go first.
+        let in_place = replace && !src_is_dir && !dst_is_dir;
+        if replace && !in_place {
             if let Err(e) = remove_any(dst) {
                 return Ok(Err(e));
             }
@@ -546,15 +551,20 @@ impl Worker {
             }
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
                 // Other filesystem: copy, then delete the source. A failed or cancelled
-                // copy is removed again (dst did not exist or was just replaced).
-                match self.copy_tree(src, dst, false, 0) {
+                // copy is removed again, unless the old target is still there (replaced
+                // in place: the copy only renames over it once it is complete).
+                match self.copy_tree(src, dst, in_place, 0) {
                     Ok(Ok(())) => Ok(remove_any(src)),
                     Ok(Err(e)) => {
-                        let _ = remove_any(dst);
+                        if !in_place {
+                            let _ = remove_any(dst);
+                        }
                         Ok(Err(e))
                     }
                     Err(abort) => {
-                        let _ = remove_any(dst);
+                        if !in_place {
+                            let _ = remove_any(dst);
+                        }
                         Err(abort)
                     }
                 }
@@ -1056,6 +1066,51 @@ mod tests {
         assert!(res.cancelled);
         assert_eq!(fs::read_to_string(b.join("2")).unwrap(), "old");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_replacing_move_keeps_the_existing_target() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root may rename out of a read-only folder
+        }
+        let root = tmpdir("replacefail");
+        let (locked, dst) = (root.join("locked"), root.join("dst"));
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(locked.join("f.txt"), "new").unwrap();
+        fs::write(dst.join("f.txt"), "old").unwrap();
+        // Entries cannot be moved out of a read-only folder: the rename fails.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let (res, asked) = run(
+            JobSpec {
+                sources: vec![locked.join("f.txt")],
+                dst_dir: dst.clone(),
+                is_move: true,
+                dst_name: None,
+            },
+            (ConflictChoice::Replace, false),
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(asked, 1);
+        assert_eq!(res.errors.len(), 1, "{:?}", res.errors);
+        assert_eq!(fs::read_to_string(dst.join("f.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(locked.join("f.txt")).unwrap(), "new");
+
+        // With a writable source the same move replaces the file.
+        let (res, _) = run(
+            JobSpec {
+                sources: vec![locked.join("f.txt")],
+                dst_dir: dst.clone(),
+                is_move: true,
+                dst_name: None,
+            },
+            (ConflictChoice::Replace, false),
+        );
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        assert_eq!(fs::read_to_string(dst.join("f.txt")).unwrap(), "new");
+        assert!(!locked.join("f.txt").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
