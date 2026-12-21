@@ -49,7 +49,12 @@ fn volume(name: &str) -> Option<Volume<'_>> {
         let stem = &name[..name.len() - 4];
         if let Some(dot) = stem.rfind('.') {
             let part = &stem[dot + 1..];
-            if part.len() > 4 && part[..4].eq_ignore_ascii_case("part") && all_digits(&part[4..]) {
+            // `get`: byte 4 can sit inside a character ("x.Ägäis.rar").
+            let is_part = part
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("part"))
+                && part.get(4..).is_some_and(all_digits);
+            if is_part {
                 let start = dot + 5;
                 return Some(Volume::Numbered {
                     prefix: &name[..start],
@@ -76,7 +81,8 @@ fn volume(name: &str) -> Option<Volume<'_>> {
         return None;
     }
     // x.r00 (rar), x.s00 (old rar beyond r99), x.z01 (split zip)
-    if ext.len() >= 3 && all_digits(&ext[1..]) {
+    // `get`: the extension may start with a multi-byte character ("x.über").
+    if ext.len() >= 3 && ext.get(1..).is_some_and(all_digits) {
         let head_ext = match ext.as_bytes()[0].to_ascii_lowercase() {
             b'r' | b's' => "rar",
             b'z' => "zip",
@@ -119,11 +125,14 @@ pub fn volume_head(path: &Path) -> Option<PathBuf> {
             digits,
             suffix,
         }) => {
-            let first = format!("{prefix}{:0w$}{suffix}", 1, w = digits.len());
-            if first == name {
+            if digits.parse::<u64>() == Ok(1) {
                 return Some(path.to_path_buf());
             }
-            find_ci(dir, &first)
+            // Same width first; a set that grew past its width (`part1` … `part10`)
+            // has its head under a shorter number.
+            (1..=digits.len())
+                .rev()
+                .find_map(|w| find_ci(dir, &format!("{prefix}{:0w$}{suffix}", 1)))
         }
         Some(Volume::Old { base, head_ext }) => find_ci(dir, &format!("{base}.{head_ext}")),
     }
@@ -142,7 +151,11 @@ pub fn volume_members(head: &Path) -> Vec<PathBuf> {
         .find(|e| lower.ends_with(*e))
         .map(|_| &name[..name.len() - 4]);
     let numbered = volume(name).and_then(|v| match v {
-        Volume::Numbered { prefix, suffix, .. } => Some((prefix, suffix)),
+        Volume::Numbered {
+            prefix,
+            digits,
+            suffix,
+        } => Some((prefix, digits.len(), suffix)),
         Volume::Old { .. } => None,
     });
     let Ok(rd) = fs::read_dir(dir) else {
@@ -159,11 +172,15 @@ pub fn volume_members(head: &Path) -> Vec<PathBuf> {
         let Some(n) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if let Some((prefix, suffix)) = numbered {
+        if let Some((prefix, width, suffix)) = numbered {
             if n.len() > prefix.len() + suffix.len() && n.starts_with(prefix) && n.ends_with(suffix)
             {
                 let digits = &n[prefix.len()..n.len() - suffix.len()];
-                if all_digits(digits) {
+                // Numbers are zero-padded to the head's width: `part02` is no volume
+                // of `part1` (another set of the same name), `part10` is.
+                let same_set =
+                    digits.len() == width || (digits.len() > width && !digits.starts_with('0'));
+                if all_digits(digits) && same_set {
                     if let Ok(i) = digits.parse::<u64>() {
                         // part1 is the head (index 0), part2 index 1, ...
                         found.push((i.saturating_sub(1), p.clone()));
@@ -407,6 +424,12 @@ mod tests {
         assert!(volume("photo.raw").is_none());
         assert!(volume("report.partial.rar").is_none());
         assert!(volume("a.part.rar").is_none());
+        // Never slice inside a character (these panicked).
+        assert!(volume("Urlaub.Ägäis.rar").is_none());
+        assert!(volume("Brief.über").is_none());
+        assert!(volume("文件.文档").is_none());
+        assert!(!is_volume_path(Path::new("Dr.Öhler Rechnung")));
+        assert_eq!(strip_volume("Ägäis.part2.rar"), "Ägäis.rar");
     }
 
     #[test]
@@ -462,6 +485,22 @@ mod tests {
         assert_eq!(names("h.7z.001"), ["h.7z.001", "h.7z.002"]);
         assert_eq!(names("other.rar"), ["other.rar"]);
         assert_eq!(names("z.zip"), ["z.z01", "z.zip"]);
+
+        // A set that outgrew its number width, next to a stranger with padding.
+        for n in 1..=11 {
+            touch(&tmp.join(format!("w.part{n}.rar")));
+        }
+        touch(&tmp.join("w.part02.rar"));
+        touch(&tmp.join("w.part003.rar"));
+        assert_eq!(
+            volume_head(&tmp.join("w.part11.rar")),
+            Some(tmp.join("w.part1.rar"))
+        );
+        let w = names("w.part1.rar");
+        assert_eq!(w.len(), 11, "{w:?}");
+        assert!(!w.contains(&"w.part02.rar".to_string()), "{w:?}");
+        assert!(!w.contains(&"w.part003.rar".to_string()), "{w:?}");
+        assert!(w.contains(&"w.part10.rar".to_string()), "{w:?}");
         let _ = fs::remove_dir_all(&tmp);
     }
 
