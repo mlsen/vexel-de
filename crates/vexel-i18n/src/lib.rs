@@ -1128,17 +1128,35 @@ ui {
     #[test]
     fn app_catalogs_overlay_the_builtin_ones() {
         add_app_catalogs(&[
-            ("en", "[app_test]\ngreeting = \"Hello\"\nonly_en = \"English only\"\n"),
+            (
+                "en",
+                "[app_test]\ngreeting = \"Hello\"\nonly_en = \"English only\"\n",
+            ),
             ("DE", "[app_test]\ngreeting = \"Hallo\"\n"),
             ("xx", "[app_test]\ngreeting = \"Xx\"\n"),
         ]);
         let de = load_catalog("de").expect("de catalog");
-        assert_eq!(de.meta.code, "de", "the app catalog must not replace the meta");
-        assert_eq!(de.strings.get("app_test.greeting").map(String::as_str), Some("Hallo"));
-        assert!(de.strings.contains_key("common.cancel"), "built-in strings stay");
+        assert_eq!(
+            de.meta.code, "de",
+            "the app catalog must not replace the meta"
+        );
+        assert_eq!(
+            de.strings.get("app_test.greeting").map(String::as_str),
+            Some("Hallo")
+        );
+        assert!(
+            de.strings.contains_key("common.cancel"),
+            "built-in strings stay"
+        );
         let en = load_catalog("en").expect("en catalog");
-        assert_eq!(en.strings.get("app_test.only_en").map(String::as_str), Some("English only"));
+        assert_eq!(
+            en.strings.get("app_test.only_en").map(String::as_str),
+            Some("English only")
+        );
         let xx = load_catalog("xx").expect("an app-only locale loads");
-        assert_eq!(xx.strings.get("app_test.greeting").map(String::as_str), Some("Xx"));
+        assert_eq!(
+            xx.strings.get("app_test.greeting").map(String::as_str),
+            Some("Xx")
+        );
     }
 }
