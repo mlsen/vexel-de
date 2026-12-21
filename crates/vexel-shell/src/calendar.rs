@@ -475,7 +475,12 @@ impl CalendarState {
         };
         let prev_days = days_in_month(prev_y, prev_m);
 
-        let cell_h = ((h - pad - y) / 6).max((24.0 * s).round() as i32);
+        // The grid ends above the footer link: six-week months (e.g. a 31-day month that
+        // starts on a Saturday) need the last row, which the footer must not paint over.
+        let foot_h = (30.0 * s).round() as i32;
+        let foot_y = h - pad - foot_h;
+        let grid_bottom = foot_y - (8.0 * s).round() as i32;
+        let cell_h = ((grid_bottom - y) / 6).max((24.0 * s).round() as i32);
         let day_sz = (11.5 * s).clamp(10.0, 28.0);
         let kw_sz = (10.0 * s).clamp(8.5, 24.0);
 
@@ -573,8 +578,6 @@ impl CalendarState {
         }
 
         // Footer link button: Date & Time Settings
-        let foot_h = (30.0 * s).round() as i32;
-        let foot_y = h - pad - foot_h;
         let foot_rect = HitRect {
             x: pad,
             y: foot_y,
@@ -716,5 +719,46 @@ mod tests {
             .any(|(_, h)| *h == CalendarHit::NextMonth));
         assert!(cal.hit_zones.iter().any(|(_, h)| *h == CalendarHit::Today));
         assert!(cal.hit_zones.iter().any(|(_, h)| *h == CalendarHit::Close));
+    }
+
+    #[test]
+    fn sixth_week_row_is_not_covered_by_the_footer() {
+        // August 2026 starts on a Saturday, so the 31st (a Monday) sits alone in row six.
+        let mut cal = CalendarState::new((2026, 8, 31));
+        let theme =
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
+        let accent = Color::from_hex(&theme.colors.accent).unwrap();
+        let (w, h) = (CAL_WIDTH * 2, CAL_HEIGHT * 2);
+        let mut canvas = Canvas::new(w, h).unwrap();
+        let mut text = TextEngine::new();
+        cal.render(&mut canvas, &mut text, &theme, "23:45", "31.08.2026", 2.0);
+
+        // Bounding box of the opaque "today" highlight (the only solid accent fill).
+        let px = canvas.as_rgba_bytes();
+        let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0u32, u32::MAX, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                if px[o..o + 4] == [accent.r, accent.g, accent.b, 255] {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        assert!(x0 < x1 && y0 < y1, "today highlight not drawn");
+        let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+        assert!(
+            bh * 4 >= bw * 3,
+            "today cell in the sixth row is cut off: {bw}x{bh}"
+        );
+        // ...and it ends above the footer link.
+        let (foot, _) = cal
+            .hit_zones
+            .iter()
+            .find(|(_, hit)| *hit == CalendarHit::OpenDateTimeSettings)
+            .unwrap();
+        assert!((y1 as i32) < foot.y);
     }
 }
