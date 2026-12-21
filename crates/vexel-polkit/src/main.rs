@@ -213,6 +213,29 @@ fn register_with_authority(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Retries until polkitd accepts the registration (it may not be up yet early at boot).
+fn register_until_ok(conn: &Connection) {
+    let mut attempt = 0u32;
+    loop {
+        match register_with_authority(conn) {
+            Ok(()) => {
+                info!(
+                    path = AGENT_OBJECT_PATH,
+                    "vexel-polkit registered with PolicyKit1 Authority"
+                );
+                return;
+            }
+            Err(e) => {
+                if attempt.is_multiple_of(10) {
+                    warn!("{e} (retrying)");
+                }
+                attempt = attempt.saturating_add(1);
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        }
+    }
+}
+
 fn main() {
     vexel_ui::mem::tune_allocator();
     tracing_subscriber::fmt()
@@ -263,26 +286,28 @@ fn main() {
         std::process::exit(1);
     }
 
-    // Retry registration until polkitd is ready (handles early boot race cleanly)
-    let mut registered = false;
-    let mut attempt = 0u32;
-    while !registered {
-        match register_with_authority(&conn) {
-            Ok(()) => {
-                info!(
-                    path = AGENT_OBJECT_PATH,
-                    "vexel-polkit registered with PolicyKit1 Authority"
-                );
-                registered = true;
-            }
-            Err(e) => {
-                if attempt == 0 || attempt.is_multiple_of(10) {
-                    warn!("{e} (wird automatisch erneut versucht)");
+    register_until_ok(&conn);
+
+    // polkitd forgets its agents when it restarts (package update, `nixos-rebuild switch`);
+    // without registering again every later prompt would fail with "no agent" until the
+    // next login. The signal iterator blocks, so this costs no idle wakeups.
+    let polkitd_restarts = zbus::blocking::fdo::DBusProxy::new(&conn).and_then(|bus| {
+        bus.receive_name_owner_changed_with_args(&[(0, "org.freedesktop.PolicyKit1")])
+    });
+    match polkitd_restarts {
+        Ok(changes) => {
+            for change in changes {
+                let has_new_owner = change
+                    .args()
+                    .map(|args| args.new_owner().is_some())
+                    .unwrap_or(false);
+                if has_new_owner {
+                    info!("polkitd (re)started, registering the agent again");
+                    register_until_ok(&conn);
                 }
-                attempt = attempt.saturating_add(1);
-                std::thread::sleep(Duration::from_secs(3));
             }
         }
+        Err(e) => warn!("cannot watch for polkitd restarts: {e}"),
     }
 
     // Keep the D-Bus service alive quietly (zero CPU wakeups while idle!)
