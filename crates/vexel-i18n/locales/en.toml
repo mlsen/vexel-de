@@ -56,6 +56,7 @@ fprint_retry = "Fingerprint not recognized — please try again"
 fprint_retry_scan = "Scan unclear — please place your finger again"
 fprint_exhausted = "Fingerprint locked after 3 attempts — please enter your password"
 fprint_unavailable = "Fingerprint reader not available — please enter your password"
+retry_in = "Too many failed attempts — try again in {secs} s"
 
 [polkit]
 title = "Authentication Required"

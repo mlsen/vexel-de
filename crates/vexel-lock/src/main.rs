@@ -1,4 +1,5 @@
 mod auth;
+mod throttle;
 mod tz;
 mod waker;
 
@@ -58,6 +59,9 @@ const BTN_LEFT: u32 = 0x110;
 const BUSY_FRAME: Duration = Duration::from_millis(100);
 /// Frame interval of the error shake animation.
 const SHAKE_FRAME: Duration = Duration::from_millis(16);
+/// A password left in the field (typed, then walked away) is wiped after this time
+/// without input, and a revealed field is masked again.
+const IDLE_CLEAR: Duration = Duration::from_secs(60);
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
 enum LockSurfaceKind {
@@ -132,6 +136,12 @@ struct LockApp {
     hover_unlock: bool,
     hover_layout: bool,
     unlocked: bool,
+    /// Slows down repeated wrong passwords (see `throttle.rs`).
+    throttle: throttle::Throttle,
+    /// Countdown value last drawn, to repaint when it changes.
+    throttle_shown: Option<u64>,
+    /// Last key press, for [`IDLE_CLEAR`].
+    last_input: Instant,
 
     clock_hm: String,
     clock_date: String,
@@ -187,6 +197,12 @@ impl LockApp {
         if let Some(until) = self.error_until {
             consider(until);
         }
+        if let Some(tick) = self.throttle.next_tick(now) {
+            consider(tick);
+        }
+        if self.has_stale_input_candidate() {
+            consider(self.last_input + IDLE_CLEAR);
+        }
         if !has_clock_timer {
             let secs = (self.clock_next_minute - unix_now()).max(0) as u64;
             consider(now + Duration::from_secs(secs));
@@ -213,6 +229,22 @@ impl LockApp {
             cap(BUSY_FRAME.as_millis() as i32);
         }
         ms
+    }
+
+    /// Something in the password field that [`IDLE_CLEAR`] has to wipe or mask again.
+    fn has_stale_input_candidate(&self) -> bool {
+        !self.checking && (!self.password_input.is_empty() || self.password_input.revealed)
+    }
+
+    /// Wipes a password nobody finished typing, so that it cannot be revealed (eye button)
+    /// by whoever walks up to the locked screen later.
+    fn clear_stale_input(&mut self) {
+        if self.has_stale_input_candidate() && self.last_input.elapsed() >= IDLE_CLEAR {
+            self.key_repeater.clear();
+            self.password_input.clear();
+            self.password_input.revealed = false;
+            self.mark_primary_dirty();
+        }
     }
 
     fn switch_kb_layout(&mut self) {
@@ -278,7 +310,15 @@ impl LockApp {
     }
 
     fn submit_password(&mut self) {
-        if self.checking {
+        // Enter on an empty field (e.g. the key press that woke the display) is not an
+        // attempt: no helper run, no error, no strike against the throttle.
+        if self.checking || self.password_input.is_empty() {
+            return;
+        }
+        if self.throttle.remaining_secs(Instant::now()).is_some() {
+            // Still blocked: keep the typed password, the countdown is on screen.
+            self.error_shake_start = Some(Instant::now());
+            self.mark_primary_dirty();
             return;
         }
         self.checking = true;
@@ -749,10 +789,15 @@ impl LockApp {
                 eye_btn_rect = draw_res.action_rect;
             }
 
-            // Unlock button (visually disabled while checking)
+            // Unlock button (visually disabled while checking or throttled)
+            let throttle_msg = self
+                .throttle
+                .remaining_secs(Instant::now())
+                .map(|secs| vexel_i18n::tf("lock.retry_in", &[("secs", &secs.to_string())]));
+            let btn_disabled = self.checking || throttle_msg.is_some();
             let btn_y = inp_y + inp_h + 12.0 * scale;
             let btn_h = 34.0 * scale;
-            let btn_bg = if self.checking {
+            let btn_bg = if btn_disabled {
                 c_border
             } else if self.hover_unlock {
                 c_accent
@@ -776,18 +821,21 @@ impl LockApp {
                     font_family: ui_font,
                     size: 13.0 * scale,
                     bold: true,
-                    color: if self.checking { c_muted } else { c_accent_txt },
+                    color: if btn_disabled { c_muted } else { c_accent_txt },
                     align: TextAlign::Center,
                     ..Default::default()
                 },
             );
             unlock_btn_rect = Some((inp_x, btn_y, inp_w, btn_h));
 
-            // Error or biometric status line below button
-            if !self.error_msg.is_empty() {
+            // Throttle countdown, error or biometric status line below button
+            let err_line = throttle_msg
+                .as_deref()
+                .or(Some(self.error_msg.as_str()).filter(|m| !m.is_empty()));
+            if let Some(err_line) = err_line {
                 self.text_engine.draw_text_ellipsized(
                     &mut canvas,
-                    &self.error_msg,
+                    err_line,
                     (card_x + 14.0 * scale) as i32,
                     (btn_y + btn_h + 8.0 * scale) as i32,
                     (card_w - 28.0 * scale) as i32,
@@ -910,6 +958,14 @@ fn current_clock_strings(now: i64) -> (String, String) {
         weekday_mon0,
     );
     (hm, date)
+}
+
+/// `Ctrl+C`/`X`/`V`, which [`TextInput`] would serve from the session clipboard. On the
+/// lock screen that is a leak in both directions: pasting plus the reveal button shows
+/// the clipboard of the locked session to anyone, and copying a revealed password puts
+/// it into the clipboard (and its history).
+fn is_clipboard_shortcut(key: InputKey, ctrl: bool) -> bool {
+    ctrl && matches!(key, InputKey::Char(c) if matches!(c.to_ascii_lowercase(), 'c' | 'x' | 'v'))
 }
 
 fn parse_demo_password() -> Option<String> {
@@ -1142,6 +1198,10 @@ impl KeyboardHandler for LockApp {
                 .map(InputKey::Char)
                 .unwrap_or(InputKey::Other),
         };
+        self.last_input = Instant::now();
+        if is_clipboard_shortcut(key, self.modifiers.ctrl) {
+            return;
+        }
         match self.password_input.handle_key(
             key,
             event.utf8.as_deref(),
@@ -1282,6 +1342,7 @@ impl PointerHandler for LockApp {
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    self.last_input = Instant::now();
                     if over_eye && !self.checking {
                         self.password_input.toggle_reveal();
                         self.mark_primary_dirty();
@@ -1437,6 +1498,9 @@ fn main() {
         hover_unlock: false,
         hover_layout: false,
         unlocked: false,
+        throttle: throttle::Throttle::default(),
+        throttle_shown: None,
+        last_input: Instant::now(),
 
         clock_hm,
         clock_date,
@@ -1483,6 +1547,7 @@ fn main() {
                     Keysym::Delete => InputKey::Delete,
                     _ => InputKey::Other,
                 };
+                app.last_input = Instant::now();
                 if matches!(
                     app.password_input
                         .handle_key(key, utf8.as_deref(), false, false, false),
@@ -1571,6 +1636,7 @@ fn main() {
                             break;
                         }
                         AuthResult::Failed(msg) => {
+                            app.throttle.record_failure(Instant::now());
                             app.error_msg = msg;
                             app.error_until = Some(Instant::now() + Duration::from_secs(4));
                             app.error_shake_start = Some(Instant::now());
@@ -1582,6 +1648,7 @@ fn main() {
                     app.checking = false;
                     app.checking_since = None;
                     app.auth_rx = None;
+                    app.throttle.record_failure(Instant::now());
                     app.error_msg = vexel_i18n::t("lock.wrong_password");
                     app.error_until = Some(Instant::now() + Duration::from_secs(4));
                     app.error_shake_start = Some(Instant::now());
@@ -1616,6 +1683,13 @@ fn main() {
                 app.mark_all_dirty();
             }
         }
+
+        let throttle_secs = app.throttle.remaining_secs(Instant::now());
+        if throttle_secs != app.throttle_shown {
+            app.throttle_shown = throttle_secs;
+            app.mark_primary_dirty();
+        }
+        app.clear_stale_input();
 
         for idx in 0..app.surfaces.len() {
             let s = &app.surfaces[idx];
@@ -1736,4 +1810,23 @@ fn read_battery_label() -> Option<String> {
         return Some(format!("{prefix}{cap}%"));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_shortcuts_are_swallowed_on_the_lock_screen() {
+        for c in ['c', 'x', 'v', 'C', 'X', 'V'] {
+            assert!(is_clipboard_shortcut(InputKey::Char(c), true), "{c}");
+            // Without Ctrl they are ordinary password characters.
+            assert!(!is_clipboard_shortcut(InputKey::Char(c), false), "{c}");
+        }
+        // Editing shortcuts that do not touch the clipboard keep working.
+        for c in ['a', 'u', 'k', 'w'] {
+            assert!(!is_clipboard_shortcut(InputKey::Char(c), true), "{c}");
+        }
+        assert!(!is_clipboard_shortcut(InputKey::BackSpace, true));
+    }
 }
