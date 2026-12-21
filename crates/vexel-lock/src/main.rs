@@ -457,7 +457,13 @@ impl LockApp {
                 self.surfaces[idx].wallpaper_cache = Some(wp_canvas);
             }
         }
-        if let Some(ref wp_cached) = self.surfaces[idx].wallpaper_cache {
+        // A cache of another size (its re-render above failed) must not reach
+        // `copy_from_slice`: a panic here would leave the session locked for good.
+        let wp_cached = self.surfaces[idx]
+            .wallpaper_cache
+            .as_ref()
+            .filter(|c| c.width() == phys_w && c.height() == phys_h);
+        if let Some(wp_cached) = wp_cached {
             canvas
                 .as_rgba_bytes_mut()
                 .copy_from_slice(wp_cached.as_rgba_bytes());
