@@ -1764,3 +1764,10 @@ done_rename = "Name changed"
 done_admin = "{name} is now an administrator"
 done_standard = "{name} is now a standard user"
 done_delete = "Account deleted"
+
+# vexel-install (VEXEL OS installer, lives in the vexel-os repo)
+[install.kb]
+applied = "This session types with the layout now, the password fields included."
+not_live = "Not a live session: the layout only applies to the installed system. Here you keep typing with {active}."
+not_applied = "This session could not be switched ({reason}). Passwords are typed with {active} until it works."
+typing_with = "Typed with the keyboard layout {layout}; pick another one under Region & Keyboard."

@@ -1764,3 +1764,10 @@ done_rename = "Name geändert"
 done_admin = "{name} ist jetzt Administrator"
 done_standard = "{name} ist jetzt Standardbenutzer"
 done_delete = "Konto gelöscht"
+
+# vexel-install (Installer von VEXEL OS, liegt im Repo vexel-os)
+[install.kb]
+applied = "Diese Sitzung tippt jetzt mit dem Layout, auch in den Passwortfeldern."
+not_live = "Keine Live-Sitzung: Das Layout gilt nur für das installierte System. Hier tippst du weiter mit {active}."
+not_applied = "Die Sitzung ließ sich nicht umstellen ({reason}). Passwörter werden bis dahin mit {active} getippt."
+typing_with = "Getippt mit dem Tastaturlayout {layout}; ein anderes wählst du unter Region & Tastatur."
