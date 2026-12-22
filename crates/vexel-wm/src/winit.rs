@@ -489,6 +489,9 @@ pub fn run_winit_backend(
                     output.set_preferred(mode);
                 }
                 state.relayout_outputs();
+                // Maximized and snapped windows follow the new size, floating ones stay
+                // reachable (as after a mode change on real hardware).
+                state.clamp_windows_to_outputs();
                 state.mark_dirty();
                 force_redraw = true;
             }

@@ -1,4 +1,5 @@
 mod ipc;
+pub(crate) mod placement;
 pub(crate) mod session;
 
 use std::collections::{HashMap, HashSet};
@@ -89,6 +90,7 @@ use vexel_protocol::{
 };
 use vexel_ui::TextEngine;
 
+use self::placement::{fit_floating_rect, Placement};
 use crate::protocols::{register_extra_protocols, ActiveToplevelDrag};
 use crate::screencopy::{register_screencopy_global, PendingScreencopy};
 
@@ -1734,7 +1736,21 @@ impl VexelState {
                         let wgeo = win.geometry();
                         let nx = ext_geo.loc.x + ((ext_geo.size.w - wgeo.size.w) / 2).max(0);
                         let ny = ext_geo.loc.y + ((ext_geo.size.h - wgeo.size.h) / 2).max(24);
-                        self.relocate_window(&win, (nx, ny).into());
+                        if self.window_is_snapped(&win) {
+                            self.relocate_window(&win, (nx, ny).into());
+                            continue;
+                        }
+                        // Floating: the external display may be the smaller one.
+                        let fitted = self.fit_floating_window(
+                            &win,
+                            Some(&ext_out),
+                            Rectangle::new((nx, ny).into(), wgeo.size),
+                            Placement::Reachable,
+                        );
+                        if fitted.size != wgeo.size {
+                            Self::request_floating_size(&win, fitted.size);
+                        }
+                        self.relocate_window(&win, fitted.loc);
                     }
                 }
             } else {
@@ -1778,20 +1794,21 @@ impl VexelState {
             let Some(loc) = self.space.element_location(&win) else {
                 continue;
             };
-            let area = self.usable_work_area_for(Some(&target_out));
-            let tb_h = if self.window_has_ssd(&win) {
-                self.theme.geometry.titlebar_height.max(26) as i32
-            } else {
-                0
-            };
+            // Floating: the title bar stays reachable, and a window that is now larger
+            // than the work area (smaller mode, higher scale, smaller remaining output)
+            // is shrunk to it.
             let size = win.geometry().size;
-            let w = size.w.max(160);
-            let max_x = (area.loc.x + area.size.w - w.min(area.size.w)).max(area.loc.x);
-            let min_y = area.loc.y + tb_h;
-            let max_y = (area.loc.y + area.size.h - 48).max(min_y);
-            let new_loc = Point::from((loc.x.clamp(area.loc.x, max_x), loc.y.clamp(min_y, max_y)));
-            if new_loc != loc {
-                self.relocate_window(&win, new_loc);
+            let fitted = self.fit_floating_window(
+                &win,
+                Some(&target_out),
+                Rectangle::new(loc, size),
+                Placement::Reachable,
+            );
+            if fitted.size != size {
+                Self::request_floating_size(&win, fitted.size);
+            }
+            if fitted.loc != loc {
+                self.relocate_window(&win, fitted.loc);
             }
             self.sync_window_preferred_scale(&win, &target_out);
         }
@@ -2024,22 +2041,21 @@ impl VexelState {
             let old_area = self.usable_work_area_for(cur_out.as_ref());
             let new_area = self.usable_work_area_for(Some(&target_out));
             let loc = self.space.element_location(window).unwrap_or(old_area.loc);
-            let tb_h = if self.window_has_ssd(window) {
-                self.theme.geometry.titlebar_height.max(26) as i32
-            } else {
-                0
-            };
+            let tb_h = self.window_frame(window).titlebar;
             let rel_x = (loc.x - old_area.loc.x).max(0);
             let rel_y = (loc.y - old_area.loc.y).max(tb_h);
             let size = window.geometry().size;
-            let nx = (new_area.loc.x + rel_x)
-                .min((new_area.loc.x + new_area.size.w - size.w.max(160)).max(new_area.loc.x));
-            let ny = (new_area.loc.y + rel_y).clamp(
-                new_area.loc.y + tb_h,
-                (new_area.loc.y + new_area.size.h - 48).max(new_area.loc.y + tb_h),
+            // The same spot on the other monitor; shrunk if that one is smaller.
+            let wanted = Rectangle::new(
+                Point::from((new_area.loc.x + rel_x, new_area.loc.y + rel_y)),
+                size,
             );
-            self.space
-                .map_element(window.clone(), Point::from((nx, ny)), true);
+            let fitted =
+                self.fit_floating_window(window, Some(&target_out), wanted, Placement::Reachable);
+            if fitted.size != size {
+                Self::request_floating_size(window, fitted.size);
+            }
+            self.space.map_element(window.clone(), fitted.loc, true);
         }
         self.notify_shell("windows_changed");
         self.mark_dirty();
@@ -2084,6 +2100,13 @@ impl VexelState {
                                 ((area.size.w * 2) / 3, (area.size.h * 2) / 3).into(),
                             )
                         });
+                    // Remembered on a larger output or at a lower scale, maybe.
+                    let restore = self.fit_floating_window(
+                        window,
+                        out.as_ref(),
+                        restore,
+                        Placement::Reachable,
+                    );
                     self.raise_window(window);
                     if let Some(toplevel) = window.toplevel() {
                         toplevel.with_pending_state(|s| {
@@ -2222,6 +2245,9 @@ impl VexelState {
                     ((area.size.w * 2) / 3, (area.size.h * 2) / 3).into(),
                 )
             });
+            // Remembered on a larger output or at a lower scale, maybe.
+            let restore =
+                self.fit_floating_window(window, out.as_ref(), restore, Placement::Reachable);
             toplevel.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Maximized);
                 state.size = Some(restore.size);
@@ -2809,6 +2835,8 @@ impl VexelState {
         ));
 
         let area = self.usable_work_area_for(output);
+        let frame = self.window_frame(window);
+        let min_size = Self::window_min_fit_size(window);
         let meta = self.window_meta.entry(key).or_insert_with(|| {
             let id = self.next_window_id;
             self.next_window_id += 1;
@@ -2854,6 +2882,8 @@ impl VexelState {
                 )
             });
             meta.snap = None;
+            // Remembered on a larger output or at a lower scale, maybe.
+            let rect = fit_floating_rect(area, rect, frame, min_size, Placement::Reachable);
             (rect.loc, rect.size)
         } else {
             meta.snap = Some(zone);
@@ -2929,6 +2959,15 @@ impl VexelState {
                 .map(|r| r.size)
                 .filter(|s| s.w >= 200 && s.h >= 120)
                 .unwrap_or_else(|| Size::from((720, 460)));
+            // Never larger than the work area it is dragged on; the pointer places it.
+            let restore_size = self
+                .fit_floating_window(
+                    window,
+                    out.as_ref(),
+                    Rectangle::new(old_loc, restore_size),
+                    Placement::Reachable,
+                )
+                .size;
 
             let ratio_x = if old_size.w > 0 {
                 ((pointer_loc.x - old_loc.x as f64) / old_size.w as f64).clamp(0.05, 0.95)
@@ -3328,26 +3367,14 @@ impl VexelState {
                         meta.initial_clamped = true;
                         meta.pending_center = false;
                     }
-                    let out = self
-                        .output_for_window(&window)
-                        .or_else(|| self.active_output());
-                    let area = self.usable_work_area_for(out.as_ref());
-                    let tb_h = if self.window_has_ssd(&window) {
-                        self.theme.geometry.titlebar_height.max(26) as i32
-                    } else {
-                        0
-                    };
-
                     let parent_wl = with_states(surface, |states| {
                         states
                             .data_map
                             .get::<XdgToplevelSurfaceData>()
                             .and_then(|d| d.lock().unwrap().parent.clone())
                     });
-                    let mut target = self.space.element_location(&window).unwrap_or(area.loc);
-                    if let Some(pwl) = parent_wl {
-                        if let Some(parent_win) = self
-                            .space
+                    let parent_win = parent_wl.and_then(|pwl| {
+                        self.space
                             .elements()
                             .find(|w| {
                                 w.toplevel()
@@ -3355,24 +3382,58 @@ impl VexelState {
                                     .unwrap_or(false)
                             })
                             .cloned()
-                        {
-                            if let Some(ploc) = self.space.element_location(&parent_win) {
-                                let psize = parent_win.geometry().size;
-                                target.x = ploc.x + (psize.w - geo_size.w) / 2;
-                                target.y = ploc.y + (psize.h - geo_size.h) / 2;
-                            }
+                    });
+                    // The output the window was placed on: its cascade slot lies inside
+                    // that output's work area, while the centre of a window that is too
+                    // large may already be on the neighbouring output. Dialogs go where
+                    // their parent is.
+                    let placed = self.space.element_location(&window);
+                    let out = match (&parent_win, placed) {
+                        (Some(parent), _) => self.output_for_window(parent),
+                        (None, Some(loc)) => self.output_at(loc.to_f64()),
+                        (None, None) => self.active_output(),
+                    };
+                    let area = self.usable_work_area_for(out.as_ref());
+                    let tb_h = self.window_frame(&window).titlebar;
+
+                    // The size the window is going to have: the one a window rule just
+                    // asked for, else the one the client chose — shrunk to the work area
+                    // if it is larger (small or highly scaled screens).
+                    let asked = window
+                        .toplevel()
+                        .and_then(|t| t.with_pending_state(|s| s.size))
+                        .filter(|s| s.w > 0 && s.h > 0);
+                    let wanted = asked.unwrap_or(geo_size);
+                    let mut target = placed.unwrap_or(area.loc);
+                    let size = self
+                        .fit_floating_window(
+                            &window,
+                            out.as_ref(),
+                            Rectangle::new(target, wanted),
+                            Placement::Inside,
+                        )
+                        .size;
+                    if let Some(parent_win) = parent_win {
+                        if let Some(ploc) = self.space.element_location(&parent_win) {
+                            let psize = parent_win.geometry().size;
+                            target.x = ploc.x + (psize.w - size.w) / 2;
+                            target.y = ploc.y + (psize.h - size.h) / 2;
                         }
                     } else if wants_center {
-                        target.x = area.loc.x + (area.size.w - geo_size.w) / 2;
-                        target.y = area.loc.y + tb_h + (area.size.h - geo_size.h - tb_h) / 2;
+                        target.x = area.loc.x + (area.size.w - size.w) / 2;
+                        target.y = area.loc.y + tb_h + (area.size.h - size.h - tb_h) / 2;
                     }
 
-                    let max_x = (area.loc.x + area.size.w - geo_size.w).max(area.loc.x);
-                    let min_y = area.loc.y + tb_h;
-                    let max_y = (area.loc.y + area.size.h - geo_size.h).max(min_y);
-                    target.x = target.x.clamp(area.loc.x, max_x);
-                    target.y = target.y.clamp(min_y, max_y);
-                    self.space.map_element(window.clone(), target, true);
+                    let fitted = self.fit_floating_window(
+                        &window,
+                        out.as_ref(),
+                        Rectangle::new(target, wanted),
+                        Placement::Inside,
+                    );
+                    if fitted.size != wanted {
+                        Self::request_floating_size(&window, fitted.size);
+                    }
+                    self.space.map_element(window.clone(), fitted.loc, true);
                 }
             }
 
@@ -4134,6 +4195,49 @@ mod tests {
         assert!(!state.window_is_fullscreen(&window));
         assert_eq!(meta_of(&state, &window).snap, Some(SnapZone::Left));
         assert_eq!(meta_of(&state, &window).saved_geometry, saved);
+    }
+
+    #[test]
+    fn a_restored_floating_size_is_fitted_to_the_work_area() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, window) = client.toplevel(&mut display, &mut state);
+        let out = state.primary_output().unwrap();
+        let area = state.usable_work_area_for(Some(&out));
+        let key = VexelState::window_key(&window).unwrap();
+        let pending_size = |window: &Window| {
+            window
+                .toplevel()
+                .unwrap()
+                .with_pending_state(|s| s.size)
+                .unwrap()
+        };
+
+        // Maximized on a large screen; the screen it is restored on is smaller than the
+        // floating geometry it remembers (other monitor, higher scale).
+        state.snap_window(&window, SnapZone::Maximize);
+        let remembered = Rectangle::new((3000, 2000).into(), (4000, 3000).into());
+        state.window_meta.get_mut(&key).unwrap().saved_geometry = Some(remembered);
+        state.snap_window(&window, SnapZone::Maximize);
+        assert_eq!(meta_of(&state, &window).snap, None);
+        let (_, loc, _) = meta_of(&state, &window).pending_location.unwrap();
+        assert_eq!(Rectangle::new(loc, pending_size(&window)), area);
+
+        // The same when it leaves fullscreen.
+        state.set_window_fullscreen(&window, Some(&out), true);
+        state.window_meta.get_mut(&key).unwrap().saved_geometry = Some(remembered);
+        state.set_window_fullscreen(&window, None, false);
+        let (_, loc, _) = meta_of(&state, &window).pending_location.unwrap();
+        assert_eq!(Rectangle::new(loc, pending_size(&window)), area);
+
+        // A remembered geometry that fits comes back unchanged.
+        state.snap_window(&window, SnapZone::Left);
+        let fits = Rectangle::new((200, 150).into(), (900, 600).into());
+        state.window_meta.get_mut(&key).unwrap().saved_geometry = Some(fits);
+        state.snap_window(&window, SnapZone::Maximize);
+        state.snap_window(&window, SnapZone::Maximize);
+        let (_, loc, _) = meta_of(&state, &window).pending_location.unwrap();
+        assert_eq!(Rectangle::new(loc, pending_size(&window)), fits);
     }
 
     #[test]
