@@ -105,10 +105,13 @@ struct TaskMgrApp {
     filter_input: TextInput,
     filter_focused: bool,
     paused_refresh: bool,
-    /// Signal awaiting confirmation: (pid, name, signal number, signal name)
-    pending_kill: Option<(i32, String, i32, String)>,
+    /// Signal awaiting confirmation: (pid, start time, name, signal number, signal name)
+    pending_kill: Option<(i32, u64, String, i32, String)>,
     dragging_scrollbar: Option<f32>,
     selected_pid: Option<i32>,
+    /// Start time of the selected process as listed when it was selected; a different
+    /// process that later gets the same pid is not the selection.
+    selected_start: u64,
     services: Vec<UserServiceInfo>,
     selected_service: Option<usize>,
     scroll_row: usize,
@@ -218,11 +221,38 @@ impl TaskMgrApp {
         }
     }
 
+    /// Selects the listed process `pid` (or nothing), remembering its start time.
+    fn select_pid(&mut self, pid: Option<i32>) {
+        let entry = pid.and_then(|pid| self.snapshot.processes.iter().find(|p| p.pid == pid));
+        self.selected_start = entry.map_or(0, |p| p.starttime);
+        self.selected_pid = entry.map(|p| p.pid);
+    }
+
+    /// Pid, start time and name of the selected process.
+    fn selected_process(&self) -> Option<(i32, u64, String)> {
+        let pid = self.selected_pid?;
+        let name = self
+            .snapshot
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| format!("PID {pid}"));
+        Some((pid, self.selected_start, name))
+    }
+
     fn clamp_selection_and_scroll(&mut self) {
         let pids = self.current_list_pids();
         if let Some(sel) = self.selected_pid {
-            if !pids.contains(&sel) {
+            let same_process = pids.contains(&sel)
+                && self
+                    .snapshot
+                    .processes
+                    .iter()
+                    .any(|p| p.pid == sel && p.starttime == self.selected_start);
+            if !same_process {
                 // Do NOT jump selection to row 0 when a process exits — avoids killing an unintended process!
+                // The same goes for a new process that happens to get the old pid.
                 self.selected_pid = None;
             }
         }
@@ -232,27 +262,20 @@ impl TaskMgrApp {
     }
 
     fn request_sigkill(&mut self) {
-        let Some(pid) = self.selected_pid else {
+        let Some((pid, start, proc_name)) = self.selected_process() else {
             self.set_status(vexel_i18n::t("taskmgr.status_no_proc"));
             return;
         };
-        let proc_name = self
-            .snapshot
-            .processes
-            .iter()
-            .find(|p| p.pid == pid)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| format!("PID {pid}"));
-        self.pending_kill = Some((pid, proc_name, libc::SIGKILL, "SIGKILL".to_string()));
+        self.pending_kill = Some((pid, start, proc_name, libc::SIGKILL, "SIGKILL".to_string()));
         self.renderer.hovered_confirm = None;
         self.dirty = true;
     }
 
     fn execute_pending_kill(&mut self) {
-        let Some((pid, proc_name, sig, sig_name)) = self.pending_kill.take() else {
+        let Some((pid, start, proc_name, sig, sig_name)) = self.pending_kill.take() else {
             return;
         };
-        match send_signal(pid, sig) {
+        match send_signal(pid, start, sig) {
             Ok(()) => {
                 self.set_status(vexel_i18n::tf(
                     "taskmgr.status_signal_sent",
@@ -332,7 +355,7 @@ impl TaskMgrApp {
             .and_then(|pid| pids.iter().position(|&p| p == pid))
             .unwrap_or(0);
         let next_idx = (cur_idx as isize + delta).clamp(0, pids.len() as isize - 1) as usize;
-        self.selected_pid = Some(pids[next_idx]);
+        self.select_pid(Some(pids[next_idx]));
 
         let vis = self.renderer.visible_rows.max(1);
         if next_idx < self.scroll_row {
@@ -344,27 +367,20 @@ impl TaskMgrApp {
     }
 
     fn apply_signal(&mut self, sig: i32, sig_name: &str) {
-        let Some(pid) = self.selected_pid else {
+        let Some((pid, start, proc_name)) = self.selected_process() else {
             self.set_status(vexel_i18n::t("taskmgr.status_no_proc"));
             return;
         };
-        let proc_name = self
-            .snapshot
-            .processes
-            .iter()
-            .find(|p| p.pid == pid)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| format!("PID {pid}"));
 
         // A stray `k` or Del must not take the whole session down: ask first
         if metrics::is_session_critical(pid, &proc_name) {
-            self.pending_kill = Some((pid, proc_name, sig, sig_name.to_string()));
+            self.pending_kill = Some((pid, start, proc_name, sig, sig_name.to_string()));
             self.renderer.hovered_confirm = None;
             self.dirty = true;
             return;
         }
 
-        match send_signal(pid, sig) {
+        match send_signal(pid, start, sig) {
             Ok(()) => {
                 self.set_status(vexel_i18n::tf(
                     "taskmgr.status_signal_sent",
@@ -489,7 +505,7 @@ impl TaskMgrApp {
             TaskMgrHit::SortCol(col) => self.toggle_sort(col),
             TaskMgrHit::ProcRow(pid) => {
                 self.set_filter_focus(false);
-                self.selected_pid = Some(pid);
+                self.select_pid(Some(pid));
                 self.dirty = true;
             }
             TaskMgrHit::SvcRow(idx) => {
@@ -581,15 +597,15 @@ impl TaskMgrApp {
             ""
         };
 
-        let confirm_kill =
-            self.pending_kill
-                .as_ref()
-                .map(|(pid, name, _, sig_name)| ConfirmSignal {
-                    pid: *pid,
-                    name: name.as_str(),
-                    signal: sig_name.as_str(),
-                    session_critical: metrics::is_session_critical(*pid, name),
-                });
+        let confirm_kill = self
+            .pending_kill
+            .as_ref()
+            .map(|(pid, _, name, _, sig_name)| ConfirmSignal {
+                pid: *pid,
+                name: name.as_str(),
+                signal: sig_name.as_str(),
+                session_critical: metrics::is_session_critical(*pid, name),
+            });
 
         let state = RenderState {
             theme: &self.theme,
@@ -971,13 +987,13 @@ impl KeyboardHandler for TaskMgrApp {
             }
             Keysym::Home => {
                 let pids = self.current_list_pids();
-                self.selected_pid = pids.first().copied();
+                self.select_pid(pids.first().copied());
                 self.scroll_row = 0;
                 self.dirty = true;
             }
             Keysym::End => {
                 let pids = self.current_list_pids();
-                self.selected_pid = pids.last().copied();
+                self.select_pid(pids.last().copied());
                 let vis = self.renderer.visible_rows.max(1);
                 self.scroll_row = pids.len().saturating_sub(vis);
                 self.dirty = true;
@@ -1256,7 +1272,7 @@ fn main() {
     let mut sampler = MetricsSampler::new();
     let snapshot = sampler.sample(ProcSortCol::Cpu, false, "", true);
     let all_processes = Vec::new();
-    let first_pid = snapshot.processes.first().map(|p| p.pid);
+    let first = snapshot.processes.first().map(|p| (p.pid, p.starttime));
     let mut filter_input = TextInput::new();
     filter_input.focused = false;
 
@@ -1289,7 +1305,8 @@ fn main() {
         paused_refresh: false,
         pending_kill: None,
         dragging_scrollbar: None,
-        selected_pid: first_pid,
+        selected_pid: first.map(|(pid, _)| pid),
+        selected_start: first.map_or(0, |(_, start)| start),
         services: if initial_tab == TaskMgrTab::Services {
             list_user_services()
         } else {

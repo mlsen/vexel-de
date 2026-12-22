@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +109,9 @@ pub enum ProcSortCol {
 #[derive(Debug, Clone)]
 pub struct ProcEntry {
     pub pid: i32,
+    /// Start time in clock ticks since boot: together with the pid it identifies the
+    /// process, the pid alone is reused once the process is gone.
+    pub starttime: u64,
     pub name: String,
     pub cmdline: String,
     pub state: char,
@@ -186,7 +190,8 @@ struct PssCacheEntry {
 pub struct MetricsSampler {
     prev_total: CpuTicks,
     prev_cores: Vec<CpuTicks>,
-    prev_proc_ticks: HashMap<i32, u64>,
+    /// pid -> (start time, CPU ticks) at the last process scan.
+    prev_proc_ticks: HashMap<i32, (u64, u64)>,
     /// Total CPU ticks at the last process scan: the denominator for per-process
     /// CPU%, which must span the same interval as `prev_proc_ticks` (samples on
     /// the Services tab update `prev_total` without scanning processes).
@@ -296,7 +301,13 @@ impl MetricsSampler {
                     read_proc_entry(pid, self.page_size_kib, &mut self.identities)
                 {
                     total_threads = total_threads.saturating_add(proc_entry.threads);
-                    if let Some(&prev_t) = self.prev_proc_ticks.get(&pid) {
+                    // Only against the same process: a pid reused since the last scan would
+                    // otherwise be charged the difference to its predecessor's ticks.
+                    if let Some(&(_, prev_t)) = self
+                        .prev_proc_ticks
+                        .get(&pid)
+                        .filter(|(prev_start, _)| *prev_start == starttime)
+                    {
                         if total_delta > 0 {
                             let dp = ticks.saturating_sub(prev_t);
                             proc_entry.cpu_pct =
@@ -332,7 +343,7 @@ impl MetricsSampler {
                             vexel_core_pss_kib += mem;
                         }
                     }
-                    new_proc_ticks.insert(pid, ticks);
+                    new_proc_ticks.insert(pid, (starttime, ticks));
                     all_procs.push(proc_entry);
                 }
             }
@@ -418,18 +429,52 @@ pub fn sort_processes(list: &mut [ProcEntry], col: ProcSortCol, asc: bool) {
     });
 }
 
-pub fn send_signal(pid: i32, sig: i32) -> Result<(), String> {
+/// Sends `sig` to the process that had `pid` *and* `starttime` when it was listed.
+///
+/// The list is up to a second old (much older while refresh is paused or a confirmation
+/// is open), and a pid is handed out again after its process exits. The process is
+/// therefore pinned with a pidfd first; if it then still has the listed start time, the
+/// signal goes through the pidfd and cannot reach any other process.
+pub fn send_signal(pid: i32, starttime: u64, sig: i32) -> Result<(), String> {
     if pid <= 1 || pid == std::process::id() as i32 {
         return Err(vexel_i18n::t("taskmgr.protected_proc"));
     }
-    let ret = unsafe { libc::kill(pid, sig) };
+    let fail = |err: std::io::Error| format!("Signal fehlgeschlagen: {err}");
+    let gone = || fail(std::io::Error::from_raw_os_error(libc::ESRCH));
+
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOSYS) {
+            return Err(fail(err));
+        }
+        // Kernel without pidfds (< 5.3): check as late as possible, then signal by pid.
+        if read_proc_starttime(pid) != Some(starttime) {
+            return Err(gone());
+        }
+        return if unsafe { libc::kill(pid, sig) } == 0 {
+            Ok(())
+        } else {
+            Err(fail(std::io::Error::last_os_error()))
+        };
+    }
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+    if read_proc_starttime(pid) != Some(starttime) {
+        return Err(gone());
+    }
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
     if ret == 0 {
         Ok(())
     } else {
-        Err(format!(
-            "Signal fehlgeschlagen: {}",
-            std::io::Error::last_os_error()
-        ))
+        Err(fail(std::io::Error::last_os_error()))
     }
 }
 
@@ -555,12 +600,9 @@ fn display_name(comm: &str, cmdline: Option<&str>) -> String {
     comm.to_string()
 }
 
-fn read_proc_entry(
-    pid: i32,
-    page_size_kib: u64,
-    identities: &mut HashMap<i32, ProcIdentity>,
-) -> Option<(ProcEntry, u64, u64)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+/// Splits `/proc/<pid>/stat` into the comm (which may itself contain spaces and
+/// parentheses) and the fields after it, starting with the state.
+fn split_proc_stat(stat: &str) -> Option<(&str, Vec<&str>)> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     if close <= open {
@@ -572,6 +614,23 @@ fn read_proc_entry(
     if fields.len() < 22 {
         return None;
     }
+    Some((comm, fields))
+}
+
+/// Start time (clock ticks since boot) of the process that has `pid` right now.
+fn read_proc_starttime(pid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = split_proc_stat(&stat)?;
+    fields[19].parse().ok()
+}
+
+fn read_proc_entry(
+    pid: i32,
+    page_size_kib: u64,
+    identities: &mut HashMap<i32, ProcIdentity>,
+) -> Option<(ProcEntry, u64, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (comm, fields) = split_proc_stat(&stat)?;
     let state = fields[0].chars().next().unwrap_or('?');
     let utime: u64 = fields[11].parse().unwrap_or(0);
     let stime: u64 = fields[12].parse().unwrap_or(0);
@@ -612,6 +671,7 @@ fn read_proc_entry(
     Some((
         ProcEntry {
             pid,
+            starttime,
             name: ident.name.clone(),
             cmdline: ident.cmdline.clone(),
             state,
@@ -678,6 +738,42 @@ mod tests {
         assert!(is_session_critical(2549, "vexel-shell"));
         assert!(!is_session_critical(7441, "vexel-taskmgr"));
         assert!(!is_session_critical(4242, "firefox"));
+    }
+
+    #[test]
+    fn stat_comm_may_contain_spaces_and_parentheses() {
+        let stat =
+            "4242 (tmux: server (1) x) S 1 4242 4242 0 -1 4194560 100 0 0 0 7 3 0 0 20 0 1 0 \
+                    987654 1000000 250 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0";
+        let (comm, fields) = split_proc_stat(stat).unwrap();
+        assert_eq!(comm, "tmux: server (1) x");
+        assert_eq!(fields[0], "S");
+        assert_eq!(fields[11], "7"); // utime
+        assert_eq!(fields[19], "987654"); // starttime
+        assert_eq!(fields[21], "250"); // rss pages
+        assert!(split_proc_stat("4242 (truncated) S 1 2").is_none());
+    }
+
+    #[test]
+    fn signal_only_reaches_the_listed_process() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as i32;
+        let start = read_proc_starttime(pid).expect("child is running");
+
+        // Same pid, other start time: what the list showed is gone, the pid was reused.
+        assert!(send_signal(pid, start + 1, libc::SIGTERM).is_err());
+        assert!(child.try_wait().unwrap().is_none(), "wrong process hit");
+
+        send_signal(pid, start, libc::SIGTERM).expect("signal the listed process");
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+
+        // Reaped: the pid no longer exists at all.
+        assert!(send_signal(pid, start, libc::SIGTERM).is_err());
+        assert!(send_signal(1, 0, libc::SIGTERM).is_err());
     }
 
     #[test]
