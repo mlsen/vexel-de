@@ -18,3 +18,7 @@ vexel-protocol.workspace = true
 vexel-ui.workspace = true
 wayland-client = "0.31"
 zbus = "5"
+
+[dev-dependencies]
+# Peer-to-peer connections: the tests stand in for bluetoothd without a bus.
+zbus = { version = "5", features = ["p2p"] }

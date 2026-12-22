@@ -296,6 +296,11 @@ pub enum SettingsHit {
     SetManagedKernel(Option<String>),
     /// Service id from `MANAGED_SERVICES`.
     ToggleManagedService(&'static str),
+    /// Answer the prompt of the Bluetooth pairing in progress with yes / the typed code.
+    BtPairAccept,
+    BtPairCancel,
+    /// The PIN/passkey field of the pairing card; it has the keyboard while it is shown.
+    BtPairInput,
     ApplyManagedNix,
     /// Show the whole excerpt of a failed rebuild, or only its first lines.
     ToggleRebuildLog,
@@ -1666,7 +1671,17 @@ mod tests {
         let host = read_host_info();
         let audio_net = AudioNetStatus::default();
         let net = NetPageState::default();
-        let bt = BtPageState::default();
+        // A device that wants its PIN typed here is being paired.
+        let mut bt = BtPageState {
+            loaded_once: true,
+            ..Default::default()
+        };
+        bt.snapshot.available = true;
+        bt.snapshot.powered = true;
+        let mut pairing = crate::bt_pair::PairDialog::new("AA:BB:CC:DD:EE:FF", "Keyboard K380");
+        pairing.on_prompt(crate::bt_pair::PairPrompt::EnterPin);
+        pairing.push_char('0');
+        bt.pairing = Some(pairing);
         let audio = AudioPageState::default();
         let power = PowerPageState::default();
         let time = TimePageState::default();
@@ -1703,6 +1718,18 @@ mod tests {
         let mut search_in = TextInput::new();
         let mut cmd_in = TextInput::new();
         let mut dd_filter = TextInput::new();
+
+        // `VEXEL_DUMP_PAGES=<dir>` writes what was drawn, to look at it.
+        let dump = |name: &str, canvas: &Canvas| {
+            if let Some(dir) = std::env::var_os("VEXEL_DUMP_PAGES") {
+                let mut ppm =
+                    format!("P6 {} {} 255\n", canvas.width(), canvas.height()).into_bytes();
+                for px in canvas.as_rgba_bytes().chunks(4) {
+                    ppm.extend_from_slice(&px[..3]);
+                }
+                std::fs::write(Path::new(&dir).join(format!("{name}.ppm")), ppm).unwrap();
+            }
+        };
 
         let all_pages = [
             SettingsPage::Appearance,
@@ -1808,14 +1835,18 @@ mod tests {
                 ] {
                     assert!(renderer.hits.iter().any(|h| h.hit == want), "{want:?}");
                 }
-                if let Some(dir) = std::env::var_os("VEXEL_DUMP_REBUILD") {
-                    let mut ppm =
-                        format!("P6 {} {} 255\n", canvas.width(), canvas.height()).into_bytes();
-                    for px in canvas.as_rgba_bytes().chunks(4) {
-                        ppm.extend_from_slice(&px[..3]);
-                    }
-                    std::fs::write(Path::new(&dir).join("rebuild-failed.ppm"), ppm).unwrap();
+                dump("rebuild-failed", &canvas);
+            }
+            if page == SettingsPage::Bluetooth {
+                // The pairing card with its field and both buttons.
+                for want in [
+                    SettingsHit::BtPairInput,
+                    SettingsHit::BtPairAccept,
+                    SettingsHit::BtPairCancel,
+                ] {
+                    assert!(renderer.hits.iter().any(|h| h.hit == want), "{want:?}");
                 }
+                dump("bt-pairing", &canvas);
             }
         }
     }

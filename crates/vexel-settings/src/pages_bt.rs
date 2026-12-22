@@ -1,6 +1,7 @@
 use vexel_protocol::sys::bluetooth::BluetoothSnapshot;
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
+use crate::bt_pair::{format_passkey, PairDialog, PairPrompt, PASSKEY_DIGITS};
 use crate::design_b::ActionBtnStyle;
 use crate::ui::{SettingsHit, SettingsRenderer, UiState};
 
@@ -9,6 +10,8 @@ pub struct BtPageState {
     pub snapshot: BluetoothSnapshot,
     pub loading: bool,
     pub loaded_once: bool,
+    /// The device being paired and what BlueZ currently asks about it.
+    pub pairing: Option<PairDialog>,
 }
 
 impl SettingsRenderer {
@@ -128,6 +131,29 @@ impl SettingsRenderer {
             );
             self.track_bottom(cy + 40.0 * s);
             return;
+        }
+
+        if let Some(dialog) = bt.pairing.as_ref() {
+            cy = self.draw_pair_card(
+                canvas,
+                text,
+                s,
+                x,
+                cy,
+                w,
+                dialog,
+                st,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+            );
         }
 
         // Section 1: Adapter Switches (replaces header pills!)
@@ -451,5 +477,318 @@ impl SettingsRenderer {
                 self.draw_row_divider(canvas, x, cy - 1.0, w, c_border);
             }
         }
+    }
+}
+
+/// What the pairing card says and offers for the state of `dialog`: the catalogue key of
+/// its text, the code to show large (a passkey or PIN) and the key of the accept button.
+pub(crate) fn pair_card_content(
+    dialog: &PairDialog,
+) -> (&'static str, Option<String>, Option<&'static str>) {
+    if dialog.cancelling {
+        return ("settings.bluetooth.pair_cancelling", None, None);
+    }
+    if dialog.answered {
+        return ("settings.bluetooth.pair_sending", None, None);
+    }
+    match &dialog.prompt {
+        None => ("settings.bluetooth.pair_waiting", None, None),
+        Some(PairPrompt::ConfirmPasskey(passkey)) => (
+            "settings.bluetooth.pair_confirm",
+            Some(format_passkey(*passkey)),
+            Some("settings.bluetooth.pair_confirm_yes"),
+        ),
+        Some(PairPrompt::TypePasskey { passkey, .. }) => (
+            "settings.bluetooth.pair_type_passkey",
+            Some(format_passkey(*passkey)),
+            None,
+        ),
+        Some(PairPrompt::TypePin(pin)) => {
+            ("settings.bluetooth.pair_type_pin", Some(pin.clone()), None)
+        }
+        Some(PairPrompt::EnterPin) => (
+            "settings.bluetooth.pair_enter_pin",
+            None,
+            Some("settings.bluetooth.pair"),
+        ),
+        Some(PairPrompt::EnterPasskey) => (
+            "settings.bluetooth.pair_enter_passkey",
+            None,
+            Some("settings.bluetooth.pair"),
+        ),
+        Some(PairPrompt::Authorize) => (
+            "settings.bluetooth.pair_authorize",
+            None,
+            Some("settings.bluetooth.pair"),
+        ),
+    }
+}
+
+impl SettingsRenderer {
+    /// The card for the pairing in progress, above the device lists. Returns the y below it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pair_card(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &mut TextEngine,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        dialog: &PairDialog,
+        st: &UiState<'_>,
+        c_bg: Color,
+        c_surface: Color,
+        c_border: Color,
+        c_accent: Color,
+        c_accent_txt: Color,
+        c_text: Color,
+        c_text_sec: Color,
+        c_muted: Color,
+        c_ok: Color,
+        c_err: Color,
+    ) -> f32 {
+        let ui_font = Some(st.theme.typography.ui_font.as_str());
+        let mono_font = Some(st.theme.typography.mono_font.as_str());
+        let (body_key, code, accept_key) = pair_card_content(dialog);
+        let wants_input = dialog.awaits_input();
+
+        let pad = 12.0 * s;
+        let inner_w = (w - pad * 2.0).max(80.0 * s);
+        let body = vexel_i18n::t(body_key);
+        let body_style = TextStyle {
+            font_family: ui_font,
+            size: 12.0 * s,
+            color: c_text_sec,
+            align: TextAlign::Left,
+            ..Default::default()
+        };
+        let body_h = text
+            .measure_wrapped_height(&body, inner_w as i32, 1.35, body_style)
+            .max((17.0 * s) as i32) as f32;
+        let code_h = if code.is_some() { 40.0 * s } else { 0.0 };
+        let input_h = if wants_input { 38.0 * s } else { 0.0 };
+        let error_h = if dialog.input_error { 18.0 * s } else { 0.0 };
+        let btn_h = 28.0 * s;
+        let card_h = pad + 22.0 * s + body_h + code_h + input_h + error_h + 8.0 * s + btn_h + pad;
+
+        canvas.fill_rounded_rect(x, y, w, card_h, 6.0 * s, c_surface.with_alpha(110));
+        canvas.stroke_rounded_rect(x, y, w, card_h, 6.0 * s, 1.3 * s, c_accent);
+
+        let mut cy = y + pad;
+        text.draw_text_ellipsized(
+            canvas,
+            &vexel_i18n::tf("settings.bluetooth.pair_title", &[("name", &dialog.name)]),
+            (x + pad) as i32,
+            cy as i32,
+            inner_w as i32,
+            (20.0 * s) as i32,
+            TextStyle {
+                font_family: ui_font,
+                size: 12.6 * s,
+                bold: true,
+                color: c_text,
+                align: TextAlign::Left,
+                ..Default::default()
+            },
+        );
+        cy += 22.0 * s;
+        text.draw_text_wrapped(
+            canvas,
+            &body,
+            (x + pad) as i32,
+            cy as i32,
+            inner_w as i32,
+            body_h as i32,
+            1.35,
+            body_style,
+        );
+        cy += body_h;
+
+        if let Some(code) = code {
+            // Digits the device has received so far, for a passkey typed on a keyboard.
+            let progress = match dialog.prompt {
+                Some(PairPrompt::TypePasskey { entered, .. }) => {
+                    let done = (entered as usize).min(PASSKEY_DIGITS);
+                    format!(
+                        "    {}{}",
+                        "●".repeat(done),
+                        "○".repeat(PASSKEY_DIGITS - done)
+                    )
+                }
+                _ => String::new(),
+            };
+            text.draw_text(
+                canvas,
+                &format!("{code}{progress}"),
+                (x + pad) as i32,
+                (cy + 4.0 * s) as i32,
+                inner_w as i32,
+                (32.0 * s) as i32,
+                TextStyle {
+                    font_family: mono_font,
+                    monospace: true,
+                    size: 22.0 * s,
+                    bold: true,
+                    color: c_text,
+                    align: TextAlign::Left,
+                },
+            );
+            cy += code_h;
+        }
+
+        if wants_input {
+            self.draw_inline_field(
+                canvas,
+                text,
+                s,
+                x + pad,
+                cy + 6.0 * s,
+                (220.0 * s).min(inner_w),
+                28.0 * s,
+                &format!("{}|", dialog.input),
+                false,
+                true,
+                c_bg,
+                if dialog.input_error { c_err } else { c_border },
+                if dialog.input_error { c_err } else { c_accent },
+                c_text,
+                c_muted,
+                mono_font,
+                SettingsHit::BtPairInput,
+            );
+            cy += input_h;
+        }
+        if dialog.input_error {
+            let key = match dialog.prompt {
+                Some(PairPrompt::EnterPasskey) => "settings.bluetooth.pair_bad_passkey",
+                _ => "settings.bluetooth.pair_bad_pin",
+            };
+            text.draw_text(
+                canvas,
+                &vexel_i18n::t(key),
+                (x + pad) as i32,
+                cy as i32,
+                inner_w as i32,
+                (16.0 * s) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.0 * s,
+                    color: c_err,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+            cy += error_h;
+        }
+
+        cy += 8.0 * s;
+        let mut bx = x + pad;
+        let mut buttons: Vec<(String, SettingsHit, ActionBtnStyle, f32)> = Vec::with_capacity(2);
+        if let Some(key) = accept_key.filter(|_| dialog.awaits_answer()) {
+            buttons.push((
+                vexel_i18n::t(key),
+                SettingsHit::BtPairAccept,
+                ActionBtnStyle::Primary,
+                130.0,
+            ));
+        }
+        if !dialog.cancelling {
+            buttons.push((
+                vexel_i18n::t("common.cancel"),
+                SettingsHit::BtPairCancel,
+                ActionBtnStyle::Secondary,
+                110.0,
+            ));
+        }
+        for (label, hit, style, bw) in buttons {
+            let bw = bw * s;
+            self.draw_action_btn(
+                canvas,
+                text,
+                s,
+                bx,
+                cy,
+                bw,
+                btn_h,
+                &label,
+                style,
+                st.hovered == Some(&hit),
+                hit,
+                c_bg,
+                c_surface,
+                c_border,
+                c_accent,
+                c_accent_txt,
+                c_text,
+                c_text_sec,
+                c_muted,
+                c_ok,
+                c_err,
+                ui_font,
+            );
+            bx += bw + 10.0 * s;
+        }
+        self.track_bottom(y + card_h);
+        y + card_h + 14.0 * s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_card_offers_what_the_prompt_needs() {
+        let mut d = PairDialog::new("AA:BB:CC:DD:EE:FF", "Pixel 9");
+        assert_eq!(
+            pair_card_content(&d),
+            ("settings.bluetooth.pair_waiting", None, None)
+        );
+
+        d.on_prompt(PairPrompt::ConfirmPasskey(42));
+        assert_eq!(
+            pair_card_content(&d),
+            (
+                "settings.bluetooth.pair_confirm",
+                Some("000 042".to_string()),
+                Some("settings.bluetooth.pair_confirm_yes")
+            )
+        );
+        d.accept();
+        assert_eq!(
+            pair_card_content(&d),
+            ("settings.bluetooth.pair_sending", None, None),
+            "answered: nothing left to press but Cancel"
+        );
+
+        d.on_prompt(PairPrompt::TypePasskey {
+            passkey: 987654,
+            entered: 2,
+        });
+        let (key, code, accept) = pair_card_content(&d);
+        assert_eq!(key, "settings.bluetooth.pair_type_passkey");
+        assert_eq!(code.as_deref(), Some("987 654"));
+        assert_eq!(accept, None, "the device ends this, not a button");
+
+        d.on_prompt(PairPrompt::TypePin("4711".into()));
+        assert_eq!(pair_card_content(&d).1.as_deref(), Some("4711"));
+
+        for prompt in [
+            PairPrompt::EnterPin,
+            PairPrompt::EnterPasskey,
+            PairPrompt::Authorize,
+        ] {
+            d.on_prompt(prompt.clone());
+            let (_, code, accept) = pair_card_content(&d);
+            assert_eq!(code, None, "{prompt:?}");
+            assert_eq!(accept, Some("settings.bluetooth.pair"), "{prompt:?}");
+        }
+
+        d.cancelling = true;
+        assert_eq!(
+            pair_card_content(&d),
+            ("settings.bluetooth.pair_cancelling", None, None)
+        );
     }
 }

@@ -4,10 +4,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use vexel_protocol::ipc::default_socket_path;
+
+use crate::bt_agent::{self, AgentEvent, PairControl};
+use crate::bt_pair::{PairAnswer, PairPrompt};
 use vexel_protocol::sys::audio::{self, AudioSnapshot};
 use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
 use vexel_protocol::sys::datetime::{self, DateTimeSnapshot};
@@ -694,6 +698,12 @@ impl NetworkWorker {
 pub enum BtEvent {
     Snapshot(BluetoothSnapshot, Option<String>),
     Error(String),
+    /// BlueZ asks or shows something while a device is being paired.
+    PairPrompt(PairPrompt),
+    /// BlueZ took its last question back.
+    PairPromptWithdrawn,
+    /// The pairing is over; its result follows as `Snapshot` or `Error`.
+    PairEnded,
 }
 
 enum BtCmd {
@@ -711,12 +721,16 @@ enum BtCmd {
 pub struct BluetoothWorker {
     tx: Sender<BtCmd>,
     rx: Receiver<BtEvent>,
+    /// Reaches the pairing in progress: the worker thread itself is blocked in it.
+    pair_ctl: PairControl,
 }
 
 impl BluetoothWorker {
     pub fn spawn() -> Self {
         let (tx, cmd_rx) = mpsc::channel::<BtCmd>();
         let (ev_tx, rx) = crate::waker::channel::<BtEvent>();
+        let pair_ctl = PairControl::default();
+        let ctl = pair_ctl.clone();
 
         let _ = thread::Builder::new()
             .name("vexel-settings-bt".into())
@@ -768,15 +782,29 @@ impl BluetoothWorker {
                                 let _ = ev_tx.send(BtEvent::Error(e));
                             }
                         },
-                        BtCmd::Pair(mac) => match bluetooth::pair_and_connect(&mac) {
-                            Ok(m) => {
-                                let snap = bluetooth::query_bluetooth_snapshot();
-                                let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
+                        BtCmd::Pair(mac) => {
+                            let prompts = ev_tx.clone();
+                            let notify: bt_agent::Notify = Arc::new(move |ev| {
+                                let _ = prompts.send(match ev {
+                                    AgentEvent::Prompt(p) => BtEvent::PairPrompt(p),
+                                    AgentEvent::Withdrawn => BtEvent::PairPromptWithdrawn,
+                                });
+                            });
+                            let res = bt_agent::pair_device(&mac, notify, &ctl);
+                            let _ = ev_tx.send(BtEvent::PairEnded);
+                            // The list changes either way: a failed attempt can leave the
+                            // device known to BlueZ, a cancelled one removes it again.
+                            let snap = bluetooth::query_bluetooth_snapshot();
+                            match res {
+                                Ok(m) => {
+                                    let _ = ev_tx.send(BtEvent::Snapshot(snap, Some(m)));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(BtEvent::Snapshot(snap, None));
+                                    let _ = ev_tx.send(BtEvent::Error(e));
+                                }
                             }
-                            Err(e) => {
-                                let _ = ev_tx.send(BtEvent::Error(e));
-                            }
-                        },
+                        }
                         BtCmd::Trust(mac, tr) => match bluetooth::set_trusted(&mac, tr) {
                             Ok(m) => {
                                 let snap = bluetooth::query_bluetooth_snapshot();
@@ -799,7 +827,7 @@ impl BluetoothWorker {
                 }
             });
 
-        Self { tx, rx }
+        Self { tx, rx, pair_ctl }
     }
 
     pub fn refresh(&self) {
@@ -821,7 +849,16 @@ impl BluetoothWorker {
         let _ = self.tx.send(BtCmd::Disconnect(mac));
     }
     pub fn pair(&self, mac: String) {
+        self.pair_ctl.reset();
         let _ = self.tx.send(BtCmd::Pair(mac));
+    }
+    /// The user's reply to the prompt of the pairing in progress.
+    pub fn pair_answer(&self, answer: PairAnswer) {
+        self.pair_ctl.answer(answer);
+    }
+    /// Calls the pairing in progress off.
+    pub fn pair_cancel(&self) {
+        self.pair_ctl.cancel();
     }
     pub fn trust(&self, mac: String, trusted: bool) {
         let _ = self.tx.send(BtCmd::Trust(mac, trusted));

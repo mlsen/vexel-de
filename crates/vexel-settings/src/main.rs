@@ -1,4 +1,6 @@
 mod backend;
+mod bt_agent;
+mod bt_pair;
 mod design_b;
 mod disks;
 mod managed_state;
@@ -1328,9 +1330,37 @@ impl SettingsApp {
                 self.mark_dirty();
             }
             SettingsHit::BtPair(mac) => {
-                self.bt_state.loading = true;
-                self.bt_worker.pair(mac);
-                self.mark_dirty();
+                // One pairing at a time: the card of the running one stays.
+                if self.bt_state.pairing.is_none() {
+                    let name = self
+                        .bt_state
+                        .snapshot
+                        .devices
+                        .iter()
+                        .find(|d| d.mac == mac)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| mac.clone());
+                    self.bt_state.pairing = Some(bt_pair::PairDialog::new(mac.clone(), name));
+                    self.bt_worker.pair(mac);
+                    self.page_scroll = 0.0;
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::BtPairAccept => {
+                if let Some(dialog) = self.bt_state.pairing.as_mut() {
+                    if let Some(answer) = dialog.accept() {
+                        self.bt_worker.pair_answer(answer);
+                    }
+                    self.mark_dirty();
+                }
+            }
+            SettingsHit::BtPairInput => {}
+            SettingsHit::BtPairCancel => {
+                if let Some(dialog) = self.bt_state.pairing.as_mut() {
+                    dialog.cancelling = true;
+                    self.bt_worker.pair_cancel();
+                    self.mark_dirty();
+                }
             }
             SettingsHit::BtTrust(mac, trusted) => {
                 self.bt_worker.trust(mac, trusted);
@@ -2604,6 +2634,27 @@ fn main() {
                     app.bt_state.loading = false;
                     app.bt_state.loaded_once = true;
                     app.set_status(err);
+                }
+                BtEvent::PairPrompt(prompt) => {
+                    if let Some(dialog) = app.bt_state.pairing.as_mut() {
+                        dialog.on_prompt(prompt);
+                        // The question needs an answer within BlueZ's timeout: show it.
+                        if app.page != SettingsPage::Bluetooth {
+                            app.select_page(SettingsPage::Bluetooth);
+                        }
+                        app.page_scroll = 0.0;
+                        app.mark_dirty();
+                    }
+                }
+                BtEvent::PairPromptWithdrawn => {
+                    if let Some(dialog) = app.bt_state.pairing.as_mut() {
+                        dialog.on_prompt_withdrawn();
+                        app.mark_dirty();
+                    }
+                }
+                BtEvent::PairEnded => {
+                    app.bt_state.pairing = None;
+                    app.mark_dirty();
                 }
             }
         }

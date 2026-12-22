@@ -437,6 +437,42 @@ impl KeyboardHandler for SettingsApp {
             return;
         }
 
+        // 2b''. Bluetooth pairing card: Escape calls the pairing off, and a PIN or passkey the
+        // device asks for is typed here.
+        if self.page == SettingsPage::Bluetooth {
+            if let Some(dialog) = self.bt_state.pairing.as_mut() {
+                let typing = dialog.awaits_input();
+                match sym {
+                    Keysym::Escape if !dialog.cancelling => {
+                        self.handle_click(SettingsHit::BtPairCancel, 0.0);
+                        return;
+                    }
+                    Keysym::Return | Keysym::KP_Enter if typing => {
+                        self.handle_click(SettingsHit::BtPairAccept, 0.0);
+                        return;
+                    }
+                    Keysym::BackSpace if typing => {
+                        dialog.pop_char();
+                        self.mark_dirty();
+                        return;
+                    }
+                    _ if typing => {
+                        if let Some(ref utf8) = event.utf8 {
+                            let mut changed = false;
+                            for ch in utf8.chars() {
+                                changed |= dialog.push_char(ch);
+                            }
+                            if changed {
+                                self.mark_dirty();
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // 2b'. Users page form fields
         if let Some(field) = self.users_state.focused {
             match sym {
