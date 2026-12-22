@@ -702,6 +702,32 @@ fn unescape_octal(s: &str) -> String {
 /// on different filesystems (EXDEV) does it copy and then delete the source; any
 /// other rename error is returned as is.
 pub fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    match move_entry_inner(src, dst) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // A folder can only move to another parent if it is writable itself (its
+            // `..` entry changes). A read-only folder of ours (a copy from /nix/store,
+            // Go's module cache) is made writable for the move and gets its mode back.
+            let ro_mode = fs::symlink_metadata(src)
+                .ok()
+                .filter(|m| {
+                    m.is_dir() && m.mode() & 0o200 == 0 && m.uid() == unsafe { libc::geteuid() }
+                })
+                .map(|m| m.mode() & 0o7777);
+            let Some(mode) = ro_mode else {
+                return Err(e);
+            };
+            fs::set_permissions(src, fs::Permissions::from_mode(mode | 0o200))?;
+            let res = move_entry_inner(src, dst);
+            let at = if res.is_ok() { dst } else { src };
+            let _ = fs::set_permissions(at, fs::Permissions::from_mode(mode));
+            res
+        }
+        other => other,
+    }
+}
+
+fn move_entry_inner(src: &Path, dst: &Path) -> io::Result<()> {
     match rename_noreplace(src, dst) {
         Ok(()) => return Ok(()),
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}

@@ -539,10 +539,16 @@ mod tests {
         let ro = base.join("data/ro");
         fs::create_dir_all(ro.join("inner")).unwrap();
         fs::write(ro.join("inner/x"), "x").unwrap();
-        let t3 = trash(&ro).unwrap();
-        for d in [t3.join("inner"), t3.clone()] {
+        for d in [ro.join("inner"), ro.clone()] {
             fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
         }
+        // A read-only folder can be trashed and restored (it keeps its mode) ...
+        let t3 = trash(&ro).expect("read-only folder goes to the trash");
+        assert_eq!(fs::metadata(&t3).unwrap().mode() & 0o777, 0o555);
+        assert_eq!(restore(&t3).unwrap(), ro);
+        assert_eq!(fs::metadata(&ro).unwrap().mode() & 0o777, 0o555);
+        // ... and deleted from the trash for good.
+        let t3 = trash(&ro).unwrap();
         delete_item(&t3).expect("read-only folder deleted from the trash");
         assert!(!t3.exists());
         assert_eq!(empty_all(), (2, None));
