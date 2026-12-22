@@ -1927,3 +1927,11 @@ not_now = "The boot loader is being installed. This step cannot be interrupted."
 done_touched = "Installation cancelled. The target disk had already been rewritten: it is incomplete and cannot boot, and what was on it before is gone. Start the installation again to get a working system."
 done_untouched = "Installation cancelled before anything was written to the target disk."
 not_released = "Not everything could be unmounted (see the log). Restart the live system before you try again or remove the disk."
+
+# vexel-greeter (login screen of VEXEL OS, lives in the vexel-os repo)
+[greeter]
+other_user_link = "Other user…"
+back_to_users = "Back to the user list"
+username_placeholder = "User name"
+err_username_missing = "Enter a user name"
+err_credentials = "Incorrect user name or password"

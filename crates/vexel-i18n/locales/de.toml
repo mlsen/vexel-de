@@ -1927,3 +1927,11 @@ not_now = "Der Bootloader wird installiert. Dieser Schritt lässt sich nicht unt
 done_touched = "Installation abgebrochen. Der Ziel-Datenträger war bereits überschrieben: Er ist unvollständig und nicht startfähig, und was vorher darauf war, ist verloren. Starte die Installation erneut, um ein lauffähiges System zu erhalten."
 done_untouched = "Installation abgebrochen, bevor etwas auf den Ziel-Datenträger geschrieben wurde."
 not_released = "Nicht alles ließ sich aushängen (siehe Protokoll). Starte das Live-System neu, bevor du es erneut versuchst oder den Datenträger entfernst."
+
+# vexel-greeter (Anmeldebildschirm von VEXEL OS, liegt im Repo vexel-os)
+[greeter]
+other_user_link = "Anderer Benutzer …"
+back_to_users = "Zurück zur Benutzerliste"
+username_placeholder = "Benutzername"
+err_username_missing = "Bitte einen Benutzernamen eingeben"
+err_credentials = "Benutzername oder Passwort falsch"
