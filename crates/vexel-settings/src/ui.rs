@@ -1515,61 +1515,61 @@ pub(crate) fn filtered_nav_entries(
             SettingsPage::Appearance,
             "TH",
             vexel_i18n::t("settings.nav_appearance"),
-            "appearance theme wallpaper scale color dark light design",
+            "appearance theme wallpaper scale color dark light design aussehen hintergrund hintergrundbild skalierung farbe farbschema dunkel hell mauszeiger cursor",
         ),
         (
             SettingsPage::Fonts,
             "FN",
             vexel_i18n::t("settings.nav_fonts"),
-            "fonts font typography sans mono schrift",
+            "fonts font typography sans mono schrift schriftart schriftgröße",
         ),
         (
             SettingsPage::Displays,
             "DP",
             vexel_i18n::t("settings.nav_displays"),
-            "displays display monitor screen vrr night light scale resolution rotation",
+            "displays display monitor screen vrr night light scale resolution rotation bildschirm anzeige auflösung bildwiederholrate drehung nachtlicht skalierung anordnung",
         ),
         (
             SettingsPage::Input,
             "IN",
             vexel_i18n::t("settings.nav_input"),
-            "input keyboard mouse touchpad layout repeat accel",
+            "input keyboard mouse touchpad layout repeat accel tastatur maus tastaturlayout wiederholrate zeigergeschwindigkeit scrollen",
         ),
         (
             SettingsPage::Desktop,
             "WM",
             vexel_i18n::t("settings.nav_desktop"),
-            "desktop taskbar panel workspaces window rules focus mouse telemetry",
+            "desktop taskbar panel workspaces window rules focus mouse telemetry taskleiste fenster fensterregeln arbeitsflächen fokus",
         ),
         (
             SettingsPage::Keybinds,
             "KB",
             vexel_i18n::t("settings.nav_keybinds"),
-            "keybinds shortcuts hotkeys bindings tasten",
+            "keybinds shortcuts hotkeys bindings tasten tastenkombination kürzel",
         ),
         (
             SettingsPage::Network,
             "NW",
             vexel_i18n::t("settings.nav_network"),
-            "network wifi wlan vpn ethernet ip dns hotspot",
+            "network wifi wlan vpn ethernet ip dns hotspot netzwerk internet lan verbindung",
         ),
         (
             SettingsPage::Bluetooth,
             "BT",
             vexel_i18n::t("settings.nav_bluetooth"),
-            "bluetooth headphones mouse keyboard pair device",
+            "bluetooth headphones mouse keyboard pair device kopfhörer koppeln gerät",
         ),
         (
             SettingsPage::Audio,
             "AU",
             vexel_i18n::t("settings.nav_audio"),
-            "audio volume mute sound speaker mic pipewire",
+            "audio volume mute sound speaker mic pipewire lautstärke ton stumm lautsprecher mikrofon",
         ),
         (
             SettingsPage::Power,
             "PW",
             vexel_i18n::t("settings.nav_power"),
-            "power battery energie akku suspend lock profile",
+            "power battery energie akku suspend lock profile standby energiesparen sperren ladelimit leistung",
         ),
         (
             SettingsPage::DateTime,
@@ -1581,19 +1581,19 @@ pub(crate) fn filtered_nav_entries(
             SettingsPage::Apps,
             "AP",
             vexel_i18n::t("settings.nav_apps"),
-            "apps autostart default browser editor mime standard",
+            "apps autostart default browser editor mime standard standardprogramme anwendungen",
         ),
         (
             SettingsPage::Printers,
             "PR",
             vexel_i18n::t("settings.nav_printers"),
-            "printers printer drucker cups print queue scan",
+            "printers printer drucker cups print queue scan drucken druckaufträge",
         ),
         (
             SettingsPage::Disks,
             "DK",
             vexel_i18n::t("settings.nav_disks"),
-            "disks storage laufwerke datenträger usb mount eject",
+            "disks storage laufwerke datenträger usb mount eject festplatte stick formatieren abbild iso partition einhängen auswerfen",
         ),
         (
             SettingsPage::Users,
@@ -1605,7 +1605,7 @@ pub(crate) fn filtered_nav_entries(
             SettingsPage::System,
             "SY",
             vexel_i18n::t("settings.nav_system"),
-            "system language locale lock reload defaults sprache",
+            "system language locale lock reload defaults sprache region updates aktualisierung kernel dienste ssh tailscale firmware flatpak snapshots tpm ruhezustand fingerabdruck hostname",
         ),
         (
             SettingsPage::Welcome,
@@ -1614,13 +1614,12 @@ pub(crate) fn filtered_nav_entries(
             "welcome guide tour shortcuts quickstart willkommen hilfe",
         ),
     ];
-    let q_lower = search_query.trim().to_ascii_lowercase();
+    // Unicode lowercase: "Über", "Größe" and "Kürzel" must match too.
+    let q_lower = search_query.trim().to_lowercase();
     nav_items
         .into_iter()
         .filter(|(_, _, lbl, kw)| {
-            q_lower.is_empty()
-                || lbl.to_ascii_lowercase().contains(&q_lower)
-                || kw.contains(&q_lower)
+            q_lower.is_empty() || lbl.to_lowercase().contains(&q_lower) || kw.contains(&q_lower)
         })
         .collect()
 }
@@ -1636,6 +1635,21 @@ pub fn filtered_nav_pages(search_query: &str) -> Vec<SettingsPage> {
 mod tests {
     use super::*;
     use crate::backend::{bundled_theme_choices, read_host_info};
+
+    #[test]
+    fn sidebar_search_understands_german_terms() {
+        let finds = |q: &str, page: SettingsPage| filtered_nav_pages(q).contains(&page);
+        assert!(finds("Tastatur", SettingsPage::Input));
+        assert!(finds("auflösung", SettingsPage::Displays));
+        assert!(finds("Nachtlicht", SettingsPage::Displays));
+        assert!(finds("Lautstärke", SettingsPage::Audio));
+        assert!(finds("KÜRZEL", SettingsPage::Keybinds));
+        assert!(finds("formatieren", SettingsPage::Disks));
+        assert!(finds("ssh", SettingsPage::System));
+        assert!(finds("wifi", SettingsPage::Network));
+        assert_eq!(filtered_nav_pages("").len(), 17);
+        assert!(filtered_nav_pages("gibtesnicht").is_empty());
+    }
 
     #[test]
     fn renders_all_design_b_pages_and_dropdown_without_panic() {
