@@ -137,8 +137,15 @@ fn main() {
 
     let mut config = state::session::load_vexel_config(config_path.as_deref(), &themes_dir)
         .unwrap_or_else(|err| {
-            warn!(error = %err, "failed to load config, falling back to defaults");
-            VexelConfig::default()
+            if config_path.is_some() {
+                warn!(error = %err, "failed to load config, falling back to defaults");
+                return VexelConfig::default();
+            }
+            // Only the user's file is broken: keep the system layer underneath it (the
+            // distribution's keyboard layout, theme, autostart) instead of dropping to
+            // the bare built-in defaults.
+            warn!(error = %err, "failed to load the user config, using the system defaults");
+            VexelConfig::load_layered().base
         });
 
     vexel_i18n::init_with_config(config.locale.as_deref());
