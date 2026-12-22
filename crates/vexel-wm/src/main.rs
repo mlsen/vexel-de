@@ -153,10 +153,28 @@ fn main() {
 
     let active_theme_name = cli.theme.unwrap_or_else(|| config.theme.clone());
     let theme_path = themes_dir.join(format!("{active_theme_name}.toml"));
-    let mut theme = Theme::from_file(&theme_path).unwrap_or_else(|e| {
-        eprintln!("Failed to load theme {}: {e}", theme_path.display());
-        std::process::exit(1);
-    });
+    // A theme named in vexel.kdl that is missing or broken (removed by an update, typo)
+    // must not keep the session from starting: that is a login loop with no desktop to
+    // fix the config from. Fall back to the built-in default theme.
+    let mut theme = Theme::from_file(&theme_path)
+        .or_else(|e| {
+            let fallback = VexelConfig::default().theme;
+            warn!(
+                theme = %theme_path.display(),
+                error = %e,
+                fallback = %fallback,
+                "failed to load the configured theme, using the default theme"
+            );
+            Theme::from_file(themes_dir.join(format!("{fallback}.toml")))
+        })
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "Failed to load theme {} and the default theme from {}: {e}",
+                theme_path.display(),
+                themes_dir.display()
+            );
+            std::process::exit(1);
+        });
     config.apply_to_theme(&mut theme);
 
     let mut event_loop: EventLoop<'static, VexelState> =
