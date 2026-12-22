@@ -208,8 +208,20 @@ pub fn run_cmd_timeout(prog: &str, args: &[&str], timeout: Duration) -> Option<O
     wait_child_with_timeout(child, None, timeout)
 }
 
-/// Runs a command with stdin data piped (useful for `bluetoothctl` or password prompts).
-#[allow(dead_code)]
+/// Overwrites a secret before its buffer is released (best effort).
+pub(crate) fn scrub(secret: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8.
+    for b in unsafe { secret.as_bytes_mut() } {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    secret.clear();
+}
+
+/// Runs a command with stdin data piped: the way to hand a secret to a tool without putting
+/// it on the command line.
 pub fn run_cmd_with_stdin_timeout(
     prog: &str,
     args: &[&str],

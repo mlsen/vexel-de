@@ -337,7 +337,7 @@ pub fn query_network_snapshot(rescan_wifi: bool) -> NetworkSnapshot {
         if conn_out.status.success() {
             let all = parse_saved_connections(&String::from_utf8_lossy(&conn_out.stdout));
             for c in all {
-                if c.active && c.name.eq_ignore_ascii_case("Hotspot") {
+                if c.active && c.name.eq_ignore_ascii_case(HOTSPOT_PROFILE) {
                     snap.hotspot_active = true;
                 }
                 if c.kind == "802-11-wireless" {
@@ -440,29 +440,289 @@ pub fn set_wifi_enabled(enabled: bool) -> Result<String, String> {
     )
 }
 
-pub fn connect_wifi(ssid: &str, password: Option<&str>) -> Result<String, String> {
-    let timeout = Duration::from_secs(18);
-    if let Some(pw) = password {
-        if !pw.is_empty() {
-            return cmd_result_msg(
-                run_cmd_timeout(
-                    "nmcli",
-                    &["device", "wifi", "connect", ssid, "password", pw],
-                    timeout,
-                ),
-                &format!("Connected to {ssid}"),
-            );
+/// How a Wi-Fi network takes its key, from the SECURITY column of `nmcli device wifi list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiKeyKind {
+    /// WPA/WPA2 personal, also WPA2/WPA3 transition mode.
+    Psk,
+    /// WPA3 personal only.
+    Sae,
+    Wep,
+}
+
+impl WifiKeyKind {
+    /// `Ok(None)` for a network without a key (open, OWE); an error for enterprise networks,
+    /// which need more than one password.
+    pub fn from_security(security: &str) -> Result<Option<Self>, String> {
+        let has = |name: &str| security.split_whitespace().any(|t| t == name);
+        if has("802.1X") || has("WPA-EAP-SUITE-B-192") {
+            return Err("Enterprise Wi-Fi (802.1X) cannot be set up here".to_string());
+        }
+        Ok(if has("WPA1") || has("WPA2") {
+            Some(Self::Psk)
+        } else if has("WPA3") {
+            Some(Self::Sae)
+        } else if has("WEP") {
+            Some(Self::Wep)
+        } else {
+            None
+        })
+    }
+
+    fn key_mgmt(self) -> &'static str {
+        match self {
+            Self::Psk => "wpa-psk",
+            Self::Sae => "sae",
+            Self::Wep => "none",
         }
     }
-    // Try activating an existing saved profile first so we don't duplicate profiles
-    if let Some(out) = run_cmd_timeout("nmcli", &["connection", "up", "id", ssid], timeout) {
+
+    /// Name NetworkManager asks its secret agent for.
+    fn secret_property(self) -> &'static str {
+        match self {
+            Self::Psk | Self::Sae => "802-11-wireless-security.psk",
+            Self::Wep => "802-11-wireless-security.wep-key0",
+        }
+    }
+}
+
+/// One line of an nmcli `passwd-file` (`<setting>.<property>:<secret>`). nmcli strips blanks
+/// around the secret and resolves backslash escapes, so both are escaped here.
+///
+/// Secrets go to nmcli this way, on stdin, and never as an argument: arguments of a running
+/// process are readable by every local user (`/proc/<pid>/cmdline`).
+pub fn nmcli_passwd_line(property: &str, secret: &str) -> Result<String, String> {
+    if secret.is_empty() || secret.chars().any(char::is_control) {
+        return Err("The password contains characters that cannot be used".to_string());
+    }
+    let mut line = String::with_capacity(property.len() + secret.len() + 8);
+    line.push_str(property);
+    line.push(':');
+    for c in secret.chars() {
+        match c {
+            '\\' => line.push_str("\\\\"),
+            // Three octal digits, so a digit that follows is not read as part of the escape.
+            ' ' => line.push_str("\\040"),
+            c => line.push(c),
+        }
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+/// Arguments for `nmcli` that create the profile of a Wi-Fi network without its key.
+pub fn wifi_profile_add_args(ssid: &str, kind: WifiKeyKind) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "connection",
+        "add",
+        "type",
+        "wifi",
+        "con-name",
+        ssid,
+        "ssid",
+        ssid,
+        "802-11-wireless-security.key-mgmt",
+        kind.key_mgmt(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if kind == WifiKeyKind::Wep {
+        args.extend(["802-11-wireless-security.wep-key-type", "key"].map(String::from));
+    }
+    args
+}
+
+/// Arguments for `nmcli` that create the access point profile [`HOTSPOT_PROFILE`] without its
+/// key: what `nmcli device wifi hotspot` sets up, which takes the key only as an argument.
+pub fn hotspot_profile_add_args(ssid: &str) -> Vec<String> {
+    [
+        "connection",
+        "add",
+        "type",
+        "wifi",
+        "con-name",
+        HOTSPOT_PROFILE,
+        "autoconnect",
+        "no",
+        "ssid",
+        ssid,
+        "802-11-wireless.mode",
+        "ap",
+        "ipv4.method",
+        "shared",
+        "ipv6.method",
+        "ignore",
+        "802-11-wireless-security.key-mgmt",
+        "wpa-psk",
+        "802-11-wireless-security.proto",
+        "rsn",
+        "802-11-wireless-security.pairwise",
+        "ccmp",
+        "802-11-wireless-security.group",
+        "ccmp",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Arguments for `nmcli` that activate a profile and answer NetworkManager's request for
+/// its key from stdin (see [`nmcli_passwd_line`]).
+pub fn activate_with_secret_args(selector: &str, value: &str) -> Vec<String> {
+    [
+        "connection",
+        "up",
+        selector,
+        value,
+        "passwd-file",
+        "/dev/stdin",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// UUID from nmcli's `Connection 'name' (uuid) successfully added.`
+pub fn parse_added_connection_uuid(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let (_, rest) = line.rsplit_once('(')?;
+        let (uuid, _) = rest.split_once(')')?;
+        let groups: Vec<&str> = uuid.split('-').collect();
+        let shaped = groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+            && groups
+                .iter()
+                .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()));
+        shaped.then(|| uuid.to_string())
+    })
+}
+
+/// SECURITY of the strongest access point with this SSID, from the last scan.
+fn wifi_security_of(ssid: &str) -> Option<String> {
+    let out = run_cmd_timeout(
+        "nmcli",
+        &[
+            "-t",
+            "-f",
+            "IN-USE,SSID,BSSID,SIGNAL,SECURITY,FREQ",
+            "device",
+            "wifi",
+            "list",
+            "--rescan",
+            "no",
+        ],
+        Duration::from_millis(2000),
+    )
+    .filter(|o| o.status.success())?;
+    parse_wifi_list(&String::from_utf8_lossy(&out.stdout), &HashSet::new())
+        .into_iter()
+        .find(|n| n.ssid == ssid)
+        .map(|n| n.security)
+}
+
+/// Creates a profile from `add_args`, activates it with the key in `secret_line` on stdin and
+/// removes the profile again when the activation fails.
+fn add_and_activate_with_secret(
+    add_args: &[String],
+    fallback_id: &str,
+    secret_line: String,
+    timeout: Duration,
+    ok_msg: &str,
+) -> Result<String, String> {
+    add_and_activate_with_secret_using("nmcli", add_args, fallback_id, secret_line, timeout, ok_msg)
+}
+
+fn add_and_activate_with_secret_using(
+    nmcli: &str,
+    add_args: &[String],
+    fallback_id: &str,
+    mut secret_line: String,
+    timeout: Duration,
+    ok_msg: &str,
+) -> Result<String, String> {
+    let add_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
+    let added = run_cmd_timeout(nmcli, &add_refs, Duration::from_secs(6));
+    let uuid = added
+        .as_ref()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_added_connection_uuid(&String::from_utf8_lossy(&o.stdout)));
+    if let Err(err) = cmd_result_msg(added, "") {
+        super::scrub(&mut secret_line);
+        return Err(err);
+    }
+    let (selector, value) = match uuid.as_deref() {
+        Some(uuid) => ("uuid", uuid),
+        None => ("id", fallback_id),
+    };
+    let up_args = activate_with_secret_args(selector, value);
+    let refs: Vec<&str> = up_args.iter().map(String::as_str).collect();
+    let up = super::run_cmd_with_stdin_timeout(nmcli, &refs, &secret_line, timeout);
+    super::scrub(&mut secret_line);
+    // Timed out: NetworkManager may still be bringing the connection up, so the profile
+    // stays. A definite failure leaves nothing behind that would count as a saved network.
+    if up.as_ref().is_some_and(|o| !o.status.success()) {
+        let _ = run_cmd_timeout(
+            nmcli,
+            &["connection", "delete", selector, value],
+            Duration::from_secs(6),
+        );
+    }
+    cmd_result_msg(up, ok_msg)
+}
+
+/// Whether a saved Wi-Fi profile is called `name`.
+fn wifi_profile_exists(name: &str) -> bool {
+    run_cmd_timeout(
+        "nmcli",
+        &["-g", "connection.type", "connection", "show", "id", name],
+        Duration::from_millis(2000),
+    )
+    .filter(|o| o.status.success())
+    .is_some_and(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.trim() == "802-11-wireless")
+    })
+}
+
+pub fn connect_wifi(ssid: &str, password: Option<&str>) -> Result<String, String> {
+    let timeout = Duration::from_secs(18);
+    let ok_msg = format!("Connected to {ssid}");
+    if let Some(pw) = password.filter(|pw| !pw.is_empty()) {
+        // An access point that is not in the scan list (any more) is taken for WPA personal.
+        let kind = match wifi_security_of(ssid) {
+            Some(security) => WifiKeyKind::from_security(&security)?,
+            None => Some(WifiKeyKind::Psk),
+        };
+        if let Some(kind) = kind {
+            let secret_line = nmcli_passwd_line(kind.secret_property(), pw)?;
+            // A password is asked for when there is no usable profile: one left over under
+            // this name is replaced instead of getting a twin.
+            if wifi_profile_exists(ssid) {
+                let _ = run_cmd_timeout(
+                    "nmcli",
+                    &["connection", "delete", "id", ssid],
+                    Duration::from_secs(6),
+                );
+            }
+            return add_and_activate_with_secret(
+                &wifi_profile_add_args(ssid, kind),
+                ssid,
+                secret_line,
+                timeout,
+                &ok_msg,
+            );
+        }
+        // An open network: there is no key to hand over.
+    } else if let Some(out) = run_cmd_timeout("nmcli", &["connection", "up", "id", ssid], timeout) {
+        // Activating the saved profile first avoids a duplicate.
         if out.status.success() {
-            return Ok(format!("Connected to {ssid}"));
+            return Ok(ok_msg);
         }
     }
     cmd_result_msg(
         run_cmd_timeout("nmcli", &["device", "wifi", "connect", ssid], timeout),
-        &format!("Connected to {ssid}"),
+        &ok_msg,
     )
 }
 
@@ -584,11 +844,14 @@ pub fn set_connection_ip4(
     cmd_result_msg(run_cmd_timeout("nmcli", &args, t), "Static IPv4 saved")
 }
 
+/// Name of the profile the hotspot runs from.
+pub const HOTSPOT_PROFILE: &str = "Hotspot";
+
 pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String, String> {
     let t = Duration::from_secs(12);
     if !enable {
         return cmd_result_msg(
-            run_cmd_timeout("nmcli", &["connection", "down", "Hotspot"], t),
+            run_cmd_timeout("nmcli", &["connection", "down", HOTSPOT_PROFILE], t),
             "Hotspot stopped",
         );
     }
@@ -597,23 +860,26 @@ pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String
     } else {
         ssid.trim()
     };
-    if ssid.starts_with('-') || ssid.contains(['\n', '\r']) {
+    if ssid.starts_with('-') || ssid.contains(['\n', '\r']) || ssid.len() > 32 {
         return Err("Invalid hotspot SSID".to_string());
     }
-    if password.len() < 8 {
-        return Err("Hotspot password must be at least 8 characters".to_string());
+    if !(8..=63).contains(&password.len()) {
+        return Err("Hotspot password must have 8 to 63 characters".to_string());
     }
-    if password.contains(['\n', '\r']) {
-        return Err("Invalid hotspot password".to_string());
-    }
-    cmd_result_msg(
-        run_cmd_timeout(
-            "nmcli",
-            &[
-                "device", "wifi", "hotspot", "ssid", ssid, "password", password,
-            ],
-            t,
-        ),
+    let secret_line = nmcli_passwd_line(WifiKeyKind::Psk.secret_property(), password)
+        .map_err(|_| "Invalid hotspot password".to_string())?;
+    // NetworkManager keeps a saved key over a new one from the agent, so the profile is made
+    // afresh for every start.
+    let _ = run_cmd_timeout(
+        "nmcli",
+        &["connection", "delete", "id", HOTSPOT_PROFILE],
+        Duration::from_secs(6),
+    );
+    add_and_activate_with_secret(
+        &hotspot_profile_add_args(ssid),
+        HOTSPOT_PROFILE,
+        secret_line,
+        t,
         &format!("Hotspot '{ssid}' started"),
     )
 }
@@ -621,6 +887,213 @@ pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifi_key_kind_follows_the_security_column() {
+        use WifiKeyKind::*;
+        assert_eq!(WifiKeyKind::from_security("WPA2"), Ok(Some(Psk)));
+        assert_eq!(WifiKeyKind::from_security("WPA1 WPA2"), Ok(Some(Psk)));
+        // Transition mode: NetworkManager negotiates SAE from a wpa-psk profile.
+        assert_eq!(WifiKeyKind::from_security("WPA2 WPA3"), Ok(Some(Psk)));
+        assert_eq!(WifiKeyKind::from_security("WPA3"), Ok(Some(Sae)));
+        assert_eq!(WifiKeyKind::from_security("WEP"), Ok(Some(Wep)));
+        for open in ["", "--", "OWE", "OWE-TM"] {
+            assert_eq!(WifiKeyKind::from_security(open), Ok(None), "{open}");
+        }
+        assert!(WifiKeyKind::from_security("WPA2 802.1X").is_err());
+        assert!(WifiKeyKind::from_security("WPA-EAP-SUITE-B-192").is_err());
+    }
+
+    #[test]
+    fn passwd_line_escapes_what_nmcli_would_strip_or_unescape() {
+        assert_eq!(
+            nmcli_passwd_line("802-11-wireless-security.psk", "correct horse").unwrap(),
+            "802-11-wireless-security.psk:correct\\040horse\n"
+        );
+        // Leading/trailing blanks, a backslash before a digit, colons and non-ASCII.
+        assert_eq!(
+            nmcli_passwd_line("p.s", " a\\1:=ä ").unwrap(),
+            "p.s:\\040a\\\\1:=ä\\040\n"
+        );
+        for bad in ["", "two\nlines", "cr\r", "tab\tbed", "nul\0"] {
+            assert!(nmcli_passwd_line("p.s", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// nmcli's own reading of a passwd-file value (`nm_utils_buf_utf8safe_unescape` with
+    /// `STRIP_SPACES`), to check that [`nmcli_passwd_line`] survives it unchanged.
+    fn nmcli_unescape(value: &str) -> String {
+        let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let mut out = String::new();
+        let mut chars = value.chars().peekable();
+        let mut tail_start = 0;
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                None => break,
+                Some(d @ '0'..='9') => {
+                    let mut v = d as u32 - '0' as u32;
+                    for _ in 0..2 {
+                        match chars.peek() {
+                            Some(&o @ '0'..='7') => {
+                                v = v * 8 + (o as u32 - '0' as u32);
+                                chars.next();
+                            }
+                            _ => break,
+                        }
+                    }
+                    out.push((v & 0xff) as u8 as char);
+                }
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+            }
+            tail_start = out.len();
+        }
+        // Only what follows the last escape is stripped.
+        let tail = out[tail_start..]
+            .trim_end_matches(|c: char| c.is_ascii_whitespace())
+            .len();
+        out.truncate(tail_start + tail);
+        out
+    }
+
+    #[test]
+    fn passwd_line_survives_nmclis_unescaping() {
+        for secret in [
+            "hunter2hunter2",
+            " leading and trailing ",
+            "back\\slash\\040\\n\\\\",
+            "ends with backslash\\",
+            "7 8",
+            "päss wörd: = #",
+            "   ",
+        ] {
+            let line = nmcli_passwd_line("wifi-sec.psk", secret).unwrap();
+            let value = line
+                .strip_prefix("wifi-sec.psk:")
+                .and_then(|v| v.strip_suffix('\n'))
+                .unwrap();
+            assert!(!value.contains(['\n', '\r']));
+            assert_eq!(nmcli_unescape(value), secret, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn secrets_never_reach_an_nmcli_argument() {
+        let wifi = wifi_profile_add_args("Home Net", WifiKeyKind::Psk);
+        assert_eq!(
+            wifi,
+            [
+                "connection",
+                "add",
+                "type",
+                "wifi",
+                "con-name",
+                "Home Net",
+                "ssid",
+                "Home Net",
+                "802-11-wireless-security.key-mgmt",
+                "wpa-psk"
+            ]
+        );
+        assert!(wifi_profile_add_args("x", WifiKeyKind::Sae).ends_with(&["sae".to_string()]));
+        let wep = wifi_profile_add_args("x", WifiKeyKind::Wep);
+        assert!(wep.ends_with(&["802-11-wireless-security.wep-key-type".into(), "key".into()]));
+
+        let ap = hotspot_profile_add_args("thinkpad-Hotspot");
+        for pair in [
+            ["con-name", "Hotspot"],
+            ["autoconnect", "no"],
+            ["ssid", "thinkpad-Hotspot"],
+            ["802-11-wireless.mode", "ap"],
+            ["ipv4.method", "shared"],
+            ["802-11-wireless-security.key-mgmt", "wpa-psk"],
+        ] {
+            assert!(ap.windows(2).any(|w| w == pair), "{pair:?} in {ap:?}");
+        }
+        let up = activate_with_secret_args("uuid", "cb3cb169-2309-4c99-8246-176747b297df");
+        assert_eq!(
+            up,
+            [
+                "connection",
+                "up",
+                "uuid",
+                "cb3cb169-2309-4c99-8246-176747b297df",
+                "passwd-file",
+                "/dev/stdin"
+            ]
+        );
+        for args in [&wifi, &ap, &up] {
+            assert!(!args.iter().any(|a| a.contains("psk") && a.contains(':')));
+            assert!(!args.iter().any(|a| a == "password"));
+        }
+    }
+
+    #[test]
+    fn reads_the_uuid_of_an_added_connection() {
+        assert_eq!(
+            parse_added_connection_uuid(
+                "Connection 'Café (5 GHz)' (cb3cb169-2309-4c99-8246-176747b297df) successfully added.\n"
+            )
+            .as_deref(),
+            Some("cb3cb169-2309-4c99-8246-176747b297df")
+        );
+        assert_eq!(
+            parse_added_connection_uuid("Connection 'x (y)' added"),
+            None
+        );
+        assert_eq!(parse_added_connection_uuid(""), None);
+    }
+
+    /// The key is on stdin of the activating nmcli and in no argument of any call.
+    #[test]
+    fn activation_hands_the_key_over_on_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("vexel-nmcli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let fake = dir.join("nmcli");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nlog={log:?}\nprintf 'ARGS %s\\n' \"$*\" >> \"$log\"\n\
+                 case \"$2\" in\n\
+                 add) echo \"Connection 'x' (cb3cb169-2309-4c99-8246-176747b297df) successfully added.\";;\n\
+                 up) printf 'STDIN %s\\n' \"$(cat /dev/stdin)\" >> \"$log\";;\n\
+                 esac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let add = wifi_profile_add_args("Home Net", WifiKeyKind::Psk);
+        let line = nmcli_passwd_line(WifiKeyKind::Psk.secret_property(), "s3cret pass").unwrap();
+        let res = add_and_activate_with_secret_using(
+            fake.to_str().unwrap(),
+            &add,
+            "Home Net",
+            line,
+            Duration::from_secs(5),
+            "ok",
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res.as_deref(), Ok("ok"), "{logged}");
+        let args: Vec<&str> = logged.lines().filter(|l| l.starts_with("ARGS")).collect();
+        assert_eq!(args.len(), 2, "{logged}");
+        assert!(args[1]
+            .ends_with("up uuid cb3cb169-2309-4c99-8246-176747b297df passwd-file /dev/stdin"));
+        assert!(args.iter().all(|l| !l.contains("s3cret")), "{logged}");
+        assert!(
+            logged.contains("STDIN 802-11-wireless-security.psk:s3cret\\040pass"),
+            "{logged}"
+        );
+    }
 
     #[test]
     fn splits_nmcli_terse_with_escaped_colons() {
