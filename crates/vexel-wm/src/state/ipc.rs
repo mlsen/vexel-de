@@ -392,7 +392,7 @@ impl VexelState {
                 if self.is_greeter_mode() {
                     return IpcResponse::err(req.id, -32003, "disabled in greeter mode");
                 }
-                self.spawn_command(&command);
+                self.spawn_user_command(&command);
                 IpcResponse::ok(req.id, json!({ "spawned": command }))
             }
             IpcMethod::CaptureScreen { path } => {

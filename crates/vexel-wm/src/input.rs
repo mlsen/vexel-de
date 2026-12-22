@@ -523,7 +523,7 @@ pub fn release_all_pressed_keys(state: &mut VexelState) {
 
 fn execute_bind_action(state: &mut VexelState, action: BindAction) {
     match action {
-        BindAction::Spawn(cmd) => state.spawn_command(&cmd),
+        BindAction::Spawn(cmd) => state.spawn_user_command(&cmd),
         BindAction::Snap(zone) => {
             if let Some(win) = state.focused_window() {
                 state.smart_keyboard_snap(&win, zone);

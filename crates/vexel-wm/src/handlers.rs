@@ -1238,7 +1238,7 @@ impl IdleNotifierHandler for VexelState {
 }
 
 /// How long an xdg-activation token stays usable after it was issued.
-const ACTIVATION_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const ACTIVATION_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A token's input serial must not predate the moment the requesting client gained
 /// focus: older serials belong to an earlier focus period (or are forged).

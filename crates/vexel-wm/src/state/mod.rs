@@ -3847,6 +3847,19 @@ mod tests {
     }
 
     #[test]
+    fn apps_started_by_the_user_get_an_activation_token() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        // The program does not exist: only the token bookkeeping is under test.
+        state.spawn_command("vexel-test-no-such-program");
+        assert_eq!(state.xdg_activation_state.tokens().count(), 0);
+        state.spawn_user_command("vexel-test-no-such-program");
+        state.spawn_user_command("vexel-test-no-such-program");
+        let tokens: Vec<_> = state.xdg_activation_state.tokens().collect();
+        assert_eq!(tokens.len(), 2, "one fresh token per launch");
+        assert_ne!(tokens[0].0.as_str(), tokens[1].0.as_str());
+    }
+
+    #[test]
     fn single_output_scale_does_not_deadlock_on_layer_map() {
         let (_event_loop, _display, mut state) = make_test_state();
         // Used to hold the layer-map lock while relayout_outputs locked it again.

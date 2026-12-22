@@ -384,6 +384,27 @@ impl VexelState {
     }
 
     pub fn spawn_command(&self, cmd: &str) {
+        self.spawn_command_with_token(cmd, None);
+    }
+
+    /// Starts an app the user asked for just now (launcher, start menu, taskbar, key
+    /// binding). It gets an xdg-activation token in `XDG_ACTIVATION_TOKEN`, as the protocol
+    /// intends for launchers: a single-instance app that is already running hands the token
+    /// to its window, which may then come to the front (see `request_activation`). Without
+    /// one, starting e.g. the mail client a second time looked as if nothing happened.
+    pub fn spawn_user_command(&mut self, cmd: &str) {
+        self.xdg_activation_state
+            .retain_tokens(|_, d| d.timestamp.elapsed() < crate::handlers::ACTIVATION_TOKEN_TTL);
+        let token = self
+            .xdg_activation_state
+            .create_external_token(None)
+            .0
+            .as_str()
+            .to_string();
+        self.spawn_command_with_token(cmd, Some(&token));
+    }
+
+    fn spawn_command_with_token(&self, cmd: &str, activation_token: Option<&str>) {
         let Some((program, args)) = crate::autostart::parse_desktop_exec(cmd) else {
             return;
         };
@@ -396,6 +417,11 @@ impl VexelState {
         let mut command = Command::new(&resolved);
         command.args(&args);
         self.apply_session_env(&mut command);
+        match activation_token {
+            Some(token) => command.env("XDG_ACTIVATION_TOKEN", token),
+            // Never pass on a token this process may have been started with.
+            None => command.env_remove("XDG_ACTIVATION_TOKEN"),
+        };
         if let Some(ref loc) = self.config.locale {
             let trimmed = loc.trim();
             if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
