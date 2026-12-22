@@ -1137,6 +1137,83 @@ pub fn draw_confirm_modal(
     hovered_confirm: bool,
     hovered_cancel: bool,
 ) -> (UiRect, UiRect) {
+    let (confirm, cancel, _) = draw_modal(
+        canvas,
+        text_engine,
+        win_w,
+        win_h,
+        scale,
+        theme,
+        title,
+        message,
+        confirm_label,
+        cancel_label,
+        None,
+        destructive,
+        hovered_confirm,
+        hovered_cancel,
+    );
+    (confirm, cancel)
+}
+
+/// [`draw_confirm_modal`] with a second way out between Cancel and Confirm (say "Reload"
+/// next to "Overwrite"). Returns `(confirm_rect, alt_rect, cancel_rect)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_choice_modal(
+    canvas: &mut Canvas,
+    text_engine: &mut TextEngine,
+    win_w: f32,
+    win_h: f32,
+    scale: f32,
+    theme: &Theme,
+    title: &str,
+    message: &str,
+    confirm_label: &str,
+    alt_label: &str,
+    cancel_label: &str,
+    destructive: bool,
+    hovered_confirm: bool,
+    hovered_alt: bool,
+    hovered_cancel: bool,
+) -> (UiRect, UiRect, UiRect) {
+    let (confirm, cancel, alt) = draw_modal(
+        canvas,
+        text_engine,
+        win_w,
+        win_h,
+        scale,
+        theme,
+        title,
+        message,
+        confirm_label,
+        cancel_label,
+        Some((alt_label, hovered_alt)),
+        destructive,
+        hovered_confirm,
+        hovered_cancel,
+    );
+    (confirm, alt.unwrap_or(cancel), cancel)
+}
+
+/// The modal behind [`draw_confirm_modal`] and [`draw_choice_modal`]; `alt` is the label
+/// and hover state of the optional middle button.
+#[allow(clippy::too_many_arguments)]
+fn draw_modal(
+    canvas: &mut Canvas,
+    text_engine: &mut TextEngine,
+    win_w: f32,
+    win_h: f32,
+    scale: f32,
+    theme: &Theme,
+    title: &str,
+    message: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+    alt: Option<(&str, bool)>,
+    destructive: bool,
+    hovered_confirm: bool,
+    hovered_cancel: bool,
+) -> (UiRect, UiRect, Option<UiRect>) {
     let surface = Color::from_hex(&theme.colors.surface).unwrap_or(Color::rgba(26, 30, 40, 255));
     let bg = Color::from_hex(&theme.colors.bg).unwrap_or(Color::rgba(20, 23, 31, 255));
     let border = Color::from_hex(&theme.colors.border).unwrap_or(Color::rgba(40, 45, 59, 255));
@@ -1152,7 +1229,9 @@ pub fn draw_confirm_modal(
     canvas.fill_rect(0.0, 0.0, win_w, win_h, Color::rgba(0, 0, 0, 145));
 
     let pad = 18.0 * scale;
-    let card_w = (380.0 * scale).min((win_w - 32.0 * scale).max(240.0 * scale));
+    // Three buttons need more room than two.
+    let wanted_w = if alt.is_some() { 440.0 } else { 380.0 };
+    let card_w = (wanted_w * scale).min((win_w - 32.0 * scale).max(240.0 * scale));
     let body_style = TextStyle {
         font_family: Some(&theme.typography.ui_font),
         monospace: false,
@@ -1239,13 +1318,53 @@ pub fn draw_confirm_modal(
         color: accent_text,
         align: TextAlign::Center,
     };
+    // With a third button each one gets at most a third of the row.
+    let (confirm_max, cancel_max) = if alt.is_some() {
+        let third = (card_w - pad * 2.0 - btn_gap * 2.0) / 3.0;
+        (third, third)
+    } else {
+        (card_w * 0.48, card_w * 0.42)
+    };
     let confirm_w = (text_engine.measure_width(confirm_label, btn_style) + 28.0 * scale)
-        .clamp(92.0 * scale, card_w * 0.48);
+        .clamp((92.0 * scale).min(confirm_max), confirm_max);
     let cancel_w = (text_engine.measure_width(cancel_label, btn_style) + 28.0 * scale)
-        .clamp(84.0 * scale, card_w * 0.42);
+        .clamp((84.0 * scale).min(cancel_max), cancel_max);
     let confirm_x = cx + card_w - pad - confirm_w;
-    let cancel_x = confirm_x - btn_gap - cancel_w;
     let br = 5.0 * scale;
+
+    // Optional middle button, styled like Cancel
+    let mut alt_rect = None;
+    let mut cancel_right = confirm_x - btn_gap;
+    if let Some((alt_label, hovered_alt)) = alt {
+        let alt_w = (text_engine.measure_width(alt_label, btn_style) + 28.0 * scale)
+            .clamp((84.0 * scale).min(cancel_max), cancel_max);
+        let alt_x = cancel_right - alt_w;
+        canvas.fill_rounded_rect(
+            alt_x,
+            btn_y,
+            alt_w,
+            btn_h,
+            br,
+            if hovered_alt { border } else { bg },
+        );
+        canvas.stroke_rounded_rect(alt_x, btn_y, alt_w, btn_h, br, 1.0 * scale, border);
+        text_engine.draw_text(
+            canvas,
+            alt_label,
+            alt_x.round() as i32,
+            btn_y.round() as i32,
+            alt_w.round() as i32,
+            btn_h.round() as i32,
+            TextStyle {
+                color: text_primary,
+                bold: false,
+                ..btn_style
+            },
+        );
+        alt_rect = Some(UiRect::new(alt_x, btn_y, alt_w, btn_h));
+        cancel_right = alt_x - btn_gap;
+    }
+    let cancel_x = cancel_right - cancel_w;
 
     // Cancel button
     canvas.fill_rounded_rect(
@@ -1319,6 +1438,7 @@ pub fn draw_confirm_modal(
     (
         UiRect::new(confirm_x, btn_y, confirm_w, btn_h),
         UiRect::new(cancel_x, btn_y, cancel_w, btn_h),
+        alt_rect,
     )
 }
 
