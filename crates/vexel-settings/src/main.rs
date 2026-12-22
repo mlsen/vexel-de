@@ -1165,12 +1165,24 @@ impl SettingsApp {
             }
             SettingsHit::NetToggleHotspot => {
                 let enable = !self.net_state.snapshot.hotspot_active;
+                let ssid = format!("{}-Hotspot", self.host.hostname);
+                self.net_state.hotspot_secret = None;
+                let password = if enable {
+                    match pages_net::generate_hotspot_password() {
+                        Ok(pw) => pw,
+                        Err(err) => {
+                            self.set_status(err);
+                            return;
+                        }
+                    }
+                } else {
+                    String::new()
+                };
+                if enable {
+                    self.net_state.hotspot_secret = Some((ssid.clone(), password.clone()));
+                }
                 self.net_state.loading = true;
-                self.net_worker.toggle_hotspot(
-                    enable,
-                    format!("{}-Hotspot", self.host.hostname),
-                    "vexel-hotspot".to_string(),
-                );
+                self.net_worker.toggle_hotspot(enable, ssid, password);
                 self.mark_dirty();
             }
             SettingsHit::NetWifiAction(idx) => {

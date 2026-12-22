@@ -27,6 +27,34 @@ pub struct NetPageState {
     pub edit_gateway: String,
     pub edit_dns: String,
     pub focused_field: Option<NetTextField>,
+    /// SSID and password of the hotspot this window started; shown while it is on.
+    pub hotspot_secret: Option<(String, String)>,
+}
+
+/// A fresh WPA password for the hotspot (`xxxx-xxxx-xxxx`, about 59 bits): every start gets
+/// its own instead of one fixed, publicly known string. Letters and digits that are easy to
+/// tell apart when read off the screen.
+pub fn generate_hotspot_password() -> Result<String, String> {
+    use std::io::Read;
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut out = String::with_capacity(14);
+    let mut urandom =
+        std::fs::File::open("/dev/urandom").map_err(|e| format!("/dev/urandom: {e}"))?;
+    let mut byte = [0u8; 1];
+    while out.len() < 14 {
+        if out.len() == 4 || out.len() == 9 {
+            out.push('-');
+            continue;
+        }
+        urandom
+            .read_exact(&mut byte)
+            .map_err(|e| format!("/dev/urandom: {e}"))?;
+        // Rejection sampling: 248 is the largest multiple of 31 below 256.
+        if byte[0] < 248 {
+            out.push(ALPHABET[(byte[0] % 31) as usize] as char);
+        }
+    }
+    Ok(out)
 }
 
 impl SettingsRenderer {
@@ -186,6 +214,17 @@ impl SettingsRenderer {
         );
 
         let hs_raw = vexel_i18n::t("settings.network.hotspot_on");
+        // The password to hand to the devices that should join.
+        let hotspot_desc = net
+            .hotspot_secret
+            .as_ref()
+            .filter(|_| snap.hotspot_active)
+            .map(|(ssid, pw)| {
+                format!(
+                    "{} {pw}",
+                    vexel_i18n::tf("settings.network.pw_prompt", &[("ssid", ssid)])
+                )
+            });
         cy = self.draw_switch_row(
             canvas,
             text,
@@ -194,7 +233,7 @@ impl SettingsRenderer {
             cy,
             w,
             hs_raw.split(':').next().unwrap_or(&hs_raw).trim(),
-            None,
+            hotspot_desc.as_deref(),
             snap.hotspot_active,
             SettingsHit::NetToggleHotspot,
             st.hovered,
@@ -1146,5 +1185,27 @@ fn draw_signal_bars(
             1.0,
             if i < bars { active_col } else { dim_col },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotspot_passwords_are_random_and_valid_wpa_keys() {
+        let a = generate_hotspot_password().unwrap();
+        let b = generate_hotspot_password().unwrap();
+        assert_ne!(a, b);
+        for pw in [&a, &b] {
+            assert_eq!(pw.len(), 14, "{pw}");
+            assert!((8..=63).contains(&pw.len()));
+            let groups: Vec<&str> = pw.split('-').collect();
+            assert_eq!(groups.len(), 3, "{pw}");
+            assert!(groups.iter().all(|g| g.len() == 4
+                && g.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())));
+            assert!(!pw.contains(['l', 'o', 'i', '0', '1']), "{pw}");
+        }
     }
 }
