@@ -228,6 +228,7 @@ fn authenticate_with(mut cmd: Command, password: &str, tx: &WakeSender<AuthEvent
     };
 
     let mut password_used = false;
+    let mut further_prompt_answered = false;
     let result = loop {
         let line = match reader.read_line(STEP_TIMEOUT) {
             ReadLine::Line(line) => line,
@@ -267,6 +268,7 @@ fn authenticate_with(mut cmd: Command, password: &str, tx: &WakeSender<AuthEvent
                 }
                 match reply_rx.recv_timeout(PROMPT_TIMEOUT) {
                     Ok(mut answer) => {
+                        further_prompt_answered = true;
                         let sent = send_answer(&mut stdin, &answer);
                         // SAFETY: NUL bytes keep the string valid UTF-8.
                         wipe(unsafe { answer.as_bytes_mut() });
@@ -294,8 +296,14 @@ fn authenticate_with(mut cmd: Command, password: &str, tx: &WakeSender<AuthEvent
                 });
             }
             Some(HelperLine::Ok) => break AuthResult::Success,
+            // PAM does not say which answer was wrong. After a second prompt it need not be
+            // the password, so do not claim that.
             Some(HelperLine::FailAuth) => {
-                break AuthResult::Failed(vexel_i18n::t("lock.wrong_password"))
+                break AuthResult::Failed(vexel_i18n::t(if further_prompt_answered {
+                    "lock.sign_in_failed"
+                } else {
+                    "lock.wrong_password"
+                }))
             }
             Some(HelperLine::FailAccount(text)) => {
                 break AuthResult::Failed(vexel_i18n::tf(
@@ -668,6 +676,34 @@ mod tests {
                 "prompt:Verification code::true".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn a_wrong_code_is_not_called_a_wrong_password() {
+        let body = format!(
+            "{READ_ANSWER}\n echo 'prompt hidden Password: '\n pw=$(answer 6)\n \
+             if [ \"$pw\" != secret ]; then echo 'fail auth'; exit; fi\n \
+             echo 'prompt hidden Verification code: '\n code=$(answer 6)\n echo 'fail auth'"
+        );
+        let (tx, rx) = waker::channel();
+        let ui = std::thread::spawn(move || {
+            for event in rx {
+                if let AuthEvent::Prompt { reply, .. } = event {
+                    let _ = reply.send("000000".to_string());
+                }
+            }
+        });
+        let message = |password: &str| match authenticate_with(script(&body), password, &tx) {
+            AuthResult::Failed(text) => text,
+            _ => panic!("must fail"),
+        };
+        let wrong_code = message("secret");
+        let wrong_password = message("secrex");
+        drop(tx);
+        ui.join().unwrap();
+        assert_eq!(wrong_code, vexel_i18n::t("lock.sign_in_failed"));
+        assert_eq!(wrong_password, vexel_i18n::t("lock.wrong_password"));
+        assert_ne!(wrong_code, wrong_password);
     }
 
     #[test]
