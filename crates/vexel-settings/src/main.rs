@@ -890,7 +890,11 @@ impl SettingsApp {
                         .outputs
                         .entry(out.name.clone())
                         .or_default()
-                        .mode = Some(format!("{w}x{h}@{:.0}", hz as f32 / 1000.0));
+                        // Fractional rates kept: "@60" would pick 60.00 Hz over the 59.94 Hz
+                        // mode chosen here on the next reload.
+                        .mode = Some(vexel_protocol::output_profiles::format_output_mode(
+                        w, h, hz,
+                    ));
                     let _ = ipc_set_output_config(
                         &out.name,
                         None,
