@@ -1,4 +1,4 @@
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
@@ -16,6 +16,9 @@ const MAX_LABEL_CACHE_ENTRIES: usize = 2048;
 const MAX_LABEL_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHED_TEXT_BYTES: usize = 180;
 const MAX_WRAPPED_CACHE_ENTRIES: usize = 256;
+/// Byte budget for cached paragraphs: one description is 50-100 KiB (five times that with
+/// colour emoji), so the entry cap alone allowed well over 10 MiB after browsing a few pages.
+const MAX_WRAPPED_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHED_WRAPPED_BYTES: usize = 1024;
 const SWASH_RESET_INTERVAL: u32 = 16_384;
 
@@ -344,14 +347,24 @@ impl WrappedLookup for BorrowedWrappedKey<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
-struct CachedWrapped {
-    total_h: i32,
+/// Tightly cropped rasterized text: an alpha mask for the tinted glyphs plus, if the text
+/// has any, the pixels of colour glyphs (emoji).
+#[derive(Debug, Clone, Default)]
+struct TextRaster {
     offset_x: i32,
     offset_y: i32,
     width: u32,
     height: u32,
     mask: Vec<u8>,
+    /// Straight-alpha RGBA pixels of colour glyphs (emoji), same size as `mask`.
+    /// Those pixels are zero in `mask`, so the text keeps its tint elsewhere.
+    color: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedWrapped {
+    total_h: i32,
+    raster: TextRaster,
     last_used: u64,
 }
 
@@ -359,18 +372,11 @@ struct CachedWrapped {
 struct CachedLabel {
     text_w: f32,
     line_h: f32,
-    offset_x: i32,
-    offset_y: i32,
-    width: u32,
-    height: u32,
-    mask: Vec<u8>,
-    /// Straight-alpha RGBA pixels of colour glyphs (emoji), same size as `mask`.
-    /// Those pixels are zero in `mask`, so the label keeps its tint elsewhere.
-    color: Option<Vec<u8>>,
+    raster: TextRaster,
     last_used: u64,
 }
 
-/// Sentinel base colour for label rasterization: monochrome glyphs come back in
+/// Sentinel base colour for text rasterization: monochrome glyphs come back in
 /// exactly this colour, anything else is a colour glyph (e.g. Noto Color Emoji).
 const MASK_SENTINEL: Color = Color {
     r: 1,
@@ -379,11 +385,12 @@ const MASK_SENTINEL: Color = Color {
     a: 255,
 };
 
-impl CachedLabel {
+impl TextRaster {
     fn bytes(&self) -> usize {
         self.mask.len() + self.color.as_ref().map_or(0, Vec::len)
     }
 
+    /// Blits with the raster's origin at `(x, y)`, clipped to `(cx0..cx1, cy0..cy1)`.
     #[allow(clippy::too_many_arguments)]
     fn blit(
         &self,
@@ -396,6 +403,7 @@ impl CachedLabel {
         cy1: i32,
         tint: Color,
     ) {
+        let (x, y) = (x + self.offset_x, y + self.offset_y);
         canvas.blit_alpha_mask_clipped(
             &self.mask,
             self.width,
@@ -423,6 +431,21 @@ impl CachedLabel {
             );
         }
     }
+}
+
+/// Single-line labels must stay on one line: cosmic-text starts a new line at every `\n`
+/// and `\r`, and the second line would be drawn below the label (window titles, file names
+/// and clipboard snippets can contain them). Both become a space, which keeps every byte
+/// offset valid for the original text.
+fn single_line(text: &str) -> Cow<'_, str> {
+    if !text.bytes().any(|b| b == b'\n' || b == b'\r') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect(),
+    )
 }
 
 /// Pre-rasterized single-cell alpha mask for ultra-fast monospace terminal grid rendering.
@@ -484,8 +507,10 @@ pub struct TextEngine {
     cache_tick: u64,
     eviction_count: u32,
     raster_ops: u32,
-    /// Sum of `mask.len()` over `label_cache`.
+    /// Sum of `TextRaster::bytes()` over `label_cache`.
     label_cache_bytes: usize,
+    /// Sum of `TextRaster::bytes()` over `wrapped_cache`.
+    wrapped_cache_bytes: usize,
 }
 
 impl Default for TextEngine {
@@ -589,6 +614,7 @@ impl TextEngine {
             eviction_count: 0,
             raster_ops: 0,
             label_cache_bytes: 0,
+            wrapped_cache_bytes: 0,
         }
     }
 
@@ -600,6 +626,7 @@ impl TextEngine {
         self.width_cache = HashMap::new();
         self.ellipsis_cache = HashMap::new();
         self.wrapped_cache = HashMap::new();
+        self.wrapped_cache_bytes = 0;
         self.swash_cache = SwashCache::new();
     }
 
@@ -790,7 +817,7 @@ impl TextEngine {
         let (_, median, _) = ticks.select_nth_unstable(mid);
         let cutoff = *median;
         self.label_cache.retain(|_, v| v.last_used > cutoff);
-        self.label_cache_bytes = self.label_cache.values().map(CachedLabel::bytes).sum();
+        self.label_cache_bytes = self.label_cache.values().map(|v| v.raster.bytes()).sum();
         self.eviction_count = self.eviction_count.wrapping_add(1);
         // Only reset SwashCache every 8 label evictions to avoid frame hitches while still bounding RAM.
         if self.eviction_count.is_multiple_of(8) {
@@ -806,29 +833,25 @@ impl TextEngine {
     }
 
     fn evict_stale_wrapped(&mut self) {
-        if self.wrapped_cache.len() < MAX_WRAPPED_CACHE_ENTRIES {
+        if self.wrapped_cache.len() < MAX_WRAPPED_CACHE_ENTRIES
+            && self.wrapped_cache_bytes < MAX_WRAPPED_CACHE_BYTES
+        {
             return;
         }
         let mut ticks: Vec<u64> = self.wrapped_cache.values().map(|v| v.last_used).collect();
+        if ticks.is_empty() {
+            self.wrapped_cache_bytes = 0;
+            return;
+        }
         let mid = ticks.len() / 2;
         let (_, median, _) = ticks.select_nth_unstable(mid);
         let cutoff = *median;
         self.wrapped_cache.retain(|_, v| v.last_used > cutoff);
+        self.wrapped_cache_bytes = self.wrapped_cache.values().map(|v| v.raster.bytes()).sum();
     }
 
-    fn rasterize_label(&mut self, text: &str, style: &TextStyle<'_>) -> CachedLabel {
-        self.bump_raster_ops();
-        let size = style.size.max(8.0);
-        let line_h = (size * 1.32).ceil();
-        let attrs = self.build_attrs(style);
-        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
-        buffer.set_wrap(&mut self.font_system, Wrap::None);
-        buffer.set_size(&mut self.font_system, Some(4096.0), Some(line_h * 2.0));
-        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
-        buffer.shape_until_scroll(&mut self.font_system, false);
-
-        let text_w = buffer.layout_runs().next().map(|r| r.line_w).unwrap_or(0.0);
-
+    /// Draws the shaped `buffer` into a tightly cropped [`TextRaster`].
+    fn rasterize_buffer(&mut self, buffer: &Buffer) -> TextRaster {
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
@@ -867,22 +890,9 @@ impl TextEngine {
             },
         );
 
-        self.cache_tick = self.cache_tick.wrapping_add(1);
-        let tick = self.cache_tick;
-
         if samples.is_empty() && color_samples.is_empty() {
             self.samples_scratch = samples;
-            return CachedLabel {
-                text_w,
-                line_h,
-                offset_x: 0,
-                offset_y: 0,
-                width: 0,
-                height: 0,
-                mask: Vec::new(),
-                color: None,
-                last_used: tick,
-            };
+            return TextRaster::default();
         }
 
         let width = (max_x - min_x + 1) as u32;
@@ -912,16 +922,40 @@ impl TextEngine {
         }
         self.samples_scratch = samples;
 
-        CachedLabel {
-            text_w,
-            line_h,
+        TextRaster {
             offset_x: min_x,
             offset_y: min_y,
             width,
             height,
             mask,
             color,
-            last_used: tick,
+        }
+    }
+
+    fn rasterize_label(&mut self, text: &str, style: &TextStyle<'_>) -> CachedLabel {
+        self.bump_raster_ops();
+        let size = style.size.max(8.0);
+        let line_h = (size * 1.32).ceil();
+        let attrs = self.build_attrs(style);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
+        buffer.set_wrap(&mut self.font_system, Wrap::None);
+        buffer.set_size(&mut self.font_system, Some(4096.0), Some(line_h * 2.0));
+        buffer.set_text(
+            &mut self.font_system,
+            &single_line(text),
+            attrs,
+            Shaping::Advanced,
+        );
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let text_w = buffer.layout_runs().next().map(|r| r.line_w).unwrap_or(0.0);
+        let raster = self.rasterize_buffer(&buffer);
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        CachedLabel {
+            text_w,
+            line_h,
+            raster,
+            last_used: self.cache_tick,
         }
     }
 
@@ -1014,7 +1048,12 @@ impl TextEngine {
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
         buffer.set_size(&mut self.font_system, Some(4096.0), Some(line_h * 2.0));
-        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.set_text(
+            &mut self.font_system,
+            &single_line(text),
+            attrs,
+            Shaping::Advanced,
+        );
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         let w = buffer
@@ -1042,7 +1081,12 @@ impl TextEngine {
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
         buffer.set_size(&mut self.font_system, Some(8192.0), Some(line_h * 2.0));
-        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.set_text(
+            &mut self.font_system,
+            &single_line(text),
+            attrs,
+            Shaping::Advanced,
+        );
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         let mut best_end = 0usize;
@@ -1076,57 +1120,73 @@ impl TextEngine {
         max_h: i32,
         style: TextStyle<'_>,
     ) {
-        if text.is_empty() || max_w <= 2 || max_h <= 2 || style.color.a == 0 {
+        self.draw_text_clipped(canvas, text, x, y, max_w, max_h, x, x + max_w, style);
+    }
+
+    /// Like [`Self::draw_text`], but clipped horizontally to `clip_x0..clip_x1` instead of to
+    /// the layout box: text that starts left of a scrolled view keeps its exact position and
+    /// only the part inside the view is drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_clipped(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        max_h: i32,
+        clip_x0: i32,
+        clip_x1: i32,
+        style: TextStyle<'_>,
+    ) {
+        if text.is_empty() || max_w <= 2 || max_h <= 2 || clip_x1 <= clip_x0 || style.color.a == 0 {
             return;
         }
+        let clip_y0 = y;
+        let clip_y1 = y + max_h;
+        let aligned_x = |text_w: f32| match style.align {
+            TextAlign::Left => x,
+            TextAlign::Center => x + ((max_w as f32 - text_w) * 0.5).round() as i32,
+            TextAlign::Right => x + (max_w as f32 - text_w).round() as i32,
+        };
 
         if text.len() <= MAX_CACHED_TEXT_BYTES {
             let borrowed = Self::borrowed_key(text, style.font_family.unwrap_or(""), &style);
             if let Some(cached) = self.label_cache.get_mut(&borrowed as &dyn LabelKey) {
                 self.cache_tick = self.cache_tick.wrapping_add(1);
                 cached.last_used = self.cache_tick;
-                let offset_x = match style.align {
-                    TextAlign::Left => x,
-                    TextAlign::Center => x + ((max_w as f32 - cached.text_w) * 0.5).round() as i32,
-                    TextAlign::Right => x + (max_w as f32 - cached.text_w).round() as i32,
-                };
                 let offset_y = y + ((max_h as f32 - cached.line_h) * 0.5).round() as i32;
-                cached.blit(
+                cached.raster.blit(
                     canvas,
-                    offset_x + cached.offset_x,
-                    offset_y + cached.offset_y,
-                    x,
-                    y,
-                    x + max_w,
-                    y + max_h,
+                    aligned_x(cached.text_w),
+                    offset_y,
+                    clip_x0,
+                    clip_y0,
+                    clip_x1,
+                    clip_y1,
                     style.color,
                 );
                 return;
             }
             self.evict_stale_labels();
             let cached = self.rasterize_label(text, &style);
-            let offset_x = match style.align {
-                TextAlign::Left => x,
-                TextAlign::Center => x + ((max_w as f32 - cached.text_w) * 0.5).round() as i32,
-                TextAlign::Right => x + (max_w as f32 - cached.text_w).round() as i32,
-            };
             let offset_y = y + ((max_h as f32 - cached.line_h) * 0.5).round() as i32;
-            cached.blit(
+            cached.raster.blit(
                 canvas,
-                offset_x + cached.offset_x,
-                offset_y + cached.offset_y,
-                x,
-                y,
-                x + max_w,
-                y + max_h,
+                aligned_x(cached.text_w),
+                offset_y,
+                clip_x0,
+                clip_y0,
+                clip_x1,
+                clip_y1,
                 style.color,
             );
-            self.label_cache_bytes += cached.bytes();
+            self.label_cache_bytes += cached.raster.bytes();
             if let Some(old) = self
                 .label_cache
                 .insert(Self::cache_key(text, &style), cached)
             {
-                self.label_cache_bytes = self.label_cache_bytes.saturating_sub(old.bytes());
+                self.label_cache_bytes = self.label_cache_bytes.saturating_sub(old.raster.bytes());
             }
             return;
         }
@@ -1136,27 +1196,23 @@ impl TextEngine {
         let attrs = self.build_attrs(&style);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_h));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
+        // One line only: a second one (there is none, see `single_line`) would not be shown.
         buffer.set_size(
             &mut self.font_system,
             Some(max_w as f32 + 64.0),
             Some(line_h * 2.0),
         );
-        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.set_text(
+            &mut self.font_system,
+            &single_line(text),
+            attrs,
+            Shaping::Advanced,
+        );
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         let text_w = buffer.layout_runs().next().map(|r| r.line_w).unwrap_or(0.0);
-
-        let offset_x = match style.align {
-            TextAlign::Left => x,
-            TextAlign::Center => x + ((max_w as f32 - text_w) * 0.5).round() as i32,
-            TextAlign::Right => x + (max_w as f32 - text_w).round() as i32,
-        };
+        let offset_x = aligned_x(text_w);
         let offset_y = y + ((max_h as f32 - line_h) * 0.5).round() as i32;
-
-        let clip_x0 = x;
-        let clip_y0 = y;
-        let clip_x1 = x + max_w;
-        let clip_y1 = y + max_h;
 
         buffer.draw(
             &mut self.font_system,
@@ -1268,75 +1324,12 @@ impl TextEngine {
 
         let lines = buffer.layout_runs().count().max(1);
         let total_h = (lines as f32 * line_h).ceil() as i32;
-
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-        let mut samples = std::mem::take(&mut self.samples_scratch);
-        samples.clear();
-
-        buffer.draw(
-            &mut self.font_system,
-            &mut self.swash_cache,
-            Color::WHITE.to_cosmic(),
-            |gx, gy, w, h, color| {
-                let a = color.a();
-                if a == 0 {
-                    return;
-                }
-                for dy in 0..h as i32 {
-                    let py = gy + dy;
-                    for dx in 0..w as i32 {
-                        let px = gx + dx;
-                        min_x = min_x.min(px);
-                        min_y = min_y.min(py);
-                        max_x = max_x.max(px);
-                        max_y = max_y.max(py);
-                        samples.push((px, py, a));
-                    }
-                }
-            },
-        );
-
+        let raster = self.rasterize_buffer(&buffer);
         self.cache_tick = self.cache_tick.wrapping_add(1);
-        let tick = self.cache_tick;
-
-        if samples.is_empty() {
-            self.samples_scratch = samples;
-            return CachedWrapped {
-                total_h,
-                offset_x: 0,
-                offset_y: 0,
-                width: 0,
-                height: 0,
-                mask: Vec::new(),
-                last_used: tick,
-            };
-        }
-
-        let width = (max_x - min_x + 1) as u32;
-        let height = (max_y - min_y + 1) as u32;
-        let mut mask = vec![0u8; (width * height) as usize];
-        for &(px, py, a) in &samples {
-            let idx = ((py - min_y) as u32 * width + (px - min_x) as u32) as usize;
-            if a > mask[idx] {
-                mask[idx] = a;
-            }
-        }
-        if samples.capacity() > 65_536 {
-            samples = Vec::with_capacity(512);
-        }
-        self.samples_scratch = samples;
-
         CachedWrapped {
             total_h,
-            offset_x: min_x,
-            offset_y: min_y,
-            width,
-            height,
-            mask,
-            last_used: tick,
+            raster,
+            last_used: self.cache_tick,
         }
     }
 
@@ -1411,43 +1404,29 @@ impl TextEngine {
             if let Some(cached) = self.wrapped_cache.get_mut(&borrowed as &dyn WrappedLookup) {
                 self.cache_tick = self.cache_tick.wrapping_add(1);
                 cached.last_used = self.cache_tick;
-                canvas.blit_alpha_mask_clipped(
-                    &cached.mask,
-                    cached.width,
-                    cached.height,
-                    x + cached.offset_x,
-                    y + cached.offset_y,
-                    x,
-                    y,
-                    x + max_w,
-                    y + max_h,
-                    style.color,
-                );
+                cached
+                    .raster
+                    .blit(canvas, x, y, x, y, x + max_w, y + max_h, style.color);
                 return cached.total_h.min(max_h);
             }
             self.evict_stale_wrapped();
             let cached = self.rasterize_wrapped(text, max_w, line_spacing, &style);
             let total_h = cached.total_h.min(max_h);
-            canvas.blit_alpha_mask_clipped(
-                &cached.mask,
-                cached.width,
-                cached.height,
-                x + cached.offset_x,
-                y + cached.offset_y,
-                x,
-                y,
-                x + max_w,
-                y + max_h,
-                style.color,
-            );
-            self.wrapped_cache.insert(
+            cached
+                .raster
+                .blit(canvas, x, y, x, y, x + max_w, y + max_h, style.color);
+            self.wrapped_cache_bytes += cached.raster.bytes();
+            if let Some(old) = self.wrapped_cache.insert(
                 WrappedCacheKey {
                     label: Self::cache_key(text, &style),
                     max_w,
                     spacing_hundredths,
                 },
                 cached,
-            );
+            ) {
+                self.wrapped_cache_bytes =
+                    self.wrapped_cache_bytes.saturating_sub(old.raster.bytes());
+            }
             return total_h;
         }
 
@@ -1678,6 +1657,93 @@ mod tests {
             TextStyle::default(),
         );
         assert!(h_meas > 0 && h_draw1 == h_draw2 && h_draw1 == h_meas.min(100));
+    }
+
+    #[test]
+    fn single_line_text_treats_line_breaks_as_spaces() {
+        let mut text = TextEngine::new();
+        let style = TextStyle {
+            size: 14.0,
+            ..TextStyle::default()
+        };
+        let broken = "Erste Zeile\nZweite\r\nDritte";
+        let flat = "Erste Zeile Zweite  Dritte";
+        assert_eq!(broken.len(), flat.len());
+
+        let mut a = Canvas::new(360, 80).unwrap();
+        let mut b = Canvas::new(360, 80).unwrap();
+        text.draw_text(&mut a, broken, 4, 0, 352, 80, style);
+        text.draw_text(&mut b, flat, 4, 0, 352, 80, style);
+        assert!(b.as_rgba_bytes().iter().any(|&v| v != 0));
+        assert!(
+            a.as_rgba_bytes() == b.as_rgba_bytes(),
+            "a second line must not be drawn below the label"
+        );
+        assert_eq!(
+            text.measure_width(broken, style),
+            text.measure_width(flat, style)
+        );
+
+        // The cut-off must look at the whole text, not only at its first line.
+        let budget = text.measure_width("Erste Zeile Zwe", style) + 1.0;
+        assert_eq!(
+            text.byte_offset_for_x(broken, budget, style),
+            text.byte_offset_for_x(flat, budget, style)
+        );
+        assert!(text.byte_offset_for_x(broken, budget, style) < broken.len());
+
+        let mut c = Canvas::new(120, 80).unwrap();
+        let mut d = Canvas::new(120, 80).unwrap();
+        text.draw_text_ellipsized(&mut c, broken, 4, 0, 112, 80, style);
+        text.draw_text_ellipsized(&mut d, flat, 4, 0, 112, 80, style);
+        assert!(c.as_rgba_bytes() == d.as_rgba_bytes());
+
+        // Longer than the label cache limit: the uncached path behaves the same.
+        let long_broken = format!("{}\nunten", "x".repeat(MAX_CACHED_TEXT_BYTES));
+        let long_flat = long_broken.replace('\n', " ");
+        let mut e = Canvas::new(200, 80).unwrap();
+        let mut f = Canvas::new(200, 80).unwrap();
+        text.draw_text(&mut e, &long_broken, 0, 0, 200, 80, style);
+        text.draw_text(&mut f, &long_flat, 0, 0, 200, 80, style);
+        assert!(e.as_rgba_bytes() == f.as_rgba_bytes());
+    }
+
+    /// Pixels that are clearly neither the tint nor transparent, i.e. from a colour glyph.
+    fn colour_pixels(canvas: &Canvas) -> usize {
+        canvas
+            .as_rgba_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 200 && px[1].abs_diff(px[0]) > 60)
+            .count()
+    }
+
+    #[test]
+    fn wrapped_text_keeps_colour_glyphs() {
+        let mut text = TextEngine::new();
+        // Grey tint: every monochrome glyph pixel has r == g == b.
+        let style = TextStyle {
+            size: 28.0,
+            color: Color::rgba(128, 128, 128, 255),
+            ..TextStyle::default()
+        };
+        let sample = "Gut \u{1F600} \u{1F44D}";
+        let mut label = Canvas::new(240, 60).unwrap();
+        text.draw_text(&mut label, sample, 0, 0, 240, 60, style);
+        if colour_pixels(&label) == 0 {
+            // No colour emoji font installed (e.g. a minimal build sandbox).
+            return;
+        }
+        // Drawn twice: the first call rasterizes, the second one blits from the cache.
+        for _ in 0..2 {
+            let mut wrapped = Canvas::new(240, 120).unwrap();
+            text.draw_text_wrapped(&mut wrapped, sample, 0, 0, 240, 120, 1.3, style);
+            assert!(
+                colour_pixels(&wrapped) > 0,
+                "emoji in wrapped text must keep their colours"
+            );
+        }
     }
 
     #[test]
