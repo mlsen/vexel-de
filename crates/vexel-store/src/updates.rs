@@ -586,7 +586,9 @@ pub fn run_update_check(force: bool) -> UpdateCheckReport {
 
     let mut report = UpdateCheckReport {
         checked_at_unix: now_unix(),
-        last_notified_fingerprint: prev.and_then(|p| p.last_notified_fingerprint),
+        last_notified_fingerprint: prev
+            .as_ref()
+            .and_then(|p| p.last_notified_fingerprint.clone()),
         ..UpdateCheckReport::default()
     };
 
@@ -659,11 +661,22 @@ pub fn run_update_check(force: bool) -> UpdateCheckReport {
     }
 
     if any_remote_attempted && !any_remote_succeeded {
-        report.error = Some(vexel_i18n::t("store.updates.offline"));
+        report = unreachable_report(prev, vexel_i18n::t("store.updates.offline"));
     }
 
     save_cached_report(&report);
     report
+}
+
+/// The report for a check that reached no upstream at all (offline). It keeps what the last
+/// successful check found, including its time: a failed check must neither hide updates that
+/// are already known nor count as "checked", or the timer would wait a whole interval
+/// before trying again.
+fn unreachable_report(prev: Option<UpdateCheckReport>, error: String) -> UpdateCheckReport {
+    UpdateCheckReport {
+        error: Some(error),
+        ..prev.unwrap_or_default()
+    }
 }
 
 /// Dispatches an actionable desktop notification when pending updates exist.
@@ -869,6 +882,39 @@ mod tests {
         assert_eq!(sources[1].attr, "ripgrep");
         assert_eq!(sources[1].repo_url, "https://github.com/NixOS/nixpkgs.git");
         assert_eq!(sources[1].ref_name, "nixos-unstable");
+    }
+
+    #[test]
+    fn failed_check_keeps_known_updates_and_last_check_time() {
+        let prev = UpdateCheckReport {
+            checked_at_unix: 1_800_000_000,
+            system_updates: vec![InputUpdateInfo {
+                name: "vexel-os".into(),
+                repo_url: "https://github.com/vexel/vexel-os.git".into(),
+                ref_name: "stable".into(),
+                locked_rev: "1".repeat(40),
+                latest_rev: "2".repeat(40),
+                locked_date: "2026-12-01".into(),
+            }],
+            checked_system_inputs: 1,
+            last_notified_fingerprint: Some("sys:vexel-os:22222222".into()),
+            ..UpdateCheckReport::default()
+        };
+        let rep = unreachable_report(Some(prev.clone()), "offline".into());
+        assert_eq!(rep.error.as_deref(), Some("offline"));
+        assert_eq!(rep.system_updates, prev.system_updates);
+        // Still the time of the last check that worked, so the next timer run tries again.
+        assert_eq!(rep.checked_at_unix, prev.checked_at_unix);
+        assert_eq!(
+            rep.last_notified_fingerprint,
+            prev.last_notified_fingerprint
+        );
+
+        // Never checked before: stays "never checked" (time 0) instead of "up to date".
+        let first = unreachable_report(None, "offline".into());
+        assert_eq!(first.checked_at_unix, 0);
+        assert!(!first.has_updates());
+        assert!(first.error.is_some());
     }
 
     #[test]
