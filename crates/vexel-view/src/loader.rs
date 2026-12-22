@@ -181,8 +181,19 @@ pub fn is_supported_image_path(path: &Path) -> bool {
     )
 }
 
+/// Sort key of the folder list: file name, ASCII case-insensitive (the order VEXEL Files shows).
+fn name_sort_key(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
 /// Scans the directory containing `target` (or `target` itself if it's a directory) and returns
 /// `(sorted_image_paths, active_index)`.
+///
+/// A `target` file is always part of the list, also when its extension is not a known image
+/// type or it does not exist: the viewer then shows that file (decoding goes by content) or
+/// an error for it, never silently a different image from the same folder.
 pub fn scan_folder_images(target: &Path) -> (Vec<PathBuf>, usize) {
     let (dir, focus_file) = if target.is_dir() {
         (target.to_path_buf(), None)
@@ -203,30 +214,24 @@ pub fn scan_folder_images(target: &Path) -> (Vec<PathBuf>, usize) {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && is_supported_image_path(p))
+        // Extension first: no stat() for the files that are not images anyway.
+        .filter(|p| is_supported_image_path(p) && p.is_file())
         .collect();
 
-    list.sort_by(|a, b| {
-        let an = a
-            .file_name()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let bn = b
-            .file_name()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        an.cmp(&bn)
-    });
+    list.sort_by_cached_key(|p| name_sort_key(p));
 
-    let active_idx = focus_file
-        .and_then(|f| {
-            let canon = fs::canonicalize(&f).unwrap_or(f.clone());
-            list.iter()
-                .position(|p| p == &f || fs::canonicalize(p).ok().as_ref() == Some(&canon))
-        })
-        .unwrap_or(0);
-
-    (list, active_idx)
+    let Some(focus) = focus_file else {
+        return (list, 0);
+    };
+    // Every entry is a direct child of the focus file's directory, so the name identifies it
+    // (no canonicalize() per entry, which cost a syscall chain per image in large folders).
+    if let Some(idx) = list.iter().position(|p| p.file_name() == focus.file_name()) {
+        return (list, idx);
+    }
+    let key = name_sort_key(&focus);
+    let idx = list.partition_point(|p| name_sort_key(p) <= key);
+    list.insert(idx, focus);
+    (list, idx)
 }
 
 pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
@@ -618,6 +623,51 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         pf.drain_ready();
         assert!(pf.in_flight.is_empty());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vexel-view-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn folder_scan_always_lands_on_the_requested_file() {
+        let dir = temp_dir("scan");
+        for name in ["b.png", "A.JPG", "c.webp", "notes.txt", "scan"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        fs::create_dir(dir.join("sub.png")).unwrap();
+        let names = |list: &[PathBuf]| -> Vec<String> {
+            list.iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // A folder: its images in case-insensitive name order, directories left out.
+        let (list, idx) = scan_folder_images(&dir);
+        assert_eq!(names(&list), ["A.JPG", "b.png", "c.webp"]);
+        assert_eq!(idx, 0);
+
+        let (list, idx) = scan_folder_images(&dir.join("c.webp"));
+        assert_eq!(names(&list), ["A.JPG", "b.png", "c.webp"]);
+        assert_eq!(idx, 2);
+
+        // No image extension: the requested file is shown, not the first image of the folder.
+        let (list, idx) = scan_folder_images(&dir.join("scan"));
+        assert_eq!(names(&list), ["A.JPG", "b.png", "c.webp", "scan"]);
+        assert_eq!(list[idx], dir.join("scan"));
+
+        // A file that does not exist gets its place too, so the error names the right file.
+        let (list, idx) = scan_folder_images(&dir.join("bb.png"));
+        assert_eq!(names(&list), ["A.JPG", "b.png", "bb.png", "c.webp"]);
+        assert_eq!(idx, 2);
+
+        let (list, idx) = scan_folder_images(Path::new("/nonexistent/vexel-view/x.png"));
+        assert_eq!(list, [PathBuf::from("/nonexistent/vexel-view/x.png")]);
+        assert_eq!(idx, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
