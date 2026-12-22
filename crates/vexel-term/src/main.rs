@@ -333,6 +333,8 @@ struct TermApp {
     modifiers: Modifiers,
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
     pointer_pos: (f64, f64),
+    /// Touchpad scroll distance not yet turned into whole lines (logical pixels).
+    scroll_accum: f64,
     selecting: bool,
     dragging_divider: Option<SplitId>,
     last_click: Option<(Instant, GridPos, u8)>,
@@ -2112,7 +2114,12 @@ impl KeyboardHandler for TermApp {
             }
         }
 
-        if shift && !ctrl && !alt {
+        // Scrollback keys. The alternate screen has no scrollback: there Shift+PgUp/PgDn/
+        // Home/End belong to the program (selection in editors, paging in pagers).
+        let on_alt_screen = self
+            .active_pane_ref()
+            .is_some_and(|p| p.grid.is_alt_screen());
+        if shift && !ctrl && !alt && !on_alt_screen {
             match event.keysym {
                 Keysym::Page_Up => {
                     if let Some(pane) = self.active_pane_mut() {
@@ -2755,15 +2762,19 @@ impl PointerHandler for TermApp {
                         continue;
                     }
                     let delta = if vertical.discrete != 0 {
+                        self.scroll_accum = 0.0;
                         -vertical.discrete * 3
-                    } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 {
-                            -3
-                        } else {
-                            3
-                        }
                     } else {
-                        0
+                        // A touchpad sends many small pixel deltas per swipe. Add them up so
+                        // the text follows the fingers line by line, instead of jumping
+                        // three lines for every single event.
+                        let line_px = (self.renderer.atlas.cell_h as f64
+                            / self.renderer.render_scale.max(0.5) as f64)
+                            .max(8.0);
+                        self.scroll_accum += vertical.absolute;
+                        let lines = (self.scroll_accum / line_px).trunc();
+                        self.scroll_accum -= lines * line_px;
+                        -(lines as i32)
                     };
                     if delta != 0 {
                         let shift_held = self.modifiers.shift;
@@ -3261,6 +3272,7 @@ fn main() {
         modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
         pointer_pos: (0.0, 0.0),
+        scroll_accum: 0.0,
         selecting: false,
         dragging_divider: None,
         last_click: None,
