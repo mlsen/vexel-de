@@ -926,7 +926,6 @@ impl TextInput {
             }
 
             // Draw text shifted by `-scroll_x`, clipped cleanly to `[inner_x, inner_x + inner_w]`.
-            let draw_x = (inner_x - self.scroll_x).round() as i32;
             let clip_x = inner_x.round() as i32;
             let clip_w = inner_w.round() as i32;
             if self.scroll_x <= 0.5 {
@@ -940,22 +939,26 @@ impl TextInput {
                     text_style,
                 );
             } else {
-                // Single-pass lookup of first visible char without poisoning `label_cache`
+                // Only the part from the first (partly) visible glyph on is drawn, at the
+                // position it has in the whole text: that keeps it under the caret and the
+                // selection, which are placed by `scroll_x` as well.
                 let start_byte = text_engine.byte_offset_for_x(
                     &disp,
                     (self.scroll_x - 4.0 * scale).max(0.0),
                     text_style,
                 );
                 let prefix_w = text_engine.measure_width(&disp[..start_byte], text_style);
-                let adj_x = (draw_x as f32 + prefix_w).round().max(clip_x as f32) as i32;
-                let rem_w = (clip_x + clip_w - adj_x).max(2);
-                text_engine.draw_text(
+                let text_x = (inner_x - self.scroll_x + prefix_w).round() as i32;
+                let clip_x1 = clip_x + clip_w;
+                text_engine.draw_text_clipped(
                     canvas,
                     &disp[start_byte..],
-                    adj_x,
+                    text_x,
                     y.round() as i32,
-                    rem_w,
+                    (clip_x1 - text_x).max(3),
                     h.round() as i32,
+                    clip_x,
+                    clip_x1,
                     text_style,
                 );
             }
@@ -1517,6 +1520,85 @@ mod tests {
         inp.handle_key(InputKey::End, None, false, false, false);
         inp.handle_key(InputKey::Char('u'), None, true, false, false);
         assert!(inp.is_empty());
+    }
+
+    /// Renders `inp` frameless into a 200 px wide field on black with pure-colour tokens: returns
+    /// `(caret_x, rightmost_text_ink_x)`: caret pixels are red, text pixels green.
+    fn caret_and_text_edge(inp: &mut TextInput, text: &mut TextEngine) -> (i32, i32) {
+        let mut theme =
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml")).unwrap();
+        theme.colors.bg = "#000000".into();
+        theme.colors.surface = "#000000".into();
+        theme.colors.border = "#000000".into();
+        theme.colors.text_muted = "#000000".into();
+        theme.colors.accent = "#ff0000".into();
+        theme.colors.text_primary = "#00ff00".into();
+        inp.focused = false;
+        let mut canvas = Canvas::new(220, 40).unwrap();
+        canvas.clear(Color::BLACK);
+        inp.render_borderless(
+            &mut canvas,
+            text,
+            10.0,
+            4.0,
+            200.0,
+            32.0,
+            1.0,
+            &theme,
+            "",
+            14.0,
+            None,
+        );
+        let mut text_edge = -1;
+        for (i, px) in canvas.as_rgba_bytes().as_chunks::<4>().0.iter().enumerate() {
+            if px[1] > 120 && px[0] < 60 {
+                text_edge = text_edge.max((i % 220) as i32);
+            }
+        }
+        inp.focused = true;
+        canvas.clear(Color::BLACK);
+        inp.render_borderless(
+            &mut canvas,
+            text,
+            10.0,
+            4.0,
+            200.0,
+            32.0,
+            1.0,
+            &theme,
+            "",
+            14.0,
+            None,
+        );
+        let mut caret_x = -1;
+        for (i, px) in canvas.as_rgba_bytes().as_chunks::<4>().0.iter().enumerate() {
+            if px[0] > 200 && px[1] < 60 {
+                caret_x = caret_x.max((i % 220) as i32);
+            }
+        }
+        (caret_x, text_edge)
+    }
+
+    #[test]
+    fn scrolled_text_input_keeps_caret_at_the_text_end() {
+        let mut text = TextEngine::new();
+        // Fits: the caret sits right behind the last glyph.
+        let mut short = TextInput::with_text("HHHH");
+        let (caret, edge) = caret_and_text_edge(&mut short, &mut text);
+        assert!(caret > 0 && edge > 0);
+        assert!((caret - edge).abs() <= 3, "caret {caret}, text ends {edge}");
+
+        // Wider than the field: scrolled, and the caret still follows the last glyph for
+        // every length (the first visible glyph is cut at a different place each time).
+        for n in 30..42 {
+            let mut long = TextInput::with_text("H".repeat(n));
+            let (caret, edge) = caret_and_text_edge(&mut long, &mut text);
+            assert!(caret > 0 && edge > 0);
+            assert!(
+                (caret - edge).abs() <= 3,
+                "{n} chars: caret {caret}, text ends {edge}"
+            );
+        }
     }
 
     #[test]
