@@ -111,6 +111,12 @@ pub fn parse_users(passwd: &str, group: &str, declared: &str, me: &str) -> Vec<L
     users
 }
 
+/// `user` is the only administrator left: deleting or demoting it would leave nobody who
+/// can install software, manage accounts or apply system changes.
+pub fn is_last_admin(users: &[LocalUser], user: &LocalUser) -> bool {
+    user.admin && users.iter().filter(|u| u.admin).count() <= 1
+}
+
 pub fn list_users() -> Vec<LocalUser> {
     let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
     let group = fs::read_to_string("/etc/group").unwrap_or_default();
@@ -334,6 +340,18 @@ users:x:100:
         assert!(!anna.admin && !anna.declared && anna.is_self);
         assert_eq!(anna.display_name(), "anna");
         assert_eq!(anna.initials(), "AN");
+    }
+
+    #[test]
+    fn last_admin_is_recognised() {
+        // anna runs Settings as a standard user; ml is the only administrator.
+        let users = parse_users(PASSWD, GROUP, "", "anna");
+        let ml = users.iter().find(|u| u.name == "ml").unwrap();
+        let anna = users.iter().find(|u| u.name == "anna").unwrap();
+        assert!(is_last_admin(&users, ml));
+        assert!(!is_last_admin(&users, anna));
+        let two_admins = parse_users(PASSWD, "wheel:x:1:ml,anna\n", "", "anna");
+        assert!(!is_last_admin(&two_admins, &two_admins[1]));
     }
 
     #[test]

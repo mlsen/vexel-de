@@ -344,8 +344,9 @@ impl SettingsRenderer {
                 me.users_btn(canvas, text, s, st, &p, (bx, by, bw), &label, style, hit);
                 bx -= 8.0 * s;
             };
-            // Neither yourself nor accounts NixOS recreates can be deleted or demoted here.
-            let locked = u.is_self || u.declared;
+            // Neither yourself nor accounts NixOS recreates can be deleted or demoted here,
+            // and never the last administrator.
+            let locked = u.is_self || u.declared || crate::users::is_last_admin(&us.users, u);
             if !locked {
                 btn(
                     self,
