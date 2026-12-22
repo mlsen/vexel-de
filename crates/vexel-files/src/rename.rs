@@ -53,8 +53,14 @@ pub fn split_ext(name: &str) -> (&str, &str) {
 fn replace_ci(s: &str, find: &str, with: &str) -> String {
     let lower = s.to_lowercase();
     let needle = find.to_lowercase();
-    // Lowercasing may change byte lengths; fall back to a plain replace then.
-    if lower.len() != s.len() || needle.len() != find.len() {
+    // Lowercasing may change byte lengths; fall back to a plain replace then. Checked
+    // per character: "İ" grows and "ẞ" shrinks, so equal totals can still hide shifted
+    // offsets (and a slice inside a character).
+    let same_len = |t: &str| {
+        t.chars()
+            .all(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>() == c.len_utf8())
+    };
+    if !same_len(s) || !same_len(find) {
         return s.replace(find, with);
     }
     let mut out = String::new();
@@ -254,6 +260,14 @@ mod tests {
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn case_insensitive_replace_with_length_changing_letters() {
+        // "İ" grows by a byte when lowercased, "ẞ" shrinks by one: same total length,
+        // shifted offsets (this sliced inside "ẞ" and panicked).
+        assert_eq!(replace_ci("İaẞ.txt", "a", "b"), "İbẞ.txt");
+        assert_eq!(replace_ci("Ärger ÄRGER.txt", "ärger", "x"), "x x.txt");
     }
 
     #[test]
