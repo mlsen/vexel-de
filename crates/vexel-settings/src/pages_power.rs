@@ -190,7 +190,12 @@ impl SettingsRenderer {
             );
 
             for bat in &snap.batteries {
-                let mut info = vec![format!("{}: {}% ({})", bat.name, bat.percent, bat.status)];
+                let mut info = vec![format!(
+                    "{}: {}% ({})",
+                    bat.name,
+                    bat.percent,
+                    vexel_protocol::sys::power::battery_status_label(&bat.status)
+                )];
                 if let Some(w_now) = bat.power_watts {
                     if w_now > 0.1 {
                         info.push(format!("{:.1} W", w_now));

@@ -2268,7 +2268,7 @@ impl QuickSettingsState {
                 },
             );
             let ip_line = if eth.ip4.is_empty() {
-                eth.state.clone()
+                vexel_protocol::sys::network::device_state_label(&eth.state)
             } else {
                 eth.ip4.clone()
             };

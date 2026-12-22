@@ -10,4 +10,5 @@ serde_json.workspace = true
 toml.workspace = true
 kdl.workspace = true
 thiserror.workspace = true
+vexel-i18n.workspace = true
 libc = "0.2"

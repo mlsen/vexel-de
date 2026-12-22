@@ -150,7 +150,7 @@ pub fn query_printers_snapshot(discover: bool) -> PrintersSnapshot {
 pub fn set_default_printer(name: &str) -> Result<String, String> {
     cmd_result_msg(
         run_cmd_timeout("lpoptions", &["-d", name], Duration::from_secs(3)),
-        &format!("Default printer: {name}"),
+        &vexel_i18n::tf("sys.printers.default_set", &[("name", name)]),
     )
 }
 
@@ -163,14 +163,14 @@ pub fn print_test_page(name: &str) -> Result<String, String> {
             &body,
             Duration::from_secs(6),
         ),
-        &format!("Test page queued on {name}"),
+        &vexel_i18n::tf("sys.printers.test_page_queued", &[("name", name)]),
     )
 }
 
 pub fn cancel_print_job(job_id: &str) -> Result<String, String> {
     cmd_result_msg(
         run_cmd_timeout("cancel", &[job_id], Duration::from_secs(4)),
-        &format!("Cancelled job {job_id}"),
+        &vexel_i18n::tf("sys.printers.job_cancelled", &[("id", job_id)]),
     )
 }
 
@@ -189,12 +189,13 @@ pub fn add_discovered_printer(uri: &str) -> Result<String, String> {
         clean_name
     };
     let args = ["-p", &name, "-E", "-v", uri, "-m", "everywhere"];
+    let ok_msg = vexel_i18n::tf("sys.printers.added", &[("name", &name)]);
     if let Some(out) = run_cmd_timeout("lpadmin", &args, Duration::from_secs(8)) {
         if out.status.success() {
-            return Ok(format!("Added printer {name}"));
+            return Ok(ok_msg);
         }
     }
-    run_privileged_msg("lpadmin", &args, None, &format!("Added printer {name}"))
+    run_privileged_msg("lpadmin", &args, None, &ok_msg)
 }
 
 // -----------------------------------------------------------------------------
@@ -556,7 +557,7 @@ pub fn mount_partition(dev_path: &str) -> Result<String, String> {
             &["mount", "-b", dev_path],
             Duration::from_secs(8),
         ),
-        &format!("Mounted {dev_path}"),
+        &vexel_i18n::tf("sys.disks.mounted", &[("device", dev_path)]),
     )
 }
 
@@ -567,7 +568,7 @@ pub fn unmount_partition(dev_path: &str) -> Result<String, String> {
             &["unmount", "-b", dev_path],
             Duration::from_secs(8),
         ),
-        &format!("Unmounted {dev_path}"),
+        &vexel_i18n::tf("sys.disks.unmounted", &[("device", dev_path)]),
     )
 }
 
@@ -578,7 +579,7 @@ pub fn eject_disk(dev_path: &str) -> Result<String, String> {
             &["power-off", "-b", dev_path],
             Duration::from_secs(8),
         ),
-        &format!("Safely ejected {dev_path}"),
+        &vexel_i18n::tf("sys.disks.ejected", &[("device", dev_path)]),
     )
 }
 
@@ -738,7 +739,7 @@ pub fn set_default_app(desktop_id: &str, mimes: &[String]) -> Result<String, Str
     }
     cmd_result_msg(
         run_cmd_timeout("xdg-mime", &args, Duration::from_secs(3)),
-        &format!("Default app set to {desktop_id}"),
+        &vexel_i18n::tf("sys.apps.default_set", &[("app", desktop_id)]),
     )
 }
 

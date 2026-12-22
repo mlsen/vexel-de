@@ -252,7 +252,7 @@ pub fn run_privileged_msg(
     ok_msg: &str,
 ) -> Result<String, String> {
     let mut cmd = crate::privilege::privileged_command(prog)
-        .ok_or_else(|| crate::privilege::NO_ELEVATOR.to_string())?;
+        .ok_or_else(|| vexel_i18n::t("sys.no_elevator"))?;
     let child = cmd
         .args(args)
         .env("LC_ALL", "C")
@@ -264,7 +264,12 @@ pub fn run_privileged_msg(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed to start {prog} as root: {e}"))?;
+        .map_err(|e| {
+            vexel_i18n::tf(
+                "sys.root_start_failed",
+                &[("prog", prog), ("error", &e.to_string())],
+            )
+        })?;
     cmd_result_msg(
         wait_child_with_timeout(
             child,
@@ -277,7 +282,7 @@ pub fn run_privileged_msg(
 
 pub fn cmd_result_msg(out: Option<Output>, ok_msg: &str) -> Result<String, String> {
     let Some(out) = out else {
-        return Err("Command timed out or binary not found".to_string());
+        return Err(vexel_i18n::t("sys.timeout"));
     };
     if out.status.success() {
         Ok(ok_msg.to_string())
@@ -289,8 +294,71 @@ pub fn cmd_result_msg(out: Option<Output>, ok_msg: &str) -> Result<String, Strin
         } else if !stdout.is_empty() {
             Err(stdout)
         } else {
-            Err(format!("Command failed (exit {})", out.status))
+            Err(vexel_i18n::tf(
+                "sys.failed",
+                &[("status", &out.status.to_string())],
+            ))
         }
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    /// Every catalogue key the helpers use exists: a missing one would show up in the UI as
+    /// the key itself.
+    #[test]
+    fn every_message_key_is_in_the_catalogue() {
+        let sources = [
+            include_str!("mod.rs"),
+            include_str!("audio.rs"),
+            include_str!("bluetooth.rs"),
+            include_str!("datetime.rs"),
+            include_str!("network.rs"),
+            include_str!("power.rs"),
+            include_str!("tools.rs"),
+            include_str!("../managed_nix.rs"),
+        ];
+        let mut checked = 0;
+        for src in sources {
+            for part in src.split('"').skip(1).step_by(2) {
+                let is_key = (part.starts_with("sys.")
+                    || part.starts_with("settings.")
+                    || part.starts_with("common."))
+                    && part.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_'
+                    });
+                if is_key {
+                    assert_ne!(vexel_i18n::t_en(part), part, "missing key {part}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 80, "only {checked} keys found");
+    }
+
+    #[test]
+    fn raw_states_get_labels_and_unknown_ones_pass_through() {
+        use super::{network::device_state_label, power::battery_status_label};
+        for state in [
+            "connected",
+            "connected (externally)",
+            "connecting (getting IP configuration",
+            "disconnected",
+            "unavailable",
+            "unmanaged",
+            "deactivating",
+            "connection failed",
+        ] {
+            assert_ne!(device_state_label(state), state, "{state}");
+        }
+        assert_eq!(device_state_label("some new state"), "some new state");
+        for status in ["Charging", "Discharging", "Full", "Not charging", "Unknown"] {
+            assert!(
+                !battery_status_label(status).starts_with("sys."),
+                "{status}"
+            );
+        }
+        assert_eq!(battery_status_label("Calibrating\n"), "Calibrating");
     }
 }
 

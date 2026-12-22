@@ -225,19 +225,20 @@ pub fn can_ntp() -> bool {
 
 pub fn set_ntp(enabled: bool) -> Result<String, String> {
     if enabled && !can_ntp() {
-        return Err(NTP_UNAVAILABLE.to_string());
+        return Err(vexel_i18n::t("sys.time.ntp_unavailable"));
     }
     run_timedatectl_priv(
         &["set-ntp", if enabled { "true" } else { "false" }],
-        if enabled {
-            "Automatic time (NTP) enabled"
+        &vexel_i18n::t(if enabled {
+            "sys.time.ntp_enabled"
         } else {
-            "Automatic time (NTP) disabled"
-        },
+            "sys.time.ntp_disabled"
+        }),
     )
 }
 
-/// Error for switching on NTP when no NTP service is installed.
+/// English text of the error for switching on NTP when no NTP service is installed
+/// (`sys.time.ntp_unavailable` in the catalogue, which is what [`set_ntp`] returns).
 pub const NTP_UNAVAILABLE: &str =
     "No time sync service is available (systemd-timesyncd is disabled on this system)";
 
@@ -248,11 +249,11 @@ pub fn set_timezone(tz: &str) -> Result<String, String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
     {
-        return Err("Invalid timezone".to_string());
+        return Err(vexel_i18n::t("sys.time.bad_timezone"));
     }
     run_timedatectl_priv(
         &["set-timezone", trimmed],
-        &format!("Timezone set to {trimmed}"),
+        &vexel_i18n::tf("sys.time.timezone_set", &[("tz", trimmed)]),
     )
 }
 
@@ -271,12 +272,12 @@ pub fn set_manual_time(datetime_str: &str) -> Result<String, String> {
         || normalized.as_bytes()[13] != b':'
         || normalized.as_bytes()[16] != b':'
     {
-        return Err("Format must be YYYY-MM-DD HH:MM (e.g. 2026-12-13 14:30)".to_string());
+        return Err(vexel_i18n::t("sys.time.bad_time_format"));
     }
     let _ = set_ntp(false);
     run_timedatectl_priv(
         &["set-time", &normalized],
-        &format!("Time set to {normalized}"),
+        &vexel_i18n::tf("sys.time.time_set", &[("time", &normalized)]),
     )
 }
 
@@ -293,7 +294,10 @@ pub fn normalize_ntp_servers(raw: &str) -> Result<String, String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))
         {
-            return Err(format!("Invalid NTP server: {tok}"));
+            return Err(vexel_i18n::tf(
+                "sys.time.bad_ntp_server",
+                &[("server", tok)],
+            ));
         }
     }
     Ok(tokens.join(" "))
@@ -306,14 +310,14 @@ pub fn set_ntp_servers(raw: &str) -> Result<String, String> {
     let (script, ok_msg) = if normalized.is_empty() {
         (
             format!("rm -f {TIMESYNCD_DROPIN_PATH} && systemctl restart systemd-timesyncd.service"),
-            "NTP server reset to system default".to_string(),
+            vexel_i18n::t("sys.time.ntp_server_reset"),
         )
     } else {
         (
             format!(
                 "mkdir -p {TIMESYNCD_DROPIN_DIR} && printf '[Time]\\nNTP=%s\\n' '{normalized}' > {TIMESYNCD_DROPIN_PATH} && systemctl restart systemd-timesyncd.service"
             ),
-            format!("NTP server set to {normalized}"),
+            vexel_i18n::tf("sys.time.ntp_server_set", &[("servers", &normalized)]),
         )
     };
     let direct = run_cmd_timeout("sh", &["-c", &script], Duration::from_secs(6));

@@ -303,7 +303,7 @@ impl SettingsRenderer {
                     meta_parts.push(format!("MAC {}", dev.mac));
                 }
                 let meta = if meta_parts.is_empty() {
-                    dev.state.clone()
+                    vexel_protocol::sys::network::device_state_label(&dev.state)
                 } else {
                     meta_parts.join("  ·  ")
                 };

@@ -351,9 +351,13 @@ impl SettingsRenderer {
                     ui_font,
                 );
 
-                let mut meta = format!("{}  ·  {}", dev.kind_badge(), dev.mac);
+                let mut meta = format!("{}  ·  {}", dev.kind_label(), dev.mac);
                 if let Some(bat) = dev.battery_pct {
-                    meta.push_str(&format!("  ·  BAT {bat}%"));
+                    meta.push_str("  ·  ");
+                    meta.push_str(&vexel_i18n::tf(
+                        "sys.bluetooth.battery",
+                        &[("pct", &bat.to_string())],
+                    ));
                 }
                 self.draw_row_info(
                     canvas,

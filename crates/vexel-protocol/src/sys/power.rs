@@ -23,6 +23,15 @@ impl PowerProfile {
         }
     }
 
+    /// Catalogue key of the profile's name.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "settings.power.prof_saver",
+            Self::Balanced => "settings.power.prof_balanced",
+            Self::Performance => "settings.power.prof_perf",
+        }
+    }
+
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "power-saver" | "powersaver" => Some(Self::PowerSaver),
@@ -191,6 +200,20 @@ pub fn query_power_snapshot() -> PowerSnapshot {
     snap
 }
 
+/// A battery's `status` from sysfs (`Charging`, `Not charging`, …) in the user's language;
+/// a value the kernel adds later is shown as it is.
+pub fn battery_status_label(status: &str) -> String {
+    let key = match status.trim().to_ascii_lowercase().as_str() {
+        "charging" => "sys.power.bat_charging",
+        "discharging" => "sys.power.bat_discharging",
+        "full" => "sys.power.bat_full",
+        "not charging" => "sys.power.bat_not_charging",
+        "unknown" | "" => "common.unknown",
+        _ => return status.trim().to_string(),
+    };
+    vexel_i18n::t(key)
+}
+
 pub fn set_power_profile(profile: PowerProfile) -> Result<String, String> {
     cmd_result_msg(
         run_cmd_timeout(
@@ -198,7 +221,10 @@ pub fn set_power_profile(profile: PowerProfile) -> Result<String, String> {
             &["set", profile.as_str()],
             Duration::from_millis(2000),
         ),
-        &format!("Power profile: {}", profile.as_str()),
+        &vexel_i18n::tf(
+            "sys.power.profile_set",
+            &[("profile", &vexel_i18n::t(profile.label_key()))],
+        ),
     )
 }
 
@@ -207,26 +233,25 @@ pub fn set_charge_limit(bat_name: &str, pct: u8) -> Result<String, String> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        return Err("Invalid battery name".to_string());
+        return Err(vexel_i18n::t("sys.power.bad_battery"));
     }
     let clamped = pct.clamp(50, 100);
     let path = format!("/sys/class/power_supply/{bat_name}/charge_control_end_threshold");
     let val = format!("{clamped}\n");
+    let ok_msg = vexel_i18n::tf(
+        "sys.power.charge_limit_set",
+        &[("pct", &clamped.to_string())],
+    );
     if fs::write(&path, &val).is_ok() {
-        return Ok(format!("Charge limit set to {clamped}%"));
+        return Ok(ok_msg);
     }
-    run_privileged_msg(
-        "tee",
-        &[&path],
-        Some(&val),
-        &format!("Charge limit set to {clamped}%"),
-    )
+    run_privileged_msg("tee", &[&path], Some(&val), &ok_msg)
 }
 
 pub fn suspend_system() -> Result<String, String> {
     cmd_result_msg(
         run_cmd_timeout("systemctl", &["suspend"], Duration::from_secs(5)),
-        "Suspending...",
+        &vexel_i18n::t("sys.power.suspending"),
     )
 }
 

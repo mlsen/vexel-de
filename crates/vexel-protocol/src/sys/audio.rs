@@ -152,8 +152,8 @@ pub fn parse_pactl_streams_json(json_str: &str) -> Vec<AudioStream> {
                     .and_then(|p| p.get("application.process.binary"))
                     .and_then(|v| v.as_str())
             })
-            .unwrap_or("Application")
-            .to_string();
+            .map(str::to_string)
+            .unwrap_or_else(|| vexel_i18n::t("sys.audio.app_fallback"));
         let media_name = props
             .and_then(|p| p.get("media.name"))
             .and_then(|v| v.as_str())
@@ -218,7 +218,7 @@ pub fn set_default_sink(name: &str) -> Result<String, String> {
             &["set-default-sink", name],
             Duration::from_millis(1500),
         ),
-        "Output device updated",
+        &vexel_i18n::t("sys.audio.output_updated"),
     )
 }
 
@@ -229,7 +229,7 @@ pub fn set_default_source(name: &str) -> Result<String, String> {
             &["set-default-source", name],
             Duration::from_millis(1500),
         ),
-        "Input device updated",
+        &vexel_i18n::t("sys.audio.input_updated"),
     )
 }
 
@@ -239,7 +239,7 @@ pub fn set_sink_volume(target: &str, pct: u8) -> Result<String, String> {
     let _ = run_cmd_timeout("pactl", &["set-sink-mute", target, "0"], t);
     cmd_result_msg(
         run_cmd_timeout("pactl", &["set-sink-volume", target, &pct_arg], t),
-        "Output volume updated",
+        &vexel_i18n::t("sys.audio.volume_updated"),
     )
 }
 
@@ -250,7 +250,11 @@ pub fn set_sink_mute(target: &str, mute: bool) -> Result<String, String> {
             &["set-sink-mute", target, if mute { "1" } else { "0" }],
             Duration::from_millis(1200),
         ),
-        if mute { "Muted" } else { "Unmuted" },
+        &vexel_i18n::t(if mute {
+            "sys.audio.muted"
+        } else {
+            "sys.audio.unmuted"
+        }),
     )
 }
 
@@ -260,7 +264,7 @@ pub fn set_source_volume(target: &str, pct: u8) -> Result<String, String> {
     let _ = run_cmd_timeout("pactl", &["set-source-mute", target, "0"], t);
     cmd_result_msg(
         run_cmd_timeout("pactl", &["set-source-volume", target, &pct_arg], t),
-        "Microphone volume updated",
+        &vexel_i18n::t("sys.audio.mic_volume_updated"),
     )
 }
 
@@ -271,11 +275,11 @@ pub fn set_source_mute(target: &str, mute: bool) -> Result<String, String> {
             &["set-source-mute", target, if mute { "1" } else { "0" }],
             Duration::from_millis(1200),
         ),
-        if mute {
-            "Microphone muted"
+        &vexel_i18n::t(if mute {
+            "sys.audio.mic_muted"
         } else {
-            "Microphone unmuted"
-        },
+            "sys.audio.mic_unmuted"
+        }),
     )
 }
 
@@ -287,7 +291,7 @@ pub fn toggle_source_mute(target: &str) -> Result<String, String> {
             &["set-source-mute", target, "toggle"],
             Duration::from_millis(1200),
         ),
-        "Microphone mute toggled",
+        &vexel_i18n::t("sys.audio.mic_mute_toggled"),
     )
 }
 
@@ -298,7 +302,7 @@ pub fn set_stream_volume(index: u32, pct: u8) -> Result<String, String> {
     let _ = run_cmd_timeout("pactl", &["set-sink-input-mute", &idx, "0"], t);
     cmd_result_msg(
         run_cmd_timeout("pactl", &["set-sink-input-volume", &idx, &pct_arg], t),
-        "App volume updated",
+        &vexel_i18n::t("sys.audio.app_volume_updated"),
     )
 }
 
@@ -310,7 +314,11 @@ pub fn set_stream_mute(index: u32, mute: bool) -> Result<String, String> {
             &["set-sink-input-mute", &idx, if mute { "1" } else { "0" }],
             Duration::from_millis(1200),
         ),
-        if mute { "App muted" } else { "App unmuted" },
+        &vexel_i18n::t(if mute {
+            "sys.audio.app_muted"
+        } else {
+            "sys.audio.app_unmuted"
+        }),
     )
 }
 

@@ -18,6 +18,19 @@ pub struct BluetoothDevice {
 }
 
 impl BluetoothDevice {
+    /// [`Self::kind_badge`] in the user's language.
+    pub fn kind_label(&self) -> String {
+        vexel_i18n::t(match self.kind_badge() {
+            "AUDIO" => "sys.bluetooth.kind_audio",
+            "MOUSE" => "sys.bluetooth.kind_mouse",
+            "KEYBD" => "sys.bluetooth.kind_keyboard",
+            "PHONE" => "sys.bluetooth.kind_phone",
+            "GAME" => "sys.bluetooth.kind_game",
+            "PC" => "sys.bluetooth.kind_computer",
+            _ => "sys.bluetooth.kind_other",
+        })
+    }
+
     pub fn kind_badge(&self) -> &'static str {
         let ic = self.icon.to_ascii_lowercase();
         if ic.contains("headphone") || ic.contains("headset") || ic.contains("audio") {
@@ -228,11 +241,11 @@ pub fn set_powered(on: bool) -> Result<String, String> {
             &["power", if on { "on" } else { "off" }],
             Duration::from_millis(2500),
         ),
-        if on {
-            "Bluetooth enabled"
+        &vexel_i18n::t(if on {
+            "sys.bluetooth.enabled"
         } else {
-            "Bluetooth disabled"
-        },
+            "sys.bluetooth.disabled"
+        }),
     )
 }
 
@@ -243,11 +256,11 @@ pub fn set_discoverable(on: bool) -> Result<String, String> {
             &["discoverable", if on { "on" } else { "off" }],
             Duration::from_millis(2000),
         ),
-        if on {
-            "Discoverable enabled"
+        &vexel_i18n::t(if on {
+            "sys.bluetooth.discoverable_on"
         } else {
-            "Discoverable disabled"
-        },
+            "sys.bluetooth.discoverable_off"
+        }),
     )
 }
 
@@ -265,14 +278,14 @@ pub fn scan_for_devices(seconds: u8) -> BluetoothSnapshot {
 pub fn connect_device(mac: &str) -> Result<String, String> {
     cmd_result_msg(
         run_cmd_timeout("bluetoothctl", &["connect", mac], Duration::from_secs(12)),
-        &format!("Connected to {mac}"),
+        &vexel_i18n::tf("sys.bluetooth.connected", &[("name", mac)]),
     )
 }
 
 pub fn disconnect_device(mac: &str) -> Result<String, String> {
     cmd_result_msg(
         run_cmd_timeout("bluetoothctl", &["disconnect", mac], Duration::from_secs(6)),
-        &format!("Disconnected {mac}"),
+        &vexel_i18n::tf("sys.bluetooth.disconnected", &[("name", mac)]),
     )
 }
 
@@ -281,7 +294,7 @@ pub fn pair_and_connect(mac: &str) -> Result<String, String> {
     let _ = run_cmd_timeout("bluetoothctl", &["trust", mac], Duration::from_secs(4));
     cmd_result_msg(
         run_cmd_timeout("bluetoothctl", &["connect", mac], Duration::from_secs(12)),
-        &format!("Paired & connected {mac}"),
+        &vexel_i18n::tf("sys.bluetooth.paired", &[("name", mac)]),
     )
 }
 
@@ -289,18 +302,18 @@ pub fn set_trusted(mac: &str, trusted: bool) -> Result<String, String> {
     let cmd = if trusted { "trust" } else { "untrust" };
     cmd_result_msg(
         run_cmd_timeout("bluetoothctl", &[cmd, mac], Duration::from_secs(4)),
-        if trusted {
-            "Device trusted"
+        &vexel_i18n::t(if trusted {
+            "sys.bluetooth.trusted"
         } else {
-            "Device untrusted"
-        },
+            "sys.bluetooth.untrusted"
+        }),
     )
 }
 
 pub fn remove_device(mac: &str) -> Result<String, String> {
     cmd_result_msg(
         run_cmd_timeout("bluetoothctl", &["remove", mac], Duration::from_secs(6)),
-        &format!("Removed {mac}"),
+        &vexel_i18n::tf("sys.bluetooth.removed", &[("name", mac)]),
     )
 }
 

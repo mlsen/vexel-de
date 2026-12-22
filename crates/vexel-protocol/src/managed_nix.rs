@@ -683,9 +683,9 @@ pub fn read_managed_nix_for_edit() -> Result<(Option<String>, VexelManagedConfig
     match fs::read_to_string(VEXEL_MANAGED_NIX_PATH) {
         Ok(content) => {
             if !is_managed_nix_pristine(&content) {
-                return Err(format!(
-                    "{VEXEL_MANAGED_NIX_PATH} was edited by hand; VEXEL will not overwrite it. \
-                     Move your changes to configuration.nix or reset the file to the installer default."
+                return Err(vexel_i18n::tf(
+                    "sys.managed.hand_edited",
+                    &[("path", VEXEL_MANAGED_NIX_PATH)],
                 ));
             }
             let cfg = VexelManagedConfig::parse_nix(&content)?;
@@ -838,6 +838,9 @@ impl VexelManagedConfig {
 /// Lines of a failed rebuild that are shown without opening the log.
 pub const REBUILD_EXCERPT_LINES: usize = 40;
 
+/// Exit status of [`MANAGED_APPLY_SCRIPT`] when the live file changed since it was read.
+const MANAGED_APPLY_STALE: i32 = 3;
+
 /// What [`MANAGED_APPLY_SCRIPT`] prints before it starts the rebuild.
 const REBUILD_MARKER: &str = "==> nixos-rebuild";
 
@@ -980,7 +983,7 @@ fn save_rebuild_log(path: &Path, log: &str) -> std::io::Result<()> {
 fn managed_apply_failure(log: &str, log_path: Option<&Path>) -> ManagedApplyFailure {
     let excerpt = rebuild_error_excerpt(log, REBUILD_EXCERPT_LINES);
     let summary = rebuild_error_summary(&excerpt)
-        .unwrap_or_else(|| "Failed to apply /etc/nixos/vexel-managed.nix".to_string());
+        .unwrap_or_else(|| vexel_i18n::t("sys.managed.apply_failed"));
     if !log.contains(REBUILD_MARKER) {
         return summary.into();
     }
@@ -1026,7 +1029,7 @@ pub fn apply_managed_nix_detailed(
     let merged = edited.merged_onto(base, &current);
     let staged = StagedManagedApply::new(&merged, current_raw.as_deref())?;
     let mut cmd = crate::privilege::privileged_command("sh")
-        .ok_or_else(|| crate::privilege::NO_ELEVATOR.to_string())?;
+        .ok_or_else(|| vexel_i18n::t("sys.no_elevator"))?;
     cmd.args(["-c", MANAGED_APPLY_SCRIPT, "vexel-managed-apply"])
         .args(staged.script_args(rebuild));
     let out = run_with_merged_output(cmd);
@@ -1034,15 +1037,23 @@ pub fn apply_managed_nix_detailed(
 
     match out {
         Ok((status, _)) if status.success() => Ok((
-            if rebuild {
-                "VEXEL OS system configuration applied".to_string()
+            vexel_i18n::t(if rebuild {
+                "sys.managed.applied"
             } else {
-                "Saved /etc/nixos/vexel-managed.nix".to_string()
-            },
+                "sys.managed.saved"
+            }),
             merged,
         )),
+        // The script's own refusal: the file is no longer what the edit was based on.
+        Ok((status, _)) if status.code() == Some(MANAGED_APPLY_STALE) => Err(vexel_i18n::tf(
+            "sys.managed.changed_meanwhile",
+            &[("path", VEXEL_MANAGED_NIX_PATH)],
+        )
+        .into()),
         Ok((_, log)) => Err(managed_apply_failure(&log, rebuild_log_path().as_deref())),
-        Err(e) => Err(format!("Failed to run the apply script as root: {e}").into()),
+        Err(e) => {
+            Err(vexel_i18n::tf("sys.managed.script_failed", &[("error", &e.to_string())]).into())
+        }
     }
 }
 
@@ -1283,7 +1294,7 @@ nixos-rebuild failed; the previous /etc/nixos/vexel-managed.nix was restored.
         assert_eq!(fs::read_to_string(&path).unwrap(), BUILD_ERROR_LOG);
         assert_eq!(
             managed_apply_failure("", None).summary,
-            "Failed to apply /etc/nixos/vexel-managed.nix"
+            vexel_i18n::t("sys.managed.apply_failed")
         );
         let _ = fs::remove_dir_all(&dir);
     }

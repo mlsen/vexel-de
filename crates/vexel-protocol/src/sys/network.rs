@@ -285,6 +285,30 @@ pub fn parse_device_details(output: &str) -> Vec<NetDeviceInfo> {
     devices
 }
 
+/// A device state as nmcli names it ([`NetDeviceInfo::state`]) in the user's language; a
+/// state not known here is shown as it is.
+pub fn device_state_label(state: &str) -> String {
+    let s = state.trim();
+    let key = if s.starts_with("connected") {
+        "sys.network.state_connected"
+    } else if s.starts_with("connecting") {
+        "sys.network.state_connecting"
+    } else if s.starts_with("disconnected") {
+        "sys.network.state_disconnected"
+    } else if s.starts_with("deactivating") {
+        "sys.network.state_deactivating"
+    } else if s.starts_with("unavailable") {
+        "sys.network.state_unavailable"
+    } else if s.starts_with("unmanaged") {
+        "sys.network.state_unmanaged"
+    } else if s.starts_with("connection failed") {
+        "sys.network.state_failed"
+    } else {
+        return s.to_string();
+    };
+    vexel_i18n::t(key)
+}
+
 /// Queries NetworkManager via `nmcli` for a full snapshot of Wi-Fi, devices, saved profiles, and VPNs.
 pub fn query_network_snapshot(rescan_wifi: bool) -> NetworkSnapshot {
     let mut snap = NetworkSnapshot::default();
@@ -432,11 +456,11 @@ pub fn set_wifi_enabled(enabled: bool) -> Result<String, String> {
             &["radio", "wifi", target],
             Duration::from_millis(2500),
         ),
-        if enabled {
-            "Wi-Fi enabled"
+        &vexel_i18n::t(if enabled {
+            "sys.network.wifi_enabled"
         } else {
-            "Wi-Fi disabled"
-        },
+            "sys.network.wifi_disabled"
+        }),
     )
 }
 
@@ -456,7 +480,7 @@ impl WifiKeyKind {
     pub fn from_security(security: &str) -> Result<Option<Self>, String> {
         let has = |name: &str| security.split_whitespace().any(|t| t == name);
         if has("802.1X") || has("WPA-EAP-SUITE-B-192") {
-            return Err("Enterprise Wi-Fi (802.1X) cannot be set up here".to_string());
+            return Err(vexel_i18n::t("sys.network.enterprise_unsupported"));
         }
         Ok(if has("WPA1") || has("WPA2") {
             Some(Self::Psk)
@@ -493,7 +517,7 @@ impl WifiKeyKind {
 /// process are readable by every local user (`/proc/<pid>/cmdline`).
 pub fn nmcli_passwd_line(property: &str, secret: &str) -> Result<String, String> {
     if secret.is_empty() || secret.chars().any(char::is_control) {
-        return Err("The password contains characters that cannot be used".to_string());
+        return Err(vexel_i18n::t("sys.network.bad_password"));
     }
     let mut line = String::with_capacity(property.len() + secret.len() + 8);
     line.push_str(property);
@@ -687,7 +711,7 @@ fn wifi_profile_exists(name: &str) -> bool {
 
 pub fn connect_wifi(ssid: &str, password: Option<&str>) -> Result<String, String> {
     let timeout = Duration::from_secs(18);
-    let ok_msg = format!("Connected to {ssid}");
+    let ok_msg = vexel_i18n::tf("sys.network.connected", &[("name", ssid)]);
     if let Some(pw) = password.filter(|pw| !pw.is_empty()) {
         // An access point that is not in the scan list (any more) is taken for WPA personal.
         let kind = match wifi_security_of(ssid) {
@@ -733,7 +757,7 @@ pub fn disconnect_device(device: &str) -> Result<String, String> {
             &["device", "disconnect", device],
             Duration::from_secs(6),
         ),
-        &format!("Disconnected {device}"),
+        &vexel_i18n::tf("sys.network.disconnected", &[("name", device)]),
     )
 }
 
@@ -744,7 +768,7 @@ pub fn activate_connection(uuid_or_name: &str) -> Result<String, String> {
             &["connection", "up", uuid_or_name],
             Duration::from_secs(15),
         ),
-        "Connection activated",
+        &vexel_i18n::t("sys.network.activated"),
     )
 }
 
@@ -755,7 +779,7 @@ pub fn deactivate_connection(uuid_or_name: &str) -> Result<String, String> {
             &["connection", "down", uuid_or_name],
             Duration::from_secs(8),
         ),
-        "Connection deactivated",
+        &vexel_i18n::t("sys.network.deactivated"),
     )
 }
 
@@ -766,7 +790,7 @@ pub fn delete_connection(uuid_or_name: &str) -> Result<String, String> {
             &["connection", "delete", uuid_or_name],
             Duration::from_secs(6),
         ),
-        "Connection deleted",
+        &vexel_i18n::t("sys.network.deleted"),
     )
 }
 
@@ -784,11 +808,11 @@ pub fn set_connection_autoconnect(uuid_or_name: &str, enabled: bool) -> Result<S
             ],
             Duration::from_secs(4),
         ),
-        if enabled {
-            "Auto-connect enabled"
+        &vexel_i18n::t(if enabled {
+            "sys.network.autoconnect_on"
         } else {
-            "Auto-connect disabled"
-        },
+            "sys.network.autoconnect_off"
+        }),
     )
 }
 
@@ -822,11 +846,11 @@ pub fn set_connection_ip4(
         }
         return cmd_result_msg(
             run_cmd_timeout("nmcli", &args, t),
-            "IPv4 set to DHCP (Auto)",
+            &vexel_i18n::t("sys.network.ip4_auto"),
         );
     }
     if addr_cidr.trim().is_empty() {
-        return Err("IPv4 address (e.g. 192.168.1.50/24) required for static IP".to_string());
+        return Err(vexel_i18n::t("sys.network.ip4_addr_required"));
     }
     let args = vec![
         "connection",
@@ -841,7 +865,10 @@ pub fn set_connection_ip4(
         "ipv4.dns",
         dns.trim(),
     ];
-    cmd_result_msg(run_cmd_timeout("nmcli", &args, t), "Static IPv4 saved")
+    cmd_result_msg(
+        run_cmd_timeout("nmcli", &args, t),
+        &vexel_i18n::t("sys.network.ip4_static_saved"),
+    )
 }
 
 /// Name of the profile the hotspot runs from.
@@ -852,7 +879,7 @@ pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String
     if !enable {
         return cmd_result_msg(
             run_cmd_timeout("nmcli", &["connection", "down", HOTSPOT_PROFILE], t),
-            "Hotspot stopped",
+            &vexel_i18n::t("sys.network.hotspot_stopped"),
         );
     }
     let ssid = if ssid.trim().is_empty() {
@@ -861,13 +888,13 @@ pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String
         ssid.trim()
     };
     if ssid.starts_with('-') || ssid.contains(['\n', '\r']) || ssid.len() > 32 {
-        return Err("Invalid hotspot SSID".to_string());
+        return Err(vexel_i18n::t("sys.network.hotspot_bad_ssid"));
     }
     if !(8..=63).contains(&password.len()) {
-        return Err("Hotspot password must have 8 to 63 characters".to_string());
+        return Err(vexel_i18n::t("sys.network.hotspot_bad_password_len"));
     }
     let secret_line = nmcli_passwd_line(WifiKeyKind::Psk.secret_property(), password)
-        .map_err(|_| "Invalid hotspot password".to_string())?;
+        .map_err(|_| vexel_i18n::t("sys.network.hotspot_bad_password"))?;
     // NetworkManager keeps a saved key over a new one from the agent, so the profile is made
     // afresh for every start.
     let _ = run_cmd_timeout(
@@ -880,7 +907,7 @@ pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String
         HOTSPOT_PROFILE,
         secret_line,
         t,
-        &format!("Hotspot '{ssid}' started"),
+        &vexel_i18n::tf("sys.network.hotspot_started", &[("ssid", ssid)]),
     )
 }
 
