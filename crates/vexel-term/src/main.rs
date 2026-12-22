@@ -133,7 +133,7 @@ impl Cli {
 struct PaneSession {
     id: PaneId,
     pty: Pty,
-    parser: vte::Parser,
+    parser: grid::TermParser,
     grid: TerminalGrid,
 }
 
@@ -149,7 +149,7 @@ impl PaneSession {
         Ok(Self {
             id,
             pty,
-            parser: vte::Parser::new(),
+            parser: grid::new_parser(),
             grid: TerminalGrid::new(cols, rows),
         })
     }

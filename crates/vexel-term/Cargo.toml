@@ -16,5 +16,7 @@ tracing-subscriber.workspace = true
 vexel-i18n.workspace = true
 vexel-protocol.workspace = true
 vexel-ui.workspace = true
-vte = "0.15"
+# Without `std` the parser keeps OSC strings in a fixed inline buffer instead of a `Vec`
+# that grows with whatever a program prints (see `grid::MAX_OSC_BYTES`).
+vte = { version = "0.15", default-features = false }
 wayland-client = "0.31"

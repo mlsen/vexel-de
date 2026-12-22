@@ -5,6 +5,33 @@ use vte::{Params, Perform};
 const MAX_SCROLLBACK: usize = 5000;
 /// Longest window/tab title taken from OSC 0/2.
 const MAX_TITLE_CHARS: usize = 256;
+/// Longest OSC string the parser keeps, in bytes; whatever follows is dropped up to the
+/// terminator. Without a limit an OSC that never ends (a binary file sent to the terminal,
+/// a hostile one) grows the buffer with every byte a program prints.
+///
+/// Window titles are the only OSC this terminal acts on, and they are cut to
+/// [`MAX_TITLE_CHARS`] (at most 1 KiB of UTF-8), so 4 KiB is generous. A command with a
+/// real payload (OSC 52 clipboard: about 1 MiB of base64) would need its own, larger
+/// buffer: this one sits inline in every pane's parser.
+pub const MAX_OSC_BYTES: usize = 4096;
+
+/// The escape sequence parser of one pane.
+///
+/// `vte` only buffers OSC strings, in an inline array of [`MAX_OSC_BYTES`] (it is built
+/// without `std` and cannot allocate). DCS strings are handed over byte by byte and the
+/// grid drops them, SOS/PM/APC strings are skipped inside the parser: none of them can
+/// make it grow.
+pub type TermParser = vte::Parser<MAX_OSC_BYTES>;
+
+pub fn new_parser() -> TermParser {
+    vte::Parser::new_with_size()
+}
+
+/// What a recognised OSC string does once its terminator has arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OscEffect {
+    Title(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TermColor {
@@ -110,6 +137,9 @@ pub struct TerminalGrid {
     pub cursor_shape_override: Option<u8>,
     pub bell_count: u64,
     pub outgoing_responses: Vec<Vec<u8>>,
+    /// An OSC string that ended in ESC: it only counts if `\` follows (ST = `ESC \`).
+    /// Any other byte aborts it and starts a new escape sequence.
+    pending_osc: Option<OscEffect>,
 
     /// Selection anchor and moving end. Their `row` is an absolute line (see
     /// [`TerminalGrid::abs_line_for_visible_row`]), not a screen row: the selection stays on
@@ -166,12 +196,19 @@ impl TerminalGrid {
             cursor_shape_override: None,
             bell_count: 0,
             outgoing_responses: Vec::new(),
+            pending_osc: None,
             selection: None,
         }
     }
 
     pub fn is_alt_screen(&self) -> bool {
         self.alt_cells.is_some()
+    }
+
+    fn apply_osc(&mut self, effect: OscEffect) {
+        match effect {
+            OscEffect::Title(title) => self.title = title,
+        }
     }
 
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
@@ -712,6 +749,37 @@ fn parse_extended_color<'a>(
     }
 }
 
+/// Reads an OSC string as the parser hands it over (split at `;`).
+fn parse_osc(params: &[&[u8]]) -> Option<OscEffect> {
+    let (cmd, payload) = params.split_first()?;
+    if payload.is_empty() {
+        return None;
+    }
+    // The parser stopped storing at `MAX_OSC_BYTES` and skipped the rest.
+    let truncated = params.iter().map(|p| p.len()).sum::<usize>() >= MAX_OSC_BYTES;
+    match *cmd {
+        // A cut-off title is still a title, it is shortened anyway. A command whose payload
+        // only works complete (clipboard data, a hyperlink) must be dropped when `truncated`.
+        b"0" | b"2" => {
+            // The title may contain `;` itself.
+            let raw = payload.join(&b';');
+            let title = match std::str::from_utf8(&raw) {
+                Ok(title) => title,
+                // Cut in the middle of a character: keep what is whole.
+                Err(e) if truncated => std::str::from_utf8(&raw[..e.valid_up_to()]).ok()?,
+                Err(_) => return None,
+            };
+            let title = title.trim();
+            // The title ends up in `xdg_toplevel.set_title`; a Wayland message can't carry
+            // more than 4 KiB, so an oversized title from the program's output would cost
+            // the connection.
+            (!title.is_empty())
+                .then(|| OscEffect::Title(title.chars().take(MAX_TITLE_CHARS).collect()))
+        }
+        _ => None,
+    }
+}
+
 fn param_or(params: &Params, idx: usize, default: usize) -> usize {
     params
         .iter()
@@ -750,6 +818,9 @@ impl TerminalGrid {
 
 impl Perform for TerminalGrid {
     fn print(&mut self, c: char) {
+        if self.pending_osc.is_some() {
+            self.pending_osc = None;
+        }
         // Same widths as the shell and TUIs use (wcwidth): combining marks take
         // no cell, CJK and emoji take two.
         let mut width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
@@ -805,6 +876,7 @@ impl Perform for TerminalGrid {
     }
 
     fn execute(&mut self, byte: u8) {
+        self.pending_osc = None;
         match byte {
             0x07 => self.bell_count = self.bell_count.wrapping_add(1),
             0x08 => {
@@ -825,28 +897,31 @@ impl Perform for TerminalGrid {
         }
     }
 
-    fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: char) {}
+    // DCS strings (sixel, DECRQSS, tmux passthrough, …) are not interpreted and nothing of
+    // them is kept: `put` gets every byte and drops it.
+    fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: char) {
+        self.pending_osc = None;
+    }
     fn put(&mut self, _byte: u8) {}
     fn unhook(&mut self) {}
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if params.len() >= 2 {
-            let cmd = std::str::from_utf8(params[0]).unwrap_or("");
-            if cmd == "0" || cmd == "2" {
-                if let Ok(title) = std::str::from_utf8(params[1]) {
-                    let trimmed = title.trim();
-                    if !trimmed.is_empty() {
-                        // The title ends up in `xdg_toplevel.set_title`; a Wayland message
-                        // can't carry more than 4 KiB, so an oversized title from the
-                        // program's output would cost the connection.
-                        self.title = trimmed.chars().take(MAX_TITLE_CHARS).collect();
-                    }
-                }
-            }
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        // The parser reports an OSC string on every byte that ends it: BEL, ESC, CAN and
+        // SUB. Only BEL and ST (`ESC \`) terminate it; CAN and SUB cancel it (`execute`
+        // follows), and so does ESC followed by anything but `\`.
+        self.pending_osc = None;
+        let Some(effect) = parse_osc(params) else {
+            return;
+        };
+        if bell_terminated {
+            self.apply_osc(effect);
+        } else {
+            self.pending_osc = Some(effect);
         }
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+        self.pending_osc = None;
         let is_private = intermediates.contains(&b'?');
 
         if is_private {
@@ -1117,6 +1192,14 @@ impl Perform for TerminalGrid {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        let pending_osc = self.pending_osc.take();
+        if byte == b'\\' && intermediates.is_empty() {
+            // ST: the OSC string before it is complete.
+            if let Some(effect) = pending_osc {
+                self.apply_osc(effect);
+            }
+            return;
+        }
         // With an intermediate it is another command (`ESC # 8` DECALN, `ESC ( 7` charset
         // designation), not save/restore cursor, index or reset.
         if !intermediates.is_empty() {
@@ -1163,7 +1246,7 @@ mod tests {
     use super::*;
 
     fn feed(grid: &mut TerminalGrid, data: &[u8]) {
-        let mut parser = vte::Parser::new();
+        let mut parser = new_parser();
         parser.advance(grid, data);
     }
 
@@ -1327,7 +1410,7 @@ mod tests {
         };
         let mut grid = TerminalGrid::new(20, 6);
         grid.set_max_scrollback(500);
-        let mut parser = vte::Parser::new();
+        let mut parser = new_parser();
         for round in 0..20_000 {
             let frag = fragments[(next() % fragments.len() as u64) as usize];
             parser.advance(&mut grid, frag);
@@ -1354,6 +1437,124 @@ mod tests {
         seq.push(0x07);
         feed(&mut grid, &seq);
         assert_eq!(grid.title.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    fn row_text(grid: &TerminalGrid, row: usize) -> String {
+        let text: String = grid.cells[row].iter().map(|c| c.ch).collect();
+        text.trim_end().to_string()
+    }
+
+    #[test]
+    fn endless_osc_string_is_capped_and_skipped_to_its_terminator() {
+        // The OSC buffer is part of the parser itself: there is nothing that could grow.
+        assert!(std::mem::size_of::<TermParser>() < MAX_OSC_BYTES + 1024);
+
+        let mut grid = TerminalGrid::new(20, 4);
+        let mut parser = new_parser();
+        parser.advance(&mut grid, b"\x1b]2;");
+        let chunk = [b'x'; 64 * 1024];
+        for _ in 0..128 {
+            parser.advance(&mut grid, &chunk);
+        }
+        assert_eq!(grid.title, "vexel-term", "no terminator yet");
+        assert_eq!(row_text(&grid, 0), "", "nothing of it reaches the screen");
+        parser.advance(&mut grid, b"\x07ok");
+        assert_eq!(grid.title, "x".repeat(MAX_TITLE_CHARS));
+        assert_eq!(row_text(&grid, 0), "ok");
+
+        // Cut in the middle of a multi-byte character: the whole characters still count.
+        let mut seq = b"\x1b]0;a".to_vec();
+        seq.extend("ä".repeat(MAX_OSC_BYTES).as_bytes());
+        seq.extend(b"\x1b\\");
+        feed(&mut grid, &seq);
+        assert_eq!(grid.title.chars().count(), MAX_TITLE_CHARS);
+        assert!(grid.title.starts_with("aää"));
+    }
+
+    #[test]
+    fn osc_string_counts_only_with_its_terminator() {
+        let mut grid = TerminalGrid::new(20, 4);
+        feed(&mut grid, b"\x1b]2;bell\x07");
+        assert_eq!(grid.title, "bell");
+        feed(&mut grid, b"\x1b]0;st; with; semicolons\x1b\\");
+        assert_eq!(grid.title, "st; with; semicolons");
+
+        // CAN and SUB cancel the string; the text after them is printed.
+        feed(&mut grid, b"\x1b]2;can\x18a\x1b]2;sub\x1ab");
+        assert_eq!(grid.title, "st; with; semicolons");
+        assert_eq!(row_text(&grid, 0), "ab");
+
+        // ESC without `\` cancels it and starts the next sequence.
+        feed(&mut grid, b"\x1b]2;esc\x1b[1mc");
+        assert_eq!(grid.title, "st; with; semicolons");
+        assert_eq!(grid.cells[0][2].ch, 'c');
+        assert!(grid.cells[0][2].flags.bold);
+        // A later, unrelated ST does not revive it.
+        feed(&mut grid, b"\x1b\\\x1b]2;esc\x1b]2;next\x1b\\");
+        assert_eq!(grid.title, "next");
+
+        // The same when the string was over-long.
+        for end in [&b"\x18"[..], b"\x1a", b"\x1b[0m"] {
+            let mut seq = b"\x1b]2;".to_vec();
+            seq.extend(std::iter::repeat_n(b'y', 3 * MAX_OSC_BYTES));
+            seq.extend(end);
+            feed(&mut grid, &seq);
+            assert_eq!(grid.title, "next");
+        }
+        feed(&mut grid, b"d");
+        assert_eq!(row_text(&grid, 0), "abcd");
+    }
+
+    #[test]
+    fn dcs_strings_are_dropped_whatever_their_length() {
+        let mut grid = TerminalGrid::new(20, 4);
+        let mut parser = new_parser();
+        parser.advance(&mut grid, b"\x1bP1$q");
+        let chunk = [b'q'; 64 * 1024];
+        for _ in 0..64 {
+            parser.advance(&mut grid, &chunk);
+        }
+        // BEL is data inside a DCS string, not its end.
+        parser.advance(&mut grid, b"\x07still inside");
+        assert_eq!(row_text(&grid, 0), "");
+        assert_eq!(grid.bell_count, 0);
+        parser.advance(&mut grid, b"\x1b\\a");
+        assert_eq!(row_text(&grid, 0), "a");
+
+        // CAN, SUB and a new escape sequence end it early.
+        parser.advance(&mut grid, b"\x1bPqxxx\x18b\x1bPqxxx\x1ac\x1bPqxxx\x1b[1md");
+        assert_eq!(row_text(&grid, 0), "abcd");
+        assert!(grid.cells[0][3].flags.bold);
+        assert!(!grid.cells[0][2].flags.bold);
+        assert_eq!(grid.title, "vexel-term");
+    }
+
+    #[test]
+    fn sos_pm_and_apc_strings_are_skipped_whatever_their_length() {
+        let chunk = [b'z'; 64 * 1024];
+        for intro in [&b"\x1bX"[..], b"\x1b^", b"\x1b_"] {
+            let mut grid = TerminalGrid::new(20, 4);
+            let mut parser = new_parser();
+            parser.advance(&mut grid, intro);
+            for _ in 0..64 {
+                parser.advance(&mut grid, &chunk);
+            }
+            parser.advance(&mut grid, b"\x07\r\nstill inside");
+            assert_eq!(row_text(&grid, 0), "");
+            assert_eq!((grid.cursor_row, grid.cursor_col), (0, 0));
+            parser.advance(&mut grid, b"\x1b\\a");
+            assert_eq!(row_text(&grid, 0), "a");
+
+            parser.advance(&mut grid, intro);
+            parser.advance(&mut grid, b"Gxxx\x18b");
+            parser.advance(&mut grid, intro);
+            parser.advance(&mut grid, b"xxx\x1ac");
+            parser.advance(&mut grid, intro);
+            parser.advance(&mut grid, b"xxx\x1b[1md");
+            assert_eq!(row_text(&grid, 0), "abcd");
+            assert!(grid.cells[0][3].flags.bold);
+            assert_eq!(grid.title, "vexel-term");
+        }
     }
 
     #[test]

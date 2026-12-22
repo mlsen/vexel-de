@@ -2251,7 +2251,7 @@ mod tests {
     }
 
     fn feed(grid: &mut TerminalGrid, data: &[u8]) {
-        vte::Parser::new().advance(grid, data);
+        crate::grid::new_parser().advance(grid, data);
     }
 
     fn fill_screen(grid: &mut TerminalGrid) {
