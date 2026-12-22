@@ -663,31 +663,7 @@ impl WlrLayerShellHandler for VexelState {
             .map(|f| f == destroyed_wl)
             .unwrap_or(false);
         if had_focus && !self.is_screen_locked() {
-            let top = self
-                .window_mru
-                .iter()
-                .find_map(|&id| {
-                    let w = self.find_window_by_id(id)?;
-                    if self.window_is_visible(&w) {
-                        Some(w)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    self.space
-                        .elements()
-                        .rev()
-                        .find(|w| self.window_is_visible(w))
-                        .cloned()
-                });
-            if let Some(win) = top {
-                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                self.focus_window(&win, serial);
-            } else if let Some(kb) = self.seat.get_keyboard() {
-                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                kb.set_focus(self, None, serial);
-            }
+            self.focus_top_window();
         }
     }
 }

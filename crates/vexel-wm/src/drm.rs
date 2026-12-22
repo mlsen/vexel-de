@@ -1136,19 +1136,11 @@ pub fn run_drm_backend(
                         let removed = surfaces.remove(idx);
                         let removed_name = removed.output.name();
                         info!(output = %removed_name, "DRM monitor disconnected — removing output");
-                        let mut keep_sc = Vec::with_capacity(state.pending_screencopies.len());
-                        for req in state.pending_screencopies.drain(..) {
-                            if req.output_name == removed_name {
-                                req.frame.failed();
-                            } else {
-                                keep_sc.push(req);
-                            }
-                        }
-                        state.pending_screencopies = keep_sc;
                         used_crtcs.remove(&removed.crtc);
-                        state.space.unmap_output(&removed.output);
-                        state.outputs.retain(|o| o != &removed.output);
-                        state.output_damage_gen.remove(&removed.output.name());
+                        // Fails its screencopies, closes its layer surfaces (the panel
+                        // re-creates them on an output that is left) and takes it out
+                        // of the layout.
+                        state.remove_output(&removed.output);
                         state
                             .display_handle
                             .remove_global::<VexelState>(removed.global);
@@ -1447,6 +1439,8 @@ pub fn run_drm_backend(
                             .into();
                     }
                 }
+                // The surface under the pointer may be gone or have moved.
+                state.refresh_pointer_focus();
                 state.mark_dirty();
             }
         }

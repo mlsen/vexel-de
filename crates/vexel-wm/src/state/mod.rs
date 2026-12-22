@@ -911,6 +911,149 @@ impl VexelState {
         (self.theme.typography.ui_scale as f64).clamp(0.5, 3.0)
     }
 
+    /// An output went away (monitor unplugged, connector disconnected). Its layer surfaces
+    /// get `closed`, so that panel, wallpaper or launcher clients can put them up again on
+    /// an output that is left, and nothing of the compositor keeps pointing at the output
+    /// or its surfaces. The caller re-lays out the remaining outputs afterwards.
+    pub fn remove_output(&mut self, output: &Output) {
+        let name = output.name();
+
+        let mut keep_sc = Vec::with_capacity(self.pending_screencopies.len());
+        for req in self.pending_screencopies.drain(..) {
+            if req.output_name == name {
+                req.frame.failed();
+            } else {
+                keep_sc.push(req);
+            }
+        }
+        self.pending_screencopies = keep_sc;
+
+        // Unmapping them also gives the exclusive zones back and sends `wl_surface.leave`.
+        // The clients still own the (now inert) surfaces and destroy them on `closed`.
+        let closed: Vec<WlSurface> = {
+            let mut map = layer_map_for_output(output);
+            let layers: Vec<_> = map.layers().cloned().collect();
+            for layer in &layers {
+                map.unmap_layer(layer);
+                layer.layer_surface().send_close();
+            }
+            layers.iter().map(|l| l.wl_surface().clone()).collect()
+        };
+        for surface in &closed {
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                if let PopupKind::Xdg(popup) = popup {
+                    popup.send_popup_done();
+                }
+            }
+        }
+        if !closed.is_empty() {
+            info!(output = %name, surfaces = closed.len(), "closed the layer surfaces of a removed output");
+        }
+        let lock_surface = self
+            .session_lock
+            .as_mut()
+            .and_then(|lock| lock.surfaces.remove(&name))
+            .map(|s| s.wl_surface().clone());
+
+        self.space.unmap_output(output);
+        self.outputs.retain(|o| o != output);
+        self.output_damage_gen.remove(&name);
+        if self.snap_preview.as_ref().is_some_and(|(o, _)| *o == name) {
+            self.snap_preview = None;
+        }
+        if self.snap_divider_hovered.as_deref() == Some(name.as_str()) {
+            self.snap_divider_hovered = None;
+        }
+
+        // The keyboard must not stay on a surface nobody can see any more.
+        let focus = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
+        let focus_root = focus.map(|f| match self.popups.find_popup(&f) {
+            Some(popup) => smithay::desktop::find_popup_root_surface(&popup).unwrap_or(f),
+            None => f,
+        });
+        let lost_focus = focus_root
+            .is_some_and(|root| closed.contains(&root) || lock_surface.as_ref() == Some(&root));
+        if lost_focus {
+            if self.is_screen_locked() {
+                // Locked: only the lock screen of another output may take over, never
+                // a window.
+                let other_lock_surface = self
+                    .session_lock
+                    .as_ref()
+                    .and_then(|lock| lock.surfaces.values().next())
+                    .map(|s| s.wl_surface().clone())
+                    .or_else(|| {
+                        self.outputs.iter().find_map(|o| {
+                            layer_map_for_output(o)
+                                .layers()
+                                .find(|l| {
+                                    l.layer() == Layer::Overlay && l.namespace() == "vexel-lock"
+                                })
+                                .map(|l| l.wl_surface().clone())
+                        })
+                    });
+                if let Some(kb) = self.seat.get_keyboard() {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    kb.set_focus(self, other_lock_surface, serial);
+                }
+            } else {
+                self.focus_top_window();
+            }
+        }
+        self.mark_dirty();
+    }
+
+    /// Hands the keyboard to the most recently used visible window (none: nobody has it),
+    /// after the surface that had it went away.
+    pub fn focus_top_window(&mut self) {
+        let top = self
+            .window_mru
+            .iter()
+            .find_map(|&id| {
+                let w = self.find_window_by_id(id)?;
+                if self.window_is_visible(&w) {
+                    Some(w)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                self.space
+                    .elements()
+                    .rev()
+                    .find(|w| self.window_is_visible(w))
+                    .cloned()
+            });
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        if let Some(win) = top {
+            self.focus_window(&win, serial);
+        } else if let Some(kb) = self.seat.get_keyboard() {
+            kb.set_focus(self, None, serial);
+        }
+    }
+
+    /// Sends the pointer where it already is, so that its focus follows what is under it
+    /// now: after an output change the surface it was on may have moved or be gone.
+    pub fn refresh_pointer_focus(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        let location = self.pointer_location;
+        let under = self.surface_under(location);
+        pointer.motion(
+            self,
+            under,
+            &smithay::input::pointer::MotionEvent {
+                location,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
+    }
+
     /// Re-lays out all outputs in global Space coordinates, honoring per-output
     /// `primary`, `x`/`y` coordinates, and `transform` from `vexel.kdl`.
     pub fn relayout_outputs(&mut self) {
@@ -4002,6 +4145,7 @@ mod tests {
         next_id: u32,
         compositor: u32,
         wm_base: u32,
+        globals: HashMap<String, u32>,
     }
 
     fn wire_msg(object: u32, opcode: u16, args: &[u8]) -> Vec<u8> {
@@ -4041,6 +4185,7 @@ mod tests {
                 next_id: 3,
                 compositor: 0,
                 wm_base: 0,
+                globals: HashMap::new(),
             };
             // wl_display.get_registry(2)
             this.send(wire_msg(1, 1, &2u32.to_ne_bytes()));
@@ -4073,8 +4218,56 @@ mod tests {
             }
             this.compositor = this.bind(globals["wl_compositor"], "wl_compositor");
             this.wm_base = this.bind(globals["xdg_wm_base"], "xdg_wm_base");
+            this.globals = globals;
             pump(display, state);
             this
+        }
+
+        /// The events the compositor sent since the last call, as `(object, opcode)`.
+        fn events(&mut self) -> Vec<(u32, u32)> {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = self.stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+            let mut events = Vec::new();
+            let mut at = 0;
+            while at + 8 <= bytes.len() {
+                events.push((word(at), word(at + 4) & 0xffff));
+                at += ((word(at + 4) >> 16) as usize).max(8);
+            }
+            events
+        }
+
+        /// Puts up a bottom panel (40 px exclusive zone) on the output under the pointer
+        /// and returns its `zwlr_layer_surface_v1` id.
+        fn panel(&mut self, display: &mut Display<VexelState>, state: &mut VexelState) -> u32 {
+            let layer_shell = self.bind(self.globals["zwlr_layer_shell_v1"], "zwlr_layer_shell_v1");
+            let surface = self.new_id();
+            self.send(wire_msg(self.compositor, 0, &surface.to_ne_bytes()));
+            let layer_surface = self.new_id();
+            // get_layer_surface(id, surface, output = null, layer = top, namespace)
+            let mut args = layer_surface.to_ne_bytes().to_vec();
+            args.extend(surface.to_ne_bytes());
+            args.extend(0u32.to_ne_bytes());
+            args.extend(2u32.to_ne_bytes());
+            args.extend(wire_str("vexel-panel"));
+            self.send(wire_msg(layer_shell, 0, &args));
+            // set_size(0, 40), set_anchor(bottom | left | right), set_exclusive_zone(40)
+            let mut size = 0u32.to_ne_bytes().to_vec();
+            size.extend(40u32.to_ne_bytes());
+            self.send(wire_msg(layer_surface, 0, &size));
+            self.send(wire_msg(layer_surface, 1, &14u32.to_ne_bytes()));
+            self.send(wire_msg(layer_surface, 2, &40i32.to_ne_bytes()));
+            // wl_surface.commit
+            self.send(wire_msg(surface, 6, &[]));
+            pump(display, state);
+            layer_surface
         }
 
         fn send(&mut self, msg: Vec<u8>) {
@@ -4298,6 +4491,100 @@ mod tests {
         let _ = b;
         state.minimize_window(&a);
         assert_eq!(state.focused_window().as_ref(), Some(&c));
+    }
+
+    #[test]
+    fn removing_an_output_closes_its_layer_surfaces() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let second = Output::new(
+            "TEST-2".into(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "VEXEL".into(),
+                model: "Test".into(),
+            },
+        );
+        let mode = OutputMode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        second.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(smithay::output::Scale::Fractional(1.0)),
+            None,
+        );
+        state.outputs.push(second.clone());
+        state.relayout_outputs();
+        let first = state.primary_output().unwrap();
+        let second_geo = state.space.output_geometry(&second).unwrap();
+
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, window) = client.toplevel(&mut display, &mut state);
+        // One panel per output, as the shell puts them up.
+        state.pointer_location = (100.0, 100.0).into();
+        let first_panel = client.panel(&mut display, &mut state);
+        state.pointer_location = (second_geo.loc.x as f64 + 100.0, 100.0).into();
+        let second_panel = client.panel(&mut display, &mut state);
+        assert_eq!(layer_map_for_output(&first).len(), 1);
+        assert_eq!(layer_map_for_output(&second).len(), 1);
+        assert_eq!(
+            state.usable_work_area_for(Some(&second)).size,
+            Size::from((1920, 1040)),
+            "the panel reserves its exclusive zone"
+        );
+
+        // The launcher of the second output has the keyboard and a divider is hovered
+        // there when the monitor is unplugged.
+        let panel_surface = layer_map_for_output(&second)
+            .layers()
+            .next()
+            .unwrap()
+            .wl_surface()
+            .clone();
+        let keyboard = state.seat.get_keyboard().unwrap();
+        keyboard.set_focus(
+            &mut state,
+            Some(panel_surface.clone()),
+            smithay::utils::SERIAL_COUNTER.next_serial(),
+        );
+        state.snap_divider_hovered = Some("TEST-2".into());
+        state.snap_preview = Some(("TEST-2".into(), SnapZone::Left));
+        state.output_damage_gen.insert("TEST-2".into(), 7);
+        client.events();
+
+        state.remove_output(&second);
+        display.flush_clients().unwrap();
+
+        // `closed` (event 1) for the panel of that output, and only for that one.
+        let events = client.events();
+        assert!(events.contains(&(second_panel, 1)));
+        assert!(!events.contains(&(first_panel, 1)));
+        assert_eq!(state.outputs, vec![first.clone()]);
+        assert!(state.space.output_geometry(&second).is_none());
+        // Nothing is mapped on it any more and its exclusive zone is given back.
+        assert_eq!(layer_map_for_output(&second).len(), 0);
+        assert_eq!(
+            layer_map_for_output(&second).non_exclusive_zone().size,
+            Size::from((1920, 1080))
+        );
+        assert_eq!(layer_map_for_output(&first).len(), 1);
+        assert!(state
+            .list_layer_surface_infos()
+            .iter()
+            .all(|l| l.output == "TEST-1"));
+        // The keyboard went to the window instead of staying on the dead surface.
+        assert_ne!(keyboard.current_focus(), Some(panel_surface));
+        assert_eq!(state.focused_window().as_ref(), Some(&window));
+        assert_eq!(state.snap_divider_hovered, None);
+        assert_eq!(state.snap_preview, None);
+        assert!(!state.output_damage_gen.contains_key("TEST-2"));
+
+        // The client destroys the closed surface afterwards: nothing left to trip over.
+        client.send(wire_msg(second_panel, 7, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(state.focused_window().as_ref(), Some(&window));
     }
 
     #[test]
