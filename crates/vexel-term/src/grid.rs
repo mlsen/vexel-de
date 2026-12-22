@@ -1448,6 +1448,29 @@ mod tests {
     }
 
     #[test]
+    fn encodes_mouse_press_drag_and_release() {
+        let mut grid = TerminalGrid::new(40, 10);
+        assert_eq!(grid.encode_mouse_event(0, 4, 2, true, 0), None);
+        feed(&mut grid, b"\x1b[?1002h\x1b[?1006h");
+        let seq = |g: &TerminalGrid, code, press| {
+            String::from_utf8(g.encode_mouse_event(code, 4, 2, press, 0).unwrap()).unwrap()
+        };
+        assert_eq!(seq(&grid, 0, true), "\x1b[<0;5;3M");
+        assert_eq!(seq(&grid, 32, true), "\x1b[<32;5;3M"); // drag with the left button
+        assert_eq!(seq(&grid, 0, false), "\x1b[<0;5;3m");
+        feed(&mut grid, b"\x1b[?1006l");
+        // Legacy encoding: button + 32, release is button 3.
+        assert_eq!(
+            grid.encode_mouse_event(32, 4, 2, true, 0).unwrap(),
+            b"\x1b[M@%#"
+        );
+        assert_eq!(
+            grid.encode_mouse_event(0, 4, 2, false, 0).unwrap(),
+            b"\x1b[M#%#"
+        );
+    }
+
+    #[test]
     fn searches_scrollback_and_extracts_urls() {
         let mut grid = TerminalGrid::new(60, 4);
         feed(

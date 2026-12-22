@@ -349,6 +349,10 @@ struct TermApp {
     pointer_pos: (f64, f64),
     /// Touchpad scroll distance not yet turned into whole lines (logical pixels).
     scroll_accum: f64,
+    /// Pane whose program was sent a left-button press and is still owed the release.
+    mouse_report_down: Option<PaneId>,
+    /// Last cell reported to a program tracking the pointer (one report per cell).
+    mouse_report_cell: Option<(PaneId, GridPos)>,
     selecting: bool,
     dragging_divider: Option<SplitId>,
     last_click: Option<(Instant, GridPos, u8)>,
@@ -2362,6 +2366,54 @@ impl PointerHandler for TermApp {
                         self.renderer.hovered_scrollbar = next_sb_hover;
                         self.dirty = true;
                     }
+                    // Pointer motion for programs that track it: drags with the button they
+                    // were sent (DECSET 1002: tmux pane borders, selections in vim/htop) or
+                    // every movement (1003).
+                    let report_pane = self.mouse_report_down.or_else(|| {
+                        if self.selecting || self.modifiers.shift {
+                            None
+                        } else {
+                            self.renderer
+                                .hit_test_pane(event.position.0, event.position.1)
+                        }
+                    });
+                    if let Some(pane_id) = report_pane {
+                        let dragging = self.mouse_report_down == Some(pane_id);
+                        let active_tab = self.active_tab;
+                        if let Some(pane) = self
+                            .tabs
+                            .get_mut(active_tab)
+                            .and_then(|t| t.pane_mut(pane_id))
+                        {
+                            let wanted = match pane.grid.mouse_mode {
+                                1002 => dragging,
+                                1003 => true,
+                                _ => false,
+                            };
+                            let pos = self.renderer.pixel_to_cell_in_pane(
+                                pane_id,
+                                event.position.0,
+                                event.position.1,
+                                pane.grid.cols,
+                                pane.grid.rows,
+                            );
+                            if let Some(pos) = pos.filter(|_| wanted) {
+                                if self.mouse_report_cell != Some((pane_id, pos)) {
+                                    self.mouse_report_cell = Some((pane_id, pos));
+                                    // 32 = motion; button 0 while dragging, 3 (none) otherwise.
+                                    let code = if dragging { 32 } else { 35 };
+                                    if let Some(seq) = pane
+                                        .grid
+                                        .encode_mouse_event(code, pos.col, pos.row, true, 0)
+                                    {
+                                        // Not `send_bytes`: moving the pointer must not
+                                        // snap a scrolled-back view to the bottom.
+                                        let _ = pane.pty.write_all(&seq);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if self.selecting {
                         let active = self.active_tab;
                         if let Some(tab) = self.tabs.get_mut(active) {
@@ -2585,6 +2637,8 @@ impl PointerHandler for TermApp {
                                         .encode_mouse_event(0, pos.col, pos.row, true, mods_bits)
                                     {
                                         pane.send_bytes(&seq);
+                                        self.mouse_report_down = Some(pane_id);
+                                        self.mouse_report_cell = Some((pane_id, pos));
                                         continue;
                                     }
                                 }
@@ -2675,27 +2729,36 @@ impl PointerHandler for TermApp {
                     if self.dragging_divider.take().is_some() {
                         self.dirty = true;
                     }
-                    if !self.modifiers.shift {
-                        let px = self.pointer_pos.0;
-                        let py = self.pointer_pos.1;
-                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                            let pane_id = tab.active_pane;
-                            if let Some(pane) = tab.pane_mut(pane_id) {
-                                if pane.grid.mouse_mode != 0 {
-                                    if let Some(pos) = self.renderer.pixel_to_cell_in_pane(
-                                        pane_id,
-                                        px,
-                                        py,
-                                        pane.grid.cols,
-                                        pane.grid.rows,
-                                    ) {
-                                        if let Some(seq) = pane
-                                            .grid
-                                            .encode_mouse_event(0, pos.col, pos.row, false, 0)
-                                        {
-                                            pane.send_bytes(&seq);
-                                        }
-                                    }
+                    // The program that was sent the press gets the release, wherever the
+                    // pointer is by now (and no release for a press it never saw).
+                    if let Some(pane_id) = self.mouse_report_down.take() {
+                        let (px, py) = self.pointer_pos;
+                        let last_cell = self
+                            .mouse_report_cell
+                            .take()
+                            .filter(|(id, _)| *id == pane_id)
+                            .map(|(_, pos)| pos);
+                        let active_tab = self.active_tab;
+                        if let Some(pane) = self
+                            .tabs
+                            .get_mut(active_tab)
+                            .and_then(|t| t.pane_mut(pane_id))
+                        {
+                            let pos = self
+                                .renderer
+                                .pixel_to_cell_in_pane(
+                                    pane_id,
+                                    px,
+                                    py,
+                                    pane.grid.cols,
+                                    pane.grid.rows,
+                                )
+                                .or(last_cell);
+                            if let Some(pos) = pos {
+                                if let Some(seq) =
+                                    pane.grid.encode_mouse_event(0, pos.col, pos.row, false, 0)
+                                {
+                                    pane.send_bytes(&seq);
                                 }
                             }
                         }
@@ -3309,6 +3372,8 @@ fn main() {
         key_repeater: KeyRepeater::desktop_default(),
         pointer_pos: (0.0, 0.0),
         scroll_accum: 0.0,
+        mouse_report_down: None,
+        mouse_report_cell: None,
         selecting: false,
         dragging_divider: None,
         last_click: None,
