@@ -5,6 +5,7 @@ use vexel_protocol::{
 };
 use vexel_ui::{ui_layout_scale, Canvas, Color, IconPixmap, TextAlign, TextEngine, TextStyle};
 
+use crate::apps::{app_program, has_dot_suffix, TERMINAL_WRAP};
 use crate::system::BatteryStatus;
 use crate::tray::TrayItem;
 
@@ -13,9 +14,40 @@ pub struct PinnedAppEntry {
     pub config_key: String,
     pub name: String,
     pub exec: String,
+    /// Desktop file id of the resolved app (empty for a bare command).
+    pub desktop_id: String,
     pub badge: String,
     pub icon: Option<IconPixmap>,
     pub fill_ratio_milli: u16,
+}
+
+impl PinnedAppEntry {
+    /// Whether a window with this `app_id` belongs to the pinned app (running indicator,
+    /// click focuses the window instead of starting a second instance).
+    pub fn owns_window(&self, app_id: &str) -> bool {
+        let id = app_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        if id.eq_ignore_ascii_case(&self.config_key) || id.eq_ignore_ascii_case(&self.exec) {
+            return true;
+        }
+        if !self.desktop_id.is_empty()
+            && (id.eq_ignore_ascii_case(&self.desktop_id)
+                || has_dot_suffix(id, &self.desktop_id)
+                || has_dot_suffix(&self.desktop_id, id))
+        {
+            return true;
+        }
+        // `Terminal=true` apps run inside a terminal window: that window is the
+        // terminal's, and clicking the pin must start the app, not toggle a shell.
+        if self.exec.trim_start().starts_with(TERMINAL_WRAP) {
+            return false;
+        }
+        let bin = app_program(&self.exec);
+        let tail = id.rsplit('.').next().unwrap_or(id);
+        !bin.is_empty() && (id.eq_ignore_ascii_case(bin) || tail.eq_ignore_ascii_case(bin))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1119,14 +1151,7 @@ impl TaskbarState {
                         },
                     );
                 }
-                let bin = pin.exec.split_whitespace().next().unwrap_or(&pin.exec);
-                let is_running = self.windows.iter().any(|w| {
-                    let tail = w.app_id.rsplit('.').next().unwrap_or(&w.app_id);
-                    w.app_id.eq_ignore_ascii_case(bin)
-                        || tail.eq_ignore_ascii_case(bin)
-                        || w.app_id.eq_ignore_ascii_case(&pin.exec)
-                        || w.app_id.eq_ignore_ascii_case(&pin.config_key)
-                });
+                let is_running = self.windows.iter().any(|w| pin.owns_window(&w.app_id));
                 if is_running {
                     let dot_w = (8.0 * s).round().max(4.0);
                     let dot_h = (2.5 * s).round().max(2.0);
@@ -1642,6 +1667,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pinned_app_claims_only_its_own_windows() {
+        let pin = |key: &str, exec: &str, desktop_id: &str| PinnedAppEntry {
+            config_key: key.into(),
+            name: String::new(),
+            exec: exec.into(),
+            desktop_id: desktop_id.into(),
+            badge: String::new(),
+            icon: None,
+            fill_ratio_milli: 0,
+        };
+        let term = pin("vexel-term", "vexel-term", "vexel-term");
+        assert!(term.owns_window("vexel-term"));
+        assert!(!term.owns_window("firefox"));
+        assert!(!term.owns_window(""));
+
+        // A terminal app's window is the terminal's: the pin never claims it, so a click
+        // launches the app instead of minimizing an unrelated shell.
+        let htop = pin("vexel-term -e htop", "vexel-term -e htop", "htop");
+        assert!(!htop.owns_window("vexel-term"));
+
+        // Flatpak: the program is `flatpak`, the window reports the app id.
+        let signal = pin(
+            "flatpak run org.signal.Signal",
+            "flatpak run org.signal.Signal",
+            "org.signal.Signal",
+        );
+        assert!(signal.owns_window("org.signal.Signal"));
+        assert!(!signal.owns_window("com.discordapp.Discord"));
+
+        // Short vs. reverse-DNS ids, and a program with arguments.
+        let files = pin(
+            "org.gnome.Nautilus",
+            "nautilus --new-window",
+            "org.gnome.Nautilus",
+        );
+        assert!(files.owns_window("org.gnome.Nautilus"));
+        assert!(files.owns_window("nautilus"));
+        let firefox = pin("firefox", "/usr/bin/firefox", "firefox");
+        assert!(firefox.owns_window("org.mozilla.firefox"));
+        assert!(firefox.owns_window("Firefox"));
+    }
+
+    #[test]
     fn short_vexel_title_drops_brand_prefix_only() {
         assert_eq!(short_vexel_title("VEXEL Settings"), Some("Settings"));
         assert_eq!(short_vexel_title("VEXEL Store"), Some("Store"));
@@ -1754,6 +1822,7 @@ mod tests {
             config_key: "vexel-term".into(),
             name: "Terminal".into(),
             exec: "vexel-term".into(),
+            desktop_id: "vexel-term".into(),
             badge: ">_".into(),
             icon: None,
             fill_ratio_milli: 0,
@@ -1815,6 +1884,7 @@ mod tests {
                 config_key: "vexel-term".into(),
                 name: "Terminal".into(),
                 exec: "vexel-term".into(),
+                desktop_id: "vexel-term".into(),
                 badge: ">_".into(),
                 icon: None,
                 fill_ratio_milli: 0,
@@ -1823,6 +1893,7 @@ mod tests {
                 config_key: "vexel-files".into(),
                 name: "Files".into(),
                 exec: "vexel-files".into(),
+                desktop_id: "vexel-files".into(),
                 badge: "FS".into(),
                 icon: None,
                 fill_ratio_milli: 0,

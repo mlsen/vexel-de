@@ -73,26 +73,101 @@ fn builtin_vexel_app(
     }
 }
 
-/// Matches a window `app_id` or pinned command (e.g. `vexel-term`, `firefox`, `org.telegram.desktop`)
-/// against discovered `.desktop` entries so taskbar/launcher can show real icons & names.
+/// Prefix the parser puts in front of `Terminal=true` apps.
+pub const TERMINAL_WRAP: &str = "vexel-term -e ";
+
+/// The program of a command line: its first word, or the whole double-quoted first
+/// argument when the path contains spaces (`"/opt/My App/run" --flag`).
+pub fn exec_program(exec: &str) -> &str {
+    let t = exec.trim_start();
+    if let Some(rest) = t.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or(rest);
+    }
+    t.split_whitespace().next().unwrap_or("")
+}
+
+/// File name of the program an app really runs: the wrapped command for
+/// `Terminal=true` apps (never the terminal itself), without its directory.
+pub fn app_program(exec: &str) -> &str {
+    let inner = exec.trim_start();
+    let inner = inner.strip_prefix(TERMINAL_WRAP).unwrap_or(inner);
+    let prog = exec_program(inner);
+    prog.rsplit('/').next().unwrap_or(prog)
+}
+
+/// `hay` ends with `.<suffix>` (ASCII case-insensitive), e.g. `org.kde.dolphin` / `dolphin`.
+pub fn has_dot_suffix(hay: &str, suffix: &str) -> bool {
+    if suffix.is_empty() || hay.len() <= suffix.len() {
+        return false;
+    }
+    let cut = hay.len() - suffix.len();
+    hay.is_char_boundary(cut)
+        && hay.as_bytes()[cut - 1] == b'.'
+        && hay[cut..].eq_ignore_ascii_case(suffix)
+}
+
+/// Matches a window `app_id` or pinned command (e.g. `vexel-term`, `firefox`, `org.telegram.desktop`,
+/// `flatpak run org.x.App`) against discovered `.desktop` entries so taskbar/launcher can show
+/// real icons & names.
+///
+/// The criteria are tried strictly in order of how specific they are. A shared first word
+/// (`flatpak run …`, `vexel-term -e …`, `steam steam://…`) must never make one app stand in
+/// for another, so a multi-word command only falls back to its program when that is
+/// unambiguous.
 pub fn find_app_for_id<'a>(apps: &'a [DesktopApp], needle: &str) -> Option<&'a DesktopApp> {
-    let q = needle.trim().to_ascii_lowercase();
+    let q = needle.trim();
     if q.is_empty() {
         return None;
     }
-    let q_bin = q.split_whitespace().next().unwrap_or(&q);
-    apps.iter().find(|a| {
-        a.exec.eq_ignore_ascii_case(&q)
-            || a.exec
-                .split_whitespace()
-                .next()
-                .map(|b| b.eq_ignore_ascii_case(q_bin))
-                .unwrap_or(false)
-            || a.desktop_id.eq_ignore_ascii_case(&q)
-            || a.name.eq_ignore_ascii_case(&q)
-            || (!a.desktop_id.is_empty()
-                && q.ends_with(&format!(".{}", a.desktop_id.to_ascii_lowercase())))
-    })
+    // 1. The exact command line (how "pin to taskbar" stores an app).
+    if let Some(app) = apps.iter().find(|a| a.exec.eq_ignore_ascii_case(q)) {
+        return Some(app);
+    }
+    // 2. The desktop file id (what well-behaved Wayland apps use as app_id).
+    if let Some(app) = apps.iter().find(|a| a.desktop_id.eq_ignore_ascii_case(q)) {
+        return Some(app);
+    }
+    // 3. The program.
+    let q_prog = app_program(q);
+    if !q_prog.is_empty() {
+        let same_prog = |a: &&DesktopApp| app_program(&a.exec).eq_ignore_ascii_case(q_prog);
+        if !q.contains(char::is_whitespace) {
+            if let Some(app) = apps.iter().find(same_prog) {
+                return Some(app);
+            }
+        } else {
+            // A command line with arguments: the app that is just this program, else the
+            // only app that runs it.
+            if let Some(app) = apps.iter().find(|a| a.exec.eq_ignore_ascii_case(q_prog)) {
+                return Some(app);
+            }
+            let mut candidates = apps.iter().filter(same_prog);
+            if let (Some(app), None) = (candidates.next(), candidates.next()) {
+                return Some(app);
+            }
+        }
+    }
+    // 4. The display name, then reverse-DNS ids against short ones (either way round).
+    apps.iter()
+        .find(|a| a.name.eq_ignore_ascii_case(q))
+        .or_else(|| apps.iter().find(|a| has_dot_suffix(q, &a.desktop_id)))
+        .or_else(|| apps.iter().find(|a| has_dot_suffix(&a.desktop_id, q)))
+}
+
+/// Whether two pinned-app keys / command lines / app ids mean the same app.
+pub fn same_app(apps: &[DesktopApp], a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    match (find_app_for_id(apps, a), find_app_for_id(apps, b)) {
+        (Some(x), Some(y)) => std::ptr::eq(x, y),
+        (None, None) => app_program(a).eq_ignore_ascii_case(app_program(b)),
+        _ => false,
+    }
 }
 
 /// Scans standard XDG & NixOS `.desktop` directories once on startup.
@@ -218,6 +293,9 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     }
 
     let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(data_home) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(data_home).join("applications"));
+    }
     if let Ok(home) = env::var("HOME") {
         let home_path = PathBuf::from(&home);
         dirs.push(home_path.join(".local/share/applications"));
@@ -232,7 +310,12 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     dirs.push(PathBuf::from("/usr/share/applications"));
     dirs.push(PathBuf::from("/run/current-system/sw/share/applications"));
 
+    let desktops = current_desktops();
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    // Desktop file ids already decided by a directory of higher precedence. A user copy
+    // with `Hidden=true` / `NoDisplay=true` in ~/.local/share/applications is the standard
+    // way to hide a system entry, so even files that yield no app claim their id.
+    let mut seen_ids: HashSet<String> = HashSet::new();
     for dir in dirs {
         if !visited_dirs.insert(dir.clone()) {
             continue;
@@ -245,7 +328,13 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            if let Some(app) = parse_desktop_file(&path) {
+            let Some(file_id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !seen_ids.insert(file_id.to_ascii_lowercase()) {
+                continue;
+            }
+            if let Some(app) = parse_desktop_file(&path, &desktops) {
                 let name_key = app.name.to_ascii_lowercase();
                 let id_key = app.desktop_id.to_ascii_lowercase();
                 if !seen_names.contains(&name_key) && !seen_names.contains(&id_key) {
@@ -264,7 +353,64 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     apps
 }
 
-fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
+/// Desktop names of the running session (`XDG_CURRENT_DESKTOP`, colon-separated).
+fn current_desktops() -> Vec<String> {
+    let from_env: Vec<String> = env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if from_env.is_empty() {
+        vec!["VEXEL".to_string()]
+    } else {
+        from_env
+    }
+}
+
+/// `OnlyShowIn` / `NotShowIn` check: e.g. Cinnamon's or XFCE's settings panels are only
+/// meant for their own desktop and must not fill the VEXEL start menu.
+fn shown_in_desktop(
+    only_show_in: Option<&str>,
+    not_show_in: Option<&str>,
+    desktops: &[String],
+) -> bool {
+    let lists = |list: &str| {
+        list.split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|d| desktops.iter().any(|cur| cur.eq_ignore_ascii_case(d)))
+    };
+    if let Some(only) = only_show_in {
+        if !lists(only) {
+            return false;
+        }
+    }
+    !not_show_in.is_some_and(lists)
+}
+
+/// `TryExec` check: the program exists and is executable (absolute path or via `PATH`).
+fn try_exec_available(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let program = program.trim().trim_matches('"');
+    if program.is_empty() {
+        return true;
+    }
+    let is_exec = |p: &std::path::Path| {
+        p.metadata()
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    if program.contains('/') {
+        return is_exec(std::path::Path::new(program));
+    }
+    env::var_os("PATH")
+        .map(|path| env::split_paths(&path).any(|dir| is_exec(&dir.join(program))))
+        .unwrap_or(false)
+}
+
+fn parse_desktop_file(path: &PathBuf, desktops: &[String]) -> Option<DesktopApp> {
     let content = fs::read_to_string(path).ok()?;
     let mut in_entry = false;
     let mut localized_fields: Vec<(String, String)> = Vec::new();
@@ -273,6 +419,9 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
     let mut is_app = false;
     let mut hidden = false;
     let mut terminal = false;
+    let mut only_show_in: Option<String> = None;
+    let mut not_show_in: Option<String> = None;
+    let mut try_exec: Option<String> = None;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -297,6 +446,9 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
             "Icon" if icon.is_none() => icon = Some(val.to_string()),
             "NoDisplay" | "Hidden" if val.eq_ignore_ascii_case("true") => hidden = true,
             "Terminal" if val.eq_ignore_ascii_case("true") => terminal = true,
+            "OnlyShowIn" => only_show_in = Some(val.to_string()),
+            "NotShowIn" => not_show_in = Some(val.to_string()),
+            "TryExec" => try_exec = Some(val.to_string()),
             k if k == "Name"
                 || k.starts_with("Name[")
                 || k == "GenericName"
@@ -315,6 +467,12 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
     if !is_app || hidden {
         return None;
     }
+    if !shown_in_desktop(only_show_in.as_deref(), not_show_in.as_deref(), desktops) {
+        return None;
+    }
+    if !try_exec.as_deref().is_none_or(try_exec_available) {
+        return None;
+    }
     let name = vexel_i18n::pick_desktop_localized(&localized_fields, "Name")?.to_string();
     let raw_exec = exec?;
     if raw_exec.is_empty() {
@@ -323,12 +481,9 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
 
     // Binary name for search aliases: the app's own binary, never the `vexel-term -e`
     // wrapper (otherwise every Terminal=true app, e.g. htop, matches "term" like a terminal).
-    let exec_base = raw_exec
-        .split_whitespace()
-        .next()
-        .map(|bin| bin.rsplit('/').next().unwrap_or(bin).to_string());
+    let exec_base = Some(app_program(&raw_exec).to_string()).filter(|b| !b.is_empty());
     let final_exec = if terminal {
-        format!("vexel-term -e {raw_exec}")
+        format!("{TERMINAL_WRAP}{raw_exec}")
     } else {
         raw_exec
     };
@@ -397,26 +552,68 @@ fn parse_desktop_file(path: &PathBuf) -> Option<DesktopApp> {
     })
 }
 
+/// Splits an `Exec` value at unquoted whitespace. The pieces keep their quotes and
+/// backslashes: the WM does the real shell-style splitting when it spawns the command.
+fn split_exec_tokens(raw: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    let (mut in_single, mut in_double, mut escaped) = (false, false, false);
+    for (i, ch) in raw.char_indices() {
+        if ch.is_whitespace() && !in_single && !in_double && !escaped {
+            if let Some(st) = start.take() {
+                tokens.push(&raw[st..i]);
+            }
+            continue;
+        }
+        start.get_or_insert(i);
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && !in_single {
+            escaped = true;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+        }
+    }
+    if let Some(st) = start {
+        tokens.push(&raw[st..]);
+    }
+    tokens
+}
+
+/// Removes the desktop-entry field codes (`%u`, `%F`, `%i`, …) from one `Exec` token;
+/// `%%` (a literal percent sign) is left for the WM to unescape.
+fn strip_field_codes(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek() {
+            Some('%') => {
+                chars.next();
+                out.push_str("%%");
+            }
+            Some(c) if "uUfFickdDnNvm".contains(*c) => {
+                chars.next();
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Prepares an `Exec` value for launching: drops the field codes and keeps everything
+/// else verbatim, quotes included, so arguments with spaces (`"/opt/My App/run"`,
+/// Wine's `"C:\\Program Files\\…"`) reach the program in one piece.
 fn clean_exec(raw: &str) -> String {
-    raw.split_whitespace()
-        .filter(|tok| {
-            !matches!(
-                *tok,
-                "%u" | "%U"
-                    | "%f"
-                    | "%F"
-                    | "%i"
-                    | "%c"
-                    | "%k"
-                    | "%d"
-                    | "%D"
-                    | "%n"
-                    | "%N"
-                    | "%v"
-                    | "%m"
-            )
-        })
-        .map(|tok| tok.trim_matches('"'))
+    split_exec_tokens(raw)
+        .into_iter()
+        .map(strip_field_codes)
+        .filter(|tok| !tok.is_empty() && tok != "\"\"")
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -533,6 +730,153 @@ pub fn score_desktop_app(query: &str, app: &DesktopApp) -> Option<i32> {
 mod tests {
     use super::*;
 
+    fn vexel() -> Vec<String> {
+        vec!["VEXEL".to_string()]
+    }
+
+    fn app(name: &str, exec: &str, desktop_id: &str) -> DesktopApp {
+        DesktopApp {
+            name: name.into(),
+            comment: String::new(),
+            exec: exec.into(),
+            badge: String::new(),
+            icon: String::new(),
+            desktop_id: desktop_id.into(),
+            alt_names: Vec::new(),
+            keywords: String::new(),
+        }
+    }
+
+    fn sample_apps() -> Vec<DesktopApp> {
+        vec![
+            app("VEXEL Terminal", "vexel-term", "vexel-term"),
+            app("Terminal (foot)", "foot -f monospace:size=11", "foot"),
+            app("Btop", "vexel-term -e btop", "btop"),
+            app("Htop", "vexel-term -e htop", "htop"),
+            app(
+                "Discord",
+                "flatpak run com.discordapp.Discord",
+                "com.discordapp.Discord",
+            ),
+            app(
+                "Signal",
+                "flatpak run org.signal.Signal",
+                "org.signal.Signal",
+            ),
+            app("Firefox", "firefox", "firefox"),
+            app("Files", "nautilus --new-window", "org.gnome.Nautilus"),
+        ]
+    }
+
+    #[test]
+    fn apps_sharing_a_launcher_word_are_not_confused() {
+        let apps = sample_apps();
+        let name = |needle: &str| find_app_for_id(&apps, needle).map(|a| a.name.as_str());
+        // Pinned keys are full command lines: each resolves to its own entry, not to the
+        // first app that happens to start with `flatpak` / `vexel-term`.
+        assert_eq!(name("flatpak run org.signal.Signal"), Some("Signal"));
+        assert_eq!(name("vexel-term -e htop"), Some("Htop"));
+        assert_eq!(name("vexel-term"), Some("VEXEL Terminal"));
+        // Window app ids.
+        assert_eq!(name("org.signal.Signal"), Some("Signal"));
+        assert_eq!(name("foot"), Some("Terminal (foot)"));
+        assert_eq!(name("nautilus"), Some("Files"));
+        assert_eq!(name("org.mozilla.firefox"), Some("Firefox"));
+        // Hand-written pins with arguments borrow the app's icon, but only if unambiguous.
+        assert_eq!(name("firefox --private-window"), Some("Firefox"));
+        assert_eq!(name("foot -e tmux"), Some("Terminal (foot)"));
+        assert_eq!(name("flatpak run org.unknown.App"), None);
+        assert_eq!(name("Firefox"), Some("Firefox"));
+        assert_eq!(name("  "), None);
+    }
+
+    #[test]
+    fn pinned_identity_distinguishes_terminal_and_flatpak_apps() {
+        let apps = sample_apps();
+        assert!(!same_app(&apps, "vexel-term", "vexel-term -e htop"));
+        assert!(!same_app(&apps, "vexel-term -e btop", "vexel-term -e htop"));
+        assert!(!same_app(
+            &apps,
+            "flatpak run com.discordapp.Discord",
+            "flatpak run org.signal.Signal"
+        ));
+        // Same app under different spellings: config key, command line, window app id.
+        assert!(same_app(&apps, "foot", "foot -f monospace:size=11"));
+        assert!(same_app(
+            &apps,
+            "org.gnome.Nautilus",
+            "nautilus --new-window"
+        ));
+        assert!(same_app(&apps, "FIREFOX", "firefox"));
+        // Nothing installed for either: compare the programs.
+        assert!(same_app(&apps, "mytool --flag", "mytool"));
+        assert!(!same_app(&apps, "mytool", "othertool"));
+        assert!(!same_app(&apps, "", "firefox"));
+    }
+
+    #[test]
+    fn exec_keeps_quoted_arguments_and_drops_field_codes() {
+        assert_eq!(clean_exec("firefox %u"), "firefox");
+        assert_eq!(clean_exec("gimp-2.10   %U"), "gimp-2.10");
+        assert_eq!(
+            clean_exec(r#""/opt/My App/run" --name "Two Words" %F"#),
+            r#""/opt/My App/run" --name "Two Words""#
+        );
+        assert_eq!(
+            clean_exec(r#"env WINEPREFIX="/home/u/.wine" wine "C:\\Program Files\\App\\app.exe""#),
+            r#"env WINEPREFIX="/home/u/.wine" wine "C:\\Program Files\\App\\app.exe""#
+        );
+        assert_eq!(clean_exec("app --file=%f --icon %i"), "app --file= --icon");
+        assert_eq!(clean_exec("printf 100%% %c"), "printf 100%%");
+        assert_eq!(
+            exec_program(r#""/opt/My App/run" --flag"#),
+            "/opt/My App/run"
+        );
+        assert_eq!(app_program(r#""/opt/My App/run" --flag"#), "run");
+        assert_eq!(app_program("vexel-term -e /usr/bin/htop -d 5"), "htop");
+    }
+
+    #[test]
+    fn entries_for_other_desktops_are_hidden() {
+        let here = vexel();
+        assert!(shown_in_desktop(None, None, &here));
+        assert!(shown_in_desktop(Some("GNOME;VEXEL;"), None, &here));
+        assert!(!shown_in_desktop(Some("X-Cinnamon;"), None, &here));
+        assert!(!shown_in_desktop(Some("XFCE"), None, &here));
+        assert!(!shown_in_desktop(None, Some("KDE;vexel;"), &here));
+        assert!(shown_in_desktop(None, Some("KDE;"), &here));
+        let both = vec!["VEXEL".to_string(), "GNOME".to_string()];
+        assert!(shown_in_desktop(Some("GNOME;"), None, &both));
+
+        let dir =
+            std::env::temp_dir().join(format!("vexel-shell-apps-show-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("cinnamon-settings-panel.desktop");
+        fs::write(
+            &file,
+            "[Desktop Entry]\nType=Application\nName=Panel\nExec=cinnamon-settings panel\nOnlyShowIn=X-Cinnamon;\n",
+        )
+        .unwrap();
+        assert!(parse_desktop_file(&file, &here).is_none());
+        assert!(parse_desktop_file(&file, &["X-Cinnamon".to_string()]).is_some());
+
+        let file = dir.join("missing-binary.desktop");
+        fs::write(
+            &file,
+            "[Desktop Entry]\nType=Application\nName=Ghost\nExec=ghost\nTryExec=/nonexistent/vexel-test-ghost\n",
+        )
+        .unwrap();
+        assert!(parse_desktop_file(&file, &here).is_none());
+        let file = dir.join("present-binary.desktop");
+        fs::write(
+            &file,
+            "[Desktop Entry]\nType=Application\nName=Shell\nExec=sh\nTryExec=/bin/sh\n",
+        )
+        .unwrap();
+        assert!(parse_desktop_file(&file, &here).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn finds_german_settings_app_via_english_query() {
         let _prev = vexel_i18n::current_locale();
@@ -566,7 +910,7 @@ mod tests {
         .unwrap();
 
         vexel_i18n::set_locale("de");
-        let app = parse_desktop_file(&file).expect("parsed desktop app");
+        let app = parse_desktop_file(&file, &vexel()).expect("parsed desktop app");
         assert_eq!(app.name, "Taschenrechner");
         assert!(score_desktop_app("Calculator", &app).is_some());
         assert!(score_desktop_app("Taschenrechner", &app).is_some());
@@ -616,7 +960,7 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=Htop\nComment=Show System Processes\nExec=htop\nTerminal=true\n",
         )
         .unwrap();
-        let app = parse_desktop_file(&file).expect("parsed desktop app");
+        let app = parse_desktop_file(&file, &vexel()).expect("parsed desktop app");
         assert_eq!(app.exec, "vexel-term -e htop");
         assert!(!app.alt_names.iter().any(|a| a.contains("vexel-term")));
         assert!(score_desktop_app("term", &app).is_none());

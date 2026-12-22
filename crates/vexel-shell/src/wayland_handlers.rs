@@ -1965,17 +1965,11 @@ impl PointerHandler for ShellApp {
                                     } else {
                                         self.close_all_popups();
                                         if let Some(pin) = self.pinned_apps.get(idx).cloned() {
-                                            let bin = pin
-                                                .exec
-                                                .split_whitespace()
-                                                .next()
-                                                .unwrap_or(&pin.exec);
-                                            if let Some(win) = self.all_windows.iter().find(|w| {
-                                                w.app_id.eq_ignore_ascii_case(bin)
-                                                    || w.app_id.eq_ignore_ascii_case(&pin.exec)
-                                                    || w.app_id
-                                                        .eq_ignore_ascii_case(&pin.config_key)
-                                            }) {
+                                            if let Some(win) = self
+                                                .all_windows
+                                                .iter()
+                                                .find(|w| pin.owns_window(&w.app_id))
+                                            {
                                                 ipc_client::toggle_window(win.id);
                                             } else {
                                                 ipc_client::spawn(&pin.exec);

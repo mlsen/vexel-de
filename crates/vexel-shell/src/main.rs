@@ -55,7 +55,7 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::apps::{find_app_for_id, scan_desktop_apps, DesktopApp};
+use crate::apps::{find_app_for_id, same_app, scan_desktop_apps, DesktopApp};
 use crate::calendar::{CalendarHit, CalendarState, CAL_HEIGHT, CAL_WIDTH};
 use crate::notifications::{
     start_notification_daemon, NotificationDaemonHandle, NotificationEvent, NotificationStore,
@@ -456,10 +456,19 @@ impl ShellApp {
                     .as_ref()
                     .map(|p| (p.opaque_fill_ratio() * 1000.0).round().clamp(0.0, 1000.0) as u16)
                     .unwrap_or(0);
+                // A bare id / name (`firefox`, `org.gnome.Nautilus`) launches the app's own
+                // command; a pin with arguments (`foot -e tmux`) is launched as written and
+                // only borrows the app's name and icon.
+                let launch = if exec.trim().contains(char::is_whitespace) {
+                    exec.clone()
+                } else {
+                    app.exec.clone()
+                };
                 entries.push(PinnedAppEntry {
                     config_key: exec.clone(),
                     name: app.name.clone(),
-                    exec: app.exec.clone(),
+                    exec: launch,
+                    desktop_id: app.desktop_id.clone(),
                     badge: app.badge.clone(),
                     icon,
                     fill_ratio_milli,
@@ -482,6 +491,7 @@ impl ShellApp {
                     config_key: exec.clone(),
                     name: exec.clone(),
                     exec: exec.clone(),
+                    desktop_id: String::new(),
                     badge: if badge.is_empty() { "AP".into() } else { badge },
                     icon,
                     fill_ratio_milli,
@@ -1186,20 +1196,8 @@ impl ShellApp {
             }
             PopupMenuAction::UnpinApp(exec) => {
                 let before = self.pinned_execs.len();
-                let target_bin = exec.split_whitespace().next().unwrap_or(&exec);
-                let resolved_exec = find_app_for_id(&self.apps, &exec)
-                    .map(|a| a.exec.clone())
-                    .unwrap_or_default();
-                self.pinned_execs.retain(|e| {
-                    let e_bin = e.split_whitespace().next().unwrap_or(e);
-                    let e_resolved = find_app_for_id(&self.apps, e)
-                        .map(|a| a.exec.clone())
-                        .unwrap_or_default();
-                    !e.eq_ignore_ascii_case(&exec)
-                        && !e_bin.eq_ignore_ascii_case(target_bin)
-                        && (resolved_exec.is_empty()
-                            || !e_resolved.eq_ignore_ascii_case(&resolved_exec))
-                });
+                let apps = &self.apps;
+                self.pinned_execs.retain(|e| !same_app(apps, e, &exec));
                 if self.pinned_execs.len() != before {
                     self.save_pinned_execs();
                 }
@@ -2337,22 +2335,9 @@ impl ShellApp {
     }
 
     fn find_pinned_index(&self, exec: &str) -> Option<usize> {
-        if exec.is_empty() {
-            return None;
-        }
-        let target_bin = exec.split_whitespace().next().unwrap_or(exec);
-        let resolved_exec = find_app_for_id(&self.apps, exec)
-            .map(|a| a.exec.clone())
-            .unwrap_or_default();
-        self.pinned_execs.iter().position(|e| {
-            let e_bin = e.split_whitespace().next().unwrap_or(e);
-            let e_resolved = find_app_for_id(&self.apps, e)
-                .map(|a| a.exec.clone())
-                .unwrap_or_default();
-            e.eq_ignore_ascii_case(exec)
-                || e_bin.eq_ignore_ascii_case(target_bin)
-                || (!resolved_exec.is_empty() && e_resolved.eq_ignore_ascii_case(&resolved_exec))
-        })
+        self.pinned_execs
+            .iter()
+            .position(|e| same_app(&self.apps, e, exec))
     }
 
     fn is_exec_pinned(&self, exec: &str) -> bool {
