@@ -60,6 +60,8 @@ pub enum QuickSettingsHit {
     SetScale(u32), // scale * 100 (e.g. 125 -> 1.25)
     SetPowerProfile(PowerProfile),
     ClearNotifications,
+    /// Click on a notification that has an action (runs it, then removes the entry).
+    ActivateNotification(u32),
     DismissNotification(u32),
     // Network sub-view
     NetRescan,
@@ -1480,7 +1482,15 @@ impl QuickSettingsState {
                     w: dismiss_w,
                     h: dismiss_h,
                 };
+                // The `×` always dismisses; the row itself runs the notification's action
+                // when it has one.
                 let hit = QuickSettingsHit::DismissNotification(item.id);
+                let row_hit = if item.is_activatable() {
+                    QuickSettingsHit::ActivateNotification(item.id)
+                } else {
+                    hit.clone()
+                };
+                let row_hovered = self.hovered.as_ref() == Some(&row_hit);
                 let hovered = self.hovered.as_ref() == Some(&hit);
                 canvas.fill_rounded_rect(
                     rect.x as f32,
@@ -1488,7 +1498,11 @@ impl QuickSettingsState {
                     rect.w as f32,
                     rect.h as f32,
                     tile_r,
-                    if hovered { hover_bg } else { card },
+                    if hovered || row_hovered {
+                        hover_bg
+                    } else {
+                        card
+                    },
                 );
                 canvas.stroke_rounded_rect(
                     rect.x as f32,
@@ -1596,8 +1610,8 @@ impl QuickSettingsState {
                     },
                 );
 
-                self.hit_zones.push((dismiss_rect, hit.clone()));
-                self.hit_zones.push((rect, hit));
+                self.hit_zones.push((dismiss_rect, hit));
+                self.hit_zones.push((rect, row_hit));
                 y += row_h + row_gap;
             }
 

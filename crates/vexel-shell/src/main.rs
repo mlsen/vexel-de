@@ -58,8 +58,7 @@ use wayland_client::{
 use crate::apps::{find_app_for_id, same_app, scan_desktop_apps, DesktopApp};
 use crate::calendar::{CalendarHit, CalendarState, CAL_HEIGHT, CAL_WIDTH};
 use crate::notifications::{
-    start_notification_daemon, NotificationDaemonHandle, NotificationEvent, NotificationStore,
-    ToastHit, Urgency,
+    start_notification_daemon, NotificationDaemonHandle, NotificationStore, ToastHit, Urgency,
 };
 use crate::osd::{render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
@@ -1425,39 +1424,14 @@ impl ShellApp {
         }
         let mut changed = false;
         while let Ok(evt) = self.notify_daemon.rx.try_recv() {
-            match evt {
-                NotificationEvent::Added {
-                    id,
-                    replaces_id,
-                    app_name,
-                    summary,
-                    body,
-                    urgency,
-                    action,
-                    timeout_ms,
-                } => {
-                    self.notifications.push(
-                        id,
-                        replaces_id,
-                        app_name,
-                        summary,
-                        body,
-                        urgency,
-                        action,
-                        timeout_ms,
-                    );
-                    changed = true;
-                }
-                NotificationEvent::Closed { id } => {
-                    if self.notifications.close(id) {
-                        changed = true;
-                    }
-                }
-            }
+            changed |= self.notifications.apply_event(evt);
         }
         if self.notifications.expire_toasts() {
             changed = true;
         }
+        // `NotificationClosed` / `ActionInvoked` for everything that was dismissed, cleared
+        // or clicked since the last iteration (input handlers run before this).
+        self.notify_daemon.emit(self.notifications.take_signals());
         if changed {
             self.sync_taskbar_status_fields();
             if let Some(qs) = &mut self.quick_settings {

@@ -1111,20 +1111,21 @@ impl PointerHandler for ShellApp {
                                     qs.dirty = true;
                                 }
                             }
-                            Some(QuickSettingsHit::DismissNotification(id)) => {
-                                if let Some(cmd) = self.notifications.action_cmd_for(id) {
-                                    self.notifications.close(id);
-                                    self.sync_taskbar_status_fields();
-                                    self.sync_toast_surface(qh);
-                                    self.close_quick_settings();
+                            Some(QuickSettingsHit::ActivateNotification(id)) => {
+                                let cmd = self.notifications.activate(ToastHit::Default(id));
+                                self.sync_taskbar_status_fields();
+                                self.sync_toast_surface(qh);
+                                self.close_quick_settings();
+                                if let Some(cmd) = cmd {
                                     ipc_client::spawn(&cmd);
-                                } else {
-                                    self.notifications.close(id);
-                                    self.sync_taskbar_status_fields();
-                                    self.sync_toast_surface(qh);
-                                    if let Some(qs) = &mut self.quick_settings {
-                                        qs.dirty = true;
-                                    }
+                                }
+                            }
+                            Some(QuickSettingsHit::DismissNotification(id)) => {
+                                self.notifications.close(id);
+                                self.sync_taskbar_status_fields();
+                                self.sync_toast_surface(qh);
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.dirty = true;
                                 }
                             }
                             None => {}
@@ -1218,9 +1219,8 @@ impl PointerHandler for ShellApp {
                             .hit_test_toast(event.position.0, event.position.1)
                         {
                             match hit {
-                                ToastHit::Action(id) => {
-                                    let cmd = self.notifications.action_cmd_for(id);
-                                    self.notifications.close(id);
+                                ToastHit::Action(_) | ToastHit::Default(_) => {
+                                    let cmd = self.notifications.activate(hit);
                                     self.notifications.hovered_toast_id = None;
                                     self.sync_taskbar_status_fields();
                                     self.sync_toast_surface(qh);
