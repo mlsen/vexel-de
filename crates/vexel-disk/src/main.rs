@@ -38,8 +38,8 @@ use wayland_client::{
 };
 
 use crate::scanner::{
-    delete_permanently, format_bytes, move_to_trash, open_in_files, open_in_terminal, CleanupEntry,
-    CleanupKind, DiskTree, DiskWorker, HomeSnapshot, VolumeInfo, WorkerCmd, WorkerEvent,
+    format_bytes, open_in_files, open_in_terminal, CleanupEntry, CleanupKind, DiskTree, DiskWorker,
+    HomeSnapshot, VolumeInfo, WorkerCmd, WorkerEvent,
 };
 use crate::ui::{DiskHit, DiskRenderer, DiskTab, ModalInfo, RenderView, ScanProgressView};
 use crate::viz::VizMode;
@@ -292,52 +292,23 @@ impl DiskApp {
             return;
         };
         match action {
-            PendingConfirm::TrashNode {
-                node_id,
-                path,
-                name,
-                ..
-            } => match move_to_trash(&path) {
-                Ok(()) => {
-                    if let Some(tree) = &mut self.tree {
-                        if tree.full_path(node_id) == path {
-                            tree.remove_node(node_id);
-                        }
-                        self.selected_node = tree
-                            .node(self.current_node)
-                            .and_then(|n| n.children.first().copied());
-                    }
-                    self.worker.send(WorkerCmd::RefreshVolumes);
-                    self.set_status(
-                        vexel_i18n::tf("disk.status.trashed", &[("name", &name)]),
-                        false,
-                    );
-                }
-                Err(err) => self.set_status(err, true),
-            },
-            PendingConfirm::DeleteNode {
-                node_id,
-                path,
-                name,
-                ..
-            } => match delete_permanently(&path) {
-                Ok(()) => {
-                    if let Some(tree) = &mut self.tree {
-                        if tree.full_path(node_id) == path {
-                            tree.remove_node(node_id);
-                        }
-                        self.selected_node = tree
-                            .node(self.current_node)
-                            .and_then(|n| n.children.first().copied());
-                    }
-                    self.worker.send(WorkerCmd::RefreshVolumes);
-                    self.set_status(
-                        vexel_i18n::tf("disk.status.deleted", &[("name", &name)]),
-                        false,
-                    );
-                }
-                Err(err) => self.set_status(err, true),
-            },
+            // Both run on the worker: a cross-device move to the trash or deleting a large
+            // tree can take minutes and must not freeze the window. The result arrives as
+            // `WorkerEvent::PathRemoved`.
+            PendingConfirm::TrashNode { node_id, path, .. } => {
+                self.worker.send(WorkerCmd::RemovePath {
+                    node_id,
+                    path,
+                    permanent: false,
+                });
+            }
+            PendingConfirm::DeleteNode { node_id, path, .. } => {
+                self.worker.send(WorkerCmd::RemovePath {
+                    node_id,
+                    path,
+                    permanent: true,
+                });
+            }
             PendingConfirm::RunCleanup { kind, .. } => {
                 let lbl = vexel_i18n::tf(
                     "disk.clean.running",
@@ -500,6 +471,35 @@ impl DiskApp {
                     self.volumes = vols;
                     self.dirty = true;
                 }
+                WorkerEvent::PathRemoved {
+                    node_id,
+                    path,
+                    permanent,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        // Only if the tree still is the scan the entry was picked from.
+                        if let Some(tree) = &mut self.tree {
+                            if tree.node(node_id).is_some() && tree.full_path(node_id) == path {
+                                tree.remove_node(node_id);
+                            }
+                            self.selected_node = tree
+                                .node(self.current_node)
+                                .and_then(|n| n.children.first().copied());
+                        }
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let key = if permanent {
+                            "disk.status.deleted"
+                        } else {
+                            "disk.status.trashed"
+                        };
+                        self.set_status(vexel_i18n::tf(key, &[("name", &name)]), false);
+                    }
+                    Err(err) => self.set_status(err, true),
+                },
                 WorkerEvent::ScanProgress {
                     path,
                     bytes,

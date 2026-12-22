@@ -216,13 +216,17 @@ pub struct HomeSnapshot {
 
 #[derive(Debug, Clone)]
 pub enum WorkerCmd {
-    ScanPath(PathBuf),
-    RefreshVolumes,
     ScanCleanup,
     RunCleanup(CleanupKind),
     ListSnapshots,
     CreateSnapshot(String),
     DeleteSnapshot(u64),
+    /// Move the scanned entry `node_id` at `path` to the trash, or delete it for good.
+    RemovePath {
+        node_id: usize,
+        path: PathBuf,
+        permanent: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -245,18 +249,49 @@ pub enum WorkerEvent {
         ok: bool,
         message: String,
     },
+    PathRemoved {
+        node_id: usize,
+        path: PathBuf,
+        permanent: bool,
+        result: Result<(), String>,
+    },
 }
 
+/// Tells a running scan that a newer one was requested: every `scan_path` call bumps the
+/// shared generation, and a scan stops as soon as it is no longer the newest.
+pub struct ScanToken {
+    current: Arc<AtomicU64>,
+    mine: u64,
+}
+
+impl ScanToken {
+    fn cancelled(&self) -> bool {
+        self.current.load(Ordering::Relaxed) != self.mine
+    }
+
+    #[cfg(test)]
+    pub fn never() -> Self {
+        Self {
+            current: Arc::new(AtomicU64::new(0)),
+            mine: 0,
+        }
+    }
+}
+
+/// Two background threads: one only scans directory trees, the other runs everything else
+/// (volume list, cleanup, snapshots, trash/delete). A long scan therefore never holds up the
+/// Cleanup and Snapshots tabs, and measuring `/nix/store` never holds up a scan.
 pub struct DiskWorker {
     cmd_tx: Sender<WorkerCmd>,
+    scan_tx: Sender<(PathBuf, u64)>,
     evt_rx: Receiver<WorkerEvent>,
-    cancel_flag: Arc<AtomicBool>,
     scan_gen: Arc<AtomicU64>,
     wake_rx: Option<UnixStream>,
 }
 
 fn wake_ui(wake_tx: &Option<UnixStream>) {
-    if let Some(mut s) = wake_tx.as_ref().and_then(|w| w.try_clone().ok()) {
+    if let Some(mut s) = wake_tx.as_ref() {
+        // Non-blocking: a full socket buffer means the UI has wakeups pending anyway.
         let _ = s.write_all(b"!");
     }
 }
@@ -266,229 +301,138 @@ fn send_evt(evt_tx: &Sender<WorkerEvent>, wake_tx: &Option<UnixStream>, ev: Work
     wake_ui(wake_tx);
 }
 
+fn scan_loop(
+    scan_rx: Receiver<(PathBuf, u64)>,
+    scan_gen: Arc<AtomicU64>,
+    evt_tx: Sender<WorkerEvent>,
+    wake_tx: Arc<Option<UnixStream>>,
+) {
+    while let Ok((mut path, mut gen)) = scan_rx.recv() {
+        // Only the newest request matters.
+        while let Ok((newer_path, newer_gen)) = scan_rx.try_recv() {
+            path = newer_path;
+            gen = newer_gen;
+        }
+        let token = ScanToken {
+            current: scan_gen.clone(),
+            mine: gen,
+        };
+        if token.cancelled() {
+            continue;
+        }
+        let tree = scan_directory_tree(&path, &token, &evt_tx, &wake_tx);
+        if !token.cancelled() {
+            send_evt(&evt_tx, &wake_tx, WorkerEvent::ScanFinished(tree));
+        }
+    }
+}
+
+fn run_op(cmd: WorkerCmd, evt_tx: &Sender<WorkerEvent>, wake_tx: &Option<UnixStream>) {
+    let send = |ev| send_evt(evt_tx, wake_tx, ev);
+    match cmd {
+        WorkerCmd::ScanCleanup => {
+            send(WorkerEvent::CleanupLoaded(scan_cleanup_targets()));
+        }
+        WorkerCmd::RunCleanup(kind) => {
+            let (ok, message) = match execute_cleanup(kind) {
+                Ok(msg) => (true, msg),
+                Err(err) => (false, err),
+            };
+            send(WorkerEvent::CleanupFinished { ok, message });
+            send(WorkerEvent::CleanupLoaded(scan_cleanup_targets()));
+            send(WorkerEvent::VolumesLoaded(list_mounted_volumes()));
+        }
+        WorkerCmd::ListSnapshots => {
+            send(WorkerEvent::SnapshotsLoaded(list_home_snapshots()));
+        }
+        WorkerCmd::CreateSnapshot(desc) => {
+            let (ok, message) = match create_home_snapshot(&desc) {
+                Ok(m) => (true, m),
+                Err(e) => (false, e),
+            };
+            send(WorkerEvent::SnapshotOpFinished { ok, message });
+            send(WorkerEvent::SnapshotsLoaded(list_home_snapshots()));
+        }
+        WorkerCmd::DeleteSnapshot(id) => {
+            let (ok, message) = match delete_home_snapshot(id) {
+                Ok(m) => (true, m),
+                Err(e) => (false, e),
+            };
+            send(WorkerEvent::SnapshotOpFinished { ok, message });
+            send(WorkerEvent::SnapshotsLoaded(list_home_snapshots()));
+        }
+        WorkerCmd::RemovePath {
+            node_id,
+            path,
+            permanent,
+        } => {
+            let result = if permanent {
+                delete_permanently(&path)
+            } else {
+                move_to_trash(&path)
+            };
+            send(WorkerEvent::PathRemoved {
+                node_id,
+                path,
+                permanent,
+                result,
+            });
+            send(WorkerEvent::VolumesLoaded(list_mounted_volumes()));
+        }
+    }
+}
+
 impl DiskWorker {
     pub fn spawn(initial_path: PathBuf) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (scan_tx, scan_rx) = mpsc::channel::<(PathBuf, u64)>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_worker = cancel_flag.clone();
         let scan_gen = Arc::new(AtomicU64::new(0));
-        let scan_gen_worker = scan_gen.clone();
 
         let (wake_rx, wake_tx) = match UnixStream::pair() {
             Ok((r, w)) => {
                 let _ = r.set_nonblocking(true);
                 let _ = w.set_nonblocking(true);
-                (Some(r), Some(w))
+                (Some(r), Arc::new(Some(w)))
             }
-            Err(_) => (None, None),
+            Err(_) => (None, Arc::new(None)),
         };
 
+        let _ = scan_tx.send((initial_path, 0));
+        {
+            let scan_gen = scan_gen.clone();
+            let evt_tx = evt_tx.clone();
+            let wake_tx = wake_tx.clone();
+            let _ = thread::Builder::new()
+                .name("vexel-disk-scan".into())
+                .spawn(move || scan_loop(scan_rx, scan_gen, evt_tx, wake_tx));
+        }
         let _ = thread::Builder::new()
-            .name("vexel-disk-worker".into())
+            .name("vexel-disk-ops".into())
             .spawn(move || {
                 send_evt(
                     &evt_tx,
                     &wake_tx,
                     WorkerEvent::VolumesLoaded(list_mounted_volumes()),
                 );
-                let init_gen = scan_gen_worker.load(Ordering::Acquire);
-                let tree = scan_directory_tree(&initial_path, &cancel_worker, &evt_tx, &wake_tx);
-                if !cancel_worker.load(Ordering::Acquire)
-                    && scan_gen_worker.load(Ordering::Acquire) == init_gen
-                {
-                    send_evt(&evt_tx, &wake_tx, WorkerEvent::ScanFinished(tree));
-                }
-
                 while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        WorkerCmd::ScanPath(mut path) => {
-                            // Coalesce bursty ScanPath requests so we only scan the latest target.
-                            let mut deferred = Vec::new();
-                            while let Ok(next_cmd) = cmd_rx.try_recv() {
-                                match next_cmd {
-                                    WorkerCmd::ScanPath(newer) => path = newer,
-                                    other => deferred.push(other),
-                                }
-                            }
-                            let my_gen = scan_gen_worker.load(Ordering::Acquire);
-                            cancel_worker.store(false, Ordering::Release);
-                            let tree =
-                                scan_directory_tree(&path, &cancel_worker, &evt_tx, &wake_tx);
-                            if !cancel_worker.load(Ordering::Acquire)
-                                && scan_gen_worker.load(Ordering::Acquire) == my_gen
-                            {
-                                send_evt(&evt_tx, &wake_tx, WorkerEvent::ScanFinished(tree));
-                            }
-                            for other in deferred {
-                                match other {
-                                    WorkerCmd::RefreshVolumes => {
-                                        send_evt(
-                                            &evt_tx,
-                                            &wake_tx,
-                                            WorkerEvent::VolumesLoaded(list_mounted_volumes()),
-                                        );
-                                    }
-                                    WorkerCmd::ScanCleanup => {
-                                        let entries = scan_cleanup_targets();
-                                        send_evt(
-                                            &evt_tx,
-                                            &wake_tx,
-                                            WorkerEvent::CleanupLoaded(entries),
-                                        );
-                                    }
-                                    WorkerCmd::RunCleanup(kind) => {
-                                        let res = execute_cleanup(kind);
-                                        let (ok, message) = match res {
-                                            Ok(msg) => (true, msg),
-                                            Err(err) => (false, err),
-                                        };
-                                        send_evt(
-                                            &evt_tx,
-                                            &wake_tx,
-                                            WorkerEvent::CleanupFinished { ok, message },
-                                        );
-                                        let entries = scan_cleanup_targets();
-                                        send_evt(
-                                            &evt_tx,
-                                            &wake_tx,
-                                            WorkerEvent::CleanupLoaded(entries),
-                                        );
-                                        send_evt(
-                                            &evt_tx,
-                                            &wake_tx,
-                                            WorkerEvent::VolumesLoaded(list_mounted_volumes()),
-                                        );
-                                    }
-                                    WorkerCmd::ListSnapshots => {
-                                        send_evt(
-                                            &evt_tx,
-                                            &wake_tx,
-                                            WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
-                                        );
-                                    }
-                                    WorkerCmd::CreateSnapshot(desc) => {
-                                        let (ok, message) = match create_home_snapshot(&desc) {
-                                            Ok(m) => (true, m),
-                                            Err(e) => (false, e),
-                                        };
-                                        send_evt(
-                                            &evt_tx,
-                                            &wake_tx,
-                                            WorkerEvent::SnapshotOpFinished { ok, message },
-                                        );
-                                        send_evt(
-                                            &evt_tx,
-                                            &wake_tx,
-                                            WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
-                                        );
-                                    }
-                                    WorkerCmd::DeleteSnapshot(id) => {
-                                        let (ok, message) = match delete_home_snapshot(id) {
-                                            Ok(m) => (true, m),
-                                            Err(e) => (false, e),
-                                        };
-                                        send_evt(
-                                            &evt_tx,
-                                            &wake_tx,
-                                            WorkerEvent::SnapshotOpFinished { ok, message },
-                                        );
-                                        send_evt(
-                                            &evt_tx,
-                                            &wake_tx,
-                                            WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
-                                        );
-                                    }
-                                    WorkerCmd::ScanPath(_) => {}
-                                }
-                            }
-                        }
-                        WorkerCmd::RefreshVolumes => {
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::VolumesLoaded(list_mounted_volumes()),
-                            );
-                        }
-                        WorkerCmd::ScanCleanup => {
-                            let entries = scan_cleanup_targets();
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::CleanupLoaded(entries));
-                        }
-                        WorkerCmd::RunCleanup(kind) => {
-                            let res = execute_cleanup(kind);
-                            let (ok, message) = match res {
-                                Ok(msg) => (true, msg),
-                                Err(err) => (false, err),
-                            };
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::CleanupFinished { ok, message },
-                            );
-                            let entries = scan_cleanup_targets();
-                            send_evt(&evt_tx, &wake_tx, WorkerEvent::CleanupLoaded(entries));
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::VolumesLoaded(list_mounted_volumes()),
-                            );
-                        }
-                        WorkerCmd::ListSnapshots => {
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
-                            );
-                        }
-                        WorkerCmd::CreateSnapshot(desc) => {
-                            let (ok, message) = match create_home_snapshot(&desc) {
-                                Ok(m) => (true, m),
-                                Err(e) => (false, e),
-                            };
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::SnapshotOpFinished { ok, message },
-                            );
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
-                            );
-                        }
-                        WorkerCmd::DeleteSnapshot(id) => {
-                            let (ok, message) = match delete_home_snapshot(id) {
-                                Ok(m) => (true, m),
-                                Err(e) => (false, e),
-                            };
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::SnapshotOpFinished { ok, message },
-                            );
-                            send_evt(
-                                &evt_tx,
-                                &wake_tx,
-                                WorkerEvent::SnapshotsLoaded(list_home_snapshots()),
-                            );
-                        }
-                    }
+                    run_op(cmd, &evt_tx, &wake_tx);
                 }
             });
 
         Self {
             cmd_tx,
+            scan_tx,
             evt_rx,
-            cancel_flag,
             scan_gen,
             wake_rx,
         }
     }
 
+    /// Scans `path`, abandoning any scan still running or queued.
     pub fn scan_path(&self, path: PathBuf) {
-        self.scan_gen.fetch_add(1, Ordering::AcqRel);
-        self.cancel_flag.store(true, Ordering::Release);
-        let _ = self.cmd_tx.send(WorkerCmd::ScanPath(path));
+        let gen = self.scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.scan_tx.send((path, gen));
     }
 
     pub fn send(&self, cmd: WorkerCmd) {
@@ -681,32 +625,57 @@ struct TempNode {
     children: Vec<TempNode>,
 }
 
+const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+
+/// Whether `st_blocks` says how much space a file takes on the filesystem holding `path`.
+/// Kernel filesystems always fill it in; FUSE ones may leave it at 0 for every file.
+fn fs_reports_blocks(path: &Path) -> bool {
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: `cpath` is a valid C string and `stat` a writable statfs buffer.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return true;
+    }
+    stat.f_type as i64 != FUSE_SUPER_MAGIC
+}
+
+/// Space a file takes on disk. A file without allocated blocks (a sparse image that was only
+/// `truncate`d, a preallocated download) takes none, however large it claims to be; its
+/// length only counts where the filesystem does not report blocks at all.
+fn allocated_bytes(meta: &fs::Metadata, fs_reports_blocks: bool) -> u64 {
+    let blocks = meta.blocks().saturating_mul(512);
+    if blocks > 0 || fs_reports_blocks {
+        blocks
+    } else {
+        meta.len()
+    }
+}
+
 struct ScanCounters {
     bytes: AtomicU64,
     files: AtomicU64,
     dirs: AtomicU64,
     errors: AtomicU64,
     seen_inodes: Mutex<HashSet<(u64, u64)>>,
+    fs_reports_blocks: bool,
 }
 
 impl ScanCounters {
-    fn new() -> Self {
+    fn new(fs_reports_blocks: bool) -> Self {
         Self {
             bytes: AtomicU64::new(0),
             files: AtomicU64::new(0),
             dirs: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             seen_inodes: Mutex::new(HashSet::with_capacity(4096)),
+            fs_reports_blocks,
         }
     }
 
     fn count_file_bytes(&self, meta: &fs::Metadata) -> u64 {
-        let raw_blocks = meta.blocks().saturating_mul(512);
-        let size = if raw_blocks > 0 {
-            raw_blocks
-        } else {
-            meta.len()
-        };
+        let size = allocated_bytes(meta, self.fs_reports_blocks);
         if meta.nlink() > 1 {
             if let Ok(mut set) = self.seen_inodes.lock() {
                 if !set.insert((meta.dev(), meta.ino())) {
@@ -723,17 +692,17 @@ const MAX_SCAN_DEPTH: u32 = 256;
 fn scan_subtree_recursive(
     path: &Path,
     root_dev: u64,
-    cancel: &AtomicBool,
+    cancel: &ScanToken,
     counters: &ScanCounters,
     depth: u32,
 ) -> TempNode {
+    // Lossy like the file names below, never the whole path: a node name is one path segment.
     let name = path
         .file_name()
-        .and_then(|n| n.to_str())
-        .map(ToString::to_string)
+        .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
 
-    if cancel.load(Ordering::Relaxed) || depth >= MAX_SCAN_DEPTH {
+    if cancel.cancelled() || depth >= MAX_SCAN_DEPTH {
         return TempNode {
             name,
             is_dir: true,
@@ -763,7 +732,7 @@ fn scan_subtree_recursive(
     };
 
     for entry in read_dir {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             break;
         }
         let Ok(entry) = entry else {
@@ -837,7 +806,7 @@ fn flatten_temp_node(temp: TempNode, parent: Option<usize>, arena: &mut Vec<Disk
 /// respecting filesystem boundaries and deduplicating hardlinks.
 pub fn scan_directory_tree(
     root_path: &Path,
-    cancel: &Arc<AtomicBool>,
+    cancel: &ScanToken,
     evt_tx: &Sender<WorkerEvent>,
     wake_tx: &Option<UnixStream>,
 ) -> DiskTree {
@@ -865,7 +834,7 @@ pub fn scan_directory_tree(
         };
     };
     let root_dev = root_meta.dev();
-    let counters = Arc::new(ScanCounters::new());
+    let counters = ScanCounters::new(fs_reports_blocks(root_path));
 
     // Collect top-level entries to fan out subdirectories across worker threads
     let mut top_dirs: Vec<PathBuf> = Vec::new();
@@ -904,60 +873,58 @@ pub fn scan_directory_tree(
         counters.errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    // Progress reporter thread while workers scan
-    let done_flag = Arc::new(AtomicBool::new(false));
-    let done_clone = done_flag.clone();
-    let counters_prog = counters.clone();
-    let prog_tx = evt_tx.clone();
-    let prog_wake = wake_tx.as_ref().and_then(|w| w.try_clone().ok());
-    let prog_path = root_path.to_path_buf();
-    let prog_handle = thread::spawn(move || {
-        while !done_clone.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(90));
-            if done_clone.load(Ordering::Relaxed) {
-                break;
-            }
-            send_evt(
-                &prog_tx,
-                &prog_wake,
-                WorkerEvent::ScanProgress {
-                    path: prog_path.clone(),
-                    bytes: counters_prog.bytes.load(Ordering::Relaxed),
-                    files: counters_prog.files.load(Ordering::Relaxed),
-                    dirs: counters_prog.dirs.load(Ordering::Relaxed),
-                },
-            );
-        }
-    });
-
     let queue = Mutex::new(top_dirs);
     let results: Mutex<Vec<TempNode>> = Mutex::new(Vec::new());
     let worker_count = thread::available_parallelism()
         .map(|n| n.get().clamp(2, 6))
         .unwrap_or(4);
+    let done = AtomicBool::new(false);
+    let prog_tx = evt_tx.clone();
 
     thread::scope(|s| {
-        for _ in 0..worker_count {
-            let q = &queue;
-            let res = &results;
-            let c = counters.as_ref();
-            let cancel_ref = cancel.as_ref();
-            s.spawn(move || loop {
-                if cancel_ref.load(Ordering::Relaxed) {
+        // Progress reporter while the workers scan. It parks instead of sleeping so the end of
+        // the scan wakes it at once: a small folder must not wait out a 90 ms nap.
+        let progress = s.spawn(|| {
+            let prog_tx = prog_tx;
+            loop {
+                thread::park_timeout(Duration::from_millis(90));
+                if done.load(Ordering::Relaxed) {
                     break;
                 }
-                let next = q.lock().ok().and_then(|mut v| v.pop());
-                let Some(dir) = next else { break };
-                let sub = scan_subtree_recursive(&dir, root_dev, cancel_ref, c, 1);
-                if let Ok(mut out) = res.lock() {
-                    out.push(sub);
-                }
-            });
-        }
-    });
+                send_evt(
+                    &prog_tx,
+                    wake_tx,
+                    WorkerEvent::ScanProgress {
+                        path: root_path.to_path_buf(),
+                        bytes: counters.bytes.load(Ordering::Relaxed),
+                        files: counters.files.load(Ordering::Relaxed),
+                        dirs: counters.dirs.load(Ordering::Relaxed),
+                    },
+                );
+            }
+        });
 
-    done_flag.store(true, Ordering::Relaxed);
-    let _ = prog_handle.join();
+        let workers: Vec<_> = (0..worker_count)
+            .map(|_| {
+                s.spawn(|| loop {
+                    if cancel.cancelled() {
+                        break;
+                    }
+                    let next = queue.lock().ok().and_then(|mut v| v.pop());
+                    let Some(dir) = next else { break };
+                    let sub = scan_subtree_recursive(&dir, root_dev, cancel, &counters, 1);
+                    if let Ok(mut out) = results.lock() {
+                        out.push(sub);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            let _ = worker.join();
+        }
+        done.store(true, Ordering::Relaxed);
+        progress.thread().unpark();
+    });
 
     let mut all_children = results.into_inner().unwrap_or_default();
     all_children.extend(top_files);
@@ -1200,6 +1167,7 @@ fn dir_size_fast(path: &Path) -> u64 {
         return 0;
     };
     let dev = meta.dev();
+    let reports_blocks = fs_reports_blocks(path);
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(cur) = stack.pop() {
@@ -1214,8 +1182,7 @@ fn dir_size_fast(path: &Path) -> u64 {
             if m.file_type().is_dir() {
                 stack.push(entry.path());
             } else if m.file_type().is_file() {
-                let b = m.blocks().saturating_mul(512);
-                total = total.saturating_add(if b > 0 { b } else { m.len() });
+                total = total.saturating_add(allocated_bytes(&m, reports_blocks));
             }
         }
     }
@@ -1649,6 +1616,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sparse_files_count_what_they_occupy() {
+        let tmp = std::env::temp_dir().join(format!("vexel_disk_sparse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let sparse = tmp.join("disk.img");
+        fs::File::create(&sparse).unwrap().set_len(1 << 30).unwrap();
+        let meta = fs::symlink_metadata(&sparse).unwrap();
+        // A 1 GiB image that was only truncated takes (next to) nothing…
+        assert!(allocated_bytes(&meta, true) < 1 << 20);
+        // …unless the filesystem never reports blocks: then the length is all there is.
+        if meta.blocks() == 0 {
+            assert_eq!(allocated_bytes(&meta, false), 1 << 30);
+        }
+        let (tx, _rx) = mpsc::channel();
+        let tree = scan_directory_tree(&tmp, &ScanToken::never(), &tx, &None);
+        assert!(tree.total_bytes() < 1 << 20, "{}", tree.total_bytes());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn parses_snapper_json_sorted_newest_first() {
         let raw = r#"{
             "home": [
@@ -1685,7 +1672,7 @@ mod tests {
         fs::write(tmp.join("b.bin"), vec![7u8; 8_192]).unwrap();
 
         let (tx, _rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = ScanToken::never();
         let mut tree = scan_directory_tree(&tmp, &cancel, &tx, &None);
 
         assert!(tree.total_bytes() >= 24_576);
@@ -1743,7 +1730,7 @@ mod tests {
 
         // Also verify item_count accuracy on scan + remove_node
         let (tx, _rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = ScanToken::never();
         let mut tree = scan_directory_tree(&outside, &cancel, &tx, &None);
         assert_eq!(tree.nodes[0].item_count, 1);
         let child = tree.nodes[0].children[0];
