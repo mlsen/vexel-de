@@ -1,6 +1,7 @@
 mod backend;
 mod design_b;
 mod disks;
+mod managed_state;
 mod pages_audio;
 mod pages_bt;
 mod pages_core;
@@ -1858,31 +1859,46 @@ impl SettingsApp {
                 self.mark_dirty();
             }
             SettingsHit::ToggleManagedDev => {
-                let next = !self.managed_nix.profile_dev.unwrap_or(false);
+                let next = !managed_state::effective(
+                    self.managed_nix.profile_dev,
+                    managed_state::ManagedSwitch::Dev,
+                );
                 self.managed_nix.profile_dev = Some(next);
                 self.managed_nix_dirty = true;
                 self.mark_dirty();
             }
             SettingsHit::ToggleManagedGaming => {
-                let next = !self.managed_nix.profile_gaming.unwrap_or(false);
+                let next = !managed_state::effective(
+                    self.managed_nix.profile_gaming,
+                    managed_state::ManagedSwitch::Gaming,
+                );
                 self.managed_nix.profile_gaming = Some(next);
                 self.managed_nix_dirty = true;
                 self.mark_dirty();
             }
             SettingsHit::ToggleManagedFlatpak => {
-                let next = !self.managed_nix.flatpak.unwrap_or(false);
+                let next = !managed_state::effective(
+                    self.managed_nix.flatpak,
+                    managed_state::ManagedSwitch::Flatpak,
+                );
                 self.managed_nix.flatpak = Some(next);
                 self.managed_nix_dirty = true;
                 self.mark_dirty();
             }
             SettingsHit::ToggleManagedSnapshots => {
-                let next = !self.managed_nix.snapshots.unwrap_or(false);
+                let next = !managed_state::effective(
+                    self.managed_nix.snapshots,
+                    managed_state::ManagedSwitch::Snapshots,
+                );
                 self.managed_nix.snapshots = Some(next);
                 self.managed_nix_dirty = true;
                 self.mark_dirty();
             }
             SettingsHit::ToggleManagedTpm2 => {
-                let next = !self.managed_nix.tpm2.unwrap_or(false);
+                let next = !managed_state::effective(
+                    self.managed_nix.tpm2,
+                    managed_state::ManagedSwitch::Tpm2,
+                );
                 self.managed_nix.tpm2 = Some(next);
                 self.managed_nix_dirty = true;
                 self.mark_dirty();
@@ -1894,25 +1910,37 @@ impl SettingsApp {
                 self.mark_dirty();
             }
             SettingsHit::ToggleManagedHibernation => {
-                let next = !self.managed_nix.hibernation.unwrap_or(false);
+                let next = !managed_state::effective(
+                    self.managed_nix.hibernation,
+                    managed_state::ManagedSwitch::Hibernation,
+                );
                 self.managed_nix.hibernation = Some(next);
                 self.managed_nix_dirty = true;
                 self.mark_dirty();
             }
             SettingsHit::ToggleManagedFingerprint => {
-                let next = !self.managed_nix.fingerprint.unwrap_or(false);
+                let next = !managed_state::effective(
+                    self.managed_nix.fingerprint,
+                    managed_state::ManagedSwitch::Fingerprint,
+                );
                 self.managed_nix.fingerprint = Some(next);
                 self.managed_nix_dirty = true;
                 self.mark_dirty();
             }
             SettingsHit::ToggleManagedOcr => {
-                let next = !self.managed_nix.ocr.unwrap_or(false);
+                let next = !managed_state::effective(
+                    self.managed_nix.ocr,
+                    managed_state::ManagedSwitch::Ocr,
+                );
                 self.managed_nix.ocr = Some(next);
                 self.managed_nix_dirty = true;
                 self.mark_dirty();
             }
             SettingsHit::ToggleManagedScreenRec => {
-                let next = !self.managed_nix.screen_recording.unwrap_or(false);
+                let next = !managed_state::effective(
+                    self.managed_nix.screen_recording,
+                    managed_state::ManagedSwitch::ScreenRec,
+                );
                 self.managed_nix.screen_recording = Some(next);
                 self.managed_nix_dirty = true;
                 self.mark_dirty();

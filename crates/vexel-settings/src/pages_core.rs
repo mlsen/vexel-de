@@ -3313,6 +3313,7 @@ impl SettingsRenderer {
             cy += 42.0 * s;
         } else {
             let m = st.managed_nix;
+            use crate::managed_state::{effective, ManagedSwitch};
             let theme_synced = m.theme.as_deref() == Some(st.config.theme.as_str());
             let toggles: [(&str, &str, bool, SettingsHit); 10] = [
                 (
@@ -3324,55 +3325,55 @@ impl SettingsRenderer {
                 (
                     "settings.system.managed_dev",
                     "settings.system.managed_dev_desc",
-                    m.profile_dev.unwrap_or(false),
+                    effective(m.profile_dev, ManagedSwitch::Dev),
                     SettingsHit::ToggleManagedDev,
                 ),
                 (
                     "settings.system.managed_gaming",
                     "settings.system.managed_gaming_desc",
-                    m.profile_gaming.unwrap_or(false),
+                    effective(m.profile_gaming, ManagedSwitch::Gaming),
                     SettingsHit::ToggleManagedGaming,
                 ),
                 (
                     "settings.system.managed_flatpak",
                     "settings.system.managed_flatpak_desc",
-                    m.flatpak.unwrap_or(false),
+                    effective(m.flatpak, ManagedSwitch::Flatpak),
                     SettingsHit::ToggleManagedFlatpak,
                 ),
                 (
                     "settings.system.managed_snapshots",
                     "settings.system.managed_snapshots_desc",
-                    m.snapshots.unwrap_or(false),
+                    effective(m.snapshots, ManagedSwitch::Snapshots),
                     SettingsHit::ToggleManagedSnapshots,
                 ),
                 (
                     "settings.system.managed_tpm2",
                     "settings.system.managed_tpm2_desc",
-                    m.tpm2.unwrap_or(false),
+                    effective(m.tpm2, ManagedSwitch::Tpm2),
                     SettingsHit::ToggleManagedTpm2,
                 ),
                 (
                     "settings.system.managed_hibernation",
                     "settings.system.managed_hibernation_desc",
-                    m.hibernation.unwrap_or(false),
+                    effective(m.hibernation, ManagedSwitch::Hibernation),
                     SettingsHit::ToggleManagedHibernation,
                 ),
                 (
                     "settings.system.managed_fingerprint",
                     "settings.system.managed_fingerprint_desc",
-                    m.fingerprint.unwrap_or(false),
+                    effective(m.fingerprint, ManagedSwitch::Fingerprint),
                     SettingsHit::ToggleManagedFingerprint,
                 ),
                 (
                     "settings.system.managed_ocr",
                     "settings.system.managed_ocr_desc",
-                    m.ocr.unwrap_or(false),
+                    effective(m.ocr, ManagedSwitch::Ocr),
                     SettingsHit::ToggleManagedOcr,
                 ),
                 (
                     "settings.system.managed_rec",
                     "settings.system.managed_rec_desc",
-                    m.screen_recording.unwrap_or(false),
+                    effective(m.screen_recording, ManagedSwitch::ScreenRec),
                     SettingsHit::ToggleManagedScreenRec,
                 ),
             ];
