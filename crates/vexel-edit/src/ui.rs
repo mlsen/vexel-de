@@ -7,13 +7,19 @@ use vexel_ui::{
     TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
 };
 
-use crate::editor::{EditorBuffer, GitLineMark, ProjectEntry, ProjectHit, VimMode};
+use crate::editor::{find_ascii_ci, EditorBuffer, GitLineMark, ProjectEntry, ProjectHit, VimMode};
 use crate::syntax::{tokenize_line, TokenKind};
 
 pub const TAB_BAR_H: f32 = 34.0;
 pub const STATUS_H: f32 = 26.0;
 pub const CMD_BAR_H: f32 = 24.0;
 pub const SIDEBAR_W: f32 = 210.0;
+
+/// Lines longer than this are drawn without syntax colours: the tokenizer works on whole lines
+/// and would otherwise re-scan a multi-megabyte line (minified JS/JSON) on every frame.
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 16 * 1024;
+/// How far the per-frame bracket match highlight looks for the partner bracket.
+const BRACKET_SCAN_BUDGET_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditHit {
@@ -538,7 +544,9 @@ impl EditRenderer {
 
         let vis_range = buf.visual_range();
         let search_lc = buf.search_query.to_ascii_lowercase();
-        let matching_bracket = buf.find_matching_bracket();
+        let search_chars = search_lc.chars().count();
+        let matching_bracket = buf.find_matching_bracket_within(BRACKET_SCAN_BUDGET_BYTES);
+        let mut win: Vec<char> = Vec::with_capacity(self.visible_cols);
 
         let tok_color = |kind: TokenKind| -> Color {
             match kind {
@@ -640,25 +648,51 @@ impl EditRenderer {
                 }
             }
 
+            // Only the visible window of the line is decoded. Collecting the whole line (and
+            // indexing it with `scroll_col`) panicked for every line shorter than the
+            // horizontal scroll offset and cost O(line length) memory per frame.
             let line = &buf.lines[doc_r];
-            let chars: Vec<char> = line.chars().collect();
-            let tokens = tokenize_line(line, buf.lang);
+            win.clear();
+            let (mut win_b0, mut win_b1) = (line.len(), line.len());
+            for (b, ch) in line
+                .char_indices()
+                .skip(buf.scroll_col)
+                .take(self.visible_cols)
+            {
+                if win.is_empty() {
+                    win_b0 = b;
+                }
+                win_b1 = b + ch.len_utf8();
+                win.push(ch);
+            }
+            // Line length as far as this row can show it (exact when the line ends on screen).
+            let line_len_vis = buf.scroll_col + win.len();
+            let tokens = if line.len() <= MAX_HIGHLIGHT_LINE_BYTES {
+                tokenize_line(line, buf.lang)
+            } else {
+                Vec::new()
+            };
 
-            // Search match highlights on this line
-            if !search_lc.is_empty() {
-                let lower = line.to_ascii_lowercase();
-                let mut offset = 0usize;
-                while let Some(pos) = lower[offset..].find(&search_lc) {
-                    let abs_b = offset + pos;
-                    let c_start = lower[..abs_b].chars().count();
-                    let c_len = search_lc.chars().count();
-                    for mc in c_start..(c_start + c_len) {
+            // Search match highlights on this line (visible window only)
+            if !search_lc.is_empty() && !win.is_empty() {
+                let q = search_lc.as_bytes();
+                let mut from = win_b0.saturating_sub(q.len() - 1);
+                while let Some(abs_b) = find_ascii_ci(line.as_bytes(), q, from) {
+                    if abs_b >= win_b1 {
+                        break;
+                    }
+                    let c_start = if abs_b >= win_b0 {
+                        buf.scroll_col + line[win_b0..abs_b].chars().count()
+                    } else {
+                        buf.scroll_col - line[abs_b..win_b0].chars().count()
+                    };
+                    for mc in c_start..(c_start + search_chars) {
                         if mc >= buf.scroll_col && mc < buf.scroll_col + self.visible_cols {
                             let sx = code_x0 + (mc - buf.scroll_col) as i32 * self.cell_w;
                             canvas.fill_rect_fast(sx, py, self.cell_w, self.cell_h, match_hl);
                         }
                     }
-                    offset = abs_b + search_lc.len().max(1);
+                    from = abs_b + q.len();
                 }
             }
 
@@ -666,15 +700,15 @@ impl EditRenderer {
             if let Some(((r0, c0), (r1, c1))) = vis_range {
                 if doc_r >= r0 && doc_r <= r1 {
                     let (sc, ec) = if buf.mode == VimMode::VisualLine {
-                        (0, chars.len().max(1))
+                        (0, line_len_vis.max(1))
                     } else if r0 == r1 {
                         (c0, c1 + 1)
                     } else if doc_r == r0 {
-                        (c0, chars.len().max(1))
+                        (c0, line_len_vis.max(1))
                     } else if doc_r == r1 {
                         (0, c1 + 1)
                     } else {
-                        (0, chars.len().max(1))
+                        (0, line_len_vis.max(1))
                     };
                     let s_vis = sc.max(buf.scroll_col);
                     let e_vis = ec.min(buf.scroll_col + self.visible_cols);
@@ -687,8 +721,7 @@ impl EditRenderer {
             }
 
             // Draw characters via pre-cached GlyphAtlas!
-            let end_c = (buf.scroll_col + self.visible_cols).min(chars.len());
-            for (rel_c, &ch) in chars[buf.scroll_col..end_c].iter().enumerate() {
+            for (rel_c, &ch) in win.iter().enumerate() {
                 let doc_c = buf.scroll_col + rel_c;
                 if ch == ' ' || ch == '\t' {
                     continue;
@@ -749,8 +782,7 @@ impl EditRenderer {
                         self.cell_h - 4,
                         c_ok,
                     );
-                } else if buf.col >= chars.len() || chars[buf.col] == ' ' || chars[buf.col] == '\t'
-                {
+                } else if matches!(win.get(buf.col - buf.scroll_col), None | Some(' ' | '\t')) {
                     canvas.fill_rect_fast(
                         px,
                         py,
@@ -1148,5 +1180,58 @@ impl EditRenderer {
             );
             self.confirm_rects = Some(rects);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_buf(buf: &EditorBuffer) -> EditRenderer {
+        let theme_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/catppuccin-frappe.toml");
+        let theme = Theme::from_file(theme_path).expect("load test theme");
+        let mut text = TextEngine::new();
+        let mut canvas = Canvas::new(900, 600).expect("alloc canvas");
+        let mut renderer = EditRenderer::new();
+        let mut cmd_input = TextInput::new();
+        renderer.render(
+            &mut canvas,
+            &mut text,
+            &theme,
+            1.0,
+            12.5,
+            std::slice::from_ref(buf),
+            0,
+            false,
+            &[],
+            &HashSet::new(),
+            0,
+            None,
+            &mut cmd_input,
+            false,
+            false,
+            false,
+            None,
+            "",
+        );
+        renderer
+    }
+
+    /// Scrolling right on a long line used to panic (`chars[scroll_col..end]` with
+    /// `scroll_col > end`) as soon as a shorter line was on screen: End on a long line killed
+    /// the editor together with every unsaved buffer.
+    #[test]
+    fn horizontal_scroll_past_short_lines_does_not_panic() {
+        let mut buf = EditorBuffer::new_empty();
+        buf.lines = vec!["short".into(), "x".repeat(600), String::new(), "äöü".into()];
+        buf.row = 1;
+        buf.move_line_end();
+        buf.ensure_visible(20, 80);
+        assert!(buf.scroll_col > 5);
+        buf.search_query = "x".into();
+        buf.visual_anchor = Some((0, 2));
+        buf.mode = VimMode::Visual;
+        render_buf(&buf);
     }
 }

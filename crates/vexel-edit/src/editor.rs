@@ -456,10 +456,19 @@ impl EditorBuffer {
         for (r, line) in self.lines.iter().enumerate() {
             let bytes = line.as_bytes();
             let mut offset = 0usize;
+            // Char column of the match on the cursor row, counted on from the previous match
+            // (counting from the line start each time was quadratic on long lines).
+            let (mut col_b, mut col_c) = (0usize, 0usize);
             while let Some(abs_b) = find_ascii_ci(bytes, q, offset) {
                 total += 1;
-                if r < self.row || (r == self.row && line[..abs_b].chars().count() <= self.col) {
+                if r < self.row {
                     current = total;
+                } else if r == self.row {
+                    col_c += line[col_b..abs_b].chars().count();
+                    col_b = abs_b;
+                    if col_c <= self.col {
+                        current = total;
+                    }
                 }
                 offset = abs_b + q.len();
             }
@@ -615,7 +624,17 @@ impl EditorBuffer {
 
     /// Finds the matching `()`, `[]`, or `{}` partner for the bracket under the cursor.
     pub fn find_matching_bracket(&self) -> Option<(usize, usize)> {
+        self.find_matching_bracket_within(usize::MAX)
+    }
+
+    /// Like [`Self::find_matching_bracket`], but gives up after scanning about `budget` bytes
+    /// of text. The renderer asks on every frame; without a limit an unmatched bracket in a
+    /// large file meant a scan to the end of the buffer per frame.
+    pub fn find_matching_bracket_within(&self, mut budget: usize) -> Option<(usize, usize)> {
         let line = self.lines.get(self.row)?;
+        if line.len() > budget {
+            return None;
+        }
         let ch = line.chars().nth(self.col)?;
         let (target, forward) = match ch {
             '(' => (')', true),
@@ -629,6 +648,11 @@ impl EditorBuffer {
         let mut depth = 0i32;
         if forward {
             for r in self.row..self.lines.len() {
+                let cost = self.lines[r].len() + 1;
+                if cost > budget {
+                    return None;
+                }
+                budget -= cost;
                 let start_c = if r == self.row { self.col } else { 0 };
                 for (c, cur) in self.lines[r].chars().enumerate().skip(start_c) {
                     if cur == ch {
@@ -643,22 +667,31 @@ impl EditorBuffer {
             }
         } else {
             for r in (0..=self.row).rev() {
-                let chars: Vec<char> = self.lines[r].chars().collect();
-                let end_c = if r == self.row {
-                    self.col.min(chars.len().saturating_sub(1))
-                } else if chars.is_empty() {
-                    continue;
+                let line = &self.lines[r];
+                let cost = line.len() + 1;
+                if cost > budget {
+                    return None;
+                }
+                budget -= cost;
+                // Walk backwards from the cursor (own row) or the line end without copying
+                // the line into a `Vec<char>`.
+                let (head, last_c) = if r == self.row {
+                    let end = Self::byte_idx(line, self.col) + ch.len_utf8();
+                    (&line[..end.min(line.len())], self.col)
                 } else {
-                    chars.len() - 1
+                    let n = line.chars().count();
+                    if n == 0 {
+                        continue;
+                    }
+                    (line.as_str(), n - 1)
                 };
-                for c in (0..=end_c).rev() {
-                    let cur = chars[c];
+                for (i, cur) in head.chars().rev().enumerate() {
                     if cur == ch {
                         depth += 1;
                     } else if cur == target {
                         depth -= 1;
                         if depth == 0 {
-                            return Some((r, c));
+                            return Some((r, last_c - i));
                         }
                     }
                 }
@@ -1195,7 +1228,7 @@ pub fn read_wayland_clipboard() -> Option<String> {
 /// Byte offset of the first ASCII-case-insensitive match of `needle_lower` (already lowercase)
 /// in `hay` at or after `from`. Matches start on char boundaries because the needle's first
 /// byte is never a UTF-8 continuation byte.
-fn find_ascii_ci(hay: &[u8], needle_lower: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn find_ascii_ci(hay: &[u8], needle_lower: &[u8], from: usize) -> Option<usize> {
     if needle_lower.is_empty()
         || hay.len() < needle_lower.len()
         || from > hay.len() - needle_lower.len()
@@ -1227,6 +1260,37 @@ mod tests {
         buf.col = 4;
         assert_eq!(buf.search_match_stats(), (2, 4));
         assert_eq!(find_ascii_ci(b"abc", b"abcd", 0), None);
+    }
+
+    #[test]
+    fn search_stats_stay_linear_on_one_huge_line() {
+        // A minified file: one line, a match every few bytes. Used to take minutes (the column
+        // of every match was counted from the line start) and froze the UI on each frame.
+        let mut buf = EditorBuffer::new_empty();
+        buf.lines = vec!["aä;".repeat(400_000)];
+        buf.search_query = "A".into();
+        buf.col = 3 * 200_000;
+        let started = std::time::Instant::now();
+        assert_eq!(buf.search_match_stats(), (200_001, 400_000));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn bracket_matching_backwards_with_multibyte_text() {
+        let mut buf = EditorBuffer::new_empty();
+        buf.lines = vec!["fn ä() { // «".into(), "".into(), "  ö(é) }".into()];
+        buf.row = 2;
+        buf.col = 7; // '}'
+        assert_eq!(buf.find_matching_bracket(), Some((0, 7)));
+        buf.col = 5; // ')'
+        assert_eq!(buf.find_matching_bracket(), Some((2, 3)));
+        buf.col = 3; // '('
+        assert_eq!(buf.find_matching_bracket(), Some((2, 5)));
+        // The per-frame variant gives up instead of scanning a huge buffer.
+        buf.lines = vec!["{".into(), "x".repeat(4096)];
+        buf.row = 0;
+        buf.col = 0;
+        assert_eq!(buf.find_matching_bracket_within(1024), None);
     }
 
     #[test]
