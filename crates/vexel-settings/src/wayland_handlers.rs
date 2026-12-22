@@ -236,7 +236,7 @@ impl KeyboardHandler for SettingsApp {
 
         // 0a. Disks: "all data will be lost" dialog. Cancel has the focus first and Enter
         // activates the focused button, so Enter alone never confirms.
-        if self.tools_state.disk_dlg.confirm {
+        if self.tools_state.disk_dlg.confirm && self.page == SettingsPage::Disks {
             match sym {
                 Keysym::Escape => self.handle_click(SettingsHit::DiskConfirmCancel, 0.0),
                 Keysym::Tab | Keysym::ISO_Left_Tab | Keysym::Left | Keysym::Right => {

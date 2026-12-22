@@ -487,6 +487,13 @@ impl SettingsApp {
         self.tools_state.autostart_focused = false;
         self.users_state.focused = None;
         self.tools_state.disk_dlg.label_focused = false;
+        // The "all data will be lost" dialog is only drawn on the Disks page. Left open, it
+        // would keep taking Tab/Enter unseen on the page switched to (`--page` from a second
+        // instance switches pages even while the dialog is up).
+        if p != SettingsPage::Disks {
+            self.tools_state.disk_dlg.confirm = false;
+            self.tools_state.disk_dlg.confirm_on_danger = false;
+        }
         if p == SettingsPage::Users {
             self.users_state.users = users::list_users();
         }
