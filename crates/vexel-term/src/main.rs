@@ -103,9 +103,31 @@ struct Cli {
     #[arg(long)]
     cwd: Option<String>,
 
+    /// Command to run instead of $SHELL, with its arguments: `-e htop -d 5`. This is how the
+    /// launcher starts `Terminal=true` apps, and what other terminals accept as well.
+    #[arg(
+        short = 'e',
+        long = "execute",
+        value_name = "COMMAND",
+        num_args = 1..,
+        allow_hyphen_values = true
+    )]
+    execute: Vec<String>,
+
     /// Optional command to execute instead of $SHELL
-    #[arg(trailing_var_arg = true)]
+    #[arg(trailing_var_arg = true, conflicts_with = "execute")]
     command: Vec<String>,
+}
+
+impl Cli {
+    /// The command to start in the first tab; empty for the shell.
+    fn start_command(&self) -> &[String] {
+        if self.execute.is_empty() {
+            &self.command
+        } else {
+            &self.execute
+        }
+    }
 }
 
 struct PaneSession {
@@ -3259,11 +3281,8 @@ fn main() {
 
     // Fork the shell PTY immediately (before Wayland init & Fontconfig scan) so Fish +
     // Starship boot in parallel on another core and the first prompt is ready by Frame #1!
-    let init_cmd = if cli.command.is_empty() {
-        None
-    } else {
-        Some(cli.command.as_slice())
-    };
+    let start_command = cli.start_command().to_vec();
+    let init_cmd = (!start_command.is_empty()).then_some(start_command.as_slice());
     let pre_tab = TabSession::spawn(1, 100, 30, init_cmd, cli.cwd.as_deref()).ok();
     let has_pre_tab = pre_tab.is_some();
 
@@ -3561,6 +3580,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dash_e_starts_a_command_like_in_other_terminals() {
+        let cmd = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.start_command().to_vec());
+        let want = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(cmd(&["vexel-term"]).unwrap(), want(&[]));
+        assert_eq!(cmd(&["vexel-term", "htop"]).unwrap(), want(&["htop"]));
+        assert_eq!(
+            cmd(&["vexel-term", "-e", "htop", "-d", "5"]).unwrap(),
+            want(&["htop", "-d", "5"])
+        );
+        assert_eq!(
+            cmd(&[
+                "vexel-term",
+                "--cwd",
+                "/tmp",
+                "-e",
+                "sh",
+                "-c",
+                "echo hi; read x"
+            ])
+            .unwrap(),
+            want(&["sh", "-c", "echo hi; read x"])
+        );
+        assert_eq!(
+            cmd(&["vexel-term", "--", "ls", "-la"]).unwrap(),
+            want(&["ls", "-la"])
+        );
+    }
 
     #[test]
     fn bracketed_paste_cannot_be_ended_by_the_pasted_text() {
