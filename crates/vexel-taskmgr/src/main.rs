@@ -76,6 +76,16 @@ fn parse_initial_tab() -> TaskMgrTab {
     TaskMgrTab::Processes
 }
 
+type ServiceJobResult = (
+    String,
+    &'static str,
+    Result<(), String>,
+    Vec<UserServiceInfo>,
+);
+
+/// Finger travel on a touchpad that scrolls the lists by one row (logical pixels).
+const SCROLL_PX_PER_ROW: f64 = 10.0;
+
 struct TaskMgrApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -114,6 +124,10 @@ struct TaskMgrApp {
     selected_start: u64,
     services: Vec<UserServiceInfo>,
     selected_service: Option<usize>,
+    /// A running start/stop/restart: (unit, status label key, result, fresh unit list).
+    service_job: Option<std::sync::mpsc::Receiver<ServiceJobResult>>,
+    /// Touchpad scroll distance not yet turned into whole rows.
+    scroll_accum: f64,
     scroll_row: usize,
     hovered: Option<TaskMgrHit>,
 
@@ -294,19 +308,54 @@ impl TaskMgrApp {
     }
 
     fn refresh_services(&mut self) {
-        self.services = list_user_services();
-        if self.services.is_empty() {
-            self.selected_service = None;
-        } else if self
+        self.set_services(list_user_services());
+    }
+
+    /// Replaces the list, keeping the selection on the same unit: the list is sorted by
+    /// state, so a unit that was just stopped or started moves to another row.
+    fn set_services(&mut self, services: Vec<UserServiceInfo>) {
+        let had_selection = self.selected_service.is_some();
+        let selected_unit = self
             .selected_service
-            .is_none_or(|i| i >= self.services.len())
-        {
-            self.selected_service = Some(0);
-        }
+            .and_then(|i| self.services.get(i))
+            .map(|s| s.unit.clone());
+        self.services = services;
+        self.selected_service = match selected_unit {
+            Some(unit) => self.services.iter().position(|s| s.unit == unit),
+            None if !had_selection && !self.services.is_empty() => Some(0),
+            None => None,
+        };
         self.dirty = true;
     }
 
-    fn control_selected_service(&mut self, action: &str, label_key: &str) {
+    /// Takes the result of a finished `systemctl` call, if any.
+    fn poll_service_job(&mut self) {
+        let Some(rx) = &self.service_job else {
+            return;
+        };
+        let (unit, label_key, result, services) = match rx.try_recv() {
+            Ok(done) => done,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.service_job = None;
+                return;
+            }
+        };
+        self.service_job = None;
+        self.set_services(services);
+        match result {
+            Ok(()) => {
+                let action_lbl = vexel_i18n::t(label_key);
+                self.set_status(vexel_i18n::tf(
+                    "taskmgr.status_svc_ok",
+                    &[("unit", &unit), ("action", &action_lbl)],
+                ));
+            }
+            Err(e) => self.set_status(format!("{unit}: {e}")),
+        }
+    }
+
+    fn control_selected_service(&mut self, action: &'static str, label_key: &'static str) {
         let Some(idx) = self.selected_service else {
             self.set_status(vexel_i18n::t("taskmgr.status_no_service"));
             return;
@@ -314,14 +363,23 @@ impl TaskMgrApp {
         let Some(unit) = self.services.get(idx).map(|s| s.unit.clone()) else {
             return;
         };
-        match control_user_service(&unit, action) {
-            Ok(()) => {
-                self.refresh_services();
-                let action_lbl = vexel_i18n::t(label_key);
-                self.set_status(vexel_i18n::tf(
-                    "taskmgr.status_svc_ok",
-                    &[("unit", &unit), ("action", &action_lbl)],
-                ));
+        if self.service_job.is_some() {
+            return; // one systemctl call at a time
+        }
+        // `systemctl stop` waits for the unit to go down, up to its stop timeout (90 s by
+        // default): off the UI thread, or the window is frozen for that long.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job_unit = unit.clone();
+        let spawned = std::thread::Builder::new()
+            .name("vexel-taskmgr-systemctl".into())
+            .spawn(move || {
+                let result = control_user_service(&job_unit, action);
+                let _ = tx.send((job_unit, label_key, result, list_user_services()));
+            });
+        match spawned {
+            Ok(_) => {
+                self.service_job = Some(rx);
+                self.set_status(format!("systemctl --user {action} {unit} …"));
             }
             Err(e) => self.set_status(format!("{unit}: {e}")),
         }
@@ -352,9 +410,12 @@ impl TaskMgrApp {
         }
         let cur_idx = self
             .selected_pid
-            .and_then(|pid| pids.iter().position(|&p| p == pid))
-            .unwrap_or(0);
-        let next_idx = (cur_idx as isize + delta).clamp(0, pids.len() as isize - 1) as usize;
+            .and_then(|pid| pids.iter().position(|&p| p == pid));
+        let next_idx = match cur_idx {
+            Some(cur) => (cur as isize + delta).clamp(0, pids.len() as isize - 1) as usize,
+            // Nothing selected yet: start at the first visible row instead of skipping it.
+            None => self.scroll_row.min(pids.len() - 1),
+        };
         self.select_pid(Some(pids[next_idx]));
 
         let vis = self.renderer.visible_rows.max(1);
@@ -1168,15 +1229,15 @@ impl PointerHandler for TaskMgrApp {
                 }
                 PointerEventKind::Axis { vertical, .. } => {
                     let delta = if vertical.discrete != 0 {
+                        self.scroll_accum = 0.0;
                         vertical.discrete * 3
-                    } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 {
-                            3
-                        } else {
-                            -3
-                        }
                     } else {
-                        0
+                        // A touchpad sends many small pixel deltas per swipe: add them up
+                        // instead of jumping three rows for each one.
+                        self.scroll_accum += vertical.absolute;
+                        let rows = (self.scroll_accum / SCROLL_PX_PER_ROW).trunc();
+                        self.scroll_accum -= rows * SCROLL_PX_PER_ROW;
+                        rows as i32
                     };
                     if delta != 0 {
                         let total = if self.tab == TaskMgrTab::Services {
@@ -1272,7 +1333,6 @@ fn main() {
     let mut sampler = MetricsSampler::new();
     let snapshot = sampler.sample(ProcSortCol::Cpu, false, "", true);
     let all_processes = Vec::new();
-    let first = snapshot.processes.first().map(|p| (p.pid, p.starttime));
     let mut filter_input = TextInput::new();
     filter_input.focused = false;
 
@@ -1305,14 +1365,18 @@ fn main() {
         paused_refresh: false,
         pending_kill: None,
         dragging_scrollbar: None,
-        selected_pid: first.map(|(pid, _)| pid),
-        selected_start: first.map_or(0, |(_, start)| start),
+        // Nothing is selected until the user picks a row: the list starts sorted by CPU, and
+        // a stray `k` or Del would terminate whatever happens to be on top.
+        selected_pid: None,
+        selected_start: 0,
         services: if initial_tab == TaskMgrTab::Services {
             list_user_services()
         } else {
             Vec::new()
         },
         selected_service: None,
+        service_job: None,
+        scroll_accum: 0.0,
         scroll_row: 0,
         hovered: None,
 
@@ -1372,6 +1436,7 @@ fn main() {
         }
 
         app.poll_theme();
+        app.poll_service_job();
 
         if app.dirty && app.configured && app.can_draw_now() {
             app.render(&qh);
@@ -1405,6 +1470,9 @@ fn main() {
         }
         if let Some(until) = app.status_until {
             wait_for(until.saturating_duration_since(Instant::now()));
+        }
+        if app.service_job.is_some() {
+            wait_for(Duration::from_millis(100));
         }
         let timeout_ms = app.key_repeater.poll_timeout_ms(deadline_ms);
 
