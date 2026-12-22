@@ -1771,3 +1771,27 @@ applied = "This session types with the layout now, the password fields included.
 not_live = "Not a live session: the layout only applies to the installed system. Here you keep typing with {active}."
 not_applied = "This session could not be switched ({reason}). Passwords are typed with {active} until it works."
 typing_with = "Typed with the keyboard layout {layout}; pick another one under Region & Keyboard."
+
+[install.phase]
+bootloader = "Installing the boot loader…"
+cancelled = "Installation cancelled"
+
+[install.quit]
+button = "Quit installer"
+title = "Quit the installer?"
+body = "Nothing on your disks has been changed. What you entered here is discarded."
+body_incomplete = "The installation did not complete: the target disk may be left incomplete and unable to boot. Nothing else has been changed."
+confirm = "Quit"
+
+[install.cancel]
+button = "Cancel installation"
+title = "Cancel the installation?"
+body = "The running steps are stopped and the target is unmounted. The target disk is left incomplete: it cannot boot, and what was on it before is gone. You can start the installation again afterwards."
+body_untouched = "Nothing has been written to the target disk yet; cancelling now leaves it as it is."
+confirm = "Cancel installation"
+keep = "Keep installing"
+in_progress = "Cancelling: stopping the running steps and unmounting the target…"
+not_now = "The boot loader is being installed. This step cannot be interrupted."
+done_touched = "Installation cancelled. The target disk had already been rewritten: it is incomplete and cannot boot, and what was on it before is gone. Start the installation again to get a working system."
+done_untouched = "Installation cancelled before anything was written to the target disk."
+not_released = "Not everything could be unmounted (see the log). Restart the live system before you try again or remove the disk."

@@ -1771,3 +1771,27 @@ applied = "Diese Sitzung tippt jetzt mit dem Layout, auch in den Passwortfeldern
 not_live = "Keine Live-Sitzung: Das Layout gilt nur für das installierte System. Hier tippst du weiter mit {active}."
 not_applied = "Die Sitzung ließ sich nicht umstellen ({reason}). Passwörter werden bis dahin mit {active} getippt."
 typing_with = "Getippt mit dem Tastaturlayout {layout}; ein anderes wählst du unter Region & Tastatur."
+
+[install.phase]
+bootloader = "Bootloader installieren…"
+cancelled = "Installation abgebrochen"
+
+[install.quit]
+button = "Installer beenden"
+title = "Installer beenden?"
+body = "An deinen Datenträgern wurde nichts verändert. Deine Eingaben hier gehen verloren."
+body_incomplete = "Die Installation wurde nicht abgeschlossen: Der Ziel-Datenträger ist womöglich unvollständig und nicht startfähig. Sonst wurde nichts verändert."
+confirm = "Beenden"
+
+[install.cancel]
+button = "Installation abbrechen"
+title = "Installation abbrechen?"
+body = "Die laufenden Schritte werden gestoppt und das Ziel ausgehängt. Der Ziel-Datenträger bleibt unvollständig zurück: Er ist nicht startfähig, und was vorher darauf war, ist verloren. Die Installation lässt sich danach neu starten."
+body_untouched = "Auf den Ziel-Datenträger wurde noch nichts geschrieben; ein Abbruch jetzt lässt ihn, wie er ist."
+confirm = "Installation abbrechen"
+keep = "Weiter installieren"
+in_progress = "Abbruch läuft: Laufende Schritte werden gestoppt, das Ziel wird ausgehängt …"
+not_now = "Der Bootloader wird installiert. Dieser Schritt lässt sich nicht unterbrechen."
+done_touched = "Installation abgebrochen. Der Ziel-Datenträger war bereits überschrieben: Er ist unvollständig und nicht startfähig, und was vorher darauf war, ist verloren. Starte die Installation erneut, um ein lauffähiges System zu erhalten."
+done_untouched = "Installation abgebrochen, bevor etwas auf den Ziel-Datenträger geschrieben wurde."
+not_released = "Nicht alles ließ sich aushängen (siehe Protokoll). Starte das Live-System neu, bevor du es erneut versuchst oder den Datenträger entfernst."
