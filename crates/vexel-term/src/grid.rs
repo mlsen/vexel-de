@@ -637,16 +637,16 @@ impl TerminalGrid {
         }
     }
 
-    /// The line with absolute index `abs_line`, in the scrollback or on the screen.
-    fn line_at_abs(&self, abs_line: usize) -> Option<&[Cell]> {
+    /// The row with absolute index `abs_line`, in the scrollback or on the screen.
+    fn row_at_abs(&self, abs_line: usize) -> Option<&Row> {
         if self.is_alt_screen() {
-            return self.cells.get(abs_line).map(|r| r.as_slice());
+            return self.cells.get(abs_line);
         }
         let sb_len = self.scrollback.len();
         if abs_line < sb_len {
-            self.scrollback.get(abs_line).map(|r| r.as_slice())
+            self.scrollback.get(abs_line)
         } else {
-            self.cells.get(abs_line - sb_len).map(|r| r.as_slice())
+            self.cells.get(abs_line - sb_len)
         }
     }
 
@@ -662,24 +662,32 @@ impl TerminalGrid {
         let (start, end) = self.normalized_selection()?;
         let mut out = String::new();
         for r in start.row..=end.row.min(self.total_lines().saturating_sub(1)) {
-            let Some(line) = self.line_at_abs(r) else {
+            let Some(line) = self.row_at_abs(r) else {
                 continue;
             };
+            // A row the terminal wrapped goes on in the next one: no line break, and its
+            // blanks are part of the text (all but the padding before a wide character).
+            let continues = line.wrapped && r < end.row;
+            let len = line.len() - usize::from(continues && line.wrap_pad);
             let c0 = if r == start.row { start.col } else { 0 };
             let c1 = if r == end.row {
-                end.col.min(line.len().saturating_sub(1))
+                end.col.min(len.saturating_sub(1))
             } else {
-                line.len().saturating_sub(1)
+                len.saturating_sub(1)
             };
-            if c0 <= c1 && c0 < line.len() {
+            if c0 <= c1 && c0 < len {
                 let raw: String = line[c0..=c1]
                     .iter()
                     .map(|c| c.ch)
                     .filter(|&ch| ch != WIDE_SPACER)
                     .collect();
-                out.push_str(raw.trim_end_matches(' '));
+                if continues {
+                    out.push_str(&raw);
+                } else {
+                    out.push_str(raw.trim_end_matches(' '));
+                }
             }
-            if r < end.row {
+            if r < end.row && !continues {
                 out.push('\n');
             }
         }
@@ -2332,6 +2340,27 @@ mod tests {
             grid.extract_selected_text().as_deref(),
             Some("two\nthree\nfour\nfive\nsix\nseven")
         );
+    }
+
+    #[test]
+    fn selection_copies_a_wrapped_line_as_one_line() {
+        let mut grid = TerminalGrid::new(10, 5);
+        feed(
+            &mut grid,
+            "echo one two three\r\nabcdefghi日本\r\nend".as_bytes(),
+        );
+        assert_eq!(
+            all_rows(&grid)[..5],
+            ["echo one t", "wo three", "abcdefghi", "日\0本\0", "end"]
+        );
+        grid.selection = Some((GridPos { row: 0, col: 0 }, GridPos { row: 4, col: 9 }));
+        assert_eq!(
+            grid.extract_selected_text().as_deref(),
+            Some("echo one two three\nabcdefghi日本\nend")
+        );
+        // Ending in the first row of a wrapped line: nothing of the next row, no break.
+        grid.selection = Some((GridPos { row: 0, col: 5 }, GridPos { row: 0, col: 9 }));
+        assert_eq!(grid.extract_selected_text().as_deref(), Some("one t"));
     }
 
     #[test]
