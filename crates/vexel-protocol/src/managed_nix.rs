@@ -436,10 +436,181 @@ impl VexelManagedConfig {
     }
 }
 
+/// Directory of the installed system's flake.
+pub const SYSTEM_FLAKE_DIR: &str = "/etc/nixos";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NixTok {
+    Ident(String),
+    /// A `"..."` string without interpolation.
+    Str(String),
+    /// A string whose value is not known from the text alone.
+    Dynamic,
+    Sym(char),
+}
+
+/// Just enough of Nix's lexical structure to find attribute names: comments and string
+/// contents never look like code.
+fn nix_tokens(src: &str) -> Vec<NixTok> {
+    let b = src.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'#' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                i += 1;
+            }
+            i += 2;
+        } else if c == b'"' {
+            let mut value = Vec::new();
+            let mut dynamic = false;
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    value.push(b[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                dynamic |= b[i] == b'$' && b.get(i + 1) == Some(&b'{');
+                value.push(b[i]);
+                i += 1;
+            }
+            // An unterminated string names nothing.
+            dynamic |= i >= b.len();
+            i += 1;
+            toks.push(match String::from_utf8(value) {
+                Ok(v) if !dynamic => NixTok::Str(v),
+                _ => NixTok::Dynamic,
+            });
+        } else if c == b'\'' && b.get(i + 1) == Some(&b'\'') {
+            i += 2;
+            while i < b.len() {
+                if b[i] == b'\'' && b.get(i + 1) == Some(&b'\'') {
+                    // Three quotes, `''$` and `''\` are escapes inside the string.
+                    match b.get(i + 2) {
+                        Some(b'\'') | Some(b'$') | Some(b'\\') => i += 3,
+                        _ => break,
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            i += 2;
+            toks.push(NixTok::Dynamic);
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len()
+                && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'-' | b'\''))
+            {
+                i += 1;
+            }
+            toks.push(NixTok::Ident(src[start..i].to_string()));
+        } else {
+            if c.is_ascii() {
+                toks.push(NixTok::Sym(c as char));
+            }
+            i += 1;
+        }
+    }
+    toks
+}
+
+/// Names the text of a `flake.nix` defines under `nixosConfigurations`, in the two usual
+/// spellings (`nixosConfigurations.<name> = …` and `nixosConfigurations = { <name> = …; }`).
+/// Names that are computed are not found.
+pub fn flake_nixos_configurations(flake_nix: &str) -> Vec<String> {
+    let toks = nix_tokens(flake_nix);
+    let name_at = |i: usize| match toks.get(i) {
+        Some(NixTok::Ident(n)) | Some(NixTok::Str(n)) => Some(n.clone()),
+        _ => None,
+    };
+    let is = |i: usize, c: char| toks.get(i) == Some(&NixTok::Sym(c));
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: String| {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    for (i, tok) in toks.iter().enumerate() {
+        if !matches!(tok, NixTok::Ident(id) if id == "nixosConfigurations") {
+            continue;
+        }
+        if is(i + 1, '.') && is(i + 3, '=') {
+            if let Some(name) = name_at(i + 2) {
+                add(name);
+            }
+        } else if is(i + 1, '=') && is(i + 2, '{') {
+            let mut depth = 1usize;
+            let mut at_start = true;
+            let mut j = i + 3;
+            while depth > 0 && j < toks.len() {
+                match &toks[j] {
+                    NixTok::Sym('{' | '(' | '[') => depth += 1,
+                    NixTok::Sym('}' | ')' | ']') => depth -= 1,
+                    _ if depth == 1 && at_start && is(j + 1, '=') => {
+                        if let Some(name) = name_at(j) {
+                            add(name);
+                        }
+                    }
+                    _ => {}
+                }
+                at_start = depth == 1 && toks[j] == NixTok::Sym(';');
+                j += 1;
+            }
+        }
+    }
+    names
+}
+
+fn is_plain_flake_attr(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// What to pass to `nixos-rebuild --flake`.
+///
+/// Without an attribute nixos-rebuild builds `nixosConfigurations.<current hostname>`. The
+/// installer names the configuration after the hostname chosen at install time, so a
+/// renamed machine (`vexelOs.hostName`/`networking.hostName` changed) would look for a
+/// configuration that does not exist. The name is therefore taken from the flake itself:
+/// its only configuration, or the one called like the host when there are several.
+pub fn rebuild_flake_ref(flake_dir: &str, flake_nix: Option<&str>, hostname: &str) -> String {
+    let names = flake_nix
+        .map(flake_nixos_configurations)
+        .unwrap_or_default();
+    let pick = match names.as_slice() {
+        [only] => Some(only.as_str()),
+        many => many.iter().map(String::as_str).find(|n| *n == hostname),
+    };
+    match pick.filter(|n| is_plain_flake_attr(n)) {
+        Some(name) => format!("{flake_dir}#{name}"),
+        None => flake_dir.to_string(),
+    }
+}
+
+/// [`rebuild_flake_ref`] for the flake in `flake_dir` on this machine.
+pub fn system_flake_ref(flake_dir: &str) -> String {
+    let flake_nix = fs::read_to_string(Path::new(flake_dir).join("flake.nix")).ok();
+    let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    rebuild_flake_ref(flake_dir, flake_nix.as_deref(), hostname.trim())
+}
+
 /// Root-side apply script shared by `vexel-settings` and `vexel-store`.
 ///
 /// Arguments: `$1` staged new file, `$2` staged copy of the content the caller based its edit
-/// on (empty string = the file must not exist yet), `$3` `1` to run `nixos-rebuild switch`.
+/// on (empty string = the file must not exist yet), `$3` `1` to run `nixos-rebuild switch`,
+/// `$4` the flake to build (see [`system_flake_ref`]; `/etc/nixos` when missing).
 /// Refuses to write when the live file changed since it was read, replaces it atomically
 /// (`mv` within `/etc/nixos`) and restores the previous file when the rebuild fails.
 pub const MANAGED_APPLY_SCRIPT: &str = r#"set -eu
@@ -447,6 +618,7 @@ export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/
 src="$1"
 expected="$2"
 rebuild="$3"
+flake="${4:-/etc/nixos}"
 target=/etc/nixos/vexel-managed.nix
 if [ -n "$expected" ]; then
   if ! cmp -s "$expected" "$target"; then
@@ -468,8 +640,8 @@ cat "$src" > "$new"
 chmod 0644 "$new"
 mv -f "$new" "$target"
 if [ "$rebuild" = 1 ]; then
-  echo "==> nixos-rebuild switch --flake /etc/nixos"
-  if ! nixos-rebuild switch --flake /etc/nixos; then
+  echo "==> nixos-rebuild switch --flake $flake"
+  if ! nixos-rebuild switch --flake "$flake"; then
     if [ -n "$backup" ]; then mv -f "$backup" "$target"; else rm -f "$target"; fi
     echo "nixos-rebuild failed; the previous /etc/nixos/vexel-managed.nix was restored." >&2
     exit 1
@@ -548,7 +720,7 @@ impl StagedManagedApply {
     }
 
     /// Positional arguments for [`MANAGED_APPLY_SCRIPT`].
-    pub fn script_args(&self, rebuild: bool) -> [String; 3] {
+    pub fn script_args(&self, rebuild: bool) -> [String; 4] {
         [
             self.new_file.display().to_string(),
             self.expected_file
@@ -556,6 +728,7 @@ impl StagedManagedApply {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             if rebuild { "1".into() } else { "0".into() },
+            system_flake_ref(SYSTEM_FLAKE_DIR),
         ]
     }
 }
@@ -663,7 +836,7 @@ impl VexelManagedConfig {
 }
 
 /// Apply the user's edits (`edited` relative to `base`) onto the live `vexel-managed.nix`
-/// and optionally run `nixos-rebuild switch --flake /etc/nixos`. Returns the status text and
+/// and optionally run `nixos-rebuild switch` on the system flake. Returns the status text and
 /// the state that is now on disk.
 pub fn apply_managed_nix(
     base: &VexelManagedConfig,
@@ -705,6 +878,102 @@ pub fn apply_managed_nix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `vexel-install` writes (vexel-os, `generator.rs`).
+    const INSTALLED_FLAKE: &str = r#"{
+  description = "VEXEL OS system configuration for thinkpad";
+
+  inputs = {
+    # Released systems follow the `stable` branch; `main` carries unreleased development.
+    vexel-os.url = "github:mlsen/vexel-os/stable";
+    nixpkgs.follows = "vexel-os/nixpkgs";
+    disko.follows = "vexel-os/disko";
+  };
+
+  outputs = { self, nixpkgs, vexel-os, disko, ... }: {
+    nixosConfigurations."thinkpad" = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        vexel-os.nixosModules.vexel-os
+        ./configuration.nix
+      ];
+    };
+  };
+}
+"#;
+
+    #[test]
+    fn finds_the_configurations_a_flake_defines() {
+        assert_eq!(flake_nixos_configurations(INSTALLED_FLAKE), ["thinkpad"]);
+        let dotted = r#"{
+  outputs = { self, nixpkgs, ... }: {
+    packages.x86_64-linux.iso = self.nixosConfigurations.vexel-iso.config.system.build.isoImage;
+    # nixosConfigurations.commented = 1;
+    description = "nixosConfigurations.in-a-string = 1;";
+    nixosConfigurations.vexel-iso = nixpkgs.lib.nixosSystem { };
+    nixosConfigurations.vexel-os-test = nixpkgs.lib.nixosSystem {
+      modules = [ { vexelOs = { hostName = "vexel-test"; }; } ];
+    };
+  };
+}"#;
+        assert_eq!(
+            flake_nixos_configurations(dotted),
+            ["vexel-iso", "vexel-os-test"]
+        );
+        let nested = r#"{
+  outputs = inputs: {
+    nixosConfigurations = {
+      /* nope = 1; */
+      laptop = mk { networking = { hostName = "inner"; }; extra = ''
+        tower = 1;
+      ''; };
+      "my.server" = mk [ { a = 1; } ];
+      "${dynamic}" = mk { };
+      inherit (other) imported;
+    };
+    devShells = { not-a-system = 1; };
+  };
+}"#;
+        assert_eq!(flake_nixos_configurations(nested), ["laptop", "my.server"]);
+        assert!(flake_nixos_configurations("{ outputs = _: { }; }").is_empty());
+        assert!(flake_nixos_configurations("nixosConfigurations.\"unterminated = 1;").is_empty());
+    }
+
+    #[test]
+    fn rebuilds_survive_a_changed_hostname() {
+        // The machine was renamed after the installation: the configuration keeps its name.
+        assert_eq!(
+            rebuild_flake_ref("/etc/nixos", Some(INSTALLED_FLAKE), "workstation"),
+            "/etc/nixos#thinkpad"
+        );
+        assert_eq!(
+            rebuild_flake_ref("/etc/nixos", Some(INSTALLED_FLAKE), "thinkpad"),
+            "/etc/nixos#thinkpad"
+        );
+        let two = "{ nixosConfigurations.a = 1; nixosConfigurations.b = 2; }";
+        assert_eq!(
+            rebuild_flake_ref("/etc/nixos", Some(two), "b"),
+            "/etc/nixos#b"
+        );
+        // Nothing to go by: nixos-rebuild decides (and names the attribute it misses).
+        assert_eq!(
+            rebuild_flake_ref("/etc/nixos", Some(two), "c"),
+            "/etc/nixos"
+        );
+        assert_eq!(rebuild_flake_ref("/etc/nixos", None, "c"), "/etc/nixos");
+        // A name that would not survive as `dir#name` is left to nixos-rebuild as well.
+        let odd = r#"{ nixosConfigurations."my host" = 1; }"#;
+        assert_eq!(
+            rebuild_flake_ref("/etc/nixos", Some(odd), "x"),
+            "/etc/nixos"
+        );
+    }
+
+    #[test]
+    fn apply_script_builds_the_flake_it_is_given() {
+        assert!(MANAGED_APPLY_SCRIPT.contains(r#"flake="${4:-/etc/nixos}""#));
+        assert!(MANAGED_APPLY_SCRIPT.contains(r#"nixos-rebuild switch --flake "$flake""#));
+    }
 
     #[test]
     fn kernel_and_services_only_from_allowlists() {

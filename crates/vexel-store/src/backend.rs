@@ -1014,11 +1014,11 @@ fn run_nixos_system_update(
             let script = if user_writable {
                 r#"set -eu
 export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
-FLAKE_DIR="$1"
+FLAKE_REF="$1"
 MODE="$2"
 OLD_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
-echo "==> nixos-rebuild $MODE --flake $FLAKE_DIR"
-nixos-rebuild "$MODE" --flake "$FLAKE_DIR"
+echo "==> nixos-rebuild $MODE --flake $FLAKE_REF"
+nixos-rebuild "$MODE" --flake "$FLAKE_REF"
 NEW_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
 if [ -n "$OLD_SYS" ] && [ -n "$NEW_SYS" ] && [ "$OLD_SYS" != "$NEW_SYS" ]; then
   echo "==> Package diff (nix store diff-closures):"
@@ -1029,13 +1029,14 @@ fi"#
             } else {
                 r#"set -eu
 export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
-FLAKE_DIR="$1"
+FLAKE_REF="$1"
 MODE="$2"
+FLAKE_DIR="$3"
 OLD_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
 echo "==> nix flake update ($FLAKE_DIR)"
 (cd "$FLAKE_DIR" && nix --extra-experimental-features 'nix-command flakes' flake update)
-echo "==> nixos-rebuild $MODE --flake $FLAKE_DIR"
-nixos-rebuild "$MODE" --flake "$FLAKE_DIR"
+echo "==> nixos-rebuild $MODE --flake $FLAKE_REF"
+nixos-rebuild "$MODE" --flake "$FLAKE_REF"
 NEW_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
 if [ -n "$OLD_SYS" ] && [ -n "$NEW_SYS" ] && [ "$OLD_SYS" != "$NEW_SYS" ]; then
   echo "==> Package diff (nix store diff-closures):"
@@ -1045,7 +1046,10 @@ elif [ -n "$OLD_SYS" ] && [ "$OLD_SYS" = "$NEW_SYS" ]; then
 fi"#
             };
 
-            let cmd = privileged_sh_cmd(script, &[flake_dir, mode])?;
+            // The configuration is named after the hostname of the installation, which
+            // nixos-rebuild would look up under the current one.
+            let flake_ref = vexel_protocol::system_flake_ref(flake_dir);
+            let cmd = privileged_sh_cmd(script, &[&flake_ref, mode, flake_dir])?;
             run_cmd_streaming_both(cmd, evt_tx)
         }
         NixOsConfigMode::Channels => {
