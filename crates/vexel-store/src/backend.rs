@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -747,24 +747,44 @@ impl StoreWorker {
     }
 }
 
+/// Directories that hold the system's and the user's programs on NixOS, searched after
+/// `PATH`. systemd units (the update-check timer) run with a `PATH` of coreutils and little
+/// else, so `nix`, `git` and `curl` are only found through these.
+fn fallback_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from("/run/current-system/sw/bin")];
+    if let Some(user) = std::env::var_os("USER").filter(|u| !u.is_empty()) {
+        dirs.push(Path::new("/etc/profiles/per-user").join(user).join("bin"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        dirs.push(Path::new(&home).join(".nix-profile/bin"));
+    }
+    dirs.push(PathBuf::from("/nix/var/nix/profiles/default/bin"));
+    dirs
+}
+
+fn find_in_dirs(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    dirs.into_iter()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Absolute path of a program: from `PATH`, else from the NixOS system and user profiles.
+pub(crate) fn find_tool(name: &str) -> Option<PathBuf> {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    find_in_dirs(name, path_dirs.into_iter().chain(fallback_bin_dirs()))
+}
+
+/// A command for `name`, resolved with [`find_tool`]; falls back to the bare name so the
+/// spawn error names the missing program.
+pub(crate) fn tool_command(name: &str) -> Command {
+    Command::new(find_tool(name).unwrap_or_else(|| PathBuf::from(name)))
+}
+
 pub fn find_nix_binary() -> Option<String> {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in path_var.split(':') {
-            let cand = Path::new(dir).join("nix");
-            if cand.is_file() {
-                return Some(cand.to_string_lossy().into_owned());
-            }
-        }
-    }
-    for fallback in [
-        "/run/current-system/sw/bin/nix",
-        "/nix/var/nix/profiles/default/bin/nix",
-    ] {
-        if Path::new(fallback).is_file() {
-            return Some(fallback.to_string());
-        }
-    }
-    None
+    find_tool("nix").map(|p| p.to_string_lossy().into_owned())
 }
 
 fn registry_json_defines_nixpkgs(raw: &str) -> bool {
@@ -2359,6 +2379,22 @@ mod tests {
         apply_install_state(&mut list, &[], &HashSet::new());
         assert!(!list[0].is_installed());
         assert!(list[0].profile_element.is_none());
+    }
+
+    #[test]
+    fn finds_tools_in_later_dirs_and_skips_directories() {
+        let base = std::env::temp_dir().join(format!("vexel-store-tools-{}", std::process::id()));
+        let (empty, sys) = (base.join("empty"), base.join("sys"));
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(sys.join("nix")).unwrap();
+        fs::write(sys.join("git"), "#!/bin/sh\n").unwrap();
+        let dirs = || vec![PathBuf::new(), empty.clone(), sys.clone()];
+        // A unit's PATH lacks git: the system profile further down the list still has it.
+        assert_eq!(find_in_dirs("git", dirs()), Some(sys.join("git")));
+        // A directory named like the tool is not the tool.
+        assert_eq!(find_in_dirs("nix", dirs()), None);
+        assert_eq!(find_in_dirs("curl", dirs()), None);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

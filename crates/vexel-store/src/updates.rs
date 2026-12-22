@@ -11,7 +11,10 @@ use serde_json::Value;
 use vexel_protocol::ipc::default_shell_socket_path;
 use vexel_protocol::{UpdatesConfig, VexelConfig};
 
-use crate::backend::{format_unix_date_ymd, is_running_on_live_iso, normalize_nixpkgs_attr};
+use crate::backend::{
+    find_nix_binary, format_unix_date_ymd, is_running_on_live_iso, normalize_nixpkgs_attr,
+    tool_command,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputUpdateInfo {
@@ -486,7 +489,7 @@ fn resolve_remote_head(
     };
 
     // Fast, zero-rate-limit upstream check via `git ls-remote` with low-speed timeout
-    let mut git_cmd = Command::new("git");
+    let mut git_cmd = tool_command("git");
     git_cmd.env("GIT_TERMINAL_PROMPT", "0").args([
         "-c",
         "http.lowSpeedLimit=1000",
@@ -519,7 +522,7 @@ fn resolve_remote_head(
                 ref_name
             };
             let api_url = format!("https://api.github.com/repos/{slug}/commits/{target_ref}");
-            resolved = Command::new("curl")
+            resolved = tool_command("curl")
                 .args([
                     "-fsSL",
                     "--max-time",
@@ -545,7 +548,7 @@ fn resolve_remote_head(
 }
 
 fn query_nix_profile_json() -> Option<String> {
-    let out = Command::new("nix")
+    let out = Command::new(find_nix_binary()?)
         .args([
             "--extra-experimental-features",
             "nix-command flakes",
@@ -766,7 +769,7 @@ fn send_shell_action_notification(
 }
 
 fn send_notify_send_fallback(app_name: &str, title: &str, body: &str) -> bool {
-    Command::new("notify-send")
+    tool_command("notify-send")
         .args(["-a", app_name, title, body])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
