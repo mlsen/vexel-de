@@ -441,7 +441,7 @@ pub fn restore_to(item: &Path, orig: &Path) -> Result<PathBuf, String> {
 
 fn remove_any(p: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => fs::remove_dir_all(p),
+        Ok(m) if m.is_dir() => crate::fs_ops::remove_dir_all_force(p),
         Ok(_) => fs::remove_file(p),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -535,6 +535,16 @@ mod tests {
 
         trash(&f).unwrap();
         trash(&r2).unwrap();
+        // A read-only folder (a copy from /nix/store) must not stay in the trash forever.
+        let ro = base.join("data/ro");
+        fs::create_dir_all(ro.join("inner")).unwrap();
+        fs::write(ro.join("inner/x"), "x").unwrap();
+        let t3 = trash(&ro).unwrap();
+        for d in [t3.join("inner"), t3.clone()] {
+            fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+        }
+        delete_item(&t3).expect("read-only folder deleted from the trash");
+        assert!(!t3.exists());
         assert_eq!(empty_all(), (2, None));
         assert_eq!(count(), 0);
         assert_eq!(fs::read_dir(home_trash().info).unwrap().count(), 0);

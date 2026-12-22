@@ -738,7 +738,7 @@ impl Worker {
                         .map(|m| m.is_dir())
                         .unwrap_or(false)
                 {
-                    if let Err(e) = fs::remove_dir_all(dst) {
+                    if let Err(e) = crate::fs_ops::remove_dir_all_force(dst) {
                         let _ = fs::remove_file(&tmp);
                         return Ok(Err(e));
                     }
@@ -792,7 +792,7 @@ fn inside(dir: &Path, src: &Path) -> bool {
 fn remove_any(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
-        fs::remove_dir_all(path)
+        crate::fs_ops::remove_dir_all_force(path)
     } else {
         fs::remove_file(path)
     }

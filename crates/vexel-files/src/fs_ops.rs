@@ -721,14 +721,14 @@ pub fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
     if let Err(e) = copy_recursive(src, dst) {
         // dst did not exist before: drop the partial copy, keep the source.
         let _ = if fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir()) {
-            fs::remove_dir_all(dst)
+            remove_dir_all_force(dst)
         } else {
             fs::remove_file(dst)
         };
         return Err(e);
     }
     if meta.is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir_all(src)?;
+        remove_dir_all_force(src)?;
     } else {
         fs::remove_file(src)?;
     }
@@ -746,12 +746,52 @@ pub fn restore_from_trash(trash_path: &Path, orig_path: &Path) -> Result<PathBuf
     crate::trash::restore_to(trash_path, orig_path)
 }
 
+/// `fs::remove_dir_all` that also gets rid of trees with read-only folders (copies
+/// from /nix/store, Go's module cache, some extracted archives). Nothing can be
+/// unlinked from a folder without write permission, so on a permission error the
+/// folders of the tree are made writable for the owner and the removal is tried
+/// once more. Symlinks are never followed.
+pub fn remove_dir_all_force(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            make_dirs_writable(path, 0);
+            fs::remove_dir_all(path)
+        }
+        other => other,
+    }
+}
+
+fn make_dirs_writable(dir: &Path, depth: usize) {
+    if depth >= MAX_COPY_DEPTH {
+        return;
+    }
+    // symlink_metadata: a link to a folder is no folder here.
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            make_dirs_writable(&e.path(), depth + 1);
+        }
+    }
+}
+
 /// Permanently deletes a file or directory (useful on SMB/NFS shares to avoid copying to local Trash).
 pub fn permanent_delete(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| vexel_i18n::tf("files.err.delete_failed", &[("error", &e.to_string())]))?;
     if meta.is_dir() {
-        fs::remove_dir_all(path).map_err(|e| {
+        remove_dir_all_force(path).map_err(|e| {
             vexel_i18n::tf("files.err.delete_dir_failed", &[("error", &e.to_string())])
         })
     } else {
@@ -913,7 +953,7 @@ fn clear_dir_contents(dir: &Path) {
         for entry in rd.flatten() {
             let p = entry.path();
             if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                let _ = fs::remove_dir_all(&p);
+                let _ = remove_dir_all_force(&p);
             } else {
                 let _ = fs::remove_file(&p);
             }
@@ -1103,7 +1143,7 @@ pub fn extract_archive_with(
                 break;
             }
             ToolAttempt::Cancelled => {
-                let _ = fs::remove_dir_all(&staging_dir);
+                let _ = remove_dir_all_force(&staging_dir);
                 return Err(vexel_i18n::t("files.compress.cancelled"));
             }
             ToolAttempt::NotFound => {}
@@ -1131,21 +1171,21 @@ pub fn extract_archive_with(
     }
 
     if !succeeded {
-        let _ = fs::remove_dir_all(&staging_dir);
+        let _ = remove_dir_all_force(&staging_dir);
         return Err(first_failure
             .unwrap_or_else(|| "Kein passendes Archiv-Tool gefunden (bsdtar / 7zz / tar)".into()));
     }
 
     let entries: Vec<fs::DirEntry> = fs::read_dir(&staging_dir)
         .map_err(|e| {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = remove_dir_all_force(&staging_dir);
             format!("Entpack-Ordner konnte nicht gelesen werden: {e}")
         })?
         .flatten()
         .collect();
 
     if entries.is_empty() {
-        let _ = fs::remove_dir_all(&staging_dir);
+        let _ = remove_dir_all_force(&staging_dir);
         return Err("Archiv ist leer".into());
     }
 
@@ -1166,11 +1206,11 @@ pub fn extract_archive_with(
             let final_dest = unique_dir_path(dest_dir, &folder_name);
             return match rename_noreplace(&only_path, &final_dest) {
                 Ok(()) => {
-                    let _ = fs::remove_dir_all(&staging_dir);
+                    let _ = remove_dir_all_force(&staging_dir);
                     Ok(final_dest)
                 }
                 Err(e) => {
-                    let _ = fs::remove_dir_all(&staging_dir);
+                    let _ = remove_dir_all_force(&staging_dir);
                     Err(format!("Verschieben fehlgeschlagen: {e}"))
                 }
             };
@@ -1182,7 +1222,7 @@ pub fn extract_archive_with(
     match rename_noreplace(&staging_dir, &final_dest) {
         Ok(()) => Ok(final_dest),
         Err(e) => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = remove_dir_all_force(&staging_dir);
             Err(format!("Umbenennen fehlgeschlagen: {e}"))
         }
     }
@@ -1364,6 +1404,32 @@ mod tests {
             classify_entry("src", true, false),
             (EntryKind::Dir, "DIR".into())
         );
+    }
+
+    #[test]
+    fn deletes_trees_with_read_only_folders() {
+        let tmp = env::temp_dir().join(format!("vexel-files-rodel-{}", std::process::id()));
+        let _ = remove_dir_all_force(&tmp);
+        let outside = tmp.join("outside");
+        let tree = tmp.join("tree");
+        fs::create_dir_all(tree.join("a/b")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(tree.join("a/b/f"), "x").unwrap();
+        fs::write(outside.join("keep"), "x").unwrap();
+        // A link out of the tree: its target must stay as it is.
+        std::os::unix::fs::symlink(&outside, tree.join("a/link")).unwrap();
+        let ro = fs::Permissions::from_mode(0o555);
+        fs::set_permissions(&outside, ro.clone()).unwrap();
+        fs::set_permissions(tree.join("a/b"), ro.clone()).unwrap();
+        fs::set_permissions(tree.join("a"), ro).unwrap();
+
+        permanent_delete(&tree).expect("read-only folders are deleted too");
+        assert!(!tree.exists());
+        assert!(outside.join("keep").is_file());
+        let mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555, "the link target was not touched");
+        let _ = fs::set_permissions(&outside, fs::Permissions::from_mode(0o755));
+        let _ = remove_dir_all_force(&tmp);
     }
 
     #[test]
