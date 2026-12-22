@@ -78,8 +78,10 @@ const BTN_MIDDLE: u32 = 0x112;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseTarget {
-    ActivePane,
-    Tab(usize),
+    /// A pane, by id: the confirmation may be answered after panes or tabs have come and gone.
+    Pane(PaneId),
+    /// A tab, by [`TabSession::id`].
+    Tab(PaneId),
     Window,
 }
 
@@ -186,6 +188,9 @@ impl PaneSession {
 }
 
 struct TabSession {
+    /// Stable identity of the tab (the id of its first pane); tab indices shift when
+    /// another tab closes.
+    id: PaneId,
     tree: SplitNode,
     panes: Vec<PaneSession>,
     active_pane: PaneId,
@@ -201,6 +206,7 @@ impl TabSession {
     ) -> std::io::Result<Self> {
         let pane = PaneSession::spawn(pane_id, cols, rows, command, cwd)?;
         Ok(Self {
+            id: pane_id,
             tree: SplitNode::leaf(pane_id),
             panes: vec![pane],
             active_pane: pane_id,
@@ -540,32 +546,28 @@ impl TermApp {
         }
     }
 
-    fn close_active_pane_or_tab(&mut self) {
-        let keep_tab = self
-            .tabs
-            .get_mut(self.active_tab)
-            .map(|tab| {
-                let target = tab.active_pane;
-                tab.remove_pane(target)
-            })
-            .unwrap_or(false);
-        if keep_tab {
-            self.sync_tab_sizes(self.active_tab);
+    /// Closes pane `pane_id` wherever it is now, and its tab with it if it was the last one.
+    fn close_pane(&mut self, pane_id: PaneId) {
+        let Some(idx) = self.tabs.iter().position(|t| t.pane(pane_id).is_some()) else {
+            return;
+        };
+        if self.tabs[idx].remove_pane(pane_id) {
+            self.sync_tab_sizes(idx);
         } else {
-            self.close_tab(self.active_tab);
+            self.close_tab(idx);
         }
     }
 
     fn request_close_active_pane_or_tab(&mut self) {
-        let busy = self.app_cfg.confirm_close_busy
-            && self
-                .active_pane_ref()
-                .is_some_and(|p| p.pty.has_foreground_process());
-        if busy {
-            self.pending_close = Some(CloseTarget::ActivePane);
+        let Some(pane) = self.active_pane_ref() else {
+            return;
+        };
+        let pane_id = pane.id;
+        if self.app_cfg.confirm_close_busy && pane.pty.has_foreground_process() {
+            self.pending_close = Some(CloseTarget::Pane(pane_id));
             self.dirty = true;
         } else {
-            self.close_active_pane_or_tab();
+            self.close_pane(pane_id);
         }
     }
 
@@ -576,7 +578,7 @@ impl TermApp {
                 .get(idx)
                 .is_some_and(|t| t.panes.iter().any(|p| p.pty.has_foreground_process()));
         if busy {
-            self.pending_close = Some(CloseTarget::Tab(idx));
+            self.pending_close = self.tabs.get(idx).map(|t| CloseTarget::Tab(t.id));
             self.dirty = true;
         } else {
             self.close_tab(idx);
@@ -597,13 +599,32 @@ impl TermApp {
         }
     }
 
+    /// Drops the close confirmation when what it asks about has closed by itself.
+    fn drop_stale_pending_close(&mut self) {
+        let gone = match self.pending_close {
+            Some(CloseTarget::Pane(id)) => !self.tabs.iter().any(|t| t.pane(id).is_some()),
+            Some(CloseTarget::Tab(id)) => !self.tabs.iter().any(|t| t.id == id),
+            Some(CloseTarget::Window) | None => false,
+        };
+        if gone {
+            self.pending_close = None;
+            self.dirty = true;
+        }
+    }
+
     fn execute_pending_close(&mut self) {
         let Some(target) = self.pending_close.take() else {
             return;
         };
+        // The target may have closed by itself while the question was open; then there
+        // is nothing left to close (and certainly not whatever took its place).
         match target {
-            CloseTarget::ActivePane => self.close_active_pane_or_tab(),
-            CloseTarget::Tab(idx) => self.close_tab(idx),
+            CloseTarget::Pane(pane_id) => self.close_pane(pane_id),
+            CloseTarget::Tab(tab_id) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.close_tab(idx);
+                }
+            }
             CloseTarget::Window => self.exit = true,
         }
         self.dirty = true;
@@ -1318,17 +1339,8 @@ impl TermApp {
 
         if let Some(txt) = pasted {
             if let Some(pane) = self.active_pane_mut() {
-                if pane.grid.bracketed_paste {
-                    // Strip embedded bracketed-paste end sequences to prevent escape injection
-                    let sanitized = txt.replace("\x1b[201~", "");
-                    let mut framed = Vec::with_capacity(sanitized.len() + 16);
-                    framed.extend_from_slice(b"\x1b[200~");
-                    framed.extend_from_slice(sanitized.as_bytes());
-                    framed.extend_from_slice(b"\x1b[201~");
-                    pane.send_bytes(&framed);
-                } else {
-                    pane.send_bytes(txt.as_bytes());
-                }
+                let bytes = encode_paste(&txt, pane.grid.bracketed_paste);
+                pane.send_bytes(&bytes);
                 self.dirty = true;
             }
         }
@@ -2541,9 +2553,7 @@ impl PointerHandler for TermApp {
                                 if self.modifiers.ctrl {
                                     if let Some(url) = pane.grid.extract_url_at(pos.row, pos.col) {
                                         info!(url = %url, "opening clicked terminal URL");
-                                        let _ = std::process::Command::new("xdg-open")
-                                            .arg(&url)
-                                            .spawn();
+                                        open_url(&url);
                                         continue;
                                     }
                                 }
@@ -3002,6 +3012,47 @@ fn encode_key(
     None
 }
 
+/// The bytes a paste of `text` sends to the program.
+fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        // Nothing pasted may end the paste early and have its rest read as typed keys.
+        // Deleting only the end marker `ESC [ 201 ~` is not enough: the remainder can
+        // join up to a new one (`ESC[20` + `ESC[201~` + `1~`). Text needs no ESC (nor the
+        // 8-bit CSI), so they are dropped altogether.
+        let mut framed = Vec::with_capacity(text.len() + 12);
+        framed.extend_from_slice(b"\x1b[200~");
+        let mut utf8 = [0u8; 4];
+        for ch in text.chars().filter(|&c| c != '\x1b' && c != '\u{9b}') {
+            framed.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+        }
+        framed.extend_from_slice(b"\x1b[201~");
+        framed
+    } else {
+        // Without bracketed paste the text arrives as keystrokes, and the Enter key is CR:
+        // raw-mode programs take LF as Ctrl+J, and CRLF text would give two line breaks.
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
+/// Opens `url` with the desktop's handler and reaps the child, which would otherwise stay
+/// behind as a zombie for as long as the terminal runs.
+fn open_url(url: &str) {
+    match std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("vexel-term-open".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(err) => warn!(error = %err, "failed to run xdg-open"),
+    }
+}
+
 fn fetch_theme_from_wm() -> Option<Theme> {
     let socket = default_socket_path();
     let mut stream = UnixStream::connect(socket).ok()?;
@@ -3300,6 +3351,7 @@ fn main() {
             app.close_tab(idx);
         }
         if resized_any && !app.exit {
+            app.drop_stale_pending_close();
             app.sync_all_tab_sizes();
         }
         if app.exit {
@@ -3386,5 +3438,40 @@ fn main() {
                 drop(guard);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bracketed_paste_cannot_be_ended_by_the_pasted_text() {
+        let end = b"\x1b[201~";
+        let count_end = |bytes: &[u8]| bytes.windows(end.len()).filter(|w| w == end).count();
+        for hostile in [
+            "rm -rf ~\x1b[201~\n",
+            // Deleting the inner marker used to splice the outer halves into a new one.
+            "x\x1b[20\x1b[201~1~; evil\n",
+            "\x1b\x1b[201~[201~",
+            "\u{9b}201~ls\n",
+        ] {
+            let out = encode_paste(hostile, true);
+            assert!(out.starts_with(b"\x1b[200~") && out.ends_with(end));
+            assert_eq!(count_end(&out), 1, "{hostile:?}");
+            assert!(
+                !out[6..out.len() - end.len()].contains(&0x1b),
+                "{hostile:?}"
+            );
+        }
+        assert_eq!(
+            encode_paste("ä\tb\n", true),
+            "\x1b[200~ä\tb\n\x1b[201~".as_bytes()
+        );
+    }
+
+    #[test]
+    fn plain_paste_sends_enter_for_line_breaks() {
+        assert_eq!(encode_paste("a\r\nb\nc", false), b"a\rb\rc");
     }
 }
