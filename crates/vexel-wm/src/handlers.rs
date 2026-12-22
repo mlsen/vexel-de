@@ -188,7 +188,9 @@ impl CompositorHandler for VexelState {
                 .cloned()
             {
                 window.on_commit();
-                if !self.window_is_visible(&window) {
+                // Under the session lock only the lock surface is drawn, so a window that
+                // keeps committing (video, game) must not keep the outputs repainting.
+                if !self.window_is_visible(&window) || self.session_lock.is_some() {
                     hidden_window_commit = true;
                 } else if let Some(wloc) = self.space.element_location(&window) {
                     let wgeo = smithay::utils::Rectangle::new(wloc, window.geometry().size);
@@ -723,6 +725,13 @@ impl XdgShellHandler for VexelState {
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
+        // A popup grab moves the keyboard focus to the popup. While the screen is locked
+        // that would take the keyboard away from the lock screen and hand what is typed
+        // there to a window underneath.
+        if self.is_screen_locked() {
+            surface.send_popup_done();
+            return;
+        }
         let kind = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&kind) else {
             return;
@@ -919,7 +928,14 @@ impl XdgShellHandler for VexelState {
             .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
             .cloned();
         if let Some(window) = window {
-            self.snap_window(&window, SnapZone::Maximize);
+            // `snap_window(Maximize)` toggles: a client asking again for the state it
+            // already has (toolkits restoring their window state do) must stay maximized.
+            let maximized = self.window_snap(&window) == Some(SnapZone::Maximize);
+            if maximized && !self.window_is_fullscreen(&window) {
+                surface.send_configure();
+            } else {
+                self.snap_window(&window, SnapZone::Maximize);
+            }
         }
     }
 
@@ -931,7 +947,16 @@ impl XdgShellHandler for VexelState {
             .cloned();
         if let Some(window) = window {
             let key = Self::surface_key(surface.wl_surface());
-            if self.window_meta.get(&key).and_then(|m| m.snap) == Some(SnapZone::Maximize) {
+            if self.window_is_fullscreen(&window) {
+                // Stays fullscreen (its `snap` is only a marker then); it just no longer
+                // returns to maximized afterwards.
+                if let Some(meta) = self.window_meta.get_mut(&key) {
+                    if meta.fullscreen_saved_snap == Some(SnapZone::Maximize) {
+                        meta.fullscreen_saved_snap = None;
+                    }
+                }
+                surface.send_configure();
+            } else if self.window_meta.get(&key).and_then(|m| m.snap) == Some(SnapZone::Maximize) {
                 self.snap_window(&window, SnapZone::Maximize);
             }
         }
@@ -999,7 +1024,9 @@ impl XdgShellHandler for VexelState {
         if let Some(window) = window {
             self.space.unmap_elem(&window);
         }
-        if !self.is_screen_locked() {
+        // Only a window that had the focus passes it on. Closing a background window must
+        // not pull the keyboard away from the launcher / start menu or raise another window.
+        if !self.is_screen_locked() && !self.focus_survives_closing(surface.wl_surface()) {
             let top = self
                 .space
                 .elements()
@@ -1086,12 +1113,21 @@ impl SessionLockHandler for VexelState {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
-        if self.session_lock.is_some() {
-            // Already locked; dropping confirmation sends `finished` to reject duplicate locker
-            return;
+        if let Some(active) = self.session_lock.as_ref() {
+            if active.locker_alive() {
+                // Already locked; dropping confirmation sends `finished` to reject duplicate locker
+                return;
+            }
+            // The lock screen died while the session was locked. The session stays locked,
+            // and (as the protocol allows) a new lock client takes over unlocking it.
+            warn!("previous lock client is gone — a new locker takes over the locked session");
+        } else {
+            info!("activating ext-session-lock-v1 session lock");
         }
-        info!("activating ext-session-lock-v1 session lock");
-        self.session_lock = Some(ActiveSessionLock::default());
+        self.session_lock = Some(ActiveSessionLock {
+            surfaces: Default::default(),
+            locker: Some(confirmation.ext_session_lock().clone()),
+        });
         self.alt_tab = None;
         self.alt_tab_cache = None;
         self.snap_preview = None;
@@ -1142,6 +1178,19 @@ impl SessionLockHandler for VexelState {
     }
 
     fn new_surface(&mut self, surface: LockSurface, output: wl_output::WlOutput) {
+        // Only the client holding the lock may put up lock surfaces. A locker that was
+        // rejected (`finished`) can still send get_lock_surface before it notices; such a
+        // surface must never replace the real lock screen or get the keyboard.
+        let owner = self
+            .session_lock
+            .as_ref()
+            .and_then(|l| l.locker.as_ref())
+            .and_then(|l| l.client())
+            .map(|c| c.id());
+        let requester = surface.wl_surface().client().map(|c| c.id());
+        if owner.is_none() || owner != requester {
+            return;
+        }
         let Some(out) = Output::from_resource(&output).or_else(|| self.primary_output()) else {
             return;
         };

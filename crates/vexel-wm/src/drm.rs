@@ -184,11 +184,31 @@ fn apply_crtc_vrr(drm: &DrmDevice, crtc: crtc::Handle, enable: bool) {
 /// Frame-callback throttle for windows that are minimized or on another virtual desktop.
 pub(crate) const HIDDEN_FRAME_THROTTLE: Duration = Duration::from_secs(1);
 
+/// Frame callbacks for the session-lock surface on `output`. Lock clients that pace their
+/// redraws with `wl_surface.frame` (swaylock does) would otherwise freeze after one frame.
+pub(crate) fn send_lock_surface_frames(state: &VexelState, output: &Output, elapsed: Duration) {
+    let Some(lock) = state.session_lock.as_ref() else {
+        return;
+    };
+    if let Some(lock_surface) = lock.surfaces.get(&output.name()) {
+        smithay::desktop::utils::send_frames_surface_tree(
+            lock_surface.wl_surface(),
+            output,
+            elapsed,
+            Some(Duration::ZERO),
+            |_, _| Some(output.clone()),
+        );
+    }
+}
+
 fn send_output_frames(state: &VexelState, output: &Output, elapsed: Duration) {
+    send_lock_surface_frames(state, output, elapsed);
     let out_geo = state.space.output_geometry(output);
     let multi = state.outputs.len() > 1;
+    // Under the session lock no window is drawn: pace them like hidden ones.
+    let locked = state.session_lock.is_some();
     state.space.elements().for_each(|window| {
-        if !state.window_is_visible(window) {
+        if locked || !state.window_is_visible(window) {
             // Minimized / other-desktop windows: no scan-out output, throttled to ~1 Hz so
             // clients blocking on frame callbacks (games, video players) still make progress.
             window.send_frame(output, elapsed, Some(HIDDEN_FRAME_THROTTLE), |_, _| None);

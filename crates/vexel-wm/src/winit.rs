@@ -644,6 +644,7 @@ pub fn run_winit_backend(
 
             let elapsed = state.start_time.elapsed();
             for output in &state.outputs {
+                crate::drm::send_lock_surface_frames(state, output, elapsed);
                 let out_geo = state.output_geometry_or_default(Some(output));
                 state.space.elements().for_each(|window| {
                     if !state.window_is_visible(window) {
@@ -677,6 +678,7 @@ pub fn run_winit_backend(
         } else if last_frame_sent.elapsed() >= Duration::from_millis(50) {
             let elapsed = state.start_time.elapsed();
             for output in &state.outputs {
+                crate::drm::send_lock_surface_frames(state, output, elapsed);
                 let out_geo = state.output_geometry_or_default(Some(output));
                 state.space.elements().for_each(|window| {
                     if !state.window_is_visible(window) {

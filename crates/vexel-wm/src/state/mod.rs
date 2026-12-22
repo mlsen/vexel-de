@@ -33,7 +33,10 @@ use smithay::{
     reexports::{
         calloop::{channel as calloop_channel, LoopHandle, LoopSignal},
         input::{AccelProfile, ClickMethod, Device as LibinputDevice, ScrollMethod},
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_protocols::{
+            ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1,
+            xdg::shell::server::xdg_toplevel,
+        },
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
             protocol::wl_surface::WlSurface,
@@ -123,6 +126,9 @@ pub struct WindowMeta {
     pub initial_clamped: bool,
     pub pending_center: bool,
     pub fullscreen_saved_ssd: Option<bool>,
+    /// Snap zone the window sat in when it went fullscreen; leaving fullscreen
+    /// puts it back there (a maximized browser stays maximized after F11).
+    pub fullscreen_saved_snap: Option<SnapZone>,
     /// Deferred atomic move applied on the exact wl_surface.commit that acks `serial`!
     pub pending_location: Option<(smithay::utils::Serial, Point<i32, Logical>, Instant)>,
     pub last_acked_serial: Option<smithay::utils::Serial>,
@@ -196,6 +202,16 @@ pub struct TitleBackdrop {
 #[derive(Default)]
 pub struct ActiveSessionLock {
     pub surfaces: HashMap<String, LockSurface>,
+    /// The `ext_session_lock_v1` holding the lock. It is dead once its client is gone
+    /// (lock screen crashed): the session stays locked, but a new locker may take over.
+    pub locker: Option<ExtSessionLockV1>,
+}
+
+impl ActiveSessionLock {
+    /// The client that locked the session is still connected.
+    pub fn locker_alive(&self) -> bool {
+        self.locker.as_ref().is_some_and(|l| l.is_alive())
+    }
 }
 
 /// Globally unique Wayland surface identifier across all clients (`ObjectId` includes client identity).
@@ -359,6 +375,8 @@ pub struct VexelState {
     pub snap_divider_hovered: Option<String>,
     /// Active ext-session-lock-v1 lock (when Some, ONLY lock surfaces are rendered/focused!)
     pub session_lock: Option<ActiveSessionLock>,
+    /// Last time a replacement lock screen was started because the locker died.
+    pub lock_respawned_at: Option<Instant>,
     /// Surfaces holding a zwp-idle-inhibit-manager-v1 inhibitor (prevents idle auto-lock!)
     pub idle_inhibitors: Vec<WlSurface>,
     /// Active cubic ease-out micro-animations per window (respects theme.effects.animation_ms)
@@ -678,6 +696,7 @@ impl VexelState {
             snap_divider_buf: SolidColorBuffer::default(),
             snap_divider_hovered: None,
             session_lock: None,
+            lock_respawned_at: None,
             idle_inhibitors: Vec::new(),
             window_anims: HashMap::new(),
             desktop_slide_anim: None,
@@ -1445,8 +1464,16 @@ impl VexelState {
                 continue;
             }
             let local_pos = pos - out_geo.loc.to_f64();
+            // The Top layer (taskbar) is not drawn on an output that shows a fullscreen
+            // window, so it must not take the pointer there either: the bottom strip of
+            // a fullscreen video or game belongs to that window.
+            let top_hidden =
+                layers.contains(&Layer::Top) && self.output_has_fullscreen_window(out_geo);
             let map = layer_map_for_output(output);
             for &layer_kind in layers {
+                if top_hidden && layer_kind == Layer::Top {
+                    continue;
+                }
                 for layer in map.layers_on(layer_kind).rev() {
                     if let Some(geo) = map.layer_geometry(layer) {
                         if geo.to_f64().contains(local_pos) {
@@ -1461,6 +1488,19 @@ impl VexelState {
             }
         }
         None
+    }
+
+    /// A visible fullscreen window covers (part of) the output at `out_geo`. Rendering hides
+    /// that output's Top layer then (see `collect_output_elements`), and so does hit-testing.
+    pub fn output_has_fullscreen_window(&self, out_geo: Rectangle<i32, Logical>) -> bool {
+        self.space.elements().any(|w| {
+            self.window_is_fullscreen(w)
+                && self.window_is_visible(w)
+                && self
+                    .space
+                    .element_location(w)
+                    .is_some_and(|loc| out_geo.overlaps(Rectangle::new(loc, w.geometry().size)))
+        })
     }
 
     pub fn layer_wants_keyboard(&self, surface: &WlSurface) -> bool {
@@ -1668,7 +1708,7 @@ impl VexelState {
                         let wgeo = win.geometry();
                         let nx = ext_geo.loc.x + ((ext_geo.size.w - wgeo.size.w) / 2).max(0);
                         let ny = ext_geo.loc.y + ((ext_geo.size.h - wgeo.size.h) / 2).max(24);
-                        self.space.map_element(win, (nx, ny), false);
+                        self.relocate_window(&win, (nx, ny).into());
                     }
                 }
             } else {
@@ -1696,8 +1736,17 @@ impl VexelState {
             let target_out = self
                 .output_for_window(&win)
                 .unwrap_or_else(|| primary.clone());
+            // Fullscreen and snapped windows keep their state and follow the new output
+            // geometry. (`snap_window_on_output` would toggle a maximized window back to
+            // floating and throw a fullscreen one out of fullscreen.)
+            if self.window_is_fullscreen(&win) {
+                self.refit_fullscreen_window(&win, &target_out);
+                self.sync_window_preferred_scale(&win, &target_out);
+                continue;
+            }
             if let Some(zone) = self.window_snap(&win) {
-                self.snap_window_on_output(&win, Some(&target_out), zone);
+                self.apply_snap(&win, Some(&target_out), zone, false);
+                self.sync_window_preferred_scale(&win, &target_out);
                 continue;
             }
             let Some(loc) = self.space.element_location(&win) else {
@@ -1716,7 +1765,7 @@ impl VexelState {
             let max_y = (area.loc.y + area.size.h - 48).max(min_y);
             let new_loc = Point::from((loc.x.clamp(area.loc.x, max_x), loc.y.clamp(min_y, max_y)));
             if new_loc != loc {
-                self.space.map_element(win.clone(), new_loc, true);
+                self.relocate_window(&win, new_loc);
             }
             self.sync_window_preferred_scale(&win, &target_out);
         }
@@ -1871,9 +1920,7 @@ impl VexelState {
         if let Some(win) = next_win {
             self.focus_window(&win, serial);
         } else {
-            if let Some(kb) = self.seat.get_keyboard() {
-                kb.set_focus(self, None, serial);
-            }
+            self.clear_keyboard_focus(serial);
             self.refresh_toplevel_activation();
             self.notify_shell("windows_changed");
         }
@@ -1913,8 +1960,8 @@ impl VexelState {
                 .cloned();
             if let Some(win) = next {
                 self.focus_window(&win, serial);
-            } else if let Some(kb) = self.seat.get_keyboard() {
-                kb.set_focus(self, None, serial);
+            } else {
+                self.clear_keyboard_focus(serial);
                 self.refresh_toplevel_activation();
             }
         }
@@ -2011,6 +2058,7 @@ impl VexelState {
                                 ((area.size.w * 2) / 3, (area.size.h * 2) / 3).into(),
                             )
                         });
+                    self.raise_window(window);
                     if let Some(toplevel) = window.toplevel() {
                         toplevel.with_pending_state(|s| {
                             s.states.unset(xdg_toplevel::State::Maximized);
@@ -2089,9 +2137,11 @@ impl VexelState {
                     }
                 }
                 meta.fullscreen_saved_ssd = Some(meta.ssd);
+                meta.fullscreen_saved_snap = meta.snap;
                 meta.ssd = false;
                 meta.snap = Some(SnapZone::Maximize);
             }
+            self.raise_window(window);
             toplevel.with_pending_state(|state| {
                 state.states.set(xdg_toplevel::State::Fullscreen);
                 state.size = Some(out_geo.size);
@@ -2101,13 +2151,39 @@ impl VexelState {
                 meta.pending_location = Some((serial, out_geo.loc, Instant::now()));
             }
         } else {
-            let restore = self.window_meta.get_mut(&key).and_then(|meta| {
-                if let Some(prev_ssd) = meta.fullscreen_saved_ssd.take() {
-                    meta.ssd = prev_ssd;
+            // Clients send `unset_fullscreen` for windows that are not fullscreen as well
+            // (toolkits do it when they apply their initial window state): that must not
+            // unsnap the window or resize it to the fallback geometry.
+            if !self.window_is_fullscreen(window) {
+                toplevel.send_pending_configure();
+                return;
+            }
+            let (restore, prev_snap) = match self.window_meta.get_mut(&key) {
+                Some(meta) => {
+                    if let Some(prev_ssd) = meta.fullscreen_saved_ssd.take() {
+                        meta.ssd = prev_ssd;
+                    }
+                    meta.snap = None;
+                    let prev_snap = meta.fullscreen_saved_snap.take();
+                    let restore = if prev_snap.is_some() {
+                        // Still needed: the floating geometry behind the snap zone.
+                        None
+                    } else {
+                        meta.saved_geometry.take()
+                    };
+                    (restore, prev_snap)
                 }
-                meta.snap = None;
-                meta.saved_geometry.take()
+                None => (None, None),
+            };
+            self.raise_window(window);
+            toplevel.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Fullscreen);
             });
+            if let Some(zone) = prev_snap {
+                // Back into the zone it left for fullscreen (maximized stays maximized).
+                self.apply_snap_keep_saved(window, out.as_ref(), zone);
+                return;
+            }
             let area = self.usable_work_area_for(out.as_ref());
             let tb_h = if self.window_has_ssd(window) {
                 self.theme.geometry.titlebar_height.max(26) as i32
@@ -2121,7 +2197,6 @@ impl VexelState {
                 )
             });
             toplevel.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Fullscreen);
                 state.states.unset(xdg_toplevel::State::Maximized);
                 state.size = Some(restore.size);
             });
@@ -2132,6 +2207,33 @@ impl VexelState {
         }
         self.notify_shell("windows_changed");
         self.mark_dirty();
+    }
+
+    /// A fullscreen window's output changed size or went away: keep it fullscreen and make
+    /// it cover `output`.
+    fn refit_fullscreen_window(&mut self, window: &Window, output: &Output) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        let key = Self::surface_key(toplevel.wl_surface());
+        let out_geo = self.output_geometry_or_default(Some(output));
+        toplevel.with_pending_state(|state| {
+            state.size = Some(out_geo.size);
+        });
+        if window.geometry().size != out_geo.size {
+            let serial = toplevel.send_configure();
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                meta.pending_location = Some((serial, out_geo.loc, Instant::now()));
+            }
+        } else {
+            toplevel.send_pending_configure();
+            if let Some(meta) = self.window_meta.get_mut(&key) {
+                meta.pending_location = None;
+            }
+            if self.space.element_location(window) != Some(out_geo.loc) {
+                self.relocate_window(window, out_geo.loc);
+            }
+        }
     }
 
     pub fn lower_window(&mut self, window: &Window) {
@@ -2344,6 +2446,69 @@ impl VexelState {
         self.notify_shell("windows_changed");
     }
 
+    /// Drops the keyboard focus because no window is left to take it. While the screen is
+    /// locked the lock surface keeps the keyboard: window management that still runs
+    /// underneath (a client minimizing itself, IPC) must never take it away.
+    pub fn clear_keyboard_focus(&mut self, serial: Serial) {
+        if self.is_screen_locked() {
+            return;
+        }
+        if let Some(kb) = self.seat.get_keyboard() {
+            kb.set_focus(self, None, serial);
+        }
+    }
+
+    /// Whether the keyboard focus is unaffected by `closed` going away: it sits on a layer
+    /// surface (launcher, start menu) or on another visible window (or one of its popups).
+    pub fn focus_survives_closing(&self, closed: &WlSurface) -> bool {
+        let Some(focus) = self.seat.get_keyboard().and_then(|kb| kb.current_focus()) else {
+            return false;
+        };
+        if !focus.alive() || &focus == closed {
+            return false;
+        }
+        let root = match self.popups.find_popup(&focus) {
+            Some(popup) => match smithay::desktop::find_popup_root_surface(&popup) {
+                Ok(root) => root,
+                Err(_) => return false,
+            },
+            None => focus,
+        };
+        if &root == closed {
+            return false;
+        }
+        self.space.elements().any(|w| {
+            self.window_is_visible(w) && w.toplevel().is_some_and(|t| t.wl_surface() == &root)
+        }) || self.outputs.iter().any(|o| {
+            layer_map_for_output(o)
+                .layers()
+                .any(|l| l.wl_surface() == &root)
+        })
+    }
+
+    /// Moves a window without touching the stacking order or the activation state.
+    /// (`Space::map_element` always re-inserts the element on top of the stack, so a
+    /// background window that is merely re-laid out would jump above the focused one.)
+    pub fn relocate_window(&mut self, window: &Window, loc: Point<i32, Logical>) {
+        let above: Vec<Window> = self
+            .space
+            .elements()
+            .skip_while(|w| *w != window)
+            .skip(1)
+            .cloned()
+            .collect();
+        self.space.map_element(window.clone(), loc, false);
+        for w in &above {
+            self.space.raise_element(w, false);
+        }
+    }
+
+    /// Brings a window to the front (with its dialogs) without changing the focus.
+    pub fn raise_window(&mut self, window: &Window) {
+        self.space.raise_element(window, false);
+        self.raise_transient_children(window, 0);
+    }
+
     /// Keeps dialogs (`xdg_toplevel.set_parent`, also via xdg-foreign) above
     /// the window they belong to when that window is raised.
     pub fn raise_transient_children(&mut self, parent: &Window, depth: u8) {
@@ -2545,22 +2710,53 @@ impl VexelState {
         self.snap_window_on_output(window, out.as_ref(), zone);
     }
 
+    /// Snaps a window into `zone` on `output` and brings it to the front. Snapping an
+    /// already maximized window to `Maximize` again restores it (toggle).
     pub fn snap_window_on_output(
         &mut self,
         window: &Window,
         output: Option<&Output>,
         zone: SnapZone,
     ) {
+        self.raise_window(window);
+        self.apply_snap(window, output, zone, true);
+    }
+
+    /// Puts a window that just left fullscreen back into the zone it had before. The saved
+    /// floating geometry belongs to that zone and is kept.
+    fn apply_snap_keep_saved(&mut self, window: &Window, output: Option<&Output>, zone: SnapZone) {
+        let saved = Self::window_key(window)
+            .and_then(|k| self.window_meta.get(&k))
+            .and_then(|m| m.saved_geometry);
+        self.apply_snap(window, output, zone, false);
+        if let Some(meta) = Self::window_key(window).and_then(|k| self.window_meta.get_mut(&k)) {
+            meta.saved_geometry = saved.or(meta.saved_geometry);
+        }
+    }
+
+    /// Gives a window the geometry of `zone` on `output`. With `toggle_maximize` a window
+    /// that is already maximized is restored instead; without it the zone is only
+    /// (re-)applied, which is what re-layouts after an output change need. Never changes
+    /// the stacking order.
+    fn apply_snap(
+        &mut self,
+        window: &Window,
+        output: Option<&Output>,
+        zone: SnapZone,
+        toggle_maximize: bool,
+    ) {
         let Some(toplevel) = window.toplevel() else {
             return;
         };
         let key = Self::surface_key(toplevel.wl_surface());
         // Exit fullscreen cleanly before snapping so SSD and fullscreen state never desync.
-        if self.window_is_fullscreen(window) {
+        let was_fullscreen = self.window_is_fullscreen(window);
+        if was_fullscreen {
             if let Some(meta) = self.window_meta.get_mut(&key) {
                 if let Some(prev_ssd) = meta.fullscreen_saved_ssd.take() {
                     meta.ssd = prev_ssd;
                 }
+                meta.fullscreen_saved_snap = None;
                 meta.snap = None;
             }
             toplevel.with_pending_state(|state| {
@@ -2602,6 +2798,7 @@ impl VexelState {
                 initial_clamped: false,
                 pending_center: false,
                 fullscreen_saved_ssd: None,
+                fullscreen_saved_snap: None,
                 pending_location: None,
                 last_acked_serial: None,
                 foreign_handle: None,
@@ -2613,51 +2810,48 @@ impl VexelState {
         meta.minimized = false;
         let current_size = window.geometry().size;
 
-        if meta.snap.is_none() {
+        // The floating geometry to return to. A window coming out of fullscreen still
+        // carries the one saved when it went fullscreen (its current size is the output's).
+        if meta.snap.is_none() && !(was_fullscreen && meta.saved_geometry.is_some()) {
             if let Some(loc) = self.space.element_location(window) {
                 meta.saved_geometry = Some(Rectangle::new(loc, current_size));
             }
         }
 
-        if zone == SnapZone::Maximize && meta.snap == Some(SnapZone::Maximize) {
-            let restore = meta.saved_geometry.take().unwrap_or_else(|| {
+        let restore =
+            toggle_maximize && zone == SnapZone::Maximize && meta.snap == Some(SnapZone::Maximize);
+        let (new_loc, new_size) = if restore {
+            let rect = meta.saved_geometry.take().unwrap_or_else(|| {
                 Rectangle::new(
                     (area.loc.x + 80, area.loc.y + tb_h + 48).into(),
                     ((area.size.w * 2) / 3, (area.size.h * 2) / 3).into(),
                 )
             });
             meta.snap = None;
-            toplevel.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Maximized);
-                state.size = Some(restore.size);
-            });
-            let serial = toplevel.send_configure();
-            if current_size != restore.size {
-                meta.pending_location = Some((serial, restore.loc, Instant::now()));
-            } else {
-                meta.pending_location = None;
-                self.space.map_element(window.clone(), restore.loc, true);
-            }
-            self.mark_dirty();
-            self.notify_shell("windows_changed");
-            return;
-        }
-
-        meta.snap = Some(zone);
+            (rect.loc, rect.size)
+        } else {
+            meta.snap = Some(zone);
+            (target_loc, target_size)
+        };
+        let maximized = !restore && zone == SnapZone::Maximize;
         toplevel.with_pending_state(|state| {
-            if zone == SnapZone::Maximize {
+            if maximized {
                 state.states.set(xdg_toplevel::State::Maximized);
             } else {
                 state.states.unset(xdg_toplevel::State::Maximized);
             }
-            state.size = Some(target_size);
+            state.size = Some(new_size);
         });
         let serial = toplevel.send_configure();
-        if current_size != target_size {
-            meta.pending_location = Some((serial, target_loc, Instant::now()));
+        // A size change moves the window on the commit that acks it (no jump in between).
+        let move_now = current_size == new_size;
+        meta.pending_location = if move_now {
+            None
         } else {
-            meta.pending_location = None;
-            self.space.map_element(window.clone(), target_loc, true);
+            Some((serial, new_loc, Instant::now()))
+        };
+        if move_now {
+            self.relocate_window(window, new_loc);
         }
         self.mark_dirty();
         self.notify_shell("windows_changed");
@@ -2678,6 +2872,7 @@ impl VexelState {
                 if let Some(prev_ssd) = meta.fullscreen_saved_ssd.take() {
                     meta.ssd = prev_ssd;
                 }
+                meta.fullscreen_saved_snap = None;
             }
             toplevel.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Fullscreen);
@@ -2766,8 +2961,8 @@ impl VexelState {
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         if let Some(next_win) = next {
             self.focus_window(&next_win, serial);
-        } else if let Some(kb) = self.seat.get_keyboard() {
-            kb.set_focus(self, None, serial);
+        } else {
+            self.clear_keyboard_focus(serial);
             self.refresh_toplevel_activation();
             self.notify_shell("windows_changed");
         }
@@ -2782,10 +2977,8 @@ impl VexelState {
                     meta.minimized = true;
                 }
             }
-            if let Some(kb) = self.seat.get_keyboard() {
-                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                kb.set_focus(self, None, serial);
-            }
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            self.clear_keyboard_focus(serial);
             self.refresh_toplevel_activation();
             self.notify_shell("windows_changed");
         } else {
@@ -2855,6 +3048,7 @@ impl VexelState {
                 initial_clamped: false,
                 pending_center: false,
                 fullscreen_saved_ssd: None,
+                fullscreen_saved_snap: None,
                 pending_location: None,
                 last_acked_serial: None,
                 foreign_handle: Some(foreign_handle),
@@ -3170,8 +3364,10 @@ impl VexelState {
                     None
                 }
             });
+            // The stacking order was settled when the move was requested; a background
+            // window that is merely re-laid out must not jump above the focused one.
             if let Some(new_loc) = apply_loc {
-                self.space.map_element(window, new_loc, true);
+                self.relocate_window(&window, new_loc);
             }
         }
     }
@@ -3681,6 +3877,268 @@ mod tests {
 
         // Snapshots are a no-op without a state file path (never vexel.kdl).
         state.snapshot_current_output_profile();
+    }
+
+    /// Minimal Wayland client speaking the wire format by hand, so window management can
+    /// be tested against real xdg toplevels without a display or a client library.
+    struct WireClient {
+        stream: UnixStream,
+        next_id: u32,
+        compositor: u32,
+        wm_base: u32,
+    }
+
+    fn wire_msg(object: u32, opcode: u16, args: &[u8]) -> Vec<u8> {
+        let size = (8 + args.len()) as u32;
+        let mut msg = Vec::with_capacity(size as usize);
+        msg.extend_from_slice(&object.to_ne_bytes());
+        msg.extend_from_slice(&((size << 16) | opcode as u32).to_ne_bytes());
+        msg.extend_from_slice(args);
+        msg
+    }
+
+    fn wire_str(text: &str) -> Vec<u8> {
+        let mut out = ((text.len() + 1) as u32).to_ne_bytes().to_vec();
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out
+    }
+
+    fn pump(display: &mut Display<VexelState>, state: &mut VexelState) {
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+    }
+
+    impl WireClient {
+        fn connect(display: &mut Display<VexelState>, state: &mut VexelState) -> Self {
+            use std::io::Read;
+            let (server, client) = UnixStream::pair().unwrap();
+            display
+                .handle()
+                .insert_client(server, new_client_state())
+                .unwrap();
+            let mut this = Self {
+                stream: client,
+                next_id: 3,
+                compositor: 0,
+                wm_base: 0,
+            };
+            // wl_display.get_registry(2)
+            this.send(wire_msg(1, 1, &2u32.to_ne_bytes()));
+            pump(display, state);
+
+            this.stream.set_nonblocking(true).unwrap();
+            let mut events = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = this.stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                events.extend_from_slice(&chunk[..n]);
+            }
+            let word = |at: usize| u32::from_ne_bytes(events[at..at + 4].try_into().unwrap());
+            let mut at = 0;
+            let mut globals: HashMap<String, u32> = HashMap::new();
+            while at + 8 <= events.len() {
+                let object = word(at);
+                let size = (word(at + 4) >> 16) as usize;
+                let opcode = word(at + 4) & 0xffff;
+                if object == 2 && opcode == 0 {
+                    let name = word(at + 8);
+                    let len = word(at + 12) as usize;
+                    let iface =
+                        String::from_utf8_lossy(&events[at + 16..at + 16 + len - 1]).into_owned();
+                    globals.insert(iface, name);
+                }
+                at += size.max(8);
+            }
+            this.compositor = this.bind(globals["wl_compositor"], "wl_compositor");
+            this.wm_base = this.bind(globals["xdg_wm_base"], "xdg_wm_base");
+            pump(display, state);
+            this
+        }
+
+        fn send(&mut self, msg: Vec<u8>) {
+            self.stream.write_all(&msg).unwrap();
+        }
+
+        fn new_id(&mut self) -> u32 {
+            self.next_id += 1;
+            self.next_id - 1
+        }
+
+        fn bind(&mut self, name: u32, interface: &str) -> u32 {
+            let id = self.new_id();
+            let mut args = name.to_ne_bytes().to_vec();
+            args.extend(wire_str(interface));
+            args.extend(1u32.to_ne_bytes());
+            args.extend(id.to_ne_bytes());
+            self.send(wire_msg(2, 0, &args));
+            id
+        }
+
+        /// Creates an xdg toplevel and returns `(xdg_toplevel id, compositor window)`.
+        fn toplevel(
+            &mut self,
+            display: &mut Display<VexelState>,
+            state: &mut VexelState,
+        ) -> (u32, Window) {
+            let before: Vec<Window> = state.space.elements().cloned().collect();
+            let surface = self.new_id();
+            self.send(wire_msg(self.compositor, 0, &surface.to_ne_bytes()));
+            let xdg_surface = self.new_id();
+            let mut args = xdg_surface.to_ne_bytes().to_vec();
+            args.extend(surface.to_ne_bytes());
+            self.send(wire_msg(self.wm_base, 2, &args));
+            let toplevel = self.new_id();
+            self.send(wire_msg(xdg_surface, 1, &toplevel.to_ne_bytes()));
+            pump(display, state);
+            let window = state
+                .space
+                .elements()
+                .find(|w| !before.contains(w))
+                .cloned()
+                .expect("compositor mapped the new toplevel");
+            (toplevel, window)
+        }
+    }
+
+    fn meta_of<'a>(state: &'a VexelState, window: &Window) -> &'a WindowMeta {
+        &state.window_meta[&VexelState::window_key(window).unwrap()]
+    }
+
+    fn stack(state: &VexelState) -> Vec<u64> {
+        state
+            .space
+            .elements()
+            .map(|w| meta_of(state, w).id)
+            .collect()
+    }
+
+    #[test]
+    fn output_relayout_keeps_maximized_and_fullscreen_windows() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, maximized) = client.toplevel(&mut display, &mut state);
+        let (_, fullscreen) = client.toplevel(&mut display, &mut state);
+        let out = state.primary_output().unwrap();
+
+        state.snap_window(&maximized, SnapZone::Maximize);
+        state.set_window_fullscreen(&fullscreen, Some(&out), true);
+        assert_eq!(meta_of(&state, &maximized).snap, Some(SnapZone::Maximize));
+        assert!(state.window_is_fullscreen(&fullscreen));
+
+        // Hotplug, scale and mode changes all end in this re-layout. It used to toggle
+        // maximized windows back to floating and to throw fullscreen ones out.
+        state.clamp_windows_to_outputs();
+        assert!(state.apply_single_output_scale("TEST-1", 1.5));
+
+        assert_eq!(meta_of(&state, &maximized).snap, Some(SnapZone::Maximize));
+        assert!(state.window_is_fullscreen(&fullscreen));
+        assert!(!state.window_has_ssd(&fullscreen));
+    }
+
+    #[test]
+    fn fullscreen_returns_to_the_previous_snap_zone() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, window) = client.toplevel(&mut display, &mut state);
+        let out = state.primary_output().unwrap();
+        let floating = state.space.element_location(&window).unwrap();
+
+        // `unset_fullscreen` for a window that is not fullscreen changes nothing (it used
+        // to resize the window to the fallback geometry).
+        state.set_window_fullscreen(&window, None, false);
+        assert_eq!(meta_of(&state, &window).snap, None);
+        assert!(meta_of(&state, &window).pending_location.is_none());
+
+        state.snap_window(&window, SnapZone::Maximize);
+        let saved = meta_of(&state, &window).saved_geometry;
+        assert_eq!(saved.map(|r| r.loc), Some(floating));
+
+        state.set_window_fullscreen(&window, Some(&out), true);
+        state.set_window_fullscreen(&window, None, false);
+        assert!(!state.window_is_fullscreen(&window));
+        assert_eq!(
+            meta_of(&state, &window).snap,
+            Some(SnapZone::Maximize),
+            "a maximized window is maximized again after fullscreen"
+        );
+        assert_eq!(
+            meta_of(&state, &window).saved_geometry,
+            saved,
+            "the floating geometry survives the fullscreen round trip"
+        );
+
+        // Snapping out of fullscreen keeps the floating geometry too.
+        state.set_window_fullscreen(&window, Some(&out), true);
+        state.snap_window(&window, SnapZone::Left);
+        assert!(!state.window_is_fullscreen(&window));
+        assert_eq!(meta_of(&state, &window).snap, Some(SnapZone::Left));
+        assert_eq!(meta_of(&state, &window).saved_geometry, saved);
+    }
+
+    #[test]
+    fn client_maximize_requests_do_not_toggle() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (toplevel, window) = client.toplevel(&mut display, &mut state);
+
+        // xdg_toplevel.set_maximized twice: still maximized.
+        client.send(wire_msg(toplevel, 9, &[]));
+        client.send(wire_msg(toplevel, 9, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(meta_of(&state, &window).snap, Some(SnapZone::Maximize));
+
+        // xdg_toplevel.unset_fullscreen on a window that is not fullscreen: no effect.
+        client.send(wire_msg(toplevel, 12, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(meta_of(&state, &window).snap, Some(SnapZone::Maximize));
+
+        // xdg_toplevel.unset_maximized restores it.
+        client.send(wire_msg(toplevel, 10, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(meta_of(&state, &window).snap, None);
+    }
+
+    #[test]
+    fn relayout_and_background_close_keep_stack_and_focus() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, a) = client.toplevel(&mut display, &mut state);
+        let (b_toplevel, b) = client.toplevel(&mut display, &mut state);
+        let (_, c) = client.toplevel(&mut display, &mut state);
+        let ids = [&a, &b, &c].map(|w| meta_of(&state, w).id);
+        assert_eq!(stack(&state), ids);
+
+        // Moving a background window must not raise it.
+        state.relocate_window(&a, (300, 300).into());
+        assert_eq!(state.space.element_location(&a), Some((300, 300).into()));
+        assert_eq!(stack(&state), ids);
+
+        // A re-applied snap zone (output change) leaves the stack alone as well.
+        state.snap_window(&a, SnapZone::Left);
+        state.focus_window(&c, smithay::utils::SERIAL_COUNTER.next_serial());
+        assert_eq!(stack(&state), [ids[1], ids[0], ids[2]]);
+        state.clamp_windows_to_outputs();
+        assert_eq!(stack(&state), [ids[1], ids[0], ids[2]]);
+
+        // Focus without raise (focus follows mouse), then a background window closes:
+        // the focused window keeps the keyboard instead of the top of the stack taking it.
+        state.focus_window_no_raise(&a, smithay::utils::SERIAL_COUNTER.next_serial());
+        assert_eq!(state.focused_window().as_ref(), Some(&a));
+        client.send(wire_msg(b_toplevel, 0, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(stack(&state), [ids[0], ids[2]]);
+        assert_eq!(state.focused_window().as_ref(), Some(&a));
+
+        // The focused window closing still hands the focus to the top of the stack.
+        let _ = b;
+        state.minimize_window(&a);
+        assert_eq!(state.focused_window().as_ref(), Some(&c));
     }
 
     #[test]

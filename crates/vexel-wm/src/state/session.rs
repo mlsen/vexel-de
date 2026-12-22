@@ -794,6 +794,20 @@ impl VexelState {
         if self.is_greeter_mode() {
             return;
         }
+        // The lock screen crashed: the session stays locked, but nothing could unlock it
+        // any more. Start a new one (it takes the lock over, see `SessionLockHandler::lock`).
+        if self
+            .session_lock
+            .as_ref()
+            .is_some_and(|l| !l.locker_alive())
+            && self
+                .lock_respawned_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
+            warn!("lock client died while the session is locked — starting a new one");
+            self.lock_respawned_at = Some(Instant::now());
+            self.spawn_command("vexel-lock");
+        }
         if self.has_active_idle_inhibitor() {
             self.last_user_activity = Instant::now();
             return;
