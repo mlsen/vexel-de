@@ -395,8 +395,14 @@ impl SettingsApp {
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
+        self.set_status_for(msg, Duration::from_secs(4));
+    }
+
+    /// A status line that stays for `shown`: errors of long operations need more than the
+    /// usual four seconds to be read.
+    fn set_status_for(&mut self, msg: impl Into<String>, shown: Duration) {
         self.status_msg = msg.into();
-        self.status_until = Some(Instant::now() + Duration::from_secs(4));
+        self.status_until = Some(Instant::now() + shown);
         self.mark_dirty();
     }
 
@@ -600,6 +606,12 @@ impl SettingsApp {
         // Closing mid-write would leave a half-written drive behind.
         if self.tools_state.disk_dlg.busy() {
             self.set_status(vexel_i18n::t("settings.disks.busy_exit"));
+            return;
+        }
+        // The rebuild writes to pipes this process holds: exiting would kill
+        // `nixos-rebuild switch` with SIGPIPE wherever it happens to be.
+        if self.managed_nix_busy {
+            self.set_status(vexel_i18n::t("settings.system.managed_applying"));
             return;
         }
         self.sync_unsaved();
@@ -2719,7 +2731,15 @@ fn main() {
             }
         }
         if let Some(ref rx) = app.users_rx {
-            if let Ok(res) = rx.try_recv() {
+            // A worker that died without a result must not leave the page busy forever.
+            let res = match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(vexel_i18n::t("common.error")))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(res) = res {
                 app.users_rx = None;
                 app.users_state.busy = false;
                 app.users_state.users = users::list_users();
@@ -2738,7 +2758,15 @@ fn main() {
             }
         }
         if let Some(ref rx) = app.managed_nix_rx {
-            if let Ok(res) = rx.try_recv() {
+            // Same for the rebuild: `managed_nix_busy` also blocks closing the window.
+            let res = match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(vexel_i18n::t("common.error")))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(res) = res {
                 app.managed_nix_busy = false;
                 app.managed_nix_rx = None;
                 match res {
@@ -2748,8 +2776,10 @@ fn main() {
                         app.managed_nix_base = applied;
                         app.set_status(msg);
                     }
+                    // A failed rebuild or a declined password prompt: the switches keep the
+                    // user's edits and Apply stays highlighted, so say why for a while.
                     Err(err) => {
-                        app.set_status(err);
+                        app.set_status_for(err, Duration::from_secs(20));
                     }
                 }
                 app.mark_dirty();
