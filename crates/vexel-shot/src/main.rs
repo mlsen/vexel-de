@@ -117,6 +117,17 @@ enum ShotHit {
     Cancel,
 }
 
+/// What to produce after the overlay has been taken off the screen.
+#[derive(Debug, Clone, Copy)]
+enum FinishAction {
+    Capture {
+        copy: bool,
+        save: bool,
+        open_viewer: bool,
+    },
+    Ocr,
+}
+
 struct HitRect {
     x: f32,
     y: f32,
@@ -187,6 +198,7 @@ struct ShotApp {
     prev_sel_rect: Option<(i32, i32, i32, i32)>,
     frame_pending: bool,
     last_commit: Instant,
+    finish: Option<FinishAction>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
 }
@@ -271,20 +283,52 @@ impl ShotApp {
         }
     }
 
+    /// Ends the overlay; the result is produced by [`Self::run_finish`] once it is hidden.
     fn finish_capture(&mut self, copy: bool, save: bool, open_viewer: bool) {
+        self.finish = Some(FinishAction::Capture {
+            copy,
+            save,
+            open_viewer,
+        });
+        self.exit = true;
+    }
+
+    fn finish_ocr(&mut self) {
+        self.finish = Some(FinishAction::Ocr);
+        self.exit = true;
+    }
+
+    fn run_finish(&mut self, action: FinishAction) {
+        match action {
+            FinishAction::Capture {
+                copy,
+                save,
+                open_viewer,
+            } => self.export_capture(copy, save, open_viewer),
+            FinishAction::Ocr => self.export_ocr(),
+        }
+    }
+
+    fn export_capture(&mut self, copy: bool, save: bool, open_viewer: bool) {
         let copy = copy || (save && self.app_cfg.copy_after_save);
         let (x, y, w, h) = self.normalized_selection();
-        let Ok(png) = encode_cropped_png(&self.frame, x, y, w, h, &self.annotations) else {
-            error!("failed to encode screenshot PNG");
-            self.exit = true;
-            return;
+        let png = match encode_cropped_png(&self.frame, x, y, w, h, &self.annotations) {
+            Ok(png) => png,
+            Err(err) => {
+                error!(error = %err, "failed to encode screenshot PNG");
+                vexel_ui::send_desktop_notification("VEXEL Shot", &err, "");
+                return;
+            }
         };
 
         let mut saved_path = None;
         if save || open_viewer {
             let p = default_screenshot_path_in(self.app_cfg.save_dir.as_deref());
             if let Err(err) = save_png_file(&p, &png) {
-                error!(error = %err, "failed to save screenshot");
+                // Disk full, folder not writable, …: say so instead of leaving the user to
+                // believe the screenshot exists.
+                error!(error = %err, path = %p.display(), "failed to save screenshot");
+                vexel_ui::send_desktop_notification("VEXEL Shot", &err, &p.display().to_string());
             } else {
                 info!(path = %p.display(), width = w, height = h, "saved screenshot PNG");
                 saved_path = Some(p);
@@ -306,8 +350,9 @@ impl ShotApp {
                 );
             } else if saved_path.is_none() {
                 let p = default_screenshot_path_in(self.app_cfg.save_dir.as_deref());
-                let _ = save_png_file(&p, &png);
-                saved_path = Some(p);
+                if save_png_file(&p, &png).is_ok() {
+                    saved_path = Some(p);
+                }
             }
         }
         if let Some(ref p) = saved_path {
@@ -324,14 +369,12 @@ impl ShotApp {
                 open_in_viewer(&p);
             }
         }
-        self.exit = true;
     }
 
-    fn finish_ocr(&mut self) {
+    fn export_ocr(&mut self) {
         let (x, y, w, h) = self.normalized_selection();
         let Ok(png) = encode_cropped_png(&self.frame, x, y, w, h, &[]) else {
             error!("failed to encode PNG for OCR");
-            self.exit = true;
             return;
         };
         match run_ocr_on_png(&png) {
@@ -361,7 +404,6 @@ impl ShotApp {
                 vexel_ui::send_desktop_notification(&vexel_i18n::t("shot.ocr_title"), &err, "");
             }
         }
-        self.exit = true;
     }
 
     fn start_recording_selection(&mut self) {
@@ -1669,11 +1711,20 @@ fn main() {
         match encode_cropped_png(&frame, 0, 0, frame.width, frame.height, &[]) {
             Ok(png) => {
                 let p = default_screenshot_path_in(app_cfg.save_dir.as_deref());
-                let _ = save_png_file(&p, &png);
+                match save_png_file(&p, &png) {
+                    Ok(()) => info!(path = %p.display(), "saved fullscreen screenshot"),
+                    Err(err) => {
+                        error!(error = %err, path = %p.display(), "failed to save screenshot");
+                        vexel_ui::send_desktop_notification(
+                            "VEXEL Shot",
+                            &err,
+                            &p.display().to_string(),
+                        );
+                    }
+                }
                 if app_cfg.copy_after_save {
                     let _ = copy_png_to_clipboard(&png);
                 }
-                info!(path = %p.display(), "saved fullscreen screenshot");
             }
             Err(err) => error!("{err}"),
         }
@@ -1762,6 +1813,7 @@ fn main() {
         prev_sel_rect: None,
         frame_pending: false,
         last_commit: Instant::now() - Duration::from_secs(1),
+        finish: None,
         pointer: None,
         keyboard: None,
     };
@@ -1814,5 +1866,16 @@ fn main() {
                 drop(guard);
             }
         }
+    }
+
+    if let Some(action) = app.finish.take() {
+        // Unmap the overlay before the slow part: encoding a 4K PNG, feeding the clipboard
+        // history or running OCR takes long enough that the frozen, dimmed screenshot
+        // would otherwise sit on the screen with nothing reacting to input.
+        let surface = app.layer.wl_surface();
+        surface.attach(None, 0, 0);
+        surface.commit();
+        let _ = conn.flush();
+        app.run_finish(action);
     }
 }

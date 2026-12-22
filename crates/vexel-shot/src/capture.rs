@@ -844,10 +844,20 @@ pub fn parse_recording_pidfile(raw: &str) -> Option<(u32, String)> {
     Some((pid, path))
 }
 
+/// True if the kernel task name `comm` belongs to one of our recorders. A Nix
+/// `makeWrapper` binary runs as `.<name>-wrapped`, cut to the 15 bytes a comm holds.
+fn comm_is_recorder(comm: &str) -> bool {
+    let comm = comm.trim();
+    RECORDERS.iter().any(|bin| {
+        let wrapped = format!(".{bin}-wrapped");
+        comm == *bin || comm == &wrapped[..wrapped.len().min(15)]
+    })
+}
+
 /// True if `pid` is alive and is one of our recorder binaries (guards against PID reuse).
 fn pid_is_recorder(pid: u32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/comm"))
-        .map(|comm| RECORDERS.contains(&comm.trim()))
+        .map(|comm| comm_is_recorder(&comm))
         .unwrap_or(false)
 }
 
@@ -1046,6 +1056,13 @@ mod tests {
         assert_eq!(parse_recording_pidfile("abc\n"), None);
         // Our own test process is not a recorder, so it must never be signalled.
         assert!(!pid_is_recorder(std::process::id()));
+        assert!(comm_is_recorder("wf-recorder\n"));
+        assert!(comm_is_recorder("wl-screenrec"));
+        // Nix wrapper names as the kernel reports them (15 bytes).
+        assert!(comm_is_recorder(".wf-recorder-wr"));
+        assert!(comm_is_recorder(".wl-screenrec-w"));
+        assert!(!comm_is_recorder("bash"));
+        assert!(!comm_is_recorder(".wf"));
     }
 
     #[test]
