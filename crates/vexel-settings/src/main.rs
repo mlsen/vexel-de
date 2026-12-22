@@ -1982,7 +1982,7 @@ impl SettingsApp {
                 }
             }
             SettingsHit::EnrollTpm2 => {
-                ipc_spawn("vexel-term -e sudo vexel-tpm2-enroll --with-recovery-key");
+                ipc_spawn(&tpm2_enroll_command(&vexel_i18n::t("common.close")));
             }
             SettingsHit::DismissWelcome => {
                 if let Err(err) = vexel_protocol::mark_welcome_done() {
@@ -2952,6 +2952,22 @@ fn main() {
     }
 }
 
+/// The terminal command for "TPM2-Schlüssel einrichten" (desktop `Exec` syntax, as the
+/// compositor's spawn parses it). vexel-term closes when its command exits, which took the
+/// recovery key that `systemd-cryptenroll` prints, and any error, off the screen at once:
+/// the shell now waits for Enter afterwards.
+fn tpm2_enroll_command(close_label: &str) -> String {
+    // The label sits inside single and double quotes: keep only what needs no escaping.
+    let label: String = close_label
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ')
+        .collect();
+    format!(
+        "vexel-term -e sh -c 'sudo vexel-tpm2-enroll --with-recovery-key; \
+         printf \"\\n[Enter] %s \" \"{label}\"; read -r _'"
+    )
+}
+
 fn union_damage_rects(
     a: Option<(i32, i32, i32, i32)>,
     b: Option<(i32, i32, i32, i32)>,
@@ -3023,4 +3039,23 @@ fn pick_wallpaper_dialog(title: &str, filter_label: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tpm2_enroll_waits_for_enter_before_the_terminal_closes() {
+        let cmd = tpm2_enroll_command("Schließen\'\"; rm -rf ~");
+        assert!(cmd.starts_with("vexel-term -e sh -c '"), "{cmd}");
+        assert!(cmd.ends_with("read -r _'"), "{cmd}");
+        // One single-quoted script: no quote from the label may end it early.
+        assert_eq!(cmd.matches('\'').count(), 2, "{cmd}");
+        assert!(
+            cmd.contains(r#"printf "\n[Enter] %s " "Schließen rm rf ""#),
+            "{cmd}"
+        );
+        assert!(cmd.contains("sudo vexel-tpm2-enroll --with-recovery-key; "));
+    }
 }
