@@ -1,5 +1,5 @@
 use vexel_protocol::sys::tools::{
-    format_bytes_human, DefaultAppSlot, DisksSnapshot, PrintersSnapshot,
+    format_bytes_human, is_user_mountpoint, DefaultAppSlot, DisksSnapshot, PrintersSnapshot,
 };
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
@@ -21,6 +21,21 @@ pub struct ToolsPageState {
     pub disk_dlg: DiskDialog,
     /// `CanFormat` per file system: `Some(tool)` when UDisks lacks that mkfs program.
     pub fs_support: Vec<(FsKind, Option<String>)>,
+}
+
+/// Whether a volume gets the Mount / Unmount button. Unmount only where udisks mounts
+/// removable media for a user: `/boot/efi`, `/var`, `/swap`, `/nix/store`, the live medium
+/// and fstab mounts belong to the running system (the same rule that marks system disks).
+/// Mount only for file systems, not for LUKS containers, LVM/RAID members or swap.
+pub(crate) fn mount_toggle_offered(fstype: &str, mountpoint: &str) -> bool {
+    if !mountpoint.is_empty() {
+        return is_user_mountpoint(mountpoint);
+    }
+    !fstype.is_empty()
+        && !matches!(
+            fstype,
+            "swap" | "crypto_LUKS" | "LVM2_member" | "linux_raid_member" | "zfs_member"
+        )
 }
 
 impl SettingsRenderer {
@@ -1020,12 +1035,8 @@ impl SettingsRenderer {
                     ),
                 };
 
-                let is_sys_mount = matches!(
-                    part.mountpoint.as_str(),
-                    "/" | "/boot" | "/nix" | "/home" | "/var/log"
-                );
                 let mut right_reserve = 0.0;
-                if !job_here && !is_sys_mount && !part.fstype.is_empty() && part.fstype != "swap" {
+                if !job_here && mount_toggle_offered(&part.fstype, &part.mountpoint) {
                     let hit = SettingsHit::DiskToggleMount(part.path.clone(), mounted);
                     let lbl = if mounted {
                         vexel_i18n::t("settings.disks.unmount")
@@ -1145,5 +1156,34 @@ impl SettingsRenderer {
             cy += 18.0 * s;
         }
         self.track_bottom(cy);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mount_toggle_offered;
+
+    #[test]
+    fn only_user_mounts_can_be_unmounted() {
+        assert!(mount_toggle_offered("exfat", "/run/media/ml/STICK"));
+        for sys in [
+            "/",
+            "/boot",
+            "/boot/efi",
+            "/nix/store",
+            "/var",
+            "/swap",
+            "/iso",
+            "/data",
+        ] {
+            assert!(!mount_toggle_offered("btrfs", sys), "{sys}");
+        }
+        assert!(!mount_toggle_offered("swap", "[SWAP]"));
+        // Unmounted: file systems can be mounted, containers and members cannot.
+        assert!(mount_toggle_offered("ntfs", ""));
+        assert!(!mount_toggle_offered("crypto_LUKS", ""));
+        assert!(!mount_toggle_offered("LVM2_member", ""));
+        assert!(!mount_toggle_offered("swap", ""));
+        assert!(!mount_toggle_offered("", ""));
     }
 }
