@@ -207,6 +207,19 @@ pub struct ActiveSessionLock {
     pub locker: Option<ExtSessionLockV1>,
 }
 
+/// `candidate` is the output to capture: the wanted one, or any if the wanted output is not
+/// (or no longer) connected, so a screenshot request can never stay pending for good.
+fn screenshot_target_matches(
+    wanted: Option<&str>,
+    mut connected: impl Iterator<Item = String>,
+    candidate: &str,
+) -> bool {
+    match wanted {
+        Some(name) if connected.any(|o| o == name) => candidate == name,
+        _ => true,
+    }
+}
+
 impl ActiveSessionLock {
     /// The client that locked the session is still connected.
     pub fn locker_alive(&self) -> bool {
@@ -460,6 +473,8 @@ pub struct VexelState {
     pub last_idle_notify: Option<Instant>,
     /// When set via `CaptureScreen` IPC, next rendered frame writes a raw RGBA dump to this path.
     pub pending_screenshot: Option<PathBuf>,
+    /// Name of the output the pending screenshot is taken from (see `CaptureScreen`).
+    pub pending_screenshot_output: Option<String>,
     /// When set via `CaptureWindowThumbnail` IPC, next render pass writes a downscaled `VXSH` thumbnail.
     pub pending_window_thumb: Option<(u64, PathBuf)>,
     /// Queued VT switch (1..=12) triggered by Ctrl+Alt+F1..F12 on bare-metal DRM/KMS.
@@ -748,6 +763,7 @@ impl VexelState {
             last_user_activity: Instant::now(),
             last_idle_notify: None,
             pending_screenshot: None,
+            pending_screenshot_output: None,
             pending_window_thumb: None,
             pending_vt_switch: None,
             xwayland_display: None,
@@ -844,6 +860,16 @@ impl VexelState {
 
     pub fn active_output(&self) -> Option<Output> {
         self.output_at(self.pointer_location)
+    }
+
+    /// Whether the pending screenshot is to be taken while rendering `output`: the output
+    /// that was under the pointer when it was requested, or any output if that one is gone.
+    pub fn screenshot_wants_output(&self, output: &Output) -> bool {
+        screenshot_target_matches(
+            self.pending_screenshot_output.as_deref(),
+            self.outputs.iter().map(|o| o.name()),
+            &output.name(),
+        )
     }
 
     pub fn output_for_window(&self, window: &Window) -> Option<Output> {
@@ -3468,6 +3494,22 @@ pub fn build_gamma_lut(size: usize, enabled: bool, temp_k: u32) -> (Vec<u16>, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screenshot_is_taken_from_the_output_under_the_pointer() {
+        let outs = || ["DP-1".to_string(), "HDMI-A-1".to_string()].into_iter();
+        // The wanted output, and only that one.
+        assert!(screenshot_target_matches(
+            Some("HDMI-A-1"),
+            outs(),
+            "HDMI-A-1"
+        ));
+        assert!(!screenshot_target_matches(Some("HDMI-A-1"), outs(), "DP-1"));
+        // No pointer output known, or it was unplugged meanwhile: any output will do,
+        // so the request cannot stay pending for good.
+        assert!(screenshot_target_matches(None, outs(), "DP-1"));
+        assert!(screenshot_target_matches(Some("eDP-1"), outs(), "DP-1"));
+    }
     use smithay::backend::renderer::element::{solid::SolidColorRenderElement, Element, Kind};
     use smithay::output::{Mode as OutputMode, PhysicalProperties, Subpixel};
     use smithay::reexports::calloop::EventLoop;

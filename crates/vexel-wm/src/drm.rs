@@ -1589,7 +1589,12 @@ pub fn run_drm_backend(
             let scale = Scale::from(cur_scale_f64);
             let mut elements = collect_output_elements(&mut renderer, state, &s.output);
 
-            if let Some(shot_path) = state.pending_screenshot.take() {
+            let shot_path = if state.screenshot_wants_output(&s.output) {
+                state.pending_screenshot.take()
+            } else {
+                None
+            };
+            if let Some(shot_path) = shot_path {
                 crate::winit::capture_offscreen_elements(
                     &mut renderer,
                     s.phys_size,

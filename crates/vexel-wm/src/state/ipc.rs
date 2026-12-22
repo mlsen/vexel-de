@@ -396,6 +396,10 @@ impl VexelState {
                 IpcResponse::ok(req.id, json!({ "spawned": command }))
             }
             IpcMethod::CaptureScreen { path } => {
+                // The output under the pointer. A layer surface without an output is mapped
+                // there too, so vexel-shot's overlay shows the monitor it covers (it used to
+                // get whichever output rendered first).
+                self.pending_screenshot_output = self.active_output().map(|o| o.name());
                 self.pending_screenshot = Some(PathBuf::from(&path));
                 self.mark_dirty();
                 IpcResponse::ok(req.id, json!({ "queued": path }))
