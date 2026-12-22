@@ -1436,12 +1436,8 @@ pub(crate) fn describe_action(action: &BindAction) -> String {
             SnapZone::BottomRight => vexel_i18n::t("settings.keybinds.desc_snap_br"),
         },
         BindAction::ToggleMaximize => vexel_i18n::t("settings.keybinds.desc_toggle_max"),
-        BindAction::UnmaximizeOrMinimize => format!(
-            "{} / {}",
-            vexel_i18n::t("shell.menu.restore"),
-            vexel_i18n::t("shell.menu.minimize")
-        ),
-        BindAction::MinimizeFocused => vexel_i18n::t("shell.menu.minimize"),
+        BindAction::UnmaximizeOrMinimize => vexel_i18n::t("settings.keybinds.desc_unmax_or_min"),
+        BindAction::MinimizeFocused => vexel_i18n::t("settings.keybinds.desc_minimize"),
         BindAction::CloseFocused => vexel_i18n::t("settings.keybinds.desc_close"),
         BindAction::ToggleLauncher => vexel_i18n::t("settings.keybinds.desc_launcher"),
         BindAction::ToggleStartMenu => vexel_i18n::t("settings.keybinds.desc_start"),
@@ -1461,16 +1457,16 @@ pub(crate) fn describe_action(action: &BindAction) -> String {
         ),
         BindAction::MoveWindowToDesktopDelta(delta) => {
             if *delta >= 0 {
-                format!("→ {}", vexel_i18n::t("settings.keybinds.desc_desktop_next"))
+                vexel_i18n::t("settings.keybinds.desc_move_desktop_next")
             } else {
-                format!("→ {}", vexel_i18n::t("settings.keybinds.desc_desktop_prev"))
+                vexel_i18n::t("settings.keybinds.desc_move_desktop_prev")
             }
         }
         BindAction::MoveWindowToMonitor(delta) => {
             if *delta >= 0 {
-                "Move Window → Next Monitor".to_string()
+                vexel_i18n::t("settings.keybinds.desc_move_monitor_next")
             } else {
-                "Move Window → Prev Monitor".to_string()
+                vexel_i18n::t("settings.keybinds.desc_move_monitor_prev")
             }
         }
         BindAction::SwitchDesktopDelta(delta) => {
