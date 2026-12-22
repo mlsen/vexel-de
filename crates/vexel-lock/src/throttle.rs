@@ -1,9 +1,10 @@
 //! Brute-force throttle for password attempts.
 //!
-//! `unix_chkpwd` checks one password and exits: unlike a full PAM stack (pam_unix's fail
-//! delay, pam_faillock) nothing slows down or counts wrong attempts, so a keystroke
-//! injector could try passwords as fast as the hash allows. After a few free attempts
-//! (typos happen) every further failure blocks new attempts for a growing time.
+//! The lock screen counts wrong attempts itself instead of relying on the PAM stack: the
+//! `unix_chkpwd` fallback has no delay at all, and its own PAM service runs pam_unix
+//! without the fail delay (see nix/module.nix). Otherwise a keystroke injector could try
+//! passwords as fast as the hash allows. After a few free attempts (typos happen) every
+//! further failure blocks new attempts for a growing time.
 
 use std::time::{Duration, Instant};
 

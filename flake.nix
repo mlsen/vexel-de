@@ -256,6 +256,7 @@ HELP
 
             buildInputs = runtimeLibs ++ (with pkgs; [
               wayland-protocols
+              pam # vexel-lock links libpam
             ]);
           };
           # Compiled once per Cargo.lock; VEXEL-only changes reuse it (locally and via Cachix).
@@ -555,6 +556,7 @@ HELP
 
             buildInputs = runtimeLibs ++ (with pkgs; [
               wayland-protocols
+              pam # vexel-lock links libpam
             ]);
 
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;

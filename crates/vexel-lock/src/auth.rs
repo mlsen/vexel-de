@@ -5,7 +5,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,28 @@ use crate::waker::WakeSender;
 pub enum AuthResult {
     Success,
     Failed(String),
+    /// The attempt was withdrawn before a verdict (a further prompt left unanswered):
+    /// no message and no strike against the throttle.
+    Cancelled,
+}
+
+/// What the auth worker tells the lock screen while one attempt runs.
+#[derive(Debug)]
+pub enum AuthEvent {
+    /// A PAM module asks for something beyond the password (one-time code, PIN, ...).
+    /// The answer goes back through `reply`; dropping it withdraws the attempt.
+    Prompt {
+        text: String,
+        /// Whether the answer may be shown while typing.
+        echo: bool,
+        reply: mpsc::Sender<String>,
+    },
+    /// Text a PAM module wants shown ("Touch your security key").
+    Message {
+        text: String,
+        is_error: bool,
+    },
+    Done(AuthResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +78,21 @@ pub fn find_chkpwd_binary() -> Option<&'static str> {
         "/usr/lib/security/unix_chkpwd",
     ];
     CANDIDATES.iter().copied().find(|p| Path::new(p).exists())
+}
+
+/// One unlock attempt. With a `vexel-lock` PAM service installed the whole PAM stack
+/// decides (see `pam.rs`); without one, `unix_chkpwd` checks the local password as before,
+/// so the lock screen also works on systems that were never set up for it.
+pub fn authenticate(
+    username: &str,
+    password: &str,
+    demo_password: Option<&str>,
+    tx: &WakeSender<AuthEvent>,
+) -> AuthResult {
+    if demo_password.is_none() && crate::pam::service_available() {
+        return crate::pam::authenticate(username, password, tx);
+    }
+    verify_password(username, password, demo_password)
 }
 
 /// Verifies the user's password via Linux's standard setuid `unix_chkpwd` helper

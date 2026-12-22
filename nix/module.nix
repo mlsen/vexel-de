@@ -455,7 +455,14 @@ in
     # module sets security.wrappers.pkexec.enable from this option at normal priority, so the
     # wrapper has to be requested here (an override on the wrapper itself always loses).
     security.polkit.enablePkexecWrapper = lib.mkIf cfg.enablePolkit (lib.mkDefault true);
-    security.pam.services.vexel-lock = lib.optionalAttrs (cfg.sshAgent == "gnome-keyring") {
+    # The lock screen authenticates through this service (pam.rs in vexel-lock).
+    security.pam.services.vexel-lock = {
+      # vexel-lock runs its own fprintd verifier next to the password field. pam_fprintd in
+      # this stack would fight it for the reader and hold up every password check.
+      fprintAuth = false;
+      # Wrong attempts are throttled by the lock screen itself, typos answered at once.
+      nodelay = true;
+    } // lib.optionalAttrs (cfg.sshAgent == "gnome-keyring") {
       enableGnomeKeyring = true;
     };
 

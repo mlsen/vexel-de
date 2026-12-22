@@ -3,7 +3,9 @@
 
 let
   runtimeLibs = mkRuntimeLibs pkgs;
-  buildDevInputs = runtimeLibs ++ (with pkgs; [
+  # libpam is linked by vexel-lock.
+  devLinkLibs = runtimeLibs ++ [ pkgs.pam ];
+  buildDevInputs = devLinkLibs ++ (with pkgs; [
     wayland-protocols
   ]);
   fontsConf = mkFontsConf pkgs;
@@ -14,7 +16,7 @@ let
     + ":" + lib.makeSearchPathOutput "dev" "share/pkgconfig" buildDevInputs
     + ":" + lib.makeSearchPath "lib/pkgconfig" buildDevInputs
     + ":" + lib.makeSearchPath "share/pkgconfig" buildDevInputs;
-  devLibraryPath = lib.makeLibraryPath runtimeLibs;
+  devLibraryPath = lib.makeLibraryPath devLinkLibs;
   vexelPkg = config.programs.vexel.package;
   xkbConfigRoot = "${pkgs.xkeyboard_config}/share/X11/xkb";
   devRustFlags = "-C link-arg=-Wl,-rpath,/run/opengl-driver/lib:${devLibraryPath}";

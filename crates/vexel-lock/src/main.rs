@@ -1,4 +1,5 @@
 mod auth;
+mod pam;
 mod throttle;
 mod tz;
 mod waker;
@@ -50,7 +51,7 @@ use wayland_client::{
 };
 
 use crate::auth::{
-    current_hostname, current_username, verify_password, AuthResult, FingerprintEvent,
+    authenticate, current_hostname, current_username, AuthEvent, AuthResult, FingerprintEvent,
     FingerprintVerifier,
 };
 
@@ -98,6 +99,12 @@ struct LockSurface {
     layout_btn_rect: Option<UiRect>,
 }
 
+/// See [`AuthEvent::Prompt`].
+struct AuthPrompt {
+    text: String,
+    reply: mpsc::Sender<String>,
+}
+
 struct LockApp {
     registry_state: RegistryState,
     compositor_state: CompositorState,
@@ -126,7 +133,11 @@ struct LockApp {
     checking_since: Option<Instant>,
     /// Last busy-spinner frame while PAM is checking (throttled to `BUSY_FRAME`).
     last_busy_frame: Instant,
-    auth_rx: Option<Receiver<AuthResult>>,
+    auth_rx: Option<Receiver<AuthEvent>>,
+    /// A further question from the PAM stack (one-time code, PIN) waiting for an answer.
+    auth_prompt: Option<AuthPrompt>,
+    /// Text a PAM module wants shown during the running attempt.
+    auth_info: String,
     fprint_rx: Option<Receiver<FingerprintEvent>>,
     fprint: Option<FingerprintVerifier>,
     fprint_hint: String,
@@ -233,7 +244,10 @@ impl LockApp {
 
     /// Something in the password field that [`IDLE_CLEAR`] has to wipe or mask again.
     fn has_stale_input_candidate(&self) -> bool {
-        !self.checking && (!self.password_input.is_empty() || self.password_input.revealed)
+        !self.checking
+            && (!self.password_input.is_empty()
+                || self.password_input.revealed
+                || self.auth_prompt.is_some())
     }
 
     /// Wipes a password nobody finished typing, so that it cannot be revealed (eye button)
@@ -243,8 +257,46 @@ impl LockApp {
             self.key_repeater.clear();
             self.password_input.clear();
             self.password_input.revealed = false;
+            // A half-finished second factor is abandoned too: back to the password.
+            self.withdraw_auth_prompt();
             self.mark_primary_dirty();
         }
+    }
+
+    /// Shows a further question from the PAM stack in place of the password field.
+    fn show_auth_prompt(&mut self, text: String, echo: bool, reply: mpsc::Sender<String>) {
+        self.checking = false;
+        self.checking_since = None;
+        self.key_repeater.clear();
+        self.password_input.clear();
+        self.password_input.revealed = false;
+        self.password_input.masked = !echo;
+        let text = text.trim().trim_end_matches(':').trim_end().to_string();
+        self.auth_prompt = Some(AuthPrompt { text, reply });
+        self.last_input = Instant::now();
+        self.mark_primary_dirty();
+    }
+
+    /// Gives up on a pending question; the worker then ends the attempt as cancelled.
+    fn withdraw_auth_prompt(&mut self) {
+        if self.auth_prompt.take().is_some() {
+            self.password_input.clear();
+            self.password_input.masked = true;
+            self.password_input.revealed = false;
+            // Until the worker reports back, no new attempt can start.
+            self.checking = true;
+            self.checking_since = Some(Instant::now());
+        }
+    }
+
+    /// The attempt is over: the field takes a password again.
+    fn end_auth_attempt(&mut self) {
+        self.checking = false;
+        self.checking_since = None;
+        self.auth_rx = None;
+        self.auth_prompt = None;
+        self.auth_info.clear();
+        self.password_input.masked = true;
     }
 
     fn switch_kb_layout(&mut self) {
@@ -312,7 +364,30 @@ impl LockApp {
     fn submit_password(&mut self) {
         // Enter on an empty field (e.g. the key press that woke the display) is not an
         // attempt: no helper run, no error, no strike against the throttle.
-        if self.checking || self.password_input.is_empty() {
+        if self.checking {
+            return;
+        }
+        if let Some(prompt) = self.auth_prompt.take() {
+            // Answer to a further question of the running attempt (may be empty).
+            let mut answer = self.password_input.text().to_string();
+            self.password_input.clear();
+            self.password_input.masked = true;
+            self.password_input.revealed = false;
+            self.checking = true;
+            self.checking_since = Some(Instant::now());
+            self.auth_info.clear();
+            if let Err(mpsc::SendError(mut unsent)) = prompt.reply.send(std::mem::take(&mut answer))
+            {
+                unsafe {
+                    for b in unsent.as_bytes_mut() {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
+            }
+            self.mark_primary_dirty();
+            return;
+        }
+        if self.auth_rx.is_some() || self.password_input.is_empty() {
             return;
         }
         if self.throttle.remaining_secs(Instant::now()).is_some() {
@@ -337,7 +412,7 @@ impl LockApp {
         if let Err(err) = thread::Builder::new()
             .name("vexel-lock-auth".into())
             .spawn(move || {
-                let res = verify_password(&user, &pw, demo.as_deref());
+                let res = authenticate(&user, &pw, demo.as_deref(), &tx);
                 // Zeroize password heap buffer immediately after auth check
                 unsafe {
                     for b in pw.as_bytes_mut() {
@@ -346,7 +421,7 @@ impl LockApp {
                 }
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 drop(pw);
-                let _ = tx.send(res);
+                let _ = tx.send(AuthEvent::Done(res));
             })
         {
             self.checking = false;
@@ -761,7 +836,10 @@ impl LockApp {
                     },
                 );
             } else {
-                let placeholder = vexel_i18n::t("lock.password_placeholder");
+                let placeholder = match &self.auth_prompt {
+                    Some(prompt) if !prompt.text.is_empty() => prompt.text.clone(),
+                    _ => vexel_i18n::t("lock.password_placeholder"),
+                };
                 let caps_str = vexel_i18n::t("ux.caps_lock");
                 let caps_opt = if self.modifiers.caps_lock {
                     Some(caps_str.as_str())
@@ -855,10 +933,16 @@ impl LockApp {
                         ..Default::default()
                     },
                 );
-            } else if !self.fprint_hint.is_empty() {
+            } else if !self.auth_info.is_empty() || !self.fprint_hint.is_empty() {
+                // A message from the running PAM attempt outranks the fingerprint hint.
+                let hint = if self.auth_info.is_empty() {
+                    &self.fprint_hint
+                } else {
+                    &self.auth_info
+                };
                 self.text_engine.draw_text_ellipsized(
                     &mut canvas,
-                    &self.fprint_hint,
+                    hint,
                     (card_x + 14.0 * scale) as i32,
                     (btn_y + btn_h + 8.0 * scale) as i32,
                     (card_w - 28.0 * scale) as i32,
@@ -1221,6 +1305,7 @@ impl KeyboardHandler for LockApp {
             }
             TextInputEvent::Cancelled => {
                 self.key_repeater.clear();
+                self.withdraw_auth_prompt();
                 self.password_input.clear();
                 self.error_msg.clear();
                 self.mark_primary_dirty();
@@ -1399,6 +1484,16 @@ impl ProvidesRegistryState for LockApp {
 }
 
 fn main() {
+    // `vexel-lock --pam-helper USER`: one PAM conversation over stdin/stdout (see pam.rs).
+    // Checked before anything else so that the helper stays a small, short-lived process.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some(pam::HELPER_FLAG) {
+            let user = args.next().unwrap_or_else(current_username);
+            std::process::exit(pam::helper_main(&user));
+        }
+    }
+
     vexel_ui::mem::tune_allocator();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1495,6 +1590,8 @@ fn main() {
         checking_since: None,
         last_busy_frame: Instant::now(),
         auth_rx: None,
+        auth_prompt: None,
+        auth_info: String::new(),
         fprint_rx,
         fprint,
         fprint_hint: String::new(),
@@ -1622,46 +1719,61 @@ fn main() {
             break;
         }
 
-        // Check async auth result
-        if let Some(rx) = &app.auth_rx {
+        // Check async auth events (several may be queued: message, prompt, verdict)
+        let mut auth_unlocked = false;
+        while let Some(rx) = &app.auth_rx {
             match rx.try_recv() {
-                Ok(res) => {
-                    app.checking = false;
-                    app.checking_since = None;
-                    app.auth_rx = None;
+                Ok(AuthEvent::Prompt { text, echo, reply }) => {
+                    app.show_auth_prompt(text, echo, reply);
+                }
+                Ok(AuthEvent::Message { text, is_error }) => {
+                    if is_error {
+                        app.error_msg = text;
+                        app.error_until = Some(Instant::now() + Duration::from_secs(6));
+                    } else {
+                        app.auth_info = text;
+                    }
+                    app.mark_primary_dirty();
+                }
+                Ok(AuthEvent::Done(res)) => {
+                    app.end_auth_attempt();
                     match res {
                         AuthResult::Success => {
-                            info!("vexel-lock unlocked successfully");
-                            // Dropping the verifier kills fprintd-verify and frees the reader.
-                            app.fprint = None;
-                            if let Some(lock) = app.session_lock.take() {
-                                lock.unlock();
-                                let _ = event_queue.roundtrip(&mut app);
-                            }
-                            app.unlocked = true;
-                            break;
+                            auth_unlocked = true;
                         }
                         AuthResult::Failed(msg) => {
                             app.throttle.record_failure(Instant::now());
                             app.error_msg = msg;
                             app.error_until = Some(Instant::now() + Duration::from_secs(4));
                             app.error_shake_start = Some(Instant::now());
-                            app.mark_primary_dirty();
                         }
+                        AuthResult::Cancelled => {}
                     }
+                    app.mark_primary_dirty();
+                    break;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    app.checking = false;
-                    app.checking_since = None;
-                    app.auth_rx = None;
+                    app.end_auth_attempt();
                     app.throttle.record_failure(Instant::now());
                     app.error_msg = vexel_i18n::t("lock.wrong_password");
                     app.error_until = Some(Instant::now() + Duration::from_secs(4));
                     app.error_shake_start = Some(Instant::now());
                     app.mark_primary_dirty();
+                    break;
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
             }
+        }
+        if auth_unlocked {
+            info!("vexel-lock unlocked successfully");
+            // Dropping the verifier kills fprintd-verify and frees the reader.
+            app.fprint = None;
+            if let Some(lock) = app.session_lock.take() {
+                lock.unlock();
+                let _ = event_queue.roundtrip(&mut app);
+            }
+            app.unlocked = true;
+            break;
         }
 
         // The clock shows minutes: refresh at each minute boundary (timerfd, also fires
