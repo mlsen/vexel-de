@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use vte::{Params, Perform};
 
 const MAX_SCROLLBACK: usize = 5000;
+/// Longest window/tab title taken from OSC 0/2.
+const MAX_TITLE_CHARS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TermColor {
@@ -572,7 +574,9 @@ impl TerminalGrid {
                 1 => self.flags.bold = true,
                 2 => self.flags.dim = true,
                 3 => self.flags.italic = true,
-                4 => self.flags.underline = true,
+                // `4:0` switches underlining off; `4:1`..`4:5` are underline styles.
+                4 => self.flags.underline = sub.get(1) != Some(&0),
+                21 => self.flags.underline = true,
                 7 => self.flags.inverse = true,
                 9 => self.flags.strikethrough = true,
                 22 => {
@@ -597,6 +601,11 @@ impl TerminalGrid {
                     }
                 }
                 49 => self.bg = TermColor::DefaultBg,
+                58 => {
+                    // Underline colour (not drawn): consume its parameters, or
+                    // `58;2;r;g;b` would be read as dim plus three more SGR codes.
+                    let _ = parse_extended_color(sub, &mut iter);
+                }
                 90..=97 => self.fg = TermColor::Indexed((code - 90 + 8) as u8),
                 100..=107 => self.bg = TermColor::Indexed((code - 100 + 8) as u8),
                 _ => {}
@@ -768,7 +777,10 @@ impl Perform for TerminalGrid {
                 if let Ok(title) = std::str::from_utf8(params[1]) {
                     let trimmed = title.trim();
                     if !trimmed.is_empty() {
-                        self.title = trimmed.to_string();
+                        // The title ends up in `xdg_toplevel.set_title`; a Wayland message
+                        // can't carry more than 4 KiB, so an oversized title from the
+                        // program's output would cost the connection.
+                        self.title = trimmed.chars().take(MAX_TITLE_CHARS).collect();
                     }
                 }
             }
@@ -1044,7 +1056,12 @@ impl Perform for TerminalGrid {
         }
     }
 
-    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        // With an intermediate it is another command (`ESC # 8` DECALN, `ESC ( 7` charset
+        // designation), not save/restore cursor, index or reset.
+        if !intermediates.is_empty() {
+            return;
+        }
         match byte {
             b'7' => {
                 self.saved_cursor = Some(SavedCursor {
@@ -1157,6 +1174,156 @@ mod tests {
         assert_eq!(grid.cells[0][9].ch, ' ');
         assert_eq!(grid.cells[1][0].ch, '😀');
         assert_eq!(grid.cells[1][1].ch, WIDE_SPACER);
+        assert_eq!((grid.cursor_row, grid.cursor_col), (1, 2));
+    }
+
+    /// Deterministic pseudo-random stream of escape-sequence fragments, with resizes in
+    /// between: whatever a program prints, the grid must neither panic nor leave the cursor
+    /// or a row outside its bounds.
+    #[test]
+    fn hostile_output_never_panics() {
+        let fragments: &[&[u8]] = &[
+            b"\x1b[",
+            b"\x1b[",
+            b"\x1b[?",
+            b"\x1b]",
+            b"\x1b",
+            b"\x1b(",
+            b"\x1b#",
+            b";",
+            b";",
+            b":",
+            b"65535",
+            b"0",
+            b"1",
+            b"2",
+            b"3",
+            b"5",
+            b"9",
+            b"38",
+            b"48",
+            b"58",
+            b"h",
+            b"l",
+            b"r",
+            b"H",
+            b"J",
+            b"K",
+            b"L",
+            b"M",
+            b"@",
+            b"P",
+            b"X",
+            b"S",
+            b"T",
+            b"A",
+            b"B",
+            b"C",
+            b"D",
+            b"E",
+            b"F",
+            b"G",
+            b"d",
+            b"m",
+            b"n",
+            b"c",
+            b"s",
+            b"u",
+            b"\r",
+            b"\n",
+            b"\t",
+            b"\x08",
+            "\u{65e5}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+            "e\u{301}".as_bytes(),
+            b"abc",
+            b"1049",
+            b"47",
+            b"1047",
+            b"7",
+            b"8",
+            b"25",
+            b"\x1bM",
+            b"\x1bD",
+            b"\x1bE",
+            b"\x1bc",
+            b"\x1b7",
+            b"\x1b8",
+            b"\x07",
+            b" q",
+            b"\x1bP",
+            b"\x1b\\",
+            b"\x18",
+            b"\xff\xfe",
+            b"\x9b",
+            b"xxxxxxxxxxxxxxxxxxxxxxxx",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut grid = TerminalGrid::new(20, 6);
+        grid.set_max_scrollback(500);
+        let mut parser = vte::Parser::new();
+        for round in 0..20_000 {
+            let frag = fragments[(next() % fragments.len() as u64) as usize];
+            parser.advance(&mut grid, frag);
+            if round % 97 == 0 {
+                let cols = (next() % 40) as usize;
+                let rows = (next() % 12) as usize;
+                grid.resize(cols, rows);
+            }
+            assert!(grid.cursor_row < grid.rows && grid.cursor_col < grid.cols);
+            assert_eq!(grid.cells.len(), grid.rows);
+            assert!(grid.cells.iter().all(|r| r.len() == grid.cols));
+            assert!(grid.scrollback.len() <= grid.max_scrollback);
+            assert!(grid.scroll_offset <= grid.scrollback.len());
+            assert!(grid.outgoing_responses.len() <= 64);
+            grid.outgoing_responses.clear();
+        }
+    }
+
+    #[test]
+    fn oversized_title_is_truncated() {
+        let mut grid = TerminalGrid::new(20, 4);
+        let mut seq = b"\x1b]2;".to_vec();
+        seq.extend(std::iter::repeat_n(b'x', 100_000));
+        seq.push(0x07);
+        feed(&mut grid, &seq);
+        assert_eq!(grid.title.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn sgr_underline_styles_and_underline_colour() {
+        let mut grid = TerminalGrid::new(20, 4);
+        feed(&mut grid, b"\x1b[4:3ma\x1b[4:0mb");
+        assert!(grid.cells[0][0].flags.underline);
+        assert!(!grid.cells[0][1].flags.underline);
+        // Underline colour in both notations must not leak into other attributes.
+        feed(
+            &mut grid,
+            b"\x1b[1;31m\x1b[58;2;255;0;0mc\x1b[58:5:9md\x1b[58;5;4me",
+        );
+        for col in 2..5 {
+            let cell = grid.cells[0][col];
+            assert!(cell.flags.bold, "col {col}");
+            assert!(!cell.flags.dim && !cell.flags.underline, "col {col}");
+            assert_eq!(cell.fg, TermColor::Indexed(1), "col {col}");
+        }
+    }
+
+    #[test]
+    fn esc_with_intermediate_is_not_a_cursor_command() {
+        let mut grid = TerminalGrid::new(20, 4);
+        feed(&mut grid, b"\x1b[2;3H\x1b7\x1b[1;1Hab");
+        // DECALN and charset designations end in the same bytes as DECRC / RIS.
+        feed(&mut grid, b"\x1b#8\x1b(7\x1b(c\x1b)M");
+        assert_eq!((grid.cursor_row, grid.cursor_col), (0, 2));
+        assert_eq!(grid.cells[0][0].ch, 'a');
+        feed(&mut grid, b"\x1b8");
         assert_eq!((grid.cursor_row, grid.cursor_col), (1, 2));
     }
 
