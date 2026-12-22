@@ -97,6 +97,10 @@ pub struct EditorBuffer {
     shared_lines: Vec<Arc<str>>,
     saved_undo_depth: Option<usize>,
     last_cua_undo: Option<(std::time::Instant, usize)>,
+    /// The file uses `\r\n` line endings; saving writes them again.
+    crlf: bool,
+    /// The file did not end with a line break; saving does not add one.
+    no_final_newline: bool,
 }
 
 impl EditorBuffer {
@@ -127,6 +131,8 @@ impl EditorBuffer {
             shared_lines: Vec::new(),
             saved_undo_depth: Some(0),
             last_cua_undo: None,
+            crlf: false,
+            no_final_newline: false,
         }
     }
 
@@ -145,6 +151,12 @@ impl EditorBuffer {
             }
             let raw = fs::read_to_string(&path)
                 .map_err(|e| format!("{}: {e}", vexel_i18n::t("ux.edit_read_error")))?;
+            // `lines()` drops the line endings: remember what the file used, so
+            // saving does not rewrite every line of a Windows file (or add a final
+            // line break the file never had).
+            let (n_crlf, n_lf) = (raw.matches("\r\n").count(), raw.matches('\n').count());
+            buf.crlf = n_crlf > 0 && n_crlf * 2 >= n_lf;
+            buf.no_final_newline = !raw.is_empty() && !raw.ends_with('\n');
             let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
             if lines.is_empty() {
                 lines.push(String::new());
@@ -185,7 +197,8 @@ impl EditorBuffer {
             }
             _ => path.clone(),
         };
-        let orig_perms = fs::metadata(&target_path).ok().map(|m| m.permissions());
+        let orig_meta = fs::metadata(&target_path).ok();
+        let orig_perms = orig_meta.as_ref().map(|m| m.permissions());
         if let Some(parent) = target_path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
@@ -200,8 +213,18 @@ impl EditorBuffer {
             }
             self.clamp_cursor();
         }
-        let mut content = self.lines.join("\n");
-        content.push('\n');
+        let content = self.file_content();
+        // Replacing the file by a rename would hand a file of another user to us and
+        // cut it off from its other hard links: such files are written in place.
+        let keep_inode = orig_meta.as_ref().is_some_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.is_file() && (m.nlink() > 1 || m.uid() != unsafe { libc::geteuid() })
+        });
+        if keep_inode {
+            write_in_place(&target_path, content.as_bytes())
+                .map_err(|e| vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())]))?;
+            return Ok(self.saved(&path));
+        }
         let tmp_name = format!(
             ".{}.vexel-edit.{}.tmp",
             target_path
@@ -211,8 +234,29 @@ impl EditorBuffer {
             std::process::id()
         );
         let tmp = target_path.with_file_name(tmp_name);
-        fs::write(&tmp, content.as_bytes())
-            .map_err(|e| vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())]))?;
+        let write_err =
+            |e: std::io::Error| vexel_i18n::tf("edit.err_write", &[("error", &e.to_string())]);
+        let mut file = match fs::File::create(&tmp) {
+            Ok(f) => f,
+            // The folder takes no new files (not ours, /sys, a bind-mounted single
+            // file) but the file itself may be writable.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && orig_meta.is_some() => {
+                write_in_place(&target_path, content.as_bytes()).map_err(write_err)?;
+                return Ok(self.saved(&path));
+            }
+            Err(e) => return Err(write_err(e)),
+        };
+        // Synced before the rename: after a power cut the name must not point at an
+        // empty file. A failed write (disk full) leaves the original untouched.
+        if let Err(e) = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(write_err(e));
+        }
+        drop(file);
         if let Some(perms) = orig_perms {
             let _ = fs::set_permissions(&tmp, perms);
         }
@@ -220,16 +264,32 @@ impl EditorBuffer {
             let _ = fs::remove_file(&tmp);
             vexel_i18n::tf("edit.err_rename", &[("error", &e.to_string())])
         })?;
+        Ok(self.saved(&path))
+    }
+
+    /// The buffer as file content, with the line endings the file came with.
+    fn file_content(&self) -> String {
+        let eol = if self.crlf { "\r\n" } else { "\n" };
+        let mut content = self.lines.join(eol);
+        // An empty buffer is an empty file, not a file holding one line break.
+        if !self.no_final_newline && !content.is_empty() {
+            content.push_str(eol);
+        }
+        content
+    }
+
+    /// Bookkeeping after the content reached the disk; returns the status line.
+    fn saved(&mut self, path: &Path) -> String {
         self.modified = false;
         self.saved_undo_depth = Some(self.undo_stack.len());
         self.refresh_git_diff();
-        Ok(vexel_i18n::tf(
+        vexel_i18n::tf(
             "edit.written_lines",
             &[
                 ("path", &path.display().to_string()),
                 ("lines", &self.lines.len().to_string()),
             ],
-        ))
+        )
     }
 
     pub fn line_char_len(&self, row: usize) -> usize {
@@ -1225,6 +1285,16 @@ pub fn read_wayland_clipboard() -> Option<String> {
     vexel_ui::read_clipboard_text()
 }
 
+/// Overwrites `path` itself (same inode: owner, hard links and permissions stay).
+fn write_in_place(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(content)?;
+    f.sync_all()
+}
+
 /// Byte offset of the first ASCII-case-insensitive match of `needle_lower` (already lowercase)
 /// in `hay` at or after `from`. Matches start on char boundaries because the needle's first
 /// byte is never a UTF-8 continuation byte.
@@ -1260,6 +1330,90 @@ mod tests {
         buf.col = 4;
         assert_eq!(buf.search_match_stats(), (2, 4));
         assert_eq!(find_ascii_ci(b"abc", b"abcd", 0), None);
+    }
+
+    fn save_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vexel-edit-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saving_keeps_line_endings_and_the_missing_final_newline() {
+        let dir = save_dir("eol");
+        for (name, raw) in [
+            ("win.txt", "eins\r\nzwei\r\n"),
+            ("win-open.txt", "eins\r\nzwei"),
+            ("unix.txt", "eins\nzwei\n"),
+            ("open.txt", "eins\nzwei"),
+            ("blank-end.txt", "eins\n\n"),
+            ("empty.txt", ""),
+            ("bom.txt", "\u{feff}ä\n"),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, raw).unwrap();
+            let mut buf = EditorBuffer::from_file(path.clone()).unwrap();
+            buf.save(None).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw, "{name}");
+        }
+        // An edit keeps the style too.
+        let path = dir.join("win.txt");
+        let mut buf = EditorBuffer::from_file(path.clone()).unwrap();
+        buf.lines.push("drei".into());
+        buf.save(None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "eins\r\nzwei\r\ndrei\r\n"
+        );
+        // No temp file stays behind.
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_keeps_hard_links_symlinks_and_permissions() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = save_dir("inode");
+        let (file, hard, soft) = (dir.join("a.sh"), dir.join("hard"), dir.join("soft"));
+        fs::write(&file, "old\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::hard_link(&file, &hard).unwrap();
+        std::os::unix::fs::symlink(&file, &soft).unwrap();
+
+        let mut buf = EditorBuffer::from_file(soft.clone()).unwrap();
+        buf.lines = vec!["new".into()];
+        buf.save(None).unwrap();
+        assert!(fs::symlink_metadata(&soft)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&hard).unwrap(), "new\n");
+        let meta = fs::metadata(&file).unwrap();
+        assert_eq!(meta.nlink(), 2);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o750);
+
+        // A writable file in a folder that takes no new files is written in place.
+        if unsafe { libc::geteuid() } != 0 {
+            let locked = dir.join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            let f = locked.join("conf");
+            fs::write(&f, "a\n").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            let mut buf = EditorBuffer::from_file(f.clone()).unwrap();
+            buf.lines = vec!["b".into()];
+            let res = buf.save(None);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            res.unwrap();
+            assert_eq!(fs::read_to_string(&f).unwrap(), "b\n");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
