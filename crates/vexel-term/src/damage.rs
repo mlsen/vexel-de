@@ -21,7 +21,7 @@ pub struct RowKey {
     pub cells: Vec<Cell>,
     /// Column of the cursor if it is visible in this row.
     pub cursor_col: Option<usize>,
-    /// Selected columns `c0..=c1` of this row (selection is tied to screen positions).
+    /// Selected columns `c0..=c1` of this row.
     pub selection: Option<(usize, usize)>,
     pub hash: u64,
     /// Some glyph in this row inks above its cell (into the band above).

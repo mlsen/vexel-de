@@ -2359,7 +2359,8 @@ impl PointerHandler for TermApp {
                                         pane.grid.rows,
                                     ) {
                                         if let Some((start, _)) = pane.grid.selection {
-                                            pane.grid.selection = Some((start, pos));
+                                            let end = pane.grid.abs_pos(pos);
+                                            pane.grid.selection = Some((start, end));
                                             self.dirty = true;
                                         }
                                     }
@@ -2565,9 +2566,11 @@ impl PointerHandler for TermApp {
                                     }
                                 }
                                 // Shift+Click extends existing selection
+                                // Selections live in absolute lines (scrollback included).
+                                let sel_pos = pane.grid.abs_pos(pos);
                                 if self.modifiers.shift {
                                     if let Some((start, _)) = pane.grid.selection {
-                                        pane.grid.selection = Some((start, pos));
+                                        pane.grid.selection = Some((start, sel_pos));
                                         self.selecting = true;
                                         self.dirty = true;
                                         continue;
@@ -2587,11 +2590,11 @@ impl PointerHandler for TermApp {
                                     let end_col = pane.grid.cols.saturating_sub(1);
                                     pane.grid.selection = Some((
                                         GridPos {
-                                            row: pos.row,
+                                            row: sel_pos.row,
                                             col: 0,
                                         },
                                         GridPos {
-                                            row: pos.row,
+                                            row: sel_pos.row,
                                             col: end_col,
                                         },
                                     ));
@@ -2610,18 +2613,18 @@ impl PointerHandler for TermApp {
                                         }
                                         pane.grid.selection = Some((
                                             GridPos {
-                                                row: pos.row,
+                                                row: sel_pos.row,
                                                 col: c0,
                                             },
                                             GridPos {
-                                                row: pos.row,
+                                                row: sel_pos.row,
                                                 col: c1,
                                             },
                                         ));
                                     }
                                     self.selecting = false;
                                 } else {
-                                    pane.grid.selection = Some((pos, pos));
+                                    pane.grid.selection = Some((sel_pos, sel_pos));
                                     self.selecting = true;
                                 }
                                 self.dirty = true;

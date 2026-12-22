@@ -1739,11 +1739,13 @@ fn row_key(grid: &TerminalGrid, row: usize, cursor_vis: bool) -> RowKey {
 /// Columns of `row` that `TerminalGrid::is_selected` reports, as an inclusive range.
 fn row_selection(grid: &TerminalGrid, row: usize) -> Option<(usize, usize)> {
     let (start, end) = grid.normalized_selection()?;
-    if row < start.row || row > end.row {
+    // Selection rows are absolute lines; `row` is a row of the current view.
+    let line = grid.abs_line_for_visible_row(row);
+    if line < start.row || line > end.row {
         return None;
     }
-    let c0 = if row == start.row { start.col } else { 0 };
-    let c1 = if row == end.row { end.col } else { usize::MAX };
+    let c0 = if line == start.row { start.col } else { 0 };
+    let c1 = if line == end.row { end.col } else { usize::MAX };
     Some((c0, c1))
 }
 
@@ -2431,6 +2433,29 @@ mod tests {
             feed(&mut a, format!("\x1b[2;2Htick {i}").as_bytes());
             let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &a), (2, &b)], 1);
             assert_ne!(d, FrameDamage::Full);
+        }
+    }
+
+    #[test]
+    fn selection_scrolls_with_the_output_incrementally() {
+        let mut scene = Scene::new(1.0, 1.0);
+        let tree = SplitNode::leaf(1);
+        let mut grid = scene.grid_for(&tree, 1);
+        fill_screen(&mut grid);
+        let mut r = TermRenderer::new();
+        let mut canvas = Canvas::new(W, H).unwrap();
+        let a = grid.abs_pos(GridPos { row: 6, col: 3 });
+        let b = grid.abs_pos(GridPos { row: 8, col: 12 });
+        grid.selection = Some((a, b));
+        scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        for i in 0..4 {
+            // The highlighted text moves up with each new line; no full repaint needed,
+            // and the result must equal a from-scratch frame (`step` checks that).
+            feed(&mut grid, format!("\r\nnew line {i}").as_bytes());
+            let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+            assert_ne!(d, FrameDamage::Full);
+            assert!(grid.is_selected(6 - (i + 1), 5));
+            assert!(!grid.is_selected(8, 5));
         }
     }
 

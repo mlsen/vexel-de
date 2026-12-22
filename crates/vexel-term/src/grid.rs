@@ -111,6 +111,9 @@ pub struct TerminalGrid {
     pub bell_count: u64,
     pub outgoing_responses: Vec<Vec<u8>>,
 
+    /// Selection anchor and moving end. Their `row` is an absolute line (see
+    /// [`TerminalGrid::abs_line_for_visible_row`]), not a screen row: the selection stays on
+    /// its text while output scrolls it up or the user scrolls the view.
     pub selection: Option<(GridPos, GridPos)>,
 }
 
@@ -233,13 +236,38 @@ impl TerminalGrid {
         self.max_scrollback = limit.clamp(500, 50_000);
         while self.scrollback.len() > self.max_scrollback {
             self.scrollback.pop_front();
+            self.selection_lines_dropped(1);
         }
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+    }
+
+    /// The oldest `n` scrollback lines are gone: every absolute line index moved down by
+    /// `n`. Keeps the selection on its text and cuts off what was dropped.
+    fn selection_lines_dropped(&mut self, n: usize) {
+        let Some((a, b)) = self.selection else {
+            return;
+        };
+        if a.row < n && b.row < n {
+            self.selection = None;
+            return;
+        }
+        let shift = |p: GridPos| {
+            if p.row < n {
+                GridPos { row: 0, col: 0 }
+            } else {
+                GridPos {
+                    row: p.row - n,
+                    col: p.col,
+                }
+            }
+        };
+        self.selection = Some((shift(a), shift(b)));
     }
 
     fn push_scrollback(&mut self, line: Vec<Cell>) {
         while self.scrollback.len() >= self.max_scrollback {
             self.scrollback.pop_front();
+            self.selection_lines_dropped(1);
         }
         self.scrollback.push_back(line);
         if self.scroll_offset > 0 {
@@ -280,19 +308,49 @@ impl TerminalGrid {
         }
     }
 
-    pub fn is_selected(&self, row: usize, col: usize) -> bool {
+    /// Is the cell at screen row `vis_row` (of the current view) selected?
+    pub fn is_selected(&self, vis_row: usize, col: usize) -> bool {
         let Some((start, end)) = self.normalized_selection() else {
             return false;
         };
-        let pos = GridPos { row, col };
+        let pos = self.abs_pos(GridPos { row: vis_row, col });
         pos >= start && pos <= end
+    }
+
+    /// Converts a position in the current view into a selection position.
+    pub fn abs_pos(&self, vis: GridPos) -> GridPos {
+        GridPos {
+            row: self.abs_line_for_visible_row(vis.row),
+            col: vis.col,
+        }
+    }
+
+    /// The line with absolute index `abs_line`, in the scrollback or on the screen.
+    fn line_at_abs(&self, abs_line: usize) -> Option<&[Cell]> {
+        if self.is_alt_screen() {
+            return self.cells.get(abs_line).map(|r| r.as_slice());
+        }
+        let sb_len = self.scrollback.len();
+        if abs_line < sb_len {
+            self.scrollback.get(abs_line).map(|r| r.as_slice())
+        } else {
+            self.cells.get(abs_line - sb_len).map(|r| r.as_slice())
+        }
+    }
+
+    fn total_lines(&self) -> usize {
+        if self.is_alt_screen() {
+            self.rows
+        } else {
+            self.scrollback.len() + self.rows
+        }
     }
 
     pub fn extract_selected_text(&self) -> Option<String> {
         let (start, end) = self.normalized_selection()?;
         let mut out = String::new();
-        for r in start.row..=end.row.min(self.rows.saturating_sub(1)) {
-            let Some(line) = self.visible_row(r) else {
+        for r in start.row..=end.row.min(self.total_lines().saturating_sub(1)) {
+            let Some(line) = self.line_at_abs(r) else {
                 continue;
             };
             let c0 = if r == start.row { start.col } else { 0 };
@@ -460,6 +518,7 @@ impl TerminalGrid {
         if save_sb {
             for _ in 0..n {
                 let mut recycled = if self.scrollback.len() >= self.max_scrollback {
+                    self.selection_lines_dropped(1);
                     self.scrollback.pop_front()
                 } else {
                     None
@@ -933,6 +992,7 @@ impl Perform for TerminalGrid {
                         }
                         self.scrollback.clear();
                         self.scroll_offset = 0;
+                        self.selection = None;
                     }
                     _ => {}
                 }
@@ -1325,6 +1385,66 @@ mod tests {
         assert_eq!(grid.cells[0][0].ch, 'a');
         feed(&mut grid, b"\x1b8");
         assert_eq!((grid.cursor_row, grid.cursor_col), (1, 2));
+    }
+
+    #[test]
+    fn selection_stays_on_its_text_while_output_scrolls() {
+        let mut grid = TerminalGrid::new(20, 4);
+        grid.set_max_scrollback(500);
+        feed(&mut grid, b"one\r\ntwo\r\nthree\r\nfour");
+        // "two" on screen row 1, selected like a drag would.
+        let a = grid.abs_pos(GridPos { row: 1, col: 0 });
+        let b = grid.abs_pos(GridPos { row: 1, col: 2 });
+        grid.selection = Some((a, b));
+        assert!(grid.is_selected(1, 1));
+
+        // Three more lines push "two" into the scrollback.
+        feed(&mut grid, b"\r\nfive\r\nsix\r\nseven");
+        assert_eq!(grid.extract_selected_text().as_deref(), Some("two"));
+        assert!(
+            !grid.is_selected(1, 1),
+            "highlight stayed on the screen row"
+        );
+        // Scrolled back, the highlight is where the text is now.
+        grid.scroll_view(3);
+        assert!(grid.is_selected(1, 1));
+        grid.scroll_view(-3);
+
+        // A selection can span scrollback and screen.
+        let end = grid.abs_pos(GridPos { row: 3, col: 4 });
+        grid.selection = Some((a, end));
+        assert_eq!(
+            grid.extract_selected_text().as_deref(),
+            Some("two\nthree\nfour\nfive\nsix\nseven")
+        );
+    }
+
+    #[test]
+    fn selection_follows_when_the_scrollback_drops_lines() {
+        let mut grid = TerminalGrid::new(20, 4);
+        grid.set_max_scrollback(500);
+        for i in 0..503 {
+            feed(&mut grid, format!("line {i}\r\n").as_bytes());
+        }
+        assert_eq!(grid.scrollback.len(), 500);
+        // Select "line 502" (last written line, screen row 2) and the oldest line.
+        let newest = grid.abs_pos(GridPos { row: 2, col: 0 });
+        grid.selection = Some((
+            newest,
+            GridPos {
+                row: newest.row,
+                col: 7,
+            },
+        ));
+        assert_eq!(grid.extract_selected_text().as_deref(), Some("line 502"));
+        feed(&mut grid, b"a\r\nb\r\nc\r\n");
+        assert_eq!(grid.extract_selected_text().as_deref(), Some("line 502"));
+
+        grid.selection = Some((GridPos { row: 0, col: 0 }, GridPos { row: 0, col: 3 }));
+        feed(&mut grid, b"d\r\n");
+        assert_eq!(grid.selection, None, "its line left the scrollback");
+        feed(&mut grid, b"\x1b[3J");
+        assert_eq!(grid.scrollback.len(), 0);
     }
 
     #[test]
