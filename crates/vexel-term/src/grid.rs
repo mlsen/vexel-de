@@ -70,6 +70,190 @@ impl Default for Cell {
     }
 }
 
+/// One row of the screen or of the scrollback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    cells: Vec<Cell>,
+    /// The line goes on in the next row: the terminal broke it at the right margin (soft
+    /// wrap), the program did not end it. A change of width joins such rows again.
+    pub wrapped: bool,
+    /// The last cell of this wrapped row is padding: a double-width character did not fit
+    /// there and went to the next row whole.
+    pub wrap_pad: bool,
+}
+
+impl Row {
+    fn blank(cols: usize) -> Self {
+        Self {
+            cells: vec![Cell::default(); cols],
+            wrapped: false,
+            wrap_pad: false,
+        }
+    }
+
+    /// Makes the row `cols` cells of `blank` and a line of its own.
+    fn reset(&mut self, cols: usize, blank: Cell) {
+        self.cells.clear();
+        self.cells.resize(cols, blank);
+        self.end_line();
+    }
+
+    /// The row no longer continues in the next one (its end was erased or overwritten).
+    fn end_line(&mut self) {
+        self.wrapped = false;
+        self.wrap_pad = false;
+    }
+
+    /// Nothing was ever written here.
+    fn is_blank(&self) -> bool {
+        !self.wrapped && self.cells.iter().all(|c| *c == Cell::default())
+    }
+}
+
+impl std::ops::Deref for Row {
+    type Target = Vec<Cell>;
+    fn deref(&self) -> &Vec<Cell> {
+        &self.cells
+    }
+}
+
+impl std::ops::DerefMut for Row {
+    fn deref_mut(&mut self) -> &mut Vec<Cell> {
+        &mut self.cells
+    }
+}
+
+/// A position to find again after [`reflow_rows`].
+#[derive(Debug, Clone, Copy)]
+struct ReflowPoint {
+    /// Index of the row: among the rows fed in, afterwards among the rows put out.
+    row: usize,
+    /// Cell within the row. One past the last cell is a cursor whose wrap is pending.
+    col: usize,
+    /// Result only: `col` is the last column and the wrap is pending.
+    pending: bool,
+}
+
+/// Re-wraps `rows` to `new_cols` columns and appends them to `out`.
+///
+/// Rows flagged [`Row::wrapped`] are joined with the row after them and broken again at
+/// the new width; a line the program ended stays a line. Double-width characters are
+/// never split. `points` are moved along with the cells they are on.
+///
+/// One pass over the rows; only lines that are wrapped or no longer fit are copied.
+fn reflow_rows(
+    rows: impl Iterator<Item = Row>,
+    new_cols: usize,
+    points: &mut [ReflowPoint],
+    out: &mut VecDeque<Row>,
+) {
+    debug_assert!(new_cols >= 2, "a double-width character needs two columns");
+    let blank = Cell::default();
+    let wanted: Vec<ReflowPoint> = points.to_vec();
+    let mut rows = rows.enumerate().peekable();
+    // The cells of one logical line, the points on it (index, offset) and where its new
+    // rows start.
+    let mut line: Vec<Cell> = Vec::new();
+    let mut on_line: Vec<(usize, usize)> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+
+    while let Some((mut idx, mut row)) = rows.next() {
+        // A line of one row that fits (nearly all of them): keep the row as it is.
+        let fits = !row.wrapped
+            && row.iter().skip(new_cols).all(|c| *c == blank)
+            && wanted.iter().all(|p| p.row != idx || p.col < new_cols);
+        if fits {
+            for (point, old) in points.iter_mut().zip(&wanted) {
+                if old.row == idx {
+                    *point = ReflowPoint {
+                        row: out.len(),
+                        ..*old
+                    };
+                }
+            }
+            row.resize(new_cols, blank);
+            row.end_line();
+            out.push_back(row);
+            continue;
+        }
+
+        line.clear();
+        on_line.clear();
+        loop {
+            let last = !row.wrapped || rows.peek().is_none();
+            let mut take = row.len();
+            if last {
+                // Unwritten cells at the end of the line are not part of it.
+                while take > 0 && row[take - 1] == blank {
+                    take -= 1;
+                }
+            } else if row.wrap_pad {
+                take = take.saturating_sub(1);
+            }
+            for (i, old) in wanted.iter().enumerate() {
+                if old.row == idx {
+                    // The cursor may stand behind the end of the line.
+                    let col = if last { old.col } else { old.col.min(take) };
+                    on_line.push((i, line.len() + col));
+                }
+            }
+            line.extend_from_slice(&row[..take]);
+            if last {
+                break;
+            }
+            match rows.next() {
+                Some(next) => (idx, row) = next,
+                None => break,
+            }
+        }
+        let reach = on_line.iter().map(|&(_, off)| off).max().unwrap_or(0);
+        if line.len() < reach {
+            line.resize(reach, blank);
+        }
+
+        starts.clear();
+        let first_out = out.len();
+        let mut start = 0;
+        loop {
+            starts.push(start);
+            let mut new_row = Row {
+                cells: Vec::with_capacity(new_cols),
+                wrapped: false,
+                wrap_pad: false,
+            };
+            let mut end = line.len();
+            if end - start > new_cols {
+                end = start + new_cols;
+                new_row.wrapped = true;
+                // A double-width character does not straddle the margin: it goes to the
+                // next row whole and leaves a padding cell behind.
+                if line[end].ch == WIDE_SPACER {
+                    end -= 1;
+                    new_row.wrap_pad = true;
+                }
+            }
+            new_row.cells.extend_from_slice(&line[start..end]);
+            new_row.cells.resize(new_cols, blank);
+            let done = !new_row.wrapped;
+            out.push_back(new_row);
+            if done {
+                break;
+            }
+            start = end;
+        }
+        for &(i, off) in &on_line {
+            let k = starts.partition_point(|&s| s <= off) - 1;
+            let col = off - starts[k];
+            // Behind a full last row: the cursor waits at the margin.
+            points[i] = ReflowPoint {
+                row: first_out + k,
+                col: col.min(new_cols - 1),
+                pending: col >= new_cols,
+            };
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SavedCursor {
     row: usize,
@@ -96,8 +280,8 @@ pub struct GridPos {
 pub struct TerminalGrid {
     pub cols: usize,
     pub rows: usize,
-    pub cells: Vec<Vec<Cell>>,
-    pub scrollback: VecDeque<Vec<Cell>>,
+    pub cells: Vec<Row>,
+    pub scrollback: VecDeque<Row>,
     pub max_scrollback: usize,
     pub scroll_offset: usize,
 
@@ -114,7 +298,7 @@ pub struct TerminalGrid {
     scroll_bottom: usize,
 
     saved_cursor: Option<SavedCursor>,
-    alt_cells: Option<Vec<Vec<Cell>>>,
+    alt_cells: Option<Vec<Row>>,
     alt_saved_cursor: Option<SavedCursor>,
 
     pub title: String,
@@ -167,7 +351,7 @@ impl TerminalGrid {
         Self {
             cols,
             rows,
-            cells: vec![vec![Cell::default(); cols]; rows],
+            cells: vec![Row::blank(cols); rows],
             scrollback: VecDeque::with_capacity(256),
             max_scrollback: MAX_SCROLLBACK,
             scroll_offset: 0,
@@ -211,42 +395,55 @@ impl TerminalGrid {
         }
     }
 
+    /// Changes the size of the screen.
+    ///
+    /// A new width re-wraps the primary screen and its scrollback (see [`reflow_rows`]),
+    /// also while the alternate screen covers it. The alternate screen itself is cut or
+    /// padded: the program that owns it repaints on `SIGWINCH`.
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
         let new_cols = new_cols.max(10);
         let new_rows = new_rows.max(2);
         if new_cols == self.cols && new_rows == self.rows {
             return;
         }
+        let old_cols = self.cols;
 
-        for row in &mut self.cells {
-            row.resize(new_cols, Cell::default());
+        // Bring the primary screen and its cursor to the front for its own resize.
+        let alt = self.alt_cells.take().map(|primary| {
+            let alt_cells = std::mem::replace(&mut self.cells, primary);
+            let alt_cursor = (self.cursor_row, self.cursor_col, self.wrap_pending);
+            let (row, col) = match self.alt_saved_cursor {
+                Some(sc) => (sc.row, sc.col),
+                None => (self.last_used_row(), 0),
+            };
+            self.cursor_row = row.min(self.rows - 1);
+            self.cursor_col = col.min(self.cols - 1);
+            self.wrap_pending = false;
+            (alt_cells, alt_cursor)
+        });
+
+        if new_cols != old_cols {
+            self.reflow(new_cols);
         }
-        if new_rows > self.rows {
-            for _ in self.rows..new_rows {
-                self.cells.push(vec![Cell::default(); new_cols]);
-            }
-        } else if new_rows < self.rows {
-            // Preserve scrolled-off top lines into scrollback on primary screen
-            let drop_count = self.rows - new_rows;
-            let excess_above_cursor = self.cursor_row.saturating_sub(new_rows - 1);
-            let push_top = excess_above_cursor.min(drop_count);
-            for _ in 0..push_top {
-                if !self.cells.is_empty() {
-                    let top = self.cells.remove(0);
-                    if !self.is_alt_screen() {
-                        self.push_scrollback(top);
-                    }
-                }
-            }
-            self.cells.truncate(new_rows);
-            self.cursor_row = self.cursor_row.saturating_sub(push_top).min(new_rows - 1);
+        for row in self.set_row_count(new_rows) {
+            self.push_scrollback(row);
         }
 
-        if let Some(ref mut alt) = self.alt_cells {
-            for row in alt.iter_mut() {
+        if let Some((alt_cells, (row, col, pending))) = alt {
+            if let Some(sc) = self.alt_saved_cursor.as_mut() {
+                sc.row = self.cursor_row;
+                sc.col = self.cursor_col;
+            }
+            let primary = std::mem::replace(&mut self.cells, alt_cells);
+            self.alt_cells = Some(primary);
+            (self.cursor_row, self.cursor_col) = (row, col);
+            self.wrap_pending = pending && new_cols == old_cols;
+            for row in &mut self.cells {
                 row.resize(new_cols, Cell::default());
+                row.end_line();
             }
-            alt.resize(new_rows, vec![Cell::default(); new_cols]);
+            // What leaves the alternate screen at the top is gone, it has no scrollback.
+            self.set_row_count(new_rows);
         }
 
         self.cols = new_cols;
@@ -255,9 +452,87 @@ impl TerminalGrid {
         self.cursor_row = self.cursor_row.min(new_rows - 1);
         self.scroll_top = 0;
         self.scroll_bottom = new_rows - 1;
-        self.wrap_pending = false;
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
         self.selection = None;
+    }
+
+    /// The last row of the screen that holds output; the rows below it were never used.
+    fn last_used_row(&self) -> usize {
+        self.cells.iter().rposition(|r| !r.is_blank()).unwrap_or(0)
+    }
+
+    /// Re-wraps scrollback and screen (`self.cells`, which must be the primary screen) to
+    /// `new_cols` columns. The cursor stays on its character.
+    ///
+    /// Lines that need more rows first use the unused rows at the bottom of the screen;
+    /// only then does the top of the screen move into the scrollback. Lines that need
+    /// fewer rows pull it back, so the cursor keeps its screen row where it can.
+    fn reflow(&mut self, new_cols: usize) {
+        let sb_len = self.scrollback.len();
+        let used = self.last_used_row().max(self.cursor_row) + 1;
+        let mut points = [
+            ReflowPoint {
+                row: sb_len + self.cursor_row,
+                col: self.cursor_col + usize::from(self.wrap_pending),
+                pending: false,
+            },
+            // The first row of the screen.
+            ReflowPoint {
+                row: sb_len,
+                col: 0,
+                pending: false,
+            },
+            // The first row of the view, to keep a scrolled-back view where it is.
+            ReflowPoint {
+                row: sb_len - self.scroll_offset.min(sb_len),
+                col: 0,
+                pending: false,
+            },
+        ];
+        let mut out = VecDeque::with_capacity(sb_len + self.rows);
+        let rows = self.scrollback.drain(..).chain(self.cells.drain(..used));
+        reflow_rows(rows, new_cols, &mut points, &mut out);
+        let [cursor, screen_top, view_top] = points;
+
+        let keeps_cursor_row = cursor.row.saturating_sub(self.cursor_row);
+        let shows_last_row = out.len().saturating_sub(self.rows);
+        let mut top = keeps_cursor_row.min(screen_top.row.max(shows_last_row));
+        if out.len() > top + self.rows {
+            // Output below the cursor would fall off the bottom: move up as far as the
+            // cursor allows. More than a screenful below the cursor is cut off.
+            top = (out.len() - self.rows).min(cursor.row);
+            out.truncate(top + self.rows);
+        }
+        let mut screen: Vec<Row> = out.split_off(top).into();
+        screen.resize(self.rows, Row::blank(new_cols));
+        self.cells = screen;
+        self.scrollback = out;
+        self.cursor_row = cursor.row - top;
+        self.cursor_col = cursor.col;
+        self.wrap_pending = cursor.pending;
+        self.cols = new_cols;
+
+        let dropped = self.scrollback.len().saturating_sub(self.max_scrollback);
+        self.scrollback.drain(..dropped);
+        if self.scroll_offset > 0 {
+            let view_top = view_top.row.saturating_sub(dropped);
+            self.scroll_offset = self.scrollback.len().saturating_sub(view_top);
+        }
+    }
+
+    /// Gives `self.cells` `new_rows` rows. Rows that have to go are taken from below the
+    /// cursor first; the ones that then still do not fit leave at the top and are returned.
+    fn set_row_count(&mut self, new_rows: usize) -> Vec<Row> {
+        let mut pushed = Vec::new();
+        if new_rows >= self.cells.len() {
+            self.cells.resize(new_rows, Row::blank(self.cols));
+        } else {
+            let push_top = self.cursor_row.saturating_sub(new_rows - 1);
+            pushed = self.cells.drain(..push_top).collect();
+            self.cells.truncate(new_rows);
+            self.cursor_row -= push_top;
+        }
+        pushed
     }
 
     fn blank_cell(&self) -> Cell {
@@ -301,7 +576,7 @@ impl TerminalGrid {
         self.selection = Some((shift(a), shift(b)));
     }
 
-    fn push_scrollback(&mut self, line: Vec<Cell>) {
+    fn push_scrollback(&mut self, line: Row) {
         while self.scrollback.len() >= self.max_scrollback {
             self.scrollback.pop_front();
             self.selection_lines_dropped(1);
@@ -561,20 +836,19 @@ impl TerminalGrid {
                     None
                 };
                 self.cells[top..=bottom].rotate_left(1);
-                let new_row = if let Some(mut r) = recycled.take() {
-                    r.clear();
-                    r.resize(self.cols, blank);
-                    r
-                } else {
-                    vec![blank; self.cols]
-                };
+                let mut new_row = recycled.take().unwrap_or_else(|| Row::blank(0));
+                new_row.reset(self.cols, blank);
                 let evicted = std::mem::replace(&mut self.cells[bottom], new_row);
                 self.push_scrollback(evicted);
             }
         } else {
             self.cells[top..=bottom].rotate_left(n);
             for row in &mut self.cells[(bottom + 1 - n)..=bottom] {
-                row.fill(blank);
+                row.reset(self.cols, blank);
+            }
+            // The row above the region no longer continues in the region's first row.
+            if top > 0 {
+                self.cells[top - 1].end_line();
             }
         }
     }
@@ -587,8 +861,14 @@ impl TerminalGrid {
         let blank = self.blank_cell();
         self.cells[top..=bottom].rotate_right(n);
         for row in &mut self.cells[top..(top + n)] {
-            row.fill(blank);
+            row.reset(self.cols, blank);
         }
+        // Neither the row above the new blank rows nor the region's last row continues
+        // where it did.
+        if top > 0 {
+            self.cells[top - 1].end_line();
+        }
+        self.cells[bottom].end_line();
     }
 
     fn linefeed(&mut self) {
@@ -622,10 +902,7 @@ impl TerminalGrid {
                 flags: self.flags,
             });
         }
-        let prev = std::mem::replace(
-            &mut self.cells,
-            vec![vec![Cell::default(); self.cols]; self.rows],
-        );
+        let prev = std::mem::replace(&mut self.cells, vec![Row::blank(self.cols); self.rows]);
         self.alt_cells = Some(prev);
         self.cursor_row = 0;
         self.cursor_col = 0;
@@ -803,6 +1080,19 @@ fn param_raw(params: &Params, idx: usize, default: usize) -> usize {
 pub const WIDE_SPACER: char = '\0';
 
 impl TerminalGrid {
+    /// The line reached the right margin and continues at the start of the next row.
+    /// `pad`: the last cell stays empty because a double-width character did not fit.
+    fn soft_wrap(&mut self, pad: bool) {
+        // At the bottom of the screen below a scroll region the cursor has no next row
+        // to go to: the text carries on in the same row and nothing is joined later.
+        let advances = self.cursor_row == self.scroll_bottom || self.cursor_row + 1 < self.rows;
+        let row = &mut self.cells[self.cursor_row];
+        row.wrapped = advances;
+        row.wrap_pad = advances && pad;
+        self.cursor_col = 0;
+        self.linefeed();
+    }
+
     /// Overwriting one half of a double-width character orphans the other half:
     /// blank it so neither a stray glyph nor a stray spacer is left behind.
     fn break_wide_pair_at(&mut self, row: usize, col: usize) {
@@ -833,8 +1123,7 @@ impl Perform for TerminalGrid {
         if self.wrap_pending {
             self.wrap_pending = false;
             if self.auto_wrap {
-                self.cursor_col = 0;
-                self.linefeed();
+                self.soft_wrap(false);
             }
         }
         // A wide character that does not fit in the last column wraps whole.
@@ -844,13 +1133,17 @@ impl Perform for TerminalGrid {
                     self.break_wide_pair_at(self.cursor_row, self.cursor_col);
                     self.cells[self.cursor_row][self.cursor_col].ch = ' ';
                 }
-                self.cursor_col = 0;
-                self.linefeed();
+                self.soft_wrap(true);
             } else {
                 self.cursor_col = self.cols - 2;
             }
         }
         if self.cursor_row < self.rows && self.cursor_col < self.cols {
+            if self.cursor_col + width >= self.cols {
+                // The end of the row is written anew; whether the line goes on from here
+                // is decided by the next character.
+                self.cells[self.cursor_row].end_line();
+            }
             let cell = Cell {
                 ch: c,
                 fg: self.fg,
@@ -1041,29 +1334,32 @@ impl Perform for TerminalGrid {
                 let blank = self.blank_cell();
                 match mode {
                     0 => {
-                        for c in self.cursor_col..self.cols {
-                            self.cells[self.cursor_row][c] = blank;
-                        }
-                        for r in (self.cursor_row + 1)..self.rows {
-                            self.cells[r].fill(blank);
+                        let row = &mut self.cells[self.cursor_row];
+                        row[self.cursor_col..].fill(blank);
+                        row.end_line();
+                        for row in &mut self.cells[(self.cursor_row + 1)..] {
+                            row.reset(self.cols, blank);
                         }
                     }
                     1 => {
-                        for r in 0..self.cursor_row {
-                            self.cells[r].fill(blank);
+                        for row in &mut self.cells[..self.cursor_row] {
+                            row.reset(self.cols, blank);
                         }
-                        for c in 0..=self.cursor_col.min(self.cols - 1) {
-                            self.cells[self.cursor_row][c] = blank;
+                        let end = self.cursor_col.min(self.cols - 1);
+                        let row = &mut self.cells[self.cursor_row];
+                        row[..=end].fill(blank);
+                        if end == self.cols - 1 {
+                            row.end_line();
                         }
                     }
                     2 => {
-                        for r in 0..self.rows {
-                            self.cells[r].fill(blank);
+                        for row in &mut self.cells {
+                            row.reset(self.cols, blank);
                         }
                     }
                     3 => {
-                        for r in 0..self.rows {
-                            self.cells[r].fill(blank);
+                        for row in &mut self.cells {
+                            row.reset(self.cols, blank);
                         }
                         self.scrollback.clear();
                         self.scroll_offset = 0;
@@ -1076,13 +1372,20 @@ impl Perform for TerminalGrid {
                 let mode = param_raw(params, 0, 0);
                 let blank = self.blank_cell();
                 let row = &mut self.cells[self.cursor_row];
+                // Erasing the end of the row ends the line there.
                 match mode {
-                    0 => row[self.cursor_col..self.cols].fill(blank),
+                    0 => {
+                        row[self.cursor_col..self.cols].fill(blank);
+                        row.end_line();
+                    }
                     1 => {
                         let end = self.cursor_col.min(self.cols - 1);
                         row[..=end].fill(blank);
+                        if end == self.cols - 1 {
+                            row.end_line();
+                        }
                     }
-                    2 => row.fill(blank),
+                    2 => row.reset(self.cols, blank),
                     _ => {}
                 }
             }
@@ -1106,6 +1409,7 @@ impl Perform for TerminalGrid {
                     row.pop();
                     row.insert(self.cursor_col, blank);
                 }
+                row.end_line();
             }
             'P' => {
                 let n = param_or(params, 0, 1).min(self.cols - self.cursor_col);
@@ -1115,12 +1419,16 @@ impl Perform for TerminalGrid {
                     row.remove(self.cursor_col);
                     row.push(blank);
                 }
+                row.end_line();
             }
             'X' => {
                 let n = param_or(params, 0, 1).min(self.cols - self.cursor_col);
                 let blank = self.blank_cell();
                 let row = &mut self.cells[self.cursor_row];
                 row[self.cursor_col..(self.cursor_col + n)].fill(blank);
+                if self.cursor_col + n == self.cols {
+                    row.end_line();
+                }
             }
             'S' => {
                 let n = param_or(params, 0, 1);
@@ -1422,6 +1730,7 @@ mod tests {
             assert!(grid.cursor_row < grid.rows && grid.cursor_col < grid.cols);
             assert_eq!(grid.cells.len(), grid.rows);
             assert!(grid.cells.iter().all(|r| r.len() == grid.cols));
+            assert!(grid.scrollback.iter().all(|r| r.len() == grid.cols));
             assert!(grid.scrollback.len() <= grid.max_scrollback);
             assert!(grid.scroll_offset <= grid.scrollback.len());
             assert!(grid.outgoing_responses.len() <= 64);
@@ -1554,6 +1863,411 @@ mod tests {
             assert_eq!(row_text(&grid, 0), "abcd");
             assert!(grid.cells[0][3].flags.bold);
             assert_eq!(grid.title, "vexel-term");
+        }
+    }
+
+    /// Scrollback and screen as rows of text.
+    fn all_rows(grid: &TerminalGrid) -> Vec<String> {
+        grid.scrollback
+            .iter()
+            .chain(&grid.cells)
+            .map(|row| {
+                let text: String = row.iter().map(|c| c.ch).collect();
+                text.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    /// Scrollback and screen as the lines the program wrote: soft-wrapped rows joined,
+    /// without the unused rows at the end.
+    fn logical_lines(grid: &TerminalGrid) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        for row in grid.scrollback.iter().chain(&grid.cells) {
+            let cells = if row.wrap_pad {
+                &row[..row.len() - 1]
+            } else {
+                &row[..]
+            };
+            line.extend(cells.iter().map(|c| c.ch).filter(|&ch| ch != WIDE_SPACER));
+            if !row.wrapped {
+                lines.push(line.trim_end().to_string());
+                line.clear();
+            }
+        }
+        lines.push(line.trim_end().to_string());
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines
+    }
+
+    fn cursor_char(grid: &TerminalGrid) -> char {
+        grid.cells[grid.cursor_row][grid.cursor_col].ch
+    }
+
+    #[test]
+    fn resize_rewraps_soft_wrapped_lines_and_back() {
+        let mut grid = TerminalGrid::new(20, 6);
+        let long = "The quick brown fox jumps over the lazy dog again.";
+        feed(&mut grid, format!("{long}\r\nshort\r\n$ ").as_bytes());
+        let original = (grid.scrollback.clone(), grid.cells.clone());
+        assert_eq!(
+            all_rows(&grid)[..5],
+            [
+                "The quick brown fox",
+                "jumps over the lazy",
+                "dog again.",
+                "short",
+                "$"
+            ]
+        );
+        assert_eq!((grid.cursor_row, grid.cursor_col), (4, 2));
+
+        // Narrower: nothing is cut off, the line takes more rows. They fill the unused
+        // row at the bottom first, then the first row moves into the scrollback.
+        grid.resize(10, 6);
+        assert_eq!(
+            all_rows(&grid),
+            [
+                "The quick",
+                "brown fox",
+                "jumps over",
+                " the lazy",
+                "dog again.",
+                "short",
+                "$"
+            ]
+        );
+        assert_eq!(grid.scrollback.len(), 1);
+        assert_eq!((grid.cursor_row, grid.cursor_col), (5, 2));
+        assert_eq!(logical_lines(&grid), [long, "short", "$"]);
+
+        // Back: exactly the rows from before, scrollback empty again.
+        grid.resize(20, 6);
+        assert_eq!((&grid.scrollback, &grid.cells), (&original.0, &original.1));
+        assert_eq!((grid.cursor_row, grid.cursor_col), (4, 2));
+
+        // Wide enough for the whole line: one row.
+        grid.resize(60, 6);
+        assert_eq!(all_rows(&grid)[..3], [long, "short", "$"]);
+        assert_eq!((grid.cursor_row, grid.cursor_col), (2, 2));
+        assert!(grid.cells.iter().all(|r| !r.wrapped));
+        grid.resize(20, 6);
+        assert_eq!((&grid.scrollback, &grid.cells), (&original.0, &original.1));
+    }
+
+    #[test]
+    fn resize_does_not_join_lines_the_program_ended() {
+        let mut grid = TerminalGrid::new(10, 5);
+        // The first line fills the row exactly and ends with a line break.
+        feed(&mut grid, b"0123456789\r\nabc\r\n\r\nxyz");
+        assert!(grid.cells.iter().all(|r| !r.wrapped));
+        grid.resize(30, 5);
+        assert_eq!(all_rows(&grid), ["0123456789", "abc", "", "xyz", ""]);
+        grid.resize(12, 5);
+        assert_eq!(all_rows(&grid), ["0123456789", "abc", "", "xyz", ""]);
+
+        // Erasing the end of a wrapped row ends the line there.
+        let mut grid = TerminalGrid::new(10, 5);
+        feed(&mut grid, b"0123456789abc\x1b[1;6H\x1b[K");
+        assert_eq!(all_rows(&grid)[..2], ["01234", "abc"]);
+        grid.resize(30, 5);
+        assert_eq!(all_rows(&grid)[..2], ["01234", "abc"]);
+    }
+
+    #[test]
+    fn resize_keeps_the_cursor_on_its_character() {
+        // At the end of a wrapped line: typing goes on where it stopped.
+        let mut grid = TerminalGrid::new(20, 6);
+        feed(&mut grid, b"$ echo one two three four five six");
+        grid.resize(12, 6);
+        assert_eq!(
+            all_rows(&grid)[..3],
+            ["$ echo one t", "wo three fou", "r five six"]
+        );
+        assert_eq!((grid.cursor_row, grid.cursor_col), (2, 10));
+        feed(&mut grid, b"!");
+        grid.resize(40, 6);
+        assert_eq!(all_rows(&grid)[0], "$ echo one two three four five six!");
+        assert_eq!((grid.cursor_row, grid.cursor_col), (0, 35));
+
+        // In the middle of a line, on the 'X'.
+        let mut grid = TerminalGrid::new(20, 6);
+        feed(
+            &mut grid,
+            b"first\r\n0123456789abcdefghijKLMNOPQRSTUVWXYZ\x1b[3;14H",
+        );
+        assert_eq!(cursor_char(&grid), 'X');
+        for cols in [13, 10, 37, 11, 80, 20] {
+            grid.resize(cols, 6);
+            assert_eq!(cursor_char(&grid), 'X', "{cols} columns");
+        }
+        assert_eq!((grid.cursor_row, grid.cursor_col), (2, 13));
+
+        // Behind the text, in cells nothing was written to (a prompt after `clear`).
+        let mut grid = TerminalGrid::new(20, 6);
+        feed(&mut grid, b"ab\x1b[1;16H");
+        grid.resize(10, 6);
+        assert_eq!((grid.cursor_row, grid.cursor_col), (1, 5));
+        feed(&mut grid, b"c");
+        grid.resize(20, 6);
+        assert_eq!(all_rows(&grid)[0], "ab             c");
+        assert_eq!((grid.cursor_row, grid.cursor_col), (0, 16));
+    }
+
+    #[test]
+    fn resize_keeps_a_pending_wrap() {
+        // The row is full, the cursor waits at the margin: the next character must
+        // neither overwrite the last one nor leave a gap.
+        for cols in [10, 15, 5 + 10, 40] {
+            let mut grid = TerminalGrid::new(15, 4);
+            feed(&mut grid, b"0123456789abcde");
+            assert_eq!((grid.cursor_row, grid.cursor_col), (0, 14));
+            grid.resize(cols, 4);
+            feed(&mut grid, b"XY");
+            assert_eq!(
+                logical_lines(&grid),
+                ["0123456789abcdeXY"],
+                "{cols} columns"
+            );
+        }
+        // Shrunk to a width the text fills exactly.
+        let mut grid = TerminalGrid::new(30, 4);
+        feed(&mut grid, b"0123456789abcdefghij");
+        grid.resize(10, 4);
+        assert_eq!((grid.cursor_row, grid.cursor_col), (1, 9));
+        feed(&mut grid, b"Z");
+        assert_eq!(all_rows(&grid)[..3], ["0123456789", "abcdefghij", "Z"]);
+    }
+
+    #[test]
+    fn resize_never_splits_a_wide_character() {
+        let text = "abcdefghi日本語xyz";
+        let mut grid = TerminalGrid::new(12, 5);
+        feed(&mut grid, text.as_bytes());
+        // 本 does not fit in the last column: padding, then the next row.
+        assert!(grid.cells[0].wrapped && grid.cells[0].wrap_pad);
+        assert_eq!(grid.cells[0][11].ch, ' ');
+        assert_eq!(grid.cells[1][0].ch, '本');
+        let original = grid.cells.clone();
+
+        for cols in [10, 11, 13, 14, 16, 12] {
+            grid.resize(cols, 5);
+            assert_eq!(logical_lines(&grid), [text], "{cols} columns");
+            for row in &grid.cells {
+                assert_ne!(row[0].ch, WIDE_SPACER, "{cols} columns: right half alone");
+                for (col, cell) in row.iter().enumerate() {
+                    if unicode_width::UnicodeWidthChar::width(cell.ch) == Some(2) {
+                        assert_eq!(
+                            row.get(col + 1).map(|c| c.ch),
+                            Some(WIDE_SPACER),
+                            "{cols} columns: left half alone"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(grid.cells, original);
+        // 10 columns: 日 would straddle the margin.
+        grid.resize(10, 5);
+        assert_eq!(all_rows(&grid)[..2], ["abcdefghi", "日\0本\0語\0xyz"]);
+        assert!(grid.cells[0].wrap_pad);
+        // One row: the padding is gone again.
+        grid.resize(40, 5);
+        assert_eq!(all_rows(&grid)[0], "abcdefghi日\0本\0語\0xyz");
+
+        // The cursor on a wide character stays on it.
+        let mut grid = TerminalGrid::new(12, 5);
+        feed(&mut grid, text.as_bytes());
+        feed(&mut grid, b"\x1b[2;1H");
+        assert_eq!(cursor_char(&grid), '本');
+        grid.resize(11, 5);
+        assert_eq!(cursor_char(&grid), '本');
+        grid.resize(30, 5);
+        assert_eq!(cursor_char(&grid), '本');
+    }
+
+    #[test]
+    fn resize_rewraps_the_scrollback() {
+        let mut grid = TerminalGrid::new(20, 6);
+        grid.set_max_scrollback(500);
+        let mut expected = Vec::new();
+        for i in 0..30 {
+            // 30 characters: two rows at 20 columns.
+            let line = format!("line {i:02} {}", "abcdefghijklmnopqrstuv");
+            feed(&mut grid, format!("{line}\r\n").as_bytes());
+            expected.push(line);
+        }
+        feed(&mut grid, b"$ ");
+        expected.push("$".to_string());
+        assert_eq!(grid.scrollback.len(), 55);
+        assert_eq!(logical_lines(&grid), expected);
+        let original = (grid.scrollback.clone(), grid.cells.clone());
+
+        // Three rows each: the screen keeps the cursor row, the rest is scrollback.
+        grid.resize(10, 6);
+        assert_eq!(grid.scrollback.len(), 85);
+        assert_eq!(logical_lines(&grid), expected);
+        assert_eq!((grid.cursor_row, grid.cursor_col), (5, 2));
+        assert_eq!(all_rows(&grid)[0], "line 00 ab");
+        assert!(grid.scrollback[0].wrapped && grid.scrollback[1].wrapped);
+        assert!(!grid.scrollback[2].wrapped);
+
+        // One row each: the scrollback gives rows back to the screen.
+        grid.resize(40, 6);
+        assert_eq!(grid.scrollback.len(), 25);
+        assert_eq!(all_rows(&grid)[..30], expected[..30]);
+        assert_eq!((grid.cursor_row, grid.cursor_col), (5, 2));
+        assert_eq!(row_text(&grid, 4), expected[29]);
+
+        grid.resize(20, 6);
+        assert_eq!((&grid.scrollback, &grid.cells), (&original.0, &original.1));
+
+        // A view scrolled back stays on its line.
+        grid.scroll_view(21);
+        let top: String = grid.visible_row(0).unwrap().iter().map(|c| c.ch).collect();
+        assert_eq!(top.trim_end(), "line 17 abcdefghijkl");
+        grid.resize(40, 6);
+        let top: String = grid.visible_row(0).unwrap().iter().map(|c| c.ch).collect();
+        assert_eq!(top.trim_end(), expected[17]);
+        grid.resize(10, 6);
+        let top: String = grid.visible_row(0).unwrap().iter().map(|c| c.ch).collect();
+        assert_eq!(top.trim_end(), "line 17 ab");
+
+        // More rows than the scrollback may hold: the oldest go, nothing else changes.
+        let mut grid = TerminalGrid::new(40, 6);
+        grid.set_max_scrollback(500);
+        for i in 0..400 {
+            feed(
+                &mut grid,
+                format!("{i:03} {}\r\n", "x".repeat(30)).as_bytes(),
+            );
+        }
+        grid.resize(10, 6);
+        assert_eq!(grid.scrollback.len(), 500);
+        let lines = logical_lines(&grid);
+        assert_eq!(lines.last().unwrap(), &format!("399 {}", "x".repeat(30)));
+        assert!(lines.len() > 120);
+    }
+
+    #[test]
+    fn resize_leaves_the_alternate_screen_unwrapped() {
+        let mut grid = TerminalGrid::new(20, 5);
+        let long = "primary line that is longer than twenty columns";
+        feed(&mut grid, format!("{long}\r\n$ ").as_bytes());
+        feed(&mut grid, b"\x1b[?1049h");
+        feed(
+            &mut grid,
+            b"alternate screen text beyond the margin\x1b[4;1Hstatus",
+        );
+        assert_eq!(row_text(&grid, 0), "alternate screen tex");
+        assert_eq!(row_text(&grid, 1), "t beyond the margin");
+
+        grid.resize(12, 5);
+        assert!(grid.is_alt_screen());
+        // Cut, not re-wrapped, and nothing of it went to the scrollback.
+        assert_eq!(row_text(&grid, 0), "alternate sc");
+        assert_eq!(row_text(&grid, 1), "t beyond the");
+        assert_eq!(row_text(&grid, 3), "status");
+        assert!(grid.scrollback.is_empty());
+        assert_eq!(grid.cells.len(), 5);
+        assert!(grid.cells.iter().all(|r| r.len() == 12 && !r.wrapped));
+        assert_eq!((grid.cursor_row, grid.cursor_col), (3, 6));
+
+        grid.resize(30, 5);
+        assert_eq!(row_text(&grid, 0), "alternate sc");
+
+        // The primary screen behind it followed both changes.
+        feed(&mut grid, b"\x1b[?1049l");
+        assert_eq!(
+            all_rows(&grid)[..3],
+            ["primary line that is longer th", "an twenty columns", "$"]
+        );
+        assert_eq!((grid.cursor_row, grid.cursor_col), (2, 2));
+
+        // Leaving at another width than entering.
+        feed(&mut grid, b"\x1b[?1049h");
+        grid.resize(60, 5);
+        feed(&mut grid, b"\x1b[?1049l");
+        assert_eq!(all_rows(&grid)[..2], [long, "$"]);
+        assert_eq!((grid.cursor_row, grid.cursor_col), (1, 2));
+        feed(&mut grid, b"ls");
+        assert_eq!(row_text(&grid, 1), "$ ls");
+    }
+
+    /// Whatever the widths and heights, what the program wrote stays what it wrote.
+    #[test]
+    fn resize_sequences_keep_every_line() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let alphabet: Vec<char> = "abcdefghij klmnop 日本語😀é0123456789".chars().collect();
+        for round in 0..40 {
+            let (cols, rows) = (10 + next(50) as usize, 3 + next(12) as usize);
+            let mut grid = TerminalGrid::new(cols, rows);
+            let mut expected = Vec::new();
+            for _ in 0..next(60) {
+                let line: String = (0..next(90))
+                    .map(|_| alphabet[next(alphabet.len() as u64) as usize])
+                    .collect();
+                feed(&mut grid, format!("{line}\r\n").as_bytes());
+                expected.push(line.trim_end().to_string());
+            }
+            feed(&mut grid, b"$ ls");
+            expected.push("$ ls".to_string());
+            assert_eq!(logical_lines(&grid), expected, "round {round}: before");
+
+            for step in 0..12 {
+                let (cols, rows) = (10 + next(90) as usize, 2 + next(20) as usize);
+                grid.resize(cols, rows);
+                assert_eq!(
+                    logical_lines(&grid),
+                    expected,
+                    "round {round} step {step}: {cols}x{rows}"
+                );
+                assert_eq!(grid.cells.len(), rows);
+                assert!(grid
+                    .scrollback
+                    .iter()
+                    .chain(&grid.cells)
+                    .all(|r| r.len() == cols));
+                // The cursor is still behind "$ ls".
+                let col = grid.cursor_col + usize::from(grid.wrap_pending);
+                assert!(col >= 1, "round {round} step {step}");
+                assert_eq!(grid.cells[grid.cursor_row][col - 1].ch, 's');
+            }
+        }
+    }
+
+    /// Timing of a reflow; run with
+    /// `cargo test -p vexel-term --release -- --ignored --nocapture reflow_timing`.
+    #[test]
+    #[ignore]
+    fn reflow_timing() {
+        for (scrollback, long_every) in [(5_000, 10), (50_000, 10), (50_000, 1)] {
+            let mut grid = TerminalGrid::new(200, 50);
+            grid.set_max_scrollback(scrollback);
+            let mut data = Vec::new();
+            for i in 0..scrollback {
+                let len = if i % long_every == 0 { 190 } else { 40 };
+                data.extend(std::iter::repeat_n(b'x', len));
+                data.extend(b"\r\n");
+            }
+            feed(&mut grid, &data);
+            for cols in [199, 120, 121, 200] {
+                let t = std::time::Instant::now();
+                grid.resize(cols, 50);
+                println!(
+                    "{scrollback} lines, every {long_every}. long -> {cols} columns: {:?} ({} rows)",
+                    t.elapsed(),
+                    grid.scrollback.len()
+                );
+            }
         }
     }
 
