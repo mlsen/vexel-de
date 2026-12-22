@@ -268,6 +268,15 @@ struct ShmBuffer {
 /// isn't releasing them and we just allocate a fresh one per frame.
 const MAX_SHM_BUFFERS: usize = 3;
 
+/// Without a frame callback (the compositor is not showing the window: minimised, other
+/// desktop) a dirty terminal still draws, first after this long …
+const FRAME_FALLBACK_MIN: Duration = Duration::from_millis(33);
+/// … then ever more rarely, down to once per this interval. A build scrolling by in a
+/// hidden terminal must not be rendered 30 times a second for nobody.
+const FRAME_FALLBACK_MAX: Duration = Duration::from_millis(1000);
+/// A frame callback answered within this time means the window is on screen.
+const FRAME_PROMPT: Duration = Duration::from_millis(250);
+
 struct TermApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -323,7 +332,12 @@ struct TermApp {
     last_title: String,
     /// inotify watch on the WM appearance stamp (replaces 2-4 s GetTheme/GetLocale IPC polls).
     appearance: vexel_ui::AppearanceWatcher,
+    /// Time of the last commit while its frame callback is still outstanding.
     frame_pending_since: Option<Instant>,
+    /// When the outstanding frame callback was requested (at most one is pending).
+    frame_requested_at: Option<Instant>,
+    /// How long to wait for a frame callback before drawing without one.
+    frame_fallback: Duration,
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -1350,7 +1364,7 @@ impl TermApp {
 
     fn can_draw_now(&self) -> bool {
         self.frame_pending_since
-            .map(|t| t.elapsed() >= Duration::from_millis(33))
+            .map(|t| t.elapsed() >= self.frame_fallback)
             .unwrap_or(true)
     }
 
@@ -1541,15 +1555,23 @@ impl TermApp {
                 }
             }
         }
-        surface.frame(qh, surface.clone());
         if let Err(err) = shm_buf.buffer.attach_to(surface) {
             warn!(error = ?err, "failed to attach vexel-term buffer");
             shm_buf.stale = StaleRegion::Full;
             self.renderer.invalidate();
             return;
         }
+        let now = Instant::now();
+        if self.frame_requested_at.is_none() {
+            surface.frame(qh, surface.clone());
+            self.frame_requested_at = Some(now);
+        } else {
+            // Drawing although the last frame request is unanswered: nobody is looking.
+            // Don't queue another callback, and wait longer before the next such frame.
+            self.frame_fallback = (self.frame_fallback * 2).min(FRAME_FALLBACK_MAX);
+        }
         surface.commit();
-        self.frame_pending_since = Some(Instant::now());
+        self.frame_pending_since = Some(now);
         self.dirty = false;
     }
 }
@@ -1576,6 +1598,15 @@ impl CompositorHandler for TermApp {
     }
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending_since = None;
+        // Answered promptly: the window is visible, go back to the short fallback. A late
+        // answer (the compositor throttles hidden windows) keeps the slow pace.
+        if self
+            .frame_requested_at
+            .take()
+            .is_some_and(|t| t.elapsed() < FRAME_PROMPT)
+        {
+            self.frame_fallback = FRAME_FALLBACK_MIN;
+        }
         if self.dirty {
             self.draw(qh);
         }
@@ -3267,6 +3298,8 @@ fn main() {
         last_title: vexel_i18n::t("term.window_title"),
         appearance: vexel_ui::AppearanceWatcher::new(),
         frame_pending_since: None,
+        frame_requested_at: None,
+        frame_fallback: FRAME_FALLBACK_MIN,
         pointer: None,
         keyboard: None,
         data_device: None,
@@ -3427,8 +3460,12 @@ fn main() {
 
             // Nothing in the terminal is timer-driven when idle: PTY output, Wayland events
             // and appearance changes all arrive on the fds above, so block.
-            let base_ms = if app.dirty && (app.frame_pending_since.is_some() || sync_hold) {
+            let base_ms = if app.dirty && sync_hold {
                 16
+            } else if let Some(since) = app.frame_pending_since.filter(|_| app.dirty) {
+                // Until the fallback draw is due; the frame callback wakes us earlier.
+                let left = app.frame_fallback.saturating_sub(since.elapsed());
+                (left.as_millis() as i32 + 1).clamp(1, 1_000)
             } else if app.appearance.fd().is_none() {
                 // AppearanceWatcher falls back to timed polling without inotify.
                 4_000
