@@ -1007,20 +1007,14 @@ impl SettingsApp {
                     action,
                 };
                 let lbl = kb.combo_string();
-                let dup = self
-                    .config
-                    .keybinds
-                    .iter()
-                    .any(|b| b.mods == kb.mods && b.key.eq_ignore_ascii_case(&kb.key));
+                let replaced = take_conflicting_binds(&mut self.config.keybinds, &kb, None);
                 self.config.keybinds.push(kb);
                 self.new_key.clear();
                 self.new_mods = VexelMods::default();
                 self.new_cmd_input.clear();
                 self.unsaved = true;
                 let mut msg = vexel_i18n::tf("settings.status.keybind_added", &[("combo", &lbl)]);
-                if dup {
-                    msg.push_str(" (⚠ duplicate)");
-                }
+                msg.push_str(&replaced_binds_note(&replaced));
                 self.set_status(msg);
             }
             SettingsHit::RecaptureRow(idx) => {
@@ -2968,6 +2962,36 @@ fn tpm2_enroll_command(close_label: &str) -> String {
     )
 }
 
+/// Removes every other binding on the key combination of `bind` (`keep`: the row that holds
+/// `bind` itself, when it is already in the list) and returns them. A combination can only
+/// trigger one action: with two rows for it, the later one in the file won after the next
+/// reload, not the one the user had just set.
+fn take_conflicting_binds(
+    binds: &mut Vec<Keybind>,
+    bind: &Keybind,
+    keep: Option<usize>,
+) -> Vec<Keybind> {
+    let mut removed = Vec::new();
+    let mut idx = 0;
+    binds.retain(|b| {
+        let conflict = Some(idx) != keep && b.same_combo(bind.mods, &bind.key);
+        idx += 1;
+        if conflict {
+            removed.push(b.clone());
+        }
+        !conflict
+    });
+    removed
+}
+
+/// Status-line suffix naming the actions that lost their key combination.
+fn replaced_binds_note(replaced: &[Keybind]) -> String {
+    replaced
+        .iter()
+        .map(|b| format!("  ·  ✕ {}", ui::describe_action(&b.action)))
+        .collect()
+}
+
 fn union_damage_rects(
     a: Option<(i32, i32, i32, i32)>,
     b: Option<(i32, i32, i32, i32)>,
@@ -3044,6 +3068,33 @@ fn pick_wallpaper_dialog(title: &str, filter_label: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_combination_keeps_only_its_newest_binding() {
+        let bind = |key: &str, cmd: &str| Keybind {
+            mods: VexelMods {
+                super_key: true,
+                ..Default::default()
+            },
+            key: key.into(),
+            action: BindAction::Spawn(cmd.into()),
+        };
+        // New binding on a taken combination: the old row goes.
+        let mut binds = vec![bind("e", "files"), bind("t", "term"), bind("b", "browser")];
+        let new = bind("E", "editor");
+        let gone = take_conflicting_binds(&mut binds, &new, None);
+        assert_eq!(gone, vec![bind("e", "files")]);
+        assert_eq!(binds, vec![bind("t", "term"), bind("b", "browser")]);
+
+        // Re-captured row 0 now sits on row 2's combination: row 0 stays, row 2 goes.
+        let mut binds = vec![bind("b", "term"), bind("x", "other"), bind("b", "browser")];
+        let kept = binds[0].clone();
+        let gone = take_conflicting_binds(&mut binds, &kept, Some(0));
+        assert_eq!(gone, vec![bind("b", "browser")]);
+        assert_eq!(binds, vec![bind("b", "term"), bind("x", "other")]);
+        assert!(take_conflicting_binds(&mut binds, &kept, Some(0)).is_empty());
+        assert_eq!(replaced_binds_note(&[]), "");
+    }
 
     #[test]
     fn tpm2_enroll_waits_for_enter_before_the_terminal_closes() {

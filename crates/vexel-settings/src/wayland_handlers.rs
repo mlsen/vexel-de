@@ -325,19 +325,22 @@ impl KeyboardHandler for SettingsApp {
                         self.new_key = key_name;
                     }
                     Some(row_idx) => {
-                        let dup = self.config.keybinds.iter().enumerate().any(|(i, b)| {
-                            i != row_idx && b.mods == mods && b.key.eq_ignore_ascii_case(&key_name)
-                        });
                         if let Some(kb) = self.config.keybinds.get_mut(row_idx) {
                             kb.mods = mods;
                             kb.key = key_name;
-                            let lbl = kb.combo_string();
+                            let kb = kb.clone();
+                            // The row takes the combination over from whatever had it.
+                            let replaced = take_conflicting_binds(
+                                &mut self.config.keybinds,
+                                &kb,
+                                Some(row_idx),
+                            );
                             self.unsaved = true;
-                            let mut msg =
-                                vexel_i18n::tf("ux.settings_bind_updated", &[("key", &lbl)]);
-                            if dup {
-                                msg.push_str(" (⚠ duplicate)");
-                            }
+                            let mut msg = vexel_i18n::tf(
+                                "ux.settings_bind_updated",
+                                &[("key", &kb.combo_string())],
+                            );
+                            msg.push_str(&replaced_binds_note(&replaced));
                             self.set_status(msg);
                         }
                     }
