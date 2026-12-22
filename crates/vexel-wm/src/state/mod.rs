@@ -3273,6 +3273,12 @@ impl VexelState {
             .map(|o| o.current_scale().fractional_scale())
             .unwrap_or_else(|| self.output_scale_f64());
         Self::set_surface_tree_preferred_scale(surface.wl_surface(), scale_f64);
+        // Tell the client how much room there is (xdg_toplevel.configure_bounds) before it
+        // picks its first size, so that well-behaved ones never map larger than the work
+        // area. Whether it gets a title bar from us is not known yet: assume it does.
+        // Clients that ignore the hint are still fitted on their first commit.
+        let bounds = Size::from(((area.size.w - 2).max(1), (area.size.h - tb_h - 2).max(1)));
+        surface.with_pending_state(|state| state.bounds = Some(bounds));
         let window = Window::new_wayland_window(surface);
         let col_stride = (area.size.w / 3).clamp(240, 480);
         let max_cols = if area.size.w >= 1400 { 2 } else { 1 };
