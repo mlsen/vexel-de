@@ -356,6 +356,11 @@ impl VexelState {
     }
 
     pub fn notify_shell(&self, cmd: &str) {
+        // Unit tests must not talk to the shell of a live session on this machine or
+        // touch its appearance stamp (every running app would reload its theme).
+        if cfg!(test) {
+            return;
+        }
         if cmd == "theme_changed" || cmd.starts_with("locale_changed") {
             Self::touch_appearance_stamp();
         }
@@ -472,6 +477,10 @@ impl VexelState {
     /// Queues GTK/Qt/Portal theme sync on the serialized background worker so theme switches stay instant.
     pub fn spawn_theme_sync(&self) {
         self.apply_cursor_theme();
+        // The worker writes ~/.config/vexel/generated/*: never from a unit test.
+        if cfg!(test) {
+            return;
+        }
         let _ = self.theme_sync_tx.try_send((
             self.theme.clone(),
             self.config.color_scheme,
