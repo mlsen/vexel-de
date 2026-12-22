@@ -8,6 +8,7 @@ mod pages_core;
 mod pages_disks;
 mod pages_net;
 mod pages_power;
+mod pages_rebuild;
 mod pages_time;
 mod pages_tools;
 mod pages_users;
@@ -112,7 +113,8 @@ fn parse_initial_page(page_arg: Option<&str>) -> SettingsPage {
         .unwrap_or(SettingsPage::Appearance)
 }
 
-type ManagedApplyResult = Result<(String, vexel_protocol::VexelManagedConfig), String>;
+type ManagedApplyResult =
+    Result<(String, vexel_protocol::VexelManagedConfig), vexel_protocol::ManagedApplyFailure>;
 
 struct SettingsApp {
     registry_state: RegistryState,
@@ -179,6 +181,9 @@ struct SettingsApp {
     managed_nix_dirty: bool,
     managed_nix_busy: bool,
     managed_nix_rx: Option<Receiver<ManagedApplyResult>>,
+    /// Output of the last failed rebuild, shown under the Apply button until dismissed.
+    managed_nix_failure: Option<vexel_protocol::ManagedApplyFailure>,
+    managed_nix_failure_expanded: bool,
 
     // Discovered installed fonts & pagination (loaded lazily on Fonts page)
     fonts_loaded: bool,
@@ -1969,15 +1974,37 @@ impl SettingsApp {
                     let (tx, rx) = waker::channel();
                     self.managed_nix_busy = true;
                     self.managed_nix_rx = Some(rx);
+                    self.managed_nix_failure = None;
+                    self.managed_nix_failure_expanded = false;
                     self.set_status(vexel_i18n::t("settings.system.managed_applying"));
                     let _ = std::thread::Builder::new()
                         .name("vexel-managed-apply".into())
                         .spawn(move || {
-                            let res = vexel_protocol::apply_managed_nix(&base, &cfg, true);
+                            let res = vexel_protocol::apply_managed_nix_detailed(&base, &cfg, true);
                             let _ = tx.send(res);
                         });
                     self.mark_dirty();
                 }
+            }
+            SettingsHit::ToggleRebuildLog => {
+                self.managed_nix_failure_expanded = !self.managed_nix_failure_expanded;
+                self.mark_dirty();
+            }
+            SettingsHit::CopyRebuildLog => {
+                if let Some(failure) = &self.managed_nix_failure {
+                    let copied =
+                        vexel_ui::widgets::write_clipboard_text(&rebuild_log_text(failure));
+                    self.set_status(vexel_i18n::t(if copied {
+                        "settings.system.rebuild_copied"
+                    } else {
+                        "settings.system.rebuild_copy_failed"
+                    }));
+                }
+            }
+            SettingsHit::DismissRebuildLog => {
+                self.managed_nix_failure = None;
+                self.managed_nix_failure_expanded = false;
+                self.mark_dirty();
             }
             SettingsHit::EnrollTpm2 => {
                 ipc_spawn(&tpm2_enroll_command(&vexel_i18n::t("common.close")));
@@ -2148,6 +2175,8 @@ impl SettingsApp {
             managed_nix_available: self.managed_nix_available,
             managed_nix_dirty: self.managed_nix_dirty,
             managed_nix_busy: self.managed_nix_busy,
+            managed_nix_failure: self.managed_nix_failure.as_ref(),
+            managed_nix_failure_expanded: self.managed_nix_failure_expanded,
             ui_fonts: &self.ui_fonts,
             mono_fonts: &self.mono_fonts,
             ui_font_page: self.ui_font_page,
@@ -2344,6 +2373,8 @@ fn main() {
         managed_nix_dirty: false,
         managed_nix_busy: false,
         managed_nix_rx: None,
+        managed_nix_failure: None,
+        managed_nix_failure_expanded: false,
 
         fonts_loaded: needs_fonts_now,
         ui_fonts,
@@ -2800,7 +2831,7 @@ fn main() {
             let res = match rx.try_recv() {
                 Ok(res) => Some(res),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(vexel_i18n::t("common.error")))
+                    Some(Err(vexel_i18n::t("common.error").into()))
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             };
@@ -2815,9 +2846,13 @@ fn main() {
                         app.set_status(msg);
                     }
                     // A failed rebuild or a declined password prompt: the switches keep the
-                    // user's edits and Apply stays highlighted, so say why for a while.
-                    Err(err) => {
-                        app.set_status_for(err, Duration::from_secs(20));
+                    // user's edits and Apply stays highlighted, so say why for a while. What
+                    // a rebuild printed stays under the button until it is dismissed.
+                    Err(failure) => {
+                        app.set_status_for(failure.summary.clone(), Duration::from_secs(20));
+                        if !failure.excerpt.is_empty() {
+                            app.managed_nix_failure = Some(failure);
+                        }
                     }
                 }
                 app.mark_dirty();
@@ -2948,6 +2983,17 @@ fn main() {
     if ctl_listener.is_some() {
         let _ = std::fs::remove_file(settings_socket_path());
     }
+}
+
+/// What "Copy log" puts on the clipboard: the complete output of the failed rebuild, or the
+/// excerpt when the log file is gone.
+fn rebuild_log_text(failure: &vexel_protocol::ManagedApplyFailure) -> String {
+    failure
+        .log_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .filter(|log| !log.trim().is_empty())
+        .unwrap_or_else(|| failure.excerpt.join("\n"))
 }
 
 /// The terminal command for "TPM2-Schlüssel einrichten" (desktop `Exec` syntax, as the

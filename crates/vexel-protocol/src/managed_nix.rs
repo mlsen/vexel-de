@@ -835,27 +835,205 @@ impl VexelManagedConfig {
     }
 }
 
+/// Lines of a failed rebuild that are shown without opening the log.
+pub const REBUILD_EXCERPT_LINES: usize = 40;
+
+/// What [`MANAGED_APPLY_SCRIPT`] prints before it starts the rebuild.
+const REBUILD_MARKER: &str = "==> nixos-rebuild";
+
+/// Why applying `vexel-managed.nix` failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagedApplyFailure {
+    /// One line for a status bar.
+    pub summary: String,
+    /// The telling part of the rebuild's output ([`rebuild_error_excerpt`]). Empty when the
+    /// rebuild never started (declined password prompt, file edited by hand, …).
+    pub excerpt: Vec<String>,
+    /// Number of lines in the complete output.
+    pub log_lines: usize,
+    /// Where the complete output was saved.
+    pub log_path: Option<std::path::PathBuf>,
+}
+
+impl From<String> for ManagedApplyFailure {
+    fn from(summary: String) -> Self {
+        Self {
+            summary,
+            ..Default::default()
+        }
+    }
+}
+
+/// A line of command output as a terminal would have left it: without escape sequences and
+/// without what a carriage return overwrote.
+fn clean_log_line(line: &str) -> String {
+    let line = line.trim_end_matches('\r');
+    let line = line.rsplit('\r').next().unwrap_or(line);
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        // CSI: ESC [ parameters, closed by a byte from @ to ~. Other escapes are two bytes.
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// The part of a failed `nixos-rebuild`'s output that says what went wrong, at most
+/// `max_lines` lines.
+///
+/// Nix puts the cause first and the consequences after it: an evaluation error ends its
+/// trace with an indented `error:` and the message, a failed build starts with
+/// `error: builder for … failed` and its last log lines, followed by one
+/// `error: … dependencies of derivation … failed to build` per dependent. So the excerpt
+/// starts at the last `error:` that is not such a follow-up; without any, it is the end of
+/// the output. The indentation of the first line is removed from all of them.
+pub fn rebuild_error_excerpt(output: &str, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = output.lines().map(clean_log_line).collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let is_error = |l: &String| l.trim_start().starts_with("error:");
+    let is_follow_up = |l: &String| l.contains("dependencies of derivation");
+    let anchor = lines
+        .iter()
+        .rposition(|l| is_error(l) && !is_follow_up(l))
+        .or_else(|| lines.iter().rposition(is_error));
+    let (start, end) = match anchor {
+        Some(a) => (a, lines.len().min(a + max_lines)),
+        None => (lines.len().saturating_sub(max_lines), lines.len()),
+    };
+    let mut excerpt: Vec<String> = lines.drain(start..end).collect();
+    // Nix indents the message of an evaluation error under its trace: move the block left
+    // by what its first line is indented.
+    let leading = |l: &String| l.len() - l.trim_start_matches(' ').len();
+    let indent = excerpt.first().map(leading).unwrap_or(0);
+    for line in &mut excerpt {
+        line.drain(..indent.min(leading(line)));
+    }
+    excerpt
+}
+
+/// The line of an excerpt that fits a status bar: the error message itself.
+pub fn rebuild_error_summary(excerpt: &[String]) -> Option<String> {
+    let first = excerpt.first()?.trim();
+    let line = if first == "error:" {
+        // Nix prints a bare `error:` above a trace.
+        excerpt
+            .iter()
+            .skip(1)
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())?
+    } else if first.starts_with("error:") {
+        first
+    } else {
+        excerpt
+            .iter()
+            .rev()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())?
+    };
+    Some(line.to_string())
+}
+
+/// Where the complete output of the last failed rebuild is kept
+/// (`$XDG_STATE_HOME/vexel/system-rebuild.log`, default `~/.local/state/vexel/…`).
+pub fn rebuild_log_path() -> Option<std::path::PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
+        })?;
+    Some(state.join("vexel/system-rebuild.log"))
+}
+
+fn save_rebuild_log(path: &Path, log: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // Build output can quote configuration values: readable by the user only.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(log.as_bytes())
+}
+
+/// Describes a failed run of [`MANAGED_APPLY_SCRIPT`] from its complete output and saves
+/// that output to `log_path` when a rebuild was part of it.
+fn managed_apply_failure(log: &str, log_path: Option<&Path>) -> ManagedApplyFailure {
+    let excerpt = rebuild_error_excerpt(log, REBUILD_EXCERPT_LINES);
+    let summary = rebuild_error_summary(&excerpt)
+        .unwrap_or_else(|| "Failed to apply /etc/nixos/vexel-managed.nix".to_string());
+    if !log.contains(REBUILD_MARKER) {
+        return summary.into();
+    }
+    let saved = log_path.filter(|p| save_rebuild_log(p, log).is_ok());
+    ManagedApplyFailure {
+        summary,
+        excerpt,
+        log_lines: log.lines().count(),
+        log_path: saved.map(Path::to_path_buf),
+    }
+}
+
+/// Runs `cmd` with stdout and stderr on one pipe, so the output keeps the order in which it
+/// was written.
+fn run_with_merged_output(
+    mut cmd: std::process::Command,
+) -> std::io::Result<(std::process::ExitStatus, String)> {
+    use std::io::Read;
+
+    let (mut reader, writer) = std::io::pipe()?;
+    cmd.stdin(Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer);
+    let mut child = cmd.spawn()?;
+    // The command holds the writing ends: without dropping it the read below never ends.
+    drop(cmd);
+    let mut out = Vec::new();
+    let read = reader.read_to_end(&mut out);
+    let status = child.wait()?;
+    read?;
+    Ok((status, String::from_utf8_lossy(&out).into_owned()))
+}
+
 /// Apply the user's edits (`edited` relative to `base`) onto the live `vexel-managed.nix`
 /// and optionally run `nixos-rebuild switch` on the system flake. Returns the status text and
-/// the state that is now on disk.
-pub fn apply_managed_nix(
+/// the state that is now on disk, or what went wrong with the output that shows it.
+pub fn apply_managed_nix_detailed(
     base: &VexelManagedConfig,
     edited: &VexelManagedConfig,
     rebuild: bool,
-) -> Result<(String, VexelManagedConfig), String> {
+) -> Result<(String, VexelManagedConfig), ManagedApplyFailure> {
     let (current_raw, current) = read_managed_nix_for_edit()?;
     let merged = edited.merged_onto(base, &current);
     let staged = StagedManagedApply::new(&merged, current_raw.as_deref())?;
-    let out = crate::privilege::privileged_command("sh")
-        .ok_or_else(|| crate::privilege::NO_ELEVATOR.to_string())?
-        .args(["-c", MANAGED_APPLY_SCRIPT, "vexel-managed-apply"])
-        .args(staged.script_args(rebuild))
-        .stdin(Stdio::null())
-        .output();
+    let mut cmd = crate::privilege::privileged_command("sh")
+        .ok_or_else(|| crate::privilege::NO_ELEVATOR.to_string())?;
+    cmd.args(["-c", MANAGED_APPLY_SCRIPT, "vexel-managed-apply"])
+        .args(staged.script_args(rebuild));
+    let out = run_with_merged_output(cmd);
     drop(staged);
 
     match out {
-        Ok(o) if o.status.success() => Ok((
+        Ok((status, _)) if status.success() => Ok((
             if rebuild {
                 "VEXEL OS system configuration applied".to_string()
             } else {
@@ -863,16 +1041,18 @@ pub fn apply_managed_nix(
             },
             merged,
         )),
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            Err(if err.is_empty() {
-                "Failed to apply /etc/nixos/vexel-managed.nix".to_string()
-            } else {
-                err.lines().last().unwrap_or_default().to_string()
-            })
-        }
-        Err(e) => Err(format!("Failed to run the apply script as root: {e}")),
+        Ok((_, log)) => Err(managed_apply_failure(&log, rebuild_log_path().as_deref())),
+        Err(e) => Err(format!("Failed to run the apply script as root: {e}").into()),
     }
+}
+
+/// [`apply_managed_nix_detailed`] with the failure reduced to its summary line.
+pub fn apply_managed_nix(
+    base: &VexelManagedConfig,
+    edited: &VexelManagedConfig,
+    rebuild: bool,
+) -> Result<(String, VexelManagedConfig), String> {
+    apply_managed_nix_detailed(base, edited, rebuild).map_err(|f| f.summary)
 }
 
 #[cfg(test)]
@@ -973,6 +1153,148 @@ mod tests {
     fn apply_script_builds_the_flake_it_is_given() {
         assert!(MANAGED_APPLY_SCRIPT.contains(r#"flake="${4:-/etc/nixos}""#));
         assert!(MANAGED_APPLY_SCRIPT.contains(r#"nixos-rebuild switch --flake "$flake""#));
+    }
+
+    const EVAL_ERROR_LOG: &str = "\
+==> nixos-rebuild switch --flake /etc/nixos#thinkpad
+building the system configuration...
+error:
+       … while calling the 'head' builtin
+         at /nix/store/abc-source/lib/attrsets.nix:1575:11:
+       … while evaluating the attribute 'value'
+       (stack trace truncated; use '--show-trace' to show the full trace)
+
+       error: The option `services.opensshh' does not exist. Definition values:
+       - In `/nix/store/def-source/vexel-managed.nix':
+           {
+             enable = true;
+           }
+nixos-rebuild failed; the previous /etc/nixos/vexel-managed.nix was restored.
+";
+
+    const BUILD_ERROR_LOG: &str = "\
+==> nixos-rebuild switch --flake /etc/nixos#thinkpad
+building the system configuration...
+these 3 derivations will be built:
+  /nix/store/aaa-foo-1.0.drv
+error: builder for '/nix/store/aaa-foo-1.0.drv' failed with exit code 1;
+       last 3 log lines:
+       > checking for libbar... no
+       > configure: error: libbar not found
+       > \x1b[31;1mfatal\x1b[0m
+       For full logs, run 'nix log /nix/store/aaa-foo-1.0.drv'.
+error: 1 dependencies of derivation '/nix/store/bbb-system-path.drv' failed to build
+error: 1 dependencies of derivation '/nix/store/ccc-nixos-system-thinkpad.drv' failed to build
+nixos-rebuild failed; the previous /etc/nixos/vexel-managed.nix was restored.
+";
+
+    #[test]
+    fn excerpt_of_a_failed_rebuild_starts_at_the_cause() {
+        let eval = rebuild_error_excerpt(EVAL_ERROR_LOG, 40);
+        assert_eq!(
+            eval,
+            [
+                "error: The option `services.opensshh' does not exist. Definition values:",
+                "- In `/nix/store/def-source/vexel-managed.nix':",
+                "    {",
+                "      enable = true;",
+                "    }",
+                "nixos-rebuild failed; the previous /etc/nixos/vexel-managed.nix was restored.",
+            ]
+        );
+        assert_eq!(
+            rebuild_error_summary(&eval).as_deref(),
+            Some("error: The option `services.opensshh' does not exist. Definition values:")
+        );
+
+        // A failed build: the builder's log, not the "dependencies failed" lines after it.
+        let build = rebuild_error_excerpt(BUILD_ERROR_LOG, 40);
+        assert!(build[0].starts_with("error: builder for '/nix/store/aaa-foo-1.0.drv' failed"));
+        assert!(build.contains(&"       > configure: error: libbar not found".to_string()));
+        assert_eq!(build[4], "       > fatal", "escape sequences are removed");
+        assert_eq!(build.len(), 9);
+        assert!(rebuild_error_summary(&build)
+            .unwrap()
+            .starts_with("error: builder for"));
+
+        // Only follow-up errors: better than nothing.
+        let only = "a\nerror: 1 dependencies of derivation 'x' failed to build\nb\n";
+        assert_eq!(rebuild_error_excerpt(only, 40).len(), 2);
+    }
+
+    #[test]
+    fn excerpt_is_capped_and_falls_back_to_the_tail() {
+        let long: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+        let tail = rebuild_error_excerpt(&long, 40);
+        assert_eq!(tail.len(), 40);
+        assert_eq!(tail[0], "line 61");
+        assert_eq!(tail[39], "line 100");
+        assert_eq!(rebuild_error_summary(&tail).as_deref(), Some("line 100"));
+
+        // From the error on, the beginning carries the message.
+        let after: String = format!("noise\nerror: boom\n{long}");
+        let capped = rebuild_error_excerpt(&after, 40);
+        assert_eq!(capped.len(), 40);
+        assert_eq!(capped[0], "error: boom");
+
+        // A bare `error:` above a trace: the summary is the first line with content.
+        let bare = [
+            "error:".to_string(),
+            String::new(),
+            "   … while x".to_string(),
+        ];
+        assert_eq!(rebuild_error_summary(&bare).as_deref(), Some("… while x"));
+
+        assert!(rebuild_error_excerpt("", 40).is_empty());
+        assert!(rebuild_error_excerpt("\n\n", 40).is_empty());
+        assert_eq!(rebuild_error_summary(&[]), None);
+        // Progress output that rewrites its line.
+        assert_eq!(clean_log_line("copying 1/3\rcopying 3/3\r"), "copying 3/3");
+    }
+
+    #[test]
+    fn failure_keeps_the_whole_log_only_for_a_rebuild() {
+        let dir = std::env::temp_dir().join(format!("vexel-rebuild-log-{}", std::process::id()));
+        let path = dir.join("state/vexel/system-rebuild.log");
+
+        let failure = managed_apply_failure(BUILD_ERROR_LOG, Some(&path));
+        assert!(failure.summary.starts_with("error: builder for"));
+        assert_eq!(failure.excerpt.len(), 9);
+        assert_eq!(failure.log_lines, 13);
+        assert_eq!(failure.log_path.as_deref(), Some(path.as_path()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), BUILD_ERROR_LOG);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // The password prompt was dismissed: one line, nothing to expand, the old log stays.
+        let declined = managed_apply_failure(
+            "Error executing command as another user: Request dismissed\n",
+            Some(&path),
+        );
+        assert_eq!(
+            declined,
+            ManagedApplyFailure::from(
+                "Error executing command as another user: Request dismissed".to_string()
+            )
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), BUILD_ERROR_LOG);
+        assert_eq!(
+            managed_apply_failure("", None).summary,
+            "Failed to apply /etc/nixos/vexel-managed.nix"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merged_output_keeps_the_order_of_both_streams() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo one; echo two >&2; echo three; exit 4"]);
+        let (status, out) = run_with_merged_output(cmd).unwrap();
+        assert_eq!(status.code(), Some(4));
+        assert_eq!(out, "one\ntwo\nthree\n");
     }
 
     #[test]

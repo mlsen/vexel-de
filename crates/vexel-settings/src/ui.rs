@@ -297,6 +297,10 @@ pub enum SettingsHit {
     /// Service id from `MANAGED_SERVICES`.
     ToggleManagedService(&'static str),
     ApplyManagedNix,
+    /// Show the whole excerpt of a failed rebuild, or only its first lines.
+    ToggleRebuildLog,
+    CopyRebuildLog,
+    DismissRebuildLog,
     EnrollTpm2,
     DismissWelcome,
     LaunchStore,
@@ -344,6 +348,9 @@ pub struct UiState<'a> {
     pub managed_nix_available: bool,
     pub managed_nix_dirty: bool,
     pub managed_nix_busy: bool,
+    /// The last rebuild failed and its output has not been dismissed.
+    pub managed_nix_failure: Option<&'a vexel_protocol::ManagedApplyFailure>,
+    pub managed_nix_failure_expanded: bool,
     // Installed system fonts
     pub ui_fonts: &'a [String],
     pub mono_fonts: &'a [String],
@@ -1675,6 +1682,17 @@ mod tests {
         };
         users.open(UserForm::NewUser);
         let managed_nix = vexel_protocol::VexelManagedConfig::default();
+        let rebuild_failure = vexel_protocol::ManagedApplyFailure {
+            summary: "error: boom".into(),
+            excerpt: std::iter::once(
+                "error: The option `services.opensshh' does not exist. Definition values:"
+                    .to_string(),
+            )
+            .chain((1..30).map(|i| format!("- In `/nix/store/abc{i}-source/vexel-managed.nix'")))
+            .collect(),
+            log_lines: 400,
+            log_path: Some("/home/ml/.local/state/vexel/system-rebuild.log".into()),
+        };
         let ui_fonts = vec!["Inter".to_string(), "Noto Sans".to_string()];
         let mono_fonts = vec!["JetBrains Mono".to_string(), "Fira Code".to_string()];
         let cfg_path = Path::new("/tmp/vexel.kdl");
@@ -1706,7 +1724,18 @@ mod tests {
             SettingsPage::Welcome,
         ];
 
-        for page in all_pages {
+        // The System page is longer than the window: it is drawn a second time, scrolled to
+        // its end.
+        let passes = all_pages
+            .iter()
+            .map(|&page| (page, false))
+            .chain([(SettingsPage::System, false), (SettingsPage::System, true)]);
+        for (page, at_end) in passes {
+            let page_scroll = if at_end {
+                (renderer.content_raw_bottom - 640.0).max(0.0)
+            } else {
+                0.0
+            };
             let st = UiState {
                 theme,
                 themes: &themes,
@@ -1731,6 +1760,8 @@ mod tests {
                 managed_nix_available: true,
                 managed_nix_dirty: false,
                 managed_nix_busy: false,
+                managed_nix_failure: (page == SettingsPage::System).then_some(&rebuild_failure),
+                managed_nix_failure_expanded: false,
                 ui_fonts: &ui_fonts,
                 mono_fonts: &mono_fonts,
                 ui_font_page: 0,
@@ -1740,7 +1771,7 @@ mod tests {
                 new_combo_label: "",
                 new_action_kind: NewActionKind::Spawn,
                 new_cmd_focused: false,
-                page_scroll: 0.0,
+                page_scroll,
                 sidebar_scroll: 0.0,
                 open_dropdown: if page == SettingsPage::Appearance {
                     Some(DropdownId::CursorTheme)
@@ -1767,6 +1798,24 @@ mod tests {
             if page == SettingsPage::Appearance {
                 assert!(renderer.scale_slider_rect.is_some());
                 assert!(renderer.pending_dropdown.is_some());
+            }
+            if at_end {
+                // The output of a failed rebuild sits under the Apply button, with its actions.
+                for want in [
+                    SettingsHit::ToggleRebuildLog,
+                    SettingsHit::CopyRebuildLog,
+                    SettingsHit::DismissRebuildLog,
+                ] {
+                    assert!(renderer.hits.iter().any(|h| h.hit == want), "{want:?}");
+                }
+                if let Some(dir) = std::env::var_os("VEXEL_DUMP_REBUILD") {
+                    let mut ppm =
+                        format!("P6 {} {} 255\n", canvas.width(), canvas.height()).into_bytes();
+                    for px in canvas.as_rgba_bytes().chunks(4) {
+                        ppm.extend_from_slice(&px[..3]);
+                    }
+                    std::fs::write(Path::new(&dir).join("rebuild-failed.ppm"), ppm).unwrap();
+                }
             }
         }
     }
@@ -1904,6 +1953,8 @@ mod tests {
                 managed_nix_available: true,
                 managed_nix_dirty: false,
                 managed_nix_busy: false,
+                managed_nix_failure: None,
+                managed_nix_failure_expanded: false,
                 ui_fonts: &[],
                 mono_fonts: &[],
                 ui_font_page: 0,

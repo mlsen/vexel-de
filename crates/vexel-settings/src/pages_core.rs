@@ -3591,6 +3591,29 @@ impl SettingsRenderer {
                 ui_font,
             );
             cy += mbh + 6.0 * s;
+
+            if let Some(failure) = st.managed_nix_failure {
+                cy = self.draw_rebuild_failure(
+                    canvas,
+                    text,
+                    s,
+                    x,
+                    cy,
+                    w,
+                    failure,
+                    st,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                );
+            }
         }
 
         cy += 16.0 * s;
