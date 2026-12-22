@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -53,6 +53,82 @@ impl VimMode {
     }
 }
 
+/// What a file looked like when the buffer last read or wrote it. Another program that
+/// writes the file changes its time or size; one that replaces it (write a temporary file,
+/// rename it over the old one) changes the inode. A change of permissions changes none of
+/// them: it is no change of the content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+}
+
+impl DiskStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
+}
+
+/// What another program did to the file of a buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskChange {
+    /// Other content: written, replaced, or created where there was no file.
+    Modified,
+    /// The file is gone.
+    Deleted,
+}
+
+/// A file as read from disk.
+struct Loaded {
+    lines: Vec<String>,
+    crlf: bool,
+    no_final_newline: bool,
+    stamp: DiskStamp,
+}
+
+/// Reads `path`; `None` if there is no such file (yet).
+fn read_file(path: &Path) -> Result<Option<Loaded>, String> {
+    const MAX_EDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    let read_err = |e: std::io::Error| format!("{}: {e}", vexel_i18n::t("ux.edit_read_error"));
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(read_err(e)),
+    };
+    // Taken before reading: whoever writes while we read is noticed afterwards.
+    let meta = file.metadata().map_err(read_err)?;
+    if meta.len() > MAX_EDIT_FILE_BYTES {
+        return Err(format!(
+            "{}: file exceeds 64 MiB limit",
+            vexel_i18n::t("ux.edit_read_error")
+        ));
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).map_err(read_err)?;
+    // `lines()` drops the line endings: remember what the file used, so
+    // saving does not rewrite every line of a Windows file (or add a final
+    // line break the file never had).
+    let (n_crlf, n_lf) = (raw.matches("\r\n").count(), raw.matches('\n').count());
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    Ok(Some(Loaded {
+        lines,
+        crlf: n_crlf > 0 && n_crlf * 2 >= n_lf,
+        no_final_newline: !raw.is_empty() && !raw.ends_with('\n'),
+        stamp: DiskStamp::of(&meta),
+    }))
+}
+
 /// Undo state. Lines are shared (`Arc<str>`) with the previous snapshot wherever they are
 /// unchanged, so a snapshot costs one pointer per line plus only the lines that actually
 /// changed, instead of a deep copy of the whole buffer.
@@ -101,6 +177,16 @@ pub struct EditorBuffer {
     crlf: bool,
     /// The file did not end with a line break; saving does not add one.
     no_final_newline: bool,
+    /// The file as the buffer last read or wrote it; `None` if there was no file.
+    disk: Option<DiskStamp>,
+    /// A change by another program that the user has not dealt with: shown as a bar
+    /// above the text until they reload, save or dismiss it.
+    pub disk_notice: Option<DiskChange>,
+    /// The state of the file the user dismissed the bar for (`Some(None)`: gone). The bar
+    /// stays away until the file changes again; saving still asks.
+    disk_dismissed: Option<Option<DiskStamp>>,
+    /// The file was deleted: the text only exists in this buffer.
+    disk_missing: bool,
 }
 
 impl EditorBuffer {
@@ -133,39 +219,118 @@ impl EditorBuffer {
             last_cua_undo: None,
             crlf: false,
             no_final_newline: false,
+            disk: None,
+            disk_notice: None,
+            disk_dismissed: None,
+            disk_missing: false,
         }
     }
 
     pub fn from_file(path: PathBuf) -> Result<Self, String> {
         let mut buf = Self::new_empty();
         buf.lang = Language::from_path(Some(&path));
-        if path.exists() {
-            const MAX_EDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
-            if let Ok(meta) = fs::metadata(&path) {
-                if meta.len() > MAX_EDIT_FILE_BYTES {
-                    return Err(format!(
-                        "{}: file exceeds 64 MiB limit",
-                        vexel_i18n::t("ux.edit_read_error")
-                    ));
-                }
-            }
-            let raw = fs::read_to_string(&path)
-                .map_err(|e| format!("{}: {e}", vexel_i18n::t("ux.edit_read_error")))?;
-            // `lines()` drops the line endings: remember what the file used, so
-            // saving does not rewrite every line of a Windows file (or add a final
-            // line break the file never had).
-            let (n_crlf, n_lf) = (raw.matches("\r\n").count(), raw.matches('\n').count());
-            buf.crlf = n_crlf > 0 && n_crlf * 2 >= n_lf;
-            buf.no_final_newline = !raw.is_empty() && !raw.ends_with('\n');
-            let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
-            if lines.is_empty() {
-                lines.push(String::new());
-            }
-            buf.lines = lines;
+        if let Some(loaded) = read_file(&path)? {
+            buf.take_loaded(loaded);
         }
         buf.path = Some(path);
         buf.refresh_git_diff();
         Ok(buf)
+    }
+
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.lines = loaded.lines;
+        self.crlf = loaded.crlf;
+        self.no_final_newline = loaded.no_final_newline;
+        self.set_disk(Some(loaded.stamp));
+    }
+
+    /// The buffer and the file agree again, as of `stamp`.
+    fn set_disk(&mut self, stamp: Option<DiskStamp>) {
+        self.disk = stamp;
+        self.disk_notice = None;
+        self.disk_dismissed = None;
+        self.disk_missing = false;
+    }
+
+    /// Compares the file with what the buffer read or wrote last, and returns the state
+    /// of the file along with the verdict. Untitled buffers have nothing to compare; a
+    /// file that cannot be looked at (a folder on the way lost its permissions) counts
+    /// as unchanged, saving reports the real error.
+    fn probe_disk(&self) -> (Option<DiskChange>, Option<DiskStamp>) {
+        let Some(path) = self.path.as_ref() else {
+            return (None, None);
+        };
+        match fs::metadata(path) {
+            Ok(meta) => {
+                let now = Some(DiskStamp::of(&meta));
+                ((now != self.disk).then_some(DiskChange::Modified), now)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (self.disk.map(|_| DiskChange::Deleted), None)
+            }
+            Err(_) => (None, self.disk),
+        }
+    }
+
+    /// What another program did to the file since the buffer read or wrote it.
+    pub fn disk_change(&self) -> Option<DiskChange> {
+        self.probe_disk().0
+    }
+
+    /// Looks at the file and keeps [`Self::disk_notice`] up to date. Returns the change
+    /// if there is one the user has not dismissed.
+    pub fn check_disk(&mut self) -> Option<DiskChange> {
+        let (change, now) = self.probe_disk();
+        self.disk_missing = change == Some(DiskChange::Deleted);
+        if change.is_none() {
+            // Unchanged, or back as it was.
+            self.disk_notice = None;
+            self.disk_dismissed = None;
+        } else if self.disk_dismissed == Some(now) {
+            self.disk_notice = None;
+        } else {
+            self.disk_dismissed = None;
+            self.disk_notice = change;
+        }
+        self.disk_notice
+    }
+
+    /// The user does not want to hear about the current state of the file again.
+    pub fn dismiss_disk_notice(&mut self) {
+        self.disk_dismissed = Some(self.probe_disk().1);
+        self.disk_notice = None;
+    }
+
+    /// Closing the buffer would lose text: it has edits, or its file was deleted.
+    pub fn has_unsaved_text(&self) -> bool {
+        self.modified || self.disk_missing
+    }
+
+    /// Replaces the text with the file's. One undo step brings the old text back.
+    pub fn reload(&mut self) -> Result<String, String> {
+        let Some(path) = self.path.clone() else {
+            return Err(vexel_i18n::t("edit.err_no_filename"));
+        };
+        let Some(loaded) = read_file(&path)? else {
+            return Err(vexel_i18n::tf(
+                "edit.err_reload_missing",
+                &[("path", &path.display().to_string())],
+            ));
+        };
+        self.push_undo();
+        self.take_loaded(loaded);
+        self.modified = false;
+        self.saved_undo_depth = Some(self.undo_stack.len());
+        self.visual_anchor = None;
+        if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+            self.mode = VimMode::Normal;
+        }
+        self.clamp_cursor();
+        self.refresh_git_diff();
+        Ok(vexel_i18n::tf(
+            "edit.reloaded",
+            &[("path", &path.display().to_string())],
+        ))
     }
 
     pub fn display_name(&self) -> String {
@@ -280,6 +445,8 @@ impl EditorBuffer {
 
     /// Bookkeeping after the content reached the disk; returns the status line.
     fn saved(&mut self, path: &Path) -> String {
+        // Our own write is not a change by another program.
+        self.set_disk(fs::metadata(path).ok().map(|m| DiskStamp::of(&m)));
         self.modified = false;
         self.saved_undo_depth = Some(self.undo_stack.len());
         self.refresh_git_diff();
@@ -1413,6 +1580,203 @@ mod tests {
             res.unwrap();
             assert_eq!(fs::read_to_string(&f).unwrap(), "b\n");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Writes `content` the way most editors save: a new file, renamed over the old one.
+    fn replace_by_rename(path: &Path, content: &str) {
+        let tmp = path.with_extension("other-editor-tmp");
+        fs::write(&tmp, content).unwrap();
+        fs::rename(&tmp, path).unwrap();
+    }
+
+    fn set_mtime(path: &Path, time: std::time::SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    #[test]
+    fn notices_what_other_programs_do_to_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = save_dir("disk");
+        let path = dir.join("notes.txt");
+        fs::write(&path, "one\ntwo\n").unwrap();
+        let opened = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut buf = EditorBuffer::from_file(path.clone()).unwrap();
+        assert_eq!(buf.disk_change(), None);
+
+        // Permissions are not content.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(buf.disk_change(), None);
+
+        // Written in place, other size.
+        fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        assert_eq!(buf.disk_change(), Some(DiskChange::Modified));
+        buf.reload().unwrap();
+        assert_eq!(buf.lines, ["one", "two", "three"]);
+        assert_eq!(buf.disk_change(), None);
+
+        // Written in place, same size, later.
+        fs::write(&path, "ONE\ntwo\nthree\n").unwrap();
+        set_mtime(&path, opened + std::time::Duration::from_secs(90));
+        assert_eq!(buf.disk_change(), Some(DiskChange::Modified));
+        buf.reload().unwrap();
+
+        // Replaced by a rename: same size and same time, but another file.
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        replace_by_rename(&path, "ONE\nTWO\nthree\n");
+        set_mtime(&path, before);
+        assert_eq!(buf.disk_change(), Some(DiskChange::Modified));
+        buf.reload().unwrap();
+        assert_eq!(buf.lines[1], "TWO");
+
+        // Deleted, and created again.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(buf.disk_change(), Some(DiskChange::Deleted));
+        assert!(buf.reload().is_err());
+        assert_eq!(buf.lines[1], "TWO", "a failed reload leaves the text alone");
+        fs::write(&path, "new\n").unwrap();
+        assert_eq!(buf.disk_change(), Some(DiskChange::Modified));
+
+        // A file that appears where the buffer was opened without one.
+        let fresh = dir.join("fresh.txt");
+        let mut new_buf = EditorBuffer::from_file(fresh.clone()).unwrap();
+        assert_eq!(new_buf.disk_change(), None);
+        fs::write(&fresh, "someone else\n").unwrap();
+        assert_eq!(new_buf.disk_change(), Some(DiskChange::Modified));
+        new_buf.reload().unwrap();
+        assert_eq!(new_buf.lines, ["someone else"]);
+
+        assert_eq!(EditorBuffer::new_empty().disk_change(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_saves_are_not_changes_by_another_program() {
+        let dir = save_dir("own-save");
+        // Saved by rename, saved in place (hard link), saved through a symlink, saved
+        // where there was no file, saved over a deleted file, saved under a new name.
+        let plain = dir.join("plain.txt");
+        fs::write(&plain, "a\n").unwrap();
+        let linked = dir.join("linked.txt");
+        fs::write(&linked, "a\n").unwrap();
+        fs::hard_link(&linked, dir.join("second-name")).unwrap();
+        let soft = dir.join("soft");
+        std::os::unix::fs::symlink(&plain, &soft).unwrap();
+
+        for path in [plain.clone(), linked, soft, dir.join("new.txt")] {
+            let mut buf = EditorBuffer::from_file(path.clone()).unwrap();
+            buf.lines = vec!["changed".into(), "twice as long as before".into()];
+            buf.save(None).unwrap();
+            assert_eq!(buf.disk_change(), None, "{path:?}");
+            buf.lines.push("again".into());
+            buf.save(None).unwrap();
+            assert_eq!(buf.disk_change(), None, "{path:?}");
+        }
+
+        let mut buf = EditorBuffer::from_file(plain.clone()).unwrap();
+        fs::remove_file(&plain).unwrap();
+        assert_eq!(buf.check_disk(), Some(DiskChange::Deleted));
+        assert!(buf.has_unsaved_text(), "the text is only in the buffer now");
+        buf.save(None).unwrap();
+        assert_eq!(buf.disk_change(), None);
+        assert_eq!(buf.disk_notice, None);
+        assert!(!buf.has_unsaved_text());
+        assert!(plain.exists());
+
+        // Under a new name the buffer belongs to the new file.
+        let other = dir.join("other.txt");
+        buf.save(Some(other.clone())).unwrap();
+        fs::write(&plain, "the old file moves on\n").unwrap();
+        assert_eq!(buf.disk_change(), None);
+        fs::write(&other, "the new one changes\n").unwrap();
+        assert_eq!(buf.disk_change(), Some(DiskChange::Modified));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_notice_is_raised_once_per_change() {
+        let dir = save_dir("notice");
+        let path = dir.join("a.txt");
+        fs::write(&path, "a\n").unwrap();
+        let mut buf = EditorBuffer::from_file(path.clone()).unwrap();
+        assert_eq!(buf.check_disk(), None);
+
+        fs::write(&path, "changed by another program\n").unwrap();
+        assert_eq!(buf.check_disk(), Some(DiskChange::Modified));
+        assert_eq!(buf.disk_notice, Some(DiskChange::Modified));
+        // Dismissed: no bar for this state of the file, but saving still has to ask.
+        buf.dismiss_disk_notice();
+        assert_eq!(buf.check_disk(), None);
+        assert_eq!(buf.disk_notice, None);
+        assert_eq!(buf.disk_change(), Some(DiskChange::Modified));
+        // Changed again: the bar is back.
+        fs::write(&path, "and once more, longer than before\n").unwrap();
+        assert_eq!(buf.check_disk(), Some(DiskChange::Modified));
+
+        // Deleted: also once, and the text counts as unsaved even when dismissed.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(buf.check_disk(), Some(DiskChange::Deleted));
+        buf.dismiss_disk_notice();
+        assert_eq!(buf.check_disk(), None);
+        assert!(buf.has_unsaved_text());
+        // Back again (a tool that deletes and rewrites): to reload, not unsaved.
+        fs::write(&path, "back\n").unwrap();
+        assert_eq!(buf.check_disk(), Some(DiskChange::Modified));
+        assert!(!buf.has_unsaved_text());
+        buf.reload().unwrap();
+        assert_eq!(buf.check_disk(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_takes_the_file_and_can_be_undone() {
+        let dir = save_dir("reload");
+        let path = dir.join("a.txt");
+        fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let mut buf = EditorBuffer::from_file(path.clone()).unwrap();
+        buf.push_undo();
+        buf.lines[0] = "my edit".into();
+        buf.modified = true;
+        buf.row = 2;
+        buf.col = 4;
+
+        // Another editor saves the file with Windows line endings and no final one.
+        replace_by_rename(&path, "eins\r\nzwei");
+        buf.reload().unwrap();
+        assert_eq!(buf.lines, ["eins", "zwei"]);
+        assert!(!buf.modified);
+        assert_eq!((buf.row, buf.col), (1, 3), "cursor stays inside the text");
+        assert_eq!(buf.disk_change(), None);
+        // Saving keeps the style the file has now.
+        buf.lines.push("drei".into());
+        buf.save(None).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "eins\r\nzwei\r\ndrei");
+
+        // One undo step back is the text from before the reload, as unsaved edits.
+        let mut buf = EditorBuffer::from_file(path.clone()).unwrap();
+        buf.push_undo();
+        buf.lines[0] = "my edit".into();
+        buf.modified = true;
+        fs::write(&path, "theirs\n").unwrap();
+        buf.reload().unwrap();
+        assert_eq!(buf.lines, ["theirs"]);
+        assert!(buf.undo());
+        assert_eq!(buf.lines, ["my edit", "zwei", "drei"]);
+        assert!(buf.modified);
+        assert!(buf.redo());
+        assert_eq!(buf.lines, ["theirs"]);
+        assert!(!buf.modified);
+
+        // A file that is no text any more: the buffer keeps what it has.
+        fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(buf.reload().is_err());
+        assert_eq!(buf.lines, ["theirs"]);
+        assert_eq!(buf.disk_change(), Some(DiskChange::Modified));
         let _ = fs::remove_dir_all(&dir);
     }
 

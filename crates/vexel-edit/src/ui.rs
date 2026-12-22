@@ -3,16 +3,20 @@ use std::path::PathBuf;
 
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
-    draw_confirm_modal, Canvas, Color, RasterizedGlyph, ScrollbarHit, ScrollbarMetrics, TextAlign,
-    TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
+    draw_choice_modal, draw_confirm_modal, Canvas, Color, RasterizedGlyph, ScrollbarHit,
+    ScrollbarMetrics, TextAlign, TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
 };
 
-use crate::editor::{find_ascii_ci, EditorBuffer, GitLineMark, ProjectEntry, ProjectHit, VimMode};
+use crate::editor::{
+    find_ascii_ci, DiskChange, EditorBuffer, GitLineMark, ProjectEntry, ProjectHit, VimMode,
+};
 use crate::syntax::{tokenize_line, TokenKind};
 
 pub const TAB_BAR_H: f32 = 34.0;
 pub const STATUS_H: f32 = 26.0;
 pub const CMD_BAR_H: f32 = 24.0;
+/// Bar above the text that tells of a change of the file by another program.
+pub const DISK_NOTICE_H: f32 = 30.0;
 pub const SIDEBAR_W: f32 = 210.0;
 
 /// Lines longer than this are drawn without syntax colours: the tokenizer works on whole lines
@@ -31,6 +35,18 @@ pub enum EditHit {
     OpenProjectFile(usize),
     ToggleProjectDir(usize),
     SelectSearchHit(usize),
+    /// Button of the notice bar: take the file as another program left it.
+    ReloadFromDisk,
+    /// Button of the notice bar: hide it.
+    DismissDiskNotice,
+}
+
+/// The ways out of the "file was changed" question asked before saving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskChoice {
+    Overwrite,
+    Reload,
+    Cancel,
 }
 
 pub struct ProjectSearchOverlay<'a> {
@@ -63,6 +79,9 @@ pub struct EditRenderer {
     pub hovered_scrollbar: bool,
     pub hovered_confirm: Option<bool>,
     pub confirm_rects: Option<(UiRect, UiRect)>,
+    pub hovered_disk_choice: Option<DiskChoice>,
+    /// Overwrite, Reload and Cancel of the "file was changed" question while it is shown.
+    disk_choice_rects: Option<(UiRect, UiRect, UiRect)>,
     pub proj_search_input_draw: Option<TextInputDrawResult>,
     hits: Vec<HitRect>,
 }
@@ -85,6 +104,8 @@ impl EditRenderer {
             hovered_scrollbar: false,
             hovered_confirm: None,
             confirm_rects: None,
+            hovered_disk_choice: None,
+            disk_choice_rects: None,
             proj_search_input_draw: None,
             hits: Vec::with_capacity(32),
         }
@@ -100,6 +121,20 @@ impl EditRenderer {
         let hit = sb.hit_test(px, py, 5.0 * scale);
         if hit != ScrollbarHit::None {
             Some((sb, hit))
+        } else {
+            None
+        }
+    }
+
+    /// The button of the "file was changed" question under the pointer.
+    pub fn disk_choice_at(&self, px: f32, py: f32) -> Option<DiskChoice> {
+        let (overwrite, reload, cancel) = self.disk_choice_rects?;
+        if overwrite.contains(px, py) {
+            Some(DiskChoice::Overwrite)
+        } else if reload.contains(px, py) {
+            Some(DiskChoice::Reload)
+        } else if cancel.contains(px, py) {
+            Some(DiskChoice::Cancel)
         } else {
             None
         }
@@ -177,12 +212,14 @@ impl EditRenderer {
         cua_mode: bool,
         dragging_scrollbar: bool,
         confirm_discard: bool,
+        confirm_overwrite: bool,
         hovered: Option<EditHit>,
         status_msg: &str,
     ) {
         self.hits.clear();
         self.editor_scrollbar = None;
         self.confirm_rects = None;
+        self.disk_choice_rects = None;
         self.proj_search_input_draw = None;
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
@@ -400,7 +437,12 @@ impl EditRenderer {
         // 2. Optional Collapsible Project File Explorer Sidebar (Ctrl+B)
         let st_h = (STATUS_H * s).round() as i32;
         let cmd_h = (CMD_BAR_H * s).round() as i32;
-        let editor_y0 = tb_h + (4.0 * s) as i32;
+        let notice_h = if buf.disk_notice.is_some() {
+            (DISK_NOTICE_H * s).round() as i32
+        } else {
+            0
+        };
+        let editor_y0 = tb_h + notice_h + (4.0 * s) as i32;
         let editor_y1 = (h - st_h - cmd_h).max(editor_y0 + self.cell_h);
         let editor_h = editor_y1 - editor_y0;
 
@@ -539,6 +581,90 @@ impl EditRenderer {
                 1,
                 editor_y1 - tb_h,
                 c_border,
+            );
+        }
+
+        // 2c. Notice bar: another program changed or deleted the file
+        if let Some(change) = buf.disk_notice {
+            let bar_x = sidebar_w;
+            canvas.fill_rect_fast(bar_x, tb_h, w - bar_x, notice_h, c_surf);
+            canvas.fill_rect(
+                bar_x as f32,
+                tb_h as f32,
+                (w - bar_x) as f32,
+                notice_h as f32,
+                c_warn.with_alpha(46),
+            );
+            canvas.fill_rect_fast(bar_x, tb_h + notice_h - 1, w - bar_x, 1, c_border);
+            canvas.fill_rect_fast(bar_x, tb_h, (3.0 * s).max(2.0) as i32, notice_h - 1, c_warn);
+
+            let btn_style = TextStyle {
+                font_family: ui_font,
+                size: 11.0 * s,
+                color: c_text,
+                align: TextAlign::Center,
+                ..Default::default()
+            };
+            let btn_h = notice_h as f32 - 9.0 * s;
+            let btn_y = tb_h as f32 + 4.0 * s;
+            // From the right: Dismiss, and Reload if there is a file to load.
+            let mut buttons = vec![(
+                EditHit::DismissDiskNotice,
+                vexel_i18n::t("edit.disk_dismiss"),
+            )];
+            if change == DiskChange::Modified {
+                buttons.push((EditHit::ReloadFromDisk, vexel_i18n::t("edit.disk_reload")));
+            }
+            let mut right = w as f32 - 12.0 * s;
+            for (hit, label) in buttons {
+                let bw = text.measure_width(&label, btn_style) + 22.0 * s;
+                let bx = right - bw;
+                canvas.fill_rounded_rect(
+                    bx,
+                    btn_y,
+                    bw,
+                    btn_h,
+                    5.0 * s,
+                    if hovered == Some(hit) { c_border } else { c_bg },
+                );
+                canvas.stroke_rounded_rect(bx, btn_y, bw, btn_h, 5.0 * s, 1.0 * s, c_border);
+                text.draw_text(
+                    canvas,
+                    &label,
+                    bx as i32,
+                    btn_y as i32,
+                    bw as i32,
+                    btn_h as i32,
+                    btn_style,
+                );
+                self.hits.push(HitRect {
+                    x: bx,
+                    y: btn_y,
+                    w: bw,
+                    h: btn_h,
+                    hit,
+                });
+                right = bx - 6.0 * s;
+            }
+            let msg = match change {
+                DiskChange::Modified => vexel_i18n::t("edit.disk_changed"),
+                DiskChange::Deleted => vexel_i18n::t("edit.disk_deleted"),
+            };
+            let msg_x = bar_x + (14.0 * s) as i32;
+            text.draw_text_ellipsized(
+                canvas,
+                &msg,
+                msg_x,
+                tb_h,
+                (right as i32 - msg_x - (8.0 * s) as i32).max(20),
+                notice_h,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 11.5 * s,
+                    color: c_text,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
             );
         }
 
@@ -1180,6 +1306,34 @@ impl EditRenderer {
             );
             self.confirm_rects = Some(rects);
         }
+
+        // 7. Asked before saving over a change by another program
+        if confirm_overwrite {
+            let name = buf
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let rects = draw_choice_modal(
+                canvas,
+                text,
+                w as f32,
+                h as f32,
+                s,
+                theme,
+                &vexel_i18n::t("edit.disk_conflict_title"),
+                &vexel_i18n::tf("edit.disk_conflict_msg", &[("name", &name)]),
+                &vexel_i18n::t("edit.disk_overwrite"),
+                &vexel_i18n::t("edit.disk_reload"),
+                &vexel_i18n::t("ux.btn_cancel"),
+                true,
+                self.hovered_disk_choice == Some(DiskChoice::Overwrite),
+                self.hovered_disk_choice == Some(DiskChoice::Reload),
+                self.hovered_disk_choice == Some(DiskChoice::Cancel),
+            );
+            self.disk_choice_rects = Some(rects);
+        }
     }
 }
 
@@ -1188,6 +1342,10 @@ mod tests {
     use super::*;
 
     fn render_buf(buf: &EditorBuffer) -> EditRenderer {
+        render_with(buf, false)
+    }
+
+    fn render_with(buf: &EditorBuffer, confirm_overwrite: bool) -> EditRenderer {
         let theme_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../themes/catppuccin-frappe.toml");
         let theme = Theme::from_file(theme_path).expect("load test theme");
@@ -1212,10 +1370,60 @@ mod tests {
             false,
             false,
             false,
+            confirm_overwrite,
             None,
             "",
         );
         renderer
+    }
+
+    #[test]
+    fn disk_notice_bar_and_save_question_have_their_buttons() {
+        let hits = |r: &EditRenderer| -> Vec<EditHit> { r.hits.iter().map(|h| h.hit).collect() };
+        let mut buf = EditorBuffer::new_empty();
+        buf.lines = (0..40).map(|i| format!("line {i}")).collect();
+        let plain = render_buf(&buf);
+        assert!(!hits(&plain).contains(&EditHit::DismissDiskNotice));
+
+        // The bar pushes the text down by its height and brings Reload and Dismiss.
+        buf.disk_notice = Some(DiskChange::Modified);
+        let with_bar = render_buf(&buf);
+        assert_eq!(
+            with_bar.editor_y0,
+            plain.editor_y0 + (DISK_NOTICE_H * vexel_ui::ui_layout_scale(1.0)).round() as i32
+        );
+        assert!(with_bar.visible_rows < plain.visible_rows);
+        let bar_hits = hits(&with_bar);
+        assert!(bar_hits.contains(&EditHit::ReloadFromDisk));
+        assert!(bar_hits.contains(&EditHit::DismissDiskNotice));
+        for h in &with_bar.hits {
+            if matches!(h.hit, EditHit::ReloadFromDisk | EditHit::DismissDiskNotice) {
+                assert!(h.y + h.h <= with_bar.editor_y0 as f32 && h.x + h.w <= 900.0);
+                assert_eq!(with_bar.hit_test(h.x + 2.0, h.y + 2.0), Some(h.hit));
+                assert_eq!(with_bar.pixel_to_doc(h.x + 2.0, h.y + 2.0, 0, 0), None);
+            }
+        }
+        // A deleted file cannot be reloaded.
+        buf.disk_notice = Some(DiskChange::Deleted);
+        let deleted_hits = hits(&render_buf(&buf));
+        assert!(!deleted_hits.contains(&EditHit::ReloadFromDisk));
+        assert!(deleted_hits.contains(&EditHit::DismissDiskNotice));
+
+        // The question before saving: three buttons side by side, inside the window.
+        assert_eq!(with_bar.disk_choice_at(450.0, 300.0), None);
+        let asked = render_with(&buf, true);
+        let (overwrite, reload, cancel) = asked.disk_choice_rects.expect("question is shown");
+        assert!(cancel.x >= 0.0 && cancel.x + cancel.w <= reload.x);
+        assert!(reload.x + reload.w <= overwrite.x && overwrite.x + overwrite.w <= 900.0);
+        for (rect, choice) in [
+            (overwrite, DiskChoice::Overwrite),
+            (reload, DiskChoice::Reload),
+            (cancel, DiskChoice::Cancel),
+        ] {
+            let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            assert_eq!(asked.disk_choice_at(x, y), Some(choice));
+        }
+        assert_eq!(asked.disk_choice_at(5.0, 5.0), None);
     }
 
     /// Scrolling right on a long line used to panic (`chars[scroll_col..end]` with

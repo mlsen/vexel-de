@@ -48,9 +48,10 @@ use wayland_client::{
 };
 
 use crate::editor::{
-    read_wayland_clipboard, scan_project_files, EditorBuffer, ProjectEntry, ProjectHit, VimMode,
+    read_wayland_clipboard, scan_project_files, DiskChange, EditorBuffer, ProjectEntry, ProjectHit,
+    VimMode,
 };
-use crate::ui::{EditHit, EditRenderer, ProjectSearchOverlay};
+use crate::ui::{DiskChoice, EditHit, EditRenderer, ProjectSearchOverlay};
 
 const BTN_LEFT: u32 = 0x110;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
@@ -59,6 +60,14 @@ const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frapp
 enum PendingClose {
     Tab(usize),
     Window,
+}
+
+/// A save that waits for the user: another program changed the file in the meantime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSave {
+    tab: usize,
+    path: Option<PathBuf>,
+    then_close: bool,
 }
 
 struct EditApp {
@@ -104,6 +113,7 @@ struct EditApp {
 
     cua_mode: bool,
     pending_close: Option<PendingClose>,
+    pending_save: Option<PendingSave>,
     selecting: bool,
     dragging_scrollbar: Option<f32>,
     last_pointer_px: (f32, f32),
@@ -342,7 +352,7 @@ impl EditApp {
         if idx >= self.tabs.len() {
             return;
         }
-        if !force && self.tabs[idx].modified {
+        if !force && self.tabs[idx].has_unsaved_text() {
             self.pending_close = Some(PendingClose::Tab(idx));
             self.renderer.hovered_confirm = None;
             self.dirty = true;
@@ -360,7 +370,7 @@ impl EditApp {
     }
 
     fn request_close_window(&mut self) {
-        if self.tabs.iter().any(|t| t.modified) {
+        if self.tabs.iter().any(EditorBuffer::has_unsaved_text) {
             self.pending_close = Some(PendingClose::Window);
             self.renderer.hovered_confirm = None;
             self.dirty = true;
@@ -376,6 +386,102 @@ impl EditApp {
         match target {
             PendingClose::Tab(i) => self.close_tab(i, true),
             PendingClose::Window => self.exit = true,
+        }
+    }
+
+    /// Saves the active tab (`path`: under this name). If another program changed the
+    /// file since the buffer read or wrote it, the user decides first, unless `force`.
+    fn save_active(&mut self, path: Option<PathBuf>, then_close: bool, force: bool) {
+        let same_file = path
+            .as_ref()
+            .is_none_or(|p| self.buf().path.as_ref() == Some(p));
+        // A deleted file is simply written again: there is nothing of anyone's to lose.
+        if !force && same_file && self.buf().disk_change() == Some(DiskChange::Modified) {
+            self.pending_save = Some(PendingSave {
+                tab: self.active_tab,
+                path,
+                then_close,
+            });
+            self.renderer.hovered_disk_choice = None;
+            self.dirty = true;
+            return;
+        }
+        match self.buf_mut().save(path) {
+            Ok(_) if then_close => self.close_tab(self.active_tab, true),
+            Ok(m) => self.set_status(m),
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    /// The answer to the "file was changed" question of [`Self::save_active`].
+    fn resolve_pending_save(&mut self, choice: DiskChoice) {
+        let Some(pending) = self.pending_save.take() else {
+            return;
+        };
+        self.renderer.hovered_disk_choice = None;
+        self.dirty = true;
+        if pending.tab != self.active_tab {
+            return;
+        }
+        match choice {
+            DiskChoice::Overwrite => self.save_active(pending.path, pending.then_close, true),
+            DiskChoice::Reload => self.reload_active(),
+            // Not saved: the bar keeps the change in view.
+            DiskChoice::Cancel => {
+                self.buf_mut().check_disk();
+            }
+        }
+    }
+
+    /// Replaces the text of the active tab with its file's.
+    fn reload_active(&mut self) {
+        if self.buf().path.is_none() {
+            return;
+        }
+        match self.buf_mut().reload() {
+            Ok(msg) => {
+                self.after_reload(self.active_tab);
+                self.set_status(msg);
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn after_reload(&mut self, tab: usize) {
+        if self.cua_mode && self.tabs[tab].mode == VimMode::Normal {
+            self.tabs[tab].mode = VimMode::Insert;
+        }
+        if tab == self.active_tab {
+            self.sync_visible();
+        }
+        self.dirty = true;
+    }
+
+    /// Looks whether other programs changed, replaced or deleted the open files. Called
+    /// when the window gets the keyboard focus back.
+    ///
+    /// A buffer without edits follows its file (undo brings the old text back); one with
+    /// edits, or whose file is gone, gets the notice bar.
+    fn check_disk_changes(&mut self) {
+        let mut reloaded = None;
+        for idx in 0..self.tabs.len() {
+            let tab = &mut self.tabs[idx];
+            let before = tab.disk_notice;
+            let change = tab.check_disk();
+            if change == Some(DiskChange::Modified) && !tab.modified {
+                // An unreadable file leaves the bar; its Reload button tells why.
+                if tab.reload().is_ok() {
+                    reloaded = tab.path.as_ref().map(|p| p.display().to_string());
+                    self.after_reload(idx);
+                    continue;
+                }
+            }
+            if self.tabs[idx].disk_notice != before {
+                self.dirty = true;
+            }
+        }
+        if let Some(path) = reloaded {
+            self.set_status(vexel_i18n::tf("edit.reloaded_changed", &[("path", &path)]));
         }
     }
 
@@ -436,26 +542,21 @@ impl EditApp {
         let arg = parts.next().map(str::trim).filter(|s| !s.is_empty());
 
         match head {
-            "w" | "write" => {
-                let p = arg.map(expand_path);
-                match self.buf_mut().save(p) {
-                    Ok(m) => self.set_status(m),
-                    Err(e) => self.set_status(e),
-                }
+            "w" | "write" | "w!" | "write!" => {
+                self.save_active(arg.map(expand_path), false, head.ends_with('!'));
             }
             "q" | "quit" => self.close_tab(self.active_tab, false),
             "q!" | "quit!" => self.close_tab(self.active_tab, true),
-            "wq" | "x" => {
-                let p = arg.map(expand_path);
-                match self.buf_mut().save(p) {
-                    Ok(_) => self.close_tab(self.active_tab, true),
-                    Err(e) => self.set_status(e),
-                }
+            "wq" | "x" | "wq!" | "x!" => {
+                self.save_active(arg.map(expand_path), true, head.ends_with('!'));
             }
             "e" | "edit" | "e!" | "edit!" => {
-                let force = cmd.ends_with('!');
+                let force = head.ends_with('!');
                 if !force && self.buf().modified {
                     self.set_status(vexel_i18n::t("edit.unsaved_warning"));
+                } else if arg.is_none() {
+                    // `:e` / `:e!` without a name: read the file again.
+                    self.reload_active();
                 } else if let Some(p) = arg {
                     match EditorBuffer::from_file(expand_path(p)) {
                         Ok(mut b) => {
@@ -521,6 +622,18 @@ impl EditApp {
                 }
                 Keysym::Return | Keysym::KP_Enter => {
                     self.execute_pending_close();
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // 0a. "File was changed" question before saving (Enter overwrites, like Ctrl+S meant)
+        if self.pending_save.is_some() {
+            match sym {
+                Keysym::Escape => self.resolve_pending_save(DiskChoice::Cancel),
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.resolve_pending_save(DiskChoice::Overwrite)
                 }
                 _ => {}
             }
@@ -631,10 +744,7 @@ impl EditApp {
                     if self.buf().path.is_none() {
                         self.enter_command_bar(VimMode::Command, "w ");
                     } else {
-                        match self.buf_mut().save(None) {
-                            Ok(m) => self.set_status(m),
-                            Err(e) => self.set_status(e),
-                        }
+                        self.save_active(None, false, false);
                     }
                     return false;
                 }
@@ -1381,6 +1491,7 @@ impl EditApp {
             self.cua_mode,
             self.dragging_scrollbar.is_some(),
             self.pending_close.is_some(),
+            self.pending_save.is_some(),
             self.hovered,
             status_now,
         );
@@ -1599,6 +1710,8 @@ impl KeyboardHandler for EditApp {
         _: &[u32],
         _: &[Keysym],
     ) {
+        // Back from another window: that is when other programs had their chance.
+        self.check_disk_changes();
     }
     fn leave(
         &mut self,
@@ -1664,6 +1777,14 @@ impl PointerHandler for EditApp {
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.last_pointer_px = (px, py);
+                    if self.pending_save.is_some() {
+                        let next_hov = self.renderer.disk_choice_at(px, py);
+                        if next_hov != self.renderer.hovered_disk_choice {
+                            self.renderer.hovered_disk_choice = next_hov;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     if self.pending_close.is_some() {
                         let next_hov = self.renderer.confirm_rects.and_then(|(ok, cancel)| {
                             if ok.contains(px, py) {
@@ -1736,15 +1857,23 @@ impl PointerHandler for EditApp {
                     if self.hovered.is_some()
                         || self.renderer.hovered_scrollbar
                         || self.renderer.hovered_confirm.is_some()
+                        || self.renderer.hovered_disk_choice.is_some()
                     {
                         self.hovered = None;
                         self.renderer.hovered_scrollbar = false;
                         self.renderer.hovered_confirm = None;
+                        self.renderer.hovered_disk_choice = None;
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     self.last_pointer_px = (px, py);
+                    if self.pending_save.is_some() {
+                        if let Some(choice) = self.renderer.disk_choice_at(px, py) {
+                            self.resolve_pending_save(choice);
+                        }
+                        continue;
+                    }
                     if self.pending_close.is_some() {
                         if let Some((ok, cancel)) = self.renderer.confirm_rects {
                             if ok.contains(px, py) {
@@ -1848,6 +1977,11 @@ impl PointerHandler for EditApp {
                                 self.proj_search_sel = i;
                                 self.open_selected_search_hit();
                             }
+                            EditHit::ReloadFromDisk => self.reload_active(),
+                            EditHit::DismissDiskNotice => {
+                                self.buf_mut().dismiss_disk_notice();
+                                self.dirty = true;
+                            }
                             _ => {}
                         }
                         continue;
@@ -1923,7 +2057,7 @@ impl PointerHandler for EditApp {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
-                    if self.pending_close.is_some() {
+                    if self.pending_close.is_some() || self.pending_save.is_some() {
                         continue;
                     }
                     if self.settings_modal.open {
@@ -2140,6 +2274,7 @@ fn main() {
         app_cfg,
         settings_modal: SettingsModalState::new(),
         pending_close: None,
+        pending_save: None,
         selecting: false,
         dragging_scrollbar: None,
         last_pointer_px: (0.0, 0.0),
