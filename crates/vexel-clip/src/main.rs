@@ -146,18 +146,22 @@ impl ClipApp {
             SettingsModalHit::Reset => {
                 self.app_cfg = ClipAppConfig::default();
                 let _ = self.app_cfg.save();
-                self.store.apply_history_limit(self.app_cfg.max_history);
+                let max = self.app_cfg.max_history;
+                self.mutate_store(|store| store.apply_history_limit(max));
                 self.dirty = true;
             }
             SettingsModalHit::Choice(1, val) => {
                 if let Ok(n) = val.parse::<usize>() {
                     self.app_cfg.max_history = n.clamp(10, 500);
                     let _ = self.app_cfg.save();
-                    self.store.apply_history_limit(self.app_cfg.max_history);
+                    let max = self.app_cfg.max_history;
+                    self.mutate_store(|store| store.apply_history_limit(max));
                     self.dirty = true;
                 }
             }
             SettingsModalHit::Toggle(2) => {
+                // No reload here: the setting decides where the history is read from.
+                let _lock = store::lock_store();
                 self.app_cfg.persist_history = !self.app_cfg.persist_history;
                 let _ = self.app_cfg.save();
                 self.store.save();
@@ -165,6 +169,16 @@ impl ClipApp {
             }
             _ => {}
         }
+    }
+
+    /// Runs a history change against the history as it is on disk now, under the store
+    /// lock. The popup's copy is from when it opened: saving it as-is would drop every
+    /// entry a `--ingest-*` process added since then (or race with one that is running).
+    /// `op` must save; afterwards the popup shows the fresh history.
+    fn mutate_store(&mut self, op: impl FnOnce(&mut ClipStore)) {
+        let _lock = store::lock_store();
+        self.store = ClipStore::load();
+        op(&mut self.store);
     }
 
     fn filtered_indices(&self) -> Vec<usize> {
@@ -178,7 +192,7 @@ impl ClipApp {
     }
 
     fn toggle_pin_preserving_selection(&mut self, id: u64) {
-        self.store.toggle_pin(id);
+        self.mutate_store(|store| store.toggle_pin(id));
         let indices = self.filtered_indices();
         if let Some(pos) = indices.iter().position(|&i| self.store.entries[i].id == id) {
             self.selected = pos;
@@ -198,7 +212,7 @@ impl ClipApp {
                 self.last_deleted = Some(entry);
             }
         }
-        self.store.delete(id);
+        self.mutate_store(|store| store.delete(id));
         let new_len = self.filtered_indices().len();
         self.selected = self.selected.min(new_len.saturating_sub(1));
         self.dirty = true;
@@ -207,8 +221,10 @@ impl ClipApp {
     fn undo_last_delete(&mut self) {
         if let Some(entry) = self.last_deleted.take() {
             if let ClipContent::Text { text } = entry.content {
-                self.store.push_text(text);
-                self.store.save();
+                self.mutate_store(|store| {
+                    store.push_text(text);
+                    store.save();
+                });
                 self.dirty = true;
             }
         }
@@ -223,7 +239,7 @@ impl ClipApp {
         if let Some(at) = self.confirm_clear_at {
             if at.elapsed() <= Duration::from_secs(4) {
                 self.confirm_clear_at = None;
-                self.store.clear_unpinned();
+                self.mutate_store(ClipStore::clear_unpinned);
                 self.selected = 0;
                 self.scroll = 0;
                 self.dirty = true;
@@ -913,8 +929,18 @@ fn query_wm_theme() -> Option<Theme> {
 }
 
 fn ingest_from_stdin(is_png: bool) {
+    // Read one byte past the limit at most: a huge selection (a whole log file, a raw
+    // photo) is rejected by the store anyway and must not be buffered in full first.
+    let limit = if is_png {
+        store::MAX_PNG_BYTES
+    } else {
+        store::MAX_TEXT_BYTES
+    };
     let mut buf = Vec::new();
-    if std::io::stdin().read_to_end(&mut buf).is_err() || buf.is_empty() {
+    let read = std::io::stdin()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut buf);
+    if read.is_err() || buf.is_empty() || buf.len() > limit {
         return;
     }
     let _lock = store::lock_store();

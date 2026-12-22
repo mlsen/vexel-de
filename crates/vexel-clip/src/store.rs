@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use vexel_protocol::ClipAppConfig;
 
-const MAX_TEXT_BYTES: usize = 512 * 1024;
-const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_TEXT_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 
 fn current_uid_suffix() -> String {
     use std::os::unix::fs::MetadataExt;
@@ -88,12 +88,13 @@ impl ClipEntry {
     }
 
     pub fn matches_query(&self, q: &str) -> bool {
-        let q = q.trim().to_ascii_lowercase();
+        // Full Unicode lowercasing: "äpfel" has to find "Äpfel".
+        let q = q.trim().to_lowercase();
         if q.is_empty() {
             return true;
         }
         match &self.content {
-            ClipContent::Text { text } => text.to_ascii_lowercase().contains(&q),
+            ClipContent::Text { text } => text.to_lowercase().contains(&q),
             ClipContent::Image { path, .. } => {
                 // Only match whole image keywords (or prefixes >= 3 chars) so single letters like "a"/"e"
                 // don't pollute normal text searches with every screenshot in history!
@@ -490,6 +491,20 @@ pub fn restore_to_clipboard(entry: &ClipEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_ignores_case_beyond_ascii() {
+        let mut store = ClipStore {
+            next_id: 1,
+            entries: Vec::new(),
+        };
+        assert!(store.push_text("Äpfel und Öl kaufen".into()));
+        let entry = &store.entries[0];
+        assert!(entry.matches_query("äpfel"));
+        assert!(entry.matches_query("ÖL"));
+        assert!(entry.matches_query("  Kaufen "));
+        assert!(!entry.matches_query("birnen"));
+    }
 
     #[test]
     fn deduplicates_pins_and_clears_unpinned() {
