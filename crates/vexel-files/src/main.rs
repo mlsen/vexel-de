@@ -4688,6 +4688,8 @@ impl SeatHandler for FilesApp {
 }
 
 impl KeyboardHandler for FilesApp {
+    vexel_ui::follow_keyboard_repeat!(key_repeater);
+
     fn enter(
         &mut self,
         _: &Connection,

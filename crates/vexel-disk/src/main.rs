@@ -915,6 +915,8 @@ impl SeatHandler for DiskApp {
 }
 
 impl KeyboardHandler for DiskApp {
+    vexel_ui::follow_keyboard_repeat!(key_repeater);
+
     fn enter(
         &mut self,
         _: &Connection,

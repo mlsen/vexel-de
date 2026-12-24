@@ -347,6 +347,8 @@ impl SeatHandler for ShellApp {
 }
 
 impl KeyboardHandler for ShellApp {
+    vexel_ui::follow_keyboard_repeat!(key_repeater);
+
     fn enter(
         &mut self,
         _conn: &Connection,

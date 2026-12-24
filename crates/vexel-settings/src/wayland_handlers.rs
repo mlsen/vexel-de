@@ -187,6 +187,8 @@ impl SeatHandler for SettingsApp {
 }
 
 impl KeyboardHandler for SettingsApp {
+    vexel_ui::follow_keyboard_repeat!(key_repeater);
+
     fn enter(
         &mut self,
         _: &Connection,

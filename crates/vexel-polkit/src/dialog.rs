@@ -823,6 +823,8 @@ impl SeatHandler for PromptApp {
 }
 
 impl KeyboardHandler for PromptApp {
+    vexel_ui::follow_keyboard_repeat!(key_repeater);
+
     fn enter(
         &mut self,
         _: &Connection,

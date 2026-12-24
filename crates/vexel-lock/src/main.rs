@@ -1240,6 +1240,8 @@ impl SeatHandler for LockApp {
 }
 
 impl KeyboardHandler for LockApp {
+    vexel_ui::follow_keyboard_repeat!(key_repeater);
+
     fn enter(
         &mut self,
         _: &Connection,

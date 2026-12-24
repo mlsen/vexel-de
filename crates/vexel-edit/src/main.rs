@@ -1700,6 +1700,8 @@ impl SeatHandler for EditApp {
 }
 
 impl KeyboardHandler for EditApp {
+    vexel_ui::follow_keyboard_repeat!(key_repeater);
+
     fn enter(
         &mut self,
         _: &Connection,

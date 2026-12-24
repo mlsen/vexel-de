@@ -101,6 +101,39 @@ impl<T: Clone> KeyRepeater<T> {
     }
 }
 
+/// Makes an app's [`KeyRepeater`]s follow the repeat rate and delay chosen in the settings
+/// (`wl_keyboard::repeat_info`, sent on start and on every change). Put it into the app's
+/// `impl KeyboardHandler` (smithay-client-toolkit), naming the fields:
+///
+/// ```ignore
+/// impl KeyboardHandler for App {
+///     vexel_ui::follow_keyboard_repeat!(key_repeater);
+///     // …
+/// }
+/// ```
+#[macro_export]
+macro_rules! follow_keyboard_repeat {
+    ($($repeater:ident),+ $(,)?) => {
+        fn update_repeat_info(
+            &mut self,
+            _: &$crate::fractional::wayland_client::Connection,
+            _: &$crate::fractional::wayland_client::QueueHandle<Self>,
+            _: &$crate::fractional::wayland_client::protocol::wl_keyboard::WlKeyboard,
+            info: ::smithay_client_toolkit::seat::keyboard::RepeatInfo,
+        ) {
+            use ::smithay_client_toolkit::seat::keyboard::RepeatInfo;
+            let (rate, delay) = match info {
+                RepeatInfo::Repeat { rate, delay } => (
+                    i32::try_from(rate.get()).unwrap_or(i32::MAX),
+                    i32::try_from(delay).unwrap_or(i32::MAX),
+                ),
+                RepeatInfo::Disable => (0, 0),
+            };
+            $(self.$repeater.set_repeat_info(rate, delay);)+
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +151,23 @@ mod tests {
         assert!(rep.is_active());
         rep.on_release_if(|&c| c == 'a');
         assert!(!rep.is_active());
+    }
+
+    #[test]
+    fn repeat_info_changes_timing_and_can_switch_repeating_off() {
+        let mut rep = KeyRepeater::desktop_default();
+        rep.set_repeat_info(100, 60);
+        rep.on_press('a');
+        assert!(rep.poll_timeout_ms(1000) <= 60);
+        std::thread::sleep(Duration::from_millis(75));
+        assert_eq!(rep.poll(), Some('a'));
+        // Off: a key held right now stops as well.
+        rep.set_repeat_info(0, 0);
+        assert!(!rep.is_active());
+        rep.on_press('b');
+        assert!(!rep.is_active());
+        rep.set_repeat_info(25, 250);
+        rep.on_press('c');
+        assert!(rep.is_active());
     }
 }
