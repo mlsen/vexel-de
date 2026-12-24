@@ -49,11 +49,13 @@ use wayland_client::{
 };
 
 use crate::editor::{
-    read_wayland_clipboard, scan_project_files, DiskChange, EditorBuffer, Nav, ProjectEntry,
-    ProjectHit, SaveConflict, VimMode,
+    read_wayland_clipboard, scan_project_files, DiskChange, EditorBuffer, Nav, ProjectTree,
+    SaveConflict, SearchResult, VimMode,
 };
 use crate::ui::{DiskChoice, EditHit, EditRenderer, ProjectSearchOverlay, SaveQuestion};
 
+/// Listed at once, on the way to opening the sidebar.
+const MAX_SIDEBAR_ENTRIES: usize = 2_000;
 const BTN_LEFT: u32 = 0x110;
 const FALLBACK_THEME_TOML: &str = include_str!("../../../themes/catppuccin-frappe.toml");
 
@@ -101,12 +103,12 @@ struct EditApp {
 
     project_root: PathBuf,
     sidebar_open: bool,
-    project_entries: Vec<ProjectEntry>,
+    project: ProjectTree,
     collapsed_dirs: HashSet<PathBuf>,
     sidebar_scroll: usize,
     proj_search_open: bool,
     proj_search_input: TextInput,
-    proj_search_hits: Vec<ProjectHit>,
+    proj_search_result: SearchResult,
     proj_search_sel: usize,
     proj_search_debounce: Option<Instant>,
     /// Runs project searches on a worker thread (was synchronous on every keystroke).
@@ -179,7 +181,7 @@ impl EditApp {
     }
 
     fn refresh_project_entries(&mut self) {
-        self.project_entries = scan_project_files(&self.project_root, 200);
+        self.project = scan_project_files(&self.project_root, MAX_SIDEBAR_ENTRIES, &|| false);
     }
 
     /// `cua` is not taken from `cfg`: the button in the status line changes it for the session.
@@ -363,7 +365,12 @@ impl EditApp {
     }
 
     fn open_selected_search_hit(&mut self) {
-        if let Some(hit) = self.proj_search_hits.get(self.proj_search_sel).cloned() {
+        if let Some(hit) = self
+            .proj_search_result
+            .hits
+            .get(self.proj_search_sel)
+            .cloned()
+        {
             self.proj_search_open = false;
             self.open_or_focus_file(hit.path, Some(hit.line_idx));
         }
@@ -692,9 +699,9 @@ impl EditApp {
                     return true;
                 }
                 Keysym::Down => {
-                    if !self.proj_search_hits.is_empty() {
+                    if !self.proj_search_result.hits.is_empty() {
                         self.proj_search_sel =
-                            (self.proj_search_sel + 1).min(self.proj_search_hits.len() - 1);
+                            (self.proj_search_sel + 1).min(self.proj_search_result.hits.len() - 1);
                         self.dirty = true;
                     }
                     return true;
@@ -1312,7 +1319,8 @@ impl EditApp {
         let proj_search = if self.proj_search_open {
             Some(ProjectSearchOverlay {
                 input: &mut self.proj_search_input,
-                hits: &self.proj_search_hits,
+                result: &self.proj_search_result,
+                searching: self.proj_search.pending || self.proj_search_debounce.is_some(),
                 selected: self.proj_search_sel,
             })
         } else {
@@ -1341,7 +1349,7 @@ impl EditApp {
             &self.tabs,
             self.active_tab,
             self.sidebar_open,
-            &self.project_entries,
+            &self.project,
             &self.collapsed_dirs,
             self.sidebar_scroll,
             proj_search,
@@ -1732,7 +1740,7 @@ impl PointerHandler for EditApp {
                                 self.proj_search_input.clear();
                                 self.proj_search_debounce = None;
                                 self.proj_search.cancel();
-                                self.proj_search_hits.clear();
+                                self.proj_search_result = SearchResult::default();
                                 self.proj_search_sel = 0;
                                 self.dirty = true;
                                 continue;
@@ -1788,14 +1796,14 @@ impl PointerHandler for EditApp {
                                 self.dirty = true;
                             }
                             EditHit::OpenProjectFile(i) => {
-                                if let Some(entry) = self.project_entries.get(i).cloned() {
+                                if let Some(entry) = self.project.entries.get(i).cloned() {
                                     if !entry.is_dir {
                                         self.open_or_focus_file(entry.path, None);
                                     }
                                 }
                             }
                             EditHit::ToggleProjectDir(i) => {
-                                if let Some(entry) = self.project_entries.get(i).cloned() {
+                                if let Some(entry) = self.project.entries.get(i).cloned() {
                                     if entry.is_dir {
                                         if !self.collapsed_dirs.remove(&entry.path) {
                                             self.collapsed_dirs.insert(entry.path);
@@ -1885,7 +1893,8 @@ impl PointerHandler for EditApp {
                     if delta != 0 {
                         if over_sidebar {
                             let vis_count = self
-                                .project_entries
+                                .project
+                                .entries
                                 .iter()
                                 .filter(|e| {
                                     !self
@@ -1893,7 +1902,8 @@ impl PointerHandler for EditApp {
                                         .iter()
                                         .any(|d| e.path != *d && e.path.starts_with(d))
                                 })
-                                .count();
+                                .count()
+                                + usize::from(self.project.cut);
                             let max_sb =
                                 vis_count.saturating_sub(self.renderer.sidebar_visible_rows.max(1));
                             let next = (self.sidebar_scroll as isize + delta as isize)
@@ -2096,12 +2106,12 @@ fn main() {
         hovered: None,
         project_root,
         sidebar_open: app_cfg.sidebar_open,
-        project_entries: Vec::new(),
+        project: ProjectTree::default(),
         collapsed_dirs: HashSet::new(),
         sidebar_scroll: 0,
         proj_search_open: false,
         proj_search_input: TextInput::new(),
-        proj_search_hits: Vec::new(),
+        proj_search_result: SearchResult::default(),
         proj_search_sel: 0,
         proj_search_debounce: None,
         proj_search: project_search::ProjectSearch::new(),
@@ -2164,8 +2174,8 @@ fn main() {
                 app.proj_search.start(app.project_root.clone(), q);
             }
         }
-        if let Some(hits) = app.proj_search.poll() {
-            app.proj_search_hits = hits;
+        if let Some(result) = app.proj_search.poll() {
+            app.proj_search_result = result;
             app.proj_search_sel = 0;
             app.dirty = true;
         }

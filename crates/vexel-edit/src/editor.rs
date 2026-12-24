@@ -22,6 +22,50 @@ pub struct ProjectEntry {
     pub depth: usize,
 }
 
+/// The files and folders of a project, each folder followed by what is in it.
+#[derive(Debug, Default)]
+pub struct ProjectTree {
+    pub entries: Vec<ProjectEntry>,
+    /// There is more than was asked for; what is missing is the deepest.
+    pub cut: bool,
+    /// Folders that could not be read.
+    pub unreadable: usize,
+}
+
+/// What a search through the project found, and what it did not look at.
+#[derive(Debug, Default)]
+pub struct SearchResult {
+    pub hits: Vec<ProjectHit>,
+    /// The search ended with the last hit it had room for.
+    pub more_hits: bool,
+    /// The project was too big to look at all of it.
+    pub cut: bool,
+    /// Text files that are too big, and files and folders that could not be read.
+    pub skipped: usize,
+}
+
+/// How far a search through the project goes.
+#[derive(Debug, Clone, Copy)]
+pub struct SearchLimits {
+    pub entries: usize,
+    pub hits: usize,
+    pub file_bytes: u64,
+    pub time: std::time::Duration,
+}
+
+impl Default for SearchLimits {
+    /// Enough for large projects. The limits are for a home folder or a network drive that
+    /// is taken for a project because a file in it was opened.
+    fn default() -> Self {
+        Self {
+            entries: 50_000,
+            hits: 500,
+            file_bytes: 8 * 1024 * 1024,
+            time: std::time::Duration::from_secs(15),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectHit {
     pub path: PathBuf,
@@ -1690,46 +1734,47 @@ pub fn parse_git_diff_hunks(diff: &str) -> HashMap<usize, GitLineMark> {
 
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".cache", "dist", "build"];
 
-pub fn scan_project_files(root: &Path, max_entries: usize) -> Vec<ProjectEntry> {
-    let mut out = Vec::new();
-    fn walk(
-        dir: &Path,
-        root: &Path,
-        depth: usize,
-        max_entries: usize,
-        out: &mut Vec<ProjectEntry>,
-    ) {
-        if depth > 4 || out.len() >= max_entries {
-            return;
-        }
-        let Ok(rd) = fs::read_dir(dir) else {
-            return;
+/// Lists the project level by level until `max_entries`, so that a large folder does not
+/// push out what is next to it. `stop` ends it early.
+pub fn scan_project_files(root: &Path, max_entries: usize, stop: &dyn Fn() -> bool) -> ProjectTree {
+    let mut tree = ProjectTree::default();
+    let mut found: Vec<ProjectEntry> = Vec::new();
+    // What each folder holds, as indices into `found`; the last is the project folder.
+    let mut inside: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+    let mut folders: VecDeque<Option<usize>> = VecDeque::from([None]);
+    'scan: while let Some(folder) = folders.pop_front() {
+        let (dir, depth) = match folder {
+            Some(i) => (found[i].path.clone(), found[i].depth + 1),
+            None => (root.to_path_buf(), 0),
         };
-        let mut items: Vec<(bool, String, PathBuf)> = rd
+        if stop() {
+            tree.cut = true;
+            break;
+        }
+        let Ok(listing) = fs::read_dir(dir) else {
+            tree.unreadable += 1;
+            continue;
+        };
+        let mut items: Vec<(bool, String, PathBuf)> = listing
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name.starts_with('.') && name != ".gitignore" {
                     return None;
                 }
-                let path = e.path();
-                // Do not follow symlinks while walking project trees (prevents infinite symlink cycles)
-                let is_dir = fs::symlink_metadata(&path)
-                    .map(|m| m.file_type().is_dir())
-                    .unwrap_or(false);
+                // Not followed if it is a symlink (prevents infinite symlink cycles)
+                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
                 if is_dir && SKIP_DIRS.contains(&name.as_str()) {
                     return None;
                 }
-                Some((is_dir, name, path))
+                Some((is_dir, name, e.path()))
             })
             .collect();
-        items.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-        });
+        items.sort_by_cached_key(|(is_dir, name, _)| (!is_dir, name.to_lowercase()));
         for (is_dir, name, path) in items {
-            if out.len() >= max_entries {
-                break;
+            if found.len() >= max_entries {
+                tree.cut = true;
+                break 'scan;
             }
             let rel_name = path
                 .strip_prefix(root)
@@ -1737,19 +1782,30 @@ pub fn scan_project_files(root: &Path, max_entries: usize) -> Vec<ProjectEntry> 
                 .and_then(|p| p.to_str())
                 .map(str::to_string)
                 .unwrap_or(name);
-            out.push(ProjectEntry {
-                path: path.clone(),
+            let index = found.len();
+            found.push(ProjectEntry {
+                path,
                 rel_name,
                 is_dir,
                 depth,
             });
+            inside.entry(folder).or_default().push(index);
             if is_dir {
-                walk(&path, root, depth + 1, max_entries, out);
+                folders.push_back(Some(index));
             }
         }
     }
-    walk(root, root, 0, max_entries, &mut out);
-    out
+
+    let mut found: Vec<Option<ProjectEntry>> = found.into_iter().map(Some).collect();
+    let mut next: Vec<usize> = inside.remove(&None).unwrap_or_default();
+    next.reverse();
+    while let Some(index) = next.pop() {
+        tree.entries.extend(found[index].take());
+        if let Some(children) = inside.remove(&Some(index)) {
+            next.extend(children.into_iter().rev());
+        }
+    }
+    tree
 }
 
 /// Case-insensitive line search over the project. Runs on a worker thread; `cancelled` is
@@ -1757,45 +1813,72 @@ pub fn scan_project_files(root: &Path, max_entries: usize) -> Vec<ProjectEntry> 
 pub fn search_project(
     root: &Path,
     query: &str,
-    max_hits: usize,
+    limits: SearchLimits,
     cancelled: &dyn Fn() -> bool,
-) -> Vec<ProjectHit> {
+) -> SearchResult {
+    let mut result = SearchResult::default();
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
-        return Vec::new();
+        return result;
     }
-    let files = scan_project_files(root, 400);
-    let mut hits = Vec::new();
-    for entry in files {
-        if cancelled() {
-            return Vec::new();
+    let started = std::time::Instant::now();
+    let stop = || cancelled() || started.elapsed() >= limits.time;
+    let tree = scan_project_files(root, limits.entries, &stop);
+    result.cut = tree.cut;
+    result.skipped = tree.unreadable;
+    for entry in tree.entries.iter().filter(|e| !e.is_dir) {
+        if stop() {
+            result.cut = true;
+            break;
         }
-        if entry.is_dir {
-            continue;
-        }
-        if let Ok(meta) = fs::metadata(&entry.path) {
-            if meta.len() > 512 * 1024 {
+        let content = match read_for_search(&entry.path, limits.file_bytes) {
+            Ok(Some(content)) => content,
+            Ok(None) => continue,
+            Err(_) => {
+                result.skipped += 1;
                 continue;
             }
-        }
-        let Ok(content) = fs::read_to_string(&entry.path) else {
-            continue;
         };
         for (idx, line) in content.lines().enumerate() {
-            if line.to_ascii_lowercase().contains(&q) {
-                hits.push(ProjectHit {
-                    path: entry.path.clone(),
-                    rel_path: entry.rel_name.clone(),
-                    line_idx: idx,
-                    preview: line.trim().chars().take(72).collect(),
-                });
-                if hits.len() >= max_hits {
-                    return hits;
-                }
+            if !line.to_ascii_lowercase().contains(&q) {
+                continue;
             }
+            if result.hits.len() >= limits.hits {
+                result.more_hits = true;
+                return result;
+            }
+            result.hits.push(ProjectHit {
+                path: entry.path.clone(),
+                rel_path: entry.rel_name.clone(),
+                line_idx: idx,
+                preview: line.trim().chars().take(72).collect(),
+            });
         }
     }
-    hits
+    result
+}
+
+/// The text of a project file; `None` if it has none (pictures, programs, pipes, links to
+/// nowhere), an error if there is text that cannot be searched.
+fn read_for_search(path: &Path, max_bytes: u64) -> std::io::Result<Option<String>> {
+    let meta = match fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        meta => meta?,
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > max_bytes {
+        let mut head = Vec::new();
+        fs::File::open(path)?
+            .take(8 * 1024)
+            .read_to_end(&mut head)?;
+        if head.contains(&0) {
+            return Ok(None);
+        }
+        return Err(std::io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(Encoding::decode(fs::read(path)?).map(|(text, _)| text))
 }
 
 pub fn read_wayland_clipboard() -> Option<String> {
@@ -2299,6 +2382,61 @@ mod tests {
         buf.move_line_end();
         buf.insert_newline_autoindent();
         assert_eq!(buf.lines[1], "    ");
+    }
+
+    #[test]
+    fn the_project_is_searched_to_the_last_folder() {
+        let dir = save_dir("project");
+        let deep = dir.join("a/src/main/java/de/firma/app");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("Deep.java"), "// Needle\n").unwrap();
+        // More files than the search used to look at, sorted before the next hit.
+        let many = dir.join("b");
+        fs::create_dir_all(&many).unwrap();
+        for i in 0..600 {
+            fs::write(many.join(format!("{i}.txt")), "hay\n").unwrap();
+        }
+        fs::write(dir.join("z.txt"), b"needle f\xfcr alle\n").unwrap();
+        // Larger than half a megabyte, and a picture.
+        fs::write(
+            dir.join("log.txt"),
+            format!("{}needle", "x\n".repeat(400_000)),
+        )
+        .unwrap();
+        fs::write(dir.join("p.png"), b"\x89PNG\0needle").unwrap();
+
+        let limits = SearchLimits::default();
+        let result = search_project(&dir, "needle", limits, &|| false);
+        let found: Vec<&str> = result.hits.iter().map(|h| h.rel_path.as_str()).collect();
+        assert_eq!(
+            found,
+            ["a/src/main/java/de/firma/app/Deep.java", "log.txt", "z.txt"]
+        );
+        assert!(!result.cut && !result.more_hits);
+        assert_eq!(result.skipped, 0);
+
+        // What is left out is told.
+        let small = SearchLimits {
+            file_bytes: 1000,
+            ..limits
+        };
+        assert_eq!(search_project(&dir, "needle", small, &|| false).skipped, 1);
+        let one = SearchLimits { hits: 1, ..limits };
+        let result = search_project(&dir, "needle", one, &|| false);
+        assert!(result.more_hits && result.hits.len() == 1);
+        let short = SearchLimits {
+            time: std::time::Duration::ZERO,
+            ..limits
+        };
+        assert!(search_project(&dir, "needle", short, &|| false).cut);
+
+        // A cut list has everything of the top level, and keeps the order of the tree.
+        let tree = scan_project_files(&dir, 8, &|| false);
+        assert!(tree.cut);
+        let names: Vec<&str> = tree.entries.iter().map(|e| e.rel_name.as_str()).collect();
+        assert_eq!(names[..2], ["a", "a/src"]);
+        assert_eq!(names[names.len() - 3..], ["log.txt", "p.png", "z.txt"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

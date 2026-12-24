@@ -10,14 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
-use crate::editor::{search_project, ProjectHit};
-
-const MAX_HITS: usize = 60;
+use crate::editor::{search_project, SearchLimits, SearchResult};
 
 pub struct ProjectSearch {
     generation: Arc<AtomicU64>,
-    tx: Sender<(u64, Vec<ProjectHit>)>,
-    rx: Receiver<(u64, Vec<ProjectHit>)>,
+    tx: Sender<(u64, SearchResult)>,
+    rx: Receiver<(u64, SearchResult)>,
     wake_tx: Option<UnixStream>,
     wake_rx: Option<UnixStream>,
     /// A search is running whose results have not arrived yet.
@@ -56,7 +54,7 @@ impl ProjectSearch {
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if query.trim().is_empty() {
             self.pending = false;
-            let _ = self.tx.send((gen, Vec::new()));
+            let _ = self.tx.send((gen, SearchResult::default()));
             self.wake();
             return;
         }
@@ -68,9 +66,9 @@ impl ProjectSearch {
             .name("edit-proj-search".into())
             .spawn(move || {
                 let cancelled = || generation.load(Ordering::Relaxed) != gen;
-                let hits = search_project(&root, &query, MAX_HITS, &cancelled);
+                let result = search_project(&root, &query, SearchLimits::default(), &cancelled);
                 if !cancelled() {
-                    let _ = tx.send((gen, hits));
+                    let _ = tx.send((gen, result));
                     if let Some(mut w) = wake {
                         let _ = w.write_all(&[1]);
                     }
@@ -88,16 +86,16 @@ impl ProjectSearch {
     }
 
     /// Latest result of the current generation, if one arrived.
-    pub fn poll(&mut self) -> Option<Vec<ProjectHit>> {
+    pub fn poll(&mut self) -> Option<SearchResult> {
         if let Some(mut r) = self.wake_rx.as_ref() {
             let mut buf = [0u8; 64];
             while matches!(r.read(&mut buf), Ok(n) if n > 0) {}
         }
         let current = self.generation.load(Ordering::SeqCst);
         let mut latest = None;
-        while let Ok((gen, hits)) = self.rx.try_recv() {
+        while let Ok((gen, result)) = self.rx.try_recv() {
             if gen == current {
-                latest = Some(hits);
+                latest = Some(result);
             }
         }
         if latest.is_some() {

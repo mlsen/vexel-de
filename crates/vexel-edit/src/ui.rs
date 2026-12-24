@@ -8,8 +8,8 @@ use vexel_ui::{
 };
 
 use crate::editor::{
-    char_cells, find_ascii_ci, DiskChange, EditorBuffer, GitLineMark, ProjectEntry, ProjectHit,
-    VimMode,
+    char_cells, find_ascii_ci, DiskChange, EditorBuffer, GitLineMark, ProjectEntry, ProjectTree,
+    SearchResult, VimMode,
 };
 use crate::syntax::{tokenize_line, TokenKind};
 
@@ -61,7 +61,9 @@ pub enum DiskChoice {
 
 pub struct ProjectSearchOverlay<'a> {
     pub input: &'a mut TextInput,
-    pub hits: &'a [ProjectHit],
+    pub result: &'a SearchResult,
+    /// The result is that of an earlier query, this one is still running.
+    pub searching: bool,
     pub selected: usize,
 }
 
@@ -272,7 +274,7 @@ impl EditRenderer {
         tabs: &[EditorBuffer],
         active_tab: usize,
         sidebar_open: bool,
-        project_entries: &[ProjectEntry],
+        project: &ProjectTree,
         collapsed_dirs: &HashSet<PathBuf>,
         sidebar_scroll: usize,
         mut project_search: Option<ProjectSearchOverlay<'_>>,
@@ -547,7 +549,8 @@ impl EditRenderer {
             let mut sy = tb_h + hdr_h;
             self.sidebar_visible_rows = (((editor_y1 - sy) / row_h.max(1)) as usize).max(1);
             let active_path = buf.path.as_ref();
-            let visible_entries: Vec<(usize, &ProjectEntry)> = project_entries
+            let visible_entries: Vec<(usize, &ProjectEntry)> = project
+                .entries
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| {
@@ -556,8 +559,10 @@ impl EditRenderer {
                         .any(|d| e.path != *d && e.path.starts_with(d))
                 })
                 .collect();
+            let mut listed_all = true;
             for (idx, entry) in visible_entries.into_iter().skip(sidebar_scroll) {
                 if sy + row_h > editor_y1 {
+                    listed_all = false;
                     break;
                 }
                 let is_cur = active_path.map(|p| p == &entry.path).unwrap_or(false);
@@ -618,6 +623,24 @@ impl EditRenderer {
                     hit: hit_kind,
                 });
                 sy += row_h;
+            }
+            if project.cut && listed_all && sy + row_h <= editor_y1 {
+                let indent = (10.0 * s).round() as i32;
+                text.draw_text_ellipsized(
+                    canvas,
+                    &vexel_i18n::t("edit.explorer_cut"),
+                    indent,
+                    sy,
+                    (sidebar_w - indent - (8.0 * s) as i32).max(20),
+                    row_h,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 10.5 * s,
+                        color: c_muted,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
             }
         }
 
@@ -1197,10 +1220,26 @@ impl EditRenderer {
         // 5. Floating Project-Wide Search Overlay (Ctrl+Shift+F)
         if let Some(ref mut ps) = project_search {
             let pw = (540.0 * s).min((w as f32) - 48.0 * s).max(260.0);
-            let max_vis = ps.hits.len().min(9);
+            let hits = &ps.result.hits;
+            let max_vis = hits.len().min(9);
             let row_h = 30.0 * s;
             let hdr_h = 44.0 * s;
-            let ph = hdr_h + (max_vis.max(1) as f32) * row_h + 14.0 * s;
+            let list_h = (max_vis.max(1) as f32) * row_h;
+            // What a search leaves out must not look like "not there".
+            let note = if ps.searching {
+                None
+            } else if ps.result.cut {
+                Some(vexel_i18n::t("edit.project_search_cut"))
+            } else if ps.result.skipped > 0 {
+                Some(vexel_i18n::tf(
+                    "edit.project_search_skipped",
+                    &[("count", &ps.result.skipped.to_string())],
+                ))
+            } else {
+                None
+            };
+            let note_h = if note.is_some() { 24.0 * s } else { 0.0 };
+            let ph = hdr_h + list_h + note_h + 14.0 * s;
             let px0 = ((w as f32) - pw) * 0.5;
             let py0 = tb_h as f32 + 20.0 * s;
 
@@ -1224,7 +1263,11 @@ impl EditRenderer {
             );
             self.proj_search_input_draw = Some(draw_res);
 
-            let cnt = vexel_i18n::tf("ux.edit_matches", &[("count", &ps.hits.len().to_string())]);
+            let more = if ps.result.more_hits { "+" } else { "" };
+            let cnt = vexel_i18n::tf(
+                "ux.edit_matches",
+                &[("count", &format!("{}{more}", hits.len()))],
+            );
             text.draw_text(
                 canvas,
                 &cnt,
@@ -1249,9 +1292,29 @@ impl EditRenderer {
                 c_border,
             );
 
-            if ps.hits.is_empty() {
+            if let Some(note) = note {
+                text.draw_text_ellipsized(
+                    canvas,
+                    &note,
+                    (px0 + 12.0 * s) as i32,
+                    (py0 + hdr_h + 6.0 * s + list_h) as i32,
+                    (pw - 24.0 * s) as i32,
+                    note_h as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.0 * s,
+                        color: c_warn,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+            }
+
+            if hits.is_empty() {
                 let ps_empty = if ps.input.is_empty() {
                     vexel_i18n::t("edit.project_search_hint")
+                } else if ps.searching {
+                    vexel_i18n::t("edit.project_searching")
                 } else {
                     vexel_i18n::t("edit.project_search_empty")
                 };
@@ -1274,8 +1337,8 @@ impl EditRenderer {
                 let start = ps
                     .selected
                     .saturating_sub(max_vis / 2)
-                    .min(ps.hits.len().saturating_sub(max_vis));
-                for (vis_i, hit) in ps.hits.iter().enumerate().skip(start).take(max_vis) {
+                    .min(hits.len().saturating_sub(max_vis));
+                for (vis_i, hit) in hits.iter().enumerate().skip(start).take(max_vis) {
                     let ry = py0 + hdr_h + 6.0 * s + (vis_i - start) as f32 * row_h;
                     let is_sel =
                         vis_i == ps.selected || hovered == Some(EditHit::SelectSearchHit(vis_i));
@@ -1435,7 +1498,7 @@ mod tests {
             std::slice::from_ref(buf),
             0,
             false,
-            &[],
+            &ProjectTree::default(),
             &HashSet::new(),
             0,
             None,
