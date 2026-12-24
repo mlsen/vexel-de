@@ -196,6 +196,12 @@ impl SettingsRenderer {
     }
 }
 
+/// `value` moved by `by` on a slider from `lo` to `hi`. A value set elsewhere can lie outside
+/// the slider: it moves towards it, never past it in the other direction.
+fn stepped(value: i32, by: i32, lo: i32, hi: i32) -> i32 {
+    (value + by).clamp(lo.min(value), hi.max(value))
+}
+
 impl SettingsApp {
     /// Gives `hit` the keyboard and scrolls it into view.
     fn set_focus(&mut self, hit: SettingsHit, index: usize) {
@@ -286,21 +292,21 @@ impl SettingsApp {
     fn step_slider(&mut self, slider: &SettingsHit, step: i32) {
         match slider {
             SettingsHit::VolumeSlider => {
-                let pct = i32::from(self.audio_net.volume_pct) + step * 5;
-                self.set_volume(pct.clamp(0, 100) as u8);
+                let pct = i32::from(self.audio_net.volume_pct);
+                self.set_volume(stepped(pct, step * 5, 0, 100) as u8);
             }
             SettingsHit::ScaleSlider => {
                 let scale = self
                     .config
                     .ui_scale
                     .unwrap_or(self.theme.typography.ui_scale);
-                let pct = ((scale * 20.0).round() as i32 + step) * 5;
-                self.apply_global_scale(pct.clamp(100, 200) as f32 / 100.0);
+                let pct = (scale * 20.0).round() as i32 * 5;
+                self.apply_global_scale(stepped(pct, step * 5, 100, 200) as f32 / 100.0);
                 self.save_and_apply();
             }
             SettingsHit::NightLightSlider => {
-                let k = self.config.night_light_temp_k as i32 + step * 250;
-                self.set_night_light_temp(k.clamp(2500, 6500) as u32);
+                let k = self.config.night_light_temp_k as i32;
+                self.set_night_light_temp(stepped(k, step * 250, 2500, 6500) as u32);
                 self.save_and_apply();
             }
             SettingsHit::AccelSlider => {
@@ -415,6 +421,17 @@ mod tests {
         assert_eq!(focus.next(None, 2, true), 0);
         assert_eq!(focus.next(Some(1), 2, false), 0);
         assert_eq!(focus.next(Some(0), 2, true), 1);
+    }
+
+    #[test]
+    fn a_slider_step_never_goes_the_other_way() {
+        assert_eq!(stepped(150, 5, 100, 200), 155);
+        assert_eq!(stepped(200, 5, 100, 200), 200);
+        // A scale of 250 % or 90 % set outside the slider.
+        assert_eq!(stepped(250, 5, 100, 200), 250);
+        assert_eq!(stepped(250, -5, 100, 200), 245);
+        assert_eq!(stepped(90, -5, 100, 200), 90);
+        assert_eq!(stepped(90, 5, 100, 200), 95);
     }
 
     #[test]
