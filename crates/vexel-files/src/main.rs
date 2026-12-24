@@ -21,6 +21,7 @@ mod recent;
 mod rename;
 mod scan_worker;
 mod search;
+mod sidebar;
 mod snapshot_ui;
 mod snapshots;
 mod tasks;
@@ -100,6 +101,7 @@ use crate::thumbs::ThumbnailCache;
 use crate::ui::{
     ConfirmModalView, ContextAction, ContextMenuEntry, ContextMenuState, DragVisual, FilesRenderer,
     InputMode, NetField, NetworkDialogState, PaneBanner, PaneView, UiHit, ViewMode,
+    SIDEBAR_SCROLLBAR,
 };
 
 const BANNER_RESTORE: u32 = 1;
@@ -5367,9 +5369,14 @@ impl PointerHandler for FilesApp {
                     }
 
                     if let Some((p_idx, grab_off)) = self.dragging_scrollbar {
-                        if let Some(sb) = self.renderer.pane_scrollbars[p_idx] {
+                        if let Some(sb) = self.renderer.scrollbars[p_idx] {
                             let next_scroll = sb.offset_for_pointer(py_f, grab_off);
-                            if self.tab().panes[p_idx].scroll != next_scroll {
+                            if p_idx == SIDEBAR_SCROLLBAR {
+                                if self.renderer.sidebar_scroll != next_scroll {
+                                    self.renderer.sidebar_scroll = next_scroll;
+                                    self.dirty = true;
+                                }
+                            } else if self.tab().panes[p_idx].scroll != next_scroll {
                                 self.tab_mut().panes[p_idx].scroll = next_scroll;
                                 self.dirty = true;
                             }
@@ -5655,6 +5662,23 @@ impl PointerHandler for FilesApp {
                         .renderer
                         .hit_test_scrollbar(event.position.0, event.position.1)
                     {
+                        if p_idx == SIDEBAR_SCROLLBAR {
+                            let page = sb.visible_items as i32;
+                            match sb_hit {
+                                ScrollbarHit::Thumb => {
+                                    self.dragging_scrollbar = Some((p_idx, py_f - sb.thumb.y));
+                                }
+                                ScrollbarHit::TrackAbove => {
+                                    self.renderer.scroll_sidebar(-page);
+                                }
+                                ScrollbarHit::TrackBelow => {
+                                    self.renderer.scroll_sidebar(page);
+                                }
+                                ScrollbarHit::None => {}
+                            }
+                            self.dirty = true;
+                            continue;
+                        }
                         let vis = self.renderer.visible_rows_per_pane[p_idx].max(1);
                         let cols = if self.tab().panes[p_idx].view_mode == ViewMode::Icons {
                             self.renderer.grid_cols_per_pane[p_idx].max(1)
@@ -5920,6 +5944,19 @@ impl PointerHandler for FilesApp {
                         let steps = self.scroll.steps(axis);
                         for _ in 0..steps.abs() {
                             self.adjust_zoom(p_idx, -steps.signum());
+                        }
+                        continue;
+                    }
+
+                    if self
+                        .renderer
+                        .over_scrolling_sidebar(self.last_pointer_pos.0, self.last_pointer_pos.1)
+                    {
+                        let row_px =
+                            self.renderer.sidebar_row_px / self.renderer.render_scale.max(0.1);
+                        let rows = self.scroll.rows(axis, row_px as f64, 3.0);
+                        if self.renderer.scroll_sidebar(rows) {
+                            self.dirty = true;
                         }
                         continue;
                     }

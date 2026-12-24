@@ -9,7 +9,11 @@ use vexel_ui::{
 
 use crate::fs_ops::{format_size, EntryKind, FileEntry, PlaceKind, SidebarPlace, SortColumn};
 use crate::network::{NetworkBookmark, NetworkMount, NetworkProtocol};
+use crate::sidebar;
 use crate::thumbs::{can_thumbnail, ThumbBitmap, ThumbKey, ThumbnailCache};
+
+/// Index of the sidebar in [`FilesRenderer::scrollbars`], after the two panes.
+pub const SIDEBAR_SCROLLBAR: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -370,7 +374,14 @@ pub struct FilesRenderer {
     pub hovered_confirm: Option<bool>,
     pub render_scale: f32,
     pub pane_rects: [Option<Rect>; 2],
-    pub pane_scrollbars: [Option<ScrollbarMetrics>; 2],
+    /// Of the two panes and the sidebar ([`SIDEBAR_SCROLLBAR`]).
+    pub scrollbars: [Option<ScrollbarMetrics>; 3],
+    pub sidebar_rect: Option<Rect>,
+    /// Topmost sidebar row in view; kept in range by `render`.
+    pub sidebar_scroll: usize,
+    pub sidebar_max_scroll: usize,
+    /// Height of a sidebar entry in buffer pixels.
+    pub sidebar_row_px: f32,
     pub visible_rows_per_pane: [usize; 2],
     pub grid_cols_per_pane: [usize; 2],
     /// Height of one row (of a list or of icons) in buffer pixels.
@@ -396,7 +407,11 @@ impl FilesRenderer {
             hovered_confirm: None,
             render_scale: 2.0,
             pane_rects: [None, None],
-            pane_scrollbars: [None, None],
+            scrollbars: [None; 3],
+            sidebar_rect: None,
+            sidebar_scroll: 0,
+            sidebar_max_scroll: 0,
+            sidebar_row_px: 56.0,
             visible_rows_per_pane: [18, 18],
             grid_cols_per_pane: [1, 1],
             row_px_per_pane: [60.0, 60.0],
@@ -479,6 +494,26 @@ impl FilesRenderer {
         None
     }
 
+    /// Whether the pointer is over the sidebar and the sidebar has more than fits.
+    pub fn over_scrolling_sidebar(&self, logical_x: f64, logical_y: f64) -> bool {
+        let s = self.render_scale as f64;
+        self.sidebar_max_scroll > 0
+            && self
+                .sidebar_rect
+                .is_some_and(|r| r.contains(logical_x * s, logical_y * s))
+    }
+
+    /// False if the sidebar already is at its end.
+    pub fn scroll_sidebar(&mut self, rows: i32) -> bool {
+        let next = self
+            .sidebar_scroll
+            .saturating_add_signed(rows as isize)
+            .min(self.sidebar_max_scroll);
+        let moved = next != self.sidebar_scroll;
+        self.sidebar_scroll = next;
+        moved
+    }
+
     pub fn hit_test_scrollbar(
         &self,
         logical_x: f64,
@@ -487,7 +522,7 @@ impl FilesRenderer {
         let px = (logical_x * self.render_scale as f64) as f32;
         let py = (logical_y * self.render_scale as f64) as f32;
         let slop = 4.0 * self.render_scale;
-        for (idx, sb_opt) in self.pane_scrollbars.iter().enumerate() {
+        for (idx, sb_opt) in self.scrollbars.iter().enumerate() {
             if let Some(sb) = sb_opt {
                 let hit = sb.hit_test(px, py, slop);
                 if hit != ScrollbarHit::None {
@@ -539,7 +574,8 @@ impl FilesRenderer {
         self.modal_hit_zones.clear();
         self.modal_rect = None;
         self.pane_rects = [None, None];
-        self.pane_scrollbars = [None, None];
+        self.scrollbars = [None; 3];
+        self.sidebar_rect = None;
         self.inline_input_draw = None;
         self.confirm_rects = None;
         self.visible_thumb_requests.clear();
@@ -1627,477 +1663,501 @@ impl FilesRenderer {
             let item_h = (28.0 * s).round() as i32;
             let badge_s = (20.0 * s).round() as i32;
 
-            // Reserve enough space at the bottom for the NETZWERK section (+ Verbinden)
-            let net_reserve = (120.0 * s).round() as i32;
-            let places_limit_y = (status_y - net_reserve).max(sy + item_h * 2);
-
-            let mut prev_group = None;
-            for place in places {
-                let group = place.kind.group();
-                if prev_group.is_some_and(|g| g != group) {
-                    sy += (4.0 * s).round() as i32;
-                    canvas.fill_rect_fast(
-                        (12.0 * s).round() as i32,
-                        sy,
-                        sidebar_w - (24.0 * s).round() as i32,
-                        line_t,
-                        border,
-                    );
-                    sy += (6.0 * s).round() as i32;
-                }
-                prev_group = Some(group);
-                if sy + item_h > places_limit_y {
-                    break;
-                }
-                let r = Rect {
-                    x: (6.0 * s).round() as i32,
-                    y: sy,
-                    w: sidebar_w - (12.0 * s).round() as i32,
-                    h: item_h,
-                };
-                let is_cur = !place.path.as_os_str().is_empty() && active_dir == Some(&place.path);
-                let (hit, side_hit, dim) = match place.kind {
-                    PlaceKind::Drive {
-                        idx,
-                        mounted,
-                        can_eject,
-                    } => (
-                        if mounted {
-                            UiHit::Sidebar(place.path.clone())
-                        } else {
-                            UiHit::MountDrive(idx)
-                        },
-                        (mounted || can_eject).then_some(UiHit::EjectDrive(idx)),
-                        !mounted,
-                    ),
-                    PlaceKind::Bookmark { missing } => {
-                        (UiHit::Sidebar(place.path.clone()), None, missing)
-                    }
-                    _ => (UiHit::Sidebar(place.path.clone()), None, false),
-                };
-                let is_drop_hov = drag_visual.is_some() && self.hovered.as_ref() == Some(&hit);
-                if is_drop_hov {
-                    canvas.fill_rounded_rect(
-                        r.x as f32,
-                        r.y as f32,
-                        r.w as f32,
-                        r.h as f32,
-                        r_sm,
-                        accent.with_alpha(55),
-                    );
-                    canvas.stroke_rounded_rect(
-                        r.x as f32,
-                        r.y as f32,
-                        r.w as f32,
-                        r.h as f32,
-                        r_sm,
-                        line_t as f32,
-                        accent,
-                    );
-                } else if is_cur {
-                    canvas.fill_rounded_rect(
-                        r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, sel_bg,
-                    );
-                } else if self.hovered.as_ref() == Some(&hit) {
-                    canvas.fill_rounded_rect(
-                        r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
-                    );
-                }
-
-                let bx = r.x + (6.0 * s).round() as i32;
-                let by = r.y + (r.h - badge_s) / 2;
-                let icon_col = if is_cur {
-                    accent
-                } else if dim {
-                    text_mut
-                } else {
-                    text_sec
-                };
-                if !draw_sidebar_place_icon(
-                    canvas,
-                    &place.badge,
-                    bx as f32,
-                    by as f32,
-                    badge_s as f32,
-                    icon_col,
-                    s,
+            // The list scrolls if it does not fit; "+ Connect" stays below it.
+            let list_y = sy;
+            let btn_connect_h = (28.0 * s).round() as i32;
+            let above_btn = status_y - btn_connect_h - (10.0 * s).round() as i32;
+            let show_connect = above_btn - list_y >= item_h;
+            let list_bottom = if show_connect { above_btn } else { status_y };
+            let list_h = list_bottom - list_y;
+            let proto_bw = (28.0 * s).round() as i32;
+            let eject_w = (20.0 * s).round() as i32;
+            let divider_y = (4.0 * s).round() as i32;
+            let header_divider_y = (8.0 * s).round() as i32;
+            let side_rows = sidebar::rows(
+                places,
+                net_mounts.len(),
+                (0..net_bookmarks.len())
+                    .filter(|&i| !net_mounts.iter().any(|m| net_bookmarks[i].matches_mount(m))),
+                sidebar::Metrics {
+                    entry: item_h + (2.0 * s).round() as i32,
+                    header: (22.0 * s).round() as i32,
+                    group_lead: divider_y + (6.0 * s).round() as i32,
+                    header_lead: header_divider_y + (8.0 * s).round() as i32,
+                },
+            );
+            let max_scroll = sidebar::max_scroll(&side_rows, list_h);
+            let in_view = sidebar::visible(&side_rows, list_h, self.sidebar_scroll);
+            self.sidebar_scroll = in_view.start;
+            self.sidebar_max_scroll = max_scroll;
+            self.sidebar_row_px = item_h as f32;
+            self.sidebar_rect = Some(Rect {
+                x: 0,
+                y: body_y,
+                w: sidebar_w,
+                h: body_h,
+            });
+            if max_scroll > 0 {
+                let sw = (4.0 * s).round().max(3.0);
+                if let Some(sb) = ScrollbarMetrics::compute(
+                    (sidebar_w - line_t) as f32 - sw - 1.0 * s,
+                    list_y as f32,
+                    sw,
+                    list_h as f32,
+                    side_rows.len(),
+                    side_rows.len() - max_scroll,
+                    self.sidebar_scroll,
+                    24.0 * s,
                 ) {
-                    canvas.fill_rounded_rect(
-                        bx as f32,
-                        by as f32,
-                        badge_s as f32,
-                        badge_s as f32,
-                        (3.0 * s).clamp(2.0, 6.0),
-                        if is_cur { accent } else { surface },
-                    );
-                    text.draw_text(
+                    sb.render(
                         canvas,
-                        &place.badge,
-                        bx,
-                        by,
-                        badge_s,
-                        badge_s,
-                        TextStyle {
-                            font_family: Some(&mono_font),
-                            monospace: true,
-                            size: (small_sz * 0.76).max(8.5),
-                            bold: true,
-                            color: if is_cur { accent_txt } else { accent },
-                            align: TextAlign::Center,
-                        },
+                        self.hovered_scrollbar == Some(SIDEBAR_SCROLLBAR),
+                        dragging_scrollbar == Some(SIDEBAR_SCROLLBAR),
+                        theme,
                     );
+                    self.scrollbars[SIDEBAR_SCROLLBAR] = Some(sb);
                 }
-                let mut label_w = r.w - badge_s - (20.0 * s).round() as i32;
-                let mut right_edge = r.x + r.w - (8.0 * s).round() as i32;
-                if let Some(side) = side_hit {
-                    let ew = (22.0 * s).round() as i32;
-                    let er = Rect {
-                        x: r.x + r.w - ew - (3.0 * s).round() as i32,
-                        y: r.y + (3.0 * s).round() as i32,
-                        w: ew,
-                        h: (r.h - (6.0 * s).round() as i32).max(14),
+            }
+
+            for (row_idx, row) in side_rows[in_view].iter().enumerate() {
+                if row_idx > 0 && row.lead > 0 {
+                    let is_header = row.item == sidebar::Item::NetworkHeader;
+                    let (inset, dy) = if is_header {
+                        ((10.0 * s).round() as i32, header_divider_y)
+                    } else {
+                        ((12.0 * s).round() as i32, divider_y)
                     };
-                    let hov = self.hovered.as_ref() == Some(&side);
-                    if hov {
-                        canvas.fill_rounded_rect(
-                            er.x as f32,
-                            er.y as f32,
-                            er.w as f32,
-                            er.h as f32,
-                            r_sm,
-                            err_col.with_alpha(45),
-                        );
-                    }
-                    text.draw_text(
-                        canvas,
-                        "⏏",
-                        er.x,
-                        er.y,
-                        er.w,
-                        er.h,
-                        TextStyle {
-                            font_family: Some(&ui_font),
-                            monospace: false,
-                            size: (small_sz * 0.88).max(9.0),
-                            bold: false,
-                            color: if hov { err_col } else { text_mut },
-                            align: TextAlign::Center,
-                        },
-                    );
-                    self.hit_zones.push((er, side));
-                    label_w -= ew;
-                    right_edge = er.x - (4.0 * s).round() as i32;
+                    canvas.fill_rect_fast(inset, sy + dy, sidebar_w - inset * 2, line_t, border);
+                    sy += row.lead;
                 }
-                if let Some(detail) = place.detail.as_deref() {
-                    let dstyle = TextStyle {
-                        font_family: Some(&mono_font),
-                        monospace: true,
-                        size: (small_sz * 0.80).max(8.5),
-                        bold: false,
-                        color: text_mut,
-                        align: TextAlign::Right,
-                    };
-                    let dw = text.measure_width(detail, dstyle).ceil() as i32;
-                    text.draw_text(canvas, detail, right_edge - dw, r.y, dw, r.h, dstyle);
-                    label_w -= dw + (6.0 * s).round() as i32;
-                }
-                text.draw_text_ellipsized(
-                    canvas,
-                    &place.label,
-                    bx + badge_s + (8.0 * s).round() as i32,
-                    r.y,
-                    label_w,
-                    r.h,
-                    TextStyle {
-                        font_family: Some(&ui_font),
-                        monospace: false,
-                        size: small_sz,
-                        bold: is_cur,
-                        color: if is_cur {
-                            text_pri
+                let row_y = sy;
+                sy += row.h;
+                match row.item {
+                    sidebar::Item::Place(place_idx) => {
+                        let place = &places[place_idx];
+                        let r = Rect {
+                            x: (6.0 * s).round() as i32,
+                            y: row_y,
+                            w: sidebar_w - (12.0 * s).round() as i32,
+                            h: item_h,
+                        };
+                        let is_cur =
+                            !place.path.as_os_str().is_empty() && active_dir == Some(&place.path);
+                        let (hit, side_hit, dim) = match place.kind {
+                            PlaceKind::Drive {
+                                idx,
+                                mounted,
+                                can_eject,
+                            } => (
+                                if mounted {
+                                    UiHit::Sidebar(place.path.clone())
+                                } else {
+                                    UiHit::MountDrive(idx)
+                                },
+                                (mounted || can_eject).then_some(UiHit::EjectDrive(idx)),
+                                !mounted,
+                            ),
+                            PlaceKind::Bookmark { missing } => {
+                                (UiHit::Sidebar(place.path.clone()), None, missing)
+                            }
+                            _ => (UiHit::Sidebar(place.path.clone()), None, false),
+                        };
+                        let is_drop_hov =
+                            drag_visual.is_some() && self.hovered.as_ref() == Some(&hit);
+                        if is_drop_hov {
+                            canvas.fill_rounded_rect(
+                                r.x as f32,
+                                r.y as f32,
+                                r.w as f32,
+                                r.h as f32,
+                                r_sm,
+                                accent.with_alpha(55),
+                            );
+                            canvas.stroke_rounded_rect(
+                                r.x as f32,
+                                r.y as f32,
+                                r.w as f32,
+                                r.h as f32,
+                                r_sm,
+                                line_t as f32,
+                                accent,
+                            );
+                        } else if is_cur {
+                            canvas.fill_rounded_rect(
+                                r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, sel_bg,
+                            );
+                        } else if self.hovered.as_ref() == Some(&hit) {
+                            canvas.fill_rounded_rect(
+                                r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
+                            );
+                        }
+
+                        let bx = r.x + (6.0 * s).round() as i32;
+                        let by = r.y + (r.h - badge_s) / 2;
+                        let icon_col = if is_cur {
+                            accent
                         } else if dim {
                             text_mut
                         } else {
                             text_sec
-                        },
-                        align: TextAlign::Left,
-                    },
-                );
-                self.hit_zones.push((r, hit));
-                sy += item_h + (2.0 * s).round() as i32;
+                        };
+                        if !draw_sidebar_place_icon(
+                            canvas,
+                            &place.badge,
+                            bx as f32,
+                            by as f32,
+                            badge_s as f32,
+                            icon_col,
+                            s,
+                        ) {
+                            canvas.fill_rounded_rect(
+                                bx as f32,
+                                by as f32,
+                                badge_s as f32,
+                                badge_s as f32,
+                                (3.0 * s).clamp(2.0, 6.0),
+                                if is_cur { accent } else { surface },
+                            );
+                            text.draw_text(
+                                canvas,
+                                &place.badge,
+                                bx,
+                                by,
+                                badge_s,
+                                badge_s,
+                                TextStyle {
+                                    font_family: Some(&mono_font),
+                                    monospace: true,
+                                    size: (small_sz * 0.76).max(8.5),
+                                    bold: true,
+                                    color: if is_cur { accent_txt } else { accent },
+                                    align: TextAlign::Center,
+                                },
+                            );
+                        }
+                        let mut label_w = r.w - badge_s - (20.0 * s).round() as i32;
+                        let mut right_edge = r.x + r.w - (8.0 * s).round() as i32;
+                        if let Some(side) = side_hit {
+                            let ew = (22.0 * s).round() as i32;
+                            let er = Rect {
+                                x: r.x + r.w - ew - (3.0 * s).round() as i32,
+                                y: r.y + (3.0 * s).round() as i32,
+                                w: ew,
+                                h: (r.h - (6.0 * s).round() as i32).max(14),
+                            };
+                            let hov = self.hovered.as_ref() == Some(&side);
+                            if hov {
+                                canvas.fill_rounded_rect(
+                                    er.x as f32,
+                                    er.y as f32,
+                                    er.w as f32,
+                                    er.h as f32,
+                                    r_sm,
+                                    err_col.with_alpha(45),
+                                );
+                            }
+                            text.draw_text(
+                                canvas,
+                                "⏏",
+                                er.x,
+                                er.y,
+                                er.w,
+                                er.h,
+                                TextStyle {
+                                    font_family: Some(&ui_font),
+                                    monospace: false,
+                                    size: (small_sz * 0.88).max(9.0),
+                                    bold: false,
+                                    color: if hov { err_col } else { text_mut },
+                                    align: TextAlign::Center,
+                                },
+                            );
+                            self.hit_zones.push((er, side));
+                            label_w -= ew;
+                            right_edge = er.x - (4.0 * s).round() as i32;
+                        }
+                        if let Some(detail) = place.detail.as_deref() {
+                            let dstyle = TextStyle {
+                                font_family: Some(&mono_font),
+                                monospace: true,
+                                size: (small_sz * 0.80).max(8.5),
+                                bold: false,
+                                color: text_mut,
+                                align: TextAlign::Right,
+                            };
+                            let dw = text.measure_width(detail, dstyle).ceil() as i32;
+                            text.draw_text(canvas, detail, right_edge - dw, r.y, dw, r.h, dstyle);
+                            label_w -= dw + (6.0 * s).round() as i32;
+                        }
+                        text.draw_text_ellipsized(
+                            canvas,
+                            &place.label,
+                            bx + badge_s + (8.0 * s).round() as i32,
+                            r.y,
+                            label_w,
+                            r.h,
+                            TextStyle {
+                                font_family: Some(&ui_font),
+                                monospace: false,
+                                size: small_sz,
+                                bold: is_cur,
+                                color: if is_cur {
+                                    text_pri
+                                } else if dim {
+                                    text_mut
+                                } else {
+                                    text_sec
+                                },
+                                align: TextAlign::Left,
+                            },
+                        );
+                        self.hit_zones.push((r, hit));
+                    }
+                    sidebar::Item::NetworkHeader => {
+                        let net_hdr = vexel_i18n::t("files.network_hdr");
+                        text.draw_text(
+                            canvas,
+                            &net_hdr,
+                            (12.0 * s).round() as i32,
+                            row_y,
+                            sidebar_w - (20.0 * s).round() as i32,
+                            (18.0 * s).round() as i32,
+                            TextStyle {
+                                font_family: Some(&mono_font),
+                                monospace: true,
+                                size: (small_sz * 0.80).max(8.5),
+                                bold: true,
+                                color: text_mut,
+                                align: TextAlign::Left,
+                            },
+                        );
+                    }
+                    sidebar::Item::Mount(m_idx) => {
+                        let mnt = &net_mounts[m_idx];
+                        let r = Rect {
+                            x: (6.0 * s).round() as i32,
+                            y: row_y,
+                            w: sidebar_w - (12.0 * s).round() as i32,
+                            h: item_h,
+                        };
+                        let is_cur = active_dir
+                            .map(|d| d.starts_with(&mnt.mount_point))
+                            .unwrap_or(false);
+                        let row_hit = UiHit::Sidebar(mnt.mount_point.clone());
+                        let eject_hit = UiHit::UnmountNetwork(m_idx);
+                        let eject_r = Rect {
+                            x: r.x + r.w - eject_w - (3.0 * s).round() as i32,
+                            y: r.y + (3.0 * s).round() as i32,
+                            w: eject_w,
+                            h: (r.h - (6.0 * s).round() as i32).max(14),
+                        };
+
+                        if is_cur {
+                            canvas.fill_rounded_rect(
+                                r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, sel_bg,
+                            );
+                        } else if self.hovered.as_ref() == Some(&row_hit) {
+                            canvas.fill_rounded_rect(
+                                r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
+                            );
+                        }
+
+                        let bx = r.x + (5.0 * s).round() as i32;
+                        let by = r.y + (r.h - (18.0 * s).round() as i32) / 2;
+                        let pcol = match mnt.protocol {
+                            NetworkProtocol::Smb => info_col,
+                            NetworkProtocol::Nfs => ok_col,
+                        };
+                        canvas.fill_rounded_rect(
+                            bx as f32,
+                            by as f32,
+                            proto_bw as f32,
+                            (18.0 * s).round(),
+                            (3.0 * s).clamp(2.0, 5.0),
+                            pcol.with_alpha(if is_cur { 95 } else { 42 }),
+                        );
+                        text.draw_text(
+                            canvas,
+                            mnt.protocol.badge(),
+                            bx,
+                            by,
+                            proto_bw,
+                            (18.0 * s).round() as i32,
+                            TextStyle {
+                                font_family: Some(&mono_font),
+                                monospace: true,
+                                size: (small_sz * 0.72).max(8.0),
+                                bold: true,
+                                color: pcol,
+                                align: TextAlign::Center,
+                            },
+                        );
+
+                        // Small green connected dot
+                        let dot_sz = (5.0 * s).round().max(4.0);
+                        canvas.fill_rounded_rect(
+                            (bx + proto_bw - dot_sz as i32 + 1) as f32,
+                            (by - 1) as f32,
+                            dot_sz,
+                            dot_sz,
+                            dot_sz * 0.5,
+                            ok_col,
+                        );
+
+                        text.draw_text_ellipsized(
+                            canvas,
+                            &mnt.label,
+                            bx + proto_bw + (6.0 * s).round() as i32,
+                            r.y,
+                            (eject_r.x - (bx + proto_bw + (8.0 * s).round() as i32)).max(24),
+                            r.h,
+                            TextStyle {
+                                font_family: Some(&ui_font),
+                                monospace: false,
+                                size: (small_sz * 0.94).max(9.0),
+                                bold: is_cur,
+                                color: if is_cur { text_pri } else { text_sec },
+                                align: TextAlign::Left,
+                            },
+                        );
+
+                        if self.hovered.as_ref() == Some(&eject_hit) {
+                            canvas.fill_rounded_rect(
+                                eject_r.x as f32,
+                                eject_r.y as f32,
+                                eject_r.w as f32,
+                                eject_r.h as f32,
+                                r_sm,
+                                err_col.with_alpha(45),
+                            );
+                        }
+                        text.draw_text(
+                            canvas,
+                            "⏏",
+                            eject_r.x,
+                            eject_r.y,
+                            eject_r.w,
+                            eject_r.h,
+                            TextStyle {
+                                font_family: Some(&ui_font),
+                                monospace: false,
+                                size: (small_sz * 0.88).max(9.0),
+                                bold: false,
+                                color: if self.hovered.as_ref() == Some(&eject_hit) {
+                                    err_col
+                                } else {
+                                    text_mut
+                                },
+                                align: TextAlign::Center,
+                            },
+                        );
+
+                        self.hit_zones.push((eject_r, eject_hit));
+                        self.hit_zones.push((r, row_hit));
+                    }
+                    sidebar::Item::Saved(b_idx) => {
+                        let bm = &net_bookmarks[b_idx];
+                        let r = Rect {
+                            x: (6.0 * s).round() as i32,
+                            y: row_y,
+                            w: sidebar_w - (12.0 * s).round() as i32,
+                            h: item_h,
+                        };
+                        let row_hit = UiHit::ConnectBookmark(b_idx);
+                        let rm_hit = UiHit::RemoveBookmark(b_idx);
+                        let rm_r = Rect {
+                            x: r.x + r.w - eject_w - (3.0 * s).round() as i32,
+                            y: r.y + (3.0 * s).round() as i32,
+                            w: eject_w,
+                            h: (r.h - (6.0 * s).round() as i32).max(14),
+                        };
+
+                        if self.hovered.as_ref() == Some(&row_hit) {
+                            canvas.fill_rounded_rect(
+                                r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
+                            );
+                        }
+
+                        let bx = r.x + (5.0 * s).round() as i32;
+                        let by = r.y + (r.h - (18.0 * s).round() as i32) / 2;
+                        canvas.fill_rounded_rect(
+                            bx as f32,
+                            by as f32,
+                            proto_bw as f32,
+                            (18.0 * s).round(),
+                            (3.0 * s).clamp(2.0, 5.0),
+                            surface,
+                        );
+                        text.draw_text(
+                            canvas,
+                            bm.protocol.badge(),
+                            bx,
+                            by,
+                            proto_bw,
+                            (18.0 * s).round() as i32,
+                            TextStyle {
+                                font_family: Some(&mono_font),
+                                monospace: true,
+                                size: (small_sz * 0.72).max(8.0),
+                                bold: true,
+                                color: text_mut,
+                                align: TextAlign::Center,
+                            },
+                        );
+                        text.draw_text_ellipsized(
+                            canvas,
+                            &bm.label,
+                            bx + proto_bw + (6.0 * s).round() as i32,
+                            r.y,
+                            (rm_r.x - (bx + proto_bw + (8.0 * s).round() as i32)).max(24),
+                            r.h,
+                            TextStyle {
+                                font_family: Some(&ui_font),
+                                monospace: false,
+                                size: (small_sz * 0.94).max(9.0),
+                                bold: false,
+                                color: text_mut,
+                                align: TextAlign::Left,
+                            },
+                        );
+                        if self.hovered.as_ref() == Some(&rm_hit) {
+                            canvas.fill_rounded_rect(
+                                rm_r.x as f32,
+                                rm_r.y as f32,
+                                rm_r.w as f32,
+                                rm_r.h as f32,
+                                r_sm,
+                                err_col.with_alpha(40),
+                            );
+                        }
+                        text.draw_text(
+                            canvas,
+                            "×",
+                            rm_r.x,
+                            rm_r.y,
+                            rm_r.w,
+                            rm_r.h,
+                            TextStyle {
+                                font_family: Some(&ui_font),
+                                monospace: false,
+                                size: small_sz,
+                                bold: false,
+                                color: if self.hovered.as_ref() == Some(&rm_hit) {
+                                    err_col
+                                } else {
+                                    text_mut.with_alpha(150)
+                                },
+                                align: TextAlign::Center,
+                            },
+                        );
+
+                        self.hit_zones.push((rm_r, rm_hit));
+                        self.hit_zones.push((r, row_hit));
+                    }
+                }
             }
 
-            // --- NETZWERK (SMB / NFS) SECTION ---
-            sy += (8.0 * s).round() as i32;
-            if sy + (48.0 * s).round() as i32 <= status_y {
-                canvas.fill_rect_fast(
-                    (10.0 * s).round() as i32,
-                    sy,
-                    sidebar_w - (20.0 * s).round() as i32,
-                    line_t,
-                    border,
-                );
-                sy += (8.0 * s).round() as i32;
-
-                let net_hdr = vexel_i18n::t("files.network_hdr");
-                text.draw_text(
-                    canvas,
-                    &net_hdr,
-                    (12.0 * s).round() as i32,
-                    sy,
-                    sidebar_w - (20.0 * s).round() as i32,
-                    (18.0 * s).round() as i32,
-                    TextStyle {
-                        font_family: Some(&mono_font),
-                        monospace: true,
-                        size: (small_sz * 0.80).max(8.5),
-                        bold: true,
-                        color: text_mut,
-                        align: TextAlign::Left,
-                    },
-                );
-                sy += (22.0 * s).round() as i32;
-
-                let btn_connect_h = (28.0 * s).round() as i32;
-                let max_net_y = status_y - btn_connect_h - (10.0 * s).round() as i32;
-                let proto_bw = (28.0 * s).round() as i32;
-                let eject_w = (20.0 * s).round() as i32;
-
-                // Mounted SMB/NFS shares
-                for (m_idx, mnt) in net_mounts.iter().enumerate() {
-                    if sy + item_h > max_net_y {
-                        break;
-                    }
-                    let r = Rect {
-                        x: (6.0 * s).round() as i32,
-                        y: sy,
-                        w: sidebar_w - (12.0 * s).round() as i32,
-                        h: item_h,
-                    };
-                    let is_cur = active_dir
-                        .map(|d| d.starts_with(&mnt.mount_point))
-                        .unwrap_or(false);
-                    let row_hit = UiHit::Sidebar(mnt.mount_point.clone());
-                    let eject_hit = UiHit::UnmountNetwork(m_idx);
-                    let eject_r = Rect {
-                        x: r.x + r.w - eject_w - (3.0 * s).round() as i32,
-                        y: r.y + (3.0 * s).round() as i32,
-                        w: eject_w,
-                        h: (r.h - (6.0 * s).round() as i32).max(14),
-                    };
-
-                    if is_cur {
-                        canvas.fill_rounded_rect(
-                            r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, sel_bg,
-                        );
-                    } else if self.hovered.as_ref() == Some(&row_hit) {
-                        canvas.fill_rounded_rect(
-                            r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
-                        );
-                    }
-
-                    let bx = r.x + (5.0 * s).round() as i32;
-                    let by = r.y + (r.h - (18.0 * s).round() as i32) / 2;
-                    let pcol = match mnt.protocol {
-                        NetworkProtocol::Smb => info_col,
-                        NetworkProtocol::Nfs => ok_col,
-                    };
-                    canvas.fill_rounded_rect(
-                        bx as f32,
-                        by as f32,
-                        proto_bw as f32,
-                        (18.0 * s).round(),
-                        (3.0 * s).clamp(2.0, 5.0),
-                        pcol.with_alpha(if is_cur { 95 } else { 42 }),
-                    );
-                    text.draw_text(
-                        canvas,
-                        mnt.protocol.badge(),
-                        bx,
-                        by,
-                        proto_bw,
-                        (18.0 * s).round() as i32,
-                        TextStyle {
-                            font_family: Some(&mono_font),
-                            monospace: true,
-                            size: (small_sz * 0.72).max(8.0),
-                            bold: true,
-                            color: pcol,
-                            align: TextAlign::Center,
-                        },
-                    );
-
-                    // Small green connected dot
-                    let dot_sz = (5.0 * s).round().max(4.0);
-                    canvas.fill_rounded_rect(
-                        (bx + proto_bw - dot_sz as i32 + 1) as f32,
-                        (by - 1) as f32,
-                        dot_sz,
-                        dot_sz,
-                        dot_sz * 0.5,
-                        ok_col,
-                    );
-
-                    text.draw_text_ellipsized(
-                        canvas,
-                        &mnt.label,
-                        bx + proto_bw + (6.0 * s).round() as i32,
-                        r.y,
-                        (eject_r.x - (bx + proto_bw + (8.0 * s).round() as i32)).max(24),
-                        r.h,
-                        TextStyle {
-                            font_family: Some(&ui_font),
-                            monospace: false,
-                            size: (small_sz * 0.94).max(9.0),
-                            bold: is_cur,
-                            color: if is_cur { text_pri } else { text_sec },
-                            align: TextAlign::Left,
-                        },
-                    );
-
-                    if self.hovered.as_ref() == Some(&eject_hit) {
-                        canvas.fill_rounded_rect(
-                            eject_r.x as f32,
-                            eject_r.y as f32,
-                            eject_r.w as f32,
-                            eject_r.h as f32,
-                            r_sm,
-                            err_col.with_alpha(45),
-                        );
-                    }
-                    text.draw_text(
-                        canvas,
-                        "⏏",
-                        eject_r.x,
-                        eject_r.y,
-                        eject_r.w,
-                        eject_r.h,
-                        TextStyle {
-                            font_family: Some(&ui_font),
-                            monospace: false,
-                            size: (small_sz * 0.88).max(9.0),
-                            bold: false,
-                            color: if self.hovered.as_ref() == Some(&eject_hit) {
-                                err_col
-                            } else {
-                                text_mut
-                            },
-                            align: TextAlign::Center,
-                        },
-                    );
-
-                    self.hit_zones.push((eject_r, eject_hit));
-                    self.hit_zones.push((r, row_hit));
-                    sy += item_h + (2.0 * s).round() as i32;
-                }
-
-                // Saved unmounted bookmarks
-                for (b_idx, bm) in net_bookmarks.iter().enumerate() {
-                    if net_mounts.iter().any(|m| bm.matches_mount(m)) {
-                        continue;
-                    }
-                    if sy + item_h > max_net_y {
-                        break;
-                    }
-                    let r = Rect {
-                        x: (6.0 * s).round() as i32,
-                        y: sy,
-                        w: sidebar_w - (12.0 * s).round() as i32,
-                        h: item_h,
-                    };
-                    let row_hit = UiHit::ConnectBookmark(b_idx);
-                    let rm_hit = UiHit::RemoveBookmark(b_idx);
-                    let rm_r = Rect {
-                        x: r.x + r.w - eject_w - (3.0 * s).round() as i32,
-                        y: r.y + (3.0 * s).round() as i32,
-                        w: eject_w,
-                        h: (r.h - (6.0 * s).round() as i32).max(14),
-                    };
-
-                    if self.hovered.as_ref() == Some(&row_hit) {
-                        canvas.fill_rounded_rect(
-                            r.x as f32, r.y as f32, r.w as f32, r.h as f32, r_sm, hover_bg,
-                        );
-                    }
-
-                    let bx = r.x + (5.0 * s).round() as i32;
-                    let by = r.y + (r.h - (18.0 * s).round() as i32) / 2;
-                    canvas.fill_rounded_rect(
-                        bx as f32,
-                        by as f32,
-                        proto_bw as f32,
-                        (18.0 * s).round(),
-                        (3.0 * s).clamp(2.0, 5.0),
-                        surface,
-                    );
-                    text.draw_text(
-                        canvas,
-                        bm.protocol.badge(),
-                        bx,
-                        by,
-                        proto_bw,
-                        (18.0 * s).round() as i32,
-                        TextStyle {
-                            font_family: Some(&mono_font),
-                            monospace: true,
-                            size: (small_sz * 0.72).max(8.0),
-                            bold: true,
-                            color: text_mut,
-                            align: TextAlign::Center,
-                        },
-                    );
-                    text.draw_text_ellipsized(
-                        canvas,
-                        &bm.label,
-                        bx + proto_bw + (6.0 * s).round() as i32,
-                        r.y,
-                        (rm_r.x - (bx + proto_bw + (8.0 * s).round() as i32)).max(24),
-                        r.h,
-                        TextStyle {
-                            font_family: Some(&ui_font),
-                            monospace: false,
-                            size: (small_sz * 0.94).max(9.0),
-                            bold: false,
-                            color: text_mut,
-                            align: TextAlign::Left,
-                        },
-                    );
-                    if self.hovered.as_ref() == Some(&rm_hit) {
-                        canvas.fill_rounded_rect(
-                            rm_r.x as f32,
-                            rm_r.y as f32,
-                            rm_r.w as f32,
-                            rm_r.h as f32,
-                            r_sm,
-                            err_col.with_alpha(40),
-                        );
-                    }
-                    text.draw_text(
-                        canvas,
-                        "×",
-                        rm_r.x,
-                        rm_r.y,
-                        rm_r.w,
-                        rm_r.h,
-                        TextStyle {
-                            font_family: Some(&ui_font),
-                            monospace: false,
-                            size: small_sz,
-                            bold: false,
-                            color: if self.hovered.as_ref() == Some(&rm_hit) {
-                                err_col
-                            } else {
-                                text_mut.with_alpha(150)
-                            },
-                            align: TextAlign::Center,
-                        },
-                    );
-
-                    self.hit_zones.push((rm_r, rm_hit));
-                    self.hit_zones.push((r, row_hit));
-                    sy += item_h + (2.0 * s).round() as i32;
-                }
-
+            if show_connect {
                 // "+ Verbinden..." action button
                 let conn_r = Rect {
                     x: (8.0 * s).round() as i32,
@@ -3054,7 +3114,7 @@ impl FilesRenderer {
                             dragging_scrollbar == Some(p_idx),
                             theme,
                         );
-                        self.pane_scrollbars[p_idx] = Some(sb);
+                        self.scrollbars[p_idx] = Some(sb);
                     }
                 }
             } else {
@@ -3390,7 +3450,7 @@ impl FilesRenderer {
                             dragging_scrollbar == Some(p_idx),
                             theme,
                         );
-                        self.pane_scrollbars[p_idx] = Some(sb);
+                        self.scrollbars[p_idx] = Some(sb);
                     }
                 }
             }
@@ -4880,6 +4940,139 @@ fn draw_sidebar_place_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn place(label: &str, kind: PlaceKind) -> SidebarPlace {
+        SidebarPlace {
+            kind,
+            ..SidebarPlace::new(label.into(), "HM", format!("/{label}").into())
+        }
+    }
+
+    /// Draws a window of `w` x `h` with these places and files.
+    fn draw(
+        r: &mut FilesRenderer,
+        theme: &Theme,
+        (w, h): (u32, u32),
+        places: &[SidebarPlace],
+        saved: &[NetworkBookmark],
+        entries: &[FileEntry],
+    ) -> Canvas {
+        let mut canvas = Canvas::new(w, h).unwrap();
+        let dir = PathBuf::from("/");
+        let selected_set = HashSet::from([0]);
+        let pane = PaneView {
+            dir: &dir,
+            entries,
+            selected: 0,
+            selected_set: &selected_set,
+            scroll: 0,
+            sort_col: SortColumn::Name,
+            sort_asc: true,
+            filter: "",
+            error: None,
+            view_mode: ViewMode::List,
+            network_proto: None,
+            banner: None,
+            git: None,
+        };
+        r.render(
+            &mut canvas,
+            &mut TextEngine::new(),
+            theme,
+            &["/".into()],
+            0,
+            places,
+            &[],
+            saved,
+            &[pane],
+            0,
+            false,
+            false,
+            false,
+            1.0,
+            &ThumbnailCache::spawn(4, 1),
+            false,
+            false,
+            InputMode::None,
+            &mut TextInput::new(),
+            "",
+            "",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1.0,
+            None,
+        );
+        // For a look at the result: VEXEL_TEST_PNG=/some/dir cargo test ...
+        if let Some(dir) = std::env::var_os("VEXEL_TEST_PNG") {
+            let name = std::thread::current().name().unwrap_or("x").to_string();
+            let path = PathBuf::from(dir).join(format!("{name}-{w}x{h}.png"));
+            image::save_buffer(path, canvas.as_rgba_bytes(), w, h, image::ColorType::Rgba8)
+                .unwrap();
+        }
+        canvas
+    }
+
+    #[test]
+    fn a_small_window_reaches_every_place() {
+        let mut places: Vec<SidebarPlace> = (0..8)
+            .map(|i| place(&format!("p{i}"), PlaceKind::Standard))
+            .collect();
+        places.extend(
+            (0..4).map(|i| place(&format!("mark{i}"), PlaceKind::Bookmark { missing: false })),
+        );
+        places.push(place(
+            "stick",
+            PlaceKind::Drive {
+                idx: 0,
+                mounted: true,
+                can_eject: true,
+            },
+        ));
+        let saved = [NetworkBookmark {
+            label: "nas".into(),
+            protocol: NetworkProtocol::Smb,
+            host: "nas".into(),
+            share: "daten".into(),
+            username: String::new(),
+            domain: String::new(),
+        }];
+        let theme = Theme::from_file("../../themes/catppuccin-latte.toml").unwrap();
+        let mut r = FilesRenderer::new();
+        let mut seen: Vec<UiHit> = Vec::new();
+        draw(&mut r, &theme, (1000, 420), &places, &saved, &[]);
+        assert!(r.scrollbars[SIDEBAR_SCROLLBAR].is_some());
+        loop {
+            assert!(r
+                .hit_zones
+                .iter()
+                .any(|(_, h)| *h == UiHit::OpenNetworkDialog));
+            seen.extend(r.hit_zones.iter().map(|(_, h)| h.clone()));
+            if !r.scroll_sidebar(1) {
+                break;
+            }
+            draw(&mut r, &theme, (1000, 420), &places, &saved, &[]);
+        }
+        for p in &places {
+            assert!(
+                seen.contains(&UiHit::Sidebar(p.path.clone())),
+                "{}",
+                p.label
+            );
+        }
+        assert!(seen.contains(&UiHit::EjectDrive(0)));
+        assert!(seen.contains(&UiHit::ConnectBookmark(0)));
+
+        // With room for everything the list goes back to the top and has no scrollbar.
+        draw(&mut r, &theme, (1000, 900), &places, &saved, &[]);
+        assert!(r.scrollbars[SIDEBAR_SCROLLBAR].is_none());
+        assert_eq!(r.sidebar_scroll, 0);
+    }
 
     #[test]
     fn context_menu_selection_skips_separators_and_disabled() {
