@@ -62,7 +62,7 @@ impl Daemon {
         false
     }
 
-    fn schedule_restart(&mut self, name: &str, now: Instant) {
+    pub(super) fn schedule_restart(&mut self, name: &str, now: Instant) {
         if self.crashes >= MAX_RESTARTS {
             error!(name, "session helper keeps ending — not starting it again");
             return;
@@ -131,6 +131,21 @@ mod tests {
         run(&mut daemon, now);
         crash(&mut daemon, now + Duration::from_secs(3600));
         assert!(daemon.wants_restart("test", now + Duration::from_secs(3601)));
+    }
+
+    #[test]
+    fn a_shell_that_cannot_be_replaced_comes_back() {
+        let (_event_loop, _display, mut state) = super::super::tests::make_test_state();
+        let missing = Some("/nonexistent/vexel-shell");
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert!(state.restart_shell(missing).is_err());
+        assert!(
+            !state.shell.wants_restart("test", later),
+            "there was no shell in this session"
+        );
+        run(&mut state.shell, Instant::now());
+        assert!(state.restart_shell(missing).is_err());
+        assert!(state.shell.wants_restart("test", later));
     }
 
     #[test]
