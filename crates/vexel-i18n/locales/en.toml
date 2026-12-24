@@ -925,6 +925,7 @@ default_set = "Default printer: {name}"
 test_page_queued = "Test page queued on {name}"
 job_cancelled = "Cancelled job {id}"
 added = "Added printer {name}"
+list_failed = "The list of printers could not be read; nothing was added."
 
 [sys.disks]
 mounted = "Mounted {device}"

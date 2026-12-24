@@ -42,15 +42,7 @@ pub fn parse_lpstat_output(p_out: &str, d_out: &str, v_out: &str) -> Vec<Printer
         .find_map(|l| l.split_once(':').map(|(_, rhs)| rhs.trim().to_string()))
         .unwrap_or_default();
 
-    let mut uris: HashMap<String, String> = HashMap::new();
-    for line in v_out.lines() {
-        // "device for LaserJet: ipp://192.168.1.50/ipp/print"
-        if let Some(rest) = line.strip_prefix("device for ") {
-            if let Some((name, uri)) = rest.split_once(':') {
-                uris.insert(name.trim().to_string(), uri.trim().to_string());
-            }
-        }
-    }
+    let mut uris: HashMap<String, String> = parse_lpstat_devices(v_out).into_iter().collect();
 
     let mut printers = Vec::new();
     for line in p_out.lines() {
@@ -174,20 +166,68 @@ pub fn cancel_print_job(job_id: &str) -> Result<String, String> {
     )
 }
 
-pub fn add_discovered_printer(uri: &str) -> Result<String, String> {
-    let clean_name: String = uri
-        .split("://")
-        .nth(1)
-        .unwrap_or("printer")
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .take(28)
-        .collect();
-    let name = if clean_name.is_empty() {
-        "VexelPrinter".to_string()
-    } else {
-        clean_name
+/// Name and address of every print queue, from `lpstat -v`.
+fn parse_lpstat_devices(v_out: &str) -> Vec<(String, String)> {
+    // "device for LaserJet: ipp://192.168.1.50/ipp/print"
+    v_out
+        .lines()
+        .filter_map(|line| line.strip_prefix("device for ")?.split_once(':'))
+        .map(|(name, uri)| (name.trim().to_string(), uri.trim().to_string()))
+        .collect()
+}
+
+/// Longest queue name given to a found printer (CUPS allows 127 characters).
+const PRINTER_NAME_LEN: usize = 60;
+
+/// The queue name for a printer found at `uri`: its network name or address in letters,
+/// digits and `_`. `lpadmin -p` changes the queue that has the name already, so a name taken
+/// by another printer gets a number. The same printer keeps its queue.
+fn printer_queue_name(uri: &str, existing: &[(String, String)]) -> String {
+    if let Some((name, _)) = existing.iter().find(|(_, u)| u == uri) {
+        return name.clone();
+    }
+    let address = uri.split_once("://").map_or("", |(_, rest)| rest);
+    let address = address.split('?').next().unwrap_or(address);
+    // "HP%20LaserJet%20M428._ipp._tcp.local/": the part in front is the printer's name.
+    let address = address.split("._").next().unwrap_or(address);
+    let mut bytes = Vec::with_capacity(address.len());
+    let mut rest = address.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        let decoded = (b == b'%')
+            .then(|| std::str::from_utf8(tail.get(..2)?).ok())
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        bytes.push(decoded.unwrap_or(b));
+        rest = if decoded.is_some() { &tail[2..] } else { tail };
+    }
+    let mut base = String::new();
+    for c in String::from_utf8_lossy(&bytes).chars() {
+        if c.is_ascii_alphanumeric() {
+            base.push(c);
+        } else if !base.is_empty() && !base.ends_with('_') {
+            base.push('_');
+        }
+    }
+    base.truncate(PRINTER_NAME_LEN);
+    let base = match base.trim_end_matches('_') {
+        "" => "VexelPrinter",
+        base => base,
     };
+    // CUPS does not tell upper and lower case apart.
+    let taken = |name: &str| existing.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+    std::iter::once(base.to_string())
+        .chain((2..).map(|n| format!("{base}_{n}")))
+        .find(|name| !taken(name))
+        .unwrap_or_else(|| base.to_string())
+}
+
+pub fn add_discovered_printer(uri: &str) -> Result<String, String> {
+    // Without the list of printers there is no telling which names are free. (It fails with
+    // "No destinations added" when there are none yet.)
+    let existing = run_cmd_timeout("lpstat", &["-v"], Duration::from_secs(4))
+        .ok_or_else(|| vexel_i18n::t("sys.printers.list_failed"))?;
+    let existing = parse_lpstat_devices(&String::from_utf8_lossy(&existing.stdout));
+    let name = printer_queue_name(uri, &existing);
     let args = ["-p", &name, "-E", "-v", uri, "-m", "everywhere"];
     let ok_msg = vexel_i18n::tf("sys.printers.added", &[("name", &name)]);
     if let Some(out) = run_cmd_timeout("lpadmin", &args, Duration::from_secs(8)) {
@@ -746,6 +786,52 @@ pub fn set_default_app(desktop_id: &str, mimes: &[String]) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn found_printers_do_not_take_over_each_others_queue() {
+        let m428 =
+            "dnssd://HP%20LaserJet%20Pro%20MFP%20M428fdw%20%5B1A2B%5D._ipp._tcp.local/?uuid=1";
+        let m479 =
+            "dnssd://HP%20LaserJet%20Pro%20MFP%20M479fdw%20%5B3C4D%5D._ipp._tcp.local/?uuid=2";
+        assert_eq!(
+            printer_queue_name(m428, &[]),
+            "HP_LaserJet_Pro_MFP_M428fdw_1A2B"
+        );
+        let first = [(printer_queue_name(m428, &[]), m428.to_string())];
+        assert_eq!(
+            printer_queue_name(m479, &first),
+            "HP_LaserJet_Pro_MFP_M479fdw_3C4D"
+        );
+        // Added again: the same queue, also one that still has a name from before.
+        assert_eq!(printer_queue_name(m428, &first), first[0].0);
+        let old = parse_lpstat_devices(&format!(
+            "device for HP_20LaserJet_20Pro_20MFP_20: {m428}\n"
+        ));
+        assert_eq!(
+            printer_queue_name(m428, &old),
+            "HP_20LaserJet_20Pro_20MFP_20"
+        );
+
+        // Same name, other printer: numbered, whatever the case.
+        let mut queues = vec![("PRINTER_LOCAL_631_ipp_print".to_string(), "usb://x".into())];
+        let uri = "ipp://printer.local:631/ipp/print";
+        assert_eq!(
+            printer_queue_name(uri, &queues),
+            "printer_local_631_ipp_print_2"
+        );
+        queues.push(("printer_local_631_ipp_print_2".into(), "usb://y".into()));
+        assert_eq!(
+            printer_queue_name(uri, &queues),
+            "printer_local_631_ipp_print_3"
+        );
+
+        // Odd addresses still give a usable name.
+        assert_eq!(printer_queue_name("ipp://%C3%BC%2", &[]), "2");
+        assert_eq!(printer_queue_name("ipp://%/", &[]), "VexelPrinter");
+        assert_eq!(printer_queue_name("nonsense", &[]), "VexelPrinter");
+        let long = format!("ipp://{}", "a%20".repeat(200));
+        assert!(printer_queue_name(&long, &[]).len() <= PRINTER_NAME_LEN);
+    }
 
     #[test]
     fn parses_lpstat_printers_and_jobs() {
