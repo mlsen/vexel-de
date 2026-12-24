@@ -355,6 +355,9 @@ fn render_page(path: &Path, job: RenderJob) -> Result<Bitmap, PdfError> {
         OsString::from(&page),
         OsString::from("-r"),
         OsString::from(format!("{dpi:.3}")),
+        // The visible part of the page, whose size pdfinfo reports; the default renders
+        // the untrimmed sheet with bleed and crop marks.
+        OsString::from("-cropbox"),
         path_arg(path),
     ];
     let out = run_tool("pdftoppm", &args, RENDER_TIMEOUT)?;
@@ -376,6 +379,8 @@ fn render_page(path: &Path, job: RenderJob) -> Result<Bitmap, PdfError> {
 fn load_text(path: &Path) -> Result<Vec<PageText>, PdfError> {
     let args = [
         OsString::from("-bbox"),
+        // Word positions relative to the visible part, like the rendered pages.
+        OsString::from("-cropbox"),
         OsString::from("-enc"),
         OsString::from("UTF-8"),
         path_arg(path),
@@ -644,6 +649,66 @@ File size:       16849 bytes
         assert!(!is_pdf_path(Path::new("/nonexistent/photo.png")));
         assert!(is_pdf_path(&noext));
         assert!(!is_pdf_path(&txt));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One 612x792 page trimmed to 200x200 points, with "Hallo" inside the visible part.
+    fn cropped_pdf(rotate: u32) -> Vec<u8> {
+        let content = "BT /F1 20 Tf 150 260 Td (Hallo) Tj ET BT /F1 20 Tf 10 700 Td (Rand) Tj ET";
+        let objects = [
+            "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_string(),
+            format!(
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/CropBox[100 150 300 350]\
+                 /Rotate {rotate}/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>"
+            ),
+            format!(
+                "<</Length {}>>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_string(),
+        ];
+        let mut out = String::from("%PDF-1.4\n");
+        let mut xref = String::from("0000000000 65535 f \n");
+        for (i, obj) in objects.iter().enumerate() {
+            xref.push_str(&format!("{:010} 00000 n \n", out.len()));
+            out.push_str(&format!("{} 0 obj\n{obj}\nendobj\n", i + 1));
+        }
+        let start = out.len();
+        out.push_str(&format!(
+            "xref\n0 6\n{xref}trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n"
+        ));
+        out.into_bytes()
+    }
+
+    #[test]
+    fn cropped_page_shows_and_searches_only_its_visible_part() {
+        // poppler-utils is a runtime dependency only.
+        let probe = run_tool("pdfinfo", &["-v".into()], INFO_TIMEOUT);
+        if !probe.is_ok_and(|out| out.success) {
+            return;
+        }
+        let dir = crate::loader::test_dir("pdf-crop");
+        for (rotate, x0, y0) in [(0, 50.0, 75.6), (90, 105.9, 50.0)] {
+            let path = dir.join(format!("crop{rotate}.pdf"));
+            std::fs::write(&path, cropped_pdf(rotate)).unwrap();
+            let info = load_info(&path).unwrap();
+            assert_eq!((info.pages[0].w_pt, info.pages[0].h_pt), (200.0, 200.0));
+            let job = RenderJob {
+                page: 0,
+                kind: RenderKind::Page,
+                dpi: 144.0,
+            };
+            let bmp = render_page(&path, job).unwrap();
+            assert_eq!((bmp.width, bmp.height), (400, 400));
+
+            let words = &load_text(&path).unwrap()[0].words;
+            assert_eq!(words.len(), 1);
+            assert_eq!(words[0].text, "Hallo");
+            // Font metrics differ a little between poppler setups.
+            assert!((words[0].x0 - x0).abs() < 4.0, "{:?}", words[0]);
+            assert!((words[0].y0 - y0).abs() < 4.0, "{:?}", words[0]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
