@@ -343,6 +343,14 @@ impl SettingsApp {
         self.mark_dirty();
     }
 
+    /// Whether the Network page is shown and nothing on it or above it takes the keyboard.
+    fn network_page_is_idle(&self) -> bool {
+        self.page == SettingsPage::Network
+            && !self.search_input.focused
+            && self.open_dropdown.is_none()
+            && !self.confirm_discard
+    }
+
     /// `poll()` timeout derived from the next real deadline; -1 (block) when idle.
     /// Wayland events, worker results (eventfd), the control socket and theme changes
     /// wake the loop through their fds.
@@ -1223,9 +1231,7 @@ impl SettingsApp {
                         ));
                         self.net_worker.connect_wifi(ap.ssid, None);
                     } else {
-                        self.net_state.pw_ssid = Some(ap.ssid);
-                        self.net_state.pw_text.clear();
-                        self.net_state.pw_reveal = false;
+                        self.net_state.ask_password(ap.ssid, false);
                         self.net_state.focused_field = Some(NetTextField::WifiPassword);
                         self.mark_dirty();
                     }
@@ -2637,6 +2643,15 @@ fn main() {
                         app.net_state.edit_dns = dns;
                         app.mark_dirty();
                     }
+                }
+                NetEvent::WifiFailed { ssid, error } => {
+                    app.net_state.loading = false;
+                    app.net_state.loaded_once = true;
+                    if app.net_state.ask_password_after_failure(&ssid) && app.network_page_is_idle()
+                    {
+                        app.net_state.focused_field = Some(NetTextField::WifiPassword);
+                    }
+                    app.set_status_for(error, Duration::from_secs(8));
                 }
                 NetEvent::Error(err) => {
                     app.net_state.loading = false;

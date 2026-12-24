@@ -750,6 +750,60 @@ pub fn connect_wifi(ssid: &str, password: Option<&str>) -> Result<String, String
     )
 }
 
+/// Like [`connect_wifi`] with a password, for a network whose saved password no longer fits:
+/// a saved profile keeps everything but its key (fixed address, DNS, autoconnect), also when
+/// the new password turns out to be wrong.
+pub fn connect_wifi_with_new_key(ssid: &str, password: &str) -> Result<String, String> {
+    let kind = match wifi_security_of(ssid) {
+        Some(security) => WifiKeyKind::from_security(&security)?,
+        None => Some(WifiKeyKind::Psk),
+    };
+    match kind.filter(|_| wifi_profile_exists(ssid)) {
+        Some(kind) => replace_wifi_key_using(
+            "nmcli",
+            ssid,
+            kind,
+            password,
+            &vexel_i18n::tf("sys.network.connected", &[("name", ssid)]),
+        ),
+        None => connect_wifi(ssid, Some(password)),
+    }
+}
+
+fn replace_wifi_key_using(
+    nmcli: &str,
+    ssid: &str,
+    kind: WifiKeyKind,
+    password: &str,
+    ok_msg: &str,
+) -> Result<String, String> {
+    let mut secret_line = nmcli_passwd_line(kind.secret_property(), password)?;
+    // NetworkManager keeps a saved key over a new one from the agent: forget the old one.
+    let cleared = run_cmd_timeout(
+        nmcli,
+        &[
+            "connection",
+            "modify",
+            "id",
+            ssid,
+            "802-11-wireless-security.key-mgmt",
+            kind.key_mgmt(),
+            kind.secret_property(),
+            "",
+        ],
+        Duration::from_secs(6),
+    );
+    if let Err(err) = cmd_result_msg(cleared, "") {
+        super::scrub(&mut secret_line);
+        return Err(err);
+    }
+    let up_args = activate_with_secret_args("id", ssid);
+    let refs: Vec<&str> = up_args.iter().map(String::as_str).collect();
+    let up = super::run_cmd_with_stdin_timeout(nmcli, &refs, &secret_line, Duration::from_secs(18));
+    super::scrub(&mut secret_line);
+    cmd_result_msg(up, ok_msg)
+}
+
 pub fn disconnect_device(device: &str) -> Result<String, String> {
     cmd_result_msg(
         run_cmd_timeout(
@@ -1120,6 +1174,46 @@ mod tests {
             logged.contains("STDIN 802-11-wireless-security.psk:s3cret\\040pass"),
             "{logged}"
         );
+    }
+
+    /// A new password for a saved network: the profile stays even if it does not fit.
+    #[test]
+    fn a_new_key_never_deletes_the_saved_profile() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("vexel-nmcli-rekey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let fake = dir.join("nmcli");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nlog={log:?}\nprintf 'ARGS %s\\n' \"$*\" >> \"$log\"\n\
+                 case \"$2\" in\n\
+                 up) printf 'STDIN %s\\n' \"$(cat /dev/stdin)\" >> \"$log\"; echo no >&2; exit 4;;\n\
+                 esac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let res = replace_wifi_key_using(
+            fake.to_str().unwrap(),
+            "Home Net",
+            WifiKeyKind::Psk,
+            "n3w pass",
+            "ok",
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err(), "{logged}");
+        let args: Vec<&str> = logged.lines().filter(|l| l.starts_with("ARGS")).collect();
+        assert_eq!(args.len(), 2, "{logged}");
+        assert!(args[0].starts_with("ARGS connection modify id Home Net "));
+        assert!(args[1].ends_with("up id Home Net passwd-file /dev/stdin"));
+        assert!(args
+            .iter()
+            .all(|l| !l.contains("n3w") && !l.contains("delete")));
+        assert!(logged.contains("STDIN 802-11-wireless-security.psk:n3w\\040pass"));
     }
 
     #[test]

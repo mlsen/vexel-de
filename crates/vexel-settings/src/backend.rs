@@ -476,6 +476,11 @@ pub enum NetEvent {
         gateway: String,
         dns: String,
     },
+    /// Connecting to this Wi-Fi network failed: its password may have changed.
+    WifiFailed {
+        ssid: String,
+        error: String,
+    },
     Error(String),
 }
 
@@ -538,13 +543,17 @@ impl NetworkWorker {
                             }
                         },
                         NetCmd::ConnectWifi { ssid, password } => {
-                            match network::connect_wifi(&ssid, password.as_deref()) {
+                            let res = match password.as_deref() {
+                                Some(pw) => network::connect_wifi_with_new_key(&ssid, pw),
+                                None => network::connect_wifi(&ssid, None),
+                            };
+                            match res {
                                 Ok(msg) => {
                                     let snap = network::query_network_snapshot(false);
                                     let _ = ev_tx.send(NetEvent::Snapshot(snap, Some(msg)));
                                 }
-                                Err(e) => {
-                                    let _ = ev_tx.send(NetEvent::Error(e));
+                                Err(error) => {
+                                    let _ = ev_tx.send(NetEvent::WifiFailed { ssid, error });
                                 }
                             }
                         }

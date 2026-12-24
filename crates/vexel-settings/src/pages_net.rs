@@ -1,4 +1,4 @@
-use vexel_protocol::sys::network::NetworkSnapshot;
+use vexel_protocol::sys::network::{NetworkSnapshot, WifiKeyKind};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::design_b::ActionBtnStyle;
@@ -20,6 +20,8 @@ pub struct NetPageState {
     pub pw_ssid: Option<String>,
     pub pw_text: String,
     pub pw_reveal: bool,
+    /// Connecting to `pw_ssid` just failed, which is why the password is asked for.
+    pub pw_retry: bool,
     pub edit_uuid: Option<String>,
     pub edit_name: String,
     pub edit_manual: bool,
@@ -29,6 +31,30 @@ pub struct NetPageState {
     pub focused_field: Option<NetTextField>,
     /// SSID and password of the hotspot this window started; shown while it is on.
     pub hotspot_secret: Option<(String, String)>,
+}
+
+impl NetPageState {
+    /// Opens the password field for `ssid`.
+    pub fn ask_password(&mut self, ssid: String, retry: bool) {
+        self.pw_ssid = Some(ssid);
+        self.pw_text.clear();
+        self.pw_reveal = false;
+        self.pw_retry = retry;
+    }
+
+    /// Connecting to `ssid` failed. The password may have changed on the router, so ask for
+    /// it, unless the network takes none or the user is typing something else by now.
+    /// Returns whether the field was opened.
+    pub fn ask_password_after_failure(&mut self, ssid: &str) -> bool {
+        let takes_key = self.snapshot.wifi_networks.iter().any(|ap| {
+            ap.ssid == ssid && matches!(WifiKeyKind::from_security(&ap.security), Ok(Some(_)))
+        });
+        if !takes_key || self.pw_ssid.is_some() || self.focused_field.is_some() {
+            return false;
+        }
+        self.ask_password(ssid.to_string(), true);
+        true
+    }
 }
 
 /// A fresh WPA password for the hotspot (`xxxx-xxxx-xxxx`, about 59 bits): every start gets
@@ -373,8 +399,15 @@ impl SettingsRenderer {
             let py = cy + 8.0 * s;
             canvas.fill_rounded_rect(x, py, w, ph, 6.0 * s, c_surface.with_alpha(110));
             canvas.stroke_rounded_rect(x, py, w, ph, 6.0 * s, 1.3 * s, c_accent);
-            let plbl = vexel_i18n::tf("settings.network.pw_prompt", &[("ssid", target_ssid)]);
-            text.draw_text(
+            let plbl = vexel_i18n::tf(
+                if net.pw_retry {
+                    "settings.network.pw_retry"
+                } else {
+                    "settings.network.pw_prompt"
+                },
+                &[("ssid", target_ssid)],
+            );
+            text.draw_text_ellipsized(
                 canvas,
                 &plbl,
                 (x + 12.0 * s) as i32,
@@ -1191,6 +1224,35 @@ fn draw_signal_bars(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_connection_asks_for_the_password_again() {
+        let ap = |ssid: &str, security: &str| vexel_protocol::sys::network::WifiNetwork {
+            ssid: ssid.into(),
+            bssid: String::new(),
+            signal: 70,
+            security: security.into(),
+            in_use: false,
+            saved: true,
+            freq_mhz: 5180,
+        };
+        let mut net = NetPageState::default();
+        net.snapshot.wifi_networks = vec![
+            ap("Home", "WPA2"),
+            ap("Cafe", ""),
+            ap("Work", "WPA2 802.1X"),
+        ];
+        // No key to ask for.
+        assert!(!net.ask_password_after_failure("Cafe"));
+        assert!(!net.ask_password_after_failure("Work"));
+        assert!(!net.ask_password_after_failure("Gone"));
+        assert!(net.ask_password_after_failure("Home"));
+        assert_eq!((net.pw_ssid.as_deref(), net.pw_retry), (Some("Home"), true));
+        // A field the user is filling in is left alone.
+        net.ask_password("Other".into(), false);
+        assert!(!net.ask_password_after_failure("Home"));
+        assert_eq!(net.pw_ssid.as_deref(), Some("Other"));
+    }
 
     #[test]
     fn hotspot_passwords_are_random_and_valid_wpa_keys() {
