@@ -38,8 +38,9 @@ use vexel_protocol::{
     app_config_display_path, EditAppConfig, IpcMethod, IpcRequest, IpcResponse, Theme,
 };
 use vexel_ui::{
-    query_wm_locale, ui_layout_scale, Canvas, KeyRepeater, ScrollbarHit, SettingRow,
-    SettingsModalHit, SettingsModalState, TextEngine, TextInput, TextInputEvent,
+    query_wm_locale, ui_layout_scale, AxisInput, Canvas, KeyRepeater, ScrollAccumulator,
+    ScrollbarHit, SettingRow, SettingsModalHit, SettingsModalState, TextEngine, TextInput,
+    TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -118,6 +119,7 @@ struct EditApp {
     selecting: bool,
     dragging_scrollbar: Option<f32>,
     last_pointer_px: (f32, f32),
+    scroll: ScrollAccumulator,
     last_doc_click: Option<(Instant, (usize, usize), u8)>,
 
     status_msg: String,
@@ -1835,36 +1837,31 @@ impl PointerHandler for EditApp {
                         }
                     }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
+                PointerEventKind::Axis {
+                    vertical, source, ..
+                } => {
                     if self.pending_close.is_some() || self.pending_save.is_some() {
                         continue;
                     }
+                    let axis =
+                        AxisInput::new(vertical.absolute, vertical.discrete, vertical.stop, source);
                     if self.settings_modal.open {
-                        let px_delta = if vertical.discrete != 0 {
-                            (vertical.discrete as f32) * 36.0 * bs as f32
-                        } else {
-                            (vertical.absolute as f32) * 2.5 * bs as f32
-                        };
+                        let px_delta = (self.scroll.pixels(axis, 36.0) * bs) as f32;
                         if self.settings_modal.scroll_by(px_delta) {
                             self.dirty = true;
                         }
                         continue;
                     }
-                    let delta = if vertical.discrete != 0 {
-                        vertical.discrete * 3
-                    } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 {
-                            3
-                        } else {
-                            -3
-                        }
+                    let over_sidebar = self.sidebar_open
+                        && (self.last_pointer_px.0 as i32) < self.renderer.sidebar_w;
+                    let row_h = if over_sidebar {
+                        self.renderer.sidebar_row_h
                     } else {
-                        0
+                        self.renderer.cell_h
                     };
+                    let delta = self.scroll.rows(axis, row_h as f64 / bs, 3.0);
                     if delta != 0 {
-                        if self.sidebar_open
-                            && (self.last_pointer_px.0 as i32) < self.renderer.sidebar_w
-                        {
+                        if over_sidebar {
                             let vis_count = self
                                 .project_entries
                                 .iter()
@@ -2091,6 +2088,7 @@ fn main() {
         selecting: false,
         dragging_scrollbar: None,
         last_pointer_px: (0.0, 0.0),
+        scroll: ScrollAccumulator::default(),
         last_doc_click: None,
         status_msg: String::new(),
         status_until: None,

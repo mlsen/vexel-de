@@ -80,6 +80,7 @@ pub struct EditRenderer {
     pub cell_h: i32,
     pub sidebar_w: i32,
     pub sidebar_visible_rows: usize,
+    pub sidebar_row_h: i32,
     pub gutter_w: i32,
     pub editor_y0: i32,
     pub visible_rows: usize,
@@ -105,6 +106,7 @@ impl EditRenderer {
             cell_h: 32,
             sidebar_w: 0,
             sidebar_visible_rows: 20,
+            sidebar_row_h: 22,
             gutter_w: 96,
             editor_y0: 68,
             visible_rows: 24,
@@ -484,6 +486,7 @@ impl EditRenderer {
                 },
             );
             let row_h = (22.0 * s).round() as i32;
+            self.sidebar_row_h = row_h;
             let mut sy = tb_h + hdr_h;
             self.sidebar_visible_rows = (((editor_y1 - sy) / row_h.max(1)) as usize).max(1);
             let active_path = buf.path.as_ref();
