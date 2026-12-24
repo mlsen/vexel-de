@@ -388,6 +388,48 @@ impl SelectionHandler for VexelState {
     }
 }
 
+/// The most `vexel-clip` takes (its `MAX_PNG_BYTES`).
+const MAX_INGEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads what a client sends for its selection up to the end. `None` if there is nothing, if
+/// it is more than `max` bytes, or if the client stops in the middle for longer than
+/// `stall` (or takes over a minute in all): half a text or picture must not get into the clipboard history as a whole one.
+fn read_whole_selection(
+    mut reader: std::fs::File,
+    max: usize,
+    stall: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(60) {
+        let mut pfd = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        match unsafe { libc::poll(&mut pfd, 1, stall.as_millis() as i32) } {
+            0 => return None,
+            rc if rc < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted => {
+                return None
+            }
+            rc if rc < 0 => continue,
+            _ => {}
+        }
+        // There is data or the end of it now, so this does not block.
+        match reader.read(&mut chunk) {
+            Ok(0) => return (!buf.is_empty()).then_some(buf),
+            Ok(n) if buf.len() + n > max => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Read the seat's current clipboard selection as `mime` and hand it to `vexel-clip`
 /// (`--ingest-text` / `--ingest-png`) on a worker thread.
 fn ingest_clipboard_selection(
@@ -434,48 +476,13 @@ fn ingest_clipboard_selection(
                 }
             }
             let _guard = IngestGuard;
-            use std::io::{ErrorKind, Read, Write};
-            use std::os::fd::AsRawFd;
-            let mut reader = std::fs::File::from(read_fd);
-            let fd = reader.as_raw_fd();
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-            }
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 8192];
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
-            let max_bytes: usize = 8 * 1024 * 1024;
-            loop {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let rc = unsafe { libc::poll(&mut pfd, 1, remaining.as_millis().min(500) as i32) };
-                if rc <= 0 {
-                    break;
-                }
-                match reader.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let take = n.min(max_bytes.saturating_sub(buf.len()));
-                        buf.extend_from_slice(&tmp[..take]);
-                        if buf.len() >= max_bytes {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
-                    Err(_) => break,
-                }
-            }
-            if !buf.is_empty() {
+            use std::io::Write;
+            let selection = read_whole_selection(
+                std::fs::File::from(read_fd),
+                MAX_INGEST_BYTES,
+                std::time::Duration::from_secs(3),
+            );
+            if let Some(buf) = selection {
                 if let Ok(mut child) = std::process::Command::new(&clip_bin)
                     .arg(ingest_flag)
                     .stdin(std::process::Stdio::piped())
@@ -1466,5 +1473,54 @@ mod activation_tests {
             Serial::from(5),
             Some(Serial::from(u32::MAX - 5))
         ));
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::read_whole_selection;
+    use std::io::Write;
+    use std::time::Duration;
+
+    /// What is read of `parts` when the client pauses for `pause` before each further one
+    /// and closes the pipe at the end only if it `finishes`.
+    fn read(parts: &[&[u8]], pause: Duration, finishes: bool) -> Option<Vec<u8>> {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        std::thread::scope(|scope| {
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        std::thread::sleep(pause);
+                    }
+                    // Fails once the reader has given up.
+                    if writer.write_all(part).is_err() {
+                        return;
+                    }
+                }
+                if !finishes {
+                    let _ = wait.recv();
+                }
+            });
+            let reader = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+            let got = read_whole_selection(reader, 100_000, Duration::from_millis(300));
+            drop(done);
+            got
+        })
+    }
+
+    #[test]
+    fn only_complete_selections_get_into_the_history() {
+        let short = Duration::from_millis(5);
+        // Slow, but it keeps coming (300 ms and more in all): complete.
+        let parts: Vec<&[u8]> = vec![b"abc"; 70];
+        assert_eq!(read(&parts, short, true), Some(b"abc".repeat(70)));
+        // It stops in the middle.
+        assert_eq!(read(&[b"half a te"], short, false), None);
+        // Larger than the history takes, just as large, and nothing at all.
+        let large = vec![7u8; 100_000];
+        assert_eq!(read(&[&large, b"!"], short, true), None);
+        assert_eq!(read(&[&large], short, true), Some(large.clone()));
+        assert_eq!(read(&[], short, true), None);
     }
 }
