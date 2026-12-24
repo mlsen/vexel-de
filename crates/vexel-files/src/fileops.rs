@@ -425,8 +425,9 @@ struct Worker {
     last_report: Instant,
     /// The current source moves by renaming: it counts as one item, not measured.
     renames_only: bool,
-    /// Folders on drives that must write out what was copied there.
-    unsynced: Vec<PathBuf>,
+    /// Folders on drives that must write out what was copied there, opened before that:
+    /// `syncfs` only tells of write errors since then. `None` if it cannot be opened.
+    unsynced: Vec<(PathBuf, Option<File>)>,
     /// Sources that were copied to another drive in a move, to be deleted, and their
     /// [`tree_stamp`] from when they were copied.
     copied_away: Vec<(PathBuf, u64)>,
@@ -482,8 +483,9 @@ impl Worker {
     }
 
     fn needs_sync(&mut self, dir: &Path) {
-        if !self.unsynced.iter().any(|d| same_device(dir, d)) {
-            self.unsynced.push(dir.to_path_buf());
+        if !self.unsynced.iter().any(|(d, _)| same_device(dir, d)) {
+            self.unsynced
+                .push((dir.to_path_buf(), File::open(dir).ok()));
         }
     }
 
@@ -498,8 +500,8 @@ impl Worker {
             self.progress.current = vexel_i18n::t("files.ops.flushing");
             self.report(true);
         }
-        for dir in std::mem::take(&mut self.unsynced) {
-            if let Err(e) = sync_drive(&dir) {
+        for (dir, open) in std::mem::take(&mut self.unsynced) {
+            if let Err(e) = sync_drive(open.as_ref()) {
                 errors.push(format!("{}: {e}", dir.display()));
             }
         }
@@ -1094,9 +1096,14 @@ fn source_error(src: &Path, e: &io::Error) -> String {
     }
 }
 
-/// Makes the drive `dir` is on write out everything; reports write errors since then.
-fn sync_drive(dir: &Path) -> io::Result<()> {
-    let f = File::open(dir)?;
+/// Makes the drive of an open folder write out everything; reports write errors since
+/// it was opened.
+fn sync_drive(dir: Option<&File>) -> io::Result<()> {
+    let Some(f) = dir else {
+        // A folder one may write to but not read: write out all drives instead.
+        unsafe { libc::sync() };
+        return Ok(());
+    };
     if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1843,9 +1850,15 @@ mod tests {
         let res = w.move_one(&src.join("f"), &root.join("f"), false);
         assert!(matches!(res, Ok(Ok(()))));
         assert!(src.join("f").exists() && root.join("f").exists());
-        assert_eq!(w.unsynced, std::slice::from_ref(&root));
+        assert_eq!(w.unsynced.len(), 1);
+        assert_eq!(w.unsynced[0].0, root);
         // The drive reports an error: the source stays.
-        w.unsynced = vec![root.join("missing")];
+        let no_sync = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(&root)
+            .unwrap();
+        w.unsynced = vec![(root.clone(), Some(no_sync))];
         let (left, errors) = w.finish();
         assert_eq!((left, errors.len()), (vec![src.join("f")], 1));
         assert!(src.join("f").exists());
@@ -1895,6 +1908,27 @@ mod tests {
         let (r, _) = run(spec, (ConflictChoice::Cancel, false));
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert!(!src.join("tree").exists() && root.join("tree/sub/b").exists());
+        for d in [&src, &root] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn moves_into_a_folder_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(src) = other_fs("dropbox") else {
+            return;
+        };
+        let root = tmpdir("dropbox");
+        fs::write(src.join("f"), "x").unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+        let (r, _) = run(
+            mv(vec![src.join("f")], &root),
+            (ConflictChoice::Skip, false),
+        );
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(root.join("f").exists() && !src.join("f").exists());
         for d in [&src, &root] {
             let _ = fs::remove_dir_all(d);
         }
