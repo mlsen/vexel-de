@@ -5,6 +5,7 @@ mod config_file;
 mod design_b;
 mod disks;
 mod fields;
+mod focus;
 mod keyboard;
 mod managed_state;
 mod pages_audio;
@@ -78,6 +79,7 @@ use crate::backend::{
 use crate::config_file::{follow_theme_switch, ConfigFile};
 use crate::design_b::DropdownId;
 use crate::fields::TextField;
+use crate::focus::Focus;
 use crate::keyboard::KbLayout;
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
@@ -213,6 +215,8 @@ struct SettingsApp {
     /// whether it still gets the keys.
     focused_field: Option<TextField>,
     other_layouts: Vec<KbLayout>,
+    /// The control Tab goes on from, and whether it shows the ring.
+    focus: Option<Focus>,
     /// Scroll this into view after the next drawing.
     reveal: Option<SettingsHit>,
 
@@ -221,6 +225,7 @@ struct SettingsApp {
     open_dropdown: Option<DropdownId>,
     dropdown_filter: TextInput,
     dropdown_scroll: f32,
+    dropdown_sel: Option<usize>,
     page_scroll: f32,
     sidebar_scroll: f32,
     scroll: ScrollAccumulator,
@@ -527,11 +532,11 @@ impl SettingsApp {
         self.page = p;
         self.page_scroll = 0.0;
         self.scroll.reset();
-        self.open_dropdown = None;
-        self.dropdown_filter.clear();
-        self.dropdown_filter.focused = false;
-        self.dropdown_scroll = 0.0;
+        self.close_dropdown();
         self.focused_field = None;
+        self.focus = None;
+        // What was drawn belongs to the page left behind.
+        self.renderer.targets.clear();
         // The "all data will be lost" dialog is only drawn on the Disks page. Left open, it
         // would keep taking Tab/Enter unseen on the page switched to (`--page` from a second
         // instance switches pages even while the dialog is up).
@@ -661,6 +666,34 @@ impl SettingsApp {
         }
     }
 
+    fn close_dropdown(&mut self) {
+        self.open_dropdown = None;
+        self.dropdown_filter.clear();
+        self.dropdown_filter.focused = false;
+        self.dropdown_scroll = 0.0;
+        self.dropdown_sel = None;
+        self.mark_dirty();
+    }
+
+    fn set_volume(&mut self, pct: u8) {
+        self.audio_net.volume_pct = pct;
+        self.audio_net.muted = false;
+        let sinks = &mut self.audio_state.snapshot.sinks;
+        if let Some(sink) = sinks.iter_mut().find(|s| s.is_default) {
+            sink.volume_pct = pct;
+            sink.muted = false;
+        }
+        self.sys_worker.set_volume(pct);
+        self.mark_dirty();
+    }
+
+    fn set_night_light_temp(&mut self, kelvin: u32) {
+        self.config.night_light_temp_k = kelvin;
+        self.config.night_light_enabled = kelvin < 6500;
+        self.unsaved = true;
+        self.mark_dirty();
+    }
+
     fn ask(&mut self, question: Confirm) {
         self.confirm = Some(question);
         self.renderer.hovered_confirm = None;
@@ -690,10 +723,7 @@ impl SettingsApp {
             hit,
             SettingsHit::ToggleDropdown(_) | SettingsHit::FocusDropdownFilter
         ) {
-            self.open_dropdown = None;
-            self.dropdown_filter.clear();
-            self.dropdown_filter.focused = false;
-            self.dropdown_scroll = 0.0;
+            self.close_dropdown();
         }
 
         match hit {
@@ -1079,20 +1109,7 @@ impl SettingsApp {
             SettingsHit::VolumeSlider => {
                 self.dragging_volume = true;
                 if let Some(pct) = self.renderer.volume_from_px(px) {
-                    self.audio_net.volume_pct = pct;
-                    self.audio_net.muted = false;
-                    if let Some(s) = self
-                        .audio_state
-                        .snapshot
-                        .sinks
-                        .iter_mut()
-                        .find(|s| s.is_default)
-                    {
-                        s.volume_pct = pct;
-                        s.muted = false;
-                    }
-                    self.sys_worker.set_volume(pct);
-                    self.mark_dirty();
+                    self.set_volume(pct);
                 }
             }
             SettingsHit::ToggleMute => {
@@ -2090,25 +2107,14 @@ impl SettingsApp {
                 self.save_and_apply();
             }
             SettingsHit::ToggleDropdown(id) => {
-                if self.open_dropdown == Some(id) {
-                    self.open_dropdown = None;
-                    self.dropdown_filter.clear();
-                    self.dropdown_filter.focused = false;
-                } else {
+                let reopen = self.open_dropdown != Some(id);
+                self.close_dropdown();
+                if reopen {
                     self.open_dropdown = Some(id);
-                    self.dropdown_filter.clear();
                     self.dropdown_filter.focused = true;
-                    self.dropdown_scroll = 0.0;
                 }
-                self.mark_dirty();
             }
-            SettingsHit::CloseDropdown => {
-                self.open_dropdown = None;
-                self.dropdown_filter.clear();
-                self.dropdown_filter.focused = false;
-                self.dropdown_scroll = 0.0;
-                self.mark_dirty();
-            }
+            SettingsHit::CloseDropdown => self.close_dropdown(),
             SettingsHit::FocusDropdownFilter => {
                 self.dropdown_filter.focused = true;
                 self.mark_dirty();
@@ -2122,10 +2128,7 @@ impl SettingsApp {
             SettingsHit::NightLightSlider => {
                 self.dragging_night_slider = true;
                 if let Some(k) = self.renderer.night_temp_from_px(px) {
-                    self.config.night_light_temp_k = k;
-                    self.config.night_light_enabled = k < 6500;
-                    self.unsaved = true;
-                    self.mark_dirty();
+                    self.set_night_light_temp(k);
                 }
             }
             SettingsHit::AccelSlider => {
@@ -2234,6 +2237,8 @@ impl SettingsApp {
             new_combo_label: &new_combo,
             new_action_kind: self.new_action_kind,
             focused_field,
+            focus: self.focus.as_ref(),
+            dropdown_sel: self.dropdown_sel,
             other_layouts: &self.other_layouts,
             page_scroll: self.page_scroll,
             sidebar_scroll: self.sidebar_scroll,
@@ -2255,6 +2260,7 @@ impl SettingsApp {
             &mut self.new_cmd_input,
             &mut self.dropdown_filter,
         );
+        self.renderer.refresh_focus(&mut self.focus);
         let mut again = false;
         // Drawing tells where things are; if the wanted one is out of view, draw again.
         if let Some(hit) = self.reveal.take() {
@@ -2448,12 +2454,14 @@ fn main() {
         new_cmd_input,
         focused_field: None,
         other_layouts: Vec::new(),
+        focus: None,
         reveal: None,
 
         search_input,
         open_dropdown: None,
         dropdown_filter: TextInput::new(),
         dropdown_scroll: 0.0,
+        dropdown_sel: None,
         page_scroll: 0.0,
         sidebar_scroll: 0.0,
         scroll: ScrollAccumulator::default(),

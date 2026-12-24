@@ -6,6 +6,7 @@ use std::cell::{Ref, RefCell, RefMut};
 use smithay_client_toolkit::seat::keyboard::Keysym;
 use vexel_ui::{Canvas, TextEngine, TextInput, TextInputEvent};
 
+use crate::focus::Focus;
 use crate::pages_disks::DiskForm;
 use crate::pages_users::UserField;
 use crate::ui::{NewActionKind, SettingsHit, SettingsPage, SettingsRenderer, UiState};
@@ -33,20 +34,6 @@ impl TextField {
             Self::DiskLabel => 64,
             _ => 128,
         }
-    }
-
-    /// The field Tab goes to from here, `back` with Shift.
-    fn next(self, back: bool, user_fields: &[UserField]) -> Option<Self> {
-        let ip4 = [Self::Ip4Addr, Self::Ip4Gateway, Self::Ip4Dns];
-        let user: Vec<Self> = user_fields.iter().map(|&f| Self::User(f)).collect();
-        let group: &[Self] = match self {
-            Self::Ip4Addr | Self::Ip4Gateway | Self::Ip4Dns => &ip4,
-            Self::User(_) => &user,
-            _ => return None,
-        };
-        let i = group.iter().position(|&f| f == self)?;
-        let n = group.len();
-        Some(group[if back { i + n - 1 } else { i + 1 } % n])
     }
 }
 
@@ -137,9 +124,11 @@ impl SettingsApp {
 
     /// Gives `field` the keyboard and scrolls it into view.
     pub(crate) fn focus_field(&mut self, field: TextField) {
+        let hit = SettingsHit::FocusField(field);
         self.search_input.focused = false;
         self.focused_field = Some(field);
-        self.reveal = Some(SettingsHit::FocusField(field));
+        self.reveal = Some(hit.clone());
+        self.focus = Some(Focus::new(hit));
         self.mark_dirty();
     }
 
@@ -194,9 +183,7 @@ impl SettingsApp {
     pub(crate) fn press_in_field(&mut self, field: TextField, sym: Keysym, utf8: Option<&str>) {
         if matches!(sym, Keysym::Tab | Keysym::ISO_Left_Tab) {
             let back = self.modifiers.shift || sym == Keysym::ISO_Left_Tab;
-            if let Some(next) = field.next(back, self.users_state.fields()) {
-                self.focus_field(next);
-            }
+            self.move_focus(back);
             return;
         }
         match self.edit_field(field, sym, utf8) {
@@ -313,18 +300,6 @@ mod tests {
         };
         assert!(edit_limited(&mut long, 5, shorten).is_ok());
         assert_eq!(long.text(), "abcdefg");
-    }
-
-    #[test]
-    fn tab_walks_the_fields_of_a_form_both_ways() {
-        let form = [UserField::Password, UserField::Confirm];
-        let pw = TextField::User(UserField::Password);
-        let confirm = TextField::User(UserField::Confirm);
-        assert_eq!(pw.next(false, &form), Some(confirm));
-        assert_eq!(confirm.next(false, &form), Some(pw));
-        assert_eq!(pw.next(true, &form), Some(confirm));
-        assert_eq!(TextField::Ip4Dns.next(false, &[]), Some(TextField::Ip4Addr));
-        assert_eq!(TextField::DiskLabel.next(false, &[]), None);
     }
 
     #[test]

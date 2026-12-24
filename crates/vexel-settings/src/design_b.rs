@@ -1,5 +1,6 @@
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect};
 
+use crate::focus::{DROPDOWN_ROWS, DROPDOWN_ROW_H};
 use crate::ui::{SettingsHit, SettingsPage, SettingsRenderer, UiState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -857,9 +858,12 @@ impl SettingsRenderer {
         let pad = 6.0 * s;
         let search_h = if dd.searchable { 28.0 * s } else { 0.0 };
         let search_gap = if dd.searchable { 6.0 * s } else { 0.0 };
-        let item_h = 28.0 * s;
-        let max_vis = 8usize;
-        let vis_rows = filtered.len().clamp(1, max_vis);
+        self.dropdown_items = filtered
+            .iter()
+            .map(|item| (item.hit.clone(), item.selected))
+            .collect();
+        let item_h = DROPDOWN_ROW_H * s;
+        let vis_rows = filtered.len().clamp(1, DROPDOWN_ROWS);
         let list_h = vis_rows as f32 * item_h;
         let total_list_h = filtered.len().max(1) as f32 * item_h;
 
@@ -971,6 +975,18 @@ impl SettingsRenderer {
                     );
                 } else if is_hov {
                     canvas.fill_rounded_rect(mx + pad, iy, row_w, item_h, 4.5 * s, c_surface);
+                }
+
+                if st.dropdown_sel == Some(i) {
+                    canvas.stroke_rounded_rect(
+                        mx + pad + 1.0,
+                        iy + 1.0,
+                        row_w - 2.0,
+                        item_h - 2.0,
+                        4.5 * s,
+                        1.6 * s,
+                        c_accent,
+                    );
                 }
 
                 let sub_reserve = if item.sub.is_some() {

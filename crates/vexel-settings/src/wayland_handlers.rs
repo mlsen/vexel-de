@@ -311,11 +311,13 @@ impl KeyboardHandler for SettingsApp {
         // 0b. Open Dropdown Filter / Escape dismissal
         if self.open_dropdown.is_some() {
             if sym == Keysym::Escape {
-                self.open_dropdown = None;
-                self.dropdown_filter.clear();
-                self.dropdown_filter.focused = false;
-                self.dropdown_scroll = 0.0;
-                self.mark_dirty();
+                self.close_dropdown();
+                return;
+            }
+            if matches!(sym, Keysym::Down | Keysym::Up) {
+                self.step_dropdown(if sym == Keysym::Down { 1 } else { -1 });
+                self.key_repeater
+                    .on_press((event.raw_code, sym, event.utf8));
                 return;
             }
             if self.dropdown_filter.focused {
@@ -323,13 +325,8 @@ impl KeyboardHandler for SettingsApp {
                     TextInputEvent::Changed | TextInputEvent::Moved => {
                         self.repeat_while_held(&event);
                     }
-                    TextInputEvent::Cancelled | TextInputEvent::Submitted => {
-                        self.open_dropdown = None;
-                        self.dropdown_filter.clear();
-                        self.dropdown_filter.focused = false;
-                        self.dropdown_scroll = 0.0;
-                        self.mark_dirty();
-                    }
+                    TextInputEvent::Submitted => self.accept_dropdown(),
+                    TextInputEvent::Cancelled => self.close_dropdown(),
                     TextInputEvent::Ignored => {}
                 }
                 return;
@@ -473,6 +470,10 @@ impl KeyboardHandler for SettingsApp {
                     .on_press((event.raw_code, sym, event.utf8));
                 return;
             }
+            if matches!(sym, Keysym::Tab | Keysym::ISO_Left_Tab) {
+                self.press_on_focus(sym);
+                return;
+            }
             match self.edit_search(sym, event.utf8.as_deref()) {
                 TextInputEvent::Changed | TextInputEvent::Moved => self.repeat_while_held(&event),
                 TextInputEvent::Cancelled => {
@@ -500,6 +501,11 @@ impl KeyboardHandler for SettingsApp {
             return;
         }
 
+        // 2c. The control with the keyboard
+        if self.press_on_focus(sym) {
+            return;
+        }
+
         // 3. Sidebar keyboard navigation & page shortcuts (never exit on bare Escape!)
         match sym {
             Keysym::Down | Keysym::j => {
@@ -518,6 +524,16 @@ impl KeyboardHandler for SettingsApp {
             }
             Keysym::Home => self.select_sidebar_edge(false),
             Keysym::End => self.select_sidebar_edge(true),
+            Keysym::Page_Down | Keysym::Page_Up if self.page == SettingsPage::Keybinds => {
+                let vis = self.renderer.kb_visible_rows.max(1);
+                let max = self.config.keybinds.len().saturating_sub(vis);
+                self.kb_scroll = if sym == Keysym::Page_Down {
+                    (self.kb_scroll + vis).min(max)
+                } else {
+                    self.kb_scroll.saturating_sub(vis)
+                };
+                self.mark_dirty();
+            }
             Keysym::Page_Down => {
                 self.page_scroll =
                     (self.page_scroll + 240.0).clamp(0.0, self.renderer.content_max_scroll);
@@ -590,6 +606,10 @@ impl SettingsApp {
         match edited {
             TextInputEvent::Changed => {
                 self.dropdown_scroll = 0.0;
+                // Enter takes the first match.
+                let searching = self.renderer.dropdown_filter_draw.is_some()
+                    && !self.dropdown_filter.is_empty();
+                self.dropdown_sel = searching.then_some(0);
                 self.mark_dirty();
             }
             TextInputEvent::Moved => self.mark_dirty(),
@@ -615,12 +635,16 @@ impl SettingsApp {
         if self.confirm.is_some() || self.tools_state.disk_dlg.confirm {
             return;
         }
-        if self.open_dropdown.is_some() && self.dropdown_filter.focused {
+        let step = if sym == Keysym::Down { 1 } else { -1 };
+        let arrow = matches!(sym, Keysym::Up | Keysym::Down);
+        if self.open_dropdown.is_some() && arrow {
+            self.step_dropdown(step);
+        } else if self.open_dropdown.is_some() && self.dropdown_filter.focused {
             self.edit_dropdown_filter(sym, utf8);
         } else if let Some(field) = self.focused_field() {
             self.edit_field(field, sym, utf8);
-        } else if matches!(sym, Keysym::Up | Keysym::Down) {
-            self.step_sidebar_page(if sym == Keysym::Down { 1 } else { -1 }, false);
+        } else if arrow {
+            self.step_sidebar_page(step, false);
         } else if self.search_input.focused {
             self.edit_search(sym, utf8);
         }
@@ -680,20 +704,7 @@ impl PointerHandler for SettingsApp {
                     if self.dragging_volume {
                         if let Some(pct) = self.renderer.volume_from_px(px) {
                             if pct != self.audio_net.volume_pct {
-                                self.audio_net.volume_pct = pct;
-                                self.audio_net.muted = false;
-                                if let Some(s) = self
-                                    .audio_state
-                                    .snapshot
-                                    .sinks
-                                    .iter_mut()
-                                    .find(|s| s.is_default)
-                                {
-                                    s.volume_pct = pct;
-                                    s.muted = false;
-                                }
-                                self.sys_worker.set_volume(pct);
-                                self.mark_dirty();
+                                self.set_volume(pct);
                             }
                         }
                         continue;
@@ -715,10 +726,7 @@ impl PointerHandler for SettingsApp {
                     if self.dragging_night_slider {
                         if let Some(k) = self.renderer.night_temp_from_px(px) {
                             if k != self.config.night_light_temp_k {
-                                self.config.night_light_temp_k = k;
-                                self.config.night_light_enabled = k < 6500;
-                                self.unsaved = true;
-                                self.mark_dirty();
+                                self.set_night_light_temp(k);
                             }
                         }
                         continue;
@@ -793,6 +801,7 @@ impl PointerHandler for SettingsApp {
                             if draw_res.action_rect.is_some_and(|r| r.contains(px, py)) {
                                 self.dropdown_filter.clear();
                                 self.dropdown_filter.focused = true;
+                                self.dropdown_sel = None;
                                 self.dropdown_scroll = 0.0;
                                 self.mark_dirty();
                                 continue;
@@ -802,10 +811,7 @@ impl PointerHandler for SettingsApp {
                             self.hover_damage_only = None;
                             self.handle_click(hit, px);
                         } else {
-                            self.open_dropdown = None;
-                            self.dropdown_filter.clear();
-                            self.dropdown_filter.focused = false;
-                            self.mark_dirty();
+                            self.close_dropdown();
                         }
                         continue;
                     }
@@ -865,8 +871,10 @@ impl PointerHandler for SettingsApp {
 
                     if let Some(hit) = self.renderer.hit_test(px, py) {
                         self.hover_damage_only = None;
+                        self.renderer.click_focus(&mut self.focus, &hit);
                         self.handle_click(hit, px);
                     } else {
+                        self.focus = None;
                         self.capturing_row = None;
                         self.focused_field = None;
                         self.search_input.focused = false;

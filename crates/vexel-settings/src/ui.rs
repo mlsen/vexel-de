@@ -15,6 +15,7 @@ use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
 use crate::design_b::{draw_sidebar_icon, DropdownId, PendingDropdown};
 use crate::disks::FsKind;
 use crate::fields::TextField;
+use crate::focus::Focus;
 use crate::keyboard::KbLayout;
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
@@ -354,12 +355,12 @@ impl Confirm {
 }
 
 #[derive(Debug, Clone)]
-struct HitRect {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    hit: SettingsHit,
+pub(crate) struct HitRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub hit: SettingsHit,
 }
 
 pub struct UiState<'a> {
@@ -402,6 +403,9 @@ pub struct UiState<'a> {
     pub new_combo_label: &'a str,
     pub new_action_kind: NewActionKind,
     pub focused_field: Option<TextField>,
+    pub focus: Option<&'a Focus>,
+    /// The entry of the open dropdown marked with the arrow keys.
+    pub dropdown_sel: Option<usize>,
     /// Keyboard layouts used before that are not in the usual list.
     pub other_layouts: &'a [KbLayout],
     // Page scroll, dropdowns & modals
@@ -418,10 +422,12 @@ pub struct UiState<'a> {
 }
 
 pub struct SettingsRenderer {
-    hits: Vec<HitRect>,
+    pub(crate) hits: Vec<HitRect>,
     /// Every target on the page in full, also those scrolled out of view.
-    targets: Vec<HitRect>,
-    layout_scale: f32,
+    pub(crate) targets: Vec<HitRect>,
+    pub(crate) layout_scale: f32,
+    /// What the open dropdown lists, and whether it is the current choice.
+    pub(crate) dropdown_items: Vec<(SettingsHit, bool)>,
     pub(crate) wallpaper_thumbs: HashMap<String, Canvas>,
     pub volume_slider_rect: Option<(f32, f32, f32, f32)>,
     pub scale_slider_rect: Option<UiRect>,
@@ -455,6 +461,7 @@ impl SettingsRenderer {
             hits: Vec::with_capacity(96),
             targets: Vec::with_capacity(96),
             layout_scale: 1.0,
+            dropdown_items: Vec::new(),
             wallpaper_thumbs: HashMap::with_capacity(8),
             volume_slider_rect: None,
             scale_slider_rect: None,
@@ -635,6 +642,7 @@ impl SettingsRenderer {
     ) {
         self.hits.clear();
         self.targets.clear();
+        self.dropdown_items.clear();
         self.volume_slider_rect = None;
         self.scale_slider_rect = None;
         self.night_slider_rect = None;
@@ -1040,6 +1048,8 @@ impl SettingsRenderer {
             ),
         }
 
+        self.draw_page_focus(canvas, st.focus, c_accent);
+
         // Compute content scrollbar for scrollable pages (all pages except Keybinds which has its own table scrollbar)
         if st.page != SettingsPage::Keybinds {
             let total_content_px = (self.content_raw_bottom + scroll_px + 28.0 * s).max(body_h);
@@ -1430,6 +1440,8 @@ impl SettingsRenderer {
             },
         );
 
+        self.draw_footer_focus(canvas, st.focus, c_accent);
+
         // 3b. Floating Searchable Dropdown Overlay (rendered on top of sidebar, content & footer)
         if let Some(dd) = self.pending_dropdown.clone() {
             self.render_dropdown_overlay(
@@ -1789,6 +1801,8 @@ mod tests {
                 new_combo_label: "",
                 new_action_kind: NewActionKind::Spawn,
                 focused_field: None,
+                focus: None,
+                dropdown_sel: None,
                 other_layouts: &[],
                 page_scroll: 0.0,
                 sidebar_scroll: 0.0,
@@ -1860,6 +1874,40 @@ mod tests {
         let (x, y, w, h) = window.renderer.hit_rect_for(&button).expect("button");
         let center = ((x + w / 2) as f32, (y + h / 2) as f32);
         assert_eq!(window.renderer.hit_test(center.0, center.1), Some(button));
+    }
+
+    #[test]
+    fn the_ring_goes_through_a_page_and_brings_hidden_controls_into_view() {
+        let mut window = Window::new();
+        let size = (1040, 740, 1.0);
+        let page = SettingsPage::Input;
+        let plain = window.draw("focus-none", size, page, |_| {});
+        let mut focus = None;
+        window
+            .renderer
+            .click_focus(&mut focus, &SettingsHit::ToggleTapToClick);
+        let mut focus = focus.expect("a control of the page");
+        assert!(!focus.visible, "a click shows no ring");
+        focus.visible = true;
+        let ringed = window.draw("focus-ring", size, page, |st| st.focus = Some(&focus));
+        assert_ne!(plain.as_rgba_bytes(), ringed.as_rgba_bytes());
+
+        let mut gone = Some(Focus::new(SettingsHit::NetPwSubmit));
+        window.renderer.refresh_focus(&mut gone);
+        assert!(!gone.unwrap().visible);
+    }
+
+    #[test]
+    fn a_dropdown_lists_its_entries_for_the_arrow_keys() {
+        let mut window = Window::new();
+        let page = SettingsPage::Input;
+        window.draw("focus-dropdown", (1040, 740, 1.0), page, |st| {
+            st.open_dropdown = Some(DropdownId::KbLayout);
+            st.dropdown_sel = Some(2);
+        });
+        let items = &window.renderer.dropdown_items;
+        assert_eq!(items.iter().filter(|(_, chosen)| *chosen).count(), 1);
+        assert!(matches!(items[2].0, SettingsHit::SetKbLayout(_)));
     }
 
     #[test]
@@ -2071,6 +2119,8 @@ mod tests {
                 new_combo_label: "",
                 new_action_kind: NewActionKind::Spawn,
                 focused_field: None,
+                focus: None,
+                dropdown_sel: None,
                 other_layouts: &[],
                 page_scroll,
                 sidebar_scroll: 0.0,
@@ -2269,6 +2319,8 @@ mod tests {
                 new_combo_label: "",
                 new_action_kind: NewActionKind::Spawn,
                 focused_field: None,
+                focus: None,
+                dropdown_sel: None,
                 other_layouts: &[],
                 page_scroll: 0.0,
                 sidebar_scroll: 0.0,
