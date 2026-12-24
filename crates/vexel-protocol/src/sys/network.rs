@@ -407,13 +407,20 @@ pub fn query_network_snapshot(rescan_wifi: bool) -> NetworkSnapshot {
     snap
 }
 
-/// Fetches detailed IPv4 settings for a single connection UUID/name (for settings editor).
-pub fn query_connection_ip4(uuid_or_name: &str) -> (String, String, String, String) {
-    let mut method = "auto".to_string();
-    let mut addr = String::new();
-    let mut gw = String::new();
-    let mut dns = String::new();
-    if let Some(out) = run_cmd_timeout(
+/// IPv4 settings of a connection profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionIp4 {
+    /// `auto`, `manual`, ...
+    pub method: String,
+    pub addr: String,
+    pub gateway: String,
+    pub dns: String,
+}
+
+/// Reads the IPv4 settings of a connection (UUID or name). An error means they are not
+/// known, which is not the same as DHCP: whoever writes them back would drop a fixed address.
+pub fn read_connection_ip4(uuid_or_name: &str) -> Result<ConnectionIp4, String> {
+    let out = run_cmd_timeout(
         "nmcli",
         &[
             "-t",
@@ -423,29 +430,41 @@ pub fn query_connection_ip4(uuid_or_name: &str) -> (String, String, String, Stri
             "show",
             uuid_or_name,
         ],
-        Duration::from_millis(1500),
-    ) {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let cols = split_nmcli_terse(line);
-                if cols.len() < 2 {
-                    continue;
-                }
-                let val = cols[1..].join(":").trim().to_string();
-                if val.is_empty() || val == "--" {
-                    continue;
-                }
-                match cols[0].trim() {
-                    "ipv4.method" => method = val,
-                    "ipv4.addresses" => addr = val,
-                    "ipv4.gateway" => gw = val,
-                    "ipv4.dns" => dns = val,
-                    _ => {}
-                }
-            }
-        }
+        Duration::from_millis(5000),
+    );
+    let stdout = out
+        .as_ref()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    cmd_result_msg(out, "")?;
+    parse_connection_ip4(&stdout)
+        .ok_or_else(|| vexel_i18n::tf("sys.failed", &[("status", "nmcli: ipv4.method?")]))
+}
+
+/// `None` without an `ipv4.method`, which every profile has.
+fn parse_connection_ip4(out: &str) -> Option<ConnectionIp4> {
+    let value = |name: &str| {
+        out.lines().find_map(|line| {
+            let cols = split_nmcli_terse(line);
+            (cols.first()?.trim() == name).then(|| cols[1..].join(":").trim().to_string())
+        })
+    };
+    let set = |name: &str| value(name).filter(|v| v != "--").unwrap_or_default();
+    Some(ConnectionIp4 {
+        method: value("ipv4.method").filter(|m| !m.is_empty() && m != "--")?,
+        addr: set("ipv4.addresses"),
+        gateway: set("ipv4.gateway"),
+        dns: set("ipv4.dns"),
+    })
+}
+
+/// [`read_connection_ip4`] as method, address, gateway and DNS; `auto` with empty values if
+/// the settings cannot be read.
+pub fn query_connection_ip4(uuid_or_name: &str) -> (String, String, String, String) {
+    match read_connection_ip4(uuid_or_name) {
+        Ok(ip4) => (ip4.method, ip4.addr, ip4.gateway, ip4.dns),
+        Err(_) => ("auto".into(), String::new(), String::new(), String::new()),
     }
-    (method, addr, gw, dns)
 }
 
 pub fn set_wifi_enabled(enabled: bool) -> Result<String, String> {
@@ -968,6 +987,22 @@ pub fn toggle_hotspot(enable: bool, ssid: &str, password: &str) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ip4_settings_are_unknown_without_a_method() {
+        let out = "ipv4.method:manual\nipv4.addresses:192.168.1.50/24\n\
+                   ipv4.gateway:192.168.1.1\nipv4.dns:1.1.1.1,9.9.9.9\n";
+        let ip4 = parse_connection_ip4(out).unwrap();
+        assert_eq!((&*ip4.method, &*ip4.addr), ("manual", "192.168.1.50/24"));
+        assert_eq!(
+            (&*ip4.gateway, &*ip4.dns),
+            ("192.168.1.1", "1.1.1.1,9.9.9.9")
+        );
+        let auto = parse_connection_ip4("ipv4.method:auto\nipv4.gateway:--\n").unwrap();
+        assert_eq!((&*auto.method, &*auto.gateway), ("auto", ""));
+        assert_eq!(parse_connection_ip4(""), None);
+        assert_eq!(parse_connection_ip4("ipv4.method:\n"), None);
+    }
 
     #[test]
     fn wifi_key_kind_follows_the_security_column() {

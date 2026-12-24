@@ -101,7 +101,9 @@ impl SettingsApp {
                 self.page == SettingsPage::Network && self.net_state.pw_ssid.is_some()
             }
             TextField::Ip4Addr | TextField::Ip4Gateway | TextField::Ip4Dns => {
-                self.page == SettingsPage::Network && self.net_state.edit_uuid.is_some()
+                self.page == SettingsPage::Network
+                    && self.net_state.edit_uuid.is_some()
+                    && !self.net_state.edit_loading
             }
             TextField::NtpServer => {
                 self.page == SettingsPage::DateTime && self.time_state.snapshot.ntp_enabled

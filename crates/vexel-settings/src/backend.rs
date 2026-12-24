@@ -15,7 +15,7 @@ use crate::bt_pair::{PairAnswer, PairPrompt};
 use vexel_protocol::sys::audio::{self, AudioSnapshot};
 use vexel_protocol::sys::bluetooth::{self, BluetoothSnapshot};
 use vexel_protocol::sys::datetime::{self, DateTimeSnapshot};
-use vexel_protocol::sys::network::{self, NetworkSnapshot};
+use vexel_protocol::sys::network::{self, ConnectionIp4, NetworkSnapshot};
 use vexel_protocol::sys::power::{self, PowerProfile, PowerSnapshot};
 use vexel_protocol::sys::tools::{self, DefaultAppSlot, DisksSnapshot, PrintersSnapshot};
 use vexel_protocol::{
@@ -493,13 +493,8 @@ fn report<E>(
 #[derive(Debug, Clone)]
 pub enum NetEvent {
     Snapshot(NetworkSnapshot, Option<String>),
-    ConnectionIp4 {
-        uuid: String,
-        method: String,
-        addr: String,
-        gateway: String,
-        dns: String,
-    },
+    /// The IPv4 settings of this connection for the editor.
+    ConnectionIp4(String, Result<ConnectionIp4, String>),
     /// Connecting to this Wi-Fi network failed: its password may have changed.
     WifiFailed {
         ssid: String,
@@ -579,14 +574,8 @@ impl NetworkWorker {
                             done(network::set_connection_autoconnect(&id, en))
                         }
                         NetCmd::LoadConnIp4(uuid) => {
-                            let (method, addr, gateway, dns) = network::query_connection_ip4(&uuid);
-                            let _ = ev_tx.send(NetEvent::ConnectionIp4 {
-                                uuid,
-                                method,
-                                addr,
-                                gateway,
-                                dns,
-                            });
+                            let ip4 = network::read_connection_ip4(&uuid);
+                            let _ = ev_tx.send(NetEvent::ConnectionIp4(uuid, ip4));
                         }
                         NetCmd::SaveConnIp4 {
                             uuid,

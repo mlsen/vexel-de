@@ -590,10 +590,9 @@ impl SettingsRenderer {
     pub fn scroll_to_show(&self, target: &SettingsHit, offset: f32) -> Option<f32> {
         let t = self.targets.iter().find(|t| &t.hit == target)?;
         let s = self.layout_scale;
-        // Room for the caption above and the buttons below a field.
-        let margin = 44.0 * s;
-        let above = self.content_clip_top + margin - t.y;
-        let below = t.y + t.h + margin - self.content_clip_bottom;
+        // Room for the heading and caption above and the buttons below.
+        let above = self.content_clip_top + 120.0 * s - t.y;
+        let below = t.y + t.h + 44.0 * s - self.content_clip_bottom;
         let by = if above > 0.0 { -above } else { below.max(0.0) };
         let next = (offset + by / s).clamp(0.0, self.content_max_scroll.max(0.0));
         ((next - offset).abs() > 0.5).then_some(next)
@@ -1935,6 +1934,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_ip_editor_cannot_save_before_the_settings_are_known() {
+        let mut window = Window::new();
+        window.net.snapshot.available = true;
+        window.net.open_ip4_editor("u1".into(), "Kabel".into());
+        let size = (1040, 740, 1.0);
+        window.draw("ip4-loading", size, SettingsPage::Network, |_| {});
+        let drawn = |window: &Window, hit| window.renderer.hit_rect_for(&hit).is_some();
+        assert!(!drawn(&window, SettingsHit::NetEditSave));
+        assert!(drawn(&window, SettingsHit::NetEditClose));
+        window.net.edit_loading = false;
+        window.draw("ip4-editor", size, SettingsPage::Network, |_| {});
+        assert!(drawn(&window, SettingsHit::NetEditSave));
     }
 
     #[test]

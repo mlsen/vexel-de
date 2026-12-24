@@ -1,4 +1,4 @@
-use vexel_protocol::sys::network::{NetworkSnapshot, WifiKeyKind};
+use vexel_protocol::sys::network::{ConnectionIp4, NetworkSnapshot, WifiKeyKind};
 use vexel_ui::{Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::design_b::ActionBtnStyle;
@@ -16,6 +16,8 @@ pub struct NetPageState {
     pub pw_retry: bool,
     pub edit_uuid: Option<String>,
     pub edit_name: String,
+    /// The settings of `edit_uuid` are not known yet: nothing to edit or save.
+    pub edit_loading: bool,
     pub edit_manual: bool,
     pub edit_addr: PageInput,
     pub edit_gateway: PageInput,
@@ -33,6 +35,31 @@ impl NetPageState {
             .chain(&self.snapshot.vpn_connections)
             .find(|c| c.uuid == uuid)
             .map_or_else(|| uuid.to_string(), |c| c.name.clone())
+    }
+
+    pub fn open_ip4_editor(&mut self, uuid: String, name: String) {
+        self.edit_uuid = Some(uuid);
+        self.edit_name = name;
+        self.edit_loading = true;
+    }
+
+    /// The IPv4 settings of `uuid` arrived. If they could not be read the editor closes: it
+    /// would show DHCP, and saving that drops a fixed address.
+    pub fn fill_ip4_editor(
+        &mut self,
+        uuid: &str,
+        ip4: Result<ConnectionIp4, String>,
+    ) -> Result<(), String> {
+        if self.edit_uuid.as_deref() != Some(uuid) || !self.edit_loading {
+            return Ok(());
+        }
+        let ip4 = ip4.inspect_err(|_| self.edit_uuid = None)?;
+        self.edit_loading = false;
+        self.edit_manual = ip4.method.eq_ignore_ascii_case("manual");
+        self.edit_addr.set(ip4.addr);
+        self.edit_gateway.set(ip4.gateway);
+        self.edit_dns.set(ip4.dns);
+        Ok(())
     }
 
     /// Opens the password field for `ssid`.
@@ -760,22 +787,26 @@ impl SettingsRenderer {
                     SettingsHit::NetEditSetManual(true),
                 ),
             ];
-            let tabs_left = self.draw_underline_tabs(
-                canvas,
-                text,
-                s,
-                x + w - 12.0 * s,
-                ey + 4.0 * s,
-                28.0 * s,
-                &ip_tabs,
-                st.hovered,
-                c_border,
-                c_accent,
-                c_text,
-                c_text_sec,
-                c_muted,
-                ui_font,
-            );
+            let tabs_left = if net.edit_loading {
+                x + w
+            } else {
+                self.draw_underline_tabs(
+                    canvas,
+                    text,
+                    s,
+                    x + w - 12.0 * s,
+                    ey + 4.0 * s,
+                    28.0 * s,
+                    &ip_tabs,
+                    st.hovered,
+                    c_border,
+                    c_accent,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    ui_font,
+                )
+            };
             text.draw_text_ellipsized(
                 canvas,
                 &ehdr,
@@ -793,76 +824,94 @@ impl SettingsRenderer {
                 },
             );
 
-            let col_w = ((w - 40.0 * s) / 3.0).max(110.0 * s);
-            let fields = [
-                (
-                    "IPv4 / CIDR",
-                    &net.edit_addr,
-                    "192.168.1.50/24",
-                    TextField::Ip4Addr,
-                ),
-                (
-                    "Gateway",
-                    &net.edit_gateway,
-                    "192.168.1.1",
-                    TextField::Ip4Gateway,
-                ),
-                ("DNS", &net.edit_dns, "1.1.1.1,9.9.9.9", TextField::Ip4Dns),
-            ];
-            for (i, (flbl, val, ph, kind)) in fields.into_iter().enumerate() {
-                let fx = x + 12.0 * s + (i as f32) * (col_w + 8.0 * s);
+            if net.edit_loading {
                 text.draw_text(
                     canvas,
-                    flbl,
-                    fx as i32,
-                    (ey + 40.0 * s) as i32,
-                    col_w as i32,
-                    (16.0 * s) as i32,
+                    &vexel_i18n::t("settings.network.ip4_loading"),
+                    (x + 12.0 * s) as i32,
+                    (ey + 58.0 * s) as i32,
+                    (w - 24.0 * s) as i32,
+                    (28.0 * s) as i32,
                     TextStyle {
                         font_family: ui_font,
-                        size: 10.5 * s,
+                        size: 11.8 * s,
                         color: c_muted,
                         align: TextAlign::Left,
                         ..Default::default()
                     },
                 );
-                self.draw_text_field(
+            } else {
+                let col_w = ((w - 40.0 * s) / 3.0).max(110.0 * s);
+                let fields = [
+                    (
+                        "IPv4 / CIDR",
+                        &net.edit_addr,
+                        "192.168.1.50/24",
+                        TextField::Ip4Addr,
+                    ),
+                    (
+                        "Gateway",
+                        &net.edit_gateway,
+                        "192.168.1.1",
+                        TextField::Ip4Gateway,
+                    ),
+                    ("DNS", &net.edit_dns, "1.1.1.1,9.9.9.9", TextField::Ip4Dns),
+                ];
+                for (i, (flbl, val, ph, kind)) in fields.into_iter().enumerate() {
+                    let fx = x + 12.0 * s + (i as f32) * (col_w + 8.0 * s);
+                    text.draw_text(
+                        canvas,
+                        flbl,
+                        fx as i32,
+                        (ey + 40.0 * s) as i32,
+                        col_w as i32,
+                        (16.0 * s) as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 10.5 * s,
+                            color: c_muted,
+                            align: TextAlign::Left,
+                            ..Default::default()
+                        },
+                    );
+                    self.draw_text_field(
+                        canvas,
+                        text,
+                        s,
+                        (fx, ey + 58.0 * s, col_w, 28.0 * s),
+                        st,
+                        kind,
+                        val,
+                        ph,
+                    );
+                }
+
+                let save_hit = SettingsHit::NetEditSave;
+                self.draw_action_btn(
                     canvas,
                     text,
                     s,
-                    (fx, ey + 58.0 * s, col_w, 28.0 * s),
-                    st,
-                    kind,
-                    val,
-                    ph,
+                    x + w - 196.0 * s,
+                    ey + 102.0 * s,
+                    104.0 * s,
+                    28.0 * s,
+                    &vexel_i18n::t("common.save"),
+                    ActionBtnStyle::Primary,
+                    st.hovered == Some(&save_hit),
+                    save_hit,
+                    c_bg,
+                    c_surface,
+                    c_border,
+                    c_accent,
+                    c_accent_txt,
+                    c_text,
+                    c_text_sec,
+                    c_muted,
+                    c_ok,
+                    c_err,
+                    ui_font,
                 );
             }
-
-            let save_hit = SettingsHit::NetEditSave;
-            self.draw_action_btn(
-                canvas,
-                text,
-                s,
-                x + w - 196.0 * s,
-                ey + 102.0 * s,
-                104.0 * s,
-                28.0 * s,
-                &vexel_i18n::t("common.save"),
-                ActionBtnStyle::Primary,
-                st.hovered == Some(&save_hit),
-                save_hit,
-                c_bg,
-                c_surface,
-                c_border,
-                c_accent,
-                c_accent_txt,
-                c_text,
-                c_text_sec,
-                c_muted,
-                c_ok,
-                c_err,
-                ui_font,
-            );
             let close_hit = SettingsHit::NetEditClose;
             self.draw_action_btn(
                 canvas,
@@ -1150,6 +1199,30 @@ fn draw_signal_bars(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ip_editor_waits_for_the_settings_and_closes_without_them() {
+        let mut net = NetPageState::default();
+        net.open_ip4_editor("u1".into(), "Kabel".into());
+        assert!(net.edit_loading);
+        let fixed = ConnectionIp4 {
+            method: "manual".into(),
+            addr: "192.168.1.50/24".into(),
+            gateway: "192.168.1.1".into(),
+            dns: String::new(),
+        };
+        // The answer for the one opened before.
+        assert_eq!(net.fill_ip4_editor("u0", Ok(fixed.clone())), Ok(()));
+        assert!(net.edit_loading);
+        assert_eq!(net.fill_ip4_editor("u1", Ok(fixed.clone())), Ok(()));
+        assert!(net.edit_manual && !net.edit_loading);
+        assert_eq!(&*net.edit_addr.text(), "192.168.1.50/24");
+
+        net.open_ip4_editor("u1".into(), "Kabel".into());
+        let err = Err("timeout".to_string());
+        assert_eq!(net.fill_ip4_editor("u1", err), Err("timeout".into()));
+        assert_eq!(net.edit_uuid, None);
+    }
 
     #[test]
     fn a_failed_connection_asks_for_the_password_again() {

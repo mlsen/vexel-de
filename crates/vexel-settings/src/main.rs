@@ -1287,12 +1287,9 @@ impl SettingsApp {
                 self.mark_dirty();
             }
             SettingsHit::NetEditConn(uuid, name) => {
-                self.net_state.edit_uuid = Some(uuid.clone());
-                self.net_state.edit_name = name;
-                self.net_state.edit_manual = false;
-                self.net_state.edit_addr.clear();
-                self.net_state.edit_gateway.clear();
-                self.net_state.edit_dns.clear();
+                self.net_state.open_ip4_editor(uuid.clone(), name);
+                // It opens above the list, which may be scrolled past it.
+                self.reveal = Some(SettingsHit::NetEditClose);
                 self.net_worker.load_conn_ip4(uuid);
                 self.mark_dirty();
             }
@@ -1301,7 +1298,8 @@ impl SettingsApp {
                 self.mark_dirty();
             }
             SettingsHit::NetEditSave => {
-                if let Some(uuid) = self.net_state.edit_uuid.clone() {
+                let uuid = self.net_state.edit_uuid.clone();
+                if let Some(uuid) = uuid.filter(|_| !self.net_state.edit_loading) {
                     self.net_state.loading = true;
                     self.net_worker.save_conn_ip4(
                         uuid,
@@ -2597,20 +2595,11 @@ fn main() {
                     }
                     app.mark_dirty();
                 }
-                NetEvent::ConnectionIp4 {
-                    uuid,
-                    method,
-                    addr,
-                    gateway,
-                    dns,
-                } => {
-                    if app.net_state.edit_uuid.as_deref() == Some(uuid.as_str()) {
-                        app.net_state.edit_manual = method.eq_ignore_ascii_case("manual");
-                        app.net_state.edit_addr.set(addr);
-                        app.net_state.edit_gateway.set(gateway);
-                        app.net_state.edit_dns.set(dns);
-                        app.mark_dirty();
+                NetEvent::ConnectionIp4(uuid, ip4) => {
+                    if let Err(err) = app.net_state.fill_ip4_editor(&uuid, ip4) {
+                        app.set_status_for(err, Duration::from_secs(8));
                     }
+                    app.mark_dirty();
                 }
                 NetEvent::WifiFailed { ssid, error } => {
                     app.net_state.loading = false;
