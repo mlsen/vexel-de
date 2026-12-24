@@ -291,6 +291,8 @@ updates_checking = "Suche nach System- & App-Updates..."
 saved_live = "Gespeichert & live geladen ({path})"
 saved_wm_err = "Gespeichert (WM Reload: {error})"
 save_failed = "Speichern fehlgeschlagen: {error}"
+config_unreadable = "vexel.kdl ist fehlerhaft, beim Speichern bleibt eine Kopie davon erhalten: {error}"
+config_backed_up = "Gespeichert. Die fehlerhafte vexel.kdl liegt als Kopie in {path}"
 theme_live = "Theme '{name}' live aktiviert"
 theme_selected = "Theme '{name}' gewählt ({error})"
 theme_sync_ok = "Theme-Sync OK ({count} Dateien, Host={host})"
@@ -1162,6 +1164,8 @@ nfs_tools_missing = "NFS-Mount benötigt nfs-utils + polkit (oder gvfs)."
 unmount_failed = "Aushängen fehlgeschlagen: {error}"
 mount_point_move = "Ein eingehängtes Laufwerk kann nicht verschoben werden."
 read_crashed = "Ordner konnte nicht gelesen werden (interner Fehler)"
+source_gone = "„{path}“ gibt es nicht mehr"
+target_appeared = "Am Ziel ist inzwischen etwas mit diesem Namen aufgetaucht. Es wurde nicht angetastet."
 
 [files.ops]
 conflict_title = "Datei existiert bereits"
@@ -1853,9 +1857,9 @@ protected_path = "Abgelehnt: geschütztes System- oder Home-Stammverzeichnis"
 
 [disk.modal]
 trash_title = "In den Papierkorb verschieben?"
-trash_msg = "\"{name}\" ({size}) in den Papierkorb verschieben?"
+trash_msg = "\"{path}\" ({size}) in den Papierkorb verschieben?"
 delete_title = "Endgültig löschen?"
-delete_msg = "\"{name}\" ({size}) wirklich endgültig löschen? Dies kann nicht rückgängig gemacht werden."
+delete_msg = "\"{path}\" ({size}) wirklich endgültig löschen? Dies kann nicht rückgängig gemacht werden."
 clean_msg = "\"{name}\" bereinigen (aktuell {size})?"
 
 [disk.clean]

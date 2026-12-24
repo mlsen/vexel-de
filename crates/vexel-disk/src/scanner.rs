@@ -63,23 +63,36 @@ impl DiskTree {
         self.nodes.get(id)
     }
 
-    /// Reconstructs the full filesystem path for `node_id`.
-    pub fn full_path(&self, node_id: usize) -> PathBuf {
+    /// Reconstructs the full filesystem path for `node_id`. `None` for entries that are no
+    /// longer in the tree because they, or a folder above them, were removed.
+    pub fn full_path(&self, node_id: usize) -> Option<PathBuf> {
         let mut parts: Vec<&str> = Vec::new();
         let mut cur = node_id;
-        while let Some(node) = self.nodes.get(cur) {
-            if let Some(parent) = node.parent {
-                parts.push(&node.name);
-                cur = parent;
-            } else {
-                break;
-            }
+        while cur != 0 {
+            let node = self.nodes.get(cur)?;
+            parts.push(&node.name);
+            cur = node.parent?;
         }
         let mut path = self.root_path.clone();
-        for seg in parts.into_iter().rev() {
-            path.push(seg);
+        path.extend(parts.into_iter().rev());
+        Some(path)
+    }
+
+    /// The entry at `path`, if it is part of the tree. The root itself does not count.
+    pub fn find_path(&self, path: &Path) -> Option<usize> {
+        let mut cur = 0;
+        for seg in path.strip_prefix(&self.root_path).ok()?.components() {
+            let children = &self.nodes.get(cur)?.children;
+            cur = *children
+                .iter()
+                .find(|&&c| seg.as_os_str() == self.nodes[c].name.as_str())?;
         }
-        path
+        (cur != 0).then_some(cur)
+    }
+
+    /// Whether `node_id` is `folder` or lies somewhere below it.
+    pub fn is_within(&self, node_id: usize, folder: usize) -> bool {
+        self.ancestors(node_id).contains(&folder)
     }
 
     /// Returns the chain of node IDs from root (0) down to `node_id` inclusive.
@@ -96,6 +109,39 @@ impl DiskTree {
         }
         chain.reverse();
         chain
+    }
+
+    /// [`remove_node`](Self::remove_node) for a view that shows the folder `current` with the
+    /// entry `selected`: a view inside the removed folder moves to the folder above it, and
+    /// when the selected entry goes, its neighbour is selected. Anything else stays put.
+    pub fn remove_and_follow(
+        &mut self,
+        node_id: usize,
+        current: &mut usize,
+        selected: &mut Option<usize>,
+    ) -> bool {
+        let Some(parent) = self.nodes.get(node_id).and_then(|n| n.parent) else {
+            return false;
+        };
+        let pos = self.nodes[parent]
+            .children
+            .iter()
+            .position(|&c| c == node_id)
+            .unwrap_or(0);
+        if self.is_within(*current, node_id) {
+            *current = parent;
+        }
+        let selection_gone = selected.is_some_and(|sel| self.is_within(sel, node_id));
+        if !self.remove_node(node_id) {
+            return false;
+        }
+        if selection_gone {
+            // The selected entry can lie below the open folder (sunburst rings).
+            let siblings = &self.nodes[*current].children;
+            let pos = if *current == parent { pos } else { 0 };
+            *selected = siblings.get(pos).or(siblings.last()).copied();
+        }
+        true
     }
 
     /// Removes `node_id` from its parent's children list and subtracts its bytes/items
@@ -221,9 +267,8 @@ pub enum WorkerCmd {
     ListSnapshots,
     CreateSnapshot(String),
     DeleteSnapshot(u64),
-    /// Move the scanned entry `node_id` at `path` to the trash, or delete it for good.
+    /// Move the scanned entry at `path` to the trash, or delete it for good.
     RemovePath {
-        node_id: usize,
         path: PathBuf,
         permanent: bool,
     },
@@ -250,7 +295,6 @@ pub enum WorkerEvent {
         message: String,
     },
     PathRemoved {
-        node_id: usize,
         path: PathBuf,
         permanent: bool,
         result: Result<(), String>,
@@ -361,18 +405,13 @@ fn run_op(cmd: WorkerCmd, evt_tx: &Sender<WorkerEvent>, wake_tx: &Option<UnixStr
             send(WorkerEvent::SnapshotOpFinished { ok, message });
             send(WorkerEvent::SnapshotsLoaded(list_home_snapshots()));
         }
-        WorkerCmd::RemovePath {
-            node_id,
-            path,
-            permanent,
-        } => {
+        WorkerCmd::RemovePath { path, permanent } => {
             let result = if permanent {
                 delete_permanently(&path)
             } else {
                 move_to_trash(&path)
             };
             send(WorkerEvent::PathRemoved {
-                node_id,
                 path,
                 permanent,
                 result,
@@ -1615,6 +1654,90 @@ pub fn delete_home_snapshot(id: u64) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    fn dir(name: &str, parent: Option<usize>, children: Vec<usize>, size: u64) -> DiskNode {
+        DiskNode {
+            name: name.into(),
+            is_dir: true,
+            size_bytes: size,
+            item_count: children.len() as u64,
+            parent,
+            children,
+        }
+    }
+
+    /// ~/Alt/Dokumente/x, ~/Dokumente/x and ~/Musik.
+    fn home_tree() -> DiskTree {
+        DiskTree {
+            root_path: "/home/u".into(),
+            nodes: vec![
+                dir("u", None, vec![1, 4, 6], 60),
+                dir("Alt", Some(0), vec![2], 30),
+                dir("Dokumente", Some(1), vec![3], 30),
+                dir("x", Some(2), vec![], 30),
+                dir("Dokumente", Some(0), vec![5], 20),
+                dir("x", Some(4), vec![], 20),
+                dir("Musik", Some(0), vec![], 10),
+            ],
+            scan_duration_ms: 0,
+            skipped_errors: 0,
+        }
+    }
+
+    #[test]
+    fn entries_of_a_removed_folder_have_no_path() {
+        let mut tree = home_tree();
+        assert_eq!(tree.full_path(0), Some("/home/u".into()));
+        assert_eq!(tree.full_path(3), Some("/home/u/Alt/Dokumente/x".into()));
+        assert!(tree.remove_node(1));
+        // Never the path of the entry with the same name elsewhere.
+        for gone in [1, 2, 3] {
+            assert_eq!(tree.full_path(gone), None);
+        }
+        assert_eq!(tree.full_path(5), Some("/home/u/Dokumente/x".into()));
+        assert_eq!(tree.full_path(99), None);
+    }
+
+    #[test]
+    fn entries_are_found_by_path() {
+        let mut tree = home_tree();
+        for id in 1..tree.nodes.len() {
+            assert_eq!(tree.find_path(&tree.full_path(id).unwrap()), Some(id));
+        }
+        assert_eq!(tree.find_path(Path::new("/home/u")), None);
+        assert_eq!(tree.find_path(Path::new("/home/u/Alt/y")), None);
+        assert_eq!(tree.find_path(Path::new("/srv")), None);
+        tree.remove_node(1);
+        assert_eq!(tree.find_path(Path::new("/home/u/Alt/Dokumente/x")), None);
+    }
+
+    #[test]
+    fn a_view_inside_a_removed_folder_moves_out_of_it() {
+        let mut tree = home_tree();
+        let (mut current, mut selected) = (2, Some(3));
+        assert!(tree.remove_and_follow(1, &mut current, &mut selected));
+        assert_eq!((current, selected), (0, Some(4)));
+    }
+
+    #[test]
+    fn removing_an_entry_only_moves_the_selection_that_went_with_it() {
+        // Another entry is selected: it stays selected.
+        let mut tree = home_tree();
+        let (mut current, mut selected) = (0, Some(6));
+        assert!(tree.remove_and_follow(1, &mut current, &mut selected));
+        assert_eq!((current, selected), (0, Some(6)));
+        // The selected one goes: the next takes its place, at the end the one before.
+        let mut tree = home_tree();
+        let mut selected = Some(4);
+        assert!(tree.remove_and_follow(4, &mut current, &mut selected));
+        assert_eq!(selected, Some(6));
+        assert!(tree.remove_and_follow(6, &mut current, &mut selected));
+        assert_eq!(selected, Some(1));
+        assert!(tree.remove_and_follow(1, &mut current, &mut selected));
+        assert_eq!((current, selected), (0, None));
+        // The scanned folder itself is never removed.
+        assert!(!tree.remove_and_follow(0, &mut current, &mut selected));
+    }
+
     #[test]
     fn sparse_files_count_what_they_occupy() {
         let tmp = std::env::temp_dir().join(format!("vexel_disk_sparse_{}", std::process::id()));
@@ -1681,7 +1804,7 @@ mod tests {
         // Biggest child should be sorted first (`sub`)
         let first_child = tree.nodes[0].children[0];
         assert_eq!(tree.nodes[first_child].name, "sub");
-        assert_eq!(tree.full_path(first_child), tmp.join("sub"));
+        assert_eq!(tree.full_path(first_child), Some(tmp.join("sub")));
 
         let before = tree.total_bytes();
         let sub_bytes = tree.nodes[first_child].size_bytes;

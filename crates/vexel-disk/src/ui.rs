@@ -1544,7 +1544,7 @@ impl DiskRenderer {
                     let pct = (n.size_bytes as f64 / parent_sz as f64) * 100.0;
                     format!(
                         "{}  ·  {} ({:.1}%)  ·  {} {}",
-                        tree.full_path(id).display(),
+                        tree.full_path(id).unwrap_or_default().display(),
                         format_bytes(n.size_bytes),
                         pct,
                         n.item_count,

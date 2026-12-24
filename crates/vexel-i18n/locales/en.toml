@@ -291,6 +291,8 @@ updates_checking = "Checking for system & app updates..."
 saved_live = "Saved & applied live ({path})"
 saved_wm_err = "Saved (WM reload: {error})"
 save_failed = "Save failed: {error}"
+config_unreadable = "vexel.kdl has errors; a copy of it is kept when you save: {error}"
+config_backed_up = "Saved. The faulty vexel.kdl was kept as {path}"
 theme_live = "Theme '{name}' activated live"
 theme_selected = "Theme '{name}' selected ({error})"
 theme_sync_ok = "Theme sync OK ({count} files, host={host})"
@@ -1162,6 +1164,8 @@ nfs_tools_missing = "NFS mount requires nfs-utils + polkit (or gvfs)."
 unmount_failed = "Unmount failed: {error}"
 mount_point_move = "A mounted drive cannot be moved."
 read_crashed = "Could not read the folder (internal error)"
+source_gone = "“{path}” no longer exists"
+target_appeared = "Something with this name has appeared at the target in the meantime. It was left alone."
 
 [files.ops]
 conflict_title = "File already exists"
@@ -1853,9 +1857,9 @@ protected_path = "Refused: protected system or home root directory"
 
 [disk.modal]
 trash_title = "Move to Trash?"
-trash_msg = "Move \"{name}\" ({size}) to the Trash?"
+trash_msg = "Move \"{path}\" ({size}) to the Trash?"
 delete_title = "Delete Permanently?"
-delete_msg = "Permanently delete \"{name}\" ({size})? This cannot be undone."
+delete_msg = "Permanently delete \"{path}\" ({size})? This cannot be undone."
 clean_msg = "Clean \"{name}\" (currently {size})?"
 
 [disk.clean]

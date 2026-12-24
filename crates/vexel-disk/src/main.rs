@@ -3,7 +3,7 @@ mod ui;
 mod viz;
 
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
@@ -53,17 +53,11 @@ const IDLE_BLOCK_MS: i32 = 60_000;
 
 #[derive(Debug, Clone)]
 enum PendingConfirm {
-    TrashNode {
-        node_id: usize,
+    Remove {
         path: PathBuf,
-        name: String,
         size: u64,
-    },
-    DeleteNode {
-        node_id: usize,
-        path: PathBuf,
-        name: String,
-        size: u64,
+        /// Deleted for good instead of moved to the trash.
+        permanent: bool,
     },
     RunCleanup {
         kind: CleanupKind,
@@ -73,6 +67,19 @@ enum PendingConfirm {
         id: u64,
         date: String,
     },
+}
+
+/// `path` for a dialog: complete unless it would fill the window; then the middle goes.
+fn path_label(path: &Path) -> String {
+    const MAX: usize = 240;
+    let full = path.display().to_string();
+    let len = full.chars().count();
+    if len <= MAX {
+        return full;
+    }
+    let head: String = full.chars().take(MAX / 4).collect();
+    let tail: String = full.chars().skip(len - MAX * 3 / 4).collect();
+    format!("{head}…{tail}")
 }
 
 struct ScanProgress {
@@ -121,6 +128,7 @@ struct DiskApp {
 
     worker: DiskWorker,
     scanning: Option<ScanProgress>,
+    removed_while_scanning: Vec<PathBuf>,
     cleanup_entries: Vec<CleanupEntry>,
     cleanup_loaded: bool,
     cleanup_busy: Option<(String, Instant)>,
@@ -170,6 +178,7 @@ impl DiskApp {
         self.selected_node = None;
         self.hovered_node = None;
         self.scroll_row = 0;
+        self.removed_while_scanning.clear();
         self.scanning = Some(ScanProgress {
             path: path.clone(),
             bytes: 0,
@@ -247,43 +256,52 @@ impl DiskApp {
         self.dirty = true;
     }
 
-    fn request_trash_selected(&mut self) {
-        let Some(nid) = self.selected_node else {
+    fn selected_path(&self) -> Option<PathBuf> {
+        self.tree.as_ref()?.full_path(self.selected_node?)
+    }
+
+    /// Asks before moving the selected entry to the trash or deleting it for good.
+    fn request_remove_selected(&mut self, permanent: bool) {
+        let Some((node_id, tree)) = self.selected_node.zip(self.tree.as_ref()) else {
             return;
         };
-        let Some(tree) = self.tree.as_ref() else {
+        let (Some(node), Some(path)) = (tree.node(node_id), tree.full_path(node_id)) else {
             return;
         };
-        let Some(node) = tree.node(nid) else {
-            return;
-        };
-        self.pending_confirm = Some(PendingConfirm::TrashNode {
-            node_id: nid,
-            path: tree.full_path(nid),
-            name: node.name.clone(),
+        self.pending_confirm = Some(PendingConfirm::Remove {
+            path,
             size: node.size_bytes,
+            permanent,
         });
         self.hovered = None;
         self.dirty = true;
     }
 
-    fn request_delete_selected(&mut self) {
-        let Some(nid) = self.selected_node else {
+    /// Takes a removed entry out of the scanned tree and the view.
+    fn forget_removed(&mut self, path: &Path) {
+        let Some(tree) = self.tree.as_mut() else {
             return;
         };
-        let Some(tree) = self.tree.as_ref() else {
+        let Some(node_id) = tree.find_path(path) else {
             return;
         };
-        let Some(node) = tree.node(nid) else {
-            return;
-        };
-        self.pending_confirm = Some(PendingConfirm::DeleteNode {
-            node_id: nid,
-            path: tree.full_path(nid),
-            name: node.name.clone(),
-            size: node.size_bytes,
-        });
-        self.hovered = None;
+        tree.remove_and_follow(node_id, &mut self.current_node, &mut self.selected_node);
+        if self
+            .hovered_node
+            .is_some_and(|id| tree.full_path(id).is_none())
+        {
+            self.hovered_node = None;
+        }
+        // A question about something inside the removed folder has become pointless.
+        if matches!(&self.pending_confirm,
+            Some(PendingConfirm::Remove { path: asked, .. }) if asked.starts_with(path))
+        {
+            self.pending_confirm = None;
+        }
+        let rows = tree.node(self.current_node).map_or(0, |n| n.children.len());
+        self.scroll_row = self
+            .scroll_row
+            .min(rows.saturating_sub(self.renderer.visible_rows.max(1)));
         self.dirty = true;
     }
 
@@ -292,22 +310,14 @@ impl DiskApp {
             return;
         };
         match action {
-            // Both run on the worker: a cross-device move to the trash or deleting a large
+            // Runs on the worker: a cross-device move to the trash or deleting a large
             // tree can take minutes and must not freeze the window. The result arrives as
             // `WorkerEvent::PathRemoved`.
-            PendingConfirm::TrashNode { node_id, path, .. } => {
-                self.worker.send(WorkerCmd::RemovePath {
-                    node_id,
-                    path,
-                    permanent: false,
-                });
-            }
-            PendingConfirm::DeleteNode { node_id, path, .. } => {
-                self.worker.send(WorkerCmd::RemovePath {
-                    node_id,
-                    path,
-                    permanent: true,
-                });
+            PendingConfirm::Remove {
+                path, permanent, ..
+            } => {
+                self.worker.send(WorkerCmd::RemovePath { path, permanent });
+                self.dirty = true;
             }
             PendingConfirm::RunCleanup { kind, .. } => {
                 let lbl = vexel_i18n::tf(
@@ -400,21 +410,17 @@ impl DiskApp {
                 }
             }
             DiskHit::OpenFiles => {
-                if let Some(nid) = self.selected_node {
-                    if let Some(ref tree) = self.tree {
-                        open_in_files(&tree.full_path(nid));
-                    }
+                if let Some(path) = self.selected_path() {
+                    open_in_files(&path);
                 }
             }
             DiskHit::OpenTerm => {
-                if let Some(nid) = self.selected_node {
-                    if let Some(ref tree) = self.tree {
-                        open_in_terminal(&tree.full_path(nid));
-                    }
+                if let Some(path) = self.selected_path() {
+                    open_in_terminal(&path);
                 }
             }
-            DiskHit::MoveToTrash => self.request_trash_selected(),
-            DiskHit::DeletePerm => self.request_delete_selected(),
+            DiskHit::MoveToTrash => self.request_remove_selected(false),
+            DiskHit::DeletePerm => self.request_remove_selected(true),
             DiskHit::RefreshCleanup => {
                 self.cleanup_busy = Some((vexel_i18n::t("disk.clean.scanning"), Instant::now()));
                 self.worker.send(WorkerCmd::ScanCleanup);
@@ -472,20 +478,14 @@ impl DiskApp {
                     self.dirty = true;
                 }
                 WorkerEvent::PathRemoved {
-                    node_id,
                     path,
                     permanent,
                     result,
                 } => match result {
                     Ok(()) => {
-                        // Only if the tree still is the scan the entry was picked from.
-                        if let Some(tree) = &mut self.tree {
-                            if tree.node(node_id).is_some() && tree.full_path(node_id) == path {
-                                tree.remove_node(node_id);
-                            }
-                            self.selected_node = tree
-                                .node(self.current_node)
-                                .and_then(|n| n.children.first().copied());
+                        self.forget_removed(&path);
+                        if self.scanning.is_some() {
+                            self.removed_while_scanning.push(path.clone());
                         }
                         let name = path
                             .file_name()
@@ -524,6 +524,12 @@ impl DiskApp {
                         self.scroll_row = 0;
                         self.pending_confirm = None;
                         self.tree = Some(tree);
+                        // The scan may have read a folder just before it was removed.
+                        for path in std::mem::take(&mut self.removed_while_scanning) {
+                            if path.symlink_metadata().is_err() {
+                                self.forget_removed(&path);
+                            }
+                        }
                         self.dirty = true;
                     }
                 }
@@ -601,26 +607,35 @@ impl DiskApp {
         };
 
         let modal_strings = self.pending_confirm.as_ref().map(|p| match p {
-            PendingConfirm::TrashNode { name, size, .. } => (
-                vexel_i18n::t("disk.modal.trash_title"),
-                vexel_i18n::tf(
-                    "disk.modal.trash_msg",
-                    &[("name", name), ("size", &format_bytes(*size))],
-                ),
-                vexel_i18n::t("disk.action.trash"),
-                vexel_i18n::t("common.cancel"),
-                false,
-            ),
-            PendingConfirm::DeleteNode { name, size, .. } => (
-                vexel_i18n::t("disk.modal.delete_title"),
-                vexel_i18n::tf(
-                    "disk.modal.delete_msg",
-                    &[("name", name), ("size", &format_bytes(*size))],
-                ),
-                vexel_i18n::t("disk.action.delete"),
-                vexel_i18n::t("common.cancel"),
-                true,
-            ),
+            PendingConfirm::Remove {
+                path,
+                size,
+                permanent,
+            } => {
+                let (title, message, action) = if *permanent {
+                    (
+                        "disk.modal.delete_title",
+                        "disk.modal.delete_msg",
+                        "disk.action.delete",
+                    )
+                } else {
+                    (
+                        "disk.modal.trash_title",
+                        "disk.modal.trash_msg",
+                        "disk.action.trash",
+                    )
+                };
+                (
+                    vexel_i18n::t(title),
+                    vexel_i18n::tf(
+                        message,
+                        &[("path", &path_label(path)), ("size", &format_bytes(*size))],
+                    ),
+                    vexel_i18n::t(action),
+                    vexel_i18n::t("common.cancel"),
+                    *permanent,
+                )
+            }
             PendingConfirm::RunCleanup { kind, size } => (
                 vexel_i18n::t(kind.title_key()),
                 vexel_i18n::tf(
@@ -770,11 +785,7 @@ impl DiskApp {
             Keysym::Page_Up => self.move_selection(-(self.renderer.visible_rows.max(1) as isize)),
             Keysym::Page_Down => self.move_selection(self.renderer.visible_rows.max(1) as isize),
             Keysym::Delete if self.tab == DiskTab::Analyze => {
-                if self.modifiers.shift {
-                    self.request_delete_selected();
-                } else {
-                    self.request_trash_selected();
-                }
+                self.request_remove_selected(self.modifiers.shift);
             }
             _ => {}
         }
@@ -1251,6 +1262,7 @@ fn main() {
             dirs: 0,
             started: Instant::now(),
         }),
+        removed_while_scanning: Vec::new(),
         cleanup_entries: Vec::new(),
         cleanup_loaded: false,
         cleanup_busy: None,
@@ -1384,6 +1396,28 @@ fn main() {
                 }
             } else {
                 drop(guard);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialogs_name_the_whole_path() {
+        let path = Path::new("/home/u/Alt/Dokumente/Brief.odt");
+        assert_eq!(path_label(path), "/home/u/Alt/Dokumente/Brief.odt");
+        let deep = PathBuf::from("/home/u").join("ü".repeat(300)).join("x.txt");
+        let label = path_label(&deep);
+        assert!(label.chars().count() <= 241);
+        assert!(label.starts_with("/home/u/") && label.ends_with("/x.txt"));
+        for loc in ["de", "en"] {
+            vexel_i18n::set_locale(loc);
+            for key in ["disk.modal.trash_msg", "disk.modal.delete_msg"] {
+                let msg = vexel_i18n::tf(key, &[("path", "/a/b"), ("size", "1 B")]);
+                assert!(msg.contains("/a/b") && msg.contains("1 B"), "{msg}");
             }
         }
     }
