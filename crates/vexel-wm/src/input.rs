@@ -836,7 +836,9 @@ fn handle_pointer_motion<I: InputBackend>(state: &mut VexelState, event: I::Poin
         );
     }
     let pos = state.clamp_pointer_to_outputs(state.pointer_location, raw_pos);
+    state.mark_dnd_icon_dirty();
     state.pointer_location = pos;
+    state.mark_dnd_icon_dirty();
     let cur_out = state.output_at(pos).map(|o| o.name());
 
     if let Some(ref name) = cur_out {
@@ -903,7 +905,9 @@ fn handle_pointer_motion_abs<I: InputBackend>(
     let prev_out = state.output_at(state.pointer_location).map(|o| o.name());
     let raw_pos = event.position_transformed(smithay::utils::Size::from((total_w, total_h)));
     let pos = state.clamp_pointer_to_outputs(state.pointer_location, raw_pos);
+    state.mark_dnd_icon_dirty();
     state.pointer_location = pos;
+    state.mark_dnd_icon_dirty();
     let cur_out = state.output_at(pos).map(|o| o.name());
 
     if let Some(ref name) = cur_out {

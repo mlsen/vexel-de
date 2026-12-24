@@ -202,8 +202,27 @@ pub(crate) fn send_lock_surface_frames(state: &VexelState, output: &Output, elap
     }
 }
 
+/// Frame callbacks for what is being dragged, from the monitor the pointer is on.
+pub(crate) fn send_dnd_icon_frames(state: &VexelState, output: &Output, elapsed: Duration) {
+    if state.session_lock.is_some()
+        || state.output_at(state.pointer_location).as_ref() != Some(output)
+    {
+        return;
+    }
+    if let Some((surface, _)) = state.dnd_icon_at() {
+        smithay::desktop::utils::send_frames_surface_tree(
+            surface,
+            output,
+            elapsed,
+            Some(Duration::ZERO),
+            |_, _| Some(output.clone()),
+        );
+    }
+}
+
 fn send_output_frames(state: &VexelState, output: &Output, elapsed: Duration) {
     send_lock_surface_frames(state, output, elapsed);
+    send_dnd_icon_frames(state, output, elapsed);
     let out_geo = state.space.output_geometry(output);
     let multi = state.outputs.len() > 1;
     // Under the session lock no window is drawn: pace them like hidden ones.

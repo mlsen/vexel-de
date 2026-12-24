@@ -146,6 +146,14 @@ pub struct WindowMeta {
     pub last_foreign_app_id: String,
 }
 
+/// What a program shows under the pointer while something is dragged out of it.
+#[derive(Debug, Clone)]
+pub struct DndIcon {
+    pub surface: WlSurface,
+    /// From the pointer to the upper left corner, as the program has moved it so far.
+    pub offset: Point<i32, Logical>,
+}
+
 /// The edges that stay put while a window is resized at the opposite ones. Its position
 /// follows from the size the client really has, on every commit, until the client took over
 /// the last size it was asked for.
@@ -383,6 +391,8 @@ pub struct VexelState {
     pub toplevel_drags: HashMap<ObjectId, ActiveToplevelDrag>,
     /// The toplevel drag whose DnD grab is currently running.
     pub active_toplevel_drag: Option<ActiveToplevelDrag>,
+    /// The picture a program shows of what is being dragged.
+    pub dnd_icon: Option<DndIcon>,
     pub popups: PopupManager,
 
     pub seat: Seat<VexelState>,
@@ -742,6 +752,7 @@ impl VexelState {
             tearing_control_bound: HashSet::new(),
             toplevel_drags: HashMap::new(),
             active_toplevel_drag: None,
+            dnd_icon: None,
             popups: PopupManager::default(),
             seat,
             pointer_location: Point::from((0.0, 0.0)),
@@ -870,6 +881,35 @@ impl VexelState {
                     .entry(out.name())
                     .or_insert(self.damage_generation);
             }
+        }
+    }
+
+    /// The surface shown under the pointer during a drag, and where its corner is. `None`
+    /// also once its program is gone.
+    pub fn dnd_icon_at(&self) -> Option<(&WlSurface, Point<f64, Logical>)> {
+        let icon = self.dnd_icon.as_ref().filter(|i| i.surface.alive())?;
+        Some((&icon.surface, self.pointer_location + icon.offset.to_f64()))
+    }
+
+    /// Repaints the monitors the drag icon is on. It is larger than the pointer and may
+    /// reach over to the next one; to be called before and after the pointer moves.
+    pub fn mark_dnd_icon_dirty(&mut self) {
+        let Some((surface, loc)) = self.dnd_icon_at() else {
+            return;
+        };
+        let icon = smithay::desktop::utils::bbox_from_surface_tree(surface, loc.to_i32_round());
+        let touched: Vec<String> = self
+            .outputs
+            .iter()
+            .filter(|o| {
+                self.space
+                    .output_geometry(o)
+                    .is_some_and(|g| g.overlaps(icon))
+            })
+            .map(|o| o.name())
+            .collect();
+        for name in touched {
+            self.mark_output_dirty(&name);
         }
     }
 
@@ -5161,6 +5201,63 @@ pub(crate) mod tests {
         state.minimize_window(&b);
         state.show_desktop_toggle();
         assert_eq!(hidden(&state), [true, true]);
+    }
+
+    #[test]
+    fn what_is_dragged_is_shown_under_the_pointer() {
+        use smithay::wayland::selection::data_device::ClientDndGrabHandler;
+        let (_ev, mut display, mut state) = make_test_state();
+        add_output(&mut state, "TEST-2", (1920, 1080));
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, window) = client.toplevel(&mut display, &mut state);
+        let icon = client.new_id();
+        client.send(wire_msg(client.compositor, 0, &icon.to_ne_bytes()));
+        pump(&mut display, &mut state);
+        let of_client = window.toplevel().unwrap().wl_surface().client().unwrap();
+        let surface: WlSurface = of_client
+            .object_from_protocol_id(&display.handle(), icon)
+            .unwrap();
+        let seat = state.seat.clone();
+
+        ClientDndGrabHandler::started(&mut state, None, Some(surface.clone()), seat.clone());
+        client.draw(&mut display, &mut state, icon, (100, 50));
+        state.pointer_location = (2500.0, 300.0).into();
+        let at = |state: &VexelState| state.dnd_icon_at().map(|(_, loc)| loc);
+        assert_eq!(at(&state), Some((2500.0, 300.0).into()));
+
+        // It reaches over to the monitor on the right: both are painted anew.
+        let gens =
+            |state: &VexelState| ["TEST-1", "TEST-2"].map(|o| state.output_damage_generation(o));
+        state.mark_dirty();
+        let before = gens(&state);
+        state.mark_dnd_icon_dirty();
+        let after = gens(&state);
+        assert!(after[0] != before[0] && after[1] != before[1]);
+        // Far from it, only the one it is on.
+        state.pointer_location = (100.0, 300.0).into();
+        state.mark_dnd_icon_dirty();
+        assert!(gens(&state)[0] != after[0] && gens(&state)[1] == after[1]);
+
+        // The program puts it to the upper left of the pointer: attach(null, -10, -20).
+        let mut args = 0u32.to_ne_bytes().to_vec();
+        args.extend((-10i32).to_ne_bytes());
+        args.extend((-20i32).to_ne_bytes());
+        client.send(wire_msg(icon, 1, &args));
+        client.send(wire_msg(icon, 6, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(at(&state), Some((90.0, 280.0).into()));
+        client.send(wire_msg(icon, 6, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(at(&state), Some((90.0, 280.0).into()), "moved only once");
+
+        // Dropped, or the program is gone in the middle of it.
+        ClientDndGrabHandler::dropped(&mut state, None, false, seat.clone());
+        assert_eq!(at(&state), None);
+        ClientDndGrabHandler::started(&mut state, None, Some(surface), seat);
+        assert!(at(&state).is_some());
+        drop(client);
+        pump(&mut display, &mut state);
+        assert_eq!(at(&state), None);
     }
 
     #[test]

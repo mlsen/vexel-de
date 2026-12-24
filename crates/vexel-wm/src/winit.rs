@@ -81,6 +81,9 @@ pub fn collect_output_elements(
     let local_pointer = state.pointer_location - out_origin.to_f64();
     let focused_surface = state.seat.get_keyboard().and_then(|kb| kb.current_focus());
 
+    // What is being dragged is right below the pointer, above everything else.
+    push_dnd_icon(&mut elements, renderer, state, out_origin, scale);
+
     // 0. Alt+Tab / Super+Tab MRU Window Switcher (frontmost on active monitor!)
     if state.alt_tab.is_some()
         && state
@@ -239,6 +242,28 @@ pub fn collect_output_elements(
     elements
 }
 
+/// The surface a program shows of what is dragged; `origin` is the corner of what is drawn.
+fn push_dnd_icon(
+    elements: &mut Vec<VexelRenderElement>,
+    renderer: &mut GlesRenderer,
+    state: &VexelState,
+    origin: Point<i32, Logical>,
+    scale: Scale<f64>,
+) {
+    if let Some((surface, loc)) = state.dnd_icon_at() {
+        let loc = (loc - origin.to_f64()).to_physical_precise_round(scale);
+        let elems: Vec<VexelRenderElement> = render_elements_from_surface_tree(
+            renderer,
+            surface,
+            loc,
+            scale,
+            1.0,
+            Kind::Unspecified,
+        );
+        elements.extend(elems);
+    }
+}
+
 /// Renders all simulated side-by-side outputs into the single nested winit canvas (global Space coords).
 fn collect_nested_canvas_elements(
     renderer: &mut GlesRenderer,
@@ -268,6 +293,8 @@ fn collect_nested_canvas_elements(
     }
 
     let focused_surface = state.seat.get_keyboard().and_then(|kb| kb.current_focus());
+
+    push_dnd_icon(&mut elements, renderer, state, (0, 0).into(), scale);
 
     // 0. Alt+Tab / Super+Tab MRU Window Switcher (frontmost on active output!)
     if state.alt_tab.is_some() {
@@ -648,6 +675,7 @@ pub fn run_winit_backend(
             let elapsed = state.start_time.elapsed();
             for output in &state.outputs {
                 crate::drm::send_lock_surface_frames(state, output, elapsed);
+                crate::drm::send_dnd_icon_frames(state, output, elapsed);
                 let out_geo = state.output_geometry_or_default(Some(output));
                 state.space.elements().for_each(|window| {
                     if !state.window_is_visible(window) {
@@ -682,6 +710,7 @@ pub fn run_winit_backend(
             let elapsed = state.start_time.elapsed();
             for output in &state.outputs {
                 crate::drm::send_lock_surface_frames(state, output, elapsed);
+                crate::drm::send_dnd_icon_frames(state, output, elapsed);
                 let out_geo = state.output_geometry_or_default(Some(output));
                 state.space.elements().for_each(|window| {
                     if !state.window_is_visible(window) {

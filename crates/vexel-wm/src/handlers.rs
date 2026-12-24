@@ -33,7 +33,7 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
-            CompositorClientState, CompositorHandler, CompositorState,
+            CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
         },
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
@@ -84,7 +84,7 @@ use tracing::{info, warn};
 use vexel_protocol::SnapZone;
 
 use crate::grabs::MoveSurfaceGrab;
-use crate::state::{ActiveSessionLock, ClientState, VexelState};
+use crate::state::{ActiveSessionLock, ClientState, DndIcon, VexelState};
 
 impl SecurityContextHandler for VexelState {
     /// A sandbox (e.g. Flatpak) created a restricted listening socket: every client
@@ -158,6 +158,13 @@ impl CompositorHandler for VexelState {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        if let Some(icon) = self.dnd_icon.as_mut().filter(|i| &i.surface == surface) {
+            let moved = with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                attributes.current().buffer_delta.take()
+            });
+            icon.offset += moved.unwrap_or_default();
+        }
         let mut dirty_outputs: Vec<String> = Vec::new();
         // Commits of minimized / other-desktop windows must not trigger output redraws,
         // otherwise a hidden video or browser keeps the compositor rendering every vblank.
@@ -393,7 +400,8 @@ const MAX_INGEST_BYTES: usize = 16 * 1024 * 1024;
 
 /// Reads what a client sends for its selection up to the end. `None` if there is nothing, if
 /// it is more than `max` bytes, or if the client stops in the middle for longer than
-/// `stall` (or takes over a minute in all): half a text or picture must not get into the clipboard history as a whole one.
+/// `stall` (or takes over a minute in all): half a text or picture must not get into the
+/// clipboard history as a whole one.
 fn read_whole_selection(
     mut reader: std::fs::File,
     max: usize,
@@ -563,13 +571,20 @@ impl ClientDndGrabHandler for VexelState {
     fn started(
         &mut self,
         source: Option<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>,
-        _icon: Option<WlSurface>,
+        icon: Option<WlSurface>,
         _seat: Seat<Self>,
     ) {
+        self.dnd_icon = icon.map(|surface| DndIcon {
+            surface,
+            offset: (0, 0).into(),
+        });
+        self.mark_dirty();
         self.start_toplevel_drag(source.as_ref());
     }
 
     fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+        self.dnd_icon = None;
+        self.mark_dirty();
         self.finish_toplevel_drag();
     }
 }
