@@ -1579,6 +1579,16 @@ impl TaskbarState {
                 self.hit_zones.push((ov_rect, TaskbarHit::OverflowBtn));
             }
         }
+
+        // A click right at the edge of the screen counts for the button next to it: the
+        // pointer stops there, so nothing is easier to hit.
+        for (rect, hit) in &mut self.hit_zones {
+            rect.h = h + 1 - rect.y;
+            if *hit == TaskbarHit::StartBtn {
+                rect.w += rect.x;
+                rect.x = 0;
+            }
+        }
     }
 }
 
@@ -1879,6 +1889,30 @@ mod tests {
             .hit_zones
             .iter()
             .any(|(_, h)| matches!(h, TaskbarHit::DesktopBtn(_))));
+    }
+
+    #[test]
+    fn buttons_reach_down_to_the_edge_of_the_screen() {
+        let theme =
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
+        let mut text = TextEngine::new();
+        for scale in [1.0f32, 1.5, 2.0] {
+            let mut canvas =
+                Canvas::new((1920.0 * scale) as u32, (48.0 * scale) as u32).expect("canvas");
+            let mut tb =
+                TaskbarState::new(theme.clone(), "17:46".into(), "2026-12-12".into(), true);
+            tb.render(&mut canvas, &mut text, scale);
+            for (x, y) in [(0.0, 47.99), (0.0, 47.0), (3.0, 30.0), (30.0, 47.99)] {
+                assert_eq!(tb.hit_test(x, y), Some(TaskbarHit::StartBtn), "{x} {y}");
+            }
+            let (clock, _) = tb
+                .hit_zones
+                .iter()
+                .find(|(_, hit)| *hit == TaskbarHit::ClockBtn)
+                .unwrap();
+            let x = f64::from(clock.x + clock.w / 2) / f64::from(scale);
+            assert_eq!(tb.hit_test(x, 47.99), Some(TaskbarHit::ClockBtn));
+        }
     }
 
     #[test]

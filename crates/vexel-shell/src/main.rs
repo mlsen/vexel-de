@@ -24,7 +24,7 @@ use std::os::unix::net::UnixListener;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState, Region},
+    compositor::{CompositorHandler, CompositorState, Region, SurfaceData},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
     delegate_registry, delegate_seat, delegate_shm,
     output::{OutputHandler, OutputState},
@@ -52,7 +52,7 @@ use vexel_ui::{Canvas, Color, IconLoader, KeyRepeater, TextEngine};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-    Connection, QueueHandle,
+    Connection, Proxy, QueueHandle,
 };
 
 use crate::apps::{find_app_for_id, same_app, scan_desktop_apps, DesktopApp};
@@ -755,11 +755,11 @@ impl ShellApp {
         match kind {
             OverlayKind::Launcher | OverlayKind::Emoji => {
                 layer.set_anchor(Anchor::TOP);
-                layer.set_margin(88, 0, 0, 0);
+                layer.set_margin(LAUNCHER_TOP, 0, 0, 0);
             }
             OverlayKind::StartMenu => {
                 layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT);
-                layer.set_margin(0, 0, (bar_h as i32) + 6, 6);
+                layer.set_margin(0, 0, (bar_h as i32) + START_MENU_GAP, START_MENU_GAP);
             }
         }
         layer.set_size(w, h);
@@ -792,6 +792,30 @@ impl ShellApp {
             bar.taskbar.launcher_open = kind == OverlayKind::Launcher;
             bar.dirty = true;
         }
+    }
+
+    /// The output the overlay is on, and where on it `pos` (relative to the overlay) is.
+    fn overlay_point_on_output(
+        &self,
+        pos: (f64, f64),
+    ) -> Option<(i32, i32, Option<wl_output::WlOutput>)> {
+        let ov = self.overlay.as_ref()?;
+        // Without a target the WM has picked the output.
+        let output = ov.target_output.clone().or_else(|| {
+            let data = ov.layer.wl_surface().data::<SurfaceData>()?;
+            data.outputs().next()
+        });
+        let origin = overlay_origin(
+            ov.state.kind,
+            (ov.width as i32, ov.height as i32),
+            self.output_logical_size(output.as_ref()),
+            self.theme.geometry.taskbar_height.max(32) as i32,
+        );
+        Some((
+            origin.0 + pos.0.round() as i32,
+            origin.1 + pos.1.round() as i32,
+            output,
+        ))
     }
 
     fn clear_bar_drag_visuals(&mut self) {
@@ -990,7 +1014,7 @@ impl ShellApp {
         if state.entries.is_empty() {
             return;
         }
-        let (mw, mh) = state.logical_size();
+        let (mw, mh) = state.logical_size(&mut self.text_engine, &self.theme);
         let (out_w, out_h) = self.output_logical_size(target_output);
         let bar_h = self.theme.geometry.taskbar_height.max(32) as i32;
         let max_left = (out_w - mw as i32 - 8).max(8);
@@ -2579,6 +2603,24 @@ impl ShellApp {
     }
 }
 
+/// Distance of the launcher from the top of the screen.
+const LAUNCHER_TOP: i32 = 88;
+/// Distance of the start menu from the left edge and the taskbar.
+const START_MENU_GAP: i32 = 6;
+
+/// Top left corner of an overlay on its output, as `open_or_toggle_overlay` anchors it.
+fn overlay_origin(
+    kind: OverlayKind,
+    (w, h): (i32, i32),
+    (out_w, out_h): (i32, i32),
+    bar_h: i32,
+) -> (i32, i32) {
+    match kind {
+        OverlayKind::Launcher | OverlayKind::Emoji => ((out_w - w) / 2, LAUNCHER_TOP),
+        OverlayKind::StartMenu => (START_MENU_GAP, out_h - bar_h - START_MENU_GAP - h),
+    }
+}
+
 /// Where the WM asks for a menu: `<x> <y> [<output>]`, relative to that output.
 #[derive(Debug, PartialEq, Eq)]
 struct MenuAnchor {
@@ -3262,6 +3304,19 @@ mod tests {
             width: 800,
             height: 600,
         }
+    }
+
+    #[test]
+    fn overlays_are_where_their_anchors_put_them() {
+        let screen = (1920, 1080);
+        assert_eq!(
+            overlay_origin(OverlayKind::Launcher, (640, 420), screen, 48),
+            (640, 88)
+        );
+        assert_eq!(
+            overlay_origin(OverlayKind::StartMenu, (600, 500), screen, 48),
+            (6, 526)
+        );
     }
 
     #[test]

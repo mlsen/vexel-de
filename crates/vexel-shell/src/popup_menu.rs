@@ -121,6 +121,42 @@ pub fn tray_menu_entries(menu: TrayMenuResponse) -> Vec<PopupMenuEntry> {
     entries
 }
 
+/// Space around the rows, and inside them left and right, in layout units.
+const PAD: f32 = 6.0;
+const ROW_PAD: f32 = 8.0;
+const CHECK_W: f32 = 16.0;
+
+fn label_style(theme: &Theme, s: f32) -> TextStyle<'_> {
+    TextStyle {
+        font_family: Some(&theme.typography.ui_font),
+        monospace: false,
+        size: (12.0 * s).clamp(10.5, 36.0),
+        bold: false,
+        color: Color::WHITE,
+        align: TextAlign::Left,
+    }
+}
+
+fn shortcut_style(theme: &Theme, s: f32) -> TextStyle<'_> {
+    TextStyle {
+        font_family: Some(&theme.typography.mono_font),
+        monospace: true,
+        size: (10.0 * s).clamp(9.0, 28.0),
+        bold: false,
+        color: Color::WHITE,
+        align: TextAlign::Right,
+    }
+}
+
+/// Width of the right column of a row.
+fn shortcut_width(text: &mut TextEngine, theme: &Theme, shortcut: Option<&str>, s: f32) -> i32 {
+    shortcut.map_or(0, |sc| {
+        let measured = text.measure_width(sc, shortcut_style(theme, s)).ceil() as i32;
+        // Leaves the mark of a submenu a little room.
+        measured.max((14.0 * s).round() as i32)
+    })
+}
+
 pub struct PopupMenuState {
     pub entries: Vec<PopupMenuEntry>,
     pub hovered: Option<usize>,
@@ -169,24 +205,35 @@ impl PopupMenuState {
         }
     }
 
-    pub fn logical_size(&self) -> (u32, u32) {
-        let mut max_chars: usize = 18;
+    /// Size of the menu surface. It gets as wide as its longest row: a shortcut is always shown
+    /// in full, a label without one (the title of a window) is shortened at some point.
+    pub fn logical_size(&self, text: &mut TextEngine, theme: &Theme) -> (u32, u32) {
+        // Text gets wider in proportion, so any scale will do.
+        let s = vexel_ui::ui_layout_scale(2.0);
+        let mut w: f32 = 192.0;
         let mut h: u32 = 12;
         for entry in &self.entries {
             match entry {
                 PopupMenuEntry::Separator => h += 9,
                 PopupMenuEntry::Item {
-                    label, shortcut, ..
+                    label,
+                    shortcut,
+                    checked,
+                    ..
                 } => {
-                    let extra = shortcut.as_ref().map(|s| s.len() + 3).unwrap_or(0);
-                    max_chars = max_chars.max(label.chars().count() + extra);
+                    let label_w = text.measure_width(label, label_style(theme, s)) * 1.02;
+                    let check_w = if *checked { CHECK_W } else { 0.0 };
+                    let sc_w = shortcut_width(text, theme, shortcut.as_deref(), s) as f32;
+                    let gap = if shortcut.is_some() { 12.0 } else { 0.0 };
+                    let row = (label_w + sc_w) / s + check_w + gap + 2.0 * (PAD + ROW_PAD) + 2.0;
+                    let max: f32 = if shortcut.is_some() { 420.0 } else { 300.0 };
+                    w = w.max(row.min(max));
                     h += 28;
                 }
             }
         }
-        let w = (max_chars as u32 * 7 + 44).clamp(192, 300);
         (
-            vexel_ui::scale_logical_u32(w),
+            vexel_ui::scale_logical_u32(w.ceil() as u32),
             vexel_ui::scale_logical_u32(h.clamp(38, 420)),
         )
     }
@@ -300,10 +347,9 @@ impl PopupMenuState {
         let danger_hover_bg = err_col.with_alpha(46);
 
         let ui_font = theme.typography.ui_font.clone();
-        let mono_font = theme.typography.mono_font.clone();
         let radius = (theme.geometry.popover_radius.max(6) as f32) * s;
         let item_r = (4.0 * s).clamp(3.0, 7.0);
-        let pad = (6.0 * s).round() as i32;
+        let pad = (PAD * s).round() as i32;
         let row_h = (28.0 * s).round() as i32;
         let sep_h = (9.0 * s).round() as i32;
 
@@ -367,7 +413,7 @@ impl PopupMenuState {
                         );
                     }
 
-                    let check_w = (16.0 * s).round() as i32;
+                    let check_w = (CHECK_W * s).round() as i32;
                     if *checked {
                         text.draw_text(
                             canvas,
@@ -387,14 +433,9 @@ impl PopupMenuState {
                         );
                     }
 
-                    let sc_w = match shortcut {
-                        // The mark of a submenu needs no more than its own width.
-                        Some(sc) if sc.chars().count() == 1 => (14.0 * s).round() as i32,
-                        Some(_) => (62.0 * s).round() as i32,
-                        None => 0,
-                    };
-                    let lbl_x = rect.x + (8.0 * s) as i32 + if *checked { check_w } else { 0 };
-                    let lbl_w = (rect.x + rect.w - lbl_x - sc_w - (8.0 * s) as i32).max(16);
+                    let sc_w = shortcut_width(text, theme, shortcut.as_deref(), s);
+                    let lbl_x = rect.x + (ROW_PAD * s) as i32 + if *checked { check_w } else { 0 };
+                    let lbl_w = (rect.x + rect.w - lbl_x - sc_w - (ROW_PAD * s) as i32).max(16);
                     let fg = if !*enabled {
                         text_mut
                     } else if *danger {
@@ -411,12 +452,8 @@ impl PopupMenuState {
                         lbl_w,
                         rect.h,
                         TextStyle {
-                            font_family: Some(&ui_font),
-                            monospace: false,
-                            size: (12.0 * s).clamp(10.5, 36.0),
-                            bold: false,
                             color: fg,
-                            align: TextAlign::Left,
+                            ..label_style(theme, s)
                         },
                     );
 
@@ -424,17 +461,13 @@ impl PopupMenuState {
                         text.draw_text(
                             canvas,
                             sc,
-                            rect.x + rect.w - sc_w - (8.0 * s) as i32,
+                            rect.x + rect.w - sc_w - (ROW_PAD * s) as i32,
                             rect.y,
                             sc_w,
                             rect.h,
                             TextStyle {
-                                font_family: Some(&mono_font),
-                                monospace: true,
-                                size: (10.0 * s).clamp(9.0, 28.0),
-                                bold: false,
                                 color: text_mut,
-                                align: TextAlign::Right,
+                                ..shortcut_style(theme, s)
                             },
                         );
                     }
@@ -662,5 +695,41 @@ mod tests {
         // Thumbnail region should have non-zero painted pixels
         let center_off = ((100 * 236 + 118) * 4) as usize;
         assert!(canvas.as_rgba_bytes()[center_off + 3] > 0);
+    }
+
+    #[test]
+    fn shortcuts_and_their_labels_are_not_cut_off() {
+        let theme =
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
+        let mut text = TextEngine::new();
+        let item = |label: &str, shortcut: Option<&str>| PopupMenuEntry::Item {
+            label: label.into(),
+            shortcut: shortcut.map(Into::into),
+            enabled: true,
+            checked: true,
+            danger: false,
+            action: PopupMenuAction::Reload,
+        };
+        for (label, shortcut) in [
+            ("Terminal", "Super+Return"),
+            ("Konfiguration neu laden", "Super+Shift+R"),
+        ] {
+            let menu = PopupMenuState::new(vec![item(label, Some(shortcut))]);
+            let (w, _) = menu.logical_size(&mut text, &theme);
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let s = vexel_ui::ui_layout_scale(scale);
+                let column = shortcut_width(&mut text, &theme, Some(shortcut), s) as f32;
+                assert!(column >= text.measure_width(shortcut, shortcut_style(&theme, s)));
+                let label_w = text.measure_width(label, label_style(&theme, s));
+                let used = label_w + column + (CHECK_W + 2.0 * (PAD + ROW_PAD)) * s;
+                assert!(used <= w as f32 * scale, "{label} at {scale}: {used} > {w}");
+            }
+        }
+        // The title of a window does not make the menu any wider than before.
+        let title = PopupMenuState::new(vec![item(&"long title ".repeat(20), None)]);
+        assert_eq!(
+            title.logical_size(&mut text, &theme).0,
+            vexel_ui::scale_logical_u32(300)
+        );
     }
 }

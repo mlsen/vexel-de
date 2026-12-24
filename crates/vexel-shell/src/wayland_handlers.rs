@@ -1532,13 +1532,11 @@ impl PointerHandler for ShellApp {
                                     action: PopupMenuAction::PinApp { name, exec, icon },
                                 }
                             };
-                            self.open_popup_menu(
-                                vec![entry],
-                                event.position.0.round() as i32,
-                                None,
-                                None,
-                                qh,
-                            );
+                            if let Some((x, y, output)) =
+                                self.overlay_point_on_output(event.position)
+                            {
+                                self.open_popup_menu(vec![entry], x, Some(y), output.as_ref(), qh);
+                            }
                         }
                     }
                     PointerEventKind::Press {
