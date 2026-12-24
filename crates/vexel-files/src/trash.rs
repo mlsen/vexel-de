@@ -304,6 +304,14 @@ fn volume_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// `path` without links on the way (it may be one itself): they hide which drive it is on.
+fn real_path(path: &Path) -> PathBuf {
+    match (path.parent().map(fs::canonicalize), path.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Trash to use for `path`: the home trash if it is on the same device, otherwise
 /// the volume's `.Trash-$uid` (created on demand). Falls back to the home trash, also
 /// where [`all_trash_dirs`] would not find the item again.
@@ -314,7 +322,7 @@ fn trash_for(path: &Path) -> TrashDir {
     if device_of(path).is_none() || device_of(path) == home_dev {
         return home;
     }
-    let Some(top) = volume_root(path).filter(|t| mount_points().contains(t)) else {
+    let Some(top) = volume_root(&real_path(path)).filter(|t| mount_points().contains(t)) else {
         return home;
     };
     let uid = uid();
@@ -431,7 +439,10 @@ pub fn trash(path: &Path, mv: Mover) -> Result<PathBuf, String> {
 
     let (dst, info_file) = reserve_name(&t, &base).map_err(|e| e.to_string())?;
     let stored = match &t.topdir {
-        Some(top) => path.strip_prefix(top).unwrap_or(&path).to_path_buf(),
+        Some(top) => {
+            let real = real_path(&path);
+            real.strip_prefix(top).unwrap_or(&path).to_path_buf()
+        }
         None => path.clone(),
     };
     let info = format!(
@@ -581,6 +592,29 @@ broken
             "/home/u/crypt",
         ];
         assert_eq!(parse_mounts(mounts), expected.map(PathBuf::from));
+    }
+
+    #[test]
+    fn a_link_on_the_way_does_not_hide_the_drive() {
+        let shm = Path::new("/dev/shm");
+        let id = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("vexel-trash-link-{id}"));
+        let drive = shm.join(format!("vexel-trash-link-{id}"));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        if device_of(shm) == device_of(&tmp) || fs::create_dir(&drive).is_err() {
+            return; // no second drive here
+        }
+        fs::write(drive.join("film"), "").unwrap();
+        std::os::unix::fs::symlink(&drive, tmp.join("films")).unwrap();
+        let real = real_path(&tmp.join("films/film"));
+        assert_eq!(real, drive.join("film"));
+        assert_eq!(volume_root(&real).as_deref(), Some(shm));
+        // The link itself is on the first drive.
+        let link = real_path(&tmp.join("films"));
+        assert_ne!(volume_root(&link).as_deref(), Some(shm));
+        let _ = fs::remove_dir_all(&drive);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
