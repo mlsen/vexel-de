@@ -1511,9 +1511,35 @@ impl VexelState {
         })
     }
 
+    /// Whether something the user can see (a video, a presentation) keeps the session from
+    /// going idle. A minimized window, one on another desktop or anything behind the lock
+    /// screen does not. Tells ext-idle-notify as well: nobody announces that a surface with
+    /// an inhibitor died with its client or is out of sight.
     pub fn has_active_idle_inhibitor(&mut self) -> bool {
         self.idle_inhibitors.retain(|s| s.alive());
-        !self.idle_inhibitors.is_empty()
+        let inhibited = !self.idle_inhibitors.is_empty()
+            && !self.is_screen_locked()
+            && self
+                .idle_inhibitors
+                .iter()
+                .any(|s| self.surface_is_visible(s));
+        self.idle_notifier_state.set_is_inhibited(inhibited);
+        inhibited
+    }
+
+    /// The window `surface` belongs to is visible, or its panel or overlay is up.
+    fn surface_is_visible(&self, surface: &WlSurface) -> bool {
+        let mut root = surface.clone();
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+            root = parent;
+        }
+        self.space.elements().any(|w| {
+            w.toplevel().is_some_and(|t| t.wl_surface() == &root) && self.window_is_visible(w)
+        }) || self.outputs.iter().any(|o| {
+            layer_map_for_output(o)
+                .layers()
+                .any(|l| l.wl_surface() == &root)
+        })
     }
 
     pub fn trigger_window_anim(&mut self, window: &Window, from_dx: f32, from_dy: f32) {
@@ -4770,6 +4796,70 @@ mod tests {
         state.remove_output(&panel);
         state.handle_lid_switch(false);
         assert_eq!(state.outputs, vec![external]);
+    }
+
+    #[test]
+    fn only_a_visible_video_keeps_the_screen_on() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (toplevel, window) = client.toplevel(&mut display, &mut state);
+        let surface = toplevel - 2;
+        let manager = client.bind(
+            client.globals["zwp_idle_inhibit_manager_v1"],
+            "zwp_idle_inhibit_manager_v1",
+        );
+        // create_inhibitor(id, surface)
+        let inhibitor = client.new_id();
+        let mut args = inhibitor.to_ne_bytes().to_vec();
+        args.extend(surface.to_ne_bytes());
+        client.send(wire_msg(manager, 1, &args));
+        pump(&mut display, &mut state);
+        let inhibited = |state: &mut VexelState| {
+            let ours = state.has_active_idle_inhibitor();
+            assert_eq!(state.idle_notifier_state.is_inhibited(), ours);
+            ours
+        };
+        assert!(state.idle_notifier_state.is_inhibited());
+        assert!(inhibited(&mut state));
+
+        state.minimize_window(&window);
+        assert!(!inhibited(&mut state));
+        state.focus_window(&window, smithay::utils::SERIAL_COUNTER.next_serial());
+        assert!(inhibited(&mut state));
+        state.switch_desktop(2);
+        assert!(!inhibited(&mut state));
+        state.switch_desktop(1);
+        assert!(inhibited(&mut state));
+
+        // Locked while the video goes on: the screen turns off after 30 seconds.
+        let ago = |secs| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
+        state.last_user_activity = ago(31);
+        state.check_idle_lock();
+        assert!(!state.dpms_off, "not locked");
+        state.session_lock = Some(ActiveSessionLock {
+            surfaces: Default::default(),
+            locker: None,
+        });
+        state.lock_respawned_at = Some(Instant::now());
+        state.last_user_activity = ago(20);
+        state.check_idle_lock();
+        assert!(!state.dpms_off);
+        state.last_user_activity = ago(31);
+        state.check_idle_lock();
+        assert!(state.dpms_off);
+        assert!(!state.idle_notifier_state.is_inhibited());
+
+        // The player crashes: programs waiting for idleness hear about it again.
+        state.session_lock = None;
+        assert!(inhibited(&mut state));
+        drop(client);
+        pump(&mut display, &mut state);
+        state.check_idle_lock();
+        assert!(!state.idle_notifier_state.is_inhibited());
     }
 
     #[test]

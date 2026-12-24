@@ -885,10 +885,7 @@ impl VexelState {
             self.lock_respawned_at = Some(Instant::now());
             self.spawn_command("vexel-lock");
         }
-        if self.has_active_idle_inhibitor() {
-            self.last_user_activity = Instant::now();
-            return;
-        }
+        let inhibited = self.has_active_idle_inhibitor();
         // Automatically power off monitors (DPMS) 30s after idle while screen is locked
         // to save ThinkPad battery and protect OLED panels.
         if self.is_screen_locked() {
@@ -897,6 +894,10 @@ impl VexelState {
                 self.dpms_off = true;
                 self.dpms_dirty = true;
             }
+            return;
+        }
+        if inhibited {
+            self.last_user_activity = Instant::now();
             return;
         }
         let Some(secs) = self.config.idle_lock_secs.filter(|&s| s >= 15) else {

@@ -1225,13 +1225,12 @@ impl IdleInhibitHandler for VexelState {
         if !self.idle_inhibitors.iter().any(|s| s == &surface) {
             self.idle_inhibitors.push(surface);
         }
-        self.idle_notifier_state.set_is_inhibited(true);
+        self.has_active_idle_inhibitor();
     }
 
     fn uninhibit(&mut self, surface: WlSurface) {
         self.idle_inhibitors.retain(|s| s != &surface);
-        let inhibited = self.has_active_idle_inhibitor();
-        self.idle_notifier_state.set_is_inhibited(inhibited);
+        self.has_active_idle_inhibitor();
     }
 }
 
