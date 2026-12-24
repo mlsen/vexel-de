@@ -1838,9 +1838,9 @@ impl DataSourceHandler for TermApp {
         _: &QueueHandle<Self>,
         _: &wl_data_source::WlDataSource,
         _mime: String,
-        mut fd: WritePipe,
+        fd: WritePipe,
     ) {
-        let _ = fd.write_all(self.clipboard_text.as_bytes());
+        write_async(fd, self.clipboard_text.clone().into_bytes());
     }
     fn cancelled(
         &mut self,
@@ -3147,6 +3147,16 @@ fn pick_text_mime(offered: &[String]) -> Option<String> {
     .cloned()
 }
 
+/// Writes `data` into a clipboard pipe on a thread: a pipe holds 64 KiB, and the program at
+/// the other end takes its time.
+fn write_async(mut pipe: impl Write + Send + 'static, data: Vec<u8>) {
+    let _ = std::thread::Builder::new()
+        .name("vexel-term-copy".into())
+        .spawn(move || {
+            let _ = pipe.write_all(&data);
+        });
+}
+
 /// Reads what the owner of the clipboard writes into `pipe`, to its end. Text that is only
 /// there in part (the owner stopped writing for `stall`, or takes longer than `total`) or is
 /// too long is an error: half a command must not reach the shell.
@@ -3750,6 +3760,16 @@ mod tests {
         let start = Instant::now();
         assert!(read_clipboard_pipe(rx, stall, Duration::from_millis(100)).is_err());
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn handing_out_copied_text_does_not_wait_for_the_reader() {
+        let (mut rx, tx) = std::io::pipe().unwrap();
+        // More than a pipe holds; this returned only once somebody read.
+        write_async(tx, vec![b'x'; 1_000_000]);
+        let mut got = Vec::new();
+        rx.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), 1_000_000);
     }
 
     #[test]
