@@ -956,7 +956,8 @@ impl Canvas {
     }
 
     /// High-performance zoomed & panned RGBA image viewport blitter with bilinear filtering
-    /// (and crisp nearest-neighbor at >= 4x zoom) + subtle checkerboard for transparency.
+    /// (crisp nearest-neighbor at >= 4x zoom, the average of all covered source pixels below
+    /// 0.5x) + subtle checkerboard for transparency.
     #[allow(clippy::too_many_arguments)]
     pub fn blit_rgba_viewport(
         &mut self,
@@ -1007,6 +1008,58 @@ impl Canvas {
         let sw_usize = src_w as usize;
         let bilinear = zoom < 4.0;
         let data = self.pixmap.data_mut();
+
+        if zoom < 0.5 {
+            // Each target pixel covers more than the 2x2 source pixels bilinear filtering
+            // looks at: fine lines and text would break up.
+            let cols: Vec<SourceSpan> = (dst_x0..dst_x1)
+                .map(|px| SourceSpan::new(px, img_origin_x, inv_zoom, src_w))
+                .collect();
+            let row_len = cw as usize * 4;
+            let rows = &mut data[dst_y0 as usize * row_len..dst_y1 as usize * row_len];
+            let src_px = (cols.len() as f64 * inv_zoom) * ((dst_y1 - dst_y0) as f64 * inv_zoom);
+            let threads = if src_px < 2_000_000.0 {
+                1
+            } else {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+            };
+            let band = ((dst_y1 - dst_y0) as usize).div_ceil(threads);
+            let draw_band = |first: usize, rows: &mut [u8]| {
+                let mut sums = vec![[0.0f32; 4]; cols.len()];
+                for (i, row) in rows.chunks_exact_mut(row_len).enumerate() {
+                    let py = dst_y0 + (first + i) as i32;
+                    let span = SourceSpan::new(py, img_origin_y, inv_zoom, src_h);
+                    average_source_rows(src_rgba, sw_usize, &span, &cols, &mut sums);
+                    let dst = &mut row[dst_x0 as usize * 4..dst_x1 as usize * 4];
+                    for (n, (out, sum)) in dst.chunks_exact_mut(4).zip(&sums).enumerate() {
+                        let px = dst_x0 + n as i32;
+                        let bg = if (((px >> 4) ^ (py >> 4)) & 1) == 0 {
+                            checker_a
+                        } else {
+                            checker_b
+                        };
+                        // Colours are weighted by alpha, which is a share of 1 here.
+                        let rest = (1.0 - sum[3]).max(0.0);
+                        out[0] = (sum[0] + bg.r as f32 * rest + 0.5) as u8;
+                        out[1] = (sum[1] + bg.g as f32 * rest + 0.5) as u8;
+                        out[2] = (sum[2] + bg.b as f32 * rest + 0.5) as u8;
+                        out[3] = 255;
+                    }
+                }
+            };
+            std::thread::scope(|scope| {
+                let mut bands = rows.chunks_mut(band * row_len).enumerate();
+                let own = bands.next();
+                for (n, rows) in bands {
+                    let draw_band = &draw_band;
+                    scope.spawn(move || draw_band(n * band, rows));
+                }
+                if let Some((_, rows)) = own {
+                    draw_band(0, rows);
+                }
+            });
+            return;
+        }
 
         for py in dst_y0..dst_y1 {
             let fy = ((py as f64 + 0.5) - img_origin_y) * inv_zoom - 0.5;
@@ -1594,6 +1647,104 @@ fn annular_sector_path(
     pb.finish()
 }
 
+/// The source pixels one target pixel covers along one axis when an image is shrunk.
+struct SourceSpan {
+    first: usize,
+    /// One past the last one; at least `first + 1`.
+    end: usize,
+    /// How much of the first and the last one is covered; those in between count whole.
+    first_weight: f32,
+    last_weight: f32,
+    /// 1 / sum of all weights.
+    norm: f32,
+}
+
+impl SourceSpan {
+    /// For the target pixel at `pos` of an image starting at `origin`, `step` (> 1) source
+    /// pixels per target pixel and `len` source pixels in all.
+    fn new(pos: i32, origin: f64, step: f64, len: u32) -> Self {
+        let max = len as f64;
+        let from = ((pos as f64 - origin) * step).clamp(0.0, max - 1.0);
+        let to = ((pos as f64 + 1.0 - origin) * step).clamp(from + 1e-3, max);
+        let first = from as usize;
+        let end = (to.ceil() as usize).clamp(first + 1, len as usize);
+        let (first_weight, last_weight) = if end == first + 1 {
+            (1.0, 1.0)
+        } else {
+            (
+                (first as f64 + 1.0 - from) as f32,
+                (to - (end as f64 - 1.0)) as f32,
+            )
+        };
+        let sum = if end == first + 1 {
+            1.0
+        } else {
+            first_weight + last_weight + (end - first - 2) as f32
+        };
+        Self {
+            first,
+            end,
+            first_weight,
+            last_weight,
+            norm: 1.0 / sum,
+        }
+    }
+
+    fn weight(&self, i: usize) -> f32 {
+        if i == self.first {
+            self.first_weight
+        } else if i + 1 == self.end {
+            self.last_weight
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Averages the source pixels of `rows` x each of `cols` into `sums`: colours multiplied by
+/// alpha (0..=255) and alpha (0..=1).
+fn average_source_rows(
+    src: &[u8],
+    src_w: usize,
+    rows: &SourceSpan,
+    cols: &[SourceSpan],
+    sums: &mut [[f32; 4]],
+) {
+    #[inline(always)]
+    fn add(sum: &mut [f32; 4], p: &[u8; 4], w: f32) {
+        let a = p[3] as f32 * w;
+        sum[0] += p[0] as f32 * a;
+        sum[1] += p[1] as f32 * a;
+        sum[2] += p[2] as f32 * a;
+        sum[3] += a;
+    }
+    sums.fill([0.0; 4]);
+    for y in rows.first..rows.end {
+        let row = src[y * src_w * 4..(y + 1) * src_w * 4].as_chunks::<4>().0;
+        let wy = rows.weight(y);
+        for (col, sum) in cols.iter().zip(sums.iter_mut()) {
+            let px = &row[col.first..col.end];
+            let mut line = [0.0f32; 4];
+            add(&mut line, &px[0], col.first_weight);
+            if let [_, middle @ .., last] = px {
+                for p in middle {
+                    add(&mut line, p, 1.0);
+                }
+                add(&mut line, last, col.last_weight);
+            }
+            for (s, l) in sum.iter_mut().zip(line) {
+                *s += l * wy;
+            }
+        }
+    }
+    for (col, sum) in cols.iter().zip(sums.iter_mut()) {
+        let norm = col.norm * rows.norm / 255.0;
+        for s in sum.iter_mut() {
+            *s *= norm;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1710,5 +1861,100 @@ mod tests {
         // Bottom corners clipped (transparent)
         assert_eq!(b2[(15 * 24) * 4 + 3], 0);
         assert_eq!(b2[(15 * 24 + 23) * 4 + 3], 0);
+    }
+
+    fn shrink(rgba: &[u8], w: u32, h: u32, zoom: f64, dst: u32) -> Vec<[u8; 4]> {
+        let mut c = Canvas::new(dst, dst).unwrap();
+        c.clear(Color::rgba(1, 2, 3, 255));
+        c.blit_rgba_viewport(
+            rgba,
+            w,
+            h,
+            0,
+            0,
+            dst as i32,
+            dst as i32,
+            0.0,
+            0.0,
+            zoom,
+            Color::rgba(200, 200, 200, 255),
+            Color::rgba(200, 200, 200, 255),
+        );
+        c.as_rgba_bytes().as_chunks::<4>().0.to_vec()
+    }
+
+    #[test]
+    fn shrunk_images_average_every_source_pixel() {
+        // Hairlines (one black column in 8, one in 5) on white, as in a scanned page.
+        for (every, zoom) in [(8u32, 0.125f64), (8, 0.25), (5, 0.3), (5, 0.07)] {
+            let (w, h) = (400u32, 400u32);
+            let rgba: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let v = if (i % w) % every == every / 2 { 0 } else { 255 };
+                    [v, v, v, 255]
+                })
+                .collect();
+            let dst = (w as f64 * zoom) as u32;
+            let out = shrink(&rgba, w, h, zoom, dst);
+            // No line gets lost: the picture is as bright as the original.
+            let mean = out.iter().map(|p| p[0] as f64).sum::<f64>() / out.len() as f64;
+            let want = 255.0 * (1.0 - 1.0 / every as f64);
+            assert!(
+                (mean - want).abs() < 3.0,
+                "{every} {zoom}: {mean} vs {want}"
+            );
+            // One pixel per line spacing or more: an even grey instead of single lines.
+            if zoom * every as f64 <= 1.0 {
+                let (lo, hi) = out.iter().fold((255, 0), |(lo, hi), p| {
+                    (std::cmp::min(lo, p[0]), std::cmp::max(hi, p[0]))
+                });
+                assert!(hi - lo < 100, "{every} {zoom}: {lo}..{hi}");
+            }
+            assert!(out.iter().all(|p| p[3] == 255));
+        }
+        // Transparent pixels show the checkerboard and do not bleed their colour.
+        let rgba: Vec<u8> = (0..64)
+            .flat_map(|i| {
+                if i % 2 == 0 {
+                    [100, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 0]
+                }
+            })
+            .collect();
+        let out = shrink(&rgba, 8, 8, 0.25, 2);
+        assert!(out.iter().all(|p| *p == [150, 100, 100, 255]), "{out:?}");
+    }
+
+    #[test]
+    fn shrinking_large_images_in_bands_leaves_no_seams() {
+        // Large enough for several threads; panned so that it is cut off on all sides.
+        let (w, h) = (2400u32, 2000u32);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [(x / 10) as u8, (y / 8) as u8, 77, 255]
+            })
+            .collect();
+        let mut c = Canvas::new(700, 500).unwrap();
+        c.clear(Color::rgba(1, 2, 3, 255));
+        let (ox, oy, zoom) = (-33.3, -21.7, 0.31);
+        let chk = Color::rgba(0, 0, 0, 255);
+        c.blit_rgba_viewport(&rgba, w, h, 5, 7, 650, 450, ox, oy, zoom, chk, chk);
+        let out = c.as_rgba_bytes().as_chunks::<4>().0;
+        for py in 0..500i32 {
+            for px in 0..700i32 {
+                let p = out[(py * 700 + px) as usize];
+                if !(5..655).contains(&px) || !(7..457).contains(&py) {
+                    assert_eq!(p, [1, 2, 3, 255], "outside {px},{py}");
+                    continue;
+                }
+                let sx = (px as f64 + 0.5 - ox) / zoom;
+                let sy = (py as f64 + 0.5 - oy) / zoom;
+                assert!((p[0] as f64 - sx / 10.0).abs() <= 1.6, "{px},{py}: {p:?}");
+                assert!((p[1] as f64 - sy / 8.0).abs() <= 1.6, "{px},{py}: {p:?}");
+                assert_eq!(p[2], 77);
+            }
+        }
     }
 }
