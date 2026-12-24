@@ -20,7 +20,7 @@ use crate::fileops::{ConflictChoice, ConflictQuestion, EntryInfo};
 use crate::fs_ops::{format_size, format_timestamp};
 use crate::mime::{self, DesktopApp};
 use crate::rename;
-use crate::{keysym_to_input_key, FilesApp};
+use crate::{keysym_to_input_key, Closing, FilesApp};
 
 pub const BTN_CANCEL: u32 = 0;
 pub const BTN_OK: u32 = 1;
@@ -38,6 +38,7 @@ pub const BTN_COPY_HASH: u32 = 11;
 pub const BTN_OPEN_WITH: u32 = 12;
 pub const BTN_OPEN: u32 = 13;
 pub const BTN_VERSIONS: u32 = 16;
+pub const BTN_STOP: u32 = 17;
 
 pub const LIST_MAIN: u32 = 1;
 pub const TOGGLE_MATCH_CASE: u32 = 5;
@@ -845,6 +846,8 @@ pub enum DialogKind {
         q: ConflictQuestion,
         apply_all: bool,
     },
+    /// The window should close while jobs are running.
+    CloseBusy,
     OpenWith(OpenWithDlg),
     Versions(Box<crate::snapshot_ui::VersionsDlg>),
 }
@@ -962,6 +965,20 @@ impl DialogKind {
                 width: 420.0,
             },
             DialogKind::Conflict { q, apply_all } => conflict_view(q, *apply_all),
+            DialogKind::CloseBusy => DialogView {
+                title: vexel_i18n::t("files.close.title"),
+                rows: vec![DlgRow::Text(vexel_i18n::t("files.close.msg"), Tone::Normal)],
+                buttons: vec![
+                    DlgButton::new(
+                        BTN_CANCEL,
+                        vexel_i18n::t("files.close.back"),
+                        BtnKind::Normal,
+                    ),
+                    DlgButton::new(BTN_STOP, vexel_i18n::t("files.close.stop"), BtnKind::Danger),
+                    DlgButton::new(BTN_OK, vexel_i18n::t("files.close.wait"), BtnKind::Primary),
+                ],
+                width: 520.0,
+            },
             DialogKind::OpenWith(d) => open_with_view(d),
             DialogKind::Versions(d) => crate::snapshot_ui::versions_view(d),
         }
@@ -1197,6 +1214,22 @@ impl FilesApp {
                 _ => Some(state),
             },
             DialogKind::Conflict { .. } => self.conflict_event(state, ev),
+            DialogKind::CloseBusy => match ev {
+                DlgEvent::Cancel | DlgEvent::Button(BTN_CANCEL) => {
+                    self.closing = None;
+                    None
+                }
+                DlgEvent::Button(BTN_STOP) => {
+                    self.cancel_jobs();
+                    self.closing = Some(Closing::Cancelling);
+                    None
+                }
+                DlgEvent::Submit | DlgEvent::Button(BTN_OK) => {
+                    self.closing = Some(Closing::WhenDone);
+                    None
+                }
+                _ => Some(state),
+            },
             DialogKind::OpenWith(_) => self.open_with_event(state, ev),
             DialogKind::Versions(_) => self.versions_event(state, ev),
         };

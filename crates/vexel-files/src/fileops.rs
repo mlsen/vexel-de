@@ -204,6 +204,21 @@ pub fn spawn_job(id: u64, spec: JobSpec, verb: String, events: Sender<JobEvent>)
     }
 }
 
+/// Cancels `jobs` and waits up to `max` for them to clean up.
+pub fn stop_jobs(jobs: &mut Vec<JobHandle>, events: &Receiver<JobEvent>, max: Duration) {
+    for job in jobs.iter() {
+        job.cancel();
+    }
+    let end = Instant::now() + max;
+    while !jobs.is_empty() {
+        match events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(JobEvent::Done(res)) => jobs.retain(|j| j.id != res.job_id),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+}
+
 fn crashed() -> JobResult {
     JobResult {
         errors: vec![vexel_i18n::t("files.err.job_crashed")],
@@ -1792,6 +1807,29 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("tree/sub/x")).unwrap(), "x");
         assert_eq!(fs::read_to_string(root.join("f")).unwrap(), "fff");
         assert_eq!(fs::read_dir(&src).unwrap().count(), 0);
+        for d in [&src, &root] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn stopping_jobs_leaves_no_half_files() {
+        let Some(src) = other_fs("stop") else { return };
+        let root = tmpdir("stop");
+        fs::create_dir_all(src.join("d")).unwrap();
+        // Far more than is copied before the cancel (sparse, so it costs nothing).
+        let big = File::create(src.join("d/big")).unwrap();
+        big.set_len(200 << 30).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let spec = mv(vec![src.join("d")], &root);
+        let mut jobs = vec![spawn_job(7, spec, "x".into(), tx)];
+        while hidden_leftovers(&root).is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        stop_jobs(&mut jobs, &rx, Duration::from_secs(20));
+        assert!(jobs.is_empty());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        assert!(src.join("d/big").exists());
         for d in [&src, &root] {
             let _ = fs::remove_dir_all(d);
         }

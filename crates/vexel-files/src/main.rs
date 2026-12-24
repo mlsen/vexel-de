@@ -826,6 +826,25 @@ impl TabData {
     }
 }
 
+/// How the window closes while jobs are still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    /// Once they are done; stays open if one fails, so the error is seen.
+    WhenDone,
+    /// Once they have cleaned up after being cancelled.
+    Cancelling,
+}
+
+/// Whether the window closes now that the last job has ended. `asked`: the question
+/// what to do about the running jobs is still open.
+fn closes_after_jobs(closing: Option<Closing>, asked: bool, failed: bool) -> bool {
+    match closing {
+        Some(Closing::Cancelling) => true,
+        Some(Closing::WhenDone) => !failed,
+        None => asked && !failed,
+    }
+}
+
 struct FilesApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -869,6 +888,7 @@ struct FilesApp {
     job_tx: Sender<fileops::JobEvent>,
     job_rx: Receiver<fileops::JobEvent>,
     jobs: Vec<fileops::JobHandle>,
+    closing: Option<Closing>,
     next_job_id: u64,
     pending_conflicts: VecDeque<fileops::ConflictQuestion>,
     dialog: Option<app_dialogs::DialogState>,
@@ -1048,7 +1068,7 @@ impl FilesApp {
         let save = self.chooser.as_ref().is_some_and(|o| o.save);
         match sym {
             Keysym::Escape => {
-                self.exit = true;
+                self.request_exit();
                 false
             }
             Keysym::Tab if save => {
@@ -1170,6 +1190,9 @@ impl FilesApp {
     }
 
     fn chooser_accept(&mut self) {
+        if self.chooser_accepted {
+            return; // answered already, only waiting for a job to finish
+        }
         let Some(save) = self.chooser.as_ref().map(|o| o.save) else {
             return;
         };
@@ -1212,7 +1235,12 @@ impl FilesApp {
         {
             self.chooser_accepted = true;
         }
-        self.exit = true;
+        if self.jobs.is_empty() {
+            self.exit = true;
+        } else {
+            self.closing = Some(Closing::WhenDone);
+            self.dirty = true;
+        }
     }
 
     /// Texts of the picker bar (the name field is passed separately).
@@ -1507,6 +1535,45 @@ impl FilesApp {
         self.dirty = true;
     }
 
+    /// Closes the window, or asks first while jobs are running: they would end with it
+    /// and leave half of their work behind.
+    fn request_exit(&mut self) {
+        // Asked to close again while cancelled jobs hang (a dead share): just go.
+        if self.jobs.is_empty() || self.closing == Some(Closing::Cancelling) {
+            self.exit = true;
+            return;
+        }
+        // A question a job is waiting on comes back afterwards.
+        if let Some(app_dialogs::DialogKind::Conflict { q, .. }) =
+            self.dialog.take().map(|d| d.kind)
+        {
+            self.pending_conflicts.push_front(q);
+        }
+        self.pending_delete = None;
+        self.open_dialog(app_dialogs::DialogState::new(
+            app_dialogs::DialogKind::CloseBusy,
+        ));
+    }
+
+    /// The last job has ended (see [`closes_after_jobs`]).
+    fn jobs_ended(&mut self, failed: bool) {
+        let asked = matches!(
+            self.dialog.as_ref().map(|d| &d.kind),
+            Some(app_dialogs::DialogKind::CloseBusy)
+        );
+        if asked {
+            self.dialog = None;
+            self.dialog_layout = Default::default();
+        }
+        let waited = asked || self.closing.is_some();
+        self.exit |= closes_after_jobs(self.closing.take(), asked, failed)
+            || (waited && self.chooser_accepted);
+        if waited && failed {
+            // The window stayed open for this message: it does not fade out.
+            self.status_msg_until = None;
+        }
+    }
+
     fn cancel_jobs(&mut self) {
         for job in &self.jobs {
             job.cancel();
@@ -1541,6 +1608,10 @@ impl FilesApp {
                         continue;
                     };
                     let job = self.jobs.remove(pos);
+                    let failed = !res.cancelled && !res.errors.is_empty();
+                    if failed && self.closing == Some(Closing::WhenDone) {
+                        self.closing = None;
+                    }
                     self.pending_conflicts.retain(|q| q.job_id != res.job_id);
                     if !res.moved.is_empty() {
                         self.push_undo(UndoOp::Move(res.moved));
@@ -1565,6 +1636,9 @@ impl FilesApp {
                     } else if res.count > 0 {
                         self.set_status(format!("{}: {}", job.verb, res.count));
                     }
+                    if self.jobs.is_empty() {
+                        self.jobs_ended(failed);
+                    }
                 }
             }
         }
@@ -1585,12 +1659,21 @@ impl FilesApp {
     fn job_status(&self) -> Option<(String, f32)> {
         let job = self.jobs.first()?;
         let p = &job.progress;
-        let mut label = format!(
+        let mut label = match self.closing {
+            Some(Closing::Cancelling) => {
+                return Some((vexel_i18n::t("files.ops.cancelling"), p.fraction()))
+            }
+            Some(Closing::WhenDone) => {
+                format!("{} · ", vexel_i18n::t("files.ops.closes_when_done"))
+            }
+            None => String::new(),
+        };
+        label.push_str(&format!(
             "{} {}/{}",
             job.verb,
             p.done_items.min(p.total_items),
             p.total_items
-        );
+        ));
         if p.total_bytes > 0 {
             label.push_str(&format!(
                 " · {} / {}",
@@ -2087,11 +2170,10 @@ impl FilesApp {
         if idx >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(idx);
-        if self.tabs.is_empty() {
-            self.exit = true;
-            return;
+        if self.tabs.len() == 1 {
+            return self.request_exit();
         }
+        self.tabs.remove(idx);
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
@@ -4508,7 +4590,7 @@ impl OutputHandler for FilesApp {
 
 impl WindowHandler for FilesApp {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.exit = true;
+        self.request_exit();
     }
 
     fn configure(
@@ -5536,7 +5618,7 @@ impl PointerHandler for FilesApp {
                         Some(UiHit::Banner(p_idx, id)) => self.banner_action(p_idx, id),
                         Some(UiHit::TogglePreview) => self.toggle_preview_panel(),
                         Some(UiHit::ChooserAccept) => self.chooser_accept(),
-                        Some(UiHit::ChooserCancel) => self.exit = true,
+                        Some(UiHit::ChooserCancel) => self.request_exit(),
                         Some(UiHit::ChooserName) => {
                             self.chooser_name_focus = true;
                             self.dirty = true;
@@ -6022,6 +6104,7 @@ fn main() {
         job_tx,
         job_rx,
         jobs: Vec::new(),
+        closing: None,
         next_job_id: 0,
         pending_conflicts: VecDeque::new(),
         dialog: None,
@@ -6261,6 +6344,10 @@ fn main() {
         }
     }
 
+    // Only if the compositor is gone or the user did not want to wait: let the jobs
+    // remove their half-written files.
+    fileops::stop_jobs(&mut app.jobs, &app.job_rx, Duration::from_secs(3));
+
     if app.chooser.is_some() {
         // 0 = accepted, 1 = cancelled by the user, 2 = failed (the portal reports
         // it as an error, not as a cancel): startup errors above exit with 2, and
@@ -6462,5 +6549,17 @@ mod tests {
         assert!(p.select_result(&before, None));
         assert_eq!(selected(&p), ["new"]);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn closes_after_jobs_unless_one_failed() {
+        use Closing::*;
+        assert!(closes_after_jobs(Some(WhenDone), false, false));
+        assert!(!closes_after_jobs(Some(WhenDone), false, true));
+        assert!(closes_after_jobs(Some(Cancelling), false, true));
+        // Done while the question was open: closing is what was wanted.
+        assert!(closes_after_jobs(None, true, false));
+        assert!(!closes_after_jobs(None, true, true));
+        assert!(!closes_after_jobs(None, false, false));
     }
 }
