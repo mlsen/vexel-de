@@ -2854,6 +2854,7 @@ impl FilesRenderer {
 
                     let badge_col = kind_color(
                         entry.kind, accent, folder_col, ok_col, err_col, info_col, text_sec,
+                        is_light,
                     );
                     let bx = px + (10.0 * s).round() as i32;
 
@@ -3251,6 +3252,7 @@ impl FilesRenderer {
 
                         let badge_col = kind_color(
                             entry.kind, accent, folder_col, ok_col, err_col, info_col, text_sec,
+                            is_light,
                         );
 
                         let mut drew_thumb = false;
@@ -4342,6 +4344,7 @@ impl FilesRenderer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn kind_color(
     kind: EntryKind,
     accent: Color,
@@ -4350,12 +4353,16 @@ fn kind_color(
     err_col: Color,
     info_col: Color,
     text_sec: Color,
+    is_light: bool,
 ) -> Color {
     match kind {
         EntryKind::Dir => folder_col,
         EntryKind::Code => accent,
         EntryKind::Config => info_col,
         EntryKind::Image => ok_col,
+        // The theme has no colours left for these two.
+        EntryKind::Archive if is_light => Color::rgba(140, 30, 125, 255),
+        EntryKind::AudioVideo if is_light => Color::rgba(20, 80, 180, 255),
         EntryKind::Archive => Color::rgba(196, 132, 252, 255),
         EntryKind::Binary => err_col,
         EntryKind::AudioVideo => Color::rgba(76, 209, 224, 255),
@@ -5016,11 +5023,72 @@ mod tests {
         // For a look at the result: VEXEL_TEST_PNG=/some/dir cargo test ...
         if let Some(dir) = std::env::var_os("VEXEL_TEST_PNG") {
             let name = std::thread::current().name().unwrap_or("x").to_string();
-            let path = PathBuf::from(dir).join(format!("{name}-{w}x{h}.png"));
+            let path = PathBuf::from(dir).join(format!("{name}-{}-{w}x{h}.png", theme.meta.id));
             image::save_buffer(path, canvas.as_rgba_bytes(), w, h, image::ColorType::Rgba8)
                 .unwrap();
         }
         canvas
+    }
+
+    #[test]
+    fn type_badges_are_readable_in_every_theme() {
+        fn luminance(c: Color) -> f32 {
+            let lin = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        }
+        let names = ["a.zip", "a.mp4", "a.rs", "a.toml", "a.png", "a.txt"];
+        let entries: Vec<FileEntry> = names
+            .iter()
+            .map(|n| {
+                let (kind, ext_badge) = crate::fs_ops::classify_entry(n, false, false);
+                FileEntry {
+                    name: n.to_string(),
+                    path: format!("/{n}").into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_symlink: false,
+                    size: 80_000,
+                    modified_secs: 0,
+                    modified_str: "—".into(),
+                    kind,
+                    ext_badge,
+                    note: None,
+                }
+            })
+            .collect();
+        for theme in ["latte", "frappe", "macchiato", "mocha"] {
+            let theme = Theme::from_file(format!("../../themes/catppuccin-{theme}.toml")).unwrap();
+            let is_light = theme.meta.appearance == Appearance::Light;
+            let col = |hex: &str| Color::from_hex(hex).unwrap();
+            let c = &theme.colors;
+            let bg = col(&c.bg);
+            for e in &entries {
+                let fg = kind_color(
+                    e.kind,
+                    col(&c.accent),
+                    bg,
+                    col(&c.ok),
+                    col(&c.err),
+                    col(&c.info),
+                    col(&c.text_secondary),
+                    is_light,
+                );
+                let mix = |f: u8, b: u8| (f as f32 * 0.15 + b as f32 * 0.85) as u8;
+                let box_col = Color::rgba(mix(fg.r, bg.r), mix(fg.g, bg.g), mix(fg.b, bg.b), 255);
+                let (a, b) = (luminance(fg) + 0.05, luminance(box_col) + 0.05);
+                let contrast = a.max(b) / a.min(b);
+                assert!(contrast > 3.5, "{} {}: {contrast}", theme.meta.id, e.name);
+            }
+            let mut r = FilesRenderer::new();
+            draw(&mut r, &theme, (900, 420), &[], &[], &entries);
+        }
     }
 
     #[test]
