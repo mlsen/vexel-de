@@ -1487,16 +1487,44 @@ fn run_nix_profile_remove(
     (res, list)
 }
 
+fn is_unfree_err(err: &str) -> bool {
+    err.contains("unfree license")
+}
+
 fn run_nix_profile_upgrade_all(evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
-    match run_nix_streaming(&["profile", "upgrade", "--all"], evt_tx) {
-        Ok(()) => Ok(()),
-        Err(err) if err.contains("flake-registry.json") && has_local_nixpkgs_registry() => {
-            run_nix_nixpkgs_with_repair(&["profile", "upgrade", "--all"], false, evt_tx)
+    let allow_unfree = query_profile_list()
+        .iter()
+        .any(|p| is_known_unfree_attr(&p.attr));
+    with_unfree_if_needed(allow_unfree, |allow| upgrade_profile(allow, evt_tx))
+}
+
+/// One unfree package in the profile makes Nix refuse the whole upgrade. Whoever installed it
+/// has agreed to it, so when `run` fails for that reason it gets a second try that allows it.
+fn with_unfree_if_needed(
+    allow_unfree: bool,
+    mut run: impl FnMut(bool) -> Result<(), String>,
+) -> Result<(), String> {
+    match run(allow_unfree) {
+        Err(err) if !allow_unfree && is_unfree_err(&err) => run(true),
+        other => other,
+    }
+}
+
+fn upgrade_profile(allow_unfree: bool, evt_tx: &Sender<WorkerEvent>) -> Result<(), String> {
+    let mut args = vec!["profile", "upgrade", "--all"];
+    let mut cmd = nix_base_cmd()?;
+    if allow_unfree {
+        args.push("--impure");
+        cmd.env("NIXPKGS_ALLOW_UNFREE", "1");
+    }
+    match run_nix_cmd_streaming(cmd, &args, evt_tx) {
+        Err(err)
+            if is_missing_store_path_err(&err)
+                || (err.contains("flake-registry.json") && has_local_nixpkgs_registry()) =>
+        {
+            run_nix_nixpkgs_with_repair(&args, allow_unfree, evt_tx)
         }
-        Err(err) if is_missing_store_path_err(&err) => {
-            run_nix_nixpkgs_with_repair(&["profile", "upgrade", "--all"], false, evt_tx)
-        }
-        Err(err) => Err(err),
+        other => other,
     }
 }
 
@@ -2643,6 +2671,29 @@ mod tests {
         assert!(update_flake_then_rebuild(&flake, &profile, update, || Ok(())).is_ok());
         assert_eq!(read(), "new lock");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unfree_package_does_not_stop_the_whole_upgrade() {
+        let refusal = "error: Package \u{2018}spotify-1.2\u{2019} in /nix/store/x has an unfree \
+                       license (\u{2018}unfree\u{2019}), refusing to evaluate.";
+        let mut tries = Vec::new();
+        let res = with_unfree_if_needed(false, |allow| {
+            tries.push(allow);
+            if allow {
+                Ok(())
+            } else {
+                Err(refusal.into())
+            }
+        });
+        assert_eq!((res, tries), (Ok(()), vec![false, true]));
+        // Any other error is reported right away.
+        let mut tries = 0;
+        let res = with_unfree_if_needed(false, |_| {
+            tries += 1;
+            Err("error: no network".into())
+        });
+        assert_eq!((res.is_err(), tries), (true, 1));
     }
 
     #[test]
