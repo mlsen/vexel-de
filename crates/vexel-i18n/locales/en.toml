@@ -2028,7 +2028,7 @@ body = "The EFI partition {esp} holds the boot entries of another NixOS. VEXEL O
 confirm = "Install Anyway"
 
 [install.tpm]
-card = "Set up in Settings afterwards"
+card = "Set up after the restart"
 finish_setup = "VEXEL OS asks for the passphrase at boot. For the TPM chip to unlock the disk by itself, run “Enroll TPM2 Key” once in Settings under System after the restart."
 
 [install.list]

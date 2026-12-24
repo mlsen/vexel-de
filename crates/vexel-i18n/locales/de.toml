@@ -2028,7 +2028,7 @@ body = "Auf der EFI-Partition {esp} liegen die Starteinträge eines anderen NixO
 confirm = "Trotzdem installieren"
 
 [install.tpm]
-card = "Danach in den Einstellungen einrichten"
+card = "Nach dem Neustart einrichten"
 finish_setup = "Beim Start fragt VEXEL OS nach der Passphrase. Damit der TPM-Chip die Festplatte von selbst entsperrt, führe nach dem Neustart in den Einstellungen unter System einmal „TPM2-Schlüssel einrichten“ aus."
 
 [install.list]
