@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Pty {
     master: OwnedFd,
     child_pid: libc::pid_t,
+    /// The child is a shell waiting for commands, not a program started on its own
+    /// (`vexel-term -e vim`).
+    child_is_shell: bool,
     exited: AtomicBool,
     /// Readable once the child exits. The PTY alone doesn't tell: a background
     /// process (`firefox & disown; exit`) keeps the slave open, so no POLLHUP.
@@ -143,6 +146,7 @@ impl Pty {
         Ok(Self {
             master: unsafe { OwnedFd::from_raw_fd(master_fd) },
             child_pid: pid,
+            child_is_shell: command.is_none_or(is_interactive_shell),
             exited: AtomicBool::new(false),
             pidfd,
             unsent: VecDeque::new(),
@@ -251,8 +255,12 @@ impl Pty {
         }
     }
 
-    /// Returns `true` if a foreground process other than the initial shell is currently active on this PTY.
+    /// Is something running that closing the terminal would end: a program in the foreground
+    /// of the shell, or the program the terminal was started with?
     pub fn has_foreground_process(&self) -> bool {
+        if !self.child_is_shell {
+            return !self.exited.load(Ordering::Acquire);
+        }
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         fg_pgrp > 0 && fg_pgrp != self.child_pid
     }
@@ -304,6 +312,34 @@ impl Drop for Pty {
                 }
             });
     }
+}
+
+/// Does `command` start a shell that waits for commands (`fish`, `bash -l`), rather than one
+/// that runs a script (`sh -c …`)?
+fn is_interactive_shell(command: &[String]) -> bool {
+    let Some((prog, args)) = command.split_first() else {
+        return true;
+    };
+    let name = prog.rsplit('/').next().unwrap_or(prog);
+    matches!(
+        name,
+        "sh" | "bash"
+            | "dash"
+            | "fish"
+            | "zsh"
+            | "ksh"
+            | "mksh"
+            | "tcsh"
+            | "csh"
+            | "nu"
+            | "elvish"
+            | "xonsh"
+    ) && args.iter().all(|a| {
+        matches!(
+            a.as_str(),
+            "-i" | "-l" | "-il" | "-li" | "--login" | "--interactive"
+        )
+    })
 }
 
 fn build_exec_args(command: Option<&[String]>) -> (CString, Vec<CString>) {
@@ -365,6 +401,41 @@ mod tests {
             }
             let _ = pty.flush_unsent();
         }
+    }
+
+    #[test]
+    fn a_program_started_directly_counts_as_running() {
+        // `vexel-term -e sleep 60`, like `-e vim`: the program is the terminal's child.
+        let cmd = ["sleep", "60"].map(String::from);
+        let pty = Pty::spawn(80, 24, Some(&cmd), None).unwrap();
+        assert!(pty.has_foreground_process());
+        assert!(sh("sleep 60").has_foreground_process());
+
+        let ended = Pty::spawn(80, 24, Some(&["true".to_string()]), None).unwrap();
+        while !ended.try_wait_exited() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ended.has_foreground_process());
+
+        // A shell at its prompt is idle, a program started in it is not.
+        let mut shell = Pty::spawn(80, 24, Some(&["sh".to_string()]), None).unwrap();
+        shell.write(b"echo up$((1))\n").unwrap();
+        run_until(&mut shell, "up1");
+        assert!(!shell.has_foreground_process());
+        shell.write(b"sh -c 'echo in$((1)); sleep 60'\n").unwrap();
+        run_until(&mut shell, "in1");
+        assert!(shell.has_foreground_process());
+    }
+
+    #[test]
+    fn tells_shells_from_scripts() {
+        let shell =
+            |cmd: &str| is_interactive_shell(&cmd.split(' ').map(String::from).collect::<Vec<_>>());
+        assert!(shell("fish"));
+        assert!(shell("/run/current-system/sw/bin/bash -l"));
+        assert!(!shell("sh -c vim"));
+        assert!(!shell("bash backup.sh"));
+        assert!(!shell("htop"));
     }
 
     #[test]
