@@ -4,6 +4,7 @@ mod grid;
 mod palette;
 mod pty;
 mod renderer;
+mod settings;
 mod split;
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -72,6 +73,7 @@ use crate::pty::Pty;
 use crate::renderer::{
     SearchOverlay, TabBarHit, TabLabel, TermContextMenu, TermMenuAction, TermRenderer,
 };
+use crate::settings::SettingsFile;
 use crate::split::{
     find_neighbor, FocusDirection, PaneId, RemoveOutcome, SplitAxis, SplitId, SplitNode,
 };
@@ -433,7 +435,7 @@ struct TermApp {
     fonts_cfg: FontConfig,
     base_term_cfg: TerminalConfig,
     app_cfg: TermAppConfig,
-    app_cfg_mtime: Option<SystemTime>,
+    settings_file: SettingsFile,
     term_cfg: TerminalConfig,
     config_mtime: Option<SystemTime>,
     palette: TerminalPalette,
@@ -904,6 +906,20 @@ impl TermApp {
         }
     }
 
+    /// Takes over what another window changed in the settings.
+    fn reload_app_cfg(&mut self) {
+        if self.settings_file.refresh(&mut self.app_cfg) {
+            self.apply_effective_term_cfg(false);
+        }
+    }
+
+    /// The user picked, created or deleted a profile in the settings.
+    fn apply_chosen_profile(&mut self) {
+        self.settings_file.set_start_profile(&self.app_cfg);
+        self.font_pt_manual = false;
+        self.apply_effective_term_cfg(true);
+    }
+
     fn apply_effective_term_cfg(&mut self, save_app_cfg: bool) {
         let merged = self.app_cfg.resolve_terminal_config(&self.base_term_cfg);
         let desired_pt = resolve_effective_font_pt(&merged, &self.fonts_cfg);
@@ -925,9 +941,8 @@ impl TermApp {
             self.sync_all_tab_sizes();
         }
         if save_app_cfg {
-            match self.app_cfg.save() {
-                Ok(mtime) => self.app_cfg_mtime = mtime,
-                Err(err) => warn!(error = %err, "failed to save term.kdl"),
+            if let Err(err) = self.settings_file.save(&self.app_cfg) {
+                warn!(error = %err, "failed to save term.kdl");
             }
         }
         self.dirty = true;
@@ -1180,6 +1195,8 @@ impl TermApp {
     }
 
     fn handle_settings_action(&mut self, action: SettingsModalHit) {
+        // The file is written whole: first take over what changed in it meanwhile.
+        self.reload_app_cfg();
         match action {
             SettingsModalHit::Close => {
                 self.settings_modal.close();
@@ -1192,24 +1209,20 @@ impl TermApp {
             }
             SettingsModalHit::Choice(20, name) => {
                 if self.app_cfg.select_profile(&name) {
-                    self.font_pt_manual = false;
-                    self.apply_effective_term_cfg(true);
+                    self.apply_chosen_profile();
                 }
             }
             SettingsModalHit::Choice(21, act) => match act.as_str() {
                 "new" => {
                     self.app_cfg.create_profile(false);
-                    self.font_pt_manual = false;
-                    self.apply_effective_term_cfg(true);
+                    self.apply_chosen_profile();
                 }
                 "dup" => {
                     self.app_cfg.create_profile(true);
-                    self.font_pt_manual = false;
-                    self.apply_effective_term_cfg(true);
+                    self.apply_chosen_profile();
                 }
                 "del" if self.app_cfg.delete_active_profile() => {
-                    self.font_pt_manual = false;
-                    self.apply_effective_term_cfg(true);
+                    self.apply_chosen_profile();
                 }
                 _ => {}
             },
@@ -1328,14 +1341,9 @@ impl TermApp {
             }
         }
 
-        if let Some((new_app_cfg, app_mtime)) = TermAppConfig::load_if_modified(self.app_cfg_mtime)
-        {
-            self.app_cfg_mtime = app_mtime;
-            if new_app_cfg != self.app_cfg {
-                self.app_cfg = new_app_cfg;
-                self.apply_scrollback_all_panes();
-                remerge_term = true;
-            }
+        if self.settings_file.refresh(&mut self.app_cfg) {
+            self.apply_scrollback_all_panes();
+            remerge_term = true;
         }
 
         if remerge_term {
@@ -1462,6 +1470,7 @@ impl TermApp {
                 self.update_search_matches();
             }
             TermMenuAction::Settings => {
+                self.reload_app_cfg();
                 self.settings_modal.open();
             }
             TermMenuAction::ClosePane => self.request_close_active_pane_or_tab(),
@@ -2036,6 +2045,8 @@ impl KeyboardHandler for TermApp {
     ) {
         self.last_serial = serial;
         self.focused = true;
+        // Perhaps the user comes from another terminal window with its settings open.
+        self.reload_app_cfg();
         self.dirty = true;
         self.draw(qh);
     }
@@ -2092,6 +2103,7 @@ impl KeyboardHandler for TermApp {
         // App Settings modal (`Ctrl+,` toggles, `Esc` closes)
         if ctrl && !alt && !shift && event.keysym == Keysym::comma {
             self.context_menu = None;
+            self.reload_app_cfg();
             self.settings_modal.toggle();
             self.dirty = true;
             self.draw(qh);
@@ -2720,6 +2732,7 @@ impl PointerHandler for TermApp {
                             TabBarHit::NewTab => self.spawn_new_tab(None),
                             TabBarHit::Settings => {
                                 self.context_menu = None;
+                                self.reload_app_cfg();
                                 self.settings_modal.toggle();
                                 self.dirty = true;
                             }
@@ -3528,7 +3541,7 @@ fn main() {
     let cli = Cli::parse();
 
     let (base_term_cfg, fonts_cfg, config_mtime) = load_initial_user_config();
-    let (mut app_cfg, app_cfg_mtime) = TermAppConfig::load();
+    let (settings_file, mut app_cfg) = SettingsFile::load();
     if let Some(ref prof_name) = cli.profile {
         app_cfg.select_profile(prof_name);
     }
@@ -3612,7 +3625,7 @@ fn main() {
         fonts_cfg,
         base_term_cfg,
         app_cfg,
-        app_cfg_mtime,
+        settings_file,
         term_cfg,
         config_mtime,
         palette,
