@@ -7,6 +7,7 @@
 //! another drive copies everything, makes the drive write it out once, and only then
 //! deletes the sources.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -101,9 +102,12 @@ pub struct JobResult {
     /// Directories whose listing changed.
     pub dirs: Vec<PathBuf>,
     pub count: usize,
-    pub first_name: Option<String>,
+    /// The first result; selected when it is the only one.
+    pub first: Option<PathBuf>,
     /// `(new_path, original_path)` of moved items, for undo.
     pub moved: Vec<(PathBuf, PathBuf)>,
+    /// `(trash_path, original_path)` of trashed items, for undo.
+    pub trashed: Vec<(PathBuf, PathBuf)>,
     pub errors: Vec<String>,
     pub cancelled: bool,
     /// Status line for the end of the job, instead of the generic one.
@@ -126,6 +130,9 @@ pub struct JobHandle {
     pub verb: String,
     pub started: Instant,
     pub progress: Progress,
+    /// Folder and selection of the pane the job was started from.
+    pub started_in: PathBuf,
+    pub selection: HashSet<PathBuf>,
     cancel: Arc<AtomicBool>,
     answer_tx: Sender<(ConflictChoice, bool)>,
 }
@@ -177,8 +184,12 @@ pub fn spawn_job(id: u64, spec: JobSpec, verb: String, events: Sender<JobEvent>)
         .name("vexel-fileop".into())
         .spawn(move || {
             let mut w = Worker::new(id, worker_cancel, events, answer_rx);
-            let result = w.run(spec);
-            let _ = w.events.send(JobEvent::Done(result));
+            // A job that panicked must still end, or the window would wait for it.
+            let result = crate::guard::catch("fileop", || w.run(spec)).unwrap_or_else(crashed);
+            let _ = w.events.send(JobEvent::Done(JobResult {
+                job_id: id,
+                ..result
+            }));
             crate::waker::wake();
         });
     JobHandle {
@@ -186,8 +197,17 @@ pub fn spawn_job(id: u64, spec: JobSpec, verb: String, events: Sender<JobEvent>)
         verb,
         started: Instant::now(),
         progress: Progress::default(),
+        started_in: PathBuf::new(),
+        selection: HashSet::new(),
         cancel,
         answer_tx,
+    }
+}
+
+fn crashed() -> JobResult {
+    JobResult {
+        errors: vec![vexel_i18n::t("files.err.job_crashed")],
+        ..Default::default()
     }
 }
 
@@ -241,9 +261,11 @@ where
     let _ = std::thread::Builder::new()
         .name("vexel-task".into())
         .spawn(move || {
-            let mut result = task(&mut ctx);
-            result.job_id = id;
-            let _ = ctx.events.send(JobEvent::Done(result));
+            let result = crate::guard::catch("task", || task(&mut ctx)).unwrap_or_else(crashed);
+            let _ = ctx.events.send(JobEvent::Done(JobResult {
+                job_id: id,
+                ..result
+            }));
             crate::waker::wake();
         });
     JobHandle {
@@ -251,6 +273,8 @@ where
         verb,
         started: Instant::now(),
         progress: Progress::default(),
+        started_in: PathBuf::new(),
+        selection: HashSet::new(),
         cancel,
         answer_tx,
     }
@@ -265,6 +289,113 @@ pub fn test_task_ctx(events: Sender<JobEvent>) -> TaskCtx {
         progress: Progress::default(),
         last_report: Instant::now(),
     }
+}
+
+/// Moves `src` to the free name `dst` as part of a task, also to another drive. A cancel
+/// is `ErrorKind::Interrupted`; the source is whole then.
+pub fn move_item(src: &Path, dst: &Path, ctx: &mut TaskCtx) -> io::Result<()> {
+    if crate::fs_ops::is_mount_point(src) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            vexel_i18n::t("files.err.mount_point_move"),
+        ));
+    }
+    let mut w = Worker::new(
+        ctx.id,
+        ctx.cancel.clone(),
+        ctx.events.clone(),
+        mpsc::channel().1,
+    );
+    w.progress = std::mem::take(&mut ctx.progress);
+    w.renames_only = true;
+    let res = w.move_one(src, dst, false);
+    let (_, errors) = w.finish();
+    ctx.progress = w.progress;
+    match (res, errors.into_iter().next()) {
+        (Err(Abort::Cancelled), _) => Err(io::Error::from(io::ErrorKind::Interrupted)),
+        (Ok(Err(e)), _) => Err(e),
+        (Ok(Ok(())), Some(e)) => Err(io::Error::other(e)),
+        (Ok(Ok(())), None) => Ok(()),
+    }
+}
+
+/// Folder levels [`remove_tree`] keeps open; what is deeper goes in one step.
+const OPEN_LEVELS: usize = 100;
+
+/// Deletes `path` with everything below it, as part of a task. A cancel is
+/// `ErrorKind::Interrupted`. Read-only folders of ours are emptied too, symlinks are
+/// never followed, mounted drives stay.
+pub fn remove_tree(path: &Path, ctx: &mut TaskCtx) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        remove_dir_level(path, ctx, 0)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    ctx.progress.done_items += 1;
+    ctx.report(false);
+    Ok(())
+}
+
+fn remove_dir_level(dir: &Path, ctx: &mut TaskCtx, level: usize) -> io::Result<()> {
+    if crate::fs_ops::is_mount_point(dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            vexel_i18n::t("files.err.mount_point_delete"),
+        ));
+    }
+    if level >= OPEN_LEVELS {
+        return crate::fs_ops::remove_dir_all_force(dir);
+    }
+    let open = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+    };
+    let handle = match open() {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            crate::fs_ops::set_mode(dir, 0o700)?;
+            open()?
+        }
+        other => other?,
+    };
+    // Entries are reached through the open folder, not by path: a folder swapped for a
+    // link meanwhile cannot lead the deletion somewhere else.
+    let base = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+    let mut unlocked = false;
+    for entry in list_dir(&base)? {
+        if ctx.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let is_dir = entry.file_type()?.is_dir();
+        let child = base.join(entry.file_name());
+        let mut remove = || {
+            if is_dir {
+                remove_dir_level(&child, ctx, level + 1)
+            } else {
+                fs::remove_file(&child)
+            }
+        };
+        let mut res = remove();
+        if !unlocked
+            && res
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+        {
+            // Nothing can be unlinked from a folder without write permission.
+            unlocked = true;
+            handle.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+            res = remove();
+        }
+        match res {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        ctx.progress.done_items += 1;
+        ctx.report(false);
+    }
+    drop(handle);
+    fs::remove_dir(dir)
 }
 
 struct Worker {
@@ -443,12 +574,6 @@ impl Worker {
             dirs: vec![spec.dst_dir.clone()],
             ..Default::default()
         };
-        res.first_name = spec
-            .sources
-            .first()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned());
-
         // Measure first so the progress bar has a total. What moves by renaming counts
         // as one item: walking it would take far longer than the move.
         for src in &spec.sources {
@@ -549,7 +674,7 @@ impl Worker {
                         res.moved.push((dst.clone(), src.clone()));
                     }
                     if res.count == 1 {
-                        res.first_name = dst.file_name().map(|n| n.to_string_lossy().into_owned());
+                        res.first = Some(dst.clone());
                     }
                 }
                 Ok(Err(e)) => res.errors.push(format!("{}: {e}", name.to_string_lossy())),
@@ -1151,7 +1276,7 @@ mod tests {
             (ConflictChoice::Cancel, false),
         );
         assert_eq!((asked, res.count), (0, 1));
-        assert_eq!(res.first_name.as_deref(), Some("doc (Snapshot).txt"));
+        assert_eq!(res.first, Some(live.join("doc (Snapshot).txt")));
         let copy = live.join("doc (Snapshot).txt");
         assert_eq!(fs::read_to_string(&copy).unwrap(), "old");
         let meta = fs::metadata(&copy).unwrap();

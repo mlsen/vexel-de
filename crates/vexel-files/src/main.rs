@@ -22,6 +22,7 @@ mod scan_worker;
 mod search;
 mod snapshot_ui;
 mod snapshots;
+mod tasks;
 mod thumbs;
 mod trash;
 mod ui;
@@ -84,10 +85,9 @@ use wayland_client::{
 };
 
 use crate::fs_ops::{
-    discover_sidebar_places, extract_archive, filter_and_sort_entries, format_size,
-    free_space_bytes, home_dir, is_archive_path, move_entry, move_to_trash, open_in_editor,
-    open_terminal_in, open_with_default_app, permanent_delete, restore_from_trash,
-    search_recursive, FileEntry, PlaceKind, SidebarPlace, SortColumn,
+    discover_sidebar_places, filter_and_sort_entries, format_size, free_space_bytes, home_dir,
+    is_archive_path, open_in_editor, open_terminal_in, open_with_default_app, search_recursive,
+    FileEntry, PlaceKind, SidebarPlace, SortColumn,
 };
 use crate::network::{
     discover_network_mounts, find_network_mount_for_path, load_bookmarks, parse_network_uri,
@@ -378,6 +378,39 @@ impl PaneState {
             .collect()
     }
 
+    fn selected_paths(&self) -> HashSet<PathBuf> {
+        self.selected_set
+            .iter()
+            .filter_map(|&i| self.entries.get(i).map(|e| e.path.clone()))
+            .collect()
+    }
+
+    fn selected_paths_in_order(&self) -> Vec<PathBuf> {
+        self.selected_entries()
+            .into_iter()
+            .map(|e| e.path)
+            .collect()
+    }
+
+    /// After a job that started with `before` selected: selects its `result`, or the
+    /// next entry if the job took the selected ones away. Leaves everything as it is
+    /// (and returns false) if the selection was changed in the meantime.
+    fn select_result(&mut self, before: &HashSet<PathBuf>, result: Option<&Path>) -> bool {
+        let now = self.selected_paths();
+        let gone = now.is_empty()
+            && !before.is_empty()
+            && !self.entries.iter().any(|e| before.contains(&e.path));
+        if !gone && now != *before {
+            return false;
+        }
+        match result.and_then(|r| self.entries.iter().position(|e| e.path == r)) {
+            Some(i) => self.select_single(i),
+            None if gone => self.select_single(self.selected),
+            None => return false,
+        }
+        true
+    }
+
     fn restart_git(&mut self) {
         self.git = if recent::is_recent(&self.dir) || trash::is_trash_files_dir(&self.dir) {
             None
@@ -461,11 +494,7 @@ impl PaneState {
             return update(self);
         }
         let path_of = |p: &Self, i: usize| p.entries.get(i).map(|e| e.path.clone());
-        let selected: HashSet<PathBuf> = self
-            .selected_set
-            .iter()
-            .filter_map(|&i| path_of(self, i))
-            .collect();
+        let selected = self.selected_paths();
         let anchor = self.selection_anchor.and_then(|i| path_of(self, i));
         let focus = path_of(self, self.selected);
         update(self);
@@ -797,13 +826,6 @@ impl TabData {
     }
 }
 
-enum ArchiveEvent {
-    Extracted {
-        dest_dir: PathBuf,
-        result: Result<PathBuf, String>,
-    },
-}
-
 struct FilesApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -842,9 +864,6 @@ struct FilesApp {
     net_tx: Sender<NetworkEvent>,
     net_rx: Receiver<NetworkEvent>,
     net_busy: bool,
-    archive_tx: Sender<ArchiveEvent>,
-    archive_rx: Receiver<ArchiveEvent>,
-    archive_in_flight: usize,
     fileop_tx: Sender<FileOpEvent>,
     fileop_rx: Receiver<FileOpEvent>,
     job_tx: Sender<fileops::JobEvent>,
@@ -1014,7 +1033,6 @@ impl FilesApp {
 
     fn is_busy(&self) -> bool {
         self.net_busy
-            || self.archive_in_flight > 0
             || !self.jobs.is_empty()
             || self.search_in_flight
             || self.loading_hint().is_some()
@@ -1348,41 +1366,31 @@ impl FilesApp {
         let Some(op) = self.undo_stack.pop() else {
             return;
         };
-        let mut errs = Vec::new();
-        match op {
-            UndoOp::Rename { from, to } => {
-                // Never replace whatever has appeared under the old name since.
-                if let Err(e) = fs_ops::rename_noreplace(&to, &from) {
-                    errs.push(e.to_string());
-                }
-            }
+        let err = match op {
             UndoOp::Move(pairs) => {
-                for (cur, orig) in pairs.into_iter().rev() {
-                    if let Err(e) = move_entry(&cur, &orig) {
-                        errs.push(e.to_string());
-                    }
-                }
+                return self.start_task(vexel_i18n::t("ux.btn_undo"), move |ctx| {
+                    tasks::undo(pairs, false, ctx)
+                })
             }
+            UndoOp::Trash(pairs) => {
+                return self.start_task(vexel_i18n::t("ux.btn_undo"), move |ctx| {
+                    tasks::undo(pairs, true, ctx)
+                })
+            }
+            // Never replace whatever has appeared under the old name since.
+            UndoOp::Rename { from, to } => fs_ops::rename_noreplace(&to, &from)
+                .err()
+                .map(|e| e.to_string()),
             UndoOp::Renames(pairs) => {
                 let back: Vec<(PathBuf, PathBuf)> =
                     pairs.into_iter().map(|(from, to)| (to, from)).collect();
-                if let Err(e) = rename::apply(&back) {
-                    errs.push(e);
-                }
+                rename::apply(&back).err()
             }
-            UndoOp::Trash(pairs) => {
-                for (trash_p, orig_p) in pairs.into_iter().rev() {
-                    if let Err(e) = restore_from_trash(&trash_p, &orig_p) {
-                        errs.push(e);
-                    }
-                }
-            }
-        }
+        };
         self.reload_active_tab();
-        if errs.is_empty() {
-            self.set_status(vexel_i18n::t("ux.btn_undo"));
-        } else {
-            self.set_status(vexel_i18n::tf("files.status.error", &[("error", &errs[0])]));
+        match err {
+            None => self.set_status(vexel_i18n::t("ux.btn_undo")),
+            Some(e) => self.set_status(vexel_i18n::tf("files.status.error", &[("error", &e)])),
         }
     }
 
@@ -1469,11 +1477,30 @@ impl FilesApp {
         {
             spec.is_move = false;
         }
+        self.add_job(|id, tx| fileops::spawn_job(id, spec, verb, tx));
+    }
+
+    /// Runs `task` in the background; it shows in the status bar and can be cancelled.
+    pub(crate) fn start_task(
+        &mut self,
+        verb: String,
+        task: impl FnOnce(&mut fileops::TaskCtx) -> fileops::JobResult + Send + 'static,
+    ) {
+        self.add_job(|id, tx| fileops::spawn_task(id, verb, tx, task));
+    }
+
+    fn add_job(
+        &mut self,
+        spawn: impl FnOnce(u64, Sender<fileops::JobEvent>) -> fileops::JobHandle,
+    ) {
         self.next_job_id += 1;
         if self.jobs.is_empty() {
             self.busy_since = Instant::now();
         }
-        let job = fileops::spawn_job(self.next_job_id, spec, verb, self.job_tx.clone());
+        let mut job = spawn(self.next_job_id, self.job_tx.clone());
+        let pane = self.tab().active();
+        job.started_in = pane.dir.clone();
+        job.selection = pane.selected_paths();
         self.jobs.push(job);
         self.status_msg.clear();
         self.status_msg_until = None;
@@ -1518,36 +1545,39 @@ impl FilesApp {
                     if !res.moved.is_empty() {
                         self.push_undo(UndoOp::Move(res.moved));
                     }
-                    for dir in &res.dirs {
-                        self.reload_panes_in_dir(dir);
+                    if !res.trashed.is_empty() {
+                        self.push_undo(UndoOp::Trash(res.trashed));
                     }
-                    let verb = job.verb;
+                    self.reload_after_job(&res.dirs);
+                    self.select_after_job(&job, res.first.as_deref().filter(|_| res.count == 1));
                     if res.cancelled {
                         self.set_status(vexel_i18n::tf(
                             "files.ops.cancelled",
                             &[("count", &res.count.to_string())],
                         ));
                     } else if let Some(line) = res.summary {
-                        if res.count == 1 {
-                            if let Some(name) = &res.first_name {
-                                self.select_entry_by_name(name);
-                            }
-                        }
                         self.set_status(line);
                     } else if let Some(err) = res.errors.first() {
                         self.set_status(vexel_i18n::tf("files.status.error", &[("error", err)]));
-                    } else if res.count == 1 {
-                        if let Some(name) = res.first_name {
-                            self.select_entry_by_name(&name);
-                            self.set_status(format!("{verb}: {name}"));
-                        } else {
-                            self.set_status(verb);
-                        }
-                    } else if res.count > 1 {
-                        self.set_status(format!("{verb}: {}", res.count));
+                    } else if let Some(path) = res.first.filter(|_| res.count == 1) {
+                        let name = app_dialogs::file_name(&path);
+                        self.set_status(format!("{}: {name}", job.verb));
+                    } else if res.count > 0 {
+                        self.set_status(format!("{}: {}", job.verb, res.count));
                     }
                 }
             }
+        }
+    }
+
+    /// Moves the selection to the result of a finished job, but only if the user is
+    /// still where they started it with the same files selected: a selection made
+    /// meanwhile must not change under their hands.
+    fn select_after_job(&mut self, job: &fileops::JobHandle, result: Option<&Path>) {
+        let (vis, cols) = self.active_pane_dims();
+        let pane = self.tab_mut().active_mut();
+        if pane.dir == job.started_in && pane.select_result(&job.selection, result) {
+            pane.ensure_selected_visible(vis, cols);
         }
     }
 
@@ -3102,55 +3132,17 @@ impl FilesApp {
                 self.reload_all_panes();
             }
             app_dialogs::ConfirmAction::EmptyTrash => {
-                let (n, err) = trash::empty_all();
-                self.reload_all_panes();
-                match err {
-                    Some(e) => {
-                        self.set_status(vexel_i18n::tf("files.status.error", &[("error", &e)]))
-                    }
-                    None => self.set_status(vexel_i18n::tf(
-                        "files.trash.emptied",
-                        &[("count", &n.to_string())],
-                    )),
-                }
+                self.start_task(vexel_i18n::t("files.ops.deleting"), tasks::empty_trash);
             }
         }
     }
 
     fn restore_selected(&mut self) {
-        if !self.in_trash() {
-            return;
-        }
-        let entries = self.tab().active().selected_entries();
-        let (mut ok, mut last, mut first_err) = (0usize, None, None);
-        for e in entries {
-            match trash::restore(&e.path) {
-                Ok(p) => {
-                    ok += 1;
-                    last = Some(p);
-                }
-                Err(err) => {
-                    first_err.get_or_insert(err);
-                }
-            }
-        }
-        self.reload_all_panes();
-        if let Some(e) = first_err {
-            self.set_status(e);
-        } else if ok == 1 {
-            let p = last.unwrap_or_default();
-            self.set_status(vexel_i18n::tf(
-                "files.trash.restored_one",
-                &[
-                    ("name", &app_dialogs::file_name(&p)),
-                    ("dir", &p.parent().map(trash::tilde).unwrap_or_default()),
-                ],
-            ));
-        } else if ok > 1 {
-            self.set_status(vexel_i18n::tf(
-                "files.trash.restored",
-                &[("count", &ok.to_string())],
-            ));
+        let paths = self.tab().active().selected_paths_in_order();
+        if self.in_trash() && !paths.is_empty() {
+            self.start_task(vexel_i18n::t("files.trash.restore"), move |ctx| {
+                tasks::restore(&paths, ctx)
+            });
         }
     }
 
@@ -3429,46 +3421,22 @@ impl FilesApp {
             // Inside the trash, "delete" can only mean "delete for good".
             return self.request_permanent_delete_selected();
         }
-        let entries = self.tab().active().selected_entries();
-        if entries.is_empty() || self.refuse_in_snapshot(entries.iter().map(|e| &e.path)) {
+        let paths = self.tab().active().selected_paths_in_order();
+        if paths.is_empty() || self.refuse_in_snapshot(paths.iter()) {
             return;
         }
-        let mut trashed_pairs = Vec::new();
-        let mut first_err = None;
-        for entry in &entries {
-            if find_network_mount_for_path(&entry.path, &self.net_mounts).is_some() {
-                self.set_status(vexel_i18n::t("files.status.remote_delete_hint"));
-                return;
-            }
-            match move_to_trash(&entry.path) {
-                Ok(trash_p) => trashed_pairs.push((trash_p, entry.path.clone())),
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
+        // Before anything is moved: search hits and recent files can mix local files
+        // with some on a share, and nothing may go half.
+        if paths
+            .iter()
+            .any(|p| find_network_mount_for_path(p, &self.net_mounts).is_some())
+        {
+            self.set_status(vexel_i18n::t("files.status.remote_delete_hint"));
+            return;
         }
-        if !trashed_pairs.is_empty() {
-            let count = trashed_pairs.len();
-            self.push_undo(UndoOp::Trash(trashed_pairs));
-            self.reload_active_tab();
-            if let Some(err) = first_err {
-                self.set_status(err);
-            } else if count == 1 {
-                self.set_status(vexel_i18n::tf(
-                    "files.status.trashed",
-                    &[("name", &entries[0].name)],
-                ));
-            } else {
-                self.set_status(vexel_i18n::tf(
-                    "files.status.trashed",
-                    &[("name", &format!("{count} items"))],
-                ));
-            }
-        } else if let Some(err) = first_err {
-            self.set_status(err);
-        }
+        self.start_task(vexel_i18n::t("files.ops.trashing"), move |ctx| {
+            tasks::trash(&paths, ctx)
+        });
     }
 
     fn request_permanent_delete_selected(&mut self) {
@@ -3497,44 +3465,10 @@ impl FilesApp {
         let Some(paths) = self.pending_delete.take() else {
             return;
         };
-        let mut deleted = 0usize;
-        let mut first_name = String::new();
-        let mut first_err = None;
-        for p in paths {
-            if first_name.is_empty() {
-                first_name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-            }
-            let res = if p.parent().is_some_and(trash::is_trash_files_dir) {
-                trash::delete_item(&p)
-            } else {
-                permanent_delete(&p)
-            };
-            match res {
-                Ok(()) => deleted += 1,
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        self.reload_active_tab();
-        if let Some(err) = first_err {
-            self.set_status(err);
-        } else if deleted == 1 {
-            self.set_status(vexel_i18n::tf(
-                "files.status.deleted_permanent",
-                &[("name", &first_name)],
-            ));
-        } else if deleted > 1 {
-            self.set_status(vexel_i18n::tf(
-                "files.status.deleted_permanent",
-                &[("name", &format!("{deleted} items"))],
-            ));
-        }
+        self.start_task(vexel_i18n::t("files.ops.deleting"), move |ctx| {
+            tasks::delete(&paths, ctx)
+        });
+        self.dirty = true;
     }
 
     fn submit_input_mode(&mut self) {
@@ -3811,36 +3745,22 @@ impl FilesApp {
         }
     }
 
+    /// Extracts the selected archives, each next to itself (the pane may show recent
+    /// files or search hits from other folders).
     fn extract_selected_archive(&mut self) {
-        let Some(entry) = self
+        let sources: Vec<PathBuf> = self
             .tab()
             .active()
-            .entries
-            .get(self.tab().active().selected)
-            .cloned()
-        else {
-            return;
-        };
-        if entry.is_dir || !is_archive_path(&entry.path) {
+            .selected_entries()
+            .into_iter()
+            .filter(|e| !e.is_dir && is_archive_path(&e.path))
+            .map(|e| e.path)
+            .collect();
+        if sources.is_empty() {
             self.set_status(vexel_i18n::t("files.status.no_archive_selected"));
             return;
         }
-        let dest_dir = self.tab().active().dir.clone();
-        let archive_path = entry.path.clone();
-        let name = entry.name.clone();
-        self.archive_in_flight += 1;
-        self.status_msg = vexel_i18n::tf("files.status.extracting", &[("name", &name)]);
-        self.status_msg_until = None;
-        self.dirty = true;
-
-        let tx = self.archive_tx.clone();
-        let _ = std::thread::Builder::new()
-            .name("vexel-extract".into())
-            .spawn(move || {
-                let result = extract_archive(&archive_path, &dest_dir);
-                let _ = tx.send(ArchiveEvent::Extracted { dest_dir, result });
-                crate::waker::wake();
-            });
+        self.start_unpack(sources, false, false);
     }
 
     /// Opens the recursive-extract dialog for the selected archives and folders.
@@ -3860,57 +3780,54 @@ impl FilesApp {
         self.unpack_dialog(sources);
     }
 
-    pub(crate) fn start_unpack(&mut self, sources: Vec<PathBuf>, delete: bool) {
+    /// `nested`: also the archives inside the archives; `delete`: archives go afterwards.
+    pub(crate) fn start_unpack(&mut self, sources: Vec<PathBuf>, delete: bool, nested: bool) {
         let dirs: Vec<PathBuf> = sources
             .iter()
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
-        self.next_job_id += 1;
-        if self.jobs.is_empty() {
-            self.busy_since = Instant::now();
-        }
-        let job = fileops::spawn_task(
-            self.next_job_id,
-            vexel_i18n::t("files.unpack.verb"),
-            self.job_tx.clone(),
-            move |ctx| {
-                let (mut res, sum) = unpack::run(&sources, delete, ctx);
-                // The chosen archives' folders change too (deleted archives).
-                for d in dirs {
-                    if !res.dirs.contains(&d) {
-                        res.dirs.push(d);
-                    }
+        self.start_task(vexel_i18n::t("files.unpack.verb"), move |ctx| {
+            let (mut res, sum) = unpack::run(&sources, delete, nested, ctx);
+            // The chosen archives' folders change too (deleted archives).
+            for d in dirs {
+                if !res.dirs.contains(&d) {
+                    res.dirs.push(d);
                 }
-                if !res.cancelled {
-                    let mut line = if delete {
-                        vexel_i18n::tf(
-                            "files.unpack.done_deleted",
-                            &[
-                                ("count", &sum.extracted.to_string()),
-                                ("deleted", &sum.deleted.to_string()),
-                            ],
-                        )
-                    } else {
-                        vexel_i18n::tf(
-                            "files.unpack.done",
-                            &[("count", &sum.extracted.to_string())],
-                        )
-                    };
-                    if let Some(err) = res.errors.first() {
-                        line.push_str(" · ");
-                        line.push_str(&vexel_i18n::tf(
-                            "files.unpack.failed",
-                            &[("count", &res.errors.len().to_string()), ("error", err)],
-                        ));
-                    }
-                    res.summary = Some(line);
+            }
+            if !res.cancelled {
+                let mut line = if delete {
+                    vexel_i18n::tf(
+                        "files.unpack.done_deleted",
+                        &[
+                            ("count", &sum.extracted.to_string()),
+                            ("deleted", &sum.deleted.to_string()),
+                        ],
+                    )
+                } else if let Some(out) = res.first.as_ref().filter(|_| sum.extracted == 1) {
+                    vexel_i18n::tf(
+                        "files.status.extracted_to",
+                        &[("name", &app_dialogs::file_name(out))],
+                    )
+                } else {
+                    vexel_i18n::tf(
+                        "files.unpack.done",
+                        &[("count", &sum.extracted.to_string())],
+                    )
+                };
+                if sum.extracted == 0 && !res.errors.is_empty() {
+                    return res; // the error is the status line
                 }
-                res
-            },
-        );
-        self.jobs.push(job);
-        self.status_msg.clear();
-        self.dirty = true;
+                if let Some(err) = res.errors.first() {
+                    line.push_str(" · ");
+                    line.push_str(&vexel_i18n::tf(
+                        "files.unpack.failed",
+                        &[("count", &res.errors.len().to_string()), ("error", err)],
+                    ));
+                }
+                res.summary = Some(line);
+            }
+            res
+        });
     }
 
     fn compress_selected(&mut self) {
@@ -3956,39 +3873,27 @@ impl FilesApp {
                 return;
             }
         };
-        self.next_job_id += 1;
-        if self.jobs.is_empty() {
-            self.busy_since = Instant::now();
-        }
-        let job = fileops::spawn_task(
-            self.next_job_id,
-            vexel_i18n::t("files.compress.verb"),
-            self.job_tx.clone(),
-            move |ctx| {
-                let cancel = ctx.cancel_flag();
-                let (bytes, items) = sources.iter().fold((0, 0), |(b, i), s| {
-                    let (b2, i2) = fileops::measure(s, &cancel);
-                    (b + b2, i + i2)
-                });
-                ctx.progress.total_bytes = bytes;
-                ctx.progress.total_items = items;
-                ctx.report(true);
-                let mut res = fileops::JobResult::default();
-                match archive::create(&sources, &out, format, ctx) {
-                    Ok(()) => {
-                        res.count = 1;
-                        res.first_name = out.file_name().map(|n| n.to_string_lossy().into_owned());
-                    }
-                    Err(_) if ctx.cancelled() => res.cancelled = true,
-                    Err(e) => res.errors.push(e),
+        self.start_task(vexel_i18n::t("files.compress.verb"), move |ctx| {
+            let cancel = ctx.cancel_flag();
+            let (bytes, items) = sources.iter().fold((0, 0), |(b, i), s| {
+                let (b2, i2) = fileops::measure(s, &cancel);
+                (b + b2, i + i2)
+            });
+            ctx.progress.total_bytes = bytes;
+            ctx.progress.total_items = items;
+            ctx.report(true);
+            let mut res = fileops::JobResult::default();
+            match archive::create(&sources, &out, format, ctx) {
+                Ok(()) => {
+                    res.count = 1;
+                    res.first = Some(out);
                 }
-                res.dirs.push(dest_dir);
-                res
-            },
-        );
-        self.jobs.push(job);
-        self.status_msg.clear();
-        self.dirty = true;
+                Err(_) if ctx.cancelled() => res.cancelled = true,
+                Err(e) => res.errors.push(e),
+            }
+            res.dirs.push(dest_dir);
+            res
+        });
     }
 
     /// Re-reads every pane of every tab (after changes in several folders).
@@ -4004,43 +3909,26 @@ impl FilesApp {
         self.dirty = true;
     }
 
-    fn reload_panes_in_dir(&mut self, dir: &Path) {
+    /// Re-reads the panes that show one of `dirs`, which a job has changed, or a list
+    /// of files from anywhere.
+    fn reload_after_job(&mut self, dirs: &[PathBuf]) {
         let show = self.show_hidden;
-        for tab in &mut self.tabs {
-            for pane in &mut tab.panes {
-                if pane.dir == dir {
-                    pane.reload(show);
-                }
+        // The trash place also shows the trashes of other drives.
+        let trash = dirs
+            .iter()
+            .any(|d| trash::is_trash_files_dir(d))
+            .then(|| trash::home_trash().files);
+        for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            if dirs.contains(&pane.dir)
+                || Some(&pane.dir) == trash.as_ref()
+                || recent::is_recent(&pane.dir)
+            {
+                pane.reload_keep_selection(show);
             }
         }
+        self.refresh_mounts();
         self.refresh_free_space();
         self.dirty = true;
-    }
-
-    fn drain_archive_events(&mut self) {
-        while let Ok(ev) = self.archive_rx.try_recv() {
-            self.archive_in_flight = self.archive_in_flight.saturating_sub(1);
-            match ev {
-                ArchiveEvent::Extracted { dest_dir, result } => match result {
-                    Ok(out_dir) => {
-                        self.reload_panes_in_dir(&dest_dir);
-                        let out_name = out_dir
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if self.tab().active().dir == dest_dir && !out_name.is_empty() {
-                            self.select_entry_by_name(&out_name);
-                        }
-                        self.set_status(vexel_i18n::tf(
-                            "files.status.extracted_to",
-                            &[("name", &out_name)],
-                        ));
-                    }
-                    Err(e) => self.set_status(e),
-                },
-            }
-        }
     }
 
     /// Folder a drop at `(x, y)` goes to: a folder row, the sidebar / breadcrumbs, or the
@@ -6059,7 +5947,6 @@ fn main() {
     let net_mounts = discover_network_mounts();
     let net_bookmarks = load_bookmarks();
     let (net_tx, net_rx) = mpsc::channel::<NetworkEvent>();
-    let (archive_tx, archive_rx) = mpsc::channel::<ArchiveEvent>();
     let (fileop_tx, fileop_rx) = mpsc::channel::<FileOpEvent>();
     let (job_tx, job_rx) = mpsc::channel::<fileops::JobEvent>();
     let (dnd_tx, dnd_rx) = mpsc::channel::<dnd::DndEvent>();
@@ -6130,9 +6017,6 @@ fn main() {
         net_tx,
         net_rx,
         net_busy: false,
-        archive_tx,
-        archive_rx,
-        archive_in_flight: 0,
         fileop_tx,
         fileop_rx,
         job_tx,
@@ -6242,7 +6126,6 @@ fn main() {
             app.dirty = true;
         }
         app.drain_network_events();
-        app.drain_archive_events();
         app.drain_fileop_events();
         app.drain_job_events();
         app.drain_dnd_events();
@@ -6551,6 +6434,33 @@ mod tests {
         fs::write(root.join("sub/s"), "x").unwrap();
         p.navigate(root.join("sub"), false);
         assert_eq!(selected(&p), ["s"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_finished_job_leaves_a_changed_selection_alone() {
+        let (root, mut p) = pane_with("jobsel", &["a", "b", "c", "new"]);
+        let path = |n: &str| root.join(n);
+        // Still as at the start: the result gets selected.
+        p.select_single(0);
+        let before = p.selected_paths();
+        assert!(p.select_result(&before, Some(&path("new"))));
+        assert_eq!(selected(&p), ["new"]);
+        // Something else was selected meanwhile.
+        p.select_single(1);
+        p.toggle_select(2);
+        assert!(!p.select_result(&before, Some(&path("new"))));
+        assert_eq!(selected(&p), ["b", "c"]);
+        // A result in another folder.
+        let before = p.selected_paths();
+        assert!(!p.select_result(&before, Some(Path::new("/elsewhere/new"))));
+        assert_eq!(selected(&p), ["b", "c"]);
+        // The selected files were trashed: on to the next one.
+        fs::remove_file(path("b")).unwrap();
+        fs::remove_file(path("c")).unwrap();
+        p.reload_keep_selection(false);
+        assert!(p.select_result(&before, None));
+        assert_eq!(selected(&p), ["new"]);
         let _ = fs::remove_dir_all(&root);
     }
 }

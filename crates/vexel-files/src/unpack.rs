@@ -315,8 +315,14 @@ fn enqueue(
 }
 
 /// Runs the whole recursive extraction. `roots` are archives (any supported format)
-/// or folders (searched for container archives).
-pub fn run(roots: &[PathBuf], delete: bool, ctx: &mut TaskCtx) -> (JobResult, Summary) {
+/// or folders (searched for container archives). Without `nested` archives inside the
+/// archives stay as they are.
+pub fn run(
+    roots: &[PathBuf],
+    delete: bool,
+    nested: bool,
+    ctx: &mut TaskCtx,
+) -> (JobResult, Summary) {
     let mut res = JobResult::default();
     let mut sum = Summary::default();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -363,9 +369,7 @@ pub fn run(roots: &[PathBuf], delete: bool, ctx: &mut TaskCtx) -> (JobResult, Su
         match result {
             Ok(out) => {
                 sum.extracted += 1;
-                if res.first_name.is_none() {
-                    res.first_name = out.file_name().map(|n| n.to_string_lossy().into_owned());
-                }
+                res.first.get_or_insert_with(|| out.clone());
                 if !dirs.contains(&dest) {
                     dirs.push(dest.clone());
                 }
@@ -379,7 +383,7 @@ pub fn run(roots: &[PathBuf], delete: bool, ctx: &mut TaskCtx) -> (JobResult, Su
                         }
                     }
                 }
-                if depth + 1 < MAX_DEPTH {
+                if nested && depth + 1 < MAX_DEPTH {
                     let mut found = Vec::new();
                     find_archives(&out, ctx, &mut found);
                     for f in found {
@@ -549,6 +553,7 @@ mod tests {
         let (res, sum) = run(
             &[tmp.join("outer.tar.gz"), tmp.join("broken.tar.gz")],
             true,
+            true,
             &mut ctx,
         );
         assert_eq!(
@@ -573,10 +578,24 @@ mod tests {
         fs::write(dir.join("sub/a.txt"), b"a").unwrap();
         tar_gz(&dir.join("sub"), "a.tar.gz", &["a.txt"]);
         fs::remove_file(dir.join("sub/a.txt")).unwrap();
-        let (res, sum) = run(std::slice::from_ref(&dir), false, &mut ctx);
+        let (res, sum) = run(std::slice::from_ref(&dir), false, true, &mut ctx);
         assert_eq!(sum.extracted, 1, "{:?}", res.errors);
         assert!(dir.join("sub/a.tar.gz").is_file());
         assert!(dir.join("sub/a/a.txt").is_file());
+
+        // "Extract here": several archives, each next to itself, inner ones stay.
+        fs::write(tmp.join("inner.tar.gz"), b"inner").unwrap();
+        tar_gz(&tmp, "x.tar.gz", &["inner.tar.gz"]);
+        let (res, sum) = run(
+            &[dir.join("sub/a.tar.gz"), tmp.join("x.tar.gz")],
+            false,
+            false,
+            &mut ctx,
+        );
+        assert_eq!((sum.extracted, sum.failed), (2, 0), "{:?}", res.errors);
+        assert_eq!(res.first, Some(dir.join("sub/a (1)")));
+        assert!(dir.join("sub/a (1)/a.txt").is_file());
+        assert!(tmp.join("x/inner.tar.gz").is_file());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

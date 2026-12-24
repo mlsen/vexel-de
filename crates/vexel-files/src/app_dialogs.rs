@@ -1281,7 +1281,7 @@ impl FilesApp {
                         d.error = None;
                         if let Some(dir) = d.paths[0].parent() {
                             let dir = dir.to_path_buf();
-                            self.reload_panes_in_dir(&dir);
+                            self.reload_after_job(&[dir]);
                         }
                     }
                     Err(e) => d.error = Some(e.to_string()),
@@ -1445,7 +1445,7 @@ impl FilesApp {
             DlgEvent::Submit | DlgEvent::Button(BTN_OK) => {
                 LAST_UNPACK_DELETE.store(d.delete, std::sync::atomic::Ordering::Relaxed);
                 let (sources, delete) = (std::mem::take(&mut d.sources), d.delete);
-                self.start_unpack(sources, delete);
+                self.start_unpack(sources, delete, true);
                 None
             }
             _ => Some(state),

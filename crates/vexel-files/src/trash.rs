@@ -4,11 +4,15 @@
 
 use std::env;
 use std::fs;
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::fs_ops::{home_dir, move_entry, unique_dest_path, FileEntry};
+use crate::fs_ops::{home_dir, unique_dest_path, FileEntry};
+
+/// Moves an item to a free name (see [`crate::fileops::move_item`]).
+pub type Mover<'a> = &'a mut dyn FnMut(&Path, &Path) -> io::Result<()>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashDir {
@@ -337,7 +341,7 @@ fn now_local() -> String {
 
 /// Moves `path` into the matching trash and writes its `.trashinfo`.
 /// Returns the item's new location.
-pub fn trash(path: &Path) -> Result<PathBuf, String> {
+pub fn trash(path: &Path, mv: Mover) -> Result<PathBuf, String> {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -388,29 +392,36 @@ pub fn trash(path: &Path) -> Result<PathBuf, String> {
         percent_encode(&stored),
         now_local()
     );
-    if let Err(e) = fs::write(&info_file, info) {
+    if let Err(e) = fs::write(&info_file, &info) {
         let _ = fs::remove_file(&info_file);
         return Err(e.to_string());
     }
-    if let Err(e) = move_entry(&path, &dst) {
-        let _ = fs::remove_file(&info_file);
+    if let Err(e) = mv(&path, &dst) {
+        // Copied over but not deleted at its old place: that copy keeps its info.
+        if fs::symlink_metadata(&dst).is_err() {
+            let _ = fs::remove_file(&info_file);
+        }
         return Err(vexel_i18n::tf(
             "files.trash.err_move",
             &[("error", &e.to_string())],
         ));
+    }
+    if fs::symlink_metadata(&info_file).is_err() {
+        // The trash was emptied while a big item was still on its way.
+        fs::write(&info_file, &info).map_err(|e| e.to_string())?;
     }
     Ok(dst)
 }
 
 /// Puts a trashed item back where it came from (a unique sibling name if that
 /// place is taken; missing parent folders are recreated). Returns the new path.
-pub fn restore(item: &Path) -> Result<PathBuf, String> {
+pub fn restore(item: &Path, mv: Mover) -> Result<PathBuf, String> {
     let info = read_info(item).ok_or_else(|| vexel_i18n::t("files.trash.err_no_info"))?;
-    restore_to(item, &info.orig)
+    restore_to(item, &info.orig, mv)
 }
 
 /// Moves `item` from a trash to `orig` and drops its `.trashinfo`.
-pub fn restore_to(item: &Path, orig: &Path) -> Result<PathBuf, String> {
+pub fn restore_to(item: &Path, orig: &Path, mv: Mover) -> Result<PathBuf, String> {
     if fs::symlink_metadata(item).is_err() {
         return Err(vexel_i18n::tf(
             "files.status.path_not_found",
@@ -431,42 +442,35 @@ pub fn restore_to(item: &Path, orig: &Path) -> Result<PathBuf, String> {
         orig.to_path_buf()
     };
     let trash = trash_of_item(item);
-    move_entry(item, &target)
-        .map_err(|e| vexel_i18n::tf("files.status.error", &[("error", &e.to_string())]))?;
+    mv(item, &target).map_err(|e| format!("{name}: {e}"))?;
     if let (Some(t), Some(n)) = (trash, item.file_name()) {
         let _ = fs::remove_file(t.info_file(&n.to_string_lossy()));
     }
     Ok(target)
 }
 
-fn remove_any(p: &Path) -> std::io::Result<()> {
-    match fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => crate::fs_ops::remove_dir_all_force(p),
-        Ok(_) => fs::remove_file(p),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-/// Deletes a trashed item for good, including its `.trashinfo`.
-pub fn delete_item(item: &Path) -> Result<(), String> {
-    remove_any(item).map_err(|e| e.to_string())?;
+/// Removes the `.trashinfo` of an item that was deleted for good.
+pub fn drop_info(item: &Path) {
     if let (Some(t), Some(n)) = (trash_of_item(item), item.file_name()) {
         let _ = fs::remove_file(t.info_file(&n.to_string_lossy()));
     }
-    Ok(())
 }
 
-/// Empties every trash directory. Returns the number of removed items and the
-/// first error, if any.
-pub fn empty_all() -> (usize, Option<String>) {
+/// Empties every trash directory, deleting each item with `rm`; stops when that is
+/// interrupted (cancelled). Returns the number of removed items and the first error,
+/// if any.
+pub fn empty_all(rm: &mut dyn FnMut(&Path) -> io::Result<()>) -> (usize, Option<String>) {
     let mut removed = 0;
     let mut first_err = None;
     for t in all_trash_dirs() {
         if let Ok(rd) = fs::read_dir(&t.files) {
             for e in rd.flatten() {
-                match remove_any(&e.path()) {
+                match rm(&e.path()) {
                     Ok(()) => removed += 1,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                        return (removed, first_err)
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => {
                         first_err.get_or_insert_with(|| err.to_string());
                     }
@@ -514,6 +518,13 @@ mod tests {
         fs::create_dir_all(base.join("data/sub")).unwrap();
         // Run against a private XDG_DATA_HOME (tests in this module only).
         std::env::set_var("XDG_DATA_HOME", base.join("share"));
+        let mut ctx = crate::fileops::test_task_ctx(std::sync::mpsc::channel().0);
+        let mut mv = |a: &Path, b: &Path| crate::fileops::move_item(a, b, &mut ctx);
+        let mut trash = |p: &Path| super::trash(p, &mut mv);
+        let mut ctx2 = crate::fileops::test_task_ctx(std::sync::mpsc::channel().0);
+        let mut mv2 = |a: &Path, b: &Path| crate::fileops::move_item(a, b, &mut ctx2);
+        let mut restore = |p: &Path| super::restore(p, &mut mv2);
+        let mut ctx3 = crate::fileops::test_task_ctx(std::sync::mpsc::channel().0);
         let f = base.join("data/sub/a.txt");
         fs::write(&f, "x").unwrap();
         let t1 = trash(&f).unwrap();
@@ -549,9 +560,12 @@ mod tests {
         assert_eq!(fs::metadata(&ro).unwrap().mode() & 0o777, 0o555);
         // ... and deleted from the trash for good.
         let t3 = trash(&ro).unwrap();
-        delete_item(&t3).expect("read-only folder deleted from the trash");
+        let res = crate::tasks::delete(std::slice::from_ref(&t3), &mut ctx3);
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        assert!(read_info(&t3).is_none());
         assert!(!t3.exists());
-        assert_eq!(empty_all(), (2, None));
+        let res = crate::tasks::empty_trash(&mut ctx3);
+        assert_eq!((res.count, res.errors.len()), (2, 0));
         assert_eq!(count(), 0);
         assert_eq!(fs::read_dir(home_trash().info).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&base);

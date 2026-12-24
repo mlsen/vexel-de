@@ -533,34 +533,6 @@ pub fn unique_dest_path(dest_dir: &Path, name: &str) -> PathBuf {
 
 const MAX_COPY_DEPTH: usize = 128;
 
-fn copy_recursive_inner(src: &Path, dst: &Path, depth: usize) -> io::Result<()> {
-    if depth >= MAX_COPY_DEPTH {
-        return Err(io::Error::other("maximum directory copy depth exceeded"));
-    }
-    let meta = fs::symlink_metadata(src)?;
-    if meta.file_type().is_symlink() {
-        let target = fs::read_link(src)?;
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, dst)?;
-        }
-        return Ok(());
-    }
-    if meta.is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            copy_recursive_inner(&entry.path(), &dst.join(entry.file_name()), depth + 1)?;
-        }
-    } else if meta.is_file() {
-        fs::copy(src, dst)?;
-    } else {
-        // fs::copy would open a FIFO and block until a writer appears.
-        copy_special_node(src, dst, &meta)?;
-    }
-    Ok(())
-}
-
 /// Copies a non-regular, non-directory entry: FIFOs are recreated; sockets and
 /// device nodes are an error (they cannot be copied as data, and a move must
 /// then keep its source).
@@ -582,31 +554,6 @@ pub fn copy_special_node(src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Res
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
-        if let Ok(canon_src) = fs::canonicalize(src) {
-            let dst_parent_canon = dst
-                .parent()
-                .and_then(|p| fs::canonicalize(p).ok())
-                .map(|p| match dst.file_name() {
-                    Some(name) => p.join(name),
-                    None => p,
-                });
-            let dst_canon = fs::canonicalize(dst).ok().or(dst_parent_canon);
-            if let Some(d) = dst_canon {
-                if d == canon_src || d.starts_with(&canon_src) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "cannot copy a directory into itself",
-                    ));
-                }
-            }
-        }
-    }
-    copy_recursive_inner(src, dst, 0)
 }
 
 /// Renames `src` to `dst` but never replaces an existing `dst` (`renameat2` with
@@ -698,33 +645,17 @@ fn unescape_octal(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Moves `src` to `dst` without replacing anything at `dst`. Only when the two are
-/// on different filesystems (EXDEV) does it copy and then delete the source; any
-/// other rename error is returned as is.
-pub fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
-    with_movable_dir(src, dst, move_entry_inner)
-}
-
-/// [`rename_noreplace`] that also moves read-only folders of ours.
+/// [`rename_noreplace`] that also moves read-only folders of ours. A folder can only
+/// move to another parent if it is writable itself (its `..` entry changes), so one of
+/// ours (a copy from /nix/store, Go's module cache) is made writable for the move and
+/// gets its mode back.
 pub fn rename_dir_aware(src: &Path, dst: &Path) -> io::Result<()> {
-    with_movable_dir(src, dst, rename_noreplace)
-}
-
-/// Runs `mv` (which moves `src` to `dst`) and helps it over read-only folders: a folder
-/// can only move to another parent if it is writable itself (its `..` entry changes).
-/// One of ours (a copy from /nix/store, Go's module cache) is made writable for the
-/// move and gets its mode back.
-fn with_movable_dir(
-    src: &Path,
-    dst: &Path,
-    mv: impl Fn(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    match mv(src, dst) {
+    match rename_noreplace(src, dst) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             let Some(mode) = make_own_dir_writable(src) else {
                 return Err(e);
             };
-            let res = mv(src, dst);
+            let res = rename_noreplace(src, dst);
             let _ = set_mode(if res.is_ok() { dst } else { src }, mode);
             res
         }
@@ -746,51 +677,6 @@ pub fn make_own_dir_writable(dir: &Path) -> Option<u32> {
 
 pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-fn move_entry_inner(src: &Path, dst: &Path) -> io::Result<()> {
-    match rename_noreplace(src, dst) {
-        Ok(()) => return Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
-        Err(e) => return Err(e),
-    }
-    if fs::symlink_metadata(dst).is_ok() {
-        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-    }
-    if is_mount_point(src) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "is a mount point",
-        ));
-    }
-    // Cross-filesystem fallback: copy + delete (never follow symlinks!)
-    let meta = fs::symlink_metadata(src)?;
-    if let Err(e) = copy_recursive(src, dst) {
-        // dst did not exist before: drop the partial copy, keep the source.
-        let _ = if fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir()) {
-            remove_dir_all_force(dst)
-        } else {
-            fs::remove_file(dst)
-        };
-        return Err(e);
-    }
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        remove_dir_all_force(src)?;
-    } else {
-        fs::remove_file(src)?;
-    }
-    Ok(())
-}
-
-/// Moves a file or directory to the Freedesktop trash (see [`crate::trash`]).
-pub fn move_to_trash(path: &Path) -> Result<PathBuf, String> {
-    crate::trash::trash(path)
-}
-
-/// Restores a previously trashed item back to its original path (or a unique sibling if occupied)
-/// and removes the corresponding `.trashinfo` metadata file.
-pub fn restore_from_trash(trash_path: &Path, orig_path: &Path) -> Result<PathBuf, String> {
-    crate::trash::restore_to(trash_path, orig_path)
 }
 
 /// `fs::remove_dir_all` that also gets rid of trees with read-only folders (copies
@@ -830,21 +716,6 @@ fn make_dirs_writable(dir: &Path, depth: usize) {
         if e.file_type().is_ok_and(|t| t.is_dir()) {
             make_dirs_writable(&e.path(), depth + 1);
         }
-    }
-}
-
-/// Permanently deletes a file or directory (useful on SMB/NFS shares to avoid copying to local Trash).
-pub fn permanent_delete(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| vexel_i18n::tf("files.err.delete_failed", &[("error", &e.to_string())]))?;
-    if meta.is_dir() {
-        remove_dir_all_force(path).map_err(|e| {
-            vexel_i18n::tf("files.err.delete_dir_failed", &[("error", &e.to_string())])
-        })
-    } else {
-        fs::remove_file(path).map_err(|e| {
-            vexel_i18n::tf("files.err.delete_file_failed", &[("error", &e.to_string())])
-        })
     }
 }
 
@@ -1148,6 +1019,11 @@ fn build_extract_commands(archive: &Path, staging_dir: &Path) -> Vec<Command> {
     }
 }
 
+#[cfg(test)]
+pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    extract_archive_with(archive, dest_dir, &|| false)
+}
+
 /// Smart-extracts an archive into `dest_dir`:
 /// - Extracts into a hidden staging directory on the same filesystem.
 /// - If the archive contains a single top-level directory (ignoring macOS `__MACOSX`),
@@ -1155,11 +1031,7 @@ fn build_extract_commands(archive: &Path, staging_dir: &Path) -> Vec<Command> {
 /// - Otherwise renames the staging directory to `<archive_stem>` (no tarbomb clutter).
 /// - Existing folders are never overwritten (`unique_dir_path`).
 /// - A later volume of a multi-volume set (`x.part2.rar`) extracts through the first.
-pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
-    extract_archive_with(archive, dest_dir, &|| false)
-}
-
-/// [`extract_archive`] that stops (and cleans up) once `cancel` returns true.
+/// - Stops (and cleans up) once `cancel` returns true.
 pub fn extract_archive_with(
     archive: &Path,
     dest_dir: &Path,
@@ -1470,7 +1342,7 @@ mod tests {
         fs::set_permissions(tree.join("a/b"), ro.clone()).unwrap();
         fs::set_permissions(tree.join("a"), ro).unwrap();
 
-        permanent_delete(&tree).expect("read-only folders are deleted too");
+        remove_dir_all_force(&tree).expect("read-only folders are deleted too");
         assert!(!tree.exists());
         assert!(outside.join("keep").is_file());
         let mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
