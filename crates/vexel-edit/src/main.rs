@@ -361,9 +361,7 @@ impl EditApp {
             self.exit = true;
             return;
         }
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        }
+        self.active_tab = active_after_close(self.active_tab, idx, self.tabs.len());
         self.dirty = true;
     }
 
@@ -2092,6 +2090,13 @@ impl ProvidesRegistryState for EditApp {
     registry_handlers![OutputState, SeatState];
 }
 
+/// The tab to show after tab `closed` is gone and `left` are left: the same one as before,
+/// or the next one if it was the one that closed.
+fn active_after_close(active: usize, closed: usize, left: usize) -> usize {
+    let active = if closed < active { active - 1 } else { active };
+    active.min(left.saturating_sub(1))
+}
+
 /// Expand a leading `~` / `~/` in an ex-command path to `$HOME`, as a shell
 /// would; without it `:w ~/x` created a directory literally named `~`.
 fn expand_path(arg: &str) -> PathBuf {
@@ -2367,9 +2372,19 @@ fn main() {
 }
 
 #[cfg(test)]
-mod expand_path_tests {
-    use super::expand_path;
+mod tests {
+    use super::{active_after_close, expand_path};
     use std::path::PathBuf;
+
+    #[test]
+    fn closing_a_tab_keeps_the_active_one() {
+        // Three tabs, the second is active.
+        assert_eq!(active_after_close(1, 0, 2), 0, "left of it");
+        assert_eq!(active_after_close(1, 2, 2), 1, "right of it");
+        assert_eq!(active_after_close(1, 1, 2), 1, "itself: the next one");
+        assert_eq!(active_after_close(2, 2, 2), 1, "the last one");
+        assert_eq!(active_after_close(2, 0, 2), 1);
+    }
 
     #[test]
     fn expands_leading_tilde_only() {
