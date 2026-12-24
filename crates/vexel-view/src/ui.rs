@@ -1,6 +1,7 @@
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
-    draw_choice_modal, draw_confirm_modal, Canvas, Color, TextAlign, TextEngine, TextStyle, UiRect,
+    draw_choice_modal, draw_confirm_modal, Canvas, Color, ModalFocus, TextAlign, TextEngine,
+    TextStyle, UiRect,
 };
 
 use crate::loader::{DecodedImage, ExifTag};
@@ -55,6 +56,39 @@ pub enum Question {
     CopyInstead,
     /// Another program has changed the file: overwrite it all the same?
     ReplaceChanged,
+}
+
+impl Question {
+    /// The answers as their buttons stand, from left to right.
+    fn answers(self) -> &'static [Answer] {
+        match self {
+            Question::ReplaceChanged => &[Answer::Cancel, Answer::Copy, Answer::Confirm],
+            _ => &[Answer::Cancel, Answer::Confirm],
+        }
+    }
+
+    /// The button Enter presses at first: never one that loses edits or replaces what
+    /// another program has written.
+    pub fn first_focus(self) -> Answer {
+        match self {
+            Question::Discard => Answer::Cancel,
+            Question::CopyInstead => Answer::Confirm,
+            Question::ReplaceChanged => Answer::Copy,
+        }
+    }
+
+    /// The button `by` places further right; `wrap` goes on at the other end.
+    pub fn move_focus(self, from: Answer, by: isize, wrap: bool) -> Answer {
+        let answers = self.answers();
+        let last = answers.len() as isize - 1;
+        let at = answers.iter().position(|a| *a == from).unwrap_or(0) as isize + by;
+        let at = if wrap {
+            at.rem_euclid(last + 1)
+        } else {
+            at.clamp(0, last)
+        };
+        answers[at as usize]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +217,8 @@ pub struct ViewRenderer {
     pub hit_zones: Vec<(Rect, ViewHit)>,
     pub hovered: Option<ViewHit>,
     pub hovered_answer: Option<Answer>,
+    /// The button of the open question that Enter presses.
+    pub focused_answer: Answer,
     pub answer_rects: Vec<(UiRect, Answer)>,
     pub render_scale: f32,
     pub viewport_phys: Rect,
@@ -207,6 +243,7 @@ impl ViewRenderer {
             hit_zones: Vec::new(),
             hovered: None,
             hovered_answer: None,
+            focused_answer: Answer::Cancel,
             answer_rects: Vec::new(),
             render_scale: 2.0,
             viewport_phys: Rect {
@@ -657,6 +694,10 @@ impl ViewRenderer {
                 );
                 vec![(confirm, Answer::Confirm), (cancel, Answer::Cancel)]
             };
+            let focused = |(_, answer): &&(UiRect, Answer)| *answer == self.focused_answer;
+            if let Some((rect, _)) = self.answer_rects.iter().find(focused) {
+                ModalFocus::Confirm.draw(canvas, *rect, *rect, s, theme);
+            }
         }
 
         RenderDamage::Full
@@ -1367,6 +1408,23 @@ fn format_bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_alone_never_loses_anything() {
+        use Answer::{Cancel, Confirm, Copy};
+        assert_eq!(Question::Discard.first_focus(), Cancel);
+        assert_eq!(Question::ReplaceChanged.first_focus(), Copy);
+        // Arrows stop at the ends, Tab goes round.
+        assert_eq!(Question::Discard.move_focus(Cancel, 1, false), Confirm);
+        assert_eq!(Question::Discard.move_focus(Confirm, 1, false), Confirm);
+        assert_eq!(Question::Discard.move_focus(Confirm, 1, true), Cancel);
+        assert_eq!(Question::ReplaceChanged.move_focus(Copy, 1, false), Confirm);
+        assert_eq!(Question::ReplaceChanged.move_focus(Copy, -1, false), Cancel);
+        assert_eq!(
+            Question::ReplaceChanged.move_focus(Cancel, -1, true),
+            Confirm
+        );
+    }
 
     fn test_theme() -> Theme {
         toml::from_str(include_str!("../../../themes/catppuccin-frappe.toml")).expect("valid theme")

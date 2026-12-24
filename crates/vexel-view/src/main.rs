@@ -75,6 +75,8 @@ enum PendingAction {
     Step(isize),
     Jump(usize),
     Close,
+    /// Save over the original.
+    Save,
 }
 
 /// A question the user has to answer before anything else happens.
@@ -404,13 +406,31 @@ impl ViewApp {
                 self.load_current();
             }
             PendingAction::Close => self.exit = true,
+            PendingAction::Save => self.save_overwrite(),
         }
     }
 
     fn ask(&mut self, dialog: Dialog) {
         self.dialog = Some(dialog);
         self.renderer.hovered_answer = None;
+        self.renderer.focused_answer = dialog.question().first_focus();
         self.held_nav = None;
+        self.dirty = true;
+    }
+
+    /// Enter and Space press the button with the ring, Tab and the arrows move it.
+    fn dialog_key(&mut self, dialog: Dialog, sym: Keysym) {
+        let focus = self.renderer.focused_answer;
+        let (by, wrap) = match sym {
+            Keysym::Escape => return self.answer_dialog(Answer::Cancel),
+            Keysym::Return | Keysym::KP_Enter | Keysym::space => return self.answer_dialog(focus),
+            Keysym::Tab => (1, true),
+            Keysym::ISO_Left_Tab => (-1, true),
+            Keysym::Left => (-1, false),
+            Keysym::Right => (1, false),
+            _ => return,
+        };
+        self.renderer.focused_answer = dialog.question().move_focus(focus, by, wrap);
         self.dirty = true;
     }
 
@@ -844,6 +864,11 @@ impl ViewApp {
             self.set_status(vexel_i18n::t("view.status_nothing_to_save"));
             return;
         }
+        if self.saver.running().is_some() {
+            // One at a time: these edits are written once the running one is done.
+            self.after_save.get_or_insert(PendingAction::Save);
+            return;
+        }
         self.start_save(SaveJob::Overwrite { force: false });
     }
 
@@ -897,8 +922,11 @@ impl ViewApp {
             Err(SaveError::ManyImages) => return self.ask(Dialog::CopyInstead),
             Err(SaveError::Failed(msg)) => return self.set_status(msg),
         }
-        if let Some(action) = next {
-            self.request(action);
+        match next {
+            Some(PendingAction::Save) if !self.session.modified() => {}
+            Some(PendingAction::Save) => self.save_overwrite(),
+            Some(action) => self.request(action),
+            None => {}
         }
     }
 
@@ -1327,18 +1355,8 @@ impl KeyboardHandler for ViewApp {
         let ctrl = self.modifiers.ctrl;
         let shift = self.modifiers.shift;
 
-        if self.dialog.is_some() {
-            match event.keysym {
-                Keysym::Escape => self.answer_dialog(Answer::Cancel),
-                // Enter never replaces what another program has written.
-                Keysym::Return | Keysym::KP_Enter
-                    if self.dialog == Some(Dialog::ReplaceChanged) =>
-                {
-                    self.answer_dialog(Answer::Copy)
-                }
-                Keysym::Return | Keysym::KP_Enter => self.answer_dialog(Answer::Confirm),
-                _ => {}
-            }
+        if let Some(dialog) = self.dialog {
+            self.dialog_key(dialog, event.keysym);
             return;
         }
 
