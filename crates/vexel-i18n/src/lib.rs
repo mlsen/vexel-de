@@ -722,6 +722,30 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Names the keys of a shortcut as they are printed on the keyboards of the active locale,
+/// e.g. `Ctrl+Shift+Del` -> `Strg+Umschalt+Entf`. For display only.
+pub fn key_combo(combo: &str) -> String {
+    combo
+        .split('+')
+        .map(|part| {
+            let key = match part.trim() {
+                "Ctrl" => "keys.ctrl",
+                "Shift" => "keys.shift",
+                "Del" | "Delete" => "keys.del",
+                "Space" => "keys.space",
+                "Insert" => "keys.insert",
+                "Home" => "keys.home",
+                "End" => "keys.end",
+                "PageUp" => "keys.page_up",
+                "PageDown" => "keys.page_down",
+                _ => return part.to_string(),
+            };
+            part.replace(part.trim(), &t(key))
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 fn apply_date_template(
     tpl: &str,
     meta: &LocaleMeta,
@@ -1107,6 +1131,10 @@ ui {
         );
         assert_eq!(format_time(9, 5), "09:05");
         assert_eq!(format_decimal(12.5, 1), "12,5");
+        assert_eq!(key_combo("Ctrl+Shift+Del"), "Strg+Umschalt+Entf");
+        assert_eq!(key_combo("Super + Space"), "Super + Leertaste");
+        assert_eq!(key_combo("Ctrl++"), "Strg++");
+        assert_eq!(key_combo("F2"), "F2");
 
         let entries = vec![
             ("Name".to_string(), "Files".to_string()),
@@ -1122,6 +1150,7 @@ ui {
             "Saturday, December 12, 2026"
         );
         assert_eq!(format_decimal(12.5, 1), "12.5");
+        assert_eq!(key_combo("Ctrl+Shift+Del"), "Ctrl+Shift+Del");
         assert_eq!(pick_desktop_localized(&entries, "Name"), Some("Files"));
     }
 

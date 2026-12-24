@@ -344,7 +344,10 @@ mod tests {
         );
         let v = volumes_from(&objects);
         assert_eq!(v.len(), 2);
-        assert_eq!(v[0].label, "SanDisk Ultra (8.0 GiB)");
+        assert_eq!(
+            v[0].label,
+            format!("SanDisk Ultra ({})", crate::fs_ops::format_size(8 << 30))
+        );
         assert_eq!(v[0].mount_point, None);
         assert_eq!(v[1].label, "STICK");
         assert_eq!(v[1].device, "/dev/sdb1");

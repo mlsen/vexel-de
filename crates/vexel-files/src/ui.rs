@@ -3485,6 +3485,28 @@ impl FilesRenderer {
                     color: text_pri,
                     align: TextAlign::Left,
                 };
+                // As wide as the longest shortcut, plus a gap.
+                let shortcut_style = TextStyle {
+                    font_family: Some(&mono_font),
+                    monospace: true,
+                    size: (mono_sz * 0.84).max(9.0),
+                    bold: false,
+                    color: text_mut,
+                    align: TextAlign::Right,
+                };
+                let shortcut_w = menu
+                    .entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        ContextMenuEntry::Item { shortcut, .. } if !shortcut.is_empty() => {
+                            let combo = vexel_i18n::key_combo(shortcut);
+                            Some(text.measure_width(&combo, shortcut_style).ceil() as i32)
+                        }
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    + (16.0 * s).round() as i32;
                 let needed_w = menu
                     .entries
                     .iter()
@@ -3492,11 +3514,7 @@ impl FilesRenderer {
                         ContextMenuEntry::Item {
                             label, shortcut, ..
                         } => {
-                            let sc_w = if shortcut.is_empty() {
-                                0
-                            } else {
-                                (82.0 * s).round() as i32
-                            };
+                            let sc_w = if shortcut.is_empty() { 0 } else { shortcut_w };
                             Some(text.measure_width(label, label_style).ceil() as i32 + sc_w)
                         }
                         ContextMenuEntry::Separator => None,
@@ -3652,11 +3670,7 @@ impl FilesRenderer {
                                 text_pri
                             };
 
-                            let sc_w = if shortcut.is_empty() {
-                                0
-                            } else {
-                                (82.0 * s).round() as i32
-                            };
+                            let sc_w = if shortcut.is_empty() { 0 } else { shortcut_w };
                             text.draw_text(
                                 canvas,
                                 label,
@@ -3677,22 +3691,18 @@ impl FilesRenderer {
                             if !shortcut.is_empty() {
                                 text.draw_text(
                                     canvas,
-                                    shortcut,
+                                    &vexel_i18n::key_combo(shortcut),
                                     item_r.x + item_r.w - text_pad - sc_w,
                                     item_r.y,
                                     sc_w,
                                     item_r.h,
                                     TextStyle {
-                                        font_family: Some(&mono_font),
-                                        monospace: true,
-                                        size: (mono_sz * 0.84).max(9.0),
-                                        bold: false,
                                         color: if *enabled {
                                             text_mut
                                         } else {
                                             text_mut.with_alpha(115)
                                         },
-                                        align: TextAlign::Right,
+                                        ..shortcut_style
                                     },
                                 );
                             }
@@ -4968,6 +4978,7 @@ mod tests {
         places: &[SidebarPlace],
         saved: &[NetworkBookmark],
         entries: &[FileEntry],
+        menu: Option<&ContextMenuState>,
     ) -> Canvas {
         let mut canvas = Canvas::new(w, h).unwrap();
         let dir = PathBuf::from("/");
@@ -5010,7 +5021,7 @@ mod tests {
             "",
             "",
             None,
-            None,
+            menu,
             None,
             None,
             None,
@@ -5087,8 +5098,49 @@ mod tests {
                 assert!(contrast > 3.5, "{} {}: {contrast}", theme.meta.id, e.name);
             }
             let mut r = FilesRenderer::new();
-            draw(&mut r, &theme, (900, 420), &[], &[], &entries);
+            draw(&mut r, &theme, (900, 420), &[], &[], &entries, None);
         }
+    }
+
+    #[test]
+    fn menus_have_room_for_labels_and_shortcuts() {
+        let label = "Mehrere Dateien nacheinander umbenennen und sortieren …";
+        let menu = ContextMenuState {
+            anchor_x: 300.0,
+            anchor_y: 100.0,
+            selected: None,
+            entries: vec![ContextMenuEntry::Item {
+                action: ContextAction::RecursiveSearch,
+                label: label.into(),
+                shortcut: "Ctrl+Shift+F",
+                enabled: true,
+                danger: false,
+            }],
+        };
+        let theme = Theme::from_file("../../themes/catppuccin-latte.toml").unwrap();
+        let mut r = FilesRenderer::new();
+        draw(&mut r, &theme, (1000, 420), &[], &[], &[], Some(&menu));
+        let mut text = TextEngine::new();
+        let s = vexel_ui::ui_layout_scale(1.0);
+        let mut width = |t: &str, size: f32, mono: bool| {
+            let style = TextStyle {
+                font_family: Some(if mono {
+                    &theme.typography.mono_font
+                } else {
+                    &theme.typography.ui_font
+                }),
+                monospace: mono,
+                size,
+                bold: false,
+                color: Color::WHITE,
+                align: TextAlign::Left,
+            };
+            text.measure_width(t, style)
+        };
+        let label_w = width(label, theme.typography.base_size * s * 0.94 * 0.9, false);
+        let combo = vexel_i18n::key_combo("Ctrl+Shift+F");
+        let combo_w = width(&combo, theme.typography.mono_size * s * 0.84 * 0.84, true);
+        assert!(r.ctx_rect.unwrap().w as f32 > label_w + combo_w);
     }
 
     #[test]
@@ -5118,7 +5170,7 @@ mod tests {
         let theme = Theme::from_file("../../themes/catppuccin-latte.toml").unwrap();
         let mut r = FilesRenderer::new();
         let mut seen: Vec<UiHit> = Vec::new();
-        draw(&mut r, &theme, (1000, 420), &places, &saved, &[]);
+        draw(&mut r, &theme, (1000, 420), &places, &saved, &[], None);
         assert!(r.scrollbars[SIDEBAR_SCROLLBAR].is_some());
         loop {
             assert!(r
@@ -5129,7 +5181,7 @@ mod tests {
             if !r.scroll_sidebar(1) {
                 break;
             }
-            draw(&mut r, &theme, (1000, 420), &places, &saved, &[]);
+            draw(&mut r, &theme, (1000, 420), &places, &saved, &[], None);
         }
         for p in &places {
             assert!(
@@ -5142,7 +5194,7 @@ mod tests {
         assert!(seen.contains(&UiHit::ConnectBookmark(0)));
 
         // With room for everything the list goes back to the top and has no scrollbar.
-        draw(&mut r, &theme, (1000, 900), &places, &saved, &[]);
+        draw(&mut r, &theme, (1000, 900), &places, &saved, &[], None);
         assert!(r.scrollbars[SIDEBAR_SCROLLBAR].is_none());
         assert_eq!(r.sidebar_scroll, 0);
     }

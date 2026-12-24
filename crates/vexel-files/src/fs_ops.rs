@@ -410,19 +410,7 @@ pub fn filter_and_sort_entries(
 }
 
 pub fn format_size(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.1} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
+    vexel_i18n::format_bytes(bytes)
 }
 
 pub fn format_timestamp(epoch_secs: i64) -> String {
@@ -1259,8 +1247,9 @@ mod tests {
     #[test]
     fn formats_sizes_and_classifies_files() {
         assert_eq!(format_size(512), "512 B");
-        assert_eq!(format_size(2048), "2.0 KiB");
-        assert_eq!(format_size(5 * 1024 * 1024), "5.0 MiB");
+        // With the decimal separator of the language.
+        let five = vexel_i18n::format_decimal(5.0, 1);
+        assert_eq!(format_size(5 * 1024 * 1024), format!("{five} MiB"));
         assert_eq!(
             classify_entry("main.rs", false, false),
             (EntryKind::Code, "RS".into())
