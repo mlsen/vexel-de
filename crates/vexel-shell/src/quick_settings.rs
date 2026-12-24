@@ -1,6 +1,6 @@
 use vexel_protocol::sys::audio::AudioSnapshot;
 use vexel_protocol::sys::bluetooth::BluetoothSnapshot;
-use vexel_protocol::sys::network::NetworkSnapshot;
+use vexel_protocol::sys::network::{NetworkSnapshot, WifiKeyKind};
 use vexel_protocol::sys::power::PowerProfile;
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{ui_layout_scale, Canvas, Color, TextAlign, TextEngine, TextStyle};
@@ -186,6 +186,8 @@ pub struct QuickSettingsState {
     pub net_pw_ssid: Option<String>,
     pub net_pw_input: String,
     pub net_pw_reveal: bool,
+    /// Connecting to `net_pw_ssid` just failed, which is why the password is asked for.
+    net_pw_retry: bool,
     // Bluetooth sub-view state
     pub bt_snapshot: BluetoothSnapshot,
     pub bt_loading: bool,
@@ -219,11 +221,31 @@ impl QuickSettingsState {
             net_pw_ssid: None,
             net_pw_input: String::new(),
             net_pw_reveal: false,
+            net_pw_retry: false,
             bt_snapshot: BluetoothSnapshot::default(),
             bt_loading: false,
             bt_status_msg: None,
             audio_snapshot: AudioSnapshot::default(),
             audio_loading: false,
+        }
+    }
+
+    /// Opens the password field for `ssid`.
+    pub fn ask_wifi_password(&mut self, ssid: String, retry: bool) {
+        self.net_pw_ssid = Some(ssid);
+        self.net_pw_input.clear();
+        self.net_pw_reveal = false;
+        self.net_pw_retry = retry;
+    }
+
+    /// Connecting to `ssid` failed. The password may have been changed on the router, so ask
+    /// for it, unless the network takes none or the user is doing something else by now.
+    pub fn ask_wifi_password_after_failure(&mut self, ssid: &str) {
+        let takes_key = self.net_snapshot.wifi_networks.iter().any(|ap| {
+            ap.ssid == ssid && matches!(WifiKeyKind::from_security(&ap.security), Ok(Some(_)))
+        });
+        if takes_key && self.net_pw_ssid.is_none() && self.view == QuickSettingsView::Network {
+            self.ask_wifi_password(ssid.to_string(), true);
         }
     }
 
@@ -2264,7 +2286,11 @@ impl QuickSettingsState {
                 accent,
             );
             let p_hdr = vexel_i18n::tf(
-                "shell.quick_settings.net_pw_prompt",
+                if self.net_pw_retry {
+                    "shell.quick_settings.net_pw_retry"
+                } else {
+                    "shell.quick_settings.net_pw_prompt"
+                },
                 &[("ssid", target_ssid)],
             );
             text.draw_text_ellipsized(
@@ -2285,7 +2311,22 @@ impl QuickSettingsState {
             );
             let inp_y = y + (28.0 * s).round() as i32;
             let inp_h = (28.0 * s).round() as i32;
-            let rev_w = (46.0 * s).round() as i32;
+            let rev_lbl = vexel_i18n::t(if self.net_pw_reveal {
+                "shell.quick_settings.net_pw_hide"
+            } else {
+                "shell.quick_settings.net_pw_show"
+            });
+            let rev_style = TextStyle {
+                font_family: Some(ui_font),
+                monospace: false,
+                size: (small_sz * 0.90).max(9.0),
+                bold: false,
+                color: text_sec,
+                align: TextAlign::Center,
+            };
+            let rev_w = (text.measure_width(&rev_lbl, rev_style) + 12.0 * s)
+                .max(46.0 * s)
+                .round() as i32;
             let inp_w = inner_w - (20.0 * s).round() as i32 - rev_w - (6.0 * s).round() as i32;
             canvas.fill_rounded_rect(
                 (pad + (10.0 * s).round() as i32) as f32,
@@ -2356,20 +2397,7 @@ impl QuickSettingsState {
                 border,
             );
             text.draw_text(
-                canvas,
-                if self.net_pw_reveal { "Hide" } else { "Show" },
-                rev_rect.x,
-                rev_rect.y,
-                rev_rect.w,
-                rev_rect.h,
-                TextStyle {
-                    font_family: Some(ui_font),
-                    monospace: false,
-                    size: (small_sz * 0.90).max(9.0),
-                    bold: false,
-                    color: text_sec,
-                    align: TextAlign::Center,
-                },
+                canvas, &rev_lbl, rev_rect.x, rev_rect.y, rev_rect.w, rev_rect.h, rev_style,
             );
             self.hit_zones
                 .push((rev_rect, QuickSettingsHit::NetPwToggleReveal));
@@ -3899,6 +3927,7 @@ mod tests {
     use super::*;
     use crate::notifications::NotificationStore;
     use crate::system::{BatteryStatus, MediaStatus};
+    use vexel_protocol::sys::network::WifiNetwork;
 
     fn theme() -> Theme {
         Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml"))
@@ -4201,5 +4230,44 @@ mod tests {
             .hit_zones
             .iter()
             .any(|(_, hit)| *hit == QuickSettingsHit::NetConnectWifi(11)));
+    }
+
+    #[test]
+    fn a_failed_connection_asks_for_the_password_again() {
+        let ap = |ssid: &str, security: &str| WifiNetwork {
+            ssid: ssid.into(),
+            bssid: String::new(),
+            signal: 70,
+            security: security.into(),
+            in_use: false,
+            saved: true,
+            freq_mhz: 5180,
+        };
+        let mut qs = QuickSettingsState::new();
+        qs.net_snapshot.wifi_networks = vec![
+            ap("Home", "WPA2"),
+            ap("Cafe", ""),
+            ap("Work", "WPA2 802.1X"),
+        ];
+        // The user has left the page.
+        qs.ask_wifi_password_after_failure("Home");
+        assert_eq!(qs.net_pw_ssid, None);
+
+        qs.view = QuickSettingsView::Network;
+        // No key to ask for.
+        for ssid in ["Cafe", "Work", "Gone"] {
+            qs.ask_wifi_password_after_failure(ssid);
+            assert_eq!(qs.net_pw_ssid, None, "{ssid}");
+        }
+        qs.net_pw_reveal = true;
+        qs.ask_wifi_password_after_failure("Home");
+        assert_eq!(qs.net_pw_ssid.as_deref(), Some("Home"));
+        assert!(qs.net_pw_retry && !qs.net_pw_reveal);
+        // A password that is being typed is left alone.
+        qs.ask_wifi_password("Other".into(), false);
+        qs.net_pw_input.push('x');
+        qs.ask_wifi_password_after_failure("Home");
+        assert_eq!(qs.net_pw_ssid.as_deref(), Some("Other"));
+        assert_eq!(qs.net_pw_input, "x");
     }
 }

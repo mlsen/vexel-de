@@ -922,9 +922,7 @@ impl PointerHandler for ShellApp {
                                         }
                                         self.sys_worker.connect_wifi(net.ssid, None);
                                     } else if let Some(qs) = &mut self.quick_settings {
-                                        qs.state.net_pw_ssid = Some(net.ssid);
-                                        qs.state.net_pw_input.clear();
-                                        qs.state.net_pw_reveal = false;
+                                        qs.state.ask_wifi_password(net.ssid, false);
                                         qs.state.net_status_msg = None;
                                         qs.dirty = true;
                                     }

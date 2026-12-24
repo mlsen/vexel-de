@@ -138,6 +138,8 @@ impl Default for SystemStatus {
 pub struct NetUpdate {
     pub snapshot: NetworkSnapshot,
     pub message: Option<(bool, String)>,
+    /// The Wi-Fi network that could not be connected to.
+    pub wifi_failed: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -779,8 +781,15 @@ fn run_net_worker(
             status = true;
         }
         let mut message = None;
+        let mut wifi_failed = None;
         if let Some((ssid, password)) = connect {
-            message = outcome(network::connect_wifi(&ssid, password.as_deref()));
+            let result = match password.as_deref() {
+                // Also right for a network that is not saved yet.
+                Some(pw) => network::connect_wifi_with_new_key(&ssid, pw),
+                None => network::connect_wifi(&ssid, None),
+            };
+            wifi_failed = result.is_err().then_some(ssid);
+            message = outcome(result);
         }
         if let Some(dev) = disconnect {
             message = outcome(network::disconnect_device(&dev));
@@ -798,7 +807,11 @@ fn run_net_worker(
         }
         if let Some(rescan) = refresh {
             let snapshot = network::query_network_snapshot(rescan);
-            let _ = updates.send(NetUpdate { snapshot, message });
+            let _ = updates.send(NetUpdate {
+                snapshot,
+                message,
+                wifi_failed,
+            });
             crate::wake::notify();
         }
         if status && !report() {

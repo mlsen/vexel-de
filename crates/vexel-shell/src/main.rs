@@ -1362,6 +1362,9 @@ impl ShellApp {
                 if let Some(msg) = upd.message {
                     qs.state.net_status_msg = Some(msg);
                 }
+                if let Some(ssid) = upd.wifi_failed {
+                    qs.state.ask_wifi_password_after_failure(&ssid);
+                }
                 qs.dirty = true;
             }
         }
