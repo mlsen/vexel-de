@@ -337,12 +337,56 @@ fn trash_for(path: &Path) -> TrashDir {
     }
 }
 
-/// `a.txt` -> `a.2.txt`, `dir` -> `dir.2` (n >= 1 gives suffix n + 1).
-fn numbered_name(base: &str, n: u32) -> String {
-    let n = n + 1;
-    match base.rfind('.') {
-        Some(i) if i > 0 => format!("{}.{n}{}", &base[..i], &base[i..]),
-        _ => format!("{base}.{n}"),
+/// Longest item names to try: with `.trashinfo` they fill up the 255 bytes of most file
+/// systems, or the 143 bytes of encrypted ones.
+const MAX_NAMES: [usize; 2] = [255 - 10, 143 - 10];
+
+/// Name of an item in the trash: `a.txt` -> `a.2.txt`, `dir` -> `dir.2` (n >= 1 gives
+/// suffix n + 1), shortened to `max` bytes. The full name is in the `.trashinfo`.
+fn item_name(base: &str, n: u32, max: usize) -> String {
+    let (stem, ext) = match base.rfind('.') {
+        // What follows a late dot in a long name is no extension.
+        Some(i) if i > 0 && base.len() - i <= 32 => base.split_at(i),
+        _ => (base, ""),
+    };
+    let number = if n == 0 {
+        String::new()
+    } else {
+        format!(".{}", n + 1)
+    };
+    let mut keep = stem.len().min(max - number.len() - ext.len());
+    while !stem.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}{number}{ext}", &stem[..keep])
+}
+
+/// Reserves a free name for `base` in `t` through its info file (O_EXCL), as the spec
+/// requires. Returns the item's place and the (empty) info file.
+fn reserve_name(t: &TrashDir, base: &str) -> io::Result<(PathBuf, PathBuf)> {
+    let mut limits = MAX_NAMES.into_iter();
+    let mut max = limits.next().unwrap_or(255);
+    let mut n = 0u32;
+    loop {
+        let name = item_name(base, n, max);
+        let info_file = t.info_file(&name);
+        let dst = t.files.join(&name);
+        if fs::symlink_metadata(&dst).is_ok() {
+            n += 1;
+            continue;
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info_file)
+        {
+            Ok(_) => return Ok((dst, info_file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                max = limits.next().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -385,32 +429,7 @@ pub fn trash(path: &Path, mv: Mover) -> Result<PathBuf, String> {
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| vexel_i18n::t("files.err.invalid_filename"))?;
 
-    // Reserve a unique name through the info file (O_EXCL), as the spec requires.
-    let (dst, info_file) = {
-        let mut n = 0u32;
-        loop {
-            let name = if n == 0 {
-                base.clone()
-            } else {
-                numbered_name(&base, n)
-            };
-            let info_file = t.info_file(&name);
-            let dst = t.files.join(&name);
-            if !dst.exists()
-                && fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&info_file)
-                    .is_ok()
-            {
-                break (dst, info_file);
-            }
-            n += 1;
-            if n > 1000 {
-                return Err(vexel_i18n::t("files.err.invalid_filename"));
-            }
-        }
-    };
+    let (dst, info_file) = reserve_name(&t, &base).map_err(|e| e.to_string())?;
     let stored = match &t.topdir {
         Some(top) => path.strip_prefix(top).unwrap_or(&path).to_path_buf(),
         None => path.clone(),
@@ -565,6 +584,47 @@ broken
     }
 
     #[test]
+    fn long_names_are_shortened_in_the_trash() {
+        assert_eq!(item_name("a.txt", 0, 245), "a.txt");
+        assert_eq!(item_name("a.txt", 1, 245), "a.2.txt");
+        assert_eq!(item_name("dir", 2, 245), "dir.3");
+        assert_eq!(item_name(".bashrc", 1, 245), ".bashrc.2");
+        let long = format!("{}.pdf", "ü".repeat(125));
+        for n in [0, 1, 5000] {
+            for max in MAX_NAMES {
+                let name = item_name(&long, n, max);
+                assert!(name.len() <= max && name.len() > max - 3, "{name}");
+                assert!(name.ends_with(".pdf"));
+            }
+        }
+        assert_eq!(
+            item_name(&format!("a.{}", "b".repeat(250)), 0, 245).len(),
+            245
+        );
+    }
+
+    #[test]
+    fn a_name_is_reserved_or_the_real_error_reported() {
+        let base = std::env::temp_dir().join(format!("vexel-trash-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let t = TrashDir::at(base.clone(), None);
+        // No trash there (as with a full or read-only disk): not "invalid file name".
+        let err = reserve_name(&t, "a.txt").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        t.ensure().unwrap();
+        let long = format!("{}.pdf", "ü".repeat(125));
+        let (first, info) = reserve_name(&t, &long).unwrap();
+        assert!(info.exists());
+        // Taken by an info file, and by an item (a dead link) without one.
+        let (second, _) = reserve_name(&t, &long).unwrap();
+        assert_ne!(first, second);
+        std::os::unix::fs::symlink("/nowhere", t.files.join("link")).unwrap();
+        let (link, _) = reserve_name(&t, "link").unwrap();
+        assert_eq!(link, t.files.join("link.2"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a_trash_made_by_somebody_else_is_not_used() {
         let top = std::env::temp_dir().join(format!("vexel-trash-own-{}", std::process::id()));
         let _ = fs::remove_dir_all(&top);
@@ -611,6 +671,13 @@ broken
         let r2 = restore(&t2).unwrap();
         assert_ne!(r2, f);
         assert_eq!(fs::read_to_string(&r2).unwrap(), "y");
+
+        // A name that has no room for ".trashinfo" comes back in full.
+        let long = base.join("data").join(format!("{}.pdf", "ü".repeat(125)));
+        fs::write(&long, "z").unwrap();
+        let t3 = trash(&long).unwrap();
+        assert_eq!(restore(&t3).unwrap(), long);
+        fs::remove_file(&long).unwrap();
 
         trash(&f).unwrap();
         trash(&r2).unwrap();
