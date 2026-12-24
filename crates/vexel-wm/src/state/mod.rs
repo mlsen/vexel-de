@@ -5353,6 +5353,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn capturing_a_monitor_that_is_gone_fails_instead_of_waiting() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let second = add_output(&mut state, "TEST-2", (1920, 1080));
+        second.create_global::<VexelState>(&state.display_handle);
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (toplevel, _) = client.toplevel(&mut display, &mut state);
+        let output = client.bind(client.globals["wl_output"], "wl_output");
+        let manager = client.bind(
+            client.globals["zwlr_screencopy_manager_v1"],
+            "zwlr_screencopy_manager_v1",
+        );
+        client.draw(&mut display, &mut state, toplevel - 2, (64, 64));
+        let buffer = client.next_id - 1;
+        // Only whether it is taken on matters here, not whether the buffer fits.
+        let capture = |client: &mut WireClient, state: &mut VexelState, display: &mut _| {
+            // capture_output(frame, overlay_cursor, output), then frame.copy(buffer)
+            let frame = client.new_id();
+            let mut args = frame.to_ne_bytes().to_vec();
+            args.extend(0i32.to_ne_bytes());
+            args.extend(output.to_ne_bytes());
+            client.send(wire_msg(manager, 0, &args));
+            client.send(wire_msg(frame, 0, &buffer.to_ne_bytes()));
+            pump(display, state);
+            // zwlr_screencopy_frame_v1.failed
+            client.events().contains(&(frame, 3))
+        };
+        assert!(!capture(&mut client, &mut state, &mut display));
+        assert_eq!(state.pending_screencopies.len(), 1);
+
+        // The client still has its wl_output (lid closed, monitor unplugged).
+        state.remove_output(&second);
+        assert!(state.pending_screencopies.is_empty());
+        assert!(capture(&mut client, &mut state, &mut display));
+        assert!(state.pending_screencopies.is_empty());
+    }
+
+    #[test]
     fn removing_an_output_closes_its_layer_surfaces() {
         let (_ev, mut display, mut state) = make_test_state();
         let second = add_output(&mut state, "TEST-2", (1920, 1080));

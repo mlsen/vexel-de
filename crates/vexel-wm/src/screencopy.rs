@@ -225,6 +225,12 @@ fn queue_screencopy(
     }
     *copied = true;
     drop(copied);
+    // Unplugged, or the built-in panel behind a closed lid: it is not painted any more, so
+    // the client would wait for its picture for good.
+    if data.output_name != "unknown" && state.output_by_name(&data.output_name).is_none() {
+        resource.failed();
+        return;
+    }
 
     state.pending_screencopies.push(PendingScreencopy {
         frame: resource.clone(),
