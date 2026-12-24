@@ -746,6 +746,9 @@ impl TerminalGrid {
             // cursor allows. More than a screenful below the cursor is cut off.
             top = (out.len() - self.rows).min(cursor.row);
             out.truncate(top + self.rows);
+            if let Some(last) = out.back_mut() {
+                last.end_line();
+            }
         }
         let mut screen: Vec<Row> = out.split_off(top).into();
         screen.resize(self.rows, Row::blank(new_cols));
@@ -773,7 +776,11 @@ impl TerminalGrid {
         } else {
             let push_top = self.cursor_row.saturating_sub(new_rows - 1);
             pushed = self.cells.drain(..push_top).collect();
-            self.cells.truncate(new_rows);
+            if self.cells.len() > new_rows {
+                // What the last row went on with is cut off.
+                self.cells.truncate(new_rows);
+                self.cells[new_rows - 1].end_line();
+            }
             self.cursor_row -= push_top;
         }
         pushed
@@ -2934,6 +2941,25 @@ mod tests {
         feed(&mut grid, "u\u{308}\u{100000}\u{100001}".as_bytes());
         let text: Vec<char> = (0..3).map(|c| grid.glyph(grid.cells[0][c].ch)).collect();
         assert_eq!(text, ['ü', '\u{100000}', '\u{100001}']);
+    }
+
+    /// The cursor is above a long line, and a smaller window has no room for all of it.
+    #[test]
+    fn a_line_cut_off_by_a_smaller_window_is_still_found() {
+        for (cols, rows) in [(20, 3), (19, 3)] {
+            let mut grid = TerminalGrid::new(20, 5);
+            feed(
+                &mut grid,
+                b"a\r\nb\r\nsee https://example.org/long/path\x1b[H",
+            );
+            grid.resize(cols, rows);
+            assert_eq!(grid.search("example").len(), 1, "{cols}x{rows}");
+            assert!(grid.extract_url_at(2, 6).is_some());
+            // What is printed there next is a line of its own.
+            feed(&mut grid, b"\x1b[3;1H\r\nnext");
+            assert!(grid.search("next").iter().all(|m| m.col_start == 0));
+            assert!(!grid.cells[1].wrapped, "{cols}x{rows}");
+        }
     }
 
     #[test]
