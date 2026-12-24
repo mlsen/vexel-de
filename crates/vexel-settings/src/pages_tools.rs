@@ -1011,9 +1011,9 @@ impl SettingsRenderer {
                     _ => format!(
                         "{}  ·  {}",
                         if mounted {
-                            &part.mountpoint
+                            part.mountpoint.clone()
                         } else {
-                            "Unmounted"
+                            vexel_i18n::t("settings.disks.not_mounted")
                         },
                         format_bytes_human(part.size_bytes)
                     ),

@@ -588,7 +588,8 @@ impl SettingsRenderer {
                         format!("{} · {} · {}%", ap.security, band, ap.signal)
                     }
                 } else {
-                    format!("Open · {}%", ap.signal)
+                    let open = vexel_i18n::t("settings.network.open");
+                    format!("{open} · {}%", ap.signal)
                 };
 
                 let hit = SettingsHit::NetWifiAction(idx);
