@@ -178,6 +178,7 @@ impl PaneSession {
                 }
                 Ok(n) => {
                     self.parser.advance(&mut self.grid, &buf[..n]);
+                    self.grid.touch();
                     got_data = true;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -320,6 +321,40 @@ const FRAME_FALLBACK_MAX: Duration = Duration::from_millis(1000);
 /// A frame callback answered within this time means the window is on screen.
 const FRAME_PROMPT: Duration = Duration::from_millis(250);
 
+/// The text the search ran over, to notice when its matches are out of date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchSeen {
+    pane: PaneId,
+    /// [`TerminalGrid::revision`].
+    revision: u64,
+    /// The active match: its [`TerminalGrid::stable_line`] and column.
+    active: Option<(usize, usize)>,
+}
+
+/// Searches `pane` again if `seen` was something else, and finds the active match again among
+/// the new ones. Returns `None` if everything is still up to date.
+fn refreshed_search(
+    pane: PaneId,
+    grid: &TerminalGrid,
+    query: &str,
+    seen: Option<SearchSeen>,
+) -> Option<(Vec<SearchMatch>, usize)> {
+    if seen.is_some_and(|s| s.pane == pane && s.revision == grid.revision()) {
+        return None;
+    }
+    let matches = grid.search(query);
+    let last = matches.len().saturating_sub(1);
+    let idx = match seen.filter(|s| s.pane == pane).and_then(|s| s.active) {
+        // The same match, or the next one if it is gone.
+        Some(active) => matches
+            .partition_point(|m| (grid.stable_line(m.abs_line), m.col_start) < active)
+            .min(last),
+        // Another pane: the newest one, like a search begins.
+        None => last,
+    };
+    Some((matches, idx))
+}
+
 struct TermApp {
     registry_state: RegistryState,
     #[allow(dead_code)]
@@ -363,6 +398,8 @@ struct TermApp {
     search_input: TextInput,
     search_matches: Vec<SearchMatch>,
     search_idx: usize,
+    /// What `search_matches` were found in.
+    search_seen: Option<SearchSeen>,
     context_menu: Option<TermContextMenu>,
     pending_close: Option<CloseTarget>,
     settings_modal: SettingsModalState,
@@ -697,42 +734,59 @@ impl TermApp {
         self.dirty = true;
     }
 
-    fn update_search_matches(&mut self, jump_last: bool) {
-        let query = self.search_input.text().to_string();
-        let matches = self
-            .active_pane_ref()
-            .map(|p| p.grid.search(&query))
-            .unwrap_or_default();
-        self.search_matches = matches;
-        if self.search_matches.is_empty() {
-            self.search_idx = 0;
-        } else {
-            self.search_idx = if jump_last {
-                self.search_matches.len() - 1
-            } else {
-                self.search_idx.min(self.search_matches.len() - 1)
-            };
-            let line = self.search_matches[self.search_idx].abs_line;
-            if let Some(p) = self.active_pane_mut() {
-                p.grid.scroll_to_abs_line(line);
-            }
-        }
+    /// Searches for what the field says now and shows the newest match.
+    fn update_search_matches(&mut self) {
+        self.search_seen = None;
+        self.refresh_search();
+        self.show_active_match();
         self.dirty = true;
     }
 
-    fn step_search(&mut self, reverse: bool) {
-        if self.search_matches.is_empty() {
+    /// Brings the matches up to date with the active pane, which may be another one or have
+    /// new output since.
+    fn refresh_search(&mut self) {
+        let Some(pane) = self.active_pane_ref() else {
             return;
-        }
-        let len = self.search_matches.len();
-        self.search_idx = if reverse {
-            (self.search_idx + len - 1) % len
-        } else {
-            (self.search_idx + 1) % len
         };
-        let line = self.search_matches[self.search_idx].abs_line;
-        if let Some(p) = self.active_pane_mut() {
-            p.grid.scroll_to_abs_line(line);
+        let query = self.search_input.text();
+        let Some((matches, idx)) = refreshed_search(pane.id, &pane.grid, query, self.search_seen)
+        else {
+            return;
+        };
+        self.search_matches = matches;
+        self.search_idx = idx;
+        self.note_active_match();
+    }
+
+    /// Remembers which match is the active one, to find it again after new output.
+    fn note_active_match(&mut self) {
+        let active = self.search_matches.get(self.search_idx).copied();
+        self.search_seen = self.active_pane_ref().map(|pane| SearchSeen {
+            pane: pane.id,
+            revision: pane.grid.revision(),
+            active: active.map(|m| (pane.grid.stable_line(m.abs_line), m.col_start)),
+        });
+    }
+
+    fn show_active_match(&mut self) {
+        if let Some(&m) = self.search_matches.get(self.search_idx) {
+            if let Some(p) = self.active_pane_mut() {
+                p.grid.scroll_to_abs_line(m.abs_line);
+            }
+        }
+    }
+
+    fn step_search(&mut self, reverse: bool) {
+        self.refresh_search();
+        let len = self.search_matches.len();
+        if len > 0 {
+            self.search_idx = if reverse {
+                (self.search_idx + len - 1) % len
+            } else {
+                (self.search_idx + 1) % len
+            };
+            self.note_active_match();
+            self.show_active_match();
         }
         self.dirty = true;
     }
@@ -1293,7 +1347,7 @@ impl TermApp {
         };
         match event {
             TextInputEvent::Changed => {
-                self.update_search_matches(true);
+                self.update_search_matches();
                 true
             }
             TextInputEvent::Moved => {
@@ -1335,7 +1389,7 @@ impl TermApp {
             TermMenuAction::Search => {
                 self.search_open = true;
                 self.search_input.focused = true;
-                self.update_search_matches(true);
+                self.update_search_matches();
             }
             TermMenuAction::Settings => {
                 self.settings_modal.open();
@@ -1417,6 +1471,9 @@ impl TermApp {
 
         if self.settings_modal.open {
             self.ensure_mono_fonts();
+        }
+        if self.search_open {
+            self.refresh_search();
         }
 
         let tab_titles: Vec<String> = self
@@ -2056,7 +2113,7 @@ impl KeyboardHandler for TermApp {
                     self.search_input.focused = self.search_open;
                     if self.search_open {
                         self.search_input.select_all();
-                        self.update_search_matches(true);
+                        self.update_search_matches();
                     } else {
                         self.search_matches.clear();
                         self.dirty = true;
@@ -2563,7 +2620,7 @@ impl PointerHandler for TermApp {
                         if let Some(draw_res) = self.renderer.search_input_draw {
                             if draw_res.action_rect.is_some_and(|r| r.contains(px_f, py_f)) {
                                 self.search_input.clear();
-                                self.update_search_matches(true);
+                                self.update_search_matches();
                                 continue;
                             }
                             if draw_res.box_rect.contains(px_f, py_f) {
@@ -3477,6 +3534,7 @@ fn main() {
         search_input: TextInput::new(),
         search_matches: Vec::new(),
         search_idx: 0,
+        search_seen: None,
         context_menu: None,
         pending_close: None,
         settings_modal: SettingsModalState::new(),
@@ -3722,6 +3780,62 @@ mod tests {
             cmd(&["vexel-term", "--", "ls", "-la"]).unwrap(),
             want(&["ls", "-la"])
         );
+    }
+
+    #[test]
+    fn search_matches_follow_the_text() {
+        let mut grid = TerminalGrid::new(20, 4);
+        grid.set_max_scrollback(500);
+        let mut parser = grid::new_parser();
+        let mut print = |grid: &mut TerminalGrid, text: String| {
+            parser.advance(grid, text.as_bytes());
+            grid.touch();
+        };
+        for i in 0..490 {
+            let word = if i % 100 == 0 { "needle" } else { "line" };
+            print(&mut grid, format!("{word} {i}\r\n"));
+        }
+        let seen_at = |grid: &TerminalGrid, m: &SearchMatch| SearchSeen {
+            pane: 1,
+            revision: grid.revision(),
+            active: Some((grid.stable_line(m.abs_line), m.col_start)),
+        };
+        let text = |grid: &TerminalGrid, m: &SearchMatch| {
+            let row = if m.abs_line < grid.scrollback.len() {
+                &grid.scrollback[m.abs_line]
+            } else {
+                &grid.cells[m.abs_line - grid.scrollback.len()]
+            };
+            row.iter().map(|c| c.ch).collect::<String>()
+        };
+        let (matches, idx) = refreshed_search(1, &grid, "needle", None).unwrap();
+        assert_eq!((matches.len(), idx), (5, 4), "the newest one first");
+        let seen = seen_at(&grid, &matches[2]);
+        assert!(refreshed_search(1, &grid, "needle", Some(seen)).is_none());
+
+        // The scrollback is full and drops the two oldest matches: still on "needle 200".
+        for i in 0..160 {
+            print(&mut grid, format!("more {i}\r\n"));
+        }
+        let (matches, idx) = refreshed_search(1, &grid, "needle", Some(seen)).unwrap();
+        assert_eq!(matches.len(), 3);
+        assert_eq!(text(&grid, &matches[idx]).trim_end(), "needle 200");
+        // Dropped itself: the next one that is left.
+        for i in 0..100 {
+            print(&mut grid, format!("more {i}\r\n"));
+        }
+        let (matches, idx) = refreshed_search(1, &grid, "needle", Some(seen)).unwrap();
+        assert_eq!(text(&grid, &matches[idx]).trim_end(), "needle 300");
+
+        // Another tab: its own matches, or none.
+        let mut other = TerminalGrid::new(20, 4);
+        assert_eq!(
+            refreshed_search(2, &other, "needle", Some(seen)).unwrap(),
+            (vec![], 0)
+        );
+        print(&mut other, "a needle\r\nneedle b".into());
+        let (matches, idx) = refreshed_search(2, &other, "needle", Some(seen)).unwrap();
+        assert_eq!((matches.len(), idx), (2, 1));
     }
 
     #[test]

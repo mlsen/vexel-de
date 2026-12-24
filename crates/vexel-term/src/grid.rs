@@ -548,6 +548,11 @@ pub struct TerminalGrid {
     /// [`TerminalGrid::abs_line_for_visible_row`]), not a screen row: the selection stays on
     /// its text while output scrolls it up or the user scrolls the view.
     pub selection: Option<(GridPos, GridPos)>,
+
+    /// Changes whenever the text may have changed; see [`TerminalGrid::touch`].
+    revision: u64,
+    /// How many of the oldest lines the scrollback has dropped so far.
+    dropped_lines: usize,
 }
 
 /// Upper bound for holding back frames during a synchronized update, so a TUI that crashes
@@ -604,7 +609,23 @@ impl TerminalGrid {
             outgoing_responses: Vec::new(),
             pending_osc: None,
             selection: None,
+            revision: 0,
+            dropped_lines: 0,
         }
+    }
+
+    /// The program printed something.
+    pub fn touch(&mut self) {
+        self.revision += 1;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// A number for the line `abs_line` that stays the same while older lines are dropped.
+    pub fn stable_line(&self, abs_line: usize) -> usize {
+        self.dropped_lines + abs_line
     }
 
     pub fn is_alt_screen(&self) -> bool {
@@ -628,6 +649,7 @@ impl TerminalGrid {
         if new_cols == self.cols && new_rows == self.rows {
             return;
         }
+        self.touch();
         let old_cols = self.cols;
 
         // Bring the primary screen and its cursor to the front for its own resize.
@@ -769,15 +791,17 @@ impl TerminalGrid {
     pub fn set_max_scrollback(&mut self, limit: usize) {
         self.max_scrollback = limit.clamp(500, 50_000);
         while self.scrollback.len() > self.max_scrollback {
+            self.touch();
             self.scrollback.pop_front();
-            self.selection_lines_dropped(1);
+            self.lines_dropped(1);
         }
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
     }
 
     /// The oldest `n` scrollback lines are gone: every absolute line index moved down by
     /// `n`. Keeps the selection on its text and cuts off what was dropped.
-    fn selection_lines_dropped(&mut self, n: usize) {
+    fn lines_dropped(&mut self, n: usize) {
+        self.dropped_lines += n;
         let Some((a, b)) = self.selection else {
             return;
         };
@@ -801,7 +825,7 @@ impl TerminalGrid {
     fn push_scrollback(&mut self, line: Row) {
         while self.scrollback.len() >= self.max_scrollback {
             self.scrollback.pop_front();
-            self.selection_lines_dropped(1);
+            self.lines_dropped(1);
         }
         self.scrollback.push_back(line);
         if self.scroll_offset > 0 {
@@ -1088,7 +1112,7 @@ impl TerminalGrid {
         if save_sb {
             for _ in 0..n {
                 let mut recycled = if self.scrollback.len() >= self.max_scrollback {
-                    self.selection_lines_dropped(1);
+                    self.lines_dropped(1);
                     self.scrollback.pop_front()
                 } else {
                     None
@@ -1860,9 +1884,11 @@ impl Perform for TerminalGrid {
                 // The renderer compares cells with those of the last frame: a placeholder
                 // must not mean something else now.
                 let clusters = std::mem::take(&mut self.clusters);
+                let revision = self.revision;
                 *self = TerminalGrid::new(c, r);
                 self.max_scrollback = sb;
                 self.clusters = clusters;
+                self.revision = revision + 1;
             }
             _ => {}
         }
