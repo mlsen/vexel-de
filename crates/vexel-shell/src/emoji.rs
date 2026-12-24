@@ -852,10 +852,19 @@ pub const EMOJIS: &[EmojiEntry] = &[
     },
 ];
 
+/// Lower case with umlauts spelled out, so that "Müde" and "muede" are the same.
+fn search_form(text: &str) -> String {
+    text.to_lowercase()
+        .replace('ä', "ae")
+        .replace('ö', "oe")
+        .replace('ü', "ue")
+        .replace('ß', "ss")
+}
+
 /// Searches the emoji catalog by English/German name, English/German keywords, or exact
 /// glyph match.
 pub fn search_emojis(query: &str) -> Vec<&'static EmojiEntry> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = search_form(query.trim());
     if q.is_empty() {
         return EMOJIS.iter().collect();
     }
@@ -866,9 +875,9 @@ pub fn search_emojis(query: &str) -> Vec<&'static EmojiEntry> {
             scored.push((1000, entry));
             continue;
         }
-        let name_l = entry.name.to_ascii_lowercase();
-        let name_de_l = entry.name_de.to_lowercase();
-        let kw_l = entry.keywords.to_ascii_lowercase();
+        let name_l = search_form(entry.name);
+        let name_de_l = search_form(entry.name_de);
+        let kw_l = search_form(entry.keywords);
         let mut total = 0i32;
         let mut matched_all = true;
         for term in &terms {
@@ -913,6 +922,15 @@ mod tests {
         // German names are searchable too ("Glühbirne"), keywords still match.
         let bulb = search_emojis("glühbirne");
         assert_eq!(bulb.first().map(|e| e.glyph), Some("💡"));
+        // With or without umlauts, whichever way the catalog spells it.
+        let glyphs = |q| {
+            let found = search_emojis(q);
+            found.iter().map(|e| e.glyph).collect::<Vec<_>>()
+        };
+        assert!(!glyphs("müde").is_empty());
+        assert_eq!(glyphs("müde"), glyphs("muede"));
+        assert_eq!(glyphs("MÜDE"), glyphs("muede"));
+        assert_eq!(glyphs("gluehbirne"), glyphs("glühbirne"));
         let idea = search_emojis("idee");
         assert!(idea.iter().any(|e| e.glyph == "💡"));
     }
