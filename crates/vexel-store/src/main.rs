@@ -148,6 +148,11 @@ struct StoreApp {
 }
 
 impl StoreApp {
+    /// Closes the window and leaves the worker with the label of what it is doing.
+    fn into_worker(self) -> (StoreWorker, Option<String>) {
+        (self.worker, self.busy_label)
+    }
+
     fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
         self.status_msg = msg.into();
         self.status_is_err = is_err;
@@ -938,6 +943,23 @@ impl StoreApp {
     }
 }
 
+/// After the window is closed: lets an install, update or the like come to its end, because
+/// quitting now would stop it halfway. Tells the user that it goes on, and how it ended.
+fn finish_in_background(worker: &StoreWorker, label: Option<String>) {
+    if !worker.is_changing() {
+        return;
+    }
+    let app_name = vexel_i18n::t("store.window_title");
+    vexel_ui::send_desktop_notification(
+        &app_name,
+        label.as_deref().unwrap_or(&app_name),
+        &vexel_i18n::t("store.status.background"),
+    );
+    if let Some((_, message)) = worker.wait_for_changes() {
+        vexel_ui::send_desktop_notification_and_wait(&app_name, &app_name, &message);
+    }
+}
+
 fn keysym_to_input_key(sym: Keysym) -> InputKey {
     match sym {
         Keysym::Return | Keysym::KP_Enter => InputKey::Return,
@@ -1676,4 +1698,9 @@ fn main() {
             }
         }
     }
+
+    let (worker, label) = app.into_worker();
+    let _ = conn.flush();
+    drop((qh, globals, event_queue, conn));
+    finish_in_background(&worker, label);
 }

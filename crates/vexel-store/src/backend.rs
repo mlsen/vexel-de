@@ -6,7 +6,9 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
 use std::time::Duration;
@@ -180,10 +182,88 @@ pub enum WorkerEvent {
     },
 }
 
+impl WorkerCmd {
+    /// Whether the command changes the system, the profile, the store or a device. Its
+    /// programs write their output to this process, so quitting in between would stop them
+    /// halfway.
+    fn changes_something(&self) -> bool {
+        match self {
+            WorkerCmd::Install(_)
+            | WorkerCmd::Remove { .. }
+            | WorkerCmd::UpgradeAll
+            | WorkerCmd::GarbageCollect
+            | WorkerCmd::SystemUpdate { .. }
+            | WorkerCmd::SystemRollback
+            | WorkerCmd::InstallFirmware { .. } => true,
+            WorkerCmd::RefreshInstalled
+            | WorkerCmd::RefreshSystemInfo
+            | WorkerCmd::CheckUpdates { .. }
+            | WorkerCmd::Search(_)
+            | WorkerCmd::RunOnce(_)
+            | WorkerCmd::CheckFirmware
+            | WorkerCmd::RefreshFirmware => false,
+        }
+    }
+}
+
+/// Counts a change from the moment it is requested until it is done (or dropped).
+struct ChangeInProgress(Arc<AtomicUsize>);
+
+impl ChangeInProgress {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for ChangeInProgress {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Keeps a second Store (say one opened while the first finishes without its window) from
+/// starting another change at the same time. Released on drop, or when the process ends.
+struct ChangeLock {
+    _file: Option<fs::File>,
+}
+
+impl ChangeLock {
+    /// `None` when another Store holds the lock. A lock file that cannot be created does not
+    /// keep anyone from working.
+    fn acquire(path: Option<&Path>) -> Option<Self> {
+        let file = path.and_then(|p| {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(p)
+                .ok()
+        });
+        if let Some(f) = &file {
+            // SAFETY: `f` is an open file for the duration of the call.
+            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+                return None;
+            }
+        }
+        Some(Self { _file: file })
+    }
+}
+
+fn change_lock_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(d).join("vexel-store.lock"))
+}
+
+type QueuedCmd = (WorkerCmd, Option<ChangeInProgress>);
+
 pub struct StoreWorker {
-    cmd_tx: Sender<WorkerCmd>,
+    cmd_tx: Sender<QueuedCmd>,
     evt_rx: Receiver<WorkerEvent>,
     wake_rx: Option<UnixStream>,
+    changes: Arc<AtomicUsize>,
 }
 
 fn wake_ui(wake_tx: &Option<UnixStream>) {
@@ -199,7 +279,7 @@ fn send_evt(evt_tx: &Sender<WorkerEvent>, wake_tx: &Option<UnixStream>, ev: Work
 
 impl StoreWorker {
     pub fn spawn() -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<QueuedCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
         let (wake_rx, wake_tx) = match UnixStream::pair() {
             Ok((r, w)) => {
@@ -229,7 +309,25 @@ impl StoreWorker {
                     WorkerEvent::FirmwareChecked(crate::firmware::check_firmware_updates()),
                 );
 
-                while let Ok(cmd) = cmd_rx.recv() {
+                while let Ok((cmd, change)) = cmd_rx.recv() {
+                    // Held until the command is done.
+                    let _lock = match change {
+                        Some(_) => match ChangeLock::acquire(change_lock_path().as_deref()) {
+                            Some(lock) => Some(lock),
+                            None => {
+                                send_evt(
+                                    &evt_tx,
+                                    &wake_tx,
+                                    WorkerEvent::TaskFinished {
+                                        ok: false,
+                                        message: vexel_i18n::t("store.err.other_running"),
+                                    },
+                                );
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
                     match cmd {
                         WorkerCmd::RefreshInstalled => {
                             let list = query_profile_list();
@@ -723,6 +821,32 @@ impl StoreWorker {
             cmd_tx,
             evt_rx,
             wake_rx,
+            changes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Whether a requested change is still running or waiting to run.
+    pub fn is_changing(&self) -> bool {
+        self.changes.load(Ordering::SeqCst) > 0
+    }
+
+    /// Keeps reading what the running programs write until every requested change is done.
+    /// Returns whether the last one worked and its message.
+    pub fn wait_for_changes(&self) -> Option<(bool, String)> {
+        let mut result = None;
+        loop {
+            let running = self.is_changing();
+            for ev in self.drain_events() {
+                if let WorkerEvent::TaskFinished { ok, message } = ev {
+                    if !message.is_empty() {
+                        result = Some((ok, message));
+                    }
+                }
+            }
+            if !running {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(150));
         }
     }
 
@@ -731,7 +855,10 @@ impl StoreWorker {
     }
 
     pub fn send(&self, cmd: WorkerCmd) {
-        let _ = self.cmd_tx.send(cmd);
+        let change = cmd
+            .changes_something()
+            .then(|| ChangeInProgress::new(&self.changes));
+        let _ = self.cmd_tx.send((cmd, change));
     }
 
     pub fn drain_events(&self) -> Vec<WorkerEvent> {
@@ -880,6 +1007,15 @@ fn is_repair_privilege_err(err: &str) -> bool {
         || low.contains("operation not permitted")
 }
 
+/// The lines of a program's output. Bytes that are no UTF-8 are replaced: giving up on them
+/// would close the pipe, and with it end the program at its next output.
+fn lossy_lines(out: impl Read) -> impl Iterator<Item = String> {
+    BufReader::new(out)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .map(|line| String::from_utf8_lossy(&line).into_owned())
+}
+
 pub(crate) fn run_cmd_streaming_both(
     mut cmd: Command,
     evt_tx: &Sender<WorkerEvent>,
@@ -896,8 +1032,7 @@ pub(crate) fn run_cmd_streaming_both(
         let tx = evt_tx.clone();
         thread::spawn(move || {
             let mut last = String::new();
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
+            for line in lossy_lines(stdout) {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     last = trimmed.to_string();
@@ -909,8 +1044,7 @@ pub(crate) fn run_cmd_streaming_both(
     });
 
     if let Some(stderr) = child.stderr.take() {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().map_while(Result::ok) {
+        for line in lossy_lines(stderr) {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
                 if trimmed.starts_with("error:") || trimmed.starts_with("Error:") {
@@ -2295,6 +2429,83 @@ pub fn curated_catalog() -> Vec<PackageEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker whose commands are run by `run` instead of touching the system.
+    fn fake_worker(run: impl Fn(WorkerCmd, &Sender<WorkerEvent>) + Send + 'static) -> StoreWorker {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<QueuedCmd>();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok((cmd, _change)) = cmd_rx.recv() {
+                run(cmd, &evt_tx);
+            }
+        });
+        StoreWorker {
+            cmd_tx,
+            evt_rx,
+            wake_rx: None,
+            changes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[test]
+    fn a_running_change_is_waited_for_after_the_window_is_gone() {
+        let done = std::env::temp_dir().join(format!("vexel-store-done-{}", std::process::id()));
+        let _ = fs::remove_file(&done);
+        let marker = done.clone();
+        let worker = fake_worker(move |cmd, tx| {
+            let WorkerCmd::Install(attr) = cmd else {
+                return;
+            };
+            // Output before and after a pause, the last line, then a step that must still run.
+            let mut sh = Command::new("sh");
+            sh.args([
+                "-euc",
+                "echo a; sleep 0.4; echo b >&2; echo done > \"$1\"",
+                "sh",
+            ])
+            .arg(&marker);
+            let ok = run_cmd_streaming_both(sh, tx).is_ok();
+            let _ = tx.send(WorkerEvent::TaskFinished { ok, message: attr });
+        });
+        assert!(!worker.is_changing());
+        assert_eq!(worker.wait_for_changes(), None);
+        worker.send(WorkerCmd::Install("hello".into()));
+        assert!(worker.is_changing());
+        assert_eq!(worker.wait_for_changes(), Some((true, "hello".into())));
+        assert!(!worker.is_changing());
+        assert!(done.exists(), "the script did not reach its last step");
+        let _ = fs::remove_file(&done);
+    }
+
+    #[test]
+    fn looking_something_up_does_not_keep_the_store_running() {
+        let worker = fake_worker(|_, _| thread::sleep(Duration::from_secs(5)));
+        worker.send(WorkerCmd::Search("fire".into()));
+        worker.send(WorkerCmd::CheckFirmware);
+        assert!(!worker.is_changing());
+    }
+
+    #[test]
+    fn only_one_store_changes_the_system_at_a_time() {
+        let path = std::env::temp_dir().join(format!("vexel-store-lock-{}", std::process::id()));
+        let first = ChangeLock::acquire(Some(&path)).expect("free");
+        assert!(ChangeLock::acquire(Some(&path)).is_none());
+        drop(first);
+        assert!(ChangeLock::acquire(Some(&path)).is_some());
+        // Without a place for the lock file the Store still works.
+        assert!(ChangeLock::acquire(None).is_some());
+        assert!(ChangeLock::acquire(Some(Path::new("/nonexistent/x"))).is_some());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn output_that_is_no_utf8_does_not_stop_a_program() {
+        let (tx, rx) = mpsc::channel();
+        let mut sh = Command::new("sh");
+        sh.args(["-euc", r"printf 'gr\374n\n'; sleep 0.1; echo a; echo b"]);
+        run_cmd_streaming_both(sh, &tx).expect("runs to the end");
+        assert_eq!(rx.try_iter().count(), 3);
+    }
 
     #[test]
     fn parses_nix_search_json_and_ranks_exact_match_first() {
