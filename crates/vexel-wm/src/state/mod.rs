@@ -531,6 +531,9 @@ pub struct VexelState {
     pub output_damage_gen: HashMap<String, u64>,
     /// Timestamp of last user keyboard/pointer activity for optional Idle Auto-Lock.
     pub last_user_activity: Instant,
+    /// Start of the idle time auto-suspend counts. Unlike `last_user_activity`, locking the
+    /// screen does not restart it.
+    pub idle_since: Instant,
     /// Last time ext-idle-notify was told about activity (throttled, see `touch_activity`).
     pub last_idle_notify: Option<Instant>,
     /// When set via `CaptureScreen` IPC, next rendered frame writes a raw RGBA dump to this path.
@@ -837,6 +840,7 @@ impl VexelState {
             damage_generation: 1,
             output_damage_gen: HashMap::new(),
             last_user_activity: Instant::now(),
+            idle_since: Instant::now(),
             last_idle_notify: None,
             pending_screenshot: None,
             pending_screenshot_output: None,
@@ -2055,6 +2059,7 @@ impl VexelState {
             self.dpms_off = false;
             self.blanked_behind_lid = false;
             self.last_user_activity = Instant::now();
+            self.idle_since = Instant::now();
             if self.sync_lid_outputs() {
                 self.outputs_changed();
             }
@@ -5334,6 +5339,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn auto_suspend_counts_from_the_last_input_also_across_the_lock() {
+        let (_ev, _display, mut state) = make_test_state();
+        let ago = |secs| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
+        state.idle_since = ago(5000);
+        assert!(!state.idle_suspend_due(), "off by default");
+
+        state.config.idle_suspend_secs = Some(600);
+        state.idle_since = ago(599);
+        assert!(!state.idle_suspend_due());
+        // The screen locked itself in between, which restarts only the display timer.
+        state.last_user_activity = Instant::now();
+        state.idle_since = ago(601);
+        assert!(state.idle_suspend_due());
+        // The clock stands still while the machine sleeps: without a new start it would go
+        // back to sleep right after waking up.
+        assert!(!state.idle_suspend_due());
+
+        state.idle_since = ago(601);
+        state.touch_activity();
+        assert!(!state.idle_suspend_due());
+    }
+
+    #[test]
     fn only_a_visible_video_keeps_the_screen_on() {
         let (_ev, mut display, mut state) = make_test_state();
         let mut client = WireClient::connect(&mut display, &mut state);
@@ -5361,6 +5393,13 @@ pub(crate) mod tests {
         assert!(!inhibited(&mut state));
         state.focus_window(&window, smithay::utils::SERIAL_COUNTER.next_serial());
         assert!(inhibited(&mut state));
+        // Nor does the machine fall asleep during the film, or right after it.
+        state.config.idle_suspend_secs = Some(600);
+        state.idle_since = Instant::now()
+            .checked_sub(Duration::from_secs(601))
+            .unwrap();
+        assert!(!state.idle_suspend_due());
+        assert!(state.idle_since.elapsed() < Duration::from_secs(60));
         state.switch_desktop(2);
         assert!(!inhibited(&mut state));
         state.switch_desktop(1);

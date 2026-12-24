@@ -255,9 +255,48 @@ pub fn suspend_system() -> Result<String, String> {
     )
 }
 
+/// What keeps the machine from going to sleep by itself: the kinds a program (a download, a
+/// backup, a running update) blocks at logind, if `idle` or `sleep` is among them.
+pub fn idle_suspend_blocker() -> Option<String> {
+    let out = run_cmd_timeout(
+        "busctl",
+        &[
+            "get-property",
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "BlockInhibited",
+        ],
+        Duration::from_secs(5),
+    )?;
+    parse_idle_blocker(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parses `busctl get-property … BlockInhibited`: `s "handle-lid-switch:sleep"`.
+fn parse_idle_blocker(out: &str) -> Option<String> {
+    let kinds = out.trim().strip_prefix("s \"")?.strip_suffix('"')?;
+    kinds
+        .split(':')
+        .any(|k| matches!(k, "idle" | "sleep"))
+        .then(|| kinds.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_can_keep_the_machine_awake() {
+        let blocked = |out| parse_idle_blocker(out);
+        assert_eq!(blocked("s \"\"\n"), None);
+        assert_eq!(blocked("s \"handle-lid-switch:handle-power-key\"\n"), None);
+        assert_eq!(blocked("s \"idle\"\n").as_deref(), Some("idle"));
+        assert_eq!(
+            blocked("s \"shutdown:sleep\"\n").as_deref(),
+            Some("shutdown:sleep")
+        );
+        assert_eq!(blocked(""), None);
+    }
 
     #[test]
     fn parses_powerprofilesctl_list_output() {

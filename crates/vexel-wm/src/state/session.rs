@@ -857,6 +857,7 @@ impl VexelState {
     pub fn touch_activity(&mut self) {
         let now = Instant::now();
         self.last_user_activity = now;
+        self.idle_since = now;
         // Called for every input event (1 kHz mice): resetting every idle timer each
         // time is wasted work. The first event after a pause always goes through, so
         // idle clients are woken immediately.
@@ -918,6 +919,46 @@ impl VexelState {
             self.last_user_activity = Instant::now();
             self.spawn_command("vexel-lock");
         }
+    }
+
+    /// Puts the machine to sleep after `idle { suspend-seconds }` without input. Only the DRM
+    /// session calls this: a nested one must not send its host to sleep.
+    pub fn check_idle_suspend(&mut self) {
+        if !self.idle_suspend_due() {
+            return;
+        }
+        info!(
+            idle_secs = self.config.idle_suspend_secs,
+            "idle timeout reached — suspending"
+        );
+        // The shell locks the screen on logind's PrepareForSleep, before the kernel sleeps.
+        let spawned = std::thread::Builder::new()
+            .name("vexel-idle-suspend".into())
+            .spawn(|| {
+                if let Some(what) = vexel_protocol::sys::power::idle_suspend_blocker() {
+                    info!(inhibited = %what, "not suspending: a program holds an inhibitor");
+                    return;
+                }
+                if let Err(err) = vexel_protocol::sys::power::suspend_system() {
+                    warn!(error = %err, "automatic suspend failed");
+                }
+            });
+        if let Err(err) = spawned {
+            warn!(error = %err, "automatic suspend failed");
+        }
+    }
+
+    /// Whether the idle time is up. Starts it anew when it is, and while a visible video
+    /// keeps the session awake.
+    pub(super) fn idle_suspend_due(&mut self) -> bool {
+        let Some(secs) = self.config.idle_suspend_secs.filter(|&s| s >= 60) else {
+            return false;
+        };
+        if self.is_greeter_mode() || self.idle_since.elapsed() < Duration::from_secs(secs) {
+            return false;
+        }
+        self.idle_since = Instant::now();
+        !self.has_active_idle_inhibitor()
     }
 }
 
