@@ -94,6 +94,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_switch_flipped_during_a_rebuild_survives_it() {
+        let requested = vexel_protocol::VexelManagedConfig {
+            profile_dev: Some(true),
+            ..Default::default()
+        };
+        // Meanwhile: Flatpak here, a package in the store.
+        let mut edited = requested.clone();
+        edited.flatpak = Some(true);
+        let mut applied = requested.clone();
+        applied.packages = vec!["htop".into()];
+
+        let after = edited.merged_onto(&requested, &applied);
+        assert_eq!((after.profile_dev, after.flatpak), (Some(true), Some(true)));
+        assert_eq!(after.packages, ["htop"]);
+        assert_ne!(after, applied, "still to be applied");
+        // Nothing flipped: the window shows exactly what was applied.
+        assert_eq!(requested.merged_onto(&requested, &applied), applied);
+    }
+
+    #[test]
     fn unset_switches_follow_the_running_system() {
         // A system installed with the gaming profile, snapshots and hibernation.
         let bins = [

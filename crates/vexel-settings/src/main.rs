@@ -183,6 +183,8 @@ struct SettingsApp {
     /// State of `vexel-managed.nix` when it was last read; Apply merges only the user's
     /// changes relative to this onto the live file.
     managed_nix_base: vexel_protocol::VexelManagedConfig,
+    /// What the running rebuild was started with; later edits wait for the next one.
+    managed_nix_requested: vexel_protocol::VexelManagedConfig,
     managed_nix_available: bool,
     managed_nix_dirty: bool,
     managed_nix_busy: bool,
@@ -2010,6 +2012,7 @@ impl SettingsApp {
                 if self.managed_nix_available && !self.managed_nix_busy {
                     let base = self.managed_nix_base.clone();
                     let cfg = self.managed_nix.clone();
+                    self.managed_nix_requested = cfg.clone();
                     let (tx, rx) = waker::channel();
                     self.managed_nix_busy = true;
                     self.managed_nix_rx = Some(rx);
@@ -2421,6 +2424,7 @@ fn main() {
         disk_pick_rx: None,
         tools_worker: ToolsWorker::spawn(),
         managed_nix: managed_nix_initial.clone(),
+        managed_nix_requested: managed_nix_initial.clone(),
         managed_nix_base: managed_nix_initial,
         managed_nix_available: vexel_protocol::is_vexel_os_managed_available(),
         managed_nix_dirty: false,
@@ -2893,8 +2897,12 @@ fn main() {
                 app.managed_nix_rx = None;
                 match res {
                     Ok((msg, applied)) => {
-                        app.managed_nix_dirty = false;
-                        app.managed_nix = applied.clone();
+                        // Switches flipped while it ran are not part of it: they stay as
+                        // they are and Apply stays highlighted.
+                        app.managed_nix = app
+                            .managed_nix
+                            .merged_onto(&app.managed_nix_requested, &applied);
+                        app.managed_nix_dirty = app.managed_nix != applied;
                         app.managed_nix_base = applied;
                         // May name services that did not start: leave time to read it.
                         app.set_status_for(msg, Duration::from_secs(20));
