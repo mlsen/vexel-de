@@ -346,6 +346,11 @@ pub enum IpcMethod {
     },
     /// Forget where the connected monitors were placed: they line up side by side again.
     ResetOutputPositions,
+    /// Key combinations bound to an action go to the focused window instead, so that it can
+    /// record one. Ends when switched off or when another window gets the keyboard.
+    CaptureShortcuts {
+        enabled: bool,
+    },
     SnapFocused {
         zone: SnapZone,
     },

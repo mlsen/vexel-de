@@ -285,6 +285,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
     let mut alt_tab_cancel = false;
     let mut super_tap_fire = false;
     let mut osd_cmd: Option<&'static str> = None;
+    let recording = state.is_recording_shortcut();
 
     keyboard.input::<(), _>(
         state,
@@ -336,7 +337,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
                         .super_tap_pressed_at
                         .map(|t| t.elapsed() <= Duration::from_millis(450))
                         .unwrap_or(false);
-                    if state.super_tap_armed && quick_tap && state.alt_tab.is_none() {
+                    if state.super_tap_armed && quick_tap && state.alt_tab.is_none() && !recording {
                         super_tap_fire = true;
                     }
                     state.super_tap_armed = false;
@@ -457,6 +458,11 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
                                 return FilterResult::Intercept(());
                             }
                         }
+                    }
+
+                    // Settings is recording a combination: it wants the ones in use as well.
+                    if recording {
+                        return FilterResult::Forward;
                     }
 
                     for bind in &state.config.keybinds {

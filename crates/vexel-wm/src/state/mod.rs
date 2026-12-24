@@ -365,6 +365,9 @@ pub struct VexelState {
     /// Dedicated Super-Tap-on-Release state machine (tap Super -> Start Menu, chords never trigger).
     pub super_tap_armed: bool,
     pub super_tap_pressed_at: Option<Instant>,
+    /// The window that records a key combination (Settings): while it has the keyboard, bound
+    /// combinations go to it.
+    pub shortcut_capture: Option<WlSurface>,
     /// Tracks currently pressed keycodes so nested window focus-loss can release stuck modifiers!
     pub pressed_keys: Vec<smithay::input::keyboard::Keycode>,
     /// Tracked libinput devices (DRM/KMS session) so PointerConfig changes apply live.
@@ -706,6 +709,7 @@ impl VexelState {
             swipe_gesture: None,
             super_tap_armed: false,
             super_tap_pressed_at: None,
+            shortcut_capture: None,
             pressed_keys: Vec::new(),
             libinput_devices: Vec::new(),
             night_light_enabled,
@@ -4836,6 +4840,47 @@ mod tests {
         client.send(wire_msg(second_panel, 7, &[]));
         pump(&mut display, &mut state);
         assert_eq!(state.focused_window().as_ref(), Some(&window));
+    }
+
+    #[test]
+    fn recording_a_shortcut_ends_with_the_focus() {
+        let (_event_loop, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, window) = client.toplevel(&mut display, &mut state);
+        let surface = window.toplevel().unwrap().wl_surface().clone();
+        let keyboard = state.seat.get_keyboard().unwrap();
+        let focus = |state: &mut VexelState, target: Option<WlSurface>| {
+            keyboard.set_focus(state, target, smithay::utils::SERIAL_COUNTER.next_serial())
+        };
+        let capture = |state: &mut VexelState, enabled| {
+            state.handle_ipc_request(vexel_protocol::IpcRequest::new(
+                1,
+                vexel_protocol::IpcMethod::CaptureShortcuts { enabled },
+            ));
+        };
+        focus(&mut state, Some(surface.clone()));
+        assert!(state.shortcut_capture.is_none());
+        capture(&mut state, true);
+        assert_eq!(state.shortcut_capture, Some(surface.clone()));
+        capture(&mut state, false);
+        assert!(state.shortcut_capture.is_none());
+
+        // Shortcuts work again as soon as the window has lost the keyboard, for good.
+        capture(&mut state, true);
+        assert!(state.is_recording_shortcut());
+        focus(&mut state, None);
+        assert!(!state.is_recording_shortcut());
+        focus(&mut state, Some(surface.clone()));
+        assert!(!state.is_recording_shortcut());
+        let (_, other) = client.toplevel(&mut display, &mut state);
+        focus(&mut state, Some(surface.clone()));
+        capture(&mut state, true);
+        focus(
+            &mut state,
+            Some(other.toplevel().unwrap().wl_surface().clone()),
+        );
+        focus(&mut state, Some(surface));
+        assert!(!state.is_recording_shortcut());
     }
 
     #[test]

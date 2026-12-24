@@ -169,6 +169,17 @@ impl VexelState {
         }
     }
 
+    /// Whether the focused window is recording a key combination ([`IpcMethod::CaptureShortcuts`]).
+    pub fn is_recording_shortcut(&mut self) -> bool {
+        // A focus that is merely gone is not announced to `focus_changed`.
+        if self.shortcut_capture.is_some()
+            && self.seat.get_keyboard().and_then(|kb| kb.current_focus()) != self.shortcut_capture
+        {
+            self.shortcut_capture = None;
+        }
+        self.shortcut_capture.is_some()
+    }
+
     pub fn handle_ipc_request(&mut self, req: IpcRequest) -> IpcResponse {
         if !matches!(
             req.call,
@@ -409,6 +420,17 @@ impl VexelState {
                 self.remember_output_layout();
                 info!("monitors line up side by side again via IPC");
                 IpcResponse::ok(req.id, json!({ "ok": true }))
+            }
+            IpcMethod::CaptureShortcuts { enabled } => {
+                self.shortcut_capture = self
+                    .seat
+                    .get_keyboard()
+                    .filter(|_| enabled)
+                    .and_then(|kb| kb.current_focus());
+                IpcResponse::ok(
+                    req.id,
+                    json!({ "capturing": self.shortcut_capture.is_some() }),
+                )
             }
             IpcMethod::SnapFocused { zone } => {
                 if let Some(win) = self.focused_window() {

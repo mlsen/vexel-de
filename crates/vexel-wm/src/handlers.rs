@@ -304,6 +304,9 @@ impl SeatHandler for VexelState {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        if focused != self.shortcut_capture.as_ref() {
+            self.shortcut_capture = None;
+        }
         let dh = &self.display_handle;
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client.clone());
