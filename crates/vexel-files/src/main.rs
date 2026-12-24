@@ -90,7 +90,7 @@ use wayland_client::{
 use crate::fs_ops::{
     discover_sidebar_places, filter_and_sort_entries, format_size, free_space_bytes, home_dir,
     is_archive_path, open_in_editor, open_terminal_in, open_with_default_app, search_recursive,
-    FileEntry, PlaceKind, SidebarPlace, SortColumn,
+    FileEntry, PlaceKind, SearchHits, SidebarPlace, SortColumn,
 };
 use crate::network::{
     discover_network_mounts, find_network_mount_for_path, load_bookmarks, parse_network_uri,
@@ -103,6 +103,8 @@ use crate::ui::{
     InputMode, NetField, NetworkDialogState, PaneBanner, PaneView, UiHit, ViewMode,
     SIDEBAR_SCROLLBAR,
 };
+
+const MAX_SEARCH_HITS: usize = 300;
 
 const BANNER_RESTORE: u32 = 1;
 const BANNER_EMPTY_TRASH: u32 = 2;
@@ -210,7 +212,7 @@ enum FileOpEvent {
         gen: u64,
         root: PathBuf,
         query: String,
-        hits: Vec<FileEntry>,
+        hits: SearchHits,
     },
     /// Version list for the "previous versions" dialog.
     Versions {
@@ -1844,12 +1846,25 @@ impl FilesApp {
                     if self.input_mode == InputMode::RecursiveSearch
                         && self.tab().active().dir == root
                     {
-                        let count = hits.len();
-                        self.tab_mut().active_mut().show_hits(hits);
-                        self.set_status(vexel_i18n::tf(
-                            "files.status.search_results",
-                            &[("query", &query), ("count", &count.to_string())],
-                        ));
+                        let count = hits.entries.len();
+                        let mut msg = if hits.more {
+                            vexel_i18n::tf(
+                                "files.status.search_more",
+                                &[("query", &query), ("count", &count.to_string())],
+                            )
+                        } else {
+                            vexel_i18n::tnf(
+                                "files.status.search_results",
+                                count,
+                                &[("query", &query)],
+                            )
+                        };
+                        if hits.skipped {
+                            msg.push_str("  ·  ");
+                            msg.push_str(&vexel_i18n::t("files.status.search_skipped"));
+                        }
+                        self.tab_mut().active_mut().show_hits(hits.entries);
+                        self.set_status(msg);
                     }
                 }
                 FileOpEvent::Versions { gen, result } => self.versions_loaded(gen, result),
@@ -3897,7 +3912,12 @@ impl FilesApp {
         let _ = std::thread::Builder::new()
             .name("vexel-content-search".into())
             .spawn(move || {
-                let hits = search::content_search(&root, &q, show, 300, &cancel)
+                // One more than shown, to know whether there are more.
+                let mut found =
+                    search::content_search(&root, &q, show, MAX_SEARCH_HITS + 1, &cancel);
+                let more = found.len() > MAX_SEARCH_HITS;
+                found.truncate(MAX_SEARCH_HITS);
+                let entries = found
                     .into_iter()
                     .filter_map(|h| {
                         let rel = h
@@ -3914,7 +3934,11 @@ impl FilesApp {
                     gen,
                     root,
                     query: q,
-                    hits,
+                    hits: SearchHits {
+                        entries,
+                        more,
+                        skipped: false,
+                    },
                 });
                 crate::waker::wake();
             });
@@ -3951,7 +3975,7 @@ impl FilesApp {
             let _ = std::thread::Builder::new()
                 .name("vexel-search".into())
                 .spawn(move || {
-                    let hits = search_recursive(&root, &q, show, 300, &cancel);
+                    let hits = search_recursive(&root, &q, show, MAX_SEARCH_HITS, &cancel);
                     if cancel.load(AtomicOrdering::Relaxed) {
                         return;
                     }

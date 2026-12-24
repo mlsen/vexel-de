@@ -501,6 +501,7 @@ saved_hdr = "Gespeicherte Verbindungen ({count})"
 no_saved = "Keine gespeicherten Verbindungen vorhanden."
 ip4_editor_hdr = "IPv4 & DNS bearbeiten: {name}"
 ip4_manual = "Statisch"
+ip4_loading = "Einstellungen der Verbindung werden gelesen…"
 delete_title = "Verbindung löschen?"
 delete_msg = "„{name}“ wird samt Passwort oder Schlüssel und allen Einstellungen gelöscht. Das lässt sich nicht rückgängig machen."
 
@@ -1154,7 +1155,10 @@ file_created = "Datei erstellt: {name}"
 file_error = "Datei-Fehler: {error}"
 renamed = "Umbenannt: {old} → {new}"
 rename_error = "Umbenennen-Fehler: {error}"
-search_results = "Rekursive Suche \"{query}\": {count} Treffer"
+search_results.one = "Suche nach \"{query}\": 1 Treffer"
+search_results.other = "Suche nach \"{query}\": {count} Treffer"
+search_more = "Suche nach \"{query}\": mehr als {count} Treffer, nicht alle werden gezeigt"
+search_skipped = "ohne Ordner mit erzeugten Dateien (z. B. node_modules)"
 no_archive_selected = "Keine unterstützte Archivdatei ausgewählt"
 extracted_to = "Entpackt nach {name}"
 archiving = "Archiviere {name}..."
@@ -2022,6 +2026,16 @@ lost = "Auf den Datenträger wurde nichts geschrieben: Der Paket-Server cache.ni
 title = "Das andere NixOS startet danach nicht mehr"
 body = "Auf der EFI-Partition {esp} liegen die Starteinträge eines anderen NixOS. VEXEL OS ersetzt sie, und das andere System lässt sich dann nicht mehr starten; seine Dateien bleiben. Das passt, wenn du es gerade ersetzt. Sonst brich ab und wähle eine andere EFI-Partition oder einen eigenen Datenträger. Bisher wurde nichts verändert."
 confirm = "Trotzdem installieren"
+
+[install.tpm]
+card = "Danach in den Einstellungen einrichten"
+finish_setup = "Beim Start fragt VEXEL OS nach der Passphrase. Damit der TPM-Chip die Festplatte von selbst entsperrt, führe nach dem Neustart in den Einstellungen unter System einmal „TPM2-Schlüssel einrichten“ aus."
+
+[install.list]
+more = "{count} weitere anzeigen"
+
+[install.rescan]
+running = "Wird geprüft…"
 
 [install.kb]
 applied = "Diese Sitzung tippt jetzt mit dem Layout, auch in den Passwortfeldern."

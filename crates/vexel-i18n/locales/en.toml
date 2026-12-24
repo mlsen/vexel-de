@@ -501,6 +501,7 @@ saved_hdr = "Saved Connections ({count})"
 no_saved = "No saved connections found."
 ip4_editor_hdr = "Edit IPv4 & DNS: {name}"
 ip4_manual = "Static"
+ip4_loading = "Reading the settings of the connection…"
 delete_title = "Delete Connection?"
 delete_msg = "“{name}” will be deleted together with its password or key and all settings. This cannot be undone."
 
@@ -1154,7 +1155,10 @@ file_created = "File created: {name}"
 file_error = "File error: {error}"
 renamed = "Renamed: {old} → {new}"
 rename_error = "Rename error: {error}"
-search_results = "Recursive search \"{query}\": {count} matches"
+search_results.one = "Search for \"{query}\": 1 match"
+search_results.other = "Search for \"{query}\": {count} matches"
+search_more = "Search for \"{query}\": more than {count} matches, not all are shown"
+search_skipped = "without folders of generated files (such as node_modules)"
 no_archive_selected = "No supported archive file selected"
 extracted_to = "Extracted to {name}"
 archiving = "Archiving {name}..."
@@ -2022,6 +2026,16 @@ lost = "Nothing was written to the disk: the package server cache.nixos.org cann
 title = "The other NixOS will no longer start"
 body = "The EFI partition {esp} holds the boot entries of another NixOS. VEXEL OS replaces them, and the other system can then no longer be started; its files stay. That is fine if you are replacing it. Otherwise cancel and choose another EFI partition or a separate disk. Nothing has been changed so far."
 confirm = "Install Anyway"
+
+[install.tpm]
+card = "Set up in Settings afterwards"
+finish_setup = "VEXEL OS asks for the passphrase at boot. For the TPM chip to unlock the disk by itself, run “Enroll TPM2 Key” once in Settings under System after the restart."
+
+[install.list]
+more = "Show {count} more"
+
+[install.rescan]
+running = "Checking…"
 
 [install.kb]
 applied = "This session types with the layout now, the password fields included."

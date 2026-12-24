@@ -1153,122 +1153,80 @@ pub fn compress_to_tar_gz(src: &Path, dest_dir: &Path) -> Result<PathBuf, String
     }
 }
 
-/// Fast depth-bounded recursive filename search across subfolders (skips `.git`, `target`, `node_modules`).
-/// Stops early once `cancel` is set (new input or the search was closed).
+/// What a search below a folder found.
+#[derive(Debug, Default)]
+pub struct SearchHits {
+    pub entries: Vec<FileEntry>,
+    /// There are more hits than asked for.
+    pub more: bool,
+    /// Build folders were left out (see [`is_build_dir`]).
+    pub skipped: bool,
+}
+
+/// Folders full of generated files, whose contents the search leaves out: installed
+/// packages, git's own data and everything a build tool marks as a cache (such as
+/// Cargo's `target`).
+fn is_build_dir(name: &str, path: &Path) -> bool {
+    matches!(name, ".git" | "node_modules") || (name == "target" && has_cache_tag(path))
+}
+
+fn has_cache_tag(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join("CACHEDIR.TAG")).is_ok()
+}
+
+/// Searches file and folder names below `root`, however deep. Nearby folders come first,
+/// so the first `max_results` hits are the closest ones. Stops early once `cancel` is set
+/// (new input or the search was closed).
 pub fn search_recursive(
     root: &Path,
     query: &str,
     show_hidden: bool,
     max_results: usize,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Vec<FileEntry> {
+) -> SearchHits {
     use std::sync::atomic::Ordering;
+    let mut found = SearchHits::default();
     let q = fold(query.trim());
     if q.is_empty() {
-        return Vec::new();
+        return found;
     }
-    let mut results = Vec::new();
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        dir: &Path,
-        root: &Path,
-        q: &str,
-        show_hidden: bool,
-        depth: usize,
-        max_results: usize,
-        out: &mut Vec<FileEntry>,
-        cancel: &std::sync::atomic::AtomicBool,
-    ) {
-        if depth > 6 || out.len() >= max_results || cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        let Ok(rd) = fs::read_dir(dir) else {
-            return;
+    let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
+    'dirs: while let Some(dir) = queue.pop_front() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
         };
         for entry in rd.flatten() {
-            if out.len() >= max_results || cancel.load(Ordering::Relaxed) {
-                break;
+            if cancel.load(Ordering::Relaxed) {
+                break 'dirs;
             }
-            let raw_name = entry.file_name().to_string_lossy().into_owned();
-            if !show_hidden && raw_name.starts_with('.') {
-                continue;
-            }
-            // The type comes with readdir on most filesystems: only hits need a stat.
-            let ftype = entry.file_type().ok();
-            let is_symlink = ftype.is_some_and(|t| t.is_symlink());
-            let real_dir = ftype.is_some_and(|t| t.is_dir());
-            if real_dir && matches!(raw_name.as_str(), ".git" | "target" | "node_modules") {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
                 continue;
             }
             let path = entry.path();
-
-            if fold(&raw_name).contains(q) {
-                let target_meta = fs::metadata(&path)
-                    .or_else(|_| fs::symlink_metadata(&path))
-                    .ok();
-                let is_dir = target_meta.as_ref().is_some_and(|m| m.is_dir());
-                let is_exec = target_meta
-                    .as_ref()
-                    .map(|m| !is_dir && (m.permissions().mode() & 0o111) != 0)
-                    .unwrap_or(false);
-                let size = if is_dir {
-                    0
-                } else {
-                    target_meta.as_ref().map(|m| m.len()).unwrap_or(0)
-                };
-                let modified_secs = target_meta
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                let (kind, ext_badge) = classify_entry(&raw_name, is_dir, is_exec);
-                let rel_display = path
-                    .strip_prefix(root)
-                    .ok()
-                    .and_then(|p| p.to_str())
-                    .map(str::to_string)
-                    .unwrap_or(raw_name.clone());
-                out.push(FileEntry {
-                    name: rel_display,
-                    path: path.clone(),
-                    is_dir,
-                    is_symlink,
-                    is_hidden: raw_name.starts_with('.'),
-                    size,
-                    modified_secs,
-                    modified_str: format_timestamp(modified_secs),
-                    kind,
-                    ext_badge,
-                    note: None,
-                });
+            if fold(&name).contains(&q) {
+                if found.entries.len() >= max_results {
+                    found.more = true;
+                    break 'dirs;
+                }
+                let shown = path.strip_prefix(root).unwrap_or(&path);
+                // Only hits need a stat.
+                found
+                    .entries
+                    .extend(entry_for_path(&path, shown.to_string_lossy().into_owned()));
             }
-
-            if real_dir {
-                walk(
-                    &path,
-                    root,
-                    q,
-                    show_hidden,
-                    depth + 1,
-                    max_results,
-                    out,
-                    cancel,
-                );
+            // The type comes with readdir on most filesystems. Links are not followed.
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if is_build_dir(&name, &path) {
+                    found.skipped = true;
+                } else if path != Path::new("/proc") && path != Path::new("/sys") {
+                    queue.push_back(path);
+                }
             }
         }
     }
-    walk(
-        root,
-        root,
-        &q,
-        show_hidden,
-        0,
-        max_results,
-        &mut results,
-        cancel,
-    );
-    filter_and_sort_entries(&results, true, "", SortColumn::Name, true)
+    found.entries = filter_and_sort_entries(&found.entries, true, "", SortColumn::Name, true);
+    found
 }
 
 #[cfg(test)]
@@ -1334,8 +1292,44 @@ mod tests {
         assert_eq!(list(" üb"), ["Übersicht", "U\u{308}bung"]);
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let hits = search_recursive(&tmp, "ärzte", false, 10, &cancel);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].name, "Ärzte");
+        assert_eq!(hits.entries.len(), 1);
+        assert_eq!(hits.entries[0].name, "Ärzte");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn search_goes_deep_and_says_what_it_left_out() {
+        let tmp = env::temp_dir().join(format!("vexel-files-deep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let deep = tmp.join("1/2/3/4/5/6/7/8/9/10");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("needle.txt"), "").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let search = |max| search_recursive(&tmp, "needle", false, max, &cancel);
+        let hits = search(300);
+        assert_eq!(hits.entries.len(), 1);
+        assert_eq!(hits.entries[0].name, "1/2/3/4/5/6/7/8/9/10/needle.txt");
+        assert!(!hits.more && !hits.skipped);
+
+        // A folder of one's own called "target" is searched, a build folder is not.
+        fs::create_dir_all(tmp.join("target")).unwrap();
+        fs::write(tmp.join("target/needle.pdf"), "").unwrap();
+        assert_eq!(search(300).entries.len(), 2);
+        fs::write(tmp.join("target/CACHEDIR.TAG"), "").unwrap();
+        let hits = search(300);
+        assert_eq!(hits.entries.len(), 1);
+        assert!(hits.skipped);
+
+        for i in 0..5 {
+            fs::write(tmp.join(format!("needle{i}")), "").unwrap();
+        }
+        assert!(!search(6).more);
+        let hits = search(5);
+        assert!(hits.more);
+        // The nearest ones.
+        assert!(hits.entries.iter().all(|e| !e.name.contains('/')));
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(search(5).entries.is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1412,7 +1406,8 @@ mod tests {
             false,
             20,
             &std::sync::atomic::AtomicBool::new(false),
-        );
+        )
+        .entries;
         assert_eq!(found.len(), 1);
         assert!(found[0].name.ends_with("needle_report.txt"));
 
