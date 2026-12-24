@@ -1,4 +1,5 @@
 mod ipc;
+mod outputs;
 pub(crate) mod placement;
 pub(crate) mod session;
 
@@ -406,6 +407,10 @@ pub struct VexelState {
     /// `outputs {}` / `output_scales` exactly as the user wrote them in `vexel.kdl`.
     pub explicit_outputs: HashMap<String, vexel_protocol::OutputConfig>,
     pub explicit_output_scales: HashMap<String, f32>,
+    /// `outputs {}` and `ui { scale }` as last read from the file. Unlike `explicit_outputs`
+    /// this never takes in changes made over IPC, so a reload can tell what was edited.
+    pub file_outputs: HashMap<String, vexel_protocol::OutputConfig>,
+    pub file_ui_scale: Option<f32>,
     /// Auto-learned docked/undocked layouts (`$XDG_STATE_HOME/vexel/output-profiles.json`).
     pub learned_profiles: vexel_protocol::output_profiles::LearnedOutputProfiles,
     pub learned_profiles_path: Option<PathBuf>,
@@ -720,6 +725,8 @@ impl VexelState {
             config_path,
             explicit_outputs: config.outputs.clone(),
             explicit_output_scales: config.output_scales.clone(),
+            file_outputs: config.outputs.clone(),
+            file_ui_scale: config.ui_scale,
             learned_profiles: learned_profiles_path
                 .as_deref()
                 .map(vexel_protocol::output_profiles::LearnedOutputProfiles::load)
@@ -786,6 +793,7 @@ impl VexelState {
     }
 
     pub fn request_exit(&mut self) {
+        self.flush_learned_profiles();
         self.should_exit = true;
         self.loop_signal.stop();
     }
@@ -1055,7 +1063,9 @@ impl VexelState {
     }
 
     /// Re-lays out all outputs in global Space coordinates, honoring per-output
-    /// `primary`, `x`/`y` coordinates, and `transform` from `vexel.kdl`.
+    /// `primary`, `x`/`y` coordinates, and `transform` from `vexel.kdl`. The coordinates
+    /// say how the monitors stand to each other: where a scale or mode change since then
+    /// left a gap or an overlap, the neighbours move up (see [`outputs::close_layout_gaps`]).
     pub fn relayout_outputs(&mut self) {
         if let Some(primary_idx) = self.outputs.iter().position(|o| {
             self.config
@@ -1072,28 +1082,49 @@ impl VexelState {
 
         let mut cursor_x = 0;
         let outputs = self.outputs.clone();
-        for out in outputs {
+        let mut layout = Vec::with_capacity(outputs.len());
+        for out in &outputs {
             let ocfg = self.config.outputs.get(&out.name()).cloned();
-            if let Some(ref cfg) = ocfg {
-                let tr = match cfg.transform {
-                    vexel_protocol::OutputTransform::Normal => smithay::utils::Transform::Normal,
-                    vexel_protocol::OutputTransform::Rotate90 => smithay::utils::Transform::_90,
-                    vexel_protocol::OutputTransform::Rotate180 => smithay::utils::Transform::_180,
-                    vexel_protocol::OutputTransform::Rotate270 => smithay::utils::Transform::_270,
-                };
-                if out.current_transform() != tr {
-                    out.change_current_state(None, Some(tr), None, None);
+            let tr = match ocfg.as_ref().map(|c| c.transform) {
+                Some(vexel_protocol::OutputTransform::Normal) => {
+                    Some(smithay::utils::Transform::Normal)
                 }
+                Some(vexel_protocol::OutputTransform::Rotate90) => {
+                    Some(smithay::utils::Transform::_90)
+                }
+                Some(vexel_protocol::OutputTransform::Rotate180) => {
+                    Some(smithay::utils::Transform::_180)
+                }
+                Some(vexel_protocol::OutputTransform::Rotate270) => {
+                    Some(smithay::utils::Transform::_270)
+                }
+                // Nothing configured (any more): undo a rotation, but leave the flipped
+                // output of the nested backend alone.
+                None => matches!(
+                    out.current_transform(),
+                    smithay::utils::Transform::_90
+                        | smithay::utils::Transform::_180
+                        | smithay::utils::Transform::_270
+                )
+                .then_some(smithay::utils::Transform::Normal),
+            };
+            if let Some(tr) = tr.filter(|tr| *tr != out.current_transform()) {
+                out.change_current_state(None, Some(tr), None, None);
             }
             let pos = match ocfg.and_then(|c| c.x.zip(c.y)) {
                 Some((cx, cy)) => (cx, cy),
                 None => (cursor_x, 0),
             };
-            self.space.map_output(&out, pos);
-            let geo = self.output_geometry_or_default(Some(&out));
+            self.space.map_output(out, pos);
+            let geo = self.output_geometry_or_default(Some(out));
             cursor_x = cursor_x.max(pos.0 + geo.size.w);
+            layout.push(geo);
+        }
+        outputs::close_layout_gaps(&mut layout);
 
-            let mut map = layer_map_for_output(&out);
+        for (out, geo) in outputs.iter().zip(layout) {
+            self.space.map_output(out, geo.loc);
+            let mut map = layer_map_for_output(out);
             map.arrange();
             for layer in map.layers() {
                 layer.layer_surface().send_pending_configure();
@@ -1196,6 +1227,9 @@ impl VexelState {
     ) -> bool {
         if !self.outputs.iter().any(|o| o.name() == name) {
             return false;
+        }
+        if x.is_some() || y.is_some() || primary == Some(true) {
+            self.hold_output_positions();
         }
         // Settings sends explicit user choices: they are both explicit config (what
         // vexel-settings writes to vexel.kdl) and part of the effective config.
@@ -1332,62 +1366,6 @@ impl VexelState {
         self.notify_shell("theme_changed");
         self.mark_dirty();
         true
-    }
-
-    /// The user changed scale/position/mode: remember this arrangement for the current
-    /// monitor set, debounced so key repeat or slider drags write the file only once.
-    pub fn schedule_output_profile_snapshot(&mut self) {
-        if self.profile_snapshot_timer.is_some() || self.learned_profiles_path.is_none() {
-            return;
-        }
-        let timer =
-            smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_secs(2));
-        match self.loop_handle.insert_source(timer, |_, _, state| {
-            state.profile_snapshot_timer = None;
-            state.snapshot_current_output_profile();
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        }) {
-            Ok(token) => self.profile_snapshot_timer = Some(token),
-            Err(err) => warn!(error = %err, "failed to schedule monitor profile snapshot"),
-        }
-    }
-
-    /// Store the current arrangement as the learned profile for the connected monitors
-    /// in the state file (atomic write). `vexel.kdl` is never touched.
-    pub fn snapshot_current_output_profile(&mut self) {
-        if self.outputs.is_empty() {
-            return;
-        }
-        let Some(path) = self.learned_profiles_path.clone() else {
-            return;
-        };
-        let (full_key, _) = self.active_output_profile_keys();
-        if full_key.is_empty() {
-            return;
-        }
-        let mut snapshot: HashMap<String, vexel_protocol::OutputConfig> = HashMap::new();
-        let primary_name = self.primary_output().map(|o| o.name());
-        for out in &self.outputs {
-            let name = out.name();
-            let geo = self.output_geometry_or_default(Some(out));
-            let mut ocfg = self.config.outputs.get(&name).cloned().unwrap_or_default();
-            ocfg.scale = Some(out.current_scale().fractional_scale() as f32);
-            ocfg.x = Some(geo.loc.x);
-            ocfg.y = Some(geo.loc.y);
-            ocfg.primary = primary_name.as_deref() == Some(name.as_str());
-            // Only a mode the user picked (Settings / vexel.kdl / an earlier profile) is
-            // remembered. Recording whatever the monitor runs would pin it: a VM could no
-            // longer follow its window size, and auto-DPI would scale for a stale size.
-            ocfg.mode = self.config.outputs.get(&name).and_then(|c| c.mode.clone());
-            snapshot.insert(name, ocfg);
-        }
-        if self.learned_profiles.profiles.get(&full_key) == Some(&snapshot) {
-            return;
-        }
-        self.learned_profiles.profiles.insert(full_key, snapshot);
-        if let Err(err) = self.learned_profiles.save_atomic(&path) {
-            warn!(path = %path.display(), error = %err, "failed to persist monitor profile");
-        }
     }
 
     pub fn list_output_infos(&self) -> Vec<vexel_protocol::OutputInfo> {
@@ -3725,7 +3703,7 @@ mod tests {
     use smithay::reexports::calloop::EventLoop;
     use smithay::utils::{Scale, Transform};
 
-    fn make_test_state() -> (
+    pub(super) fn make_test_state() -> (
         EventLoop<'static, VexelState>,
         Display<VexelState>,
         VexelState,
@@ -4140,8 +4118,9 @@ mod tests {
         // The explicit copy is never polluted by learned values.
         assert_eq!(state.explicit_outputs.get(&name).unwrap().x, None);
 
-        // Snapshots are a no-op without a state file path (never vexel.kdl).
-        state.snapshot_current_output_profile();
+        // Without a state file path nothing is scheduled to be written.
+        state.remember_output_layout();
+        assert!(state.profile_snapshot_timer.is_none());
     }
 
     /// Minimal Wayland client speaking the wire format by hand, so window management can

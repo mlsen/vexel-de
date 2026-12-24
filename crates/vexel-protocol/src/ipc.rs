@@ -344,6 +344,8 @@ pub enum IpcMethod {
         #[serde(default)]
         refresh_mhz: Option<i32>,
     },
+    /// Forget where the connected monitors were placed: they line up side by side again.
+    ResetOutputPositions,
     SnapFocused {
         zone: SnapZone,
     },

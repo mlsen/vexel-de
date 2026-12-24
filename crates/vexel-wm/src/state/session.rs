@@ -735,9 +735,9 @@ impl VexelState {
     pub fn reload_config_and_theme(&mut self) -> Result<(), String> {
         let prev_theme = self.config.theme.clone();
         let prev_wallpaper = self.config.wallpaper.clone();
-        let prev_scale = self.config.ui_scale;
         let prev_output_scales = self.config.output_scales.clone();
         let prev_input = self.config.input.clone();
+        let (overall_scale_edited, relearn_layout);
 
         {
             match load_vexel_config(self.config_path.as_deref(), &self.themes_dir) {
@@ -746,6 +746,7 @@ impl VexelState {
                     self.explicit_outputs = cfg.outputs.clone();
                     self.explicit_output_scales = cfg.output_scales.clone();
                     self.config = cfg;
+                    (overall_scale_edited, relearn_layout) = self.follow_edited_output_config();
                     // Re-apply the current monitor profile on top of the new explicit
                     // values, so a reload neither forgets nor re-learns it.
                     self.merge_output_profile_into_config();
@@ -760,8 +761,7 @@ impl VexelState {
         let theme_id = self.config.theme.clone();
         self.load_theme(&theme_id)?;
 
-        let scale_changed =
-            self.config.ui_scale != prev_scale || self.config.output_scales != prev_output_scales;
+        let scale_changed = overall_scale_edited || self.config.output_scales != prev_output_scales;
         if scale_changed {
             let scale = self
                 .config
@@ -796,6 +796,9 @@ impl VexelState {
             self.apply_input_config();
         }
         self.relayout_outputs();
+        if relearn_layout {
+            self.remember_output_layout();
+        }
         self.notify_shell("reload_config");
         self.notify_shell(&format!(
             "locale_changed {}",

@@ -327,7 +327,7 @@ impl VexelState {
                     return IpcResponse::err(req.id, -32602, "scale must be between 0.5 and 3.0");
                 }
                 self.apply_output_scale(scale);
-                self.schedule_output_profile_snapshot();
+                self.remember_output_layout();
                 let primary_geo = self.output_geometry_or_default(self.primary_output().as_ref());
                 info!(scale, "updated fractional output & UI scale via IPC");
                 IpcResponse::ok(
@@ -346,7 +346,7 @@ impl VexelState {
                 if self.apply_single_output_scale(&name, scale) {
                     self.explicit_output_scales
                         .insert(name.clone(), scale.clamp(0.5, 3.0));
-                    self.schedule_output_profile_snapshot();
+                    self.remember_output_layout();
                     info!(output = %name, scale, "updated per-output scale via IPC");
                     IpcResponse::ok(req.id, json!({ "output": name, "scale": scale }))
                 } else {
@@ -373,12 +373,18 @@ impl VexelState {
                     height,
                     refresh_mhz,
                 ) {
-                    self.schedule_output_profile_snapshot();
+                    self.remember_output_layout();
                     info!(output = %name, ?x, ?y, ?transform, ?primary, "updated output config via IPC");
                     IpcResponse::ok(req.id, json!({ "output": name, "applied": true }))
                 } else {
                     IpcResponse::err(req.id, -32004, format!("output '{name}' not found"))
                 }
+            }
+            IpcMethod::ResetOutputPositions => {
+                self.reset_output_positions();
+                self.remember_output_layout();
+                info!("monitors line up side by side again via IPC");
+                IpcResponse::ok(req.id, json!({ "ok": true }))
             }
             IpcMethod::SnapFocused { zone } => {
                 if let Some(win) = self.focused_window() {

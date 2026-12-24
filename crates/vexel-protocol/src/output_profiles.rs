@@ -72,6 +72,45 @@ impl LearnedOutputProfiles {
             .get(full_key)
             .or_else(|| self.profiles.get(connector_key))
     }
+
+    /// Like [`Self::lookup`], for changing the profile. One that was only found by its
+    /// connector names is stored under `full_key` from then on.
+    pub fn profile_mut(
+        &mut self,
+        full_key: &str,
+        connector_key: &str,
+    ) -> Option<&mut HashMap<String, OutputConfig>> {
+        if !self.profiles.contains_key(full_key) {
+            let profile = self.profiles.get(connector_key)?.clone();
+            self.profiles.insert(full_key.to_string(), profile);
+        }
+        self.profiles.get_mut(full_key)
+    }
+}
+
+/// `vexel.kdl` was edited: what the user took out of an output's entry (`before` had it,
+/// `after` has not) is meant to be gone and must not come back from the learned profile.
+/// `primary` is decided by the caller across all outputs. Returns whether anything changed.
+pub fn forget_removed_settings(
+    learned: &mut OutputConfig,
+    before: &OutputConfig,
+    after: &OutputConfig,
+) -> bool {
+    let old = learned.clone();
+    if before.scale.is_some() && after.scale.is_none() {
+        learned.scale = None;
+    }
+    if (before.x.is_some() && after.x.is_none()) || (before.y.is_some() && after.y.is_none()) {
+        learned.x = None;
+        learned.y = None;
+    }
+    if before.transform != OutputTransform::Normal && after.transform == OutputTransform::Normal {
+        learned.transform = OutputTransform::Normal;
+    }
+    if before.mode.is_some() && after.mode.is_none() {
+        learned.mode = None;
+    }
+    *learned != old
 }
 
 /// Per-field merge: everything the user set explicitly in `vexel.kdl` wins, learned
@@ -163,6 +202,63 @@ mod tests {
             "primary is decided across outputs by the caller"
         );
         assert_eq!(merge_output_config(Some(&explicit), None), explicit);
+    }
+
+    #[test]
+    fn settings_taken_out_of_the_file_are_forgotten() {
+        let learned = OutputConfig {
+            scale: Some(1.5),
+            x: Some(0),
+            y: Some(1440),
+            transform: OutputTransform::Rotate90,
+            primary: true,
+            mode: Some("1920x1080@60".into()),
+        };
+        // Never in the file: learned values stay.
+        let mut l = learned.clone();
+        let none = OutputConfig::default();
+        assert!(!forget_removed_settings(&mut l, &none, &none));
+        assert_eq!(l, learned);
+        // Still in the file: nothing to forget.
+        assert!(!forget_removed_settings(&mut l, &learned, &learned));
+        assert_eq!(l, learned);
+        // The scale was taken out, the rest never was in it.
+        let scale_only = OutputConfig {
+            scale: Some(1.5),
+            ..Default::default()
+        };
+        assert!(forget_removed_settings(&mut l, &scale_only, &none));
+        assert_eq!(l.scale, None);
+        assert_eq!((l.x, l.y), (Some(0), Some(1440)));
+        // The whole entry was taken out.
+        let mut l = learned.clone();
+        assert!(forget_removed_settings(&mut l, &learned, &none));
+        assert_eq!(
+            l,
+            OutputConfig {
+                primary: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_profile_found_by_connector_moves_to_its_full_key_when_changed() {
+        let mut learned = LearnedOutputProfiles::default();
+        assert!(learned.profile_mut("eDP-1@BOE", "eDP-1").is_none());
+        let mut set = HashMap::new();
+        set.insert("eDP-1".to_string(), OutputConfig::default());
+        learned.profiles.insert("eDP-1".into(), set);
+        learned
+            .profile_mut("eDP-1@BOE", "eDP-1")
+            .unwrap()
+            .get_mut("eDP-1")
+            .unwrap()
+            .scale = Some(1.5);
+        assert_eq!(
+            learned.lookup("eDP-1@BOE", "eDP-1").unwrap()["eDP-1"].scale,
+            Some(1.5)
+        );
     }
 
     #[test]
