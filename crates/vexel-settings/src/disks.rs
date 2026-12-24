@@ -603,7 +603,9 @@ fn watch_jobs(
     }
 }
 
+/// Options for `Block.Format`; `fs` is `None` for a partition table.
 fn format_opts<'a>(
+    fs: Option<FsKind>,
     label: Option<&'a str>,
     erase: bool,
 ) -> std::collections::HashMap<&'static str, Value<'a>> {
@@ -615,6 +617,10 @@ fn format_opts<'a>(
     }
     if erase {
         o.insert("erase", Value::from("zero"));
+    }
+    // mkfs gives the top directory to root: nobody else could save anything on the drive.
+    if fs == Some(FsKind::Ext4) {
+        o.insert("take-ownership", Value::from(true));
     }
     o
 }
@@ -675,11 +681,11 @@ fn run_format(
             return call_auth::<()>(
                 &block,
                 "Format",
-                &(fs.udisks_type(), format_opts(Some(label), erase)),
+                &(fs.udisks_type(), format_opts(Some(fs), Some(label), erase)),
             );
         }
         // Whole disk: fresh GPT, then one partition over all of it.
-        call_auth::<()>(&block, "Format", &("gpt", format_opts(None, erase)))?;
+        call_auth::<()>(&block, "Format", &("gpt", format_opts(None, None, erase)))?;
         if cancel.load(Ordering::SeqCst) {
             return Err(vexel_i18n::t("settings.disks.err_cancelled"));
         }
@@ -687,7 +693,7 @@ fn run_format(
             "settings.disks.phase_format",
         )));
         let table = proxy(conn, disk_obj.as_str(), TABLE_IFACE)?;
-        let mut fmt = format_opts(Some(label), false);
+        let mut fmt = format_opts(Some(fs), Some(label), false);
         fmt.remove("tear-down");
         let args = (
             FIRST_PARTITION_OFFSET,
@@ -879,6 +885,15 @@ mod tests {
             mountpoint: mp.into(),
             removable: true,
         }
+    }
+
+    #[test]
+    fn ext4_drives_belong_to_the_user() {
+        let owned = |fs| format_opts(fs, Some("DATA"), false).contains_key("take-ownership");
+        assert!(owned(Some(FsKind::Ext4)));
+        // No owners on these, and none for the partition table.
+        assert!(!owned(Some(FsKind::Exfat)));
+        assert!(!owned(None));
     }
 
     fn stick() -> DiskDevice {
