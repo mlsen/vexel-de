@@ -527,6 +527,11 @@ pub fn empty_all(rm: &mut dyn FnMut(&Path) -> io::Result<()>) -> (usize, Option<
     for t in all_trash_dirs() {
         if let Ok(rd) = fs::read_dir(&t.files) {
             for e in rd.flatten() {
+                if crate::fileops::is_partial_in_use(&e.file_name().to_string_lossy()) {
+                    // Still on its way from another drive: its source is deleted once it
+                    // is here, so nothing of it may be missing then.
+                    continue;
+                }
                 match rm(&e.path()) {
                     Ok(()) => removed += 1,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {
@@ -742,6 +747,18 @@ broken
         assert_eq!((res.count, res.errors.len()), (2, 0));
         assert_eq!(count(), 0);
         assert_eq!(fs::read_dir(home_trash().info).unwrap().count(), 0);
+
+        // A folder that is just being copied here stays, the rest of a crash goes.
+        let files = home_trash().files;
+        let pid = std::process::id();
+        let coming = files.join(format!(".big.{pid:x}-1-0.part"));
+        let dead = files.join(".old.fffffffe-1-0.part");
+        for d in [&coming, &dead] {
+            fs::create_dir(d).unwrap();
+        }
+        let res = crate::tasks::empty_trash(&mut ctx3);
+        assert_eq!((res.count, res.errors.len()), (1, 0));
+        assert!(coming.exists() && !dead.exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

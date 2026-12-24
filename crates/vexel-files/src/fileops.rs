@@ -1164,6 +1164,18 @@ fn partial_path(dst: &Path, job: u64) -> PathBuf {
     hidden_sibling(dst, job, "part")
 }
 
+/// Whether `name` is the [`partial_path`] of a program that is still running: somebody is
+/// copying to it. What a crash left behind is not.
+pub fn is_partial_in_use(name: &str) -> bool {
+    let mut parts = name.rsplit('.');
+    parts.next() == Some("part")
+        && parts
+            .next()
+            .and_then(|ids| ids.split('-').next())
+            .and_then(|pid| u32::from_str_radix(pid, 16).ok())
+            .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
+}
+
 /// Hidden name next to `dst`, unique per process, job and call, and never longer
 /// than the 255 bytes a file name may have (the target name is shortened in it).
 fn hidden_sibling(dst: &Path, job: u64, ext: &str) -> PathBuf {
@@ -1800,6 +1812,19 @@ mod tests {
         }
         for d in dirs.iter().chain([&root]) {
             let _ = crate::fs_ops::remove_dir_all_force(d);
+        }
+    }
+
+    #[test]
+    fn tells_running_copies_from_leftovers() {
+        let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(is_partial_in_use(&name(partial_path(
+            Path::new("/x/a.b-c.txt"),
+            7
+        ))));
+        assert!(!is_partial_in_use(".a.txt.fffffffe-1-0.part"));
+        for other in ["film.part", "a.txt", "part", ""] {
+            assert!(!is_partial_in_use(other), "{other}");
         }
     }
 
