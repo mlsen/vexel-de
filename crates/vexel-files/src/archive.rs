@@ -2,6 +2,7 @@
 //! tar.gz / tar.xz / tar.zst (tar piped through the compressor, so progress and
 //! cancel work) and 7z (when a 7-Zip binary is installed).
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -115,8 +116,44 @@ fn drain(stderr: Option<std::process::ChildStderr>) -> std::thread::JoinHandle<V
 // tar.*
 // ---------------------------------------------------------------------------
 
+/// For sources from several folders (search hits, recent files) where two have the same
+/// name, which would overwrite each other when extracted: their common folder, and each
+/// source relative to it as its name in the archive. `None`: plain names will do.
+fn common_base(sources: &[PathBuf]) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let mut names = HashSet::new();
+    if sources
+        .iter()
+        .filter_map(|s| s.file_name())
+        .all(|n| names.insert(n))
+    {
+        return None;
+    }
+    let mut base = sources.first()?.parent()?;
+    while !sources
+        .iter()
+        .all(|s| s.parent().is_some_and(|p| p.starts_with(base)))
+    {
+        base = base.parent()?;
+    }
+    let all: HashSet<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    let mut seen = HashSet::new();
+    let rel = sources
+        .iter()
+        // What is inside another source comes with that one.
+        .filter(|s| !s.ancestors().skip(1).any(|a| all.contains(a)) && seen.insert(*s))
+        .filter_map(|s| s.strip_prefix(base).ok())
+        .map(Path::to_path_buf)
+        .collect();
+    Some((base.to_path_buf(), rel))
+}
+
 fn tar_args(sources: &[PathBuf]) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec!["--force-local".into(), "-cf".into(), "-".into()];
+    if let Some((base, rel)) = common_base(sources) {
+        args.extend(["-C".into(), base.into()]);
+        args.extend(rel.iter().map(|r| Path::new(".").join(r).into()));
+        return args;
+    }
     for s in sources {
         let (Some(parent), Some(name)) = (s.parent(), s.file_name()) else {
             continue;
@@ -269,7 +306,15 @@ fn write_7z_to(sources: &[PathBuf], out: &Path, ctx: &mut TaskCtx) -> Result<(),
     let bin = seven_zip().ok_or_else(|| vexel_i18n::t("files.compress.tool_missing"))?;
     // -snl: store symlinks as links (not their targets, which may be whole trees or
     // loops); -spd: names are literal, `*` and `?` in file names are no wildcards.
-    let mut child = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    let sources = match common_base(sources) {
+        Some((base, rel)) => {
+            cmd.current_dir(base);
+            rel
+        }
+        None => sources.to_vec(),
+    };
+    let mut child = cmd
         .args([
             "a", "-t7z", "-y", "-snl", "-spd", "-bso0", "-bse1", "-bsp1", "-mmt=on",
         ])
@@ -763,6 +808,12 @@ fn write_zip(sources: &[PathBuf], out: &Path, ctx: &mut TaskCtx) -> Result<(), S
         entries: Vec::new(),
         ctx,
     };
+    if let Some((base, rel)) = common_base(sources) {
+        for r in rel {
+            zw.add_tree(&base.join(&r), &zip_name(r.as_os_str()))?;
+        }
+        return zw.finish().map_err(|e| e.to_string());
+    }
     for s in sources {
         let name = s
             .file_name()
@@ -1227,6 +1278,41 @@ mod tests {
             !text.contains("Path = d/link/"),
             "link was followed: {text}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_of_the_same_name_all_end_up_in_the_archive() {
+        let dir = std::env::temp_dir().join(format!("vexel-samename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (d, text) in [("in/a", "1"), ("in/b/c", "2"), ("in/d", "3")] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+            fs::write(dir.join(d).join("img.jpg"), text).unwrap();
+        }
+        // `in/d` holds the third one, which was selected as well.
+        let sources =
+            ["in/a/img.jpg", "in/b/c/img.jpg", "in/d", "in/d/img.jpg"].map(|s| dir.join(s));
+        for f in [
+            Format::Zip,
+            Format::TarGz,
+            Format::TarXz,
+            Format::TarZst,
+            Format::SevenZ,
+        ] {
+            if !f.available() {
+                continue;
+            }
+            let out = dir.join(format!("o.{}", f.ext()));
+            let mut c = ctx();
+            c.progress.total_bytes = 1;
+            create(&sources, &out, f, &mut c).unwrap();
+            let back = crate::fs_ops::extract_archive(&out, &dir).unwrap();
+            for (p, text) in [("a", "1"), ("b/c", "2"), ("d", "3")] {
+                let file = back.join(p).join("img.jpg");
+                assert_eq!(fs::read_to_string(&file).unwrap(), text, "{f:?} {file:?}");
+            }
+        }
+        assert_eq!(common_base(&sources[1..3]), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
