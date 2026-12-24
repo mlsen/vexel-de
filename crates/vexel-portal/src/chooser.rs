@@ -336,7 +336,7 @@ mod tests {
             multiple: true,
             directory: false,
             title: "Bilder öffnen".into(),
-            accept_label: Some("_Öffnen".into()),
+            accept_label: Some("Öffnen".into()),
             current_folder: Some("/home/ml/Bilder".into()),
             filters: vec![
                 (
@@ -377,7 +377,7 @@ mod tests {
                 "open",
                 "--multiple",
                 "--title=Bilder öffnen",
-                "--accept-label=_Öffnen",
+                "--accept-label=Öffnen",
                 "--current-folder=/home/ml/Bilder",
                 "--filter=Bilder|glob:*.png;glob:*.jpg;mime:image/png",
                 "--filter=Alle|glob:*",

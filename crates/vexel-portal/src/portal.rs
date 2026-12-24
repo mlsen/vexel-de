@@ -212,6 +212,22 @@ fn opt_string(options: &Options, key: &str) -> Option<String> {
     opt_owned(options, key)
 }
 
+/// Button label without the shortcut underline that apps may put into it: `_Open` becomes
+/// `Open`, and `__` stands for a real underscore.
+fn opt_accept_label(options: &Options) -> Option<String> {
+    let label = opt_string(options, "accept_label")?;
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars();
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
 fn opt_path(options: &Options, key: &str) -> Option<PathBuf> {
     opt_owned::<Vec<u8>>(options, key).and_then(|b| decode_path_bytes(&b))
 }
@@ -236,7 +252,7 @@ fn chooser_args(
         multiple: !save && opt_bool(options, "multiple"),
         directory: !save && opt_bool(options, "directory"),
         title,
-        accept_label: opt_string(options, "accept_label"),
+        accept_label: opt_accept_label(options),
         current_name: opt_string(options, "current_name").filter(|_| save),
         current_folder: opt_path(options, "current_folder"),
         current_file: opt_path(options, "current_file").filter(|_| save),
@@ -341,7 +357,7 @@ impl FileChooser {
             mode: Mode::Open,
             directory: true,
             title,
-            accept_label: opt_string(&options, "accept_label"),
+            accept_label: opt_accept_label(&options),
             current_folder: opt_path(&options, "current_folder"),
             choices: opt_choices(&options),
             parent_window,
@@ -356,5 +372,26 @@ impl FileChooser {
             results.insert("uris".into(), value(uris));
             Some(results)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_accept_label_loses_its_shortcut_underline() {
+        let label = |raw: &str| {
+            let options = Options::from([("accept_label".to_string(), value(raw))]);
+            chooser_args(Mode::Open, String::new(), String::new(), &options).accept_label
+        };
+        assert_eq!(label("_Öffnen").as_deref(), Some("Öffnen"));
+        assert_eq!(
+            label("Speichern _unter").as_deref(),
+            Some("Speichern unter")
+        );
+        assert_eq!(label("a__b").as_deref(), Some("a_b"));
+        assert_eq!(label("Öffnen_").as_deref(), Some("Öffnen"));
+        assert_eq!(label("Importieren").as_deref(), Some("Importieren"));
     }
 }
