@@ -3,10 +3,13 @@
 //! A job runs on its own thread. It first measures the sources (bytes + items), then copies
 //! or moves them, reporting [`JobEvent::Progress`] at most every ~80 ms. When a target name
 //! already exists it sends [`JobEvent::Conflict`] and blocks until the UI answers through
-//! [`JobHandle::answer`] (or cancels). Same-filesystem moves are plain renames.
+//! [`JobHandle::answer`] (or cancels). Same-filesystem moves are plain renames; a move to
+//! another drive copies everything, makes the drive write it out once, and only then
+//! deletes the sources.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -274,6 +277,15 @@ struct Worker {
     policy_dir: Option<ConflictChoice>,
     progress: Progress,
     last_report: Instant,
+    /// The current source moves by renaming: it counts as one item, not measured.
+    renames_only: bool,
+    /// Folders on drives that must write out what was copied there.
+    unsynced: Vec<PathBuf>,
+    /// Sources that were copied to another drive in a move, to be deleted.
+    copied_away: Vec<PathBuf>,
+    /// Sources merged into another folder (deleted if empty) and the mode to put back
+    /// otherwise.
+    emptied: Vec<(PathBuf, Option<u32>)>,
 }
 
 #[derive(Debug)]
@@ -297,7 +309,71 @@ impl Worker {
             policy_dir: None,
             progress: Progress::default(),
             last_report: Instant::now() - PROGRESS_EVERY,
+            renames_only: false,
+            unsynced: Vec::new(),
+            copied_away: Vec::new(),
+            emptied: Vec::new(),
         }
+    }
+
+    fn measure(&self, path: &Path) -> (u64, usize) {
+        measure(path, &self.cancel)
+    }
+
+    /// Counts a skipped source as done.
+    fn skip(&mut self, src: &Path) {
+        let (bytes, items) = if self.renames_only {
+            (0, 1)
+        } else {
+            self.measure(src)
+        };
+        self.progress.done_bytes += bytes;
+        self.progress.done_items += items;
+    }
+
+    fn needs_sync(&mut self, dir: &Path) {
+        if !self.unsynced.iter().any(|d| same_device(dir, d)) {
+            self.unsynced.push(dir.to_path_buf());
+        }
+    }
+
+    /// Ends the job: once the other drive has written everything out (one sync for all
+    /// files, one per file made many small files crawl), the moved sources go. Returns
+    /// the sources that are still there and the errors.
+    fn finish(&mut self) -> (Vec<PathBuf>, Vec<String>) {
+        let (mut left, mut errors) = (Vec::new(), Vec::new());
+        let away = std::mem::take(&mut self.copied_away);
+        if !self.unsynced.is_empty() {
+            self.progress.current = vexel_i18n::t("files.ops.flushing");
+            self.report(true);
+        }
+        for dir in std::mem::take(&mut self.unsynced) {
+            if let Err(e) = sync_drive(&dir) {
+                errors.push(format!("{}: {e}", dir.display()));
+            }
+        }
+        if errors.is_empty() {
+            for src in away {
+                match remove_any(&src) {
+                    // Gone already, with a folder around it that was moved as well.
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        errors.push(format!("{}: {e}", src.display()));
+                        left.push(src);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            left = away;
+        }
+        for (dir, ro_mode) in std::mem::take(&mut self.emptied) {
+            if fs::remove_dir(&dir).is_err() {
+                if let Some(mode) = ro_mode {
+                    let _ = crate::fs_ops::set_mode(&dir, mode);
+                }
+            }
+        }
+        (left, errors)
     }
 
     fn cancelled(&self) -> bool {
@@ -373,16 +449,19 @@ impl Worker {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
 
-        // Measure first so the progress bar has a total. Same-fs moves count items only.
+        // Measure first so the progress bar has a total. What moves by renaming counts
+        // as one item: walking it would take far longer than the move.
         for src in &spec.sources {
-            let (bytes, items) = measure(src, 0);
-            if !(spec.is_move && same_device(src, &spec.dst_dir)) {
-                self.progress.total_bytes += bytes;
-            }
-            self.progress.total_items += items;
             if self.cancelled() {
                 break;
             }
+            let (bytes, items) = if spec.is_move && same_device(src, &spec.dst_dir) {
+                (0, 1)
+            } else {
+                self.measure(src)
+            };
+            self.progress.total_bytes += bytes;
+            self.progress.total_items += items;
         }
         self.report(true);
 
@@ -429,6 +508,11 @@ impl Worker {
                 res.errors.push(source_error(src, &e));
                 continue;
             }
+            let same_dev = same_device(src, &spec.dst_dir);
+            self.renames_only = spec.is_move && same_dev;
+            if !same_dev {
+                self.needs_sync(&spec.dst_dir);
+            }
             let mut dst = spec.dst_dir.join(&name);
             let mut replace = false;
             if fs::symlink_metadata(&dst).is_ok() {
@@ -444,9 +528,7 @@ impl Worker {
                         break;
                     }
                     ConflictChoice::Skip => {
-                        let (bytes, items) = measure(src, 0);
-                        self.progress.done_bytes += bytes;
-                        self.progress.done_items += items;
+                        self.skip(src);
                         continue;
                     }
                     ConflictChoice::KeepBoth => {
@@ -477,6 +559,10 @@ impl Worker {
                 }
             }
         }
+        let (left, errors) = self.finish();
+        res.count -= spec.sources.iter().filter(|s| left.contains(s)).count();
+        res.moved.retain(|(_, src)| !left.contains(src));
+        res.errors.extend(errors);
         if self.cancelled() {
             res.cancelled = true;
         }
@@ -495,11 +581,8 @@ impl Worker {
             // Merge: move the children one by one, then drop the emptied source.
             let ro_mode = crate::fs_ops::make_own_dir_writable(src);
             let res = self.merge_children(src, dst);
-            if fs::remove_dir(src).is_err() {
-                if let Some(mode) = ro_mode {
-                    let _ = crate::fs_ops::set_mode(src, mode);
-                }
-            }
+            self.progress.done_items += 1;
+            self.emptied.push((src.to_path_buf(), ro_mode));
             return res;
         }
         if same_entry(src, dst) {
@@ -507,21 +590,38 @@ impl Worker {
         }
         match place(src, dst, replace, self.id) {
             Ok(()) => {
-                let (_, items) = measure(dst, 0);
+                // On some filesystems (overlayfs) device numbers differ although
+                // renaming works: then it was measured.
+                let (bytes, items) = if self.renames_only {
+                    (0, 1)
+                } else {
+                    self.measure(dst)
+                };
+                self.progress.done_bytes += bytes;
                 self.progress.done_items += items;
                 self.report(false);
                 Ok(Ok(()))
             }
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                // Other filesystem: copy, then delete the source. The copy only gets
-                // its real name once it is complete, so a failed or cancelled one has
-                // nothing to clean up there: whatever has that name is not ours.
+                // Other filesystem: copy; `finish` deletes the source. The copy only
+                // gets its real name once it is complete, so a failed or cancelled one
+                // has nothing to clean up there: whatever has that name is not ours.
+                if self.renames_only {
+                    // Not measured (bind mounts have the same device number).
+                    let (bytes, items) = self.measure(src);
+                    self.progress.total_bytes += bytes;
+                    self.progress.total_items += items.saturating_sub(1);
+                }
+                self.needs_sync(dst.parent().unwrap_or(dst));
                 let copied = if src_is_dir {
                     self.copy_dir_staged(src, dst, replace, 0)?
                 } else {
                     self.copy_tree(src, dst, replace, 0)?
                 };
-                Ok(copied.and_then(|()| remove_any(src)))
+                if copied.is_ok() {
+                    self.copied_away.push(src.to_path_buf());
+                }
+                Ok(copied)
             }
             Err(e) => Ok(Err(e)),
         }
@@ -532,6 +632,9 @@ impl Worker {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
+        if self.renames_only {
+            self.progress.total_items += entries.len();
+        }
         for entry in entries {
             if self.cancelled() {
                 return Err(Abort::Cancelled);
@@ -545,7 +648,10 @@ impl Worker {
             if fs::symlink_metadata(&child_dst).is_ok() {
                 match self.ask(&entry.path(), &child_dst) {
                     ConflictChoice::Cancel => return Err(Abort::Cancelled),
-                    ConflictChoice::Skip => continue,
+                    ConflictChoice::Skip => {
+                        self.skip(&entry.path());
+                        continue;
+                    }
                     ConflictChoice::KeepBoth => {
                         target = unique_dest_path(dst, &entry.file_name().to_string_lossy());
                     }
@@ -688,9 +794,7 @@ impl Worker {
                 match self.ask(&child_src, &child_dst) {
                     ConflictChoice::Cancel => return Err(Abort::Cancelled),
                     ConflictChoice::Skip => {
-                        let (bytes, items) = measure(&child_src, 0);
-                        self.progress.done_bytes += bytes;
-                        self.progress.done_items += items;
+                        self.skip(&child_src);
                         continue;
                     }
                     ConflictChoice::KeepBoth => {
@@ -750,28 +854,34 @@ impl Worker {
         output: &mut File,
         meta: &fs::Metadata,
     ) -> Result<io::Result<()>, Abort> {
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            if self.cancelled() {
-                return Err(Abort::Cancelled);
-            }
-            let n = match input.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Ok(Err(e)),
-            };
-            if let Err(e) = output.write_all(&buf[..n]) {
-                return Ok(Err(e));
-            }
-            self.progress.done_bytes += n as u64;
+        // On btrfs, XFS, ...: share the data instead of copying it.
+        if unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) } == 0 {
+            self.progress.done_bytes += meta.len();
             self.report(false);
+        } else {
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                if self.cancelled() {
+                    return Err(Abort::Cancelled);
+                }
+                let n = match input.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Ok(Err(e)),
+                };
+                if let Err(e) = output.write_all(&buf[..n]) {
+                    return Ok(Err(e));
+                }
+                self.progress.done_bytes += n as u64;
+                self.report(false);
+            }
         }
         let _ = output.set_permissions(meta.permissions());
         if let Ok(mtime) = meta.modified() {
             let _ = output.set_modified(mtime);
         }
-        Ok(output.sync_all())
+        Ok(Ok(()))
     }
 }
 
@@ -790,6 +900,15 @@ fn source_error(src: &Path, e: &io::Error) -> String {
     } else {
         format!("{}: {e}", src.display())
     }
+}
+
+/// Makes the drive `dir` is on write out everything; reports write errors since then.
+fn sync_drive(dir: &Path) -> io::Result<()> {
+    let f = File::open(dir)?;
+    if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A folder itself, not a link to one.
@@ -898,8 +1017,13 @@ fn same_device(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// `(bytes, items)` below `path` without following symlinks.
-pub fn measure(path: &Path, depth: usize) -> (u64, usize) {
+/// `(bytes, items)` below `path` without following symlinks; stops early (too low
+/// numbers) once `cancel` is set.
+pub fn measure(path: &Path, cancel: &AtomicBool) -> (u64, usize) {
+    measure_below(path, cancel, 0)
+}
+
+fn measure_below(path: &Path, cancel: &AtomicBool, depth: usize) -> (u64, usize) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return (0, 0);
     };
@@ -918,7 +1042,10 @@ pub fn measure(path: &Path, depth: usize) -> (u64, usize) {
     if depth < MAX_DEPTH {
         if let Ok(rd) = fs::read_dir(path) {
             for e in rd.flatten() {
-                let (b, i) = measure(&e.path(), depth + 1);
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (b, i) = measure_below(&e.path(), cancel, depth + 1);
                 bytes += b;
                 items += i;
             }
@@ -1474,6 +1601,74 @@ mod tests {
         }
         for d in dirs.iter().chain([&root]) {
             let _ = crate::fs_ops::remove_dir_all_force(d);
+        }
+    }
+
+    /// Runs a job and returns its last progress as well.
+    fn run_progress(spec: JobSpec) -> (JobResult, Progress) {
+        let (tx, rx) = mpsc::channel();
+        let _handle = spawn_job(1, spec, "x".into(), tx);
+        let mut last = Progress::default();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("job hung") {
+                JobEvent::Progress { progress, .. } => last = progress,
+                JobEvent::Conflict(_) => panic!("unexpected question"),
+                JobEvent::Done(r) => return (r, last),
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_on_the_same_drive_does_not_walk_the_folder() {
+        let root = tmpdir("nowalk");
+        fs::create_dir_all(root.join("a/tree/sub")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        for n in 0..5 {
+            fs::write(root.join(format!("a/tree/sub/{n}")), "x").unwrap();
+        }
+        let (r, p) = run_progress(mv(vec![root.join("a/tree")], &root.join("b")));
+        assert_eq!((r.count, r.errors.len()), (1, 0));
+        assert_eq!((p.done_items, p.total_items, p.total_bytes), (1, 1, 0));
+        assert!(root.join("b/tree/sub/4").exists());
+        // Measuring stops once the job is cancelled.
+        let (_, items) = measure(&root, &AtomicBool::new(true));
+        assert_eq!(items, 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_move_to_another_drive_deletes_the_sources_at_the_end() {
+        let Some(src) = other_fs("batch") else { return };
+        let root = tmpdir("batch");
+        fs::create_dir_all(src.join("tree/sub")).unwrap();
+        fs::create_dir_all(root.join("tree")).unwrap();
+        fs::write(src.join("tree/sub/x"), "x").unwrap();
+        fs::write(src.join("tree/y"), "yy").unwrap();
+        fs::write(src.join("f"), "fff").unwrap();
+
+        // Copied, but not deleted before the drive has written it out.
+        let mut w = worker();
+        let res = w.move_one(&src.join("f"), &root.join("f"), false);
+        assert!(matches!(res, Ok(Ok(()))));
+        assert!(src.join("f").exists() && root.join("f").exists());
+        assert_eq!(w.unsynced, std::slice::from_ref(&root));
+        // The drive reports an error: the source stays.
+        w.unsynced = vec![root.join("missing")];
+        let (left, errors) = w.finish();
+        assert_eq!((left, errors.len()), (vec![src.join("f")], 1));
+        assert!(src.join("f").exists());
+        fs::remove_file(root.join("f")).unwrap();
+
+        // A whole job, merging into a folder that is there.
+        let spec = mv(vec![src.join("tree"), src.join("f")], &root);
+        let (r, asked) = run(spec, (ConflictChoice::Replace, true));
+        assert_eq!((asked, r.count), (1, 2));
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(fs::read_to_string(root.join("tree/sub/x")).unwrap(), "x");
+        assert_eq!(fs::read_to_string(root.join("f")).unwrap(), "fff");
+        assert_eq!(fs::read_dir(&src).unwrap().count(), 0);
+        for d in [&src, &root] {
+            let _ = fs::remove_dir_all(d);
         }
     }
 }

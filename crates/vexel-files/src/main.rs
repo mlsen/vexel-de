@@ -3965,8 +3965,9 @@ impl FilesApp {
             vexel_i18n::t("files.compress.verb"),
             self.job_tx.clone(),
             move |ctx| {
+                let cancel = ctx.cancel_flag();
                 let (bytes, items) = sources.iter().fold((0, 0), |(b, i), s| {
-                    let (b2, i2) = fileops::measure(s, 0);
+                    let (b2, i2) = fileops::measure(s, &cancel);
                     (b + b2, i + i2)
                 });
                 ctx.progress.total_bytes = bytes;
