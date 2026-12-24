@@ -168,7 +168,8 @@ struct ViewApp {
     show_info: bool,
     exif_tags: Vec<(ExifTag, String)>,
     slideshow: bool,
-    slideshow_last: Instant,
+    /// When the image on screen was shown, or the slideshow was started.
+    slide_since: Instant,
     /// `None` if the compositor has no way to keep the screen on.
     idle_manager: Option<ZwpIdleInhibitManagerV1>,
     /// Keeps the screen on and unlocked while it exists.
@@ -575,6 +576,7 @@ impl ViewApp {
         self.session.show(Some(img));
         self.bump_img_gen();
         self.loading = false;
+        self.slide_since = Instant::now();
         self.error_msg = None;
         if self.app_cfg.auto_fit {
             self.fit_to_window();
@@ -588,6 +590,7 @@ impl ViewApp {
         self.session.show(None);
         self.bump_img_gen();
         self.loading = false;
+        self.slide_since = Instant::now();
         self.error_msg = Some(err);
         self.dirty = true;
     }
@@ -783,7 +786,7 @@ impl ViewApp {
             return;
         }
         self.slideshow = !self.slideshow;
-        self.slideshow_last = Instant::now();
+        self.slide_since = Instant::now();
         if self.slideshow {
             let secs = self.app_cfg.slideshow_secs.clamp(1, 60).to_string();
             self.set_status(vexel_i18n::tf(
@@ -798,6 +801,13 @@ impl ViewApp {
     /// The slideshow moves on by itself. It waits while there are unsaved edits.
     fn slideshow_running(&self) -> bool {
         self.slideshow && !self.unsaved()
+    }
+
+    /// When the slideshow shows the next image.
+    fn next_slide_at(&self) -> Option<Instant> {
+        self.slideshow_running()
+            .then(|| next_slide_at(self.slide_since, self.app_cfg.slideshow_secs, self.loading))
+            .flatten()
     }
 
     /// No screen lock in the middle of a slideshow.
@@ -1004,10 +1014,8 @@ impl ViewApp {
                 None => {}
             }
         }
-        if self.slideshow_running() {
-            consider(
-                self.slideshow_last + Duration::from_secs(self.app_cfg.slideshow_secs.clamp(1, 60)),
-            );
+        if let Some(t) = self.next_slide_at() {
+            consider(t);
         }
         if let Some(until) = self.status_until {
             consider(until);
@@ -1846,6 +1854,12 @@ fn manual_zoom(zoom: f64, fit: f64) -> f64 {
     zoom.clamp(fit.min(0.05), 32.0)
 }
 
+/// When an image that is on screen since `shown` makes room for the next one after `secs`.
+/// Not before it was seen: while the current one is `loading`, the previous one still shows.
+fn next_slide_at(shown: Instant, secs: u64, loading: bool) -> Option<Instant> {
+    (!loading).then(|| shown + Duration::from_secs(secs.clamp(1, 60)))
+}
+
 fn fetch_theme_from_wm() -> Option<Theme> {
     let socket = default_socket_path();
     let mut stream = UnixStream::connect(socket).ok()?;
@@ -1991,7 +2005,7 @@ fn main() {
         show_info: initial_show_info,
         exif_tags: Vec::new(),
         slideshow: false,
-        slideshow_last: Instant::now(),
+        slide_since: Instant::now(),
         idle_manager: globals.bind(&qh, 1..=1, ()).ok(),
         idle_inhibitor: None,
         status_msg: String::new(),
@@ -2061,11 +2075,8 @@ fn main() {
         app.process_key_repeat();
         app.repeat_search_key();
 
-        if app.slideshow_running()
-            && app.slideshow_last.elapsed()
-                >= Duration::from_secs(app.app_cfg.slideshow_secs.clamp(1, 60))
-        {
-            app.slideshow_last = Instant::now();
+        if app.next_slide_at().is_some_and(|t| Instant::now() >= t) {
+            app.slide_since = Instant::now();
             app.step_image(1);
         }
 
@@ -2148,6 +2159,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_slideshow_waits_for_an_image_that_takes_long_to_load() {
+        let shown = Instant::now();
+        assert_eq!(next_slide_at(shown, 4, true), None);
+        let next = shown + Duration::from_secs(4);
+        assert_eq!(next_slide_at(shown, 4, false), Some(next));
+        assert!(next_slide_at(shown, 0, false) > Some(shown));
+    }
 
     #[test]
     fn very_long_images_fit_into_the_window() {
