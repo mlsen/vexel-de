@@ -47,8 +47,8 @@ use vexel_protocol::{
     app_config_display_path, IpcMethod, IpcRequest, IpcResponse, Theme, ViewAppConfig,
 };
 use vexel_ui::{
-    query_wm_locale, ui_layout_scale, Canvas, SettingRow, SettingsModalHit, SettingsModalState,
-    TextEngine,
+    query_wm_locale, ui_layout_scale, Canvas, KeyRepeater, SettingRow, SettingsModalHit,
+    SettingsModalState, TextEngine,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -182,6 +182,8 @@ struct ViewApp {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
     held_nav: Option<(Keysym, Instant, Instant)>,
+    /// Key held in the PDF search field.
+    key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
     zap_dir: isize,
     /// PDF mode: set when the app was opened on a PDF; images are then unused.
     pdf: Option<PdfView>,
@@ -972,6 +974,9 @@ impl ViewApp {
         if (self.loading || self.saver.running().is_some()) && self.decode_waker.fd().is_none() {
             cap(8);
         }
+        if self.key_repeater.is_active() {
+            cap(self.key_repeater.poll_timeout_ms(i32::MAX));
+        }
         if let Some(c) = self.appearance.max_sleep_ms() {
             cap(c);
         }
@@ -1255,6 +1260,8 @@ impl SeatHandler for ViewApp {
 }
 
 impl KeyboardHandler for ViewApp {
+    vexel_ui::follow_keyboard_repeat!(key_repeater);
+
     fn enter(
         &mut self,
         _: &Connection,
@@ -1276,6 +1283,7 @@ impl KeyboardHandler for ViewApp {
     ) {
         self.modifiers = Modifiers::default();
         self.held_nav = None;
+        self.key_repeater.clear();
     }
 
     fn press_key(
@@ -1439,6 +1447,8 @@ impl KeyboardHandler for ViewApp {
         _: u32,
         event: KeyEvent,
     ) {
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
         if let Some((sym, _, _)) = self.held_nav {
             if sym == event.keysym {
                 self.held_nav = None;
@@ -1947,6 +1957,7 @@ fn main() {
         keyboard: None,
         modifiers: Modifiers::default(),
         held_nav: None,
+        key_repeater: KeyRepeater::desktop_default(),
         zap_dir: 1,
         pdf: None,
         pdf_renderer: PdfRenderer::new(),
@@ -1995,6 +2006,7 @@ fn main() {
             }
         }
         app.process_key_repeat();
+        app.repeat_search_key();
 
         if app.slideshow
             && !app.unsaved()

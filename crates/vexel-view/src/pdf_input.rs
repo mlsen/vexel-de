@@ -22,6 +22,8 @@ enum AppAction {
     Fullscreen,
     /// Esc with nothing to close inside the document view.
     Escape,
+    /// The key went into the search field and repeats while held.
+    RepeatText,
 }
 
 /// Keys that keep firing while held (driven by `ViewApp::process_key_repeat`).
@@ -43,31 +45,26 @@ pub fn is_repeatable(sym: Keysym) -> bool {
     )
 }
 
-fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
-    match sym {
-        Keysym::Left => InputKey::Left,
-        Keysym::Right => InputKey::Right,
-        Keysym::Home => InputKey::Home,
-        Keysym::End => InputKey::End,
-        Keysym::BackSpace => InputKey::BackSpace,
-        Keysym::Delete => InputKey::Delete,
-        Keysym::Return | Keysym::KP_Enter => InputKey::Return,
-        Keysym::Escape => InputKey::Escape,
-        Keysym::Tab | Keysym::ISO_Left_Tab => InputKey::Tab,
-        _ => {
-            if let Some(ch) = utf8.and_then(|s| s.chars().next()) {
-                if !ch.is_control() {
-                    return InputKey::Char(ch);
-                }
-            }
-            let raw = sym.raw();
-            if (0x20..=0x7e).contains(&raw) {
-                InputKey::Char(raw as u8 as char)
-            } else {
-                InputKey::Other
-            }
-        }
+/// Feeds a key press or repeat into the focused search field. Returns whether the key
+/// should repeat while it is held.
+fn type_in_search(
+    pdf: &mut PdfView,
+    sym: Keysym,
+    utf8: Option<&str>,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> bool {
+    let Some(search) = pdf.search.as_mut().filter(|s| s.input.focused) else {
+        return false;
+    };
+    let event = search
+        .input
+        .handle_keysym(sym.raw(), utf8, ctrl, shift, alt);
+    if event == TextInputEvent::Changed {
+        pdf.search_changed();
     }
+    InputKey::from_keysym(sym.raw(), utf8).repeats_in_text(ctrl, alt)
 }
 
 /// Scrolling, paging and zoom keys. Returns `false` when `sym` is not one of them.
@@ -123,13 +120,8 @@ fn press_key(pdf: &mut PdfView, event: &KeyEvent, ctrl: bool, shift: bool, alt: 
                 nav_key(pdf, sym, shift);
             }
             _ => {
-                if let Some(search) = pdf.search.as_mut() {
-                    let key = keysym_to_input_key(sym, utf8);
-                    if search.input.handle_key(key, utf8, ctrl, shift, alt)
-                        == TextInputEvent::Changed
-                    {
-                        pdf.search_changed();
-                    }
+                if type_in_search(pdf, sym, utf8, ctrl, shift, alt) {
+                    return AppAction::RepeatText;
                 }
             }
         }
@@ -173,6 +165,7 @@ impl ViewApp {
             return;
         };
         let search_focused = pdf.search.as_ref().is_some_and(|s| s.input.focused);
+        self.key_repeater.clear();
         let action = press_key(pdf, event, ctrl, shift, alt);
         self.dirty = true;
         match action {
@@ -185,6 +178,10 @@ impl ViewApp {
                 } else {
                     self.request_close_window();
                 }
+            }
+            AppAction::RepeatText => {
+                self.key_repeater
+                    .on_press((event.raw_code, event.keysym, event.utf8.clone()));
             }
         }
         let typing = search_focused
@@ -199,6 +196,23 @@ impl ViewApp {
                 now + std::time::Duration::from_millis(200),
                 now,
             ));
+        }
+    }
+
+    /// Repeats a key held in the search field.
+    pub(crate) fn repeat_search_key(&mut self) {
+        let Some((_, sym, utf8)) = self.key_repeater.poll() else {
+            return;
+        };
+        let m = self.modifiers;
+        let typed = self
+            .pdf
+            .as_mut()
+            .is_some_and(|pdf| type_in_search(pdf, sym, utf8.as_deref(), m.ctrl, m.shift, m.alt));
+        if typed {
+            self.dirty = true;
+        } else {
+            self.key_repeater.clear();
         }
     }
 
@@ -348,5 +362,63 @@ impl ViewApp {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_keys_repeat_in_the_search_field_only() {
+        let mut pdf = PdfView::open("/nonexistent/a.pdf".into(), std::sync::Arc::new(|| {}));
+        let press = |pdf: &mut PdfView, sym, utf8| {
+            let event = KeyEvent {
+                time: 0,
+                raw_code: 30,
+                keysym: sym,
+                utf8: Option::map(utf8, str::to_string),
+            };
+            matches!(
+                press_key(pdf, &event, false, false, false),
+                AppAction::RepeatText
+            )
+        };
+        assert!(!press(&mut pdf, Keysym::BackSpace, None));
+        pdf.open_search();
+        assert!(press(&mut pdf, Keysym::a, Some("a")));
+        for _ in 0..3 {
+            assert!(type_in_search(
+                &mut pdf,
+                Keysym::a,
+                Some("a"),
+                false,
+                false,
+                false
+            ));
+        }
+        assert_eq!(pdf.search.as_ref().unwrap().input.text(), "aaaa");
+        assert!(press(&mut pdf, Keysym::BackSpace, None));
+        assert!(type_in_search(
+            &mut pdf,
+            Keysym::BackSpace,
+            None,
+            false,
+            false,
+            false
+        ));
+        assert_eq!(pdf.search.as_ref().unwrap().input.text(), "aa");
+        // Enter jumps once, and a field that lost the focus takes nothing more.
+        assert!(!press(&mut pdf, Keysym::Return, None));
+        pdf.search.as_mut().unwrap().input.focused = false;
+        assert!(!type_in_search(
+            &mut pdf,
+            Keysym::a,
+            Some("a"),
+            false,
+            false,
+            false
+        ));
+        assert_eq!(pdf.search.as_ref().unwrap().input.text(), "aa");
     }
 }
