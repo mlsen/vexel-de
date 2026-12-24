@@ -2865,6 +2865,8 @@ impl VexelState {
         for w in &above {
             self.space.raise_element(w, false);
         }
+        // Also where it is now: a commit only marks the monitors the window was on before.
+        self.mark_dirty();
     }
 
     /// Brings a window to the front (with its dialogs) without changing the focus.
@@ -4905,6 +4907,32 @@ pub(crate) mod tests {
         state.move_window_to_monitor(&window, 1);
         assert!(state.window_is_fullscreen(&window));
         assert_eq!(destination(&state, &window), geometry(&state, &second));
+    }
+
+    #[test]
+    fn a_window_that_changes_monitors_is_painted_on_the_new_one_at_once() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (toplevel, window) = client.toplevel(&mut display, &mut state);
+        let (surface, xdg_surface) = (toplevel - 2, toplevel - 1);
+        let second = add_output(&mut state, "TEST-2", (1920, 1080));
+        client.send(wire_msg(surface, 6, &[]));
+        pump(&mut display, &mut state);
+        client.ack(&mut display, &mut state, xdg_surface);
+        client.draw(&mut display, &mut state, surface, (800, 600));
+        state.snap_window(&window, SnapZone::Maximize);
+        client.ack(&mut display, &mut state, xdg_surface);
+        client.draw(&mut display, &mut state, surface, (2560, 1440));
+
+        // It goes over with the commit that has the new size. Nothing else happens then.
+        state.move_window_to_monitor(&window, 1);
+        client.ack(&mut display, &mut state, xdg_surface);
+        state.mark_dirty();
+        let before = state.output_damage_generation("TEST-2");
+        client.draw(&mut display, &mut state, surface, (1920, 1080));
+        let at = state.space.element_location(&window).unwrap();
+        assert_eq!(at, state.space.output_geometry(&second).unwrap().loc);
+        assert_ne!(state.output_damage_generation("TEST-2"), before);
     }
 
     #[test]
