@@ -1031,7 +1031,9 @@ impl Canvas {
                     let span = SourceSpan::new(py, img_origin_y, inv_zoom, src_h);
                     average_source_rows(src_rgba, sw_usize, &span, &cols, &mut sums);
                     let dst = &mut row[dst_x0 as usize * 4..dst_x1 as usize * 4];
-                    for (n, (out, sum)) in dst.chunks_exact_mut(4).zip(&sums).enumerate() {
+                    for (n, (out, sum)) in
+                        dst.as_chunks_mut::<4>().0.iter_mut().zip(&sums).enumerate()
+                    {
                         let px = dst_x0 + n as i32;
                         let bg = if (((px >> 4) ^ (py >> 4)) & 1) == 0 {
                             checker_a
