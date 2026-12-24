@@ -281,6 +281,13 @@ pub enum InputMode {
     Rename,
 }
 
+impl InputMode {
+    /// The field takes a new file name (not a path or a search).
+    pub fn takes_name(self) -> bool {
+        matches!(self, Self::Rename | Self::NewFolder | Self::NewFile)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PaneView<'a> {
     pub dir: &'a PathBuf,

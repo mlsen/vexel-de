@@ -30,7 +30,7 @@ mod unpack;
 mod waker;
 mod xdg_thumbs;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -258,6 +258,9 @@ struct PaneState {
     history_back: Vec<PathBuf>,
     history_fwd: Vec<PathBuf>,
     entries: Vec<FileEntry>,
+    /// `entries` are the hits of a recursive search below `dir`, not its listing.
+    /// They stay until the search is closed or a folder is opened.
+    hits: bool,
     /// Raw (unfiltered, unsorted) listing of `scanned_dir`: filter / sort / hidden toggles
     /// are applied in memory from here instead of re-reading + re-stat'ing the directory.
     scanned: Vec<FileEntry>,
@@ -297,6 +300,7 @@ impl PaneState {
             history_back: Vec::new(),
             history_fwd: Vec::new(),
             entries: Vec::new(),
+            hits: false,
             scanned: Vec::new(),
             scanned_dir: None,
             selected: 0,
@@ -439,6 +443,55 @@ impl PaneState {
         }
         let listing = scan_worker::scan_listing(&self.dir);
         self.apply_listing(listing, show_hidden);
+        if self.hits {
+            // After an operation of ours: hits in subfolders may be gone as well.
+            self.keep_selection(|p| p.entries.retain(|e| fs::symlink_metadata(&e.path).is_ok()));
+        }
+    }
+
+    fn show_hits(&mut self, hits: Vec<FileEntry>) {
+        self.entries = hits;
+        self.hits = true;
+        self.error = None;
+        self.select_single(0);
+        self.scroll = 0;
+    }
+
+    /// Back from search hits to the listing of the folder.
+    fn leave_hits(&mut self, show_hidden: bool) {
+        self.hits = false;
+        self.refilter(show_hidden);
+    }
+
+    /// Follows renamed files (and folders above them) in the search hits.
+    fn rename_hits(&mut self, renamed: &HashMap<&Path, &Path>) {
+        if !self.hits {
+            return;
+        }
+        for e in &mut self.entries {
+            let Some((from, to)) = e
+                .path
+                .ancestors()
+                .find_map(|a| renamed.get(a).map(|to| (a, *to)))
+            else {
+                continue;
+            };
+            let path = match e.path.strip_prefix(from) {
+                Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
+                _ => to.to_path_buf(),
+            };
+            let name = path
+                .strip_prefix(&self.dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            if let Some(new) = fs_ops::entry_for_path(&path, name) {
+                *e = FileEntry {
+                    note: e.note.take(),
+                    ..new
+                };
+            }
+        }
     }
 
     /// Takes over a background rescan of `dir` (see [`scan_worker`]) unless the pane
@@ -464,9 +517,23 @@ impl PaneState {
             Ok(all) => {
                 self.scanned = all;
                 self.scanned_dir = Some(self.dir.clone());
-                self.apply_view(show_hidden);
+                if self.hits {
+                    // Only what the listing itself shows to be gone (no disk access
+                    // here: a rescan must not block).
+                    let listed: HashSet<PathBuf> =
+                        self.scanned.iter().map(|e| e.path.clone()).collect();
+                    self.keep_selection(|p| {
+                        let dir = &p.dir;
+                        p.entries.retain(|e| {
+                            e.path.parent() != Some(dir.as_path()) || listed.contains(&e.path)
+                        })
+                    });
+                } else {
+                    self.apply_view(show_hidden);
+                }
             }
             Err(e) => {
+                self.hits = false;
                 self.scanned.clear();
                 self.scanned_dir = None;
                 self.entries.clear();
@@ -506,10 +573,18 @@ impl PaneState {
             .map(|(i, _)| i)
             .collect();
         if path_of(self, self.selected) != focus {
-            // The focused entry is gone: on to the nearest one still selected.
-            let at = self.selected;
-            if let Some(&i) = self.selected_set.iter().min_by_key(|i| i.abs_diff(at)) {
+            if let Some(i) = focus.and_then(|path| self.entries.iter().position(|e| e.path == path))
+            {
                 self.selected = i;
+            } else {
+                // The focused entry is gone: on to the nearest one still selected.
+                let at = self.selected.min(self.entries.len().saturating_sub(1));
+                self.selected = self
+                    .selected_set
+                    .iter()
+                    .copied()
+                    .min_by_key(|i| i.abs_diff(at))
+                    .unwrap_or(at);
             }
         }
         if let Some(i) = anchor.and_then(|path| self.entries.iter().position(|e| e.path == path)) {
@@ -520,6 +595,13 @@ impl PaneState {
     /// Re-applies filter / sort / hidden visibility to the cached listing (no filesystem I/O).
     /// Falls back to [`Self::reload`] if the cache does not belong to the current directory.
     fn refilter(&mut self, show_hidden: bool) {
+        if self.hits {
+            // Hidden files and the filter do not apply to hits, the sorting does.
+            let (col, asc) = (self.sort_col, self.sort_asc);
+            return self.keep_selection(|p| {
+                p.entries = filter_and_sort_entries(&p.entries, true, "", col, asc);
+            });
+        }
         if self.scanned_dir.as_deref() != Some(self.dir.as_path()) {
             // Nothing cached (error, not read yet): read again, off the UI thread.
             if self.loading.is_none() {
@@ -585,6 +667,7 @@ impl PaneState {
         if recent::is_recent(&target) {
             // Not a folder on disk: the list comes from recently-used.xbel.
             self.loading = None;
+            self.hits = false;
             self.commit_nav(target, kind);
             self.reload(show_hidden);
             if let Some(path) = &select {
@@ -657,6 +740,7 @@ impl PaneState {
         }
         self.commit_nav(target, load.kind);
         self.loaded_seq = load.job.seq;
+        self.hits = false;
         self.restart_git();
         self.apply_listing(loaded.result, show_hidden);
         if let Some(path) = &load.select {
@@ -695,6 +779,19 @@ impl PaneState {
         self.selected = 0;
         self.scroll = 0;
         self.filter.clear();
+    }
+
+    fn select_paths(&mut self, paths: &HashSet<&Path>) {
+        self.selected_set = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| paths.contains(e.path.as_path()))
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(&first) = self.selected_set.iter().min() {
+            self.selected = first;
+        }
     }
 
     fn select_path(&mut self, path: &Path) {
@@ -932,6 +1029,10 @@ struct FilesApp {
     busy_since: Instant,
 
     input_mode: InputMode,
+    /// What the inline field is about, fixed when it opened (the selection and the
+    /// active pane can change before Enter): the file to rename, or the folder to
+    /// create something in.
+    input_path: PathBuf,
     input: TextInput,
     clipboard: Option<FileClipOp>,
     undo_stack: Vec<UndoOp>,
@@ -1026,7 +1127,7 @@ impl FilesApp {
                     p.filter = q;
                     p.select_single(0);
                     p.scroll = 0;
-                    p.refilter(show);
+                    p.leave_hits(show);
                 } else if self.input_mode == InputMode::RecursiveSearch {
                     self.run_recursive_search();
                 }
@@ -1043,6 +1144,7 @@ impl FilesApp {
 
     fn start_input_mode(&mut self, mode: InputMode, initial: impl Into<String>) {
         self.input_mode = mode;
+        self.input_path = self.tab().active().dir.clone();
         self.input.set_text(initial);
         self.input.focused = true;
         if matches!(mode, InputMode::PathEdit | InputMode::Rename) {
@@ -1067,6 +1169,7 @@ impl FilesApp {
     fn chooser_key(&mut self, sym: Keysym, utf8: Option<&str>) -> bool {
         let save = self.chooser.as_ref().is_some_and(|o| o.save);
         match sym {
+            Keysym::Escape if self.leave_hits() => false,
             Keysym::Escape => {
                 self.request_exit();
                 false
@@ -1394,6 +1497,7 @@ impl FilesApp {
         let Some(op) = self.undo_stack.pop() else {
             return;
         };
+        let renamed: Vec<(PathBuf, PathBuf)>;
         let err = match op {
             UndoOp::Move(pairs) => {
                 return self.start_task(vexel_i18n::t("ux.btn_undo"), move |ctx| {
@@ -1406,15 +1510,19 @@ impl FilesApp {
                 })
             }
             // Never replace whatever has appeared under the old name since.
-            UndoOp::Rename { from, to } => fs_ops::rename_noreplace(&to, &from)
-                .err()
-                .map(|e| e.to_string()),
+            UndoOp::Rename { from, to } => {
+                let res = fs_ops::rename_noreplace(&to, &from);
+                renamed = vec![(to, from)];
+                res.err().map(|e| e.to_string())
+            }
             UndoOp::Renames(pairs) => {
-                let back: Vec<(PathBuf, PathBuf)> =
-                    pairs.into_iter().map(|(from, to)| (to, from)).collect();
-                rename::apply(&back).err()
+                renamed = pairs.into_iter().map(|(from, to)| (to, from)).collect();
+                rename::apply(&renamed).err()
             }
         };
+        if err.is_none() {
+            self.follow_renames(&renamed);
+        }
         self.reload_active_tab();
         match err {
             None => self.set_status(vexel_i18n::t("ux.btn_undo")),
@@ -1422,28 +1530,29 @@ impl FilesApp {
         }
     }
 
+    /// Search hits stay in the list under their new names.
+    fn follow_renames(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+        let map: HashMap<&Path, &Path> = pairs
+            .iter()
+            .map(|(from, to)| (from.as_path(), to.as_path()))
+            .collect();
+        for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            pane.rename_hits(&map);
+        }
+    }
+
     fn apply_batch_rename(&mut self, pairs: Vec<(PathBuf, PathBuf)>) {
         match rename::apply(&pairs) {
             Ok(()) => {
-                let n = pairs.len();
-                let targets: Vec<PathBuf> = pairs.iter().map(|(_, to)| to.clone()).collect();
-                self.push_undo(UndoOp::Renames(pairs));
+                self.follow_renames(&pairs);
                 self.reload_active_tab();
-                let pane = self.tab_mut().active_mut();
-                pane.selected_set = pane
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| targets.contains(&e.path))
-                    .map(|(i, _)| i)
-                    .collect();
-                if let Some(&first) = pane.selected_set.iter().min() {
-                    pane.selected = first;
-                }
+                let targets: HashSet<&Path> = pairs.iter().map(|(_, to)| to.as_path()).collect();
+                self.tab_mut().active_mut().select_paths(&targets);
                 self.set_status(vexel_i18n::tf(
                     "files.batch.done",
-                    &[("count", &n.to_string())],
+                    &[("count", &pairs.len().to_string())],
                 ));
+                self.push_undo(UndoOp::Renames(pairs));
             }
             Err(e) => {
                 self.reload_active_tab();
@@ -1458,7 +1567,9 @@ impl FilesApp {
         if entries.len() > 1 {
             self.batch_rename_dialog(entries);
         } else if let Some(e) = entries.into_iter().next() {
-            self.start_input_mode(InputMode::Rename, e.name);
+            // Search hits show their path from the search folder as name.
+            self.start_input_mode(InputMode::Rename, app_dialogs::file_name(&e.path));
+            self.input_path = e.path;
         }
     }
 
@@ -1717,10 +1828,7 @@ impl FilesApp {
                         && self.tab().active().dir == root
                     {
                         let count = hits.len();
-                        let p = self.tab_mut().active_mut();
-                        p.entries = hits;
-                        p.select_single(0);
-                        p.scroll = 0;
+                        self.tab_mut().active_mut().show_hits(hits);
                         self.set_status(vexel_i18n::tf(
                             "files.status.search_results",
                             &[("query", &query), ("count", &count.to_string())],
@@ -2083,6 +2191,29 @@ impl FilesApp {
     /// Re-applies the hidden-files toggle etc. to the active tab from the cached listings.
     fn refilter_active_tab(&mut self) {
         self.update_active_tab(false);
+        if self.input_mode == InputMode::RecursiveSearch {
+            self.run_recursive_search();
+        }
+    }
+
+    /// Ctrl+R / Refresh: from disk, and back from search hits to the folder.
+    fn refresh(&mut self) {
+        self.thumbs.clear();
+        self.tab_mut().active_mut().hits = false;
+        self.reload_active_tab();
+    }
+
+    /// Esc with the search field already closed: back to the folder. False if no hits
+    /// are shown.
+    fn leave_hits(&mut self) -> bool {
+        let show = self.show_hidden;
+        let pane = self.tab_mut().active_mut();
+        if !pane.hits {
+            return false;
+        }
+        pane.leave_hits(show);
+        self.dirty = true;
+        true
     }
 
     fn update_active_tab(&mut self, rescan: bool) {
@@ -2255,13 +2386,11 @@ impl FilesApp {
         true
     }
 
-    fn select_entry_by_name(&mut self, name: &str) {
+    fn select_entry(&mut self, path: &Path) {
         let (vis, cols) = self.active_pane_dims();
         let pane = self.tab_mut().active_mut();
-        if let Some(idx) = pane.entries.iter().position(|e| e.name == name) {
-            pane.select_single(idx);
-            pane.ensure_selected_visible(vis, cols);
-        }
+        pane.select_path(path);
+        pane.ensure_selected_visible(vis, cols);
     }
 
     fn close_context_menu(&mut self) {
@@ -3491,8 +3620,7 @@ impl FilesApp {
             }
             ContextAction::EmptyTrash => self.request_empty_trash(),
             ContextAction::Refresh => {
-                self.thumbs.clear();
-                self.reload_active_tab();
+                self.refresh();
                 self.set_status(vexel_i18n::t("files.status.refreshed"));
             }
         }
@@ -3556,6 +3684,12 @@ impl FilesApp {
     fn submit_input_mode(&mut self) {
         let text = self.input.text().trim().to_string();
         let mode = self.input_mode;
+        if mode.takes_name() && text.contains('/') {
+            // The field stays open to correct it.
+            self.set_status(vexel_i18n::t("files.err.slash_in_name"));
+            return;
+        }
+        let target = std::mem::take(&mut self.input_path);
         self.input_mode = InputMode::None;
         self.input.clear();
 
@@ -3620,12 +3754,12 @@ impl FilesApp {
                 }
             }
             InputMode::NewFolder => {
-                if !text.is_empty() && !text.contains('/') {
-                    let dst = self.tab().active().dir.join(&text);
+                if !text.is_empty() {
+                    let dst = target.join(&text);
                     match fs::create_dir(&dst) {
                         Ok(()) => {
                             self.reload_active_tab();
-                            self.select_entry_by_name(&text);
+                            self.select_entry(&dst);
                             self.set_status(vexel_i18n::tf(
                                 "files.status.folder_created",
                                 &[("name", &text)],
@@ -3639,8 +3773,8 @@ impl FilesApp {
                 }
             }
             InputMode::NewFile => {
-                if !text.is_empty() && !text.contains('/') {
-                    let dst = self.tab().active().dir.join(&text);
+                if !text.is_empty() {
+                    let dst = target.join(&text);
                     if dst.exists() {
                         self.set_status(vexel_i18n::tf(
                             "files.status.already_exists",
@@ -3650,7 +3784,7 @@ impl FilesApp {
                         match fs::File::create(&dst) {
                             Ok(_) => {
                                 self.reload_active_tab();
-                                self.select_entry_by_name(&text);
+                                self.select_entry(&dst);
                                 self.set_status(vexel_i18n::tf(
                                     "files.status.file_created",
                                     &[("name", &text)],
@@ -3665,38 +3799,27 @@ impl FilesApp {
                 }
             }
             InputMode::Rename => {
-                if !text.is_empty() && !text.contains('/') {
-                    if let Some(entry) = self
-                        .tab()
-                        .active()
-                        .entries
-                        .get(self.tab().active().selected)
-                        .cloned()
-                    {
-                        let dst = entry
-                            .path
-                            .parent()
-                            .map(|p| p.join(&text))
-                            .unwrap_or_else(|| self.tab().active().dir.join(&text));
-                        // rename(2) would silently replace an existing entry of that name.
-                        match fs_ops::rename_noreplace(&entry.path, &dst) {
-                            Ok(()) => {
-                                self.push_undo(UndoOp::Rename {
-                                    from: entry.path.clone(),
-                                    to: dst,
-                                });
-                                self.reload_active_tab();
-                                self.select_entry_by_name(&text);
-                                self.set_status(vexel_i18n::tf(
-                                    "files.status.renamed",
-                                    &[("old", &entry.name), ("new", &text)],
-                                ));
-                            }
-                            Err(e) => self.set_status(vexel_i18n::tf(
-                                "files.status.rename_error",
-                                &[("error", &e.to_string())],
-                            )),
+                let old = app_dialogs::file_name(&target);
+                if !text.is_empty() && text != old {
+                    let dst = target.with_file_name(&text);
+                    // rename(2) would silently replace an existing entry of that name.
+                    match fs_ops::rename_noreplace(&target, &dst) {
+                        Ok(()) => {
+                            let pair = [(target, dst)];
+                            self.follow_renames(&pair);
+                            self.reload_active_tab();
+                            self.select_entry(&pair[0].1);
+                            let [(from, to)] = pair;
+                            self.push_undo(UndoOp::Rename { from, to });
+                            self.set_status(vexel_i18n::tf(
+                                "files.status.renamed",
+                                &[("old", &old), ("new", &text)],
+                            ));
                         }
+                        Err(e) => self.set_status(vexel_i18n::tf(
+                            "files.status.rename_error",
+                            &[("error", &e.to_string())],
+                        )),
                     }
                 }
             }
@@ -3798,8 +3921,7 @@ impl FilesApp {
         self.cancel_content_search();
         if q.is_empty() {
             self.search_in_flight = false;
-            let p = self.tab_mut().active_mut();
-            p.refilter(show);
+            self.tab_mut().active_mut().leave_hits(show);
         } else if self.search_content {
             self.search_in_flight = true;
             self.content_due = Some(Instant::now() + Duration::from_millis(400));
@@ -4001,7 +4123,8 @@ impl FilesApp {
             .any(|d| trash::is_trash_files_dir(d))
             .then(|| trash::home_trash().files);
         for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
-            if dirs.contains(&pane.dir)
+            if pane.hits
+                || dirs.contains(&pane.dir)
                 || Some(&pane.dir) == trash.as_ref()
                 || recent::is_recent(&pane.dir)
             {
@@ -4895,7 +5018,7 @@ impl KeyboardHandler for FilesApp {
                         self.search_gen = self.search_gen.wrapping_add(1);
                         self.search_in_flight = false;
                         self.tab_mut().active_mut().filter.clear();
-                        self.tab_mut().active_mut().refilter(show);
+                        self.tab_mut().active_mut().leave_hits(show);
                     }
                     self.input_mode = InputMode::None;
                     self.input.clear();
@@ -5006,10 +5129,7 @@ impl KeyboardHandler for FilesApp {
                 Keysym::c | Keysym::C => self.copy_selected_to_clipboard(false),
                 Keysym::x | Keysym::X => self.copy_selected_to_clipboard(true),
                 Keysym::v | Keysym::V => self.paste_clipboard(),
-                Keysym::r | Keysym::R => {
-                    self.thumbs.clear();
-                    self.reload_active_tab();
-                }
+                Keysym::r | Keysym::R => self.refresh(),
                 _ => {}
             }
             if self.dirty {
@@ -5085,6 +5205,9 @@ impl KeyboardHandler for FilesApp {
                     self.refresh_free_space();
                     self.dirty = true;
                 }
+            }
+            Keysym::Escape => {
+                self.leave_hits();
             }
             Keysym::F2 => self.rename_selected(),
             Keysym::F9 => self.toggle_preview_panel(),
@@ -5414,7 +5537,7 @@ impl PointerHandler for FilesApp {
                                     p.filter.clear();
                                     p.select_single(0);
                                     p.scroll = 0;
-                                    p.refilter(show);
+                                    p.leave_hits(show);
                                 } else if self.input_mode == InputMode::RecursiveSearch {
                                     self.run_recursive_search();
                                 }
@@ -5422,6 +5545,19 @@ impl PointerHandler for FilesApp {
                                 continue;
                             }
                         }
+                    }
+
+                    // A click next to the name field ends naming.
+                    if self.input_mode.takes_name()
+                        && !self
+                            .renderer
+                            .inline_input_draw
+                            .is_some_and(|d| d.box_rect.contains(px_f, py_f))
+                    {
+                        self.input_mode = InputMode::None;
+                        self.input.clear();
+                        self.key_repeater.clear();
+                        self.dirty = true;
                     }
 
                     // Modal dialog intercepts all left clicks
@@ -6139,6 +6275,7 @@ fn main() {
         name_search_cancel: None,
         busy_since: Instant::now(),
         input_mode: InputMode::None,
+        input_path: PathBuf::new(),
         input: TextInput::new(),
         clipboard: None,
         undo_stack: Vec::new(),
@@ -6561,5 +6698,59 @@ mod tests {
         assert!(closes_after_jobs(None, true, false));
         assert!(!closes_after_jobs(None, true, true));
         assert!(!closes_after_jobs(None, false, false));
+    }
+
+    #[test]
+    fn search_hits_survive_changes_in_the_folder() {
+        let (root, mut p) = pane_with("hits", &["other", "x1", "x2"]);
+        fs::create_dir(root.join("sub")).unwrap();
+        for f in ["sub/x3", "sub/x4"] {
+            fs::write(root.join(f), "x").unwrap();
+        }
+        let hits = ["sub/x3", "x1", "x2", "sub/x4"]
+            .map(|n| fs_ops::entry_for_path(&root.join(n), n.to_string()).unwrap());
+        p.show_hits(hits.to_vec());
+        p.select_single(1);
+
+        // A download in the folder, and x2 deleted by someone.
+        fs::write(root.join("x9"), "x").unwrap();
+        fs::remove_file(root.join("x2")).unwrap();
+        let listing = scan_worker::scan_listing(&root);
+        assert!(p.apply_rescan(listing, scan_worker::next_seq(), false));
+        assert_eq!(names(&p), ["sub/x3", "x1", "sub/x4"]);
+        assert_eq!(selected(&p), ["x1"]);
+
+        // Our own rename and delete: the list follows.
+        let (from, to) = (root.join("sub"), root.join("dir"));
+        fs::rename(&from, &to).unwrap();
+        p.rename_hits(&HashMap::from([(from.as_path(), to.as_path())]));
+        fs::remove_file(root.join("dir/x4")).unwrap();
+        p.reload(false);
+        assert_eq!(names(&p), ["dir/x3", "x1"]);
+        assert_eq!(p.entries[0].path, root.join("dir/x3"));
+        assert_eq!(selected(&p), ["x1"]);
+        p.sort_asc = false;
+        p.refilter(false);
+        assert_eq!(names(&p), ["x1", "dir/x3"]);
+        assert_eq!(selected(&p), ["x1"]);
+
+        // Closing the search or opening a folder ends it.
+        p.sort_asc = true;
+        p.leave_hits(false);
+        assert_eq!(names(&p), ["dir", "other", "x1", "x9"]);
+        p.show_hits(vec![hits[1].clone()]);
+        p.navigate(root.clone(), false);
+        assert_eq!(names(&p), ["dir", "other", "x1", "x9"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn many_renamed_files_are_selected_at_once() {
+        let (root, mut p) = pane_with("batchsel", &["a", "b", "c"]);
+        let (b, c) = (root.join("b"), root.join("c"));
+        p.select_paths(&HashSet::from([c.as_path(), b.as_path()]));
+        assert_eq!(selected(&p), ["b", "c"]);
+        assert_eq!(p.selected, 1);
+        let _ = fs::remove_dir_all(&root);
     }
 }
