@@ -2038,6 +2038,7 @@ impl VexelState {
         } else {
             info!("laptop lid opened — waking display(s)");
             self.dpms_off = false;
+            self.blanked_behind_lid = false;
             self.last_user_activity = Instant::now();
             if self.sync_lid_outputs() {
                 self.outputs_changed();
@@ -5132,6 +5133,35 @@ pub(crate) mod tests {
         // Resized by itself afterwards: it grows to the right and down again.
         client.draw(&mut display, &mut state, surface, (1100, 700));
         assert_eq!(place(&state), (804, 410, 1904, 1110));
+    }
+
+    #[test]
+    fn a_window_dragged_out_right_after_a_resize_stays_under_the_pointer() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (toplevel, window) = client.toplevel(&mut display, &mut state);
+        let surface = toplevel - 2;
+        client.draw(&mut display, &mut state, surface, (800, 600));
+        let key = VexelState::window_key(&window).unwrap();
+        state.window_meta.get_mut(&key).unwrap().resize_anchor = Some(ResizeAnchor {
+            right: Some(2000),
+            bottom: None,
+            until: None,
+        });
+        // A tab strip dragged by its program (xdg-toplevel-drag), which redraws meanwhile.
+        state.active_toplevel_drag = Some(ActiveToplevelDrag {
+            data_source_id: key.clone(),
+            surface_key: Some(key),
+            x_offset: 10,
+            y_offset: 10,
+            ended: false,
+        });
+        state.pointer_location = (300.0, 200.0).into();
+        client.draw(&mut display, &mut state, surface, (700, 500));
+        assert_eq!(
+            state.space.element_location(&window),
+            Some((290, 190).into())
+        );
     }
 
     #[test]

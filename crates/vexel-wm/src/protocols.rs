@@ -353,6 +353,7 @@ impl VexelState {
             .cloned();
         if let Some(win) = win {
             self.clear_window_snap(&win);
+            self.forget_resize_anchor(&win);
             self.space.map_element(win, (target_x, target_y), true);
             self.mark_dirty();
         }
