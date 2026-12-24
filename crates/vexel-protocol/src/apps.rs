@@ -1039,7 +1039,7 @@ persist-history {}\n",
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShotAppConfig {
-    /// Optional custom screenshot save directory (`None` = `~/Pictures/Screenshots`).
+    /// Optional custom screenshot save directory (`None` = `Screenshots` in the user's pictures folder).
     pub save_dir: Option<String>,
     /// Delay in seconds used by the delayed-recapture button (`1..=30`).
     pub delay_secs: u64,
