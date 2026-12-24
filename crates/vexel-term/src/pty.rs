@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::env;
 use std::ffi::CString;
 use std::io;
@@ -12,7 +13,12 @@ pub struct Pty {
     /// Readable once the child exits. The PTY alone doesn't tell: a background
     /// process (`firefox & disown; exit`) keeps the slave open, so no POLLHUP.
     pidfd: Option<OwnedFd>,
+    /// Input the program has not taken yet, see [`Pty::write`].
+    unsent: VecDeque<u8>,
 }
+
+/// Most input kept for a program that does not read, in bytes.
+const MAX_UNSENT: usize = 64 * 1024 * 1024;
 
 impl Pty {
     pub fn spawn(
@@ -139,6 +145,7 @@ impl Pty {
             child_pid: pid,
             exited: AtomicBool::new(false),
             pidfd,
+            unsent: VecDeque::new(),
         })
     }
 
@@ -166,9 +173,31 @@ impl Pty {
         }
     }
 
-    pub fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
-        let mut waited_ms = 0u32;
-        while !data.is_empty() {
+    /// Sends input to the program without ever waiting for it: what the kernel does not take
+    /// now is kept and goes out with [`Pty::flush_unsent`] once the program reads on. A
+    /// long paste must neither stop the window nor lose its end.
+    ///
+    /// All of `data` or, if far too much is waiting already, nothing.
+    pub fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.unsent.len() + data.len() > MAX_UNSENT {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "the program does not read its input",
+            ));
+        }
+        self.unsent.extend(data);
+        self.flush_unsent()
+    }
+
+    /// Is there input left that waits for the program (poll for `POLLOUT`)?
+    pub fn has_unsent(&self) -> bool {
+        !self.unsent.is_empty()
+    }
+
+    /// Hands over as much of the waiting input as the kernel takes.
+    pub fn flush_unsent(&mut self) -> io::Result<()> {
+        while !self.unsent.is_empty() {
+            let (data, _) = self.unsent.as_slices();
             let n = unsafe {
                 libc::write(
                     self.master.as_raw_fd(),
@@ -176,35 +205,23 @@ impl Pty {
                     data.len(),
                 )
             };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    if waited_ms >= 500 {
-                        return Err(err);
-                    }
-                    let mut pfd = libc::pollfd {
-                        fd: self.master.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    let ret = unsafe { libc::poll(&mut pfd, 1, 25) };
-                    if ret < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "PTY closed"));
-                    }
-                    waited_ms += 25;
-                    continue;
-                }
-                return Err(err);
+            if n >= 0 {
+                self.unsent.drain(..n as usize);
+                continue;
             }
-            waited_ms = 0;
-            data = &data[n as usize..];
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::WouldBlock => return Ok(()),
+                _ => {
+                    // The program is gone, nobody will read the rest.
+                    self.unsent.clear();
+                    return Err(err);
+                }
+            }
         }
+        // Give the memory of a big paste back.
+        self.unsent.shrink_to(4096);
         Ok(())
     }
 
@@ -309,4 +326,93 @@ fn build_exec_args(command: Option<&[String]>) -> (CString, Vec<CString>) {
     let prog = CString::new(shell.as_str()).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
     let argv = vec![prog.clone()];
     (prog, argv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn sh(script: &str) -> Pty {
+        let cmd = ["sh", "-c", script].map(String::from);
+        Pty::spawn(80, 24, Some(&cmd), None).expect("spawn sh")
+    }
+
+    /// Runs `pty` like the main loop until its output contains `until`.
+    fn run_until(pty: &mut Pty, until: &str) -> String {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16384];
+        let start = Instant::now();
+        loop {
+            let text = String::from_utf8_lossy(&out).into_owned();
+            if text.contains(until) {
+                return text;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "no {until:?}, {} bytes unsent",
+                pty.unsent.len()
+            );
+            let mut pfd = libc::pollfd {
+                fd: pty.raw_fd(),
+                events: libc::POLLIN | if pty.has_unsent() { libc::POLLOUT } else { 0 },
+                revents: 0,
+            };
+            // A long timeout: the poll itself has to wake up when there is room.
+            unsafe { libc::poll(&mut pfd, 1, 20_000) };
+            while let Ok(n @ 1..) = pty.read_nonblocking(&mut buf) {
+                out.extend_from_slice(&buf[..n]);
+            }
+            let _ = pty.flush_unsent();
+        }
+    }
+
+    #[test]
+    fn long_input_waits_for_the_program_and_arrives_whole() {
+        // Longer without reading than the terminal used to wait for it (half a second).
+        let mut pty = sh("stty raw -echo; echo ready; sleep 1; head -c 1000000 | cksum; echo done");
+        run_until(&mut pty, "ready");
+        let data: Vec<u8> = (0..999_997u32).map(|i| b'a' + (i % 23) as u8).collect();
+        let start = Instant::now();
+        pty.write(&data).unwrap();
+        assert!(pty.has_unsent());
+        // What is typed meanwhile stays behind it.
+        pty.write(b"end").unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "the window would hang"
+        );
+        let out = run_until(&mut pty, "done");
+        assert!(!pty.has_unsent());
+
+        let mut want = data;
+        want.extend(b"end");
+        let mut cksum = std::process::Command::new("cksum")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        io::Write::write_all(&mut cksum.stdin.take().unwrap(), &want).unwrap();
+        let want = String::from_utf8(cksum.wait_with_output().unwrap().stdout).unwrap();
+        assert!(out.contains(want.trim()), "{out:?} != {want:?}");
+    }
+
+    #[test]
+    fn output_and_long_input_do_not_block_each_other() {
+        // Every byte comes back, so both directions are full at once.
+        let mut pty = sh("stty raw -echo; echo ready; head -c 300000; echo done");
+        run_until(&mut pty, "ready");
+        pty.write(&[b'x'; 300_000]).unwrap();
+        let out = run_until(&mut pty, "done");
+        assert_eq!(out.matches('x').count(), 300_000);
+    }
+
+    #[test]
+    fn input_for_a_program_that_never_reads_is_limited() {
+        let mut pty = sh("stty raw -echo; echo ready; sleep 60");
+        run_until(&mut pty, "ready");
+        pty.write(&vec![b'x'; MAX_UNSENT / 2]).unwrap();
+        assert!(pty.write(&vec![b'x'; MAX_UNSENT]).is_err());
+        assert!(pty.unsent.len() <= MAX_UNSENT / 2, "all or nothing");
+    }
 }

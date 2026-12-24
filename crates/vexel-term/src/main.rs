@@ -182,9 +182,11 @@ impl PaneSession {
         if !self.grid.outgoing_responses.is_empty() {
             let responses = std::mem::take(&mut self.grid.outgoing_responses);
             for resp in responses {
-                let _ = self.pty.write_all(&resp);
+                self.write_pty(&resp);
             }
         }
+        // What a paste left over, now that the program may have read on.
+        let _ = self.pty.flush_unsent();
 
         if self.pty.try_wait_exited() {
             eof = true;
@@ -198,7 +200,14 @@ impl PaneSession {
             return;
         }
         self.grid.scroll_offset = 0;
-        let _ = self.pty.write_all(bytes);
+        self.write_pty(bytes);
+    }
+
+    /// Input for the program that does not move the view (reports, answers to queries).
+    fn write_pty(&mut self, bytes: &[u8]) {
+        if let Err(err) = self.pty.write(bytes) {
+            warn!(error = %err, len = bytes.len(), "input dropped");
+        }
     }
 
     fn resize(&mut self, cols: usize, rows: usize) {
@@ -2432,7 +2441,7 @@ impl PointerHandler for TermApp {
                                     {
                                         // Not `send_bytes`: moving the pointer must not
                                         // snap a scrolled-back view to the bottom.
-                                        let _ = pane.pty.write_all(&seq);
+                                        pane.write_pty(&seq);
                                     }
                                 }
                             }
@@ -3521,9 +3530,13 @@ fn main() {
             });
             for tab in &app.tabs {
                 for pane in &tab.panes {
+                    let mut events = libc::POLLIN | libc::POLLHUP;
+                    if pane.pty.has_unsent() {
+                        events |= libc::POLLOUT;
+                    }
                     fds.push(libc::pollfd {
                         fd: pane.pty.raw_fd(),
-                        events: libc::POLLIN | libc::POLLHUP,
+                        events,
                         revents: 0,
                     });
                     // Child exit; without it we'd only notice on the next wakeup.
