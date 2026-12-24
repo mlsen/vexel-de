@@ -87,8 +87,9 @@ fn parse_expr(b: &[u8], pos: &mut usize, depth: u8) -> Option<f64> {
             _ => break,
         }
     }
-    // What is left of 0.1 + 0.2 - 0.3 is a rounding error, not a result.
-    if val.abs() < largest * 1e-14 {
+    // What is left of 0.1 + 0.2 - 0.3 is a rounding error, not a result. Whole numbers are
+    // exact however large the others were.
+    if val.fract() != 0.0 && val.abs() < largest * 1e-15 {
         val = 0.0;
     }
     Some(val)
@@ -210,6 +211,8 @@ mod tests {
             ("100.1-100-0.1", "0"),
             ("5-5", "0"),
             ("0*-1", "0"),
+            ("1000000000000000+1-1000000000000000", "1"),
+            ("100000000000000,5-100000000000000", "0,5"),
             ("123456789.55*1", "123456789.55"),
             ("1000000*1000000", "1000000000000"),
             ("1000000000*10000000000", "10000000000000000000"),
