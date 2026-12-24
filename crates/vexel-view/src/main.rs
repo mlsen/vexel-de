@@ -24,6 +24,10 @@ use smithay_client_toolkit::{
     delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
     delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
+    reexports::protocols::wp::idle_inhibit::zv1::client::{
+        zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
+        zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+    },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
@@ -51,6 +55,7 @@ use vexel_ui::{
     SettingsModalState, TextEngine,
 };
 use wayland_client::{
+    delegate_noop,
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     Connection, QueueHandle,
@@ -162,6 +167,10 @@ struct ViewApp {
     exif_tags: Vec<(ExifTag, String)>,
     slideshow: bool,
     slideshow_last: Instant,
+    /// `None` if the compositor has no way to keep the screen on.
+    idle_manager: Option<ZwpIdleInhibitManagerV1>,
+    /// Keeps the screen on and unlocked while it exists.
+    idle_inhibitor: Option<ZwpIdleInhibitorV1>,
 
     status_msg: String,
     status_until: Option<Instant>,
@@ -766,6 +775,27 @@ impl ViewApp {
         }
     }
 
+    /// The slideshow moves on by itself. It waits while there are unsaved edits.
+    fn slideshow_running(&self) -> bool {
+        self.slideshow && !self.unsaved()
+    }
+
+    /// No screen lock in the middle of a slideshow.
+    fn update_idle_inhibitor(&mut self, qh: &QueueHandle<Self>) {
+        let wanted = self.slideshow_running();
+        if wanted && self.idle_inhibitor.is_none() {
+            let surface = self.window.wl_surface();
+            self.idle_inhibitor = self
+                .idle_manager
+                .as_ref()
+                .map(|m| m.create_inhibitor(surface, qh, ()));
+        } else if !wanted {
+            if let Some(inhibitor) = self.idle_inhibitor.take() {
+                inhibitor.destroy();
+            }
+        }
+    }
+
     fn rotate_cw(&mut self) {
         self.edit_image(vexel_i18n::t("view.status_rot_cw"), |img| {
             img.rotate_90_cw();
@@ -946,7 +976,7 @@ impl ViewApp {
                 None => {}
             }
         }
-        if self.slideshow && !self.unsaved() {
+        if self.slideshow_running() {
             consider(
                 self.slideshow_last + Duration::from_secs(self.app_cfg.slideshow_secs.clamp(1, 60)),
             );
@@ -1768,6 +1798,9 @@ delegate_keyboard!(ViewApp);
 delegate_xdg_shell!(ViewApp);
 delegate_xdg_window!(ViewApp);
 delegate_registry!(ViewApp);
+// Neither object has events.
+delegate_noop!(ViewApp: ZwpIdleInhibitManagerV1);
+delegate_noop!(ViewApp: ZwpIdleInhibitorV1);
 
 impl ProvidesRegistryState for ViewApp {
     fn registry(&mut self) -> &mut RegistryState {
@@ -1941,6 +1974,8 @@ fn main() {
         exif_tags: Vec::new(),
         slideshow: false,
         slideshow_last: Instant::now(),
+        idle_manager: globals.bind(&qh, 1..=1, ()).ok(),
+        idle_inhibitor: None,
         status_msg: String::new(),
         status_until: None,
         last_title: "VEXEL View".to_string(),
@@ -2008,8 +2043,7 @@ fn main() {
         app.process_key_repeat();
         app.repeat_search_key();
 
-        if app.slideshow
-            && !app.unsaved()
+        if app.slideshow_running()
             && app.slideshow_last.elapsed()
                 >= Duration::from_secs(app.app_cfg.slideshow_secs.clamp(1, 60))
         {
@@ -2025,6 +2059,7 @@ fn main() {
             }
         }
 
+        app.update_idle_inhibitor(&qh);
         app.update_title();
         if let Some(pdf) = app.pdf.as_mut() {
             // Layout before requesting renders, so the first requests already use the
