@@ -764,8 +764,112 @@ impl ShotApp {
         }
 
         // 4. Floating Snipping Toolbar (adaptive: flips to bottom-center if selection overlaps top!)
+        let tools = [
+            (ToolKind::Select, vexel_i18n::t("shot.tool_select")),
+            (ToolKind::Rect, vexel_i18n::t("shot.tool_rect")),
+            (ToolKind::Arrow, vexel_i18n::t("shot.tool_arrow")),
+            (ToolKind::Highlight, vexel_i18n::t("shot.tool_highlight")),
+            (ToolKind::Freehand, vexel_i18n::t("shot.tool_freehand")),
+            (ToolKind::Blur, vexel_i18n::t("shot.tool_blur")),
+        ];
+        // From right to left.
+        let actions = [
+            (
+                ShotHit::Cancel,
+                "Esc".to_string(),
+                38.0,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::OpenViewer,
+                "View".to_string(),
+                46.0,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::Record,
+                vexel_i18n::t("shot.btn_record"),
+                48.0,
+                Color::rgba(220, 60, 72, 210),
+                Color::rgba(255, 255, 255, 255),
+            ),
+            (
+                ShotHit::Ocr,
+                vexel_i18n::t("shot.btn_ocr"),
+                44.0,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::Save,
+                vexel_i18n::t("shot.btn_save"),
+                70.0,
+                c_ok.with_alpha(215),
+                Color::rgba(12, 16, 22, 255),
+            ),
+            (
+                ShotHit::Copy,
+                vexel_i18n::t("shot.btn_copy"),
+                66.0,
+                c_accent,
+                c_accent_txt,
+            ),
+            (
+                ShotHit::DelayedRecapture,
+                format!("{}s", self.app_cfg.delay_secs),
+                34.0,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::WindowCapture,
+                vexel_i18n::t("shot.btn_window"),
+                54.0,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::FullScreen,
+                vexel_i18n::t("shot.btn_full"),
+                38.0,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+            (
+                ShotHit::Undo,
+                vexel_i18n::t("shot.btn_undo"),
+                42.0,
+                Color::rgba(0, 0, 0, 60),
+                c_text,
+            ),
+        ];
+        let label_style = |bold| TextStyle {
+            font_family: ui_font,
+            size: 11.0 * s,
+            bold,
+            ..Default::default()
+        };
+        let bold_action = |hit| matches!(hit, ShotHit::Copy | ShotHit::Save);
+        let buttons: Vec<(f32, f32)> = tools
+            .iter()
+            // The active tool is bold: the buttons must not move when another one is picked.
+            .map(|(_, lbl)| (58.0, lbl, true))
+            .chain(
+                actions
+                    .iter()
+                    .map(|(hit, lbl, bw, ..)| (*bw, lbl, bold_action(*hit))),
+            )
+            .map(|(bw, lbl, bold)| {
+                let label_w = self.text_engine.measure_width(lbl, label_style(bold));
+                (bw, label_w)
+            })
+            .collect();
+        let (tb_w, button_widths) = toolbar_widths(&buttons, w - 24.0 * s, s);
+        let (tool_widths, action_widths) = button_widths.split_at(tools.len());
+
         let tb_h = 40.0 * s;
-        let tb_w = (1060.0 * s).min(w - 24.0 * s);
         let tb_x = (w - tb_w) * 0.5;
         let top_overlapped = self
             .selection
@@ -794,16 +898,7 @@ impl ShotApp {
         let by = tb_y + 6.0 * s;
         let bh = 28.0 * s;
 
-        let tools = [
-            (ToolKind::Select, vexel_i18n::t("shot.tool_select")),
-            (ToolKind::Rect, vexel_i18n::t("shot.tool_rect")),
-            (ToolKind::Arrow, vexel_i18n::t("shot.tool_arrow")),
-            (ToolKind::Highlight, vexel_i18n::t("shot.tool_highlight")),
-            (ToolKind::Freehand, vexel_i18n::t("shot.tool_freehand")),
-            (ToolKind::Blur, vexel_i18n::t("shot.tool_blur")),
-        ];
-        for (kind, lbl) in tools {
-            let bw = 58.0 * s;
+        for ((kind, lbl), &bw) in tools.into_iter().zip(tool_widths) {
             let active = self.tool == kind;
             let hit = ShotHit::Tool(kind);
             let hov = self.hovered == Some(hit);
@@ -829,12 +924,9 @@ impl ShotApp {
                 bw as i32,
                 bh as i32,
                 TextStyle {
-                    font_family: ui_font,
-                    size: 11.0 * s,
-                    bold: active,
                     color: if active { c_accent_txt } else { c_text },
                     align: TextAlign::Center,
-                    ..Default::default()
+                    ..label_style(active)
                 },
             );
             self.hits.push(HitRect {
@@ -876,81 +968,9 @@ impl ShotApp {
         }
 
         // Right-aligned action buttons
-        let actions = [
-            (
-                ShotHit::Cancel,
-                "Esc".to_string(),
-                38.0 * s,
-                Color::rgba(0, 0, 0, 60),
-                c_text,
-            ),
-            (
-                ShotHit::OpenViewer,
-                "View".to_string(),
-                46.0 * s,
-                Color::rgba(0, 0, 0, 60),
-                c_text,
-            ),
-            (
-                ShotHit::Record,
-                vexel_i18n::t("shot.btn_record"),
-                48.0 * s,
-                Color::rgba(220, 60, 72, 210),
-                Color::rgba(255, 255, 255, 255),
-            ),
-            (
-                ShotHit::Ocr,
-                vexel_i18n::t("shot.btn_ocr"),
-                44.0 * s,
-                Color::rgba(0, 0, 0, 60),
-                c_text,
-            ),
-            (
-                ShotHit::Save,
-                vexel_i18n::t("shot.btn_save"),
-                70.0 * s,
-                c_ok.with_alpha(215),
-                Color::rgba(12, 16, 22, 255),
-            ),
-            (
-                ShotHit::Copy,
-                vexel_i18n::t("shot.btn_copy"),
-                66.0 * s,
-                c_accent,
-                c_accent_txt,
-            ),
-            (
-                ShotHit::DelayedRecapture,
-                format!("{}s", self.app_cfg.delay_secs),
-                34.0 * s,
-                Color::rgba(0, 0, 0, 60),
-                c_text,
-            ),
-            (
-                ShotHit::WindowCapture,
-                vexel_i18n::t("shot.btn_window"),
-                54.0 * s,
-                Color::rgba(0, 0, 0, 60),
-                c_text,
-            ),
-            (
-                ShotHit::FullScreen,
-                vexel_i18n::t("shot.btn_full"),
-                38.0 * s,
-                Color::rgba(0, 0, 0, 60),
-                c_text,
-            ),
-            (
-                ShotHit::Undo,
-                vexel_i18n::t("shot.btn_undo"),
-                42.0 * s,
-                Color::rgba(0, 0, 0, 60),
-                c_text,
-            ),
-        ];
         let has_window = self.frame.window_selection().is_some();
         let mut rx = tb_x + tb_w - 8.0 * s;
-        for (hit, lbl, bw, bg, fg) in actions {
+        for ((hit, lbl, _, bg, fg), &bw) in actions.into_iter().zip(action_widths) {
             rx -= bw;
             if rx < tx + 4.0 * s {
                 break;
@@ -968,12 +988,9 @@ impl ShotApp {
                 bw as i32,
                 bh as i32,
                 TextStyle {
-                    font_family: ui_font,
-                    size: 11.0 * s,
-                    bold: matches!(hit, ShotHit::Copy | ShotHit::Save),
                     color: if hov { c_accent_txt } else { fg },
                     align: TextAlign::Center,
-                    ..Default::default()
+                    ..label_style(bold_action(hit))
                 },
             );
             self.hits.push(HitRect {
@@ -1627,6 +1644,39 @@ fn union_rect(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
     }
 }
 
+/// Gap between two toolbar buttons and around the colour swatches, before scaling.
+const TOOLBAR_GAP: f32 = 4.0;
+/// Space at both ends of the toolbar, before scaling.
+const TOOLBAR_MARGIN: f32 = 8.0;
+/// Width of one colour swatch with its gap, before scaling.
+const SWATCH_PITCH: f32 = 24.0;
+
+/// Widths of the toolbar and its buttons at scale `s`. `buttons` holds the preferred width
+/// (before scaling) and the measured label width of each button. Every button is wide enough
+/// for its label; where the screen is too narrow for that, the padding shrinks first.
+fn toolbar_widths(buttons: &[(f32, f32)], max_w: f32, s: f32) -> (f32, Vec<f32>) {
+    let fixed = (TOOLBAR_MARGIN * 2.0
+        + TOOLBAR_GAP * (buttons.len() + 1) as f32
+        + SWATCH_PITCH * PALETTE.len() as f32)
+        * s;
+    let total = |widths: &[f32]| fixed + widths.iter().sum::<f32>();
+
+    let roomy: Vec<f32> = buttons
+        .iter()
+        .map(|&(preferred, label)| (preferred * s).max(label.ceil() + 12.0 * s))
+        .collect();
+    // A pixel to spare, or rounding would push the last button out.
+    let bar = total(&roomy) + s;
+    if bar <= max_w {
+        return (bar.max(1060.0 * s).min(max_w), roomy);
+    }
+    let tight: Vec<f32> = buttons
+        .iter()
+        .map(|&(_, label)| label.ceil() + 6.0 * s)
+        .collect();
+    (max_w, tight)
+}
+
 /// The four strips of `sel_box` (the selection padded by `pad` on each side) that hold the
 /// selection frame and its handles, leaving out the selection's inside.
 fn frame_strips(sel_box: Rect, sel: Option<Rect>) -> Vec<Rect> {
@@ -1889,5 +1939,53 @@ fn main() {
         surface.commit();
         let _ = conn.flush();
         app.run_finish(action);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (preferred width, label width) of the German toolbar at scale 1.
+    const GERMAN: [(f32, f32); 16] = [
+        (58.0, 42.0),
+        (58.0, 43.0),
+        (58.0, 27.0),
+        (58.0, 40.0),
+        (58.0, 24.0),
+        (58.0, 41.0),
+        (38.0, 19.0),
+        (46.0, 25.0),
+        (48.0, 28.0),
+        (44.0, 24.0),
+        (70.0, 54.0),
+        (66.0, 51.0),
+        (34.0, 12.0),
+        (54.0, 40.0),
+        (38.0, 21.0),
+        (42.0, 61.0),
+    ];
+
+    fn used(widths: &[f32]) -> f32 {
+        widths.iter().sum::<f32>() + 8.0 * 2.0 + 4.0 * 17.0 + 24.0 * 5.0
+    }
+
+    #[test]
+    fn toolbar_buttons_are_as_wide_as_their_labels() {
+        for max_w in [1896.0, 1256.0, 1000.0] {
+            let (bar, widths) = toolbar_widths(&GERMAN, max_w, 1.0);
+            for (&(_, label), &w) in GERMAN.iter().zip(&widths) {
+                assert!(w >= label + 6.0, "{w} for a label of {label} at {max_w}");
+            }
+            assert!(used(&widths) < bar && bar <= max_w, "at {max_w}");
+        }
+        // With room to spare the short labels keep their usual button size.
+        assert_eq!(toolbar_widths(&GERMAN, 1896.0, 1.0).1[0], 58.0);
+        // Everything grows with the scale.
+        let double = GERMAN.map(|(w, label)| (w, label * 2.0));
+        let (bar, widths) = toolbar_widths(&GERMAN, 1896.0, 1.0);
+        let (bar2, widths2) = toolbar_widths(&double, 3792.0, 2.0);
+        assert_eq!(bar2, bar * 2.0);
+        assert_eq!(widths2, widths.iter().map(|w| w * 2.0).collect::<Vec<_>>());
     }
 }
