@@ -24,7 +24,7 @@ pub struct DecodedImage {
     pub file_size: u64,
     pub format_label: String,
     pub source: Arc<SourceInfo>,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<Vec<u8>>,
 }
 
 impl DecodedImage {
@@ -45,7 +45,7 @@ impl DecodedImage {
             file_size,
             format_label,
             source: Arc::new(source),
-            rgba: rgba_img.into_raw(),
+            rgba: Arc::new(rgba_img.into_raw()),
         }
     }
 
@@ -64,7 +64,7 @@ impl DecodedImage {
         }
         self.width = h as u32;
         self.height = w as u32;
-        self.rgba = out;
+        self.rgba = Arc::new(out);
     }
 
     /// 90° counter-clockwise rotation directly on RGBA pixels
@@ -82,19 +82,20 @@ impl DecodedImage {
         }
         self.width = h as u32;
         self.height = w as u32;
-        self.rgba = out;
+        self.rgba = Arc::new(out);
     }
 
     /// Horizontal mirror (left <-> right)
     pub fn flip_horizontal(&mut self) {
         let (w, h) = (self.width as usize, self.height as usize);
+        let rgba = Arc::make_mut(&mut self.rgba);
         for y in 0..h {
             let row = y * w;
             for x in 0..(w / 2) {
                 let a = (row + x) * 4;
                 let b = (row + (w - 1 - x)) * 4;
                 for c in 0..4 {
-                    self.rgba.swap(a + c, b + c);
+                    rgba.swap(a + c, b + c);
                 }
             }
         }
@@ -104,11 +105,12 @@ impl DecodedImage {
     pub fn flip_vertical(&mut self) {
         let (w, h) = (self.width as usize, self.height as usize);
         let row_bytes = w * 4;
+        let rgba = Arc::make_mut(&mut self.rgba);
         for y in 0..(h / 2) {
             let top = y * row_bytes;
             let bot = (h - 1 - y) * row_bytes;
             for i in 0..row_bytes {
-                self.rgba.swap(top + i, bot + i);
+                rgba.swap(top + i, bot + i);
             }
         }
     }
@@ -135,7 +137,7 @@ impl DecodedImage {
         }
         self.width = cw;
         self.height = ch;
-        self.rgba = out;
+        self.rgba = Arc::new(out);
         true
     }
 }
@@ -633,7 +635,7 @@ pub fn test_image(path: &str, width: u32, height: u32, rgba: Vec<u8>) -> Decoded
             exif: None,
             icc: None,
         }),
-        rgba,
+        rgba: Arc::new(rgba),
     }
 }
 

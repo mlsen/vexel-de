@@ -6,6 +6,7 @@ mod pdf_text;
 mod pdf_ui;
 mod pdf_view;
 mod save;
+mod session;
 mod ui;
 mod waker;
 
@@ -60,6 +61,7 @@ use crate::loader::{
 use crate::pdf_ui::PdfRenderer;
 use crate::pdf_view::PdfView;
 use crate::save::SaveError;
+use crate::session::EditSession;
 use crate::ui::{Answer, Question, RenderDamage, ViewHit, ViewRenderer};
 
 const BTN_LEFT: u32 = 0x110;
@@ -136,13 +138,10 @@ struct ViewApp {
     prefetcher: ImagePrefetcher,
     /// Signalled by the decode thread after each finished image; part of the poll set.
     decode_waker: waker::Waker,
-    /// Shared with the prefetch LRU and the undo stack: switching images or pushing an
-    /// undo step never deep-copies the (potentially hundreds of MB) RGBA buffer.
-    current_img: Option<Arc<DecodedImage>>,
+    session: EditSession,
+    /// The image at `index` is being decoded; the previous one stays on screen meanwhile.
     loading: bool,
     error_msg: Option<String>,
-    modified: bool,
-    undo_stack: Vec<Arc<DecodedImage>>,
     dialog: Option<Dialog>,
     fullscreen: bool,
 
@@ -220,7 +219,7 @@ impl ViewApp {
     }
 
     fn fit_to_window(&mut self) {
-        let Some(ref img) = self.current_img else {
+        let Some(ref img) = self.session.current else {
             return;
         };
         let (vw, vh) = self.viewport_size_phys();
@@ -239,7 +238,7 @@ impl ViewApp {
     }
 
     fn zoom_to_100(&mut self) {
-        let Some(ref img) = self.current_img else {
+        let Some(ref img) = self.session.current else {
             return;
         };
         let (vw, vh) = self.viewport_size_phys();
@@ -252,7 +251,7 @@ impl ViewApp {
 
     /// Zooms smoothly anchored at the exact physical cursor position `(cursor_logical_x, cursor_logical_y)`!
     fn zoom_at_cursor(&mut self, factor: f64, cursor_logical_x: f64, cursor_logical_y: f64) {
-        if self.current_img.is_none() {
+        if self.session.current.is_none() {
             return;
         }
         let bs = self.scale.factor();
@@ -280,7 +279,7 @@ impl ViewApp {
     }
 
     fn clamp_pan(&mut self) {
-        let Some(ref img) = self.current_img else {
+        let Some(ref img) = self.session.current else {
             return;
         };
         let (vw, vh) = self.viewport_size_phys();
@@ -299,32 +298,42 @@ impl ViewApp {
         }
     }
 
-    fn push_undo(&mut self) {
-        const MAX_UNDO_BYTES: usize = 256 * 1024 * 1024;
-        if let Some(ref img) = self.current_img {
-            self.undo_stack.push(Arc::clone(img));
-            let mut total: usize = self.undo_stack.iter().map(|i| i.rgba.len()).sum();
-            while self.undo_stack.len() > 1
-                && (self.undo_stack.len() > 16 || total > MAX_UNDO_BYTES)
-            {
-                let removed = self.undo_stack.remove(0);
-                total = total.saturating_sub(removed.rgba.len());
-            }
+    /// Whether the picture on screen may be edited, saved or copied. Not while the next one
+    /// loads: the old picture is still visible then, but no longer the selected one.
+    fn image_ready(&self) -> bool {
+        !self.loading && self.session.current.is_some()
+    }
+
+    /// Left text of the status bar; empty for the facts about the image.
+    fn status_text(&self) -> String {
+        if self.loading {
+            vexel_i18n::t("view.loading")
+        } else {
+            self.status_msg.clone()
+        }
+    }
+
+    fn edit_image(&mut self, status: String, change: impl FnOnce(&mut DecodedImage) -> bool) {
+        if self.image_ready() && self.session.edit(change) {
+            self.image_changed();
+            self.set_status(status);
         }
     }
 
     fn undo_edit(&mut self) {
-        if let Some(prev) = self.undo_stack.pop() {
-            self.current_img = Some(prev);
-            self.bump_img_gen();
-            self.modified = !self.undo_stack.is_empty();
-            if self.auto_fit {
-                self.fit_to_window();
-            } else {
-                self.clamp_pan();
-                self.dirty = true;
-            }
+        if self.image_ready() && self.session.undo() {
+            self.image_changed();
             self.set_status(vexel_i18n::t("ux.btn_undo"));
+        }
+    }
+
+    fn image_changed(&mut self) {
+        self.bump_img_gen();
+        if self.auto_fit {
+            self.fit_to_window();
+        } else {
+            self.clamp_pan();
+            self.dirty = true;
         }
     }
 
@@ -332,7 +341,7 @@ impl ViewApp {
         if self.images.len() <= 1 {
             return;
         }
-        if self.modified {
+        if self.session.modified() {
             self.ask(Dialog::Discard(PendingAction::Step(delta)));
         } else {
             self.step_image(delta);
@@ -343,7 +352,7 @@ impl ViewApp {
         if target >= self.images.len() || target == self.index {
             return;
         }
-        if self.modified {
+        if self.session.modified() {
             self.ask(Dialog::Discard(PendingAction::Jump(target)));
         } else {
             self.index = target;
@@ -352,7 +361,7 @@ impl ViewApp {
     }
 
     fn request_close_window(&mut self) {
-        if self.modified {
+        if self.session.modified() {
             self.ask(Dialog::Discard(PendingAction::Close));
         } else {
             self.exit = true;
@@ -406,7 +415,10 @@ impl ViewApp {
     }
 
     fn copy_image_to_clipboard(&mut self) {
-        let Some(ref img) = self.current_img else {
+        if !self.image_ready() {
+            return;
+        }
+        let Some(ref img) = self.session.current else {
             return;
         };
         let clip_dir = std::env::var("XDG_RUNTIME_DIR")
@@ -511,31 +523,21 @@ impl ViewApp {
     }
 
     fn load_current(&mut self, sync_fallback: bool) {
-        self.modified = false;
-        self.undo_stack.clear();
+        self.session.leave();
         self.error_msg = None;
         self.crop_mode = false;
         self.crop_rect = None;
         self.crop_drag = None;
         let Some(path) = self.images.get(self.index).cloned() else {
-            self.current_img = None;
+            self.session.show(None);
             self.bump_img_gen();
             self.exif_tags.clear();
             self.loading = false;
             self.dirty = true;
             return;
         };
-        self.exif_tags = parse_basic_exif(&path);
-
         if let Some(cached) = self.prefetcher.get_cached(&path) {
-            self.current_img = Some(cached);
-            self.bump_img_gen();
-            self.loading = false;
-            if self.app_cfg.auto_fit {
-                self.fit_to_window();
-            } else {
-                self.zoom_to_100();
-            }
+            self.show_image(cached);
             self.schedule_decodes();
             return;
         }
@@ -545,22 +547,9 @@ impl ViewApp {
                 Ok(img) => {
                     let img = Arc::new(img);
                     self.prefetcher.update_cached(Arc::clone(&img));
-                    self.current_img = Some(img);
-                    self.bump_img_gen();
-                    self.loading = false;
-                    if self.app_cfg.auto_fit {
-                        self.fit_to_window();
-                    } else {
-                        self.zoom_to_100();
-                    }
+                    self.show_image(img);
                 }
-                Err(err) => {
-                    self.current_img = None;
-                    self.bump_img_gen();
-                    self.loading = false;
-                    self.error_msg = Some(err);
-                    self.dirty = true;
-                }
+                Err(err) => self.show_load_error(err),
             }
             self.schedule_decodes();
         } else {
@@ -568,6 +557,28 @@ impl ViewApp {
             self.schedule_decodes();
             self.dirty = true;
         }
+    }
+
+    fn show_image(&mut self, img: Arc<DecodedImage>) {
+        self.exif_tags = parse_basic_exif(&img.path);
+        self.session.show(Some(img));
+        self.bump_img_gen();
+        self.loading = false;
+        self.error_msg = None;
+        if self.app_cfg.auto_fit {
+            self.fit_to_window();
+        } else {
+            self.zoom_to_100();
+        }
+    }
+
+    fn show_load_error(&mut self, err: String) {
+        self.exif_tags.clear();
+        self.session.show(None);
+        self.bump_img_gen();
+        self.loading = false;
+        self.error_msg = Some(err);
+        self.dirty = true;
     }
 
     fn step_image(&mut self, delta: isize) {
@@ -597,13 +608,13 @@ impl ViewApp {
         }
         match sym {
             Keysym::Right | Keysym::space | Keysym::Page_Down => {
-                if self.modified {
+                if self.session.modified() {
                     self.held_nav = None;
                 }
                 self.request_step_image(1);
             }
             Keysym::Left | Keysym::BackSpace | Keysym::Page_Up => {
-                if self.modified {
+                if self.session.modified() {
                     self.held_nav = None;
                 }
                 self.request_step_image(-1);
@@ -621,7 +632,7 @@ impl ViewApp {
     }
 
     fn screen_to_img_coords(&self, logical_x: f64, logical_y: f64) -> Option<(f64, f64)> {
-        let img = self.current_img.as_ref()?;
+        let img = self.session.current.as_ref()?;
         let bs = self.scale.factor();
         let (pw, ph) = self.scale.buffer_size(self.width, self.height);
         let vp = ViewRenderer::viewport_rect_for(
@@ -650,24 +661,25 @@ impl ViewApp {
             self.set_status(vexel_i18n::t("view.status_crop_too_small"));
             return;
         }
-        self.push_undo();
-        let cropped = self
-            .current_img
-            .as_mut()
-            .map(|img| Arc::make_mut(img).crop(cx, cy, cw, ch))
-            .unwrap_or(false);
-        if cropped {
+        if self.image_ready() && self.session.edit(|img| img.crop(cx, cy, cw, ch)) {
             self.bump_img_gen();
-            self.modified = true;
             self.crop_mode = false;
             self.fit_to_window();
             self.set_status(vexel_i18n::tf(
                 "view.status_cropped",
                 &[("w", &cw.to_string()), ("h", &ch.to_string())],
             ));
-        } else {
-            self.undo_stack.pop();
         }
+    }
+
+    fn set_crop_mode(&mut self, on: bool) {
+        if on && !self.image_ready() {
+            return;
+        }
+        self.crop_mode = on;
+        self.crop_rect = None;
+        self.crop_drag = None;
+        self.dirty = true;
     }
 
     fn save_app_cfg(&mut self) {
@@ -775,69 +787,31 @@ impl ViewApp {
     }
 
     fn rotate_cw(&mut self) {
-        if self.current_img.is_none() {
-            return;
-        }
-        self.push_undo();
-        if let Some(ref mut img) = self.current_img {
-            Arc::make_mut(img).rotate_90_cw();
-            self.bump_img_gen();
-            self.modified = true;
-            if self.auto_fit {
-                self.fit_to_window();
-            } else {
-                self.clamp_pan();
-                self.dirty = true;
-            }
-            self.set_status(vexel_i18n::t("view.status_rot_cw"));
-        }
+        self.edit_image(vexel_i18n::t("view.status_rot_cw"), |img| {
+            img.rotate_90_cw();
+            true
+        });
     }
 
     fn rotate_ccw(&mut self) {
-        if self.current_img.is_none() {
-            return;
-        }
-        self.push_undo();
-        if let Some(ref mut img) = self.current_img {
-            Arc::make_mut(img).rotate_90_ccw();
-            self.bump_img_gen();
-            self.modified = true;
-            if self.auto_fit {
-                self.fit_to_window();
-            } else {
-                self.clamp_pan();
-                self.dirty = true;
-            }
-            self.set_status(vexel_i18n::t("view.status_rot_ccw"));
-        }
+        self.edit_image(vexel_i18n::t("view.status_rot_ccw"), |img| {
+            img.rotate_90_ccw();
+            true
+        });
     }
 
     fn flip_h(&mut self) {
-        if self.current_img.is_none() {
-            return;
-        }
-        self.push_undo();
-        if let Some(ref mut img) = self.current_img {
-            Arc::make_mut(img).flip_horizontal();
-            self.bump_img_gen();
-            self.modified = true;
-            self.dirty = true;
-            self.set_status(vexel_i18n::t("view.status_flip_h"));
-        }
+        self.edit_image(vexel_i18n::t("view.status_flip_h"), |img| {
+            img.flip_horizontal();
+            true
+        });
     }
 
     fn flip_v(&mut self) {
-        if self.current_img.is_none() {
-            return;
-        }
-        self.push_undo();
-        if let Some(ref mut img) = self.current_img {
-            Arc::make_mut(img).flip_vertical();
-            self.bump_img_gen();
-            self.modified = true;
-            self.dirty = true;
-            self.set_status(vexel_i18n::t("view.status_flip_v"));
-        }
+        self.edit_image(vexel_i18n::t("view.status_flip_v"), |img| {
+            img.flip_vertical();
+            true
+        });
     }
 
     fn reset_edits(&mut self) {
@@ -849,26 +823,24 @@ impl ViewApp {
     }
 
     fn save_overwrite(&mut self) {
-        if !self.modified {
-            // Encoding the same pixels again would only cost quality.
-            if self.current_img.is_some() {
-                self.set_status(vexel_i18n::t("view.status_nothing_to_save"));
-            }
+        if !self.image_ready() {
             return;
         }
-        let Some(ref mut img) = self.current_img else {
+        if !self.session.modified() {
+            // Encoding the same pixels again would only cost quality.
+            self.set_status(vexel_i18n::t("view.status_nothing_to_save"));
+            return;
+        }
+        let Some(img) = self.session.current.clone() else {
             return;
         };
-        let path = img.path.clone();
-        match save::overwrite(img) {
+        match save::overwrite(&img) {
             Ok(new_size) => {
-                // Drop the LRU's reference first so `make_mut` doesn't copy the pixels just
-                // to update the file size.
-                self.prefetcher.invalidate(&path);
-                Arc::make_mut(img).file_size = new_size;
-                self.prefetcher.update_cached(Arc::clone(img));
+                self.session.mark_saved(new_size);
+                if let Some(saved) = &self.session.current {
+                    self.prefetcher.update_cached(Arc::clone(saved));
+                }
                 self.bump_img_gen();
-                self.modified = false;
                 let name = self.current_name();
                 self.set_status(vexel_i18n::tf("view.status_saved", &[("name", &name)]));
             }
@@ -878,10 +850,13 @@ impl ViewApp {
     }
 
     fn save_copy(&mut self) {
-        let Some(ref img) = self.current_img else {
+        if !self.image_ready() {
+            return;
+        }
+        let Some(ref img) = self.session.current else {
             return;
         };
-        match save::save_copy(img, self.modified) {
+        match save::save_copy(img, self.session.modified()) {
             Ok(dst) => {
                 // Insert new copy into folder list right after current image!
                 let insert_pos = (self.index + 1).min(self.images.len());
@@ -902,23 +877,12 @@ impl ViewApp {
     }
 
     fn drain_prefetcher(&mut self) {
-        let cur_path = self.images.get(self.index).cloned();
         for (path, res) in self.prefetcher.drain_ready() {
-            if cur_path.as_ref() == Some(&path) && (self.loading || self.current_img.is_none()) {
-                self.loading = false;
+            let is_current = self.images.get(self.index) == Some(&path);
+            if is_current && (self.loading || self.session.current.is_none()) {
                 match res {
-                    Ok(img) => {
-                        self.current_img = Some(img);
-                        self.bump_img_gen();
-                        self.error_msg = None;
-                        self.fit_to_window();
-                    }
-                    Err(err) => {
-                        self.current_img = None;
-                        self.bump_img_gen();
-                        self.error_msg = Some(err);
-                        self.dirty = true;
-                    }
+                    Ok(img) => self.show_image(img),
+                    Err(err) => self.show_load_error(err),
                 }
             }
         }
@@ -932,13 +896,13 @@ impl ViewApp {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             format!("VEXEL View — {fname}")
-        } else if let Some(ref img) = self.current_img {
+        } else if let Some(ref img) = self.session.current {
             let fname = img
                 .path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let star = if self.modified { " *" } else { "" };
+            let star = if self.session.modified() { " *" } else { "" };
             format!("VEXEL View — {fname}{star}")
         } else {
             "VEXEL View".to_string()
@@ -994,7 +958,7 @@ impl ViewApp {
                 None => {}
             }
         }
-        if self.slideshow && !self.modified {
+        if self.slideshow && !self.session.modified() {
             consider(
                 self.slideshow_last + Duration::from_secs(self.app_cfg.slideshow_secs.clamp(1, 60)),
             );
@@ -1033,6 +997,7 @@ impl ViewApp {
             return;
         }
         let name = self.current_name();
+        let status = self.status_text();
         let (phys_w, phys_h) = self.scale.buffer_size(self.width, self.height);
         let scale = self.scale.factor() as f32;
         let stride = phys_w as i32 * 4;
@@ -1089,14 +1054,14 @@ impl ViewApp {
                 canvas,
                 &mut self.text_engine,
                 &self.theme,
-                self.current_img.as_deref(),
+                self.session.current.as_deref(),
                 self.img_generation,
                 self.theme_generation,
                 self.error_msg.as_deref(),
                 self.loading,
                 self.index,
                 self.images.len(),
-                self.modified,
+                self.session.modified(),
                 self.zoom,
                 self.pan_x,
                 self.pan_y,
@@ -1107,7 +1072,7 @@ impl ViewApp {
                 self.slideshow,
                 self.dialog.map(Dialog::question),
                 &name,
-                &self.status_msg,
+                &status,
                 scale,
             );
             if self.settings_modal.open {
@@ -1413,10 +1378,7 @@ impl KeyboardHandler for ViewApp {
             Keysym::h | Keysym::H => self.flip_h(),
             Keysym::v | Keysym::V => self.flip_v(),
             Keysym::c | Keysym::C => {
-                self.crop_mode = !self.crop_mode;
-                self.crop_rect = None;
-                self.crop_drag = None;
-                self.dirty = true;
+                self.set_crop_mode(!self.crop_mode);
             }
             Keysym::Return | Keysym::KP_Enter if self.crop_mode => {
                 self.apply_crop();
@@ -1441,10 +1403,7 @@ impl KeyboardHandler for ViewApp {
             }
             Keysym::Escape => {
                 if self.crop_mode {
-                    self.crop_mode = false;
-                    self.crop_rect = None;
-                    self.crop_drag = None;
-                    self.dirty = true;
+                    self.set_crop_mode(false);
                 } else if self.slideshow {
                     self.slideshow = false;
                     self.set_status(vexel_i18n::t("view.status_slideshow_stop"));
@@ -1549,7 +1508,7 @@ impl PointerHandler for ViewApp {
                         if let (Some((x0, y0, x1, y1)), Some((ix, iy)), Some(img)) = (
                             self.crop_rect,
                             self.screen_to_img_coords(event.position.0, event.position.1),
-                            self.current_img.as_deref(),
+                            self.session.current.as_deref(),
                         ) {
                             let max_w = img.width as f64;
                             let max_h = img.height as f64;
@@ -1673,19 +1632,9 @@ impl PointerHandler for ViewApp {
                             ViewHit::RotateRight => self.rotate_cw(),
                             ViewHit::FlipH => self.flip_h(),
                             ViewHit::FlipV => self.flip_v(),
-                            ViewHit::ToggleCrop => {
-                                self.crop_mode = !self.crop_mode;
-                                self.crop_rect = None;
-                                self.crop_drag = None;
-                                self.dirty = true;
-                            }
+                            ViewHit::ToggleCrop => self.set_crop_mode(!self.crop_mode),
                             ViewHit::ApplyCrop => self.apply_crop(),
-                            ViewHit::CancelCrop => {
-                                self.crop_mode = false;
-                                self.crop_rect = None;
-                                self.crop_drag = None;
-                                self.dirty = true;
-                            }
+                            ViewHit::CancelCrop => self.set_crop_mode(false),
                             ViewHit::ToggleInfo => {
                                 self.show_info = !self.show_info;
                                 self.app_cfg.show_info = self.show_info;
@@ -1950,11 +1899,9 @@ fn main() {
             move || w.wake()
         }),
         decode_waker,
-        current_img: None,
+        session: EditSession::default(),
         loading: false,
         error_msg: None,
-        modified: false,
-        undo_stack: Vec::new(),
         dialog: None,
         fullscreen: false,
         zoom: 1.0,
@@ -2033,7 +1980,7 @@ fn main() {
         app.process_key_repeat();
 
         if app.slideshow
-            && !app.modified
+            && !app.session.modified()
             && app.slideshow_last.elapsed()
                 >= Duration::from_secs(app.app_cfg.slideshow_secs.clamp(1, 60))
         {
