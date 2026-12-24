@@ -88,6 +88,8 @@ pub struct RenderView<'a> {
     pub selected_node: Option<usize>,
     pub hovered_node: Option<usize>,
     pub scroll_row: usize,
+    /// First card shown in the Cleanup or Snapshots tab.
+    pub card_scroll: usize,
     pub hovered: Option<&'a DiskHit>,
     pub scanning: Option<ScanProgressView>,
     pub cleanup_entries: &'a [CleanupEntry],
@@ -124,7 +126,11 @@ pub struct DiskRenderer {
     pub sunburst_layout: Option<SunburstLayout>,
     pub table_rect: Option<HitRect>,
     pub list_scrollbar: Option<ScrollbarMetrics>,
+    /// Rows of the file list that fit.
     pub visible_rows: usize,
+    /// Rows or cards of the current tab that fit, and how far apart they are in pixels.
+    pub page_rows: usize,
+    pub row_step: f32,
     pub render_scale: f32,
     /// Physical `(x, y, w, h)` of the footer status bar (spinner + scan progress), so busy
     /// ticks can damage just that strip.
@@ -141,6 +147,8 @@ impl DiskRenderer {
             table_rect: None,
             list_scrollbar: None,
             visible_rows: 8,
+            page_rows: 8,
+            row_step: 28.0,
             render_scale: 1.0,
             footer_rect: None,
         }
@@ -1717,6 +1725,8 @@ impl DiskRenderer {
         let body_avail = (tbl.h - hdr_h - 4).max(row_h);
         let vis_rows = (body_avail / row_h).max(1) as usize;
         self.visible_rows = vis_rows;
+        self.page_rows = vis_rows;
+        self.row_step = row_h as f32;
 
         if let Some(tree) = view.tree {
             if let Some(cur) = tree.node(view.current_node) {
@@ -1921,6 +1931,47 @@ impl DiskRenderer {
         }
     }
 
+    /// Lays out `total` cards of height `card_h` below each other in `area`, with a scrollbar
+    /// when they do not all fit. Returns the first card to draw, how many, and their width.
+    #[allow(clippy::too_many_arguments)]
+    fn lay_out_cards(
+        &mut self,
+        canvas: &mut Canvas,
+        view: &RenderView<'_>,
+        area: HitRect,
+        card_h: i32,
+        gap: i32,
+        total: usize,
+        s: f32,
+    ) -> (usize, usize, i32) {
+        let fit = ((area.h + gap) / (card_h + gap)).max(1) as usize;
+        let first = view.card_scroll.min(total.saturating_sub(fit));
+        self.table_rect = Some(area);
+        self.page_rows = fit;
+        self.row_step = (card_h + gap) as f32;
+        let bar_w = (7.0 * s).clamp(5.0, 10.0);
+        let Some(bar) = ScrollbarMetrics::compute(
+            (area.x + area.w) as f32 - bar_w,
+            area.y as f32,
+            bar_w,
+            area.h as f32,
+            total,
+            fit,
+            first,
+            24.0 * s,
+        ) else {
+            return (first, fit, area.w);
+        };
+        bar.render(
+            canvas,
+            view.list_sb_hovered,
+            view.list_sb_dragging,
+            view.theme,
+        );
+        self.list_scrollbar = Some(bar);
+        (first, fit, area.w - (bar_w + 7.0 * s).round() as i32)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_cleanup_view(
         &mut self,
@@ -2051,10 +2102,15 @@ impl DiskRenderer {
             .unwrap_or(1)
             .max(1);
 
-        for entry in view.cleanup_entries {
-            if y + card_h > y0 + h - pad {
-                break;
-            }
+        let area = HitRect {
+            x: x0 + pad,
+            y,
+            w: inner_w,
+            h: y0 + h - pad - y,
+        };
+        let total = view.cleanup_entries.len();
+        let (first, count, inner_w) = self.lay_out_cards(canvas, view, area, card_h, gap, total, s);
+        for entry in view.cleanup_entries.iter().skip(first).take(count) {
             let rect = HitRect {
                 x: x0 + pad,
                 y,
@@ -2496,12 +2552,18 @@ impl DiskRenderer {
         let row_h = (48.0 * s).round() as i32;
         let btn_w = (76.0 * s).round() as i32;
         let btn_h = (26.0 * s).round() as i32;
-        let bottom_limit = y0 + h - pad;
+        let row_gap = (6.0 * s).round() as i32;
+        let area = HitRect {
+            x: x0 + pad,
+            y,
+            w: inner_w,
+            h: y0 + h - pad - y,
+        };
+        let total = view.snapshots.len();
+        let (first, count, inner_w) =
+            self.lay_out_cards(canvas, view, area, row_h, row_gap, total, s);
 
-        for snap in view.snapshots {
-            if y + row_h > bottom_limit {
-                break;
-            }
+        for snap in view.snapshots.iter().skip(first).take(count) {
             canvas.fill_rounded_rect(
                 (x0 + pad) as f32,
                 y as f32,
@@ -2637,7 +2699,7 @@ impl DiskRenderer {
                 },
             );
 
-            y += row_h + (6.0 * s).round() as i32;
+            y += row_h + row_gap;
         }
     }
 }
@@ -2708,6 +2770,7 @@ mod tests {
                 selected_node: Some(1),
                 hovered_node: Some(1),
                 scroll_row: 0,
+                card_scroll: 0,
                 hovered: None,
                 scanning: None,
                 cleanup_entries: &extras.cleanup,
@@ -2761,6 +2824,63 @@ mod tests {
         stage.draw_with(&extras, |v| v.tab = DiskTab::Cleanup);
         assert!(stage.offers(&DiskHit::RunCleanup(CleanupKind::Trash)));
         stage.draw(|v| v.tab = DiskTab::Snapshots);
+    }
+
+    #[test]
+    fn every_snapshot_and_cleanup_card_can_be_reached() {
+        let mut stage = Stage::new(720, 460);
+        let extras = Extras {
+            cleanup: CleanupKind::ALL
+                .iter()
+                .map(|&kind| CleanupEntry {
+                    kind,
+                    size_bytes: 1 << 30,
+                    detail: String::new(),
+                    available: true,
+                })
+                .collect(),
+            snapshots: (1..=30)
+                .rev()
+                .map(|id| HomeSnapshot {
+                    id,
+                    date: "2026-12-14 10:00:00".into(),
+                    description: String::new(),
+                    cleanup: "timeline".into(),
+                    path: PathBuf::from(format!("/home/.snapshots/{id}/snapshot")),
+                })
+                .collect(),
+            ..Extras::default()
+        };
+        let snapshot = |id| DiskHit::DeleteSnapshot(id);
+        stage.draw_with(&extras, |v| v.tab = DiskTab::Snapshots);
+        assert!(stage.offers(&snapshot(30)) && !stage.offers(&snapshot(1)));
+        let bar = stage.renderer.list_scrollbar.expect("a scrollbar");
+        assert_eq!(bar.max_offset, 30 - stage.renderer.page_rows);
+        // Scrolling page by page shows every one of them, all above the footer.
+        let mut seen = std::collections::BTreeSet::new();
+        let footer_y = stage.renderer.footer_rect.unwrap().1;
+        for first in (0..30).step_by(stage.renderer.page_rows) {
+            stage.draw_with(&extras, |v| {
+                v.tab = DiskTab::Snapshots;
+                v.card_scroll = first;
+            });
+            for (rect, hit) in &stage.renderer.hit_zones {
+                if let DiskHit::DeleteSnapshot(id) = hit {
+                    assert!(rect.y + rect.h <= footer_y);
+                    seen.insert(*id);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 30);
+
+        let last = DiskHit::RunCleanup(*CleanupKind::ALL.last().unwrap());
+        stage.draw_with(&extras, |v| v.tab = DiskTab::Cleanup);
+        assert!(!stage.offers(&last));
+        stage.draw_with(&extras, |v| {
+            v.tab = DiskTab::Cleanup;
+            v.card_scroll = usize::MAX;
+        });
+        assert!(stage.offers(&last));
     }
 
     #[test]

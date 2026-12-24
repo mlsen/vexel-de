@@ -121,6 +121,8 @@ struct DiskApp {
     selected_node: Option<usize>,
     hovered_node: Option<usize>,
     scroll_row: usize,
+    cleanup_scroll: usize,
+    snapshot_scroll: usize,
     hovered: Option<DiskHit>,
     last_click: Option<(usize, Instant)>,
 
@@ -224,6 +226,60 @@ impl DiskApp {
         }
     }
 
+    /// Rows or cards in the list of the current tab.
+    fn list_len(&self) -> usize {
+        match self.tab {
+            DiskTab::Analyze => self
+                .tree
+                .as_ref()
+                .and_then(|t| t.node(self.current_node))
+                .map_or(0, |n| n.children.len()),
+            DiskTab::Cleanup => self.cleanup_entries.len(),
+            DiskTab::Snapshots => self.snapshots.len(),
+        }
+    }
+
+    /// Shows the list of the current tab from `row` on, as far as there is something to show.
+    fn scroll_to(&mut self, row: usize) {
+        let max = self
+            .list_len()
+            .saturating_sub(self.renderer.page_rows.max(1));
+        let scroll = match self.tab {
+            DiskTab::Analyze => &mut self.scroll_row,
+            DiskTab::Cleanup => &mut self.cleanup_scroll,
+            DiskTab::Snapshots => &mut self.snapshot_scroll,
+        };
+        let row = row.min(max);
+        if *scroll != row {
+            *scroll = row;
+            // Something else is under the pointer now.
+            self.hovered = None;
+            self.hovered_node = None;
+            self.dirty = true;
+        }
+    }
+
+    fn scroll_by(&mut self, rows: isize) {
+        let now = match self.tab {
+            DiskTab::Analyze => self.scroll_row,
+            DiskTab::Cleanup => self.cleanup_scroll,
+            DiskTab::Snapshots => self.snapshot_scroll,
+        };
+        let max = self
+            .list_len()
+            .saturating_sub(self.renderer.page_rows.max(1));
+        self.scroll_to(now.min(max).saturating_add_signed(rows));
+    }
+
+    /// Arrow and page keys: move the selection in the file list, scroll the other tabs.
+    fn move_in_list(&mut self, rows: isize) {
+        if self.tab == DiskTab::Analyze {
+            self.move_selection(rows);
+        } else {
+            self.scroll_by(rows);
+        }
+    }
+
     fn ensure_selected_visible(&mut self) {
         let Some(sel) = self.selected_node else {
             return;
@@ -253,8 +309,9 @@ impl DiskApp {
             .selected_node
             .and_then(|sel| cur.children.iter().position(|&c| c == sel))
             .unwrap_or(0);
-        let next_idx =
-            (cur_idx as isize + delta).clamp(0, (cur.children.len() - 1) as isize) as usize;
+        let next_idx = (cur_idx as isize)
+            .saturating_add(delta)
+            .clamp(0, (cur.children.len() - 1) as isize) as usize;
         self.selected_node = Some(cur.children[next_idx]);
         self.ensure_selected_visible();
         self.dirty = true;
@@ -720,6 +777,10 @@ impl DiskApp {
             selected_node: self.selected_node,
             hovered_node: self.hovered_node,
             scroll_row: self.scroll_row,
+            card_scroll: match self.tab {
+                DiskTab::Snapshots => self.snapshot_scroll,
+                _ => self.cleanup_scroll,
+            },
             hovered: self.hovered.as_ref(),
             scanning,
             cleanup_entries: &self.cleanup_entries,
@@ -810,10 +871,12 @@ impl DiskApp {
                     }
                 }
             }
-            Keysym::Up => self.move_selection(-1),
-            Keysym::Down => self.move_selection(1),
-            Keysym::Page_Up => self.move_selection(-(self.renderer.visible_rows.max(1) as isize)),
-            Keysym::Page_Down => self.move_selection(self.renderer.visible_rows.max(1) as isize),
+            Keysym::Up => self.move_in_list(-1),
+            Keysym::Down => self.move_in_list(1),
+            Keysym::Page_Up => self.move_in_list(-(self.renderer.page_rows.max(1) as isize)),
+            Keysym::Page_Down => self.move_in_list(self.renderer.page_rows.max(1) as isize),
+            Keysym::Home => self.move_in_list(isize::MIN),
+            Keysym::End => self.move_in_list(isize::MAX),
             Keysym::Delete if self.tab == DiskTab::Analyze => {
                 self.request_remove_selected(self.modifiers.shift);
             }
@@ -1036,11 +1099,7 @@ impl PointerHandler for DiskApp {
 
                     if let Some(grab_off) = self.list_sb_drag_offset {
                         if let Some(sb) = self.renderer.list_scrollbar {
-                            let next = sb.offset_for_pointer(py, grab_off);
-                            if next != self.scroll_row {
-                                self.scroll_row = next;
-                                self.dirty = true;
-                            }
+                            self.scroll_to(sb.offset_for_pointer(py, grab_off));
                         }
                         continue;
                     }
@@ -1089,25 +1148,11 @@ impl PointerHandler for DiskApp {
                                 continue;
                             }
                             ScrollbarHit::TrackAbove => {
-                                self.scroll_row = self
-                                    .scroll_row
-                                    .saturating_sub(self.renderer.visible_rows.max(1));
-                                self.dirty = true;
+                                self.scroll_by(-(self.renderer.page_rows.max(1) as isize));
                                 continue;
                             }
                             ScrollbarHit::TrackBelow => {
-                                let total = self
-                                    .tree
-                                    .as_ref()
-                                    .and_then(|t| t.node(self.current_node))
-                                    .map(|n| n.children.len())
-                                    .unwrap_or(0);
-                                let max_sc =
-                                    total.saturating_sub(self.renderer.visible_rows.max(1));
-                                self.scroll_row = (self.scroll_row
-                                    + self.renderer.visible_rows.max(1))
-                                .min(max_sc);
-                                self.dirty = true;
+                                self.scroll_by(self.renderer.page_rows.max(1) as isize);
                                 continue;
                             }
                             ScrollbarHit::None => {}
@@ -1143,19 +1188,7 @@ impl PointerHandler for DiskApp {
                             .renderer
                             .is_over_table(self.pointer_pos.0, self.pointer_pos.1)
                     {
-                        let total = self
-                            .tree
-                            .as_ref()
-                            .and_then(|t| t.node(self.current_node))
-                            .map(|n| n.children.len())
-                            .unwrap_or(0);
-                        let max_sc = total.saturating_sub(self.renderer.visible_rows.max(1));
-                        let next = (self.scroll_row as isize + delta as isize)
-                            .clamp(0, max_sc as isize) as usize;
-                        if next != self.scroll_row {
-                            self.scroll_row = next;
-                            self.dirty = true;
-                        }
+                        self.scroll_by(delta as isize);
                     }
                 }
                 _ => {}
@@ -1278,6 +1311,8 @@ fn main() {
         selected_node: None,
         hovered_node: None,
         scroll_row: 0,
+        cleanup_scroll: 0,
+        snapshot_scroll: 0,
         hovered: None,
         last_click: None,
 
