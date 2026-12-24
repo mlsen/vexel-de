@@ -1,0 +1,362 @@
+//! Backup of the home folder with restic: encrypted, and only what changed is stored again.
+//!
+//! Everything runs as the user. `vexel-backup run --if-due` is called by a systemd user timer
+//! and does nothing until a target is set up (Settings → Backup, or `vexel-backup setup`).
+//!
+//! The target is never created on the way: a drive that is not plugged in must not lead to a
+//! new, empty backup in the folder it is usually mounted on.
+
+mod config;
+mod restic;
+
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+pub use config::{Config, Interval, Paths, Target};
+use restic::{Failure, Restic};
+
+const DAY: u64 = 24 * 60 * 60;
+/// How long the target may be missing before the user hears about it.
+const MISSING_DAYS: u64 = 7;
+/// How often old data is thrown away and the backup is checked.
+const TIDY_DAYS: u64 = 7;
+
+/// What is known about the backups so far. Times are Unix seconds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub last_success: Option<u64>,
+    /// Bytes the last backup added.
+    pub last_added: u64,
+    /// Bytes of all files in the last backup.
+    pub last_total: u64,
+    /// Some files could not be read during the last backup.
+    pub incomplete: bool,
+    /// Why the last attempt failed, in the user's language. Empty after a success.
+    pub error: String,
+    /// The target was not there at the last attempt.
+    pub missing: bool,
+    pub set_up: Option<u64>,
+    pub last_tidy: Option<u64>,
+    pub last_notice: Option<u64>,
+}
+
+/// Where a running backup is, for the settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub percent: u8,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Done,
+    /// No target is set up, or the backups are switched off.
+    Off,
+    NotDue,
+    /// Another backup is running.
+    Busy,
+    /// Drive not plugged in, server out of reach.
+    Missing,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl State {
+    pub fn load(paths: &Paths) -> Self {
+        fs::read_to_string(&paths.state)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, paths: &Paths) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        config::write_private(&paths.state, &text)
+    }
+
+    /// Whether it is time for the next backup.
+    pub fn due(&self, interval: Interval, now: u64) -> bool {
+        // The timer does not hit the minute: without the slack, a daily backup would move on
+        // by a quarter of an hour every day.
+        const SLACK: u64 = 10 * 60;
+        match self.last_success {
+            // A clock that was set back must not stop the backups.
+            Some(last) if last <= now => now - last + SLACK >= interval.seconds(),
+            _ => true,
+        }
+    }
+
+    /// Whether the user has to hear that there was no backup for long. At most once a day.
+    fn missing_notice_due(&self, interval: Interval, now: u64) -> bool {
+        let limit = (MISSING_DAYS * DAY).max(2 * interval.seconds());
+        let since = self.last_success.or(self.set_up).unwrap_or(now);
+        now.saturating_sub(since) >= limit && self.notice_allowed(now)
+    }
+
+    fn notice_allowed(&self, now: u64) -> bool {
+        self.last_notice
+            .is_none_or(|last| last > now || now - last >= DAY)
+    }
+}
+
+/// Progress of the running backup, `None` if none is running.
+pub fn progress(paths: &Paths) -> Option<Progress> {
+    // Only the lock tells: a file left behind by a crash does not count.
+    if lock(paths).is_some() {
+        return None;
+    }
+    let text = fs::read_to_string(&paths.progress).unwrap_or_default();
+    Some(serde_json::from_str(&text).unwrap_or_default())
+}
+
+/// Held while a backup or the setup is running; freed by the kernel if we crash.
+fn lock(paths: &Paths) -> Option<File> {
+    if let Some(dir) = paths.lock.parent() {
+        fs::create_dir_all(dir).ok()?;
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&paths.lock)
+        .ok()?;
+    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    taken.then_some(file)
+}
+
+/// Prepares `target` for backups with `password` and remembers both. A backup that is already
+/// there is taken over if the password fits, e.g. after a new installation.
+pub fn set_up(paths: &Paths, target: Target, password: &str) -> Result<(), String> {
+    if password.chars().count() < 8 {
+        return Err(vexel_i18n::t("backup.err_password_short"));
+    }
+    let _lock = lock(paths).ok_or_else(|| vexel_i18n::t("backup.err_busy"))?;
+    if let Target::Folder(folder) = &target {
+        if !folder.is_dir() {
+            return Err(vexel_i18n::tf(
+                "backup.err_no_folder",
+                &[("path", &folder.display().to_string())],
+            ));
+        }
+        if folder.starts_with(&paths.home) {
+            return Err(vexel_i18n::t("backup.err_inside_home"));
+        }
+    }
+    // Kept beside the current one until everything worked.
+    let key = paths.key.with_extension("key.new");
+    config::write_private(&key, password)?;
+    let result = Restic::new(paths, &target, &key).open_or_create();
+    if let Err(failure) = result {
+        let _ = fs::remove_file(&key);
+        return Err(failure.message(&target));
+    }
+    fs::rename(&key, &paths.key).map_err(|e| e.to_string())?;
+    let config = Config {
+        enabled: true,
+        target: Some(target),
+        ..Config::load(paths).unwrap_or_default()
+    };
+    config.save(paths)?;
+    State {
+        set_up: Some(now()),
+        ..State::default()
+    }
+    .save(paths)
+}
+
+/// Forgets target and password. The backups made so far stay where they are.
+pub fn forget_target(paths: &Paths) -> Result<(), String> {
+    let _lock = lock(paths).ok_or_else(|| vexel_i18n::t("backup.err_busy"))?;
+    let mut config = Config::load(paths)?;
+    config.target = None;
+    config.save(paths)?;
+    for file in [&paths.key, &paths.state] {
+        match fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Makes a backup; with `if_due` only when the chosen time has passed.
+pub fn run(paths: &Paths, if_due: bool) -> Result<Outcome, String> {
+    let config = Config::load(paths)?;
+    let Some(target) = config.target.clone() else {
+        return Ok(Outcome::Off);
+    };
+    if if_due && !config.enabled {
+        return Ok(Outcome::Off);
+    }
+    let Some(_lock) = lock(paths) else {
+        return Ok(Outcome::Busy);
+    };
+    let mut state = State::load(paths);
+    if if_due && !state.due(config.interval, now()) {
+        return Ok(Outcome::NotDue);
+    }
+
+    let _ = fs::remove_file(&paths.progress);
+    let restic = Restic::new(paths, &target, &paths.key);
+    let result = back_up(paths, &config, &restic, &mut state);
+    let _ = fs::remove_file(&paths.progress);
+
+    let now = now();
+    let outcome = match result {
+        Ok(()) => {
+            state.error.clear();
+            state.missing = false;
+            state.last_notice = None;
+            Ok(Outcome::Done)
+        }
+        Err(Failure::Missing) => {
+            state.error = Failure::Missing.message(&target);
+            state.missing = true;
+            if if_due && state.missing_notice_due(config.interval, now) {
+                state.last_notice = Some(now);
+                notify("backup.notice_missing", &state.error);
+            }
+            Ok(Outcome::Missing)
+        }
+        Err(failure) => {
+            state.error = failure.message(&target);
+            state.missing = false;
+            if if_due && state.notice_allowed(now) {
+                state.last_notice = Some(now);
+                notify("backup.notice_failed", &state.error);
+            }
+            Err(state.error.clone())
+        }
+    };
+    state.save(paths)?;
+    outcome
+}
+
+fn back_up(
+    paths: &Paths,
+    config: &Config,
+    restic: &Restic<'_>,
+    state: &mut State,
+) -> Result<(), Failure> {
+    restic.check_reachable()?;
+    // Locks of a backup that was cut off (power loss); those of a running one stay.
+    restic.unlock_stale()?;
+    let done = restic.backup(config, |percent| {
+        let text = serde_json::to_string(&Progress { percent }).unwrap_or_default();
+        let _ = config::write_private(&paths.progress, &text);
+    })?;
+    let now = now();
+    state.last_success = Some(now);
+    state.last_added = done.added;
+    state.last_total = done.total;
+    state.incomplete = done.incomplete;
+    // Saved at once: if tidying up fails or is cut off, there still was a backup.
+    let _ = state.save(paths);
+
+    let tidy = state
+        .last_tidy
+        .is_none_or(|last| last > now || now - last >= TIDY_DAYS * DAY);
+    restic.forget_old(tidy)?;
+    if tidy {
+        restic.check()?;
+        state.last_tidy = Some(now);
+    }
+    Ok(())
+}
+
+fn notify(title: &str, body: &str) {
+    vexel_ui::send_desktop_notification_and_wait("VEXEL Backup", &vexel_i18n::t(title), body);
+}
+
+/// Shows the backups as folders in VEXEL Files until its window is closed.
+pub fn browse(paths: &Paths) -> Result<(), String> {
+    let config = Config::load(paths)?;
+    let target = config
+        .target
+        .ok_or_else(|| vexel_i18n::t("backup.err_not_set_up"))?;
+    let restic = Restic::new(paths, &target, &paths.key);
+    let text = |failure: Failure| failure.message(&target);
+    restic.check_reachable().map_err(text)?;
+    let mount = restic.mount(&paths.mount).map_err(text)?;
+    // The home folder in the newest backup.
+    let latest = paths.mount.join("snapshots/latest");
+    let home = latest.join(paths.home.strip_prefix("/").unwrap_or(&paths.home));
+    let start: PathBuf = [home, latest, paths.mount.clone()]
+        .into_iter()
+        .find(|p| p.is_dir())
+        .unwrap_or_else(|| paths.mount.clone());
+    let files = std::process::Command::new("vexel-files")
+        .arg(start)
+        .status()
+        .map_err(|e| format!("vexel-files: {e}"));
+    drop(mount);
+    files.map(|_| ())
+}
+
+/// Whether `folder` is on the same file system as the home folder: a backup there is lost
+/// together with the disk.
+pub fn on_same_disk(paths: &Paths, folder: &Path) -> bool {
+    let device = |p: &Path| fs::metadata(p).map(|m| m.dev());
+    matches!((device(folder), device(&paths.home)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Mounted drives and network shares a backup could go to.
+pub fn mounted_drives() -> Vec<PathBuf> {
+    parse_mounts(&fs::read_to_string("/proc/self/mounts").unwrap_or_default())
+}
+
+fn parse_mounts(mounts: &str) -> Vec<PathBuf> {
+    let mut drives: Vec<PathBuf> = mounts
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(1);
+            let (at, kind, options) = (fields.next()?, fields.next()?, fields.next()?);
+            let removable = ["/run/media/", "/media/", "/mnt/"]
+                .iter()
+                .any(|root| at.starts_with(root));
+            let writable = options.split(',').any(|o| o == "rw");
+            (removable && writable && kind != "autofs").then(|| PathBuf::from(unescape(at)))
+        })
+        .collect();
+    drives.sort();
+    drives.dedup();
+    drives
+}
+
+/// `\040` and the like in `/proc/self/mounts`.
+fn unescape(field: &str) -> String {
+    let mut out = Vec::with_capacity(field.len());
+    let bytes = field.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let octal = bytes
+            .get(i + 1..i + 4)
+            .filter(|_| bytes[i] == b'\\')
+            .and_then(|d| std::str::from_utf8(d).ok())
+            .and_then(|d| u8::from_str_radix(d, 8).ok());
+        match octal {
+            Some(byte) => {
+                out.push(byte);
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests;

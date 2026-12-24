@@ -1,0 +1,199 @@
+use super::*;
+
+/// A user of its own below the temporary folder, removed afterwards.
+struct Sandbox {
+    root: PathBuf,
+    paths: Paths,
+}
+
+impl Sandbox {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("vexel-backup-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        fs::create_dir_all(home.join("Dokumente")).unwrap();
+        fs::create_dir_all(root.join("drive")).unwrap();
+        let paths = Paths {
+            config: home.join(".config/vexel/backup.toml"),
+            key: home.join(".config/vexel/backup.key"),
+            state: home.join(".local/state/vexel/backup.json"),
+            lock: root.join("run/lock"),
+            progress: root.join("run/progress"),
+            mount: root.join("run/mount"),
+            home,
+        };
+        Self { root, paths }
+    }
+
+    fn drive(&self) -> PathBuf {
+        self.root.join("drive")
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn targets_are_folders_or_ssh() {
+    let repo = |text: &str| Target::parse(text).map(|t| t.repository());
+    assert_eq!(repo(" /mnt/usb ").unwrap(), "/mnt/usb/vexel-backup");
+    assert_eq!(
+        repo("ml@nas:/backup/").unwrap(),
+        "sftp:ml@nas:/backup/vexel-backup"
+    );
+    assert_eq!(repo("nas:").unwrap(), "sftp:nas:vexel-backup");
+    for bad in [
+        "",
+        "nas",
+        "relativ/pfad",
+        "-oProxyCommand=x:/",
+        ":/x",
+        "a b:/x",
+    ] {
+        assert!(repo(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_backup_is_due_after_the_chosen_time() {
+    let at = |last| State {
+        last_success: last,
+        ..State::default()
+    };
+    let now = 100 * DAY;
+    assert!(at(None).due(Interval::Daily, now));
+    assert!(!at(Some(now - DAY / 2)).due(Interval::Daily, now));
+    assert!(at(Some(now - DAY + 60)).due(Interval::Daily, now));
+    assert!(at(Some(now - DAY / 2)).due(Interval::Hourly, now));
+    // The clock was wrong then.
+    assert!(at(Some(now + 30 * DAY)).due(Interval::Weekly, now));
+}
+
+#[test]
+fn a_missing_drive_is_reported_after_a_week_and_once_a_day() {
+    let now = 100 * DAY;
+    let mut state = State {
+        last_success: Some(now - 6 * DAY),
+        ..State::default()
+    };
+    assert!(!state.missing_notice_due(Interval::Daily, now));
+    state.last_success = Some(now - 8 * DAY);
+    assert!(state.missing_notice_due(Interval::Daily, now));
+    assert!(!state.missing_notice_due(Interval::Weekly, now));
+    state.last_notice = Some(now - DAY / 2);
+    assert!(!state.missing_notice_due(Interval::Daily, now));
+}
+
+#[test]
+fn drives_come_from_the_mount_table() {
+    let mounts = "/dev/sda2 / btrfs rw 0 0\n\
+        /dev/sdb1 /run/media/ml/Meine\\040Platte ext4 rw,nosuid 0 0\n\
+        /dev/sr0 /run/media/ml/CD iso9660 ro 0 0\n\
+        //nas/x /mnt/nas cifs rw 0 0\n\
+        systemd-1 /mnt/auto autofs rw 0 0\n";
+    assert_eq!(
+        parse_mounts(mounts),
+        [
+            PathBuf::from("/mnt/nas"),
+            PathBuf::from("/run/media/ml/Meine Platte")
+        ]
+    );
+}
+
+#[test]
+fn a_broken_config_is_not_taken_for_none() {
+    let sandbox = Sandbox::new("config");
+    let paths = &sandbox.paths;
+    assert_eq!(Config::load(paths).unwrap(), Config::default());
+    assert_eq!(run(paths, true), Ok(Outcome::Off));
+    let config = Config {
+        target: Some(Target::parse("ml@nas:/x").unwrap()),
+        interval: Interval::Weekly,
+        ..Config::default()
+    };
+    config.save(paths).unwrap();
+    assert_eq!(Config::load(paths).unwrap(), config);
+    fs::write(&paths.config, "target = 5").unwrap();
+    assert!(run(paths, true).is_err());
+}
+
+#[test]
+fn only_one_backup_runs_at_a_time() {
+    let sandbox = Sandbox::new("lock");
+    let paths = &sandbox.paths;
+    assert_eq!(progress(paths), None);
+    let held = lock(paths).unwrap();
+    assert_eq!(progress(paths), Some(Progress::default()));
+    assert!(forget_target(paths).is_err());
+    drop(held);
+    assert_eq!(progress(paths), None);
+}
+
+/// The whole way with the real restic; skipped where it is not installed.
+#[test]
+fn files_come_back_from_a_backup() {
+    let restic = |args: &[&str]| std::process::Command::new("restic").args(args).output();
+    if restic(&["version"]).is_err() {
+        eprintln!("skipped: restic is not installed");
+        return;
+    }
+    let sandbox = Sandbox::new("restic");
+    let paths = &sandbox.paths;
+    let target = Target::Folder(sandbox.drive());
+    fs::write(paths.home.join("Dokumente/brief.txt"), "Moin").unwrap();
+    fs::create_dir_all(paths.home.join(".cache")).unwrap();
+    fs::write(paths.home.join(".cache/weg"), "x").unwrap();
+
+    assert!(set_up(paths, target.clone(), "kurz").is_err());
+    assert!(set_up(paths, Target::Folder(paths.home.clone()), "ein Passwort").is_err());
+    assert!(!paths.key.exists());
+    set_up(paths, target.clone(), "ein Passwort").unwrap();
+    assert_eq!(fs::metadata(&paths.key).unwrap().mode() & 0o777, 0o600);
+
+    assert_eq!(run(paths, true), Ok(Outcome::Done));
+    assert_eq!(run(paths, true), Ok(Outcome::NotDue));
+    let state = State::load(paths);
+    assert!(state.last_success.is_some() && state.last_tidy.is_some());
+    assert!(state.last_total >= 4 && state.error.is_empty());
+
+    let back = sandbox.root.join("back");
+    let repo = sandbox.drive().join("vexel-backup");
+    let out = restic(&[
+        "--repo",
+        repo.to_str().unwrap(),
+        "--password-file",
+        paths.key.to_str().unwrap(),
+        "restore",
+        "latest",
+        "--target",
+        back.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(out.status.success());
+    let home = back.join(paths.home.strip_prefix("/").unwrap());
+    assert_eq!(
+        fs::read_to_string(home.join("Dokumente/brief.txt")).unwrap(),
+        "Moin"
+    );
+    assert!(!home.join(".cache").exists());
+
+    // The drive is unplugged: its folder is empty, and it stays that way.
+    let away = sandbox.root.join("away");
+    fs::rename(&repo, &away).unwrap();
+    assert_eq!(run(paths, false), Ok(Outcome::Missing));
+    assert!(State::load(paths).missing);
+    assert!(!repo.exists());
+    fs::rename(&away, &repo).unwrap();
+    assert_eq!(run(paths, false), Ok(Outcome::Done));
+    assert!(!State::load(paths).missing);
+
+    // After a new installation: the old backup is taken over, but only with its password.
+    forget_target(paths).unwrap();
+    assert!(!paths.key.exists());
+    let wrong = set_up(paths, target.clone(), "ein anderes").unwrap_err();
+    assert_eq!(wrong, vexel_i18n::t("backup.err_wrong_password"));
+    set_up(paths, target, "ein Passwort").unwrap();
+}
