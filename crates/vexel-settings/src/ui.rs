@@ -18,6 +18,7 @@ use crate::fields::TextField;
 use crate::focus::Focus;
 use crate::keyboard::KbLayout;
 use crate::pages_audio::AudioPageState;
+use crate::pages_backup::BackupPageState;
 use crate::pages_bt::BtPageState;
 use crate::pages_disks::Pal as DiskPal;
 use crate::pages_net::NetPageState;
@@ -47,6 +48,7 @@ pub enum SettingsPage {
     Apps,
     Printers,
     Disks,
+    Backup,
     Users,
     System,
     Welcome,
@@ -68,6 +70,7 @@ impl SettingsPage {
             "apps" | "autostart" | "defaults" | "mime" => Self::Apps,
             "printers" | "printer" | "print" | "cups" => Self::Printers,
             "disks" | "disk" | "storage" | "drives" => Self::Disks,
+            "backup" | "backups" | "sicherung" | "restore" => Self::Backup,
             "users" | "user" | "accounts" | "account" | "benutzer" => Self::Users,
             "system" | "about" | "language" | "locale" | "region" => Self::System,
             "welcome" | "guide" | "tour" | "quickstart" => Self::Welcome,
@@ -154,6 +157,15 @@ pub enum SettingsHit {
     SetOutputMode(i32, i32, i32), // width, height, refresh_mhz
     PlaceOutput(i8, i8), // (-1,0)=left, (1,0)=right, (0,-1)=above, (0,1)=below, (0,0)=reset
     RefreshOutputs,
+    // Backup
+    BackupPickDrive(usize),
+    BackupSetUp,
+    BackupChangeTarget,
+    BackupCancel,
+    BackupRun,
+    BackupBrowse,
+    BackupToggle,
+    BackupInterval(vexel_backup::Interval),
     ToggleNightLight,
     #[allow(dead_code)]
     SetNightLightTemp(u32),
@@ -378,6 +390,7 @@ pub struct UiState<'a> {
     pub time: &'a TimePageState,
     pub tools: &'a ToolsPageState,
     pub users: &'a UsersPageState,
+    pub backup: &'a BackupPageState,
     pub managed_nix: &'a vexel_protocol::VexelManagedConfig,
     pub managed_nix_available: bool,
     pub managed_nix_dirty: bool,
@@ -985,6 +998,25 @@ impl SettingsRenderer {
                 c_warn,
                 c_err,
             ),
+            SettingsPage::Backup => self.render_backup(
+                canvas,
+                text,
+                s,
+                (cx, cy, cw),
+                st,
+                &DiskPal {
+                    bg: c_bg,
+                    surface: c_surface,
+                    border: c_border,
+                    accent: c_accent,
+                    accent_txt: c_accent_txt,
+                    text: c_text,
+                    text_sec: c_text_sec,
+                    muted: c_muted,
+                    ok: c_ok,
+                    err: c_err,
+                },
+            ),
             SettingsPage::Users => self.render_users(
                 canvas,
                 text,
@@ -1591,7 +1623,7 @@ pub(crate) fn describe_window_rule(rule: &WindowRule) -> String {
 pub(crate) fn filtered_nav_entries(
     search_query: &str,
 ) -> Vec<(SettingsPage, &'static str, String, &'static str)> {
-    let nav_items: [(SettingsPage, &str, String, &str); 17] = [
+    let nav_items: [(SettingsPage, &str, String, &str); 18] = [
         (
             SettingsPage::Appearance,
             "TH",
@@ -1677,6 +1709,12 @@ pub(crate) fn filtered_nav_entries(
             "disks storage laufwerke datenträger usb mount eject festplatte stick formatieren abbild iso partition einhängen auswerfen",
         ),
         (
+            SettingsPage::Backup,
+            "BU",
+            vexel_i18n::t("settings.nav_backup"),
+            "backup restore restic sicherung sichern datensicherung wiederherstellen nas",
+        ),
+        (
             SettingsPage::Users,
             "US",
             vexel_i18n::t("settings.nav_users"),
@@ -1731,6 +1769,7 @@ mod tests {
         time: TimePageState,
         tools: ToolsPageState,
         users: UsersPageState,
+        backup: BackupPageState,
         managed_nix: vexel_protocol::VexelManagedConfig,
         text: TextEngine,
         renderer: SettingsRenderer,
@@ -1750,6 +1789,7 @@ mod tests {
                 time: TimePageState::default(),
                 tools: ToolsPageState::default(),
                 users: UsersPageState::default(),
+                backup: BackupPageState::default(),
                 managed_nix: vexel_protocol::VexelManagedConfig::default(),
                 text: TextEngine::new(),
                 renderer: SettingsRenderer::new(),
@@ -1785,6 +1825,7 @@ mod tests {
                 time: &self.time,
                 tools: &self.tools,
                 users: &self.users,
+                backup: &self.backup,
                 managed_nix: &self.managed_nix,
                 managed_nix_available: true,
                 managed_nix_dirty: false,
@@ -2038,6 +2079,54 @@ mod tests {
     }
 
     #[test]
+    fn the_backup_page_asks_for_a_target_first_and_then_shows_the_state() {
+        use vexel_backup::{Config, Progress, State, Target};
+        let mut window = Window::new();
+        window.backup.snap.drives = vec!["/run/media/ml/Sicherung".into()];
+        let drawn = |window: &Window, hit| window.renderer.hit_rect_for(&hit).is_some();
+        for (name, w) in [("backup-setup", 1040), ("backup-setup-720", 720)] {
+            window.draw(name, (w, 740, 1.0), SettingsPage::Backup, |_| {});
+            for hit in [
+                SettingsHit::BackupPickDrive(0),
+                SettingsHit::FocusField(TextField::BackupTarget),
+                SettingsHit::FocusField(TextField::BackupRepeat),
+                SettingsHit::BackupSetUp,
+            ] {
+                assert!(drawn(&window, hit.clone()), "{name}: {hit:?}");
+            }
+            assert!(!drawn(&window, SettingsHit::BackupRun));
+        }
+
+        window.backup.snap.config = Ok(Config {
+            target: Some(Target::parse("ml@nas:/backup").unwrap()),
+            ..Config::default()
+        });
+        window.backup.snap.state = State {
+            last_success: Some(vexel_backup::now() - 3 * 60 * 60),
+            last_added: 210 << 20,
+            last_total: 84 << 30,
+            error: "ml@nas:/backup ist nicht erreichbar.".into(),
+            missing: true,
+            ..State::default()
+        };
+        for (name, w) in [("backup-state", 1040), ("backup-state-720", 720)] {
+            window.draw(name, (w, 740, 1.0), SettingsPage::Backup, |_| {});
+            assert!(
+                drawn(&window, SettingsHit::BackupRun) && drawn(&window, SettingsHit::BackupBrowse)
+            );
+            assert!(!drawn(&window, SettingsHit::BackupSetUp));
+        }
+        window.backup.snap.progress = Some(Progress { percent: 43 });
+        let size = (1040, 740, 1.0);
+        window.draw("backup-running", size, SettingsPage::Backup, |_| {});
+        assert!(!drawn(&window, SettingsHit::BackupRun));
+
+        window.backup.snap.config = Err("backup.toml ist nicht lesbar".into());
+        window.draw("backup-broken", size, SettingsPage::Backup, |_| {});
+        assert!(!drawn(&window, SettingsHit::BackupSetUp));
+    }
+
+    #[test]
     fn deleting_a_connection_asks_first() {
         let question = Confirm::DeleteConn {
             uuid: "u1".into(),
@@ -2062,9 +2151,10 @@ mod tests {
         assert!(finds("Lautstärke", SettingsPage::Audio));
         assert!(finds("KÜRZEL", SettingsPage::Keybinds));
         assert!(finds("formatieren", SettingsPage::Disks));
+        assert!(finds("wiederherstellen", SettingsPage::Backup));
         assert!(finds("ssh", SettingsPage::System));
         assert!(finds("wifi", SettingsPage::Network));
-        assert_eq!(filtered_nav_pages("").len(), 17);
+        assert_eq!(filtered_nav_pages("").len(), 18);
         assert!(filtered_nav_pages("gibtesnicht").is_empty());
     }
 
@@ -2151,6 +2241,7 @@ mod tests {
             SettingsPage::Apps,
             SettingsPage::Printers,
             SettingsPage::Disks,
+            SettingsPage::Backup,
             SettingsPage::Users,
             SettingsPage::System,
             SettingsPage::Welcome,
@@ -2188,6 +2279,7 @@ mod tests {
                 time: &time,
                 tools: &tools,
                 users: &users,
+                backup: &Default::default(),
                 managed_nix: &managed_nix,
                 managed_nix_available: true,
                 managed_nix_dirty: false,
@@ -2388,6 +2480,7 @@ mod tests {
                 time: &time,
                 tools: &tools,
                 users: &users,
+                backup: &Default::default(),
                 managed_nix: &managed_nix,
                 managed_nix_available: true,
                 managed_nix_dirty: false,

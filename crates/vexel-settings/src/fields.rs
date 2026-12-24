@@ -23,6 +23,9 @@ pub enum TextField {
     ManualTime,
     Autostart,
     DiskLabel,
+    BackupTarget,
+    BackupPassword,
+    BackupRepeat,
     User(UserField),
 }
 
@@ -30,7 +33,7 @@ impl TextField {
     /// How many characters fit.
     fn max_chars(self) -> usize {
         match self {
-            Self::NewCommand | Self::Autostart => 1024,
+            Self::NewCommand | Self::Autostart | Self::BackupTarget => 1024,
             Self::DiskLabel => 64,
             _ => 128,
         }
@@ -118,6 +121,9 @@ impl SettingsApp {
                     && matches!(dlg.form, DiskForm::Format { .. })
                     && !dlg.busy()
             }
+            TextField::BackupTarget | TextField::BackupPassword | TextField::BackupRepeat => {
+                self.page == SettingsPage::Backup && self.backup_state.form_usable()
+            }
             TextField::User(field) => {
                 self.page == SettingsPage::Users && self.users_state.fields().contains(&field)
             }
@@ -145,6 +151,9 @@ impl SettingsApp {
             TextField::ManualTime => self.time_state.manual_input.input(),
             TextField::Autostart => self.tools_state.autostart_input.input(),
             TextField::DiskLabel => self.tools_state.disk_dlg.label.input(),
+            TextField::BackupTarget => self.backup_state.target.input(),
+            TextField::BackupPassword => self.backup_state.password.input(),
+            TextField::BackupRepeat => self.backup_state.repeat.input(),
             TextField::User(field) => self.users_state.field_mut(field).input(),
         }
     }
@@ -153,6 +162,9 @@ impl SettingsApp {
         match field {
             TextField::User(field) => self.users_state.after_edit(field),
             TextField::DiskLabel => self.tools_state.disk_dlg.error = None,
+            TextField::BackupTarget | TextField::BackupPassword | TextField::BackupRepeat => {
+                self.backup_state.error = None
+            }
             _ => {}
         }
         self.mark_dirty();
@@ -213,6 +225,9 @@ impl SettingsApp {
             TextField::ManualTime => SettingsHit::TimeSetManual,
             TextField::Autostart => SettingsHit::AutostartAdd,
             TextField::DiskLabel => SettingsHit::DiskFormNext,
+            TextField::BackupTarget | TextField::BackupPassword | TextField::BackupRepeat => {
+                SettingsHit::BackupSetUp
+            }
             TextField::User(_) => SettingsHit::UsersSubmit,
         };
         self.handle_click(hit, 0.0);
@@ -220,6 +235,9 @@ impl SettingsApp {
         let invalid = match field {
             TextField::User(_) => self.users_state.error.is_some(),
             TextField::DiskLabel => self.tools_state.disk_dlg.error.is_some(),
+            TextField::BackupTarget | TextField::BackupPassword | TextField::BackupRepeat => {
+                self.backup_state.error.is_some()
+            }
             _ => false,
         };
         if invalid {

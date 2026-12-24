@@ -3252,6 +3252,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vexel-backup",
  "vexel-i18n",
  "vexel-protocol",
  "vexel-ui",

@@ -127,7 +127,7 @@ fn only_one_backup_runs_at_a_time() {
     assert_eq!(progress(paths), None);
     let held = lock(paths).unwrap();
     assert_eq!(progress(paths), Some(Progress::default()));
-    assert!(forget_target(paths).is_err());
+    assert!(set_up(paths, Target::Folder(sandbox.drive()), "ein Passwort").is_err());
     drop(held);
     assert_eq!(progress(paths), None);
 }
@@ -191,9 +191,11 @@ fn files_come_back_from_a_backup() {
     assert!(!State::load(paths).missing);
 
     // After a new installation: the old backup is taken over, but only with its password.
-    forget_target(paths).unwrap();
-    assert!(!paths.key.exists());
+    for file in [&paths.config, &paths.key, &paths.state] {
+        fs::remove_file(file).unwrap();
+    }
     let wrong = set_up(paths, target.clone(), "ein anderes").unwrap_err();
     assert_eq!(wrong, vexel_i18n::t("backup.err_wrong_password"));
+    assert!(Config::load(paths).unwrap().target.is_none());
     set_up(paths, target, "ein Passwort").unwrap();
 }

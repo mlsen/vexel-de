@@ -163,6 +163,15 @@ in
       description = "Enable periodic lightweight background update checks (systemd user timer calling vexel-store --check-updates --notify).";
     };
 
+    enableBackup = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Install restic and the user timer that backs the home folder up. Nothing is backed
+        up before a target is set up on the Backup page of VEXEL Settings.
+      '';
+    };
+
     enableFileTools = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -255,6 +264,8 @@ in
       pkgs.brightnessctl
     ] ++ lib.optionals cfg.enableAutoMount [
       pkgs.udiskie
+    ] ++ lib.optionals cfg.enableBackup [
+      pkgs.restic
     ] ++ lib.optionals cfg.enableFileTools [
       pkgs.ripgrep
       pkgs._7zz
@@ -427,6 +438,39 @@ in
         OnStartupSec = "3m";
         OnUnitActiveSec = "1h";
         Persistent = true;
+      };
+    };
+
+    # Backup of the home folder, set up in VEXEL Settings. The timer only looks whether one is
+    # due, so a backup that was missed (switched off, drive not there) is made soon after.
+    programs.fuse.enable = lib.mkIf cfg.enableBackup (lib.mkDefault true);
+    systemd.user.services.vexel-backup = lib.mkIf cfg.enableBackup {
+      description = "VEXEL DE backup of the home folder";
+      unitConfig = {
+        ConditionUser = "!@system";
+        ConditionPathExists = "%E/vexel/backup.toml";
+      };
+      # ssh, restic, notify-send, systemd-inhibit
+      path = [
+        "/run/wrappers"
+        "/etc/profiles/per-user/%u"
+        "/run/current-system/sw"
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${cfg.package}/bin/vexel-backup run --if-due";
+        Nice = 19;
+        IOSchedulingClass = "idle";
+      };
+    };
+
+    systemd.user.timers.vexel-backup = lib.mkIf cfg.enableBackup {
+      description = "Look whether a backup of the home folder is due";
+      wantedBy = [ "timers.target" ];
+      unitConfig.ConditionUser = "!@system";
+      timerConfig = {
+        OnCalendar = "*:0/15";
+        RandomizedDelaySec = "2m";
       };
     };
 

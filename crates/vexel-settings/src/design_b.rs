@@ -1436,6 +1436,18 @@ pub fn draw_sidebar_icon(
             canvas.fill_rect(x + 2.0, y + sz * 0.56, sz - 4.0, t, col);
             canvas.fill_rect(x + sz * 0.68, y + sz * 0.66, t * 1.4, t * 1.2, col);
         }
+        SettingsPage::Backup => {
+            // Box with an arrow into it
+            let mid = x + sz * 0.5;
+            canvas.fill_rect(mid - t * 0.5, y + sz * 0.08, t, sz * 0.46, col);
+            for i in 0..4 {
+                let d = i as f32 * sz * 0.05;
+                canvas.fill_rect(mid - d - t * 0.5, y + sz * 0.54 - d, 2.0 * d + t, t, col);
+            }
+            canvas.fill_rect(x + sz * 0.12, y + sz * 0.56, t, sz * 0.32, col);
+            canvas.fill_rect(x + sz * 0.88 - t, y + sz * 0.56, t, sz * 0.32, col);
+            canvas.fill_rect(x + sz * 0.12, y + sz * 0.88 - t, sz * 0.76, t, col);
+        }
         SettingsPage::Users => {
             // Head + shoulders
             let hd = sz * 0.36;

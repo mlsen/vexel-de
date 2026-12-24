@@ -433,7 +433,7 @@ HELP
 
             wm_rpath="${pkgs.lib.makeLibraryPath runtimeLibs}"
             client_rpath="${pkgs.lib.makeLibraryPath clientRuntimeLibs}"
-            for bin in vexel-wm vexel-shell vexel-ctl vexel-mcp vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip vexel-edit vexel-store vexel-disk; do
+            for bin in vexel-wm vexel-shell vexel-ctl vexel-mcp vexel-term vexel-files vexel-view vexel-taskmgr vexel-settings vexel-lock vexel-polkit vexel-shot vexel-clip vexel-edit vexel-store vexel-disk vexel-backup; do
               # Only the compositor needs GPU/input/X11 libraries (and the driver runpath);
               # a short RUNPATH keeps ld.so's library search cheap for every app launch.
               if [ "$bin" = "vexel-wm" ]; then

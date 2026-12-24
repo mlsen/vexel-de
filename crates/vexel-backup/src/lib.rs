@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -111,15 +111,25 @@ impl State {
 /// Progress of the running backup, `None` if none is running.
 pub fn progress(paths: &Paths) -> Option<Progress> {
     // Only the lock tells: a file left behind by a crash does not count.
-    if lock(paths).is_some() {
+    if try_lock(paths).is_some() {
         return None;
     }
     let text = fs::read_to_string(&paths.progress).unwrap_or_default();
     Some(serde_json::from_str(&text).unwrap_or_default())
 }
 
-/// Held while a backup or the setup is running; freed by the kernel if we crash.
+/// Like [`try_lock`], but does not stumble over [`progress`], which takes the lock for a moment.
 fn lock(paths: &Paths) -> Option<File> {
+    (0..10).find_map(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        try_lock(paths)
+    })
+}
+
+/// Held while a backup or the setup is running; freed by the kernel if we crash.
+fn try_lock(paths: &Paths) -> Option<File> {
     if let Some(dir) = paths.lock.parent() {
         fs::create_dir_all(dir).ok()?;
     }
@@ -172,21 +182,6 @@ pub fn set_up(paths: &Paths, target: Target, password: &str) -> Result<(), Strin
         ..State::default()
     }
     .save(paths)
-}
-
-/// Forgets target and password. The backups made so far stay where they are.
-pub fn forget_target(paths: &Paths) -> Result<(), String> {
-    let _lock = lock(paths).ok_or_else(|| vexel_i18n::t("backup.err_busy"))?;
-    let mut config = Config::load(paths)?;
-    config.target = None;
-    config.save(paths)?;
-    for file in [&paths.key, &paths.state] {
-        match fs::remove_file(file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// Makes a backup; with `if_due` only when the chosen time has passed.

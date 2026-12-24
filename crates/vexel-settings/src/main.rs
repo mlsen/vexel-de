@@ -10,6 +10,7 @@ mod focus;
 mod keyboard;
 mod managed_state;
 mod pages_audio;
+mod pages_backup;
 mod pages_bt;
 mod pages_core;
 mod pages_disks;
@@ -83,6 +84,7 @@ use crate::fields::TextField;
 use crate::focus::Focus;
 use crate::keyboard::KbLayout;
 use crate::pages_audio::AudioPageState;
+use crate::pages_backup::{BackupEvent, BackupPageState, BackupWorker};
 use crate::pages_bt::BtPageState;
 use crate::pages_disks::{actions_allowed, DiskForm, DiskJob};
 use crate::pages_net::NetPageState;
@@ -173,6 +175,8 @@ struct SettingsApp {
     power_worker: PowerWorker,
     time_state: TimePageState,
     time_worker: TimeWorker,
+    backup_state: BackupPageState,
+    backup_worker: BackupWorker,
     tools_state: ToolsPageState,
     tools_worker: ToolsWorker,
     users_state: UsersPageState,
@@ -580,6 +584,8 @@ impl SettingsApp {
         } else if p == SettingsPage::Disks {
             self.tools_state.disks_loading = true;
             self.tools_worker.refresh_disks();
+        } else if p == SettingsPage::Backup {
+            self.backup_worker.refresh();
         }
         self.mark_dirty();
     }
@@ -1432,6 +1438,52 @@ impl SettingsApp {
                 self.config.idle_suspend_secs = if secs > 0 { Some(secs) } else { None };
                 self.save_and_apply();
             }
+            SettingsHit::BackupPickDrive(idx) => {
+                if let Some(drive) = self.backup_state.snap.drives.get(idx) {
+                    let path = drive.display().to_string();
+                    self.backup_state.target.set(path);
+                    self.backup_state.error = None;
+                    self.focus_field(TextField::BackupPassword);
+                }
+            }
+            SettingsHit::BackupSetUp => {
+                if let Some((target, password)) = self.backup_state.submit() {
+                    self.backup_worker.set_up(target, password);
+                }
+                self.mark_dirty();
+            }
+            SettingsHit::BackupChangeTarget => {
+                self.backup_state.open_form();
+                self.backup_worker.refresh();
+                self.mark_dirty();
+            }
+            SettingsHit::BackupCancel => {
+                self.backup_state.close_form();
+                self.mark_dirty();
+            }
+            SettingsHit::BackupRun => {
+                self.backup_state.snap.progress = Some(Default::default());
+                self.backup_worker.run();
+                self.mark_dirty();
+            }
+            SettingsHit::BackupBrowse => {
+                self.set_status(vexel_i18n::t("settings.backup.opening"));
+                self.backup_worker.browse();
+            }
+            SettingsHit::BackupToggle => {
+                if let Ok(config) = &mut self.backup_state.snap.config {
+                    config.enabled = !config.enabled;
+                    self.backup_worker.schedule(config.enabled, config.interval);
+                }
+                self.mark_dirty();
+            }
+            SettingsHit::BackupInterval(interval) => {
+                if let Ok(config) = &mut self.backup_state.snap.config {
+                    config.interval = interval;
+                    self.backup_worker.schedule(config.enabled, config.interval);
+                }
+                self.mark_dirty();
+            }
             SettingsHit::TimeRefresh => {
                 self.time_state.loading = true;
                 self.time_worker.refresh(false);
@@ -2230,6 +2282,7 @@ impl SettingsApp {
             time: &self.time_state,
             tools: &self.tools_state,
             users: &self.users_state,
+            backup: &self.backup_state,
             managed_nix: &self.managed_nix,
             managed_nix_available: self.managed_nix_available,
             managed_nix_dirty: self.managed_nix_dirty,
@@ -2431,6 +2484,8 @@ fn main() {
         power_worker: PowerWorker::spawn(),
         time_state: TimePageState::default(),
         time_worker: TimeWorker::spawn(),
+        backup_state: BackupPageState::default(),
+        backup_worker: BackupWorker::spawn(),
         tools_state: ToolsPageState::default(),
         users_state: UsersPageState::default(),
         users_rx: None,
@@ -2530,6 +2585,8 @@ fn main() {
     } else if app.page == SettingsPage::Disks {
         app.tools_state.disks_loading = true;
         app.tools_worker.refresh_disks();
+    } else if app.page == SettingsPage::Backup {
+        app.backup_worker.refresh();
     }
 
     info!("vexel-settings started (page={:?})", app.page);
@@ -2692,6 +2749,14 @@ fn main() {
                     app.set_status(err);
                 }
             }
+        }
+        while let Some(ev) = app.backup_worker.poll_event() {
+            match ev {
+                BackupEvent::Snapshot(snap) => app.backup_state.snap = *snap,
+                BackupEvent::SetUp(result) => app.backup_state.set_up_done(result),
+                BackupEvent::Error(err) => app.set_status(err),
+            }
+            app.mark_dirty();
         }
         while let Some(ev) = app.time_worker.poll_event() {
             match ev {
