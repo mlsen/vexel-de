@@ -281,7 +281,9 @@ impl StoreApp {
         }
     }
 
-    fn trigger_search(&mut self, blur_input: bool) {
+    /// Searches for the text in the field; `asked` when the user pressed Enter or the button,
+    /// not when it starts by itself.
+    fn trigger_search(&mut self, asked: bool) {
         self.search_debounce = None;
         let q = self.search_input.text().trim().to_string();
         if q.is_empty() {
@@ -293,14 +295,32 @@ impl StoreApp {
             return;
         }
         self.tab = StoreTab::Search;
-        if blur_input {
+        if asked {
             self.search_input.focused = false;
         }
         self.last_searched_query = q.clone();
-        self.clear_status();
-        self.clear_logs();
+        // A search that starts by itself, say right after a failed install, must not wipe
+        // away how that ended.
+        if asked {
+            self.clear_status();
+        }
+        if asked || !self.status_is_err {
+            self.clear_logs();
+        }
         self.worker.send(WorkerCmd::Search(q));
         self.dirty = true;
+    }
+
+    /// Starts the search that is still missing for the typed text, unless something runs:
+    /// then its end does.
+    fn catch_up_search(&mut self) {
+        if self.tab == StoreTab::Search
+            && self.busy_label.is_none()
+            && self.search_debounce.is_none()
+            && search_is_due(self.search_input.text().trim(), &self.last_searched_query)
+        {
+            self.search_debounce = Some(Instant::now());
+        }
     }
 
     fn on_search_text_changed(&mut self) {
@@ -385,6 +405,7 @@ impl StoreApp {
                     self.worker.send(WorkerCmd::CheckFirmware);
                 }
                 self.rebuild_visible_packages();
+                self.catch_up_search();
             }
             StoreHit::SelectCategory(cat) => {
                 self.tab = StoreTab::Discover;
@@ -621,12 +642,7 @@ impl StoreApp {
                         self.dirty = true;
                     }
                     // Typed on while this was running: the search waited for it.
-                    if self.tab == StoreTab::Search
-                        && self.search_debounce.is_none()
-                        && search_is_due(self.search_input.text().trim(), &self.last_searched_query)
-                    {
-                        self.search_debounce = Some(Instant::now());
-                    }
+                    self.catch_up_search();
                 }
             }
         }
