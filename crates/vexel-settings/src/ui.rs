@@ -1863,6 +1863,33 @@ mod tests {
     }
 
     #[test]
+    fn a_new_shortcut_can_be_entered_in_a_narrow_window() {
+        let hits = [
+            SettingsHit::StartCaptureNew,
+            SettingsHit::ToggleDropdown(DropdownId::NewKeybindKind),
+            SettingsHit::FocusField(TextField::NewCommand),
+            SettingsHit::AddKeybind,
+        ];
+        let mut window = Window::new();
+        // 720 logical pixels is half of a 2560 pixel wide screen at a scale of 1.77.
+        for (name, w) in [("keybinds-720", 720), ("keybinds-1040", 1040)] {
+            window.draw(name, (w, 740, 1.0), SettingsPage::Keybinds, |_| {});
+            let rects = hits.each_ref().map(|hit| {
+                let h = window.renderer.hits.iter().find(|h| &h.hit == hit);
+                let h = h.unwrap_or_else(|| panic!("{name}: {hit:?}"));
+                (h.x, h.y, h.x + h.w, h.y + h.h)
+            });
+            for (i, a) in rects.iter().enumerate() {
+                assert!(a.2 - a.0 > 60.0 && a.2 <= w as f32, "{name}: {a:?}");
+                for b in &rects[i + 1..] {
+                    let apart = a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1;
+                    assert!(apart, "{name}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_form_for_a_new_user_shows_all_its_fields() {
         let mut window = Window::new();
         window.users.open(UserForm::NewUser);

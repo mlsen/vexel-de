@@ -2492,7 +2492,15 @@ impl SettingsRenderer {
         // Composer strip (flat hairline row, no heavy box)
         let rh = 30.0 * s;
         let cap_new = st.capturing_row == Some(None);
-        let combo_w = 148.0 * s;
+        let gap = 8.0 * s;
+        let spawn = st.new_action_kind == NewActionKind::Spawn;
+        let add_btn_w = 96.0 * s;
+        // In a narrow window the shortcut and the action share the row, and what does not
+        // fit next to them goes below.
+        let combo_w = (148.0 * s).min((w - gap) * 0.5);
+        let kind_w = (152.0 * s).min(w - gap - combo_w);
+        let cmd_min_w = if spawn { 160.0 * s + gap } else { 0.0 };
+        let one_row = combo_w + gap + kind_w + gap + cmd_min_w + add_btn_w <= w;
         let combo_lbl = if cap_new {
             vexel_i18n::t("settings.keybinds.press_key")
         } else if st.new_combo_label.is_empty() {
@@ -2550,8 +2558,7 @@ impl SettingsRenderer {
         self.push_hit(x, cy, combo_w, rh, cap_hit);
 
         // Action Kind Dropdown (replaces blind cycler button!)
-        let kind_x = x + combo_w + 8.0 * s;
-        let kind_w = 152.0 * s;
+        let kind_x = x + combo_w + gap;
         let kind_items: Vec<DropdownItem> = NewActionKind::ALL
             .iter()
             .map(|&k| DropdownItem {
@@ -2585,11 +2592,14 @@ impl SettingsRenderer {
             ui_font,
         );
 
-        let add_btn_w = 96.0 * s;
+        let (cmd_x, cy) = if one_row {
+            (kind_x + kind_w + gap, cy)
+        } else {
+            (x, cy + rh + gap)
+        };
         let add_btn_x = x + w - add_btn_w;
-        if st.new_action_kind == NewActionKind::Spawn {
-            let cmd_x = kind_x + kind_w + 8.0 * s;
-            let cmd_w = (add_btn_x - cmd_x - 8.0 * s).max(80.0);
+        if spawn {
+            let cmd_w = add_btn_x - cmd_x - gap;
             new_cmd_input.focused = st.focused_field == Some(TextField::NewCommand);
             let ph = vexel_i18n::t("settings.keybinds.cmd_placeholder");
             let draw_res = new_cmd_input.render(
