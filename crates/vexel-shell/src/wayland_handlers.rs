@@ -1369,6 +1369,12 @@ impl PointerHandler for ShellApp {
                             if let Some(idx) =
                                 ov.state.hit_test_item(event.position.0, event.position.1)
                             {
+                                // Only a real movement picks a row: a list that merely opens
+                                // under a resting pointer keeps its keyboard selection.
+                                let idx = match event.kind {
+                                    PointerEventKind::Enter { .. } => ov.state.selected,
+                                    _ => idx,
+                                };
                                 if ov.state.selected != idx
                                     || ov.state.hovered_right.is_some()
                                     || ov.state.hovered_power.is_some()
@@ -1494,8 +1500,7 @@ impl PointerHandler for ShellApp {
                         if clear_hit {
                             if let Some(ov) = &mut self.overlay {
                                 ov.state.input.clear();
-                                ov.state.selected = 0;
-                                ov.state.rebuild_items(&self.apps, &self.all_windows);
+                                ov.state.query_changed(&self.apps, &self.all_windows);
                                 ov.dirty = true;
                             }
                             continue;
@@ -1512,8 +1517,7 @@ impl PointerHandler for ShellApp {
                                 } else {
                                     ov.state.input.set_text(prefix);
                                 }
-                                ov.state.selected = 0;
-                                ov.state.rebuild_items(&self.apps, &self.all_windows);
+                                ov.state.query_changed(&self.apps, &self.all_windows);
                                 ov.dirty = true;
                             }
                             continue;

@@ -381,6 +381,13 @@ impl OverlayState {
         }
     }
 
+    /// The search text changed: rebuilds the results and selects the best match, so Enter
+    /// always starts what is listed first.
+    pub fn query_changed(&mut self, apps: &[DesktopApp], windows: &[WindowInfo]) {
+        self.selected = 0;
+        self.rebuild_items(apps, windows);
+    }
+
     pub fn rebuild_items(&mut self, apps: &[DesktopApp], windows: &[WindowInfo]) {
         let q = self.input.text().trim();
         let mut results: Vec<(i32, OverlayItem)> = Vec::new();
@@ -2384,6 +2391,34 @@ mod tests {
         // Scrolling to the end still shows the last item.
         state.scroll_by(100);
         assert!(state.items.len() <= state.scroll_offset + state.visible_rows());
+    }
+
+    #[test]
+    fn typing_selects_the_best_match_again() {
+        let app = |name: &str| DesktopApp {
+            name: name.into(),
+            comment: String::new(),
+            exec: name.to_lowercase(),
+            badge: String::new(),
+            icon: String::new(),
+            desktop_id: format!("{name}.desktop"),
+            alt_names: Vec::new(),
+            keywords: String::new(),
+        };
+        let apps = [app("Files"), app("Firefox"), app("Fire Drill"), app("Edit")];
+        for kind in [OverlayKind::Launcher, OverlayKind::StartMenu] {
+            let mut state = OverlayState::new(kind, &apps, &[]);
+            state.move_selection(2);
+            assert_eq!(state.selected, 2);
+            state.input.set_text("fi");
+            state.query_changed(&apps, &[]);
+            assert_eq!((state.selected, state.scroll_offset), (0, 0), "{kind:?}");
+
+            // A window list update in the background keeps the chosen row.
+            state.move_selection(1);
+            state.rebuild_items(&apps, &[]);
+            assert_eq!(state.selected, 1, "{kind:?}");
+        }
     }
 
     #[test]

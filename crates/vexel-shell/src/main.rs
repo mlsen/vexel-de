@@ -2246,7 +2246,7 @@ impl ShellApp {
             );
             match e {
                 vexel_ui::TextInputEvent::Changed => {
-                    ov.state.rebuild_items(&self.apps, &self.all_windows);
+                    ov.state.query_changed(&self.apps, &self.all_windows);
                     ov.dirty = true;
                 }
                 vexel_ui::TextInputEvent::Moved => {
