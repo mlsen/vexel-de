@@ -658,6 +658,15 @@ impl DiskApp {
                 self.dirty = true;
             }
         }
+        if let Some(loc) = query_wm_locale() {
+            if loc.active != vexel_i18n::current_locale() {
+                vexel_i18n::set_locale(&loc.active);
+                self.window.set_title(vexel_i18n::t("disk.window_title"));
+                // The drives in the sidebar have translated names.
+                self.worker.send(WorkerCmd::ListVolumes);
+                self.dirty = true;
+            }
+        }
     }
 
     fn can_draw_now(&self) -> bool {

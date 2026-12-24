@@ -273,6 +273,7 @@ pub struct HomeSnapshot {
 
 #[derive(Debug, Clone)]
 pub enum WorkerCmd {
+    ListVolumes,
     ScanCleanup,
     RunCleanup(CleanupKind),
     ListSnapshots,
@@ -385,6 +386,9 @@ fn scan_loop(
 fn run_op(cmd: WorkerCmd, evt_tx: &Sender<WorkerEvent>, wake_tx: &Option<UnixStream>) {
     let send = |ev| send_evt(evt_tx, wake_tx, ev);
     match cmd {
+        WorkerCmd::ListVolumes => {
+            send(WorkerEvent::VolumesLoaded(list_mounted_volumes()));
+        }
         WorkerCmd::ScanCleanup => {
             send(WorkerEvent::CleanupLoaded(scan_cleanup_targets()));
         }
