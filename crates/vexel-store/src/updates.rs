@@ -281,7 +281,7 @@ fn extract_query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
 fn parse_github_or_git_flake_url(
     original_url: &str,
     locked_url: &str,
-    default_nixpkgs_ref: &str,
+    default_nixpkgs_ref: Option<&str>,
 ) -> Option<(String, String, String)> {
     let orig = original_url.trim();
     let locked = locked_url.trim();
@@ -305,7 +305,7 @@ fn parse_github_or_git_flake_url(
         let ref_name = orig
             .strip_prefix("flake:nixpkgs/")
             .filter(|s| !s.is_empty())
-            .unwrap_or(default_nixpkgs_ref);
+            .or(default_nixpkgs_ref)?;
         return Some((
             "https://github.com/NixOS/nixpkgs.git".to_string(),
             ref_name.to_string(),
@@ -366,7 +366,7 @@ fn parse_github_or_git_flake_url(
             let ref_name = if parts[0].eq_ignore_ascii_case("nixos")
                 && parts[1].eq_ignore_ascii_case("nixpkgs")
             {
-                default_nixpkgs_ref
+                default_nixpkgs_ref?
             } else {
                 "HEAD"
             };
@@ -381,10 +381,60 @@ fn parse_github_or_git_flake_url(
     None
 }
 
+/// The nixpkgs branch when the flake registry has nothing to say about it: what the global
+/// registry of Nix points to.
+const DEFAULT_NIXPKGS_BRANCH: &str = "nixpkgs-unstable";
+
+/// The branch of github:NixOS/nixpkgs that a plain `nixpkgs` stands for on this machine,
+/// from the output of `nix registry list` (the first entry counts, as for Nix). `None` when
+/// the registry pins it to a revision or takes it from somewhere else, say a store path:
+/// then there is no branch that installed packages could be behind of.
+fn registry_nixpkgs_branch(listing: &str) -> Option<String> {
+    let target = listing.lines().find_map(|line| {
+        let mut parts = line.split_whitespace().skip(1);
+        (parts.next() == Some("flake:nixpkgs"))
+            .then(|| parts.next())
+            .flatten()
+    });
+    let Some(target) = target else {
+        return Some(DEFAULT_NIXPKGS_BRANCH.to_string());
+    };
+    if extract_query_param(target, "rev").is_some() {
+        return None;
+    }
+    let path = target.strip_prefix("github:")?.split('?').next()?;
+    let mut parts = path.splitn(3, '/');
+    let is_nixpkgs = parts.next()?.eq_ignore_ascii_case("nixos")
+        && parts.next()?.eq_ignore_ascii_case("nixpkgs");
+    let branch = extract_query_param(target, "ref")
+        .or(parts.next())
+        .unwrap_or("HEAD");
+    (is_nixpkgs && !is_hex_sha(branch)).then(|| branch.to_string())
+}
+
+fn query_registry_nixpkgs_branch() -> Option<String> {
+    let listing = find_nix_binary().and_then(|nix| {
+        Command::new(nix)
+            .args([
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "registry",
+                "list",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+    });
+    let listing = listing.map(|out| out.stdout).unwrap_or_default();
+    registry_nixpkgs_branch(&String::from_utf8_lossy(&listing))
+}
+
 /// Parses `nix profile list --json` output into checkable upstream flake sources.
+/// `default_nixpkgs_ref` is the branch a plain `nixpkgs` stands for, if any.
 pub fn parse_profile_sources_json(
     raw: &str,
-    default_nixpkgs_ref: &str,
+    default_nixpkgs_ref: Option<&str>,
 ) -> Vec<LockedProfileSource> {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
@@ -593,7 +643,6 @@ pub fn run_update_check(force: bool) -> UpdateCheckReport {
     };
 
     let mut remote_cache: HashMap<(String, String), Option<String>> = HashMap::new();
-    let mut default_nixpkgs_ref = "nixos-unstable".to_string();
     let mut any_remote_succeeded = false;
     let mut any_remote_attempted = false;
 
@@ -607,11 +656,6 @@ pub fn run_update_check(force: bool) -> UpdateCheckReport {
         let lock_path = Path::new(&flake_dir).join("flake.lock");
         if let Ok(raw) = fs::read_to_string(&lock_path) {
             let inputs = parse_flake_lock_inputs(&raw);
-            for inp in &inputs {
-                if inp.name == "nixpkgs" && !inp.ref_name.is_empty() && inp.ref_name != "HEAD" {
-                    default_nixpkgs_ref = inp.ref_name.clone();
-                }
-            }
             report.checked_system_inputs = inputs.len();
             for inp in inputs {
                 any_remote_attempted = true;
@@ -637,7 +681,8 @@ pub fn run_update_check(force: bool) -> UpdateCheckReport {
     // 2. User `nix profile` Packages
     if cfg.check_profile {
         if let Some(raw_profile) = query_nix_profile_json() {
-            let sources = parse_profile_sources_json(&raw_profile, &default_nixpkgs_ref);
+            let branch = query_registry_nixpkgs_branch();
+            let sources = parse_profile_sources_json(&raw_profile, branch.as_deref());
             report.checked_profile_pkgs = sources.len();
             for src in sources {
                 any_remote_attempted = true;
@@ -874,7 +919,7 @@ mod tests {
           }
         }"#;
 
-        let sources = parse_profile_sources_json(sample, "nixos-unstable");
+        let sources = parse_profile_sources_json(sample, Some("nixos-unstable"));
         assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].attr, "default");
         assert_eq!(sources[0].repo_url, "https://github.com/foo/bar.git");
@@ -882,6 +927,46 @@ mod tests {
         assert_eq!(sources[1].attr, "ripgrep");
         assert_eq!(sources[1].repo_url, "https://github.com/NixOS/nixpkgs.git");
         assert_eq!(sources[1].ref_name, "nixos-unstable");
+
+        // nixpkgs is pinned here, so there is nothing to compare ripgrep with.
+        let sources = parse_profile_sources_json(sample, None);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].attr, "default");
+    }
+
+    #[test]
+    fn plain_nixpkgs_means_what_the_registry_says() {
+        let branch = |listing: &str| registry_nixpkgs_branch(listing);
+        let some = |b: &str| Some(b.to_string());
+        // Another distribution, or NixOS with channels: only the global registry.
+        let global = "global flake:home-manager github:nix-community/home-manager\n\
+                      global flake:nixpkgs github:NixOS/nixpkgs/nixpkgs-unstable\n";
+        assert_eq!(branch(global), some("nixpkgs-unstable"));
+        // The user's or the system's entry comes first.
+        let own = format!("user   flake:nixpkgs github:NixOS/nixpkgs/nixos-26.11\n{global}");
+        assert_eq!(branch(&own), some("nixos-26.11"));
+        assert_eq!(
+            branch("user flake:nixpkgs github:NixOS/nixpkgs?ref=nixos-26.11"),
+            some("nixos-26.11")
+        );
+        assert_eq!(
+            branch("user flake:nixpkgs github:NixOS/nixpkgs"),
+            some("HEAD")
+        );
+        // Pinned, or not from GitHub.
+        let sha = "a".repeat(40);
+        for target in [
+            "path:/nix/store/x-source?lastModified=1".to_string(),
+            format!("github:NixOS/nixpkgs/{sha}"),
+            format!("github:NixOS/nixpkgs?rev={sha}"),
+            "github:me/nixpkgs/main".to_string(),
+            "https://flakehub.com/f/DeterminateSystems/nixpkgs-weekly/0.1".to_string(),
+        ] {
+            let listing = format!("system flake:nixpkgs {target}\n{global}");
+            assert_eq!(branch(&listing), None, "{target}");
+        }
+        // Offline without a cached registry.
+        assert_eq!(branch(""), some("nixpkgs-unstable"));
     }
 
     #[test]
