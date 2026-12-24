@@ -262,6 +262,13 @@ pub struct CleanupEntry {
     pub available: bool,
 }
 
+impl CleanupEntry {
+    /// Whether there is something to clean up.
+    pub fn can_clean(&self) -> bool {
+        self.available && self.size_bytes > 0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HomeSnapshot {
     pub id: u64,

@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
-    draw_confirm_modal, draw_spinner, Canvas, Color, ModalFocus, ScrollbarMetrics, TextAlign,
-    TextEngine, TextStyle, UiRect,
+    draw_confirm_modal, draw_focus_ring, draw_spinner, Canvas, Color, ModalFocus, ScrollbarMetrics,
+    TextAlign, TextEngine, TextStyle, UiRect,
 };
 
 use crate::scanner::{format_bytes, CleanupEntry, CleanupKind, DiskTree, HomeSnapshot, VolumeInfo};
@@ -93,6 +93,8 @@ pub struct RenderView<'a> {
     /// First card shown in the Cleanup or Snapshots tab.
     pub card_scroll: usize,
     pub hovered: Option<&'a DiskHit>,
+    /// The button of the Cleanup tab with the keyboard.
+    pub focused: Option<&'a DiskHit>,
     pub scanning: Option<ScanProgressView>,
     pub cleanup_entries: &'a [CleanupEntry],
     pub cleanup_busy: Option<&'a str>,
@@ -878,6 +880,14 @@ impl DiskRenderer {
                     align: TextAlign::Left,
                 },
             );
+        }
+
+        if view.tab == DiskTab::Cleanup {
+            let mut zones = self.hit_zones.iter();
+            if let Some((r, _)) = zones.find(|(_, hit)| view.focused == Some(hit)) {
+                let rect = UiRect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+                draw_focus_ring(canvas, rect, s, view.theme);
+            }
         }
 
         // -----------------------------------------------------------------
@@ -2148,7 +2158,7 @@ impl DiskRenderer {
                 w: btn_w,
                 h: btn_h,
             };
-            let can_clean = !busy && entry.available && entry.size_bytes > 0;
+            let can_clean = !busy && entry.can_clean();
             let hit = DiskHit::RunCleanup(entry.kind);
             let hov = can_clean && view.hovered == Some(&hit);
             canvas.fill_rounded_rect(
@@ -2782,6 +2792,7 @@ mod tests {
                 scroll_row: 0,
                 card_scroll: 0,
                 hovered: None,
+                focused: None,
                 scanning: None,
                 cleanup_entries: &extras.cleanup,
                 cleanup_busy: None,
@@ -2891,6 +2902,38 @@ mod tests {
             v.card_scroll = usize::MAX;
         });
         assert!(stage.offers(&last));
+    }
+
+    #[test]
+    fn the_cleanup_button_with_the_keyboard_has_a_ring() {
+        let mut stage = Stage::new(1060, 680);
+        let extras = Extras {
+            cleanup: vec![CleanupEntry {
+                kind: CleanupKind::Trash,
+                size_bytes: 1 << 20,
+                detail: String::new(),
+                available: true,
+            }],
+            ..Extras::default()
+        };
+        static CLEAN: DiskHit = DiskHit::RunCleanup(CleanupKind::Trash);
+        stage.draw_with(&extras, |v| v.tab = DiskTab::Cleanup);
+        let plain = stage.canvas.as_rgba_bytes().to_vec();
+        stage.draw_with(&extras, |v| {
+            v.tab = DiskTab::Cleanup;
+            v.focused = Some(&CLEAN);
+        });
+        assert_ne!(stage.canvas.as_rgba_bytes(), plain);
+        // While something runs the button is off, and so is its ring.
+        let mut busy = |focused| {
+            stage.draw_with(&extras, |v| {
+                v.tab = DiskTab::Cleanup;
+                v.cleanup_busy = Some("…");
+                v.focused = focused;
+            });
+            stage.canvas.as_rgba_bytes().to_vec()
+        };
+        assert_eq!(busy(Some(&CLEAN)), busy(None));
     }
 
     #[test]

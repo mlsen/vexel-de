@@ -17,7 +17,7 @@
 
 use vexel_protocol::Theme;
 
-use crate::{Canvas, Color, UiRect};
+use crate::{draw_focus_ring, Canvas, UiRect};
 
 /// The focused button of a confirmation dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,17 +90,7 @@ impl ModalFocus {
             Self::Confirm => confirm,
             Self::Cancel => cancel,
         };
-        let ring = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
-        let gap = 3.0 * scale;
-        canvas.stroke_rounded_rect(
-            r.x - gap,
-            r.y - gap,
-            r.w + gap * 2.0,
-            r.h + gap * 2.0,
-            7.0 * scale,
-            1.6 * scale,
-            ring,
-        );
+        draw_focus_ring(canvas, r, scale, theme);
     }
 }
 

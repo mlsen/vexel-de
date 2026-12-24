@@ -32,8 +32,8 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::Theme;
 use vexel_ui::{
-    query_wm_locale, query_wm_theme, AxisInput, Canvas, KeyRepeater, ModalFocus, ModalKey,
-    ScrollAccumulator, ScrollbarHit, TextEngine,
+    query_wm_locale, query_wm_theme, AxisInput, ButtonFocus, Canvas, KeyRepeater, ModalFocus,
+    ModalKey, ScrollAccumulator, ScrollbarHit, TextEngine,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -99,6 +99,23 @@ fn path_label(path: &Path) -> String {
     format!("{head}…{tail}")
 }
 
+/// The buttons of the Cleanup tab that can be pressed, from top to bottom, whether they are in
+/// view or not. `busy` while something is running.
+fn cleanup_buttons(entries: &[CleanupEntry], busy: bool) -> Vec<DiskHit> {
+    if busy {
+        return Vec::new();
+    }
+    let clean = entries.iter().filter(|e| e.can_clean());
+    std::iter::once(DiskHit::RefreshCleanup)
+        .chain(clean.map(|e| DiskHit::RunCleanup(e.kind)))
+        .collect()
+}
+
+/// The scroll position, changed as little as needed to show `row` among `visible` ones.
+fn scroll_to_show(row: usize, scroll: usize, visible: usize) -> usize {
+    scroll.clamp((row + 1).saturating_sub(visible.max(1)), row)
+}
+
 /// What F5 does in `tab`.
 fn refresh_hit(tab: DiskTab) -> DiskHit {
     match tab {
@@ -150,6 +167,8 @@ struct DiskApp {
     snapshot_scroll: usize,
     scroll: ScrollAccumulator,
     hovered: Option<DiskHit>,
+    /// The button of the Cleanup tab with the keyboard.
+    button_focus: ButtonFocus<DiskHit>,
     last_click: Option<(usize, Instant)>,
 
     list_sb_hovered: bool,
@@ -299,6 +318,35 @@ impl DiskApp {
         self.scroll_to(now.min(max).saturating_add_signed(rows));
     }
 
+    /// Tab, or Shift+Tab with `back`, in the Cleanup tab: the ring goes to the next button, and
+    /// its card comes into view.
+    fn move_button_focus(&mut self, back: bool) {
+        let buttons = cleanup_buttons(&self.cleanup_entries, self.cleanup_busy.is_some());
+        self.button_focus.step(&buttons, back);
+        self.reveal_focused_card();
+        self.dirty = true;
+    }
+
+    fn reveal_focused_card(&mut self) {
+        let Some(DiskHit::RunCleanup(kind)) = self.button_focus.target() else {
+            return;
+        };
+        if let Some(row) = self.cleanup_entries.iter().position(|e| e.kind == *kind) {
+            let visible = self.renderer.page_rows;
+            self.scroll_to(scroll_to_show(row, self.cleanup_scroll, visible));
+        }
+    }
+
+    /// Enter or Space in the Cleanup tab.
+    fn press_focused_button(&mut self) {
+        let buttons = cleanup_buttons(&self.cleanup_entries, self.cleanup_busy.is_some());
+        let target = self.button_focus.target().cloned();
+        if let Some(hit) = target.filter(|t| buttons.contains(t)) {
+            self.reveal_focused_card();
+            self.handle_click(hit);
+        }
+    }
+
     /// Arrow and page keys: move the selection in the file list, scroll the other tabs.
     fn move_in_list(&mut self, rows: isize) {
         if self.tab == DiskTab::Analyze {
@@ -442,6 +490,7 @@ impl DiskApp {
             DiskHit::SelectTab(tab) => {
                 if self.tab != tab {
                     self.tab = tab;
+                    self.button_focus.clear();
                     if tab == DiskTab::Cleanup && !self.cleanup_loaded {
                         self.cleanup_busy =
                             Some((vexel_i18n::t("disk.clean.scanning"), Instant::now()));
@@ -814,6 +863,7 @@ impl DiskApp {
                 _ => self.cleanup_scroll,
             },
             hovered: self.hovered.as_ref(),
+            focused: self.button_focus.target(),
             scanning,
             cleanup_entries: &self.cleanup_entries,
             cleanup_busy,
@@ -879,6 +929,14 @@ impl DiskApp {
                 if self.tab == DiskTab::Analyze {
                     self.navigate_up();
                 }
+                self.button_focus.clear();
+                self.dirty = true;
+            }
+            Keysym::Tab | Keysym::ISO_Left_Tab if self.tab == DiskTab::Cleanup => {
+                self.move_button_focus(self.modifiers.shift || keysym == Keysym::ISO_Left_Tab);
+            }
+            Keysym::Return | Keysym::KP_Enter | Keysym::space if self.tab == DiskTab::Cleanup => {
+                self.press_focused_button();
             }
             Keysym::_1 => self.handle_click(DiskHit::SelectTab(DiskTab::Analyze)),
             Keysym::_2 => self.handle_click(DiskHit::SelectTab(DiskTab::Cleanup)),
@@ -1091,12 +1149,12 @@ impl KeyboardHandler for DiskApp {
     ) {
         let in_dialog = self.pending_confirm.is_some();
         self.handle_key_action(event.keysym);
-        // Never repeated: holding Enter must not answer a dialog, and what answered one must
-        // not go on in the window behind it.
+        // Never repeated: holding Enter or Space must not answer a dialog, and what answered one
+        // must not go on in the window behind it.
         if !in_dialog
             && !matches!(
                 event.keysym,
-                Keysym::Return | Keysym::KP_Enter | Keysym::Escape
+                Keysym::Return | Keysym::KP_Enter | Keysym::space | Keysym::Escape
             )
         {
             self.key_repeater
@@ -1207,6 +1265,9 @@ impl PointerHandler for DiskApp {
                     }
 
                     if let Some(hit) = self.renderer.hit_test(ev.position.0, ev.position.1) {
+                        let busy = self.cleanup_busy.is_some();
+                        self.button_focus
+                            .clicked(&cleanup_buttons(&self.cleanup_entries, busy), &hit);
                         self.handle_click(hit);
                     }
                 }
@@ -1358,6 +1419,7 @@ fn main() {
         snapshot_scroll: 0,
         scroll: ScrollAccumulator::default(),
         hovered: None,
+        button_focus: ButtonFocus::default(),
         last_click: None,
 
         list_sb_hovered: false,
@@ -1522,6 +1584,42 @@ mod tests {
         assert_eq!(refresh_hit(DiskTab::Analyze), DiskHit::Rescan);
         assert_eq!(refresh_hit(DiskTab::Cleanup), DiskHit::RefreshCleanup);
         assert_eq!(refresh_hit(DiskTab::Snapshots), DiskHit::RefreshSnapshots);
+    }
+
+    #[test]
+    fn tab_reaches_every_cleanup_that_has_something_to_do() {
+        let entry = |kind, size_bytes, available| CleanupEntry {
+            kind,
+            size_bytes,
+            detail: String::new(),
+            available,
+        };
+        let entries = [
+            entry(CleanupKind::Trash, 5, true),
+            entry(CleanupKind::UserCache, 0, true),
+            entry(CleanupKind::NixStore, 7, true),
+        ];
+        assert_eq!(
+            cleanup_buttons(&entries, false),
+            [
+                DiskHit::RefreshCleanup,
+                DiskHit::RunCleanup(CleanupKind::Trash),
+                DiskHit::RunCleanup(CleanupKind::NixStore),
+            ]
+        );
+        assert!(cleanup_buttons(&entries, true).is_empty());
+        // The dialog for what cannot be undone starts on Cancel.
+        for kind in [CleanupKind::Trash, CleanupKind::UserCache] {
+            assert!(PendingConfirm::RunCleanup { kind, size: 5 }.is_destructive());
+        }
+    }
+
+    #[test]
+    fn the_card_with_the_keyboard_comes_into_view() {
+        assert_eq!(scroll_to_show(1, 0, 3), 0);
+        assert_eq!(scroll_to_show(3, 0, 3), 1);
+        assert_eq!(scroll_to_show(0, 2, 3), 0);
+        assert_eq!(scroll_to_show(2, 2, 0), 2);
     }
 
     #[test]

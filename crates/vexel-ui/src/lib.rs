@@ -1,4 +1,5 @@
 pub mod appearance;
+pub mod button_focus;
 pub mod canvas;
 pub mod color;
 pub mod fractional;
@@ -13,6 +14,7 @@ pub mod wallpaper;
 pub mod widgets;
 
 pub use appearance::AppearanceWatcher;
+pub use button_focus::{draw_focus_ring, ButtonFocus};
 pub use canvas::Canvas;
 pub use color::Color;
 pub use fractional::{FractionalScaleHandler, FractionalScaling, SurfaceScale};

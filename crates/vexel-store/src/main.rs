@@ -32,9 +32,9 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::Theme;
 use vexel_ui::{
-    query_wm_locale, query_wm_theme, write_clipboard_text, AxisInput, Canvas, InputKey,
-    KeyRepeater, ModalFocus, ModalKey, ScrollAccumulator, ScrollbarHit, TextEngine, TextInput,
-    TextInputEvent,
+    query_wm_locale, query_wm_theme, write_clipboard_text, AxisInput, ButtonFocus, Canvas,
+    InputKey, KeyRepeater, ModalFocus, ModalKey, ScrollAccumulator, ScrollbarHit, TextEngine,
+    TextInput, TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -124,6 +124,8 @@ struct StoreApp {
     selected: Option<usize>,
     scroll_row: usize,
     hovered: Option<StoreHit>,
+    /// The button of the System tab with the keyboard.
+    button_focus: ButtonFocus<StoreHit>,
     scroll: ScrollAccumulator,
     sb_drag: Option<SbDrag>,
     list_sb_hovered: bool,
@@ -398,6 +400,7 @@ impl StoreApp {
             StoreHit::SelectTab(tab) => {
                 self.tab = tab;
                 self.search_input.focused = false;
+                self.button_focus.clear();
                 self.selected = Some(0);
                 self.scroll_row = 0;
                 if tab == StoreTab::System {
@@ -687,6 +690,15 @@ impl StoreApp {
             return;
         }
 
+        if self.tab == StoreTab::System && matches!(sym, Keysym::Tab | Keysym::ISO_Left_Tab) {
+            let back = self.modifiers.shift || sym == Keysym::ISO_Left_Tab;
+            self.search_input.focused = false;
+            self.button_focus
+                .step(&self.renderer.system_buttons(), back);
+            self.dirty = true;
+            return;
+        }
+
         if self.search_input.focused {
             let key = keysym_to_input_key(sym);
             match self.search_input.handle_key(
@@ -714,6 +726,8 @@ impl StoreApp {
 
         match sym {
             Keysym::Escape => {
+                self.button_focus.clear();
+                self.dirty = true;
                 if self.status_is_err {
                     self.clear_status();
                 }
@@ -722,8 +736,14 @@ impl StoreApp {
             Keysym::_2 => self.handle_hit(StoreHit::SelectTab(StoreTab::Search)),
             Keysym::_3 => self.handle_hit(StoreHit::SelectTab(StoreTab::Installed)),
             Keysym::_4 => self.handle_hit(StoreHit::SelectTab(StoreTab::System)),
+            Keysym::Return | Keysym::KP_Enter | Keysym::space if self.tab == StoreTab::System => {
+                let drawn = self.renderer.system_buttons();
+                if let Some(hit) = self.button_focus.target().filter(|t| drawn.contains(t)) {
+                    self.handle_hit(hit.clone());
+                }
+            }
             Keysym::Return | Keysym::KP_Enter => {
-                if self.tab != StoreTab::System && self.busy_label.is_none() {
+                if self.busy_label.is_none() {
                     if let Some(pkg) = self.selected.and_then(|i| self.visible_packages.get(i)) {
                         if pkg.profile_element.is_some() {
                             self.handle_hit(StoreHit::RemovePkg);
@@ -925,6 +945,10 @@ impl StoreApp {
             selected: self.selected,
             scroll_row: self.scroll_row,
             hovered: self.hovered.as_ref(),
+            focused: self
+                .button_focus
+                .target()
+                .filter(|_| !self.search_input.focused),
             sys_info: &self.sys_info,
             update_report: self.update_report.as_ref(),
             firmware: &self.firmware,
@@ -1275,6 +1299,8 @@ impl PointerHandler for StoreApp {
                     }
 
                     if let Some(hit) = self.renderer.hit_test(ev.position.0, ev.position.1) {
+                        self.button_focus
+                            .clicked(&self.renderer.system_buttons(), &hit);
                         self.handle_hit(hit);
                     } else if self.pending_confirm.is_some() {
                         // Clicking outside modal cancels it cleanly.
@@ -1376,9 +1402,11 @@ impl KeyboardHandler for StoreApp {
     ) {
         let in_dialog = self.pending_confirm.is_some();
         self.handle_key_action(event.keysym, event.utf8.as_deref());
-        // Never repeated: holding Enter must not answer a dialog, and what answered one must
-        // not go on in the window behind it.
+        // Never repeated: holding Enter or Space must not answer a dialog, and what answered one
+        // must not go on in the window behind it.
+        let presses = event.keysym == Keysym::space && !self.search_input.focused;
         if !in_dialog
+            && !presses
             && !matches!(
                 event.keysym,
                 Keysym::Return | Keysym::KP_Enter | Keysym::Escape
@@ -1591,6 +1619,7 @@ fn main() {
         selected: Some(0),
         scroll_row: 0,
         hovered: None,
+        button_focus: ButtonFocus::default(),
         scroll: ScrollAccumulator::default(),
         sb_drag: None,
         list_sb_hovered: false,

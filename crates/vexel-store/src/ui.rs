@@ -1,7 +1,7 @@
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{
-    draw_confirm_modal, draw_spinner, Canvas, Color, ModalFocus, ScrollbarMetrics, TextAlign,
-    TextEngine, TextInput, TextStyle, UiRect,
+    draw_confirm_modal, draw_focus_ring, draw_spinner, Canvas, Color, ModalFocus, ScrollbarMetrics,
+    TextAlign, TextEngine, TextInput, TextStyle, UiRect,
 };
 
 use crate::backend::{Category, NixOsConfigMode, NixSystemInfo, PackageEntry};
@@ -78,6 +78,24 @@ pub enum StoreHit {
     ModalCancel,
 }
 
+impl StoreHit {
+    /// Whether it is a button of the System tab, which Tab walks through.
+    fn is_system_button(&self) -> bool {
+        matches!(
+            self,
+            Self::CheckUpdates
+                | Self::SystemUpdateSwitch
+                | Self::SystemUpdateBoot
+                | Self::SystemRollback
+                | Self::UpgradeAll
+                | Self::GarbageCollect
+                | Self::FirmwareRefresh
+                | Self::FirmwareInstall(_)
+                | Self::CopyLogs
+        )
+    }
+}
+
 pub struct ModalInfo<'a> {
     pub title: &'a str,
     pub message: &'a str,
@@ -96,6 +114,8 @@ pub struct RenderView<'a> {
     pub selected: Option<usize>,
     pub scroll_row: usize,
     pub hovered: Option<&'a StoreHit>,
+    /// The button of the System tab with the keyboard.
+    pub focused: Option<&'a StoreHit>,
     pub sys_info: &'a NixSystemInfo,
     pub update_report: Option<&'a UpdateCheckReport>,
     pub firmware: &'a FirmwareStatus,
@@ -152,6 +172,12 @@ impl StoreRenderer {
             }
         }
         None
+    }
+
+    /// The buttons of the System tab that were drawn and can be pressed, in reading order.
+    pub fn system_buttons(&self) -> Vec<StoreHit> {
+        let hits = self.hit_zones.iter().map(|(_, hit)| hit);
+        hits.filter(|h| h.is_system_button()).cloned().collect()
     }
 
     pub fn is_over_log_box(&self, px: f64, py: f64) -> bool {
@@ -1515,6 +1541,14 @@ impl StoreRenderer {
             },
         );
 
+        if view.tab == StoreTab::System {
+            let mut zones = self.hit_zones.iter();
+            if let Some((r, _)) = zones.find(|(_, hit)| view.focused == Some(hit)) {
+                let rect = UiRect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+                draw_focus_ring(canvas, rect, s, view.theme);
+            }
+        }
+
         // -----------------------------------------------------------------
         // 5. Confirmation Modal Overlay (if open)
         // -----------------------------------------------------------------
@@ -2657,5 +2691,108 @@ fn ui_to_hit(r: UiRect) -> HitRect {
         y: r.y.round() as i32,
         w: r.w.round() as i32,
         h: r.h.round() as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::firmware::FirmwareUpdate;
+
+    #[test]
+    fn tab_reaches_every_button_of_the_system_page() {
+        vexel_i18n::init();
+        let theme = Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml"))
+            .expect("load test theme");
+        let sys_info = NixSystemInfo {
+            is_nixos: true,
+            config_mode: NixOsConfigMode::Flake,
+            can_rollback: true,
+            ..Default::default()
+        };
+        let firmware = FirmwareStatus::Ready(vec![FirmwareUpdate {
+            device_id: "ssd".into(),
+            name: "SSD".into(),
+            vendor: String::new(),
+            current_version: "1".into(),
+            new_version: "2".into(),
+            summary: String::new(),
+            needs_reboot: true,
+        }]);
+        let logs = ["done".to_string()];
+        let (mut text, mut search) = (TextEngine::new(), TextInput::new());
+        let mut canvas = Canvas::new(1020, 760).expect("alloc canvas");
+        let mut renderer = StoreRenderer::new();
+        let mut draw = |focused: Option<&StoreHit>, busy_label| {
+            let view = RenderView {
+                theme: &theme,
+                tab: StoreTab::System,
+                category: Category::All,
+                packages: &[],
+                selected: None,
+                scroll_row: 0,
+                hovered: None,
+                focused,
+                sys_info: &sys_info,
+                update_report: None,
+                firmware: &firmware,
+                busy_label,
+                busy_elapsed_secs: 0.0,
+                logs: &logs,
+                log_scroll: None,
+                status_msg: "",
+                status_is_err: false,
+                last_search_fallback: false,
+                list_sb_hovered: false,
+                list_sb_dragging: false,
+                log_sb_hovered: false,
+                log_sb_dragging: false,
+                modal: None,
+            };
+            renderer.render(&mut canvas, &mut text, &mut search, &view, 1.0);
+            let zones = renderer.hit_zones.clone();
+            (
+                renderer.system_buttons(),
+                canvas.as_rgba_bytes().to_vec(),
+                zones,
+            )
+        };
+
+        let (buttons, plain, zones) = draw(None, None);
+        assert_eq!(
+            buttons,
+            [
+                StoreHit::CheckUpdates,
+                StoreHit::SystemUpdateSwitch,
+                StoreHit::SystemUpdateBoot,
+                StoreHit::SystemRollback,
+                StoreHit::UpgradeAll,
+                StoreHit::GarbageCollect,
+                StoreHit::FirmwareRefresh,
+                StoreHit::FirmwareInstall(0),
+                StoreHit::CopyLogs,
+            ]
+        );
+        // Nothing else can be clicked there: the rest is the sidebar and the search bar.
+        let others = zones.iter().filter(|(_, hit)| !hit.is_system_button());
+        for (_, hit) in others {
+            assert!(
+                matches!(
+                    hit,
+                    StoreHit::SelectTab(_)
+                        | StoreHit::SearchInput
+                        | StoreHit::RunSearch
+                        | StoreHit::Refresh
+                ),
+                "{hit:?}"
+            );
+        }
+        // Each of them shows that it has the keyboard, unless it is off.
+        for button in &buttons {
+            assert_ne!(draw(Some(button), None).1, plain, "{button:?}");
+        }
+        let (buttons, off, _) = draw(None, Some("…"));
+        assert_eq!(buttons, [StoreHit::CopyLogs]);
+        assert_eq!(draw(Some(&StoreHit::GarbageCollect), Some("…")).1, off);
     }
 }
