@@ -376,9 +376,10 @@ impl VexelState {
     }
 
     pub fn notify_shell(&self, cmd: &str) {
-        // Unit tests must not talk to the shell of a live session on this machine or
-        // touch its appearance stamp (every running app would reload its theme).
+        // Unit tests must not touch the appearance stamp of a live session on this machine
+        // (every running app would reload its theme).
         if cfg!(test) {
+            let _ = self.shell_notify_tx.try_send(cmd.to_string());
             return;
         }
         if cmd == "theme_changed" || cmd.starts_with("locale_changed") {

@@ -415,6 +415,13 @@ impl VexelState {
                     IpcResponse::err(req.id, -32004, format!("output '{name}' not found"))
                 }
             }
+            IpcMethod::CreateActivationToken => {
+                self.xdg_activation_state.retain_tokens(|_, d| {
+                    d.timestamp.elapsed() < crate::handlers::ACTIVATION_TOKEN_TTL
+                });
+                let token = self.xdg_activation_state.create_external_token(None).0;
+                IpcResponse::ok(req.id, json!({ "token": token.as_str() }))
+            }
             IpcMethod::ResetOutputPositions => {
                 self.reset_output_positions();
                 self.remember_output_layout();
@@ -616,6 +623,18 @@ mod tests {
         assert_eq!(pick(hidden.clone(), &[2, 4, 1], "DP-1"), Some(4));
         hidden[3].sticky = false;
         assert_eq!(pick(hidden, &[2, 4, 1], "DP-1"), Some(1));
+    }
+
+    #[test]
+    fn an_activation_token_can_be_asked_for() {
+        let (_event_loop, _display, mut state) = make_test_state();
+        let resp = state.handle_ipc_request(IpcRequest::new(1, IpcMethod::CreateActivationToken));
+        let token = resp.result.unwrap()["token"].as_str().unwrap().to_string();
+        assert!(!token.is_empty());
+        assert!(state
+            .xdg_activation_state
+            .data_for_token(&token.into())
+            .is_some());
     }
 
     #[test]

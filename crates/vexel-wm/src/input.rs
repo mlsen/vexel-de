@@ -9,7 +9,7 @@ use smithay::{
         SwitchState, SwitchToggleEvent,
     },
     input::{
-        keyboard::{keysyms, FilterResult, ModifiersState},
+        keyboard::{keysyms, FilterResult, Keycode, ModifiersState},
         pointer::{
             AxisFrame, ButtonEvent, CursorIcon, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
             GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
@@ -17,6 +17,7 @@ use smithay::{
             GrabStartData as PointerGrabStartData, MotionEvent, RelativeMotionEvent,
         },
     },
+    reexports::calloop::timer::{TimeoutAction, Timer},
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
     wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint},
 };
@@ -277,6 +278,9 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
         }
     } else {
         state.pressed_keys.retain(|&k| k != keycode);
+        if state.media_key_repeat.as_ref().map(|(k, _)| *k) == Some(keycode) {
+            stop_media_key_repeat(state);
+        }
     }
 
     let mut matched_action: Option<BindAction> = None;
@@ -478,7 +482,7 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
     );
 
     if let Some(cmd) = osd_cmd {
-        state.notify_shell(cmd);
+        press_media_key(state, keycode, cmd);
     } else if alt_tab_cancel {
         state.cancel_alt_tab();
     } else if alt_tab_commit {
@@ -492,12 +496,48 @@ fn handle_keyboard<I: InputBackend>(state: &mut VexelState, event: I::KeyboardKe
     }
 }
 
+fn stop_media_key_repeat(state: &mut VexelState) {
+    if let Some((_, token)) = state.media_key_repeat.take() {
+        state.loop_handle.remove(token);
+    }
+}
+
+/// A media key was pressed. Holding it down goes on changing volume and brightness: clients
+/// repeat keys themselves, but these never get to one. The others only act once.
+fn press_media_key(state: &mut VexelState, keycode: Keycode, cmd: &'static str) {
+    state.notify_shell(cmd);
+    stop_media_key_repeat(state);
+    if !matches!(
+        cmd,
+        "osd vol_up" | "osd vol_down" | "osd bright_up" | "osd bright_down"
+    ) {
+        return;
+    }
+    let keyboard = &state.config.input.keyboard;
+    let delay = Duration::from_millis(keyboard.repeat_delay.clamp(100, 1000) as u64);
+    // Each step is 5 %: faster than this it cannot be stopped where it should.
+    let interval = Duration::from_millis(1000 / keyboard.repeat_rate.clamp(5, 20) as u64);
+    let timer = Timer::from_duration(delay);
+    match state.loop_handle.insert_source(timer, move |_, _, state| {
+        if !state.pressed_keys.contains(&keycode) || state.is_screen_locked() {
+            state.media_key_repeat = None;
+            return TimeoutAction::Drop;
+        }
+        state.notify_shell(cmd);
+        TimeoutAction::ToDuration(interval)
+    }) {
+        Ok(token) => state.media_key_repeat = Some((keycode, token)),
+        Err(err) => warn!(error = %err, "failed to repeat a held media key"),
+    }
+}
+
 /// Releases all held keys (especially Alt/Super modifiers!) when the nested winit host window
 /// loses focus, preventing stuck modifiers that hijack Enter or block terminal typing.
 pub fn release_all_pressed_keys(state: &mut VexelState) {
     state.cancel_alt_tab();
     state.pressed_titlebar_btn = None;
     state.hovered_titlebar_btn = None;
+    stop_media_key_repeat(state);
     let keys = std::mem::take(&mut state.pressed_keys);
     if keys.is_empty() {
         state.modifiers_logo = false;
@@ -1278,4 +1318,48 @@ fn handle_pointer_axis<I: InputBackend>(state: &mut VexelState, event: I::Pointe
 
     pointer.axis(state, frame);
     pointer.frame(state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::tests::make_test_state;
+
+    #[test]
+    fn holding_a_volume_or_brightness_key_goes_on_changing_it() {
+        let (mut event_loop, _display, mut state) = make_test_state();
+        let (tx, sent) = std::sync::mpsc::sync_channel(64);
+        state.shell_notify_tx = tx;
+        state.config.input.keyboard.repeat_delay = 100;
+        state.config.input.keyboard.repeat_rate = 20;
+        let (louder, mute) = (Keycode::new(123), Keycode::new(121));
+        // How many times `cmd` was sent within `ms`.
+        let mut count = |state: &mut VexelState, cmd: &str, ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                event_loop
+                    .dispatch(Some(Duration::from_millis(5)), state)
+                    .unwrap();
+            }
+            let all: Vec<String> = sent.try_iter().collect();
+            assert!(all.iter().all(|c| c == cmd), "{all:?}");
+            all.len()
+        };
+
+        state.pressed_keys.push(louder);
+        press_media_key(&mut state, louder, "osd vol_up");
+        assert_eq!(count(&mut state, "osd vol_up", 50), 1, "a short press");
+        let held = count(&mut state, "osd vol_up", 400);
+        assert!((2..=8).contains(&held), "{held} repeats");
+
+        // Let go (also when the session loses the keyboard): nothing more comes.
+        release_all_pressed_keys(&mut state);
+        assert!(state.media_key_repeat.is_none());
+        assert_eq!(count(&mut state, "osd vol_up", 200), 0);
+
+        // Mute does not flicker.
+        state.pressed_keys.push(mute);
+        press_media_key(&mut state, mute, "osd vol_mute");
+        assert_eq!(count(&mut state, "osd vol_mute", 300), 1);
+    }
 }

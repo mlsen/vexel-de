@@ -371,6 +371,11 @@ pub struct VexelState {
     pub shortcut_capture: Option<WlSurface>,
     /// Tracks currently pressed keycodes so nested window focus-loss can release stuck modifiers!
     pub pressed_keys: Vec<smithay::input::keyboard::Keycode>,
+    /// The held volume or brightness key and the timer that repeats it.
+    pub media_key_repeat: Option<(
+        smithay::input::keyboard::Keycode,
+        smithay::reexports::calloop::RegistrationToken,
+    )>,
     /// Tracked libinput devices (DRM/KMS session) so PointerConfig changes apply live.
     pub libinput_devices: Vec<LibinputDevice>,
     /// Night-Light (DRM CRTC Gamma-LUT) & Variable Refresh Rate (VRR) runtime state
@@ -597,6 +602,10 @@ impl VexelState {
         let _ = std::thread::Builder::new()
             .name("vexel-shell-notify".into())
             .spawn(move || {
+                // A unit test must not talk to the shell of a live session.
+                if cfg!(test) {
+                    return;
+                }
                 while let Ok(first) = shell_notify_rx.recv() {
                     let mut batch = vec![first];
                     while let Ok(next) = shell_notify_rx.try_recv() {
@@ -715,6 +724,7 @@ impl VexelState {
             super_tap_pressed_at: None,
             shortcut_capture: None,
             pressed_keys: Vec::new(),
+            media_key_repeat: None,
             libinput_devices: Vec::new(),
             night_light_enabled,
             night_light_temp_k,
@@ -3760,7 +3770,7 @@ pub fn build_gamma_lut(size: usize, enabled: bool, temp_k: u32) -> (Vec<u16>, Ve
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3783,7 +3793,7 @@ mod tests {
     use smithay::reexports::calloop::EventLoop;
     use smithay::utils::{Scale, Transform};
 
-    pub(super) fn make_test_state() -> (
+    pub(crate) fn make_test_state() -> (
         EventLoop<'static, VexelState>,
         Display<VexelState>,
         VexelState,
