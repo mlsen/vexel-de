@@ -1130,8 +1130,22 @@ impl PointerHandler for ShellApp {
                                     qs.dirty = true;
                                 }
                             }
-                            Some(QuickSettingsHit::ActivateNotification(id)) => {
-                                let cmd = self.notifications.activate(ToastHit::Default(id));
+                            Some(QuickSettingsHit::ToggleNotification(id)) => {
+                                if let Some(qs) = &mut self.quick_settings {
+                                    qs.state.toggle_notification(id);
+                                    qs.dirty = true;
+                                }
+                            }
+                            Some(
+                                hit @ (QuickSettingsHit::ActivateNotification(id)
+                                | QuickSettingsHit::NotificationAction(id, _)),
+                            ) => {
+                                let cmd = self.notifications.activate(match hit {
+                                    QuickSettingsHit::NotificationAction(_, idx) => {
+                                        ToastHit::Action(id, idx)
+                                    }
+                                    _ => ToastHit::Default(id),
+                                });
                                 self.sync_taskbar_status_fields();
                                 self.sync_toast_surface(qh);
                                 self.close_quick_settings();
@@ -1243,7 +1257,7 @@ impl PointerHandler for ShellApp {
                             .hit_test_toast(event.position.0, event.position.1)
                         {
                             match hit {
-                                ToastHit::Action(_) | ToastHit::Default(_) => {
+                                ToastHit::Action(..) | ToastHit::Default(_) => {
                                     let cmd = self.notifications.activate(hit);
                                     self.notifications.hovered_toast_id = None;
                                     self.sync_taskbar_status_fields();

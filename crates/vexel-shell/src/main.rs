@@ -1382,7 +1382,9 @@ impl ShellApp {
     }
 
     fn sync_toast_surface(&mut self, qh: &QueueHandle<Self>) {
-        let desired = self.notifications.desired_toast_surface_size();
+        let desired = self
+            .notifications
+            .desired_toast_surface_size(&mut self.text_engine, &self.theme);
         match desired {
             None => {
                 self.toast_stack = None;

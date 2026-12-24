@@ -24,8 +24,8 @@ pub enum Urgency {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastHit {
-    /// The action button of the toast.
-    Action(u32),
+    /// One of the buttons, counted from 0 (see [`NotificationItem::button_labels`]).
+    Action(u32, usize),
     /// The card itself when the sender offers a `default` action.
     Default(u32),
     Dismiss(u32),
@@ -34,7 +34,7 @@ pub enum ToastHit {
 impl ToastHit {
     pub fn id(self) -> u32 {
         match self {
-            ToastHit::Action(id) | ToastHit::Default(id) | ToastHit::Dismiss(id) => id,
+            ToastHit::Action(id, _) | ToastHit::Default(id) | ToastHit::Dismiss(id) => id,
         }
     }
 }
@@ -51,6 +51,7 @@ const DEFAULT_ACTION_KEY: &str = "default";
 const MAX_APP_NAME_CHARS: usize = 64;
 const MAX_SUMMARY_CHARS: usize = 256;
 const MAX_BODY_CHARS: usize = 1024;
+const MAX_BODY_LINES: usize = 40;
 const MAX_ACTION_LABEL_CHARS: usize = 40;
 const MAX_ACTION_KEY_BYTES: usize = 256;
 const MAX_DBUS_ACTIONS: usize = 8;
@@ -128,18 +129,21 @@ impl NotificationItem {
             .find(|key| *key == DEFAULT_ACTION_KEY)
     }
 
-    /// First D-Bus action that is not the implicit `default` one (shown as the button).
-    fn dbus_button_action(&self) -> Option<&(String, String)> {
+    /// D-Bus actions that are not the implicit `default` one, each shown as a button.
+    fn dbus_button_actions(&self) -> impl Iterator<Item = &(String, String)> {
         self.dbus_actions
             .iter()
-            .find(|(key, label)| key != DEFAULT_ACTION_KEY && !label.is_empty())
+            .filter(|(key, label)| key != DEFAULT_ACTION_KEY && !label.is_empty())
     }
 
-    /// Label of the action button, if the notification has one.
-    pub fn button_label(&self) -> Option<&str> {
+    /// Labels of the buttons; [`ToastHit::Action`] names them by their place in here.
+    pub fn button_labels(&self) -> Vec<&str> {
         match &self.action {
-            Some((label, _)) => Some(label.as_str()),
-            None => self.dbus_button_action().map(|(_, label)| label.as_str()),
+            Some((label, _)) => vec![label.as_str()],
+            None => self
+                .dbus_button_actions()
+                .map(|(_, label)| label.as_str())
+                .collect(),
         }
     }
 
@@ -212,6 +216,26 @@ fn single_line(input: &str, max_chars: usize) -> String {
             break;
         }
         out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    out
+}
+
+/// Like [`single_line`], but keeps line breaks (without empty lines).
+fn multi_line(input: &str, max_chars: usize) -> String {
+    let lines = input
+        .split(['\n', '\r'])
+        .map(|line| single_line(line, usize::MAX / 8))
+        .filter(|line| !line.is_empty());
+    let mut out = String::new();
+    for (idx, line) in lines.enumerate() {
+        if idx > 0 {
+            out.push(if idx < MAX_BODY_LINES { '\n' } else { ' ' });
+        }
+        out.push_str(&line);
+    }
+    if let Some((end, _)) = out.char_indices().nth(max_chars) {
+        out.truncate(end);
+        out.push('…');
     }
     out
 }
@@ -426,6 +450,157 @@ pub fn start_notification_daemon() -> NotificationDaemonHandle {
     }
 }
 
+/// Toast width and the width of its body text (layout units).
+const TOAST_W: u32 = 360;
+const TOAST_BODY_W: f32 = 322.0;
+/// Lines of body text a toast shows; the notification center has the rest.
+const TOAST_BODY_LINES: i32 = 4;
+pub const BODY_LINE_SPACING: f32 = 1.3;
+/// Height of an action button (layout units).
+pub const BUTTON_H: f32 = 22.0;
+/// Action buttons next to each other.
+pub const BUTTONS_PER_ROW: usize = 3;
+
+struct ToastText {
+    id: u32,
+    body: String,
+    lines: i32,
+}
+
+fn toast_body_size(theme: &Theme, s: f32) -> f32 {
+    (theme.typography.base_size * s * 0.86).clamp(10.5, 36.0)
+}
+
+/// Line height of `TextEngine::draw_text_wrapped` with [`BODY_LINE_SPACING`].
+fn wrapped_line_px(size: f32) -> i32 {
+    (size.max(8.0) * BODY_LINE_SPACING).ceil() as i32
+}
+
+/// Shortens `body` so that it takes at most `max_lines` lines, and counts them.
+fn fit_lines(
+    text: &mut TextEngine,
+    body: &str,
+    max_w: i32,
+    max_lines: i32,
+    style: TextStyle<'_>,
+) -> (String, i32) {
+    let line_h = wrapped_line_px(style.size);
+    let mut lines =
+        |t: &str| (text.measure_wrapped_height(t, max_w, BODY_LINE_SPACING, style) / line_h).max(1);
+    let all = lines(body);
+    if all <= max_lines {
+        return (body.to_string(), all);
+    }
+    let cut = |chars: usize| {
+        let short: String = body.chars().take(chars).collect();
+        format!("{}…", short.trim_end())
+    };
+    // The longest beginning that fits lies in fits..too_long.
+    let (mut fits, mut too_long) = (0, body.chars().count());
+    while too_long - fits > 1 {
+        let mid = (fits + too_long) / 2;
+        if lines(&cut(mid)) <= max_lines {
+            fits = mid;
+        } else {
+            too_long = mid;
+        }
+    }
+    (cut(fits), max_lines)
+}
+
+/// Draws the buttons of a notification in a row that ends at `right`, the first one
+/// emphasized. Returns where they are.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_action_buttons(
+    canvas: &mut Canvas,
+    text: &mut TextEngine,
+    theme: &Theme,
+    labels: &[&str],
+    right: i32,
+    y: i32,
+    max_w: i32,
+    s: f32,
+    hovered: Option<usize>,
+) -> Vec<HitRect> {
+    let accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
+    let border = Color::from_hex_or(&theme.colors.border, Color::rgba(46, 52, 68, 255));
+    let text_pri = Color::from_hex_or(&theme.colors.text_primary, Color::WHITE);
+    let ui_font = theme.typography.ui_font.clone();
+    let style = |primary: bool| TextStyle {
+        font_family: Some(&ui_font),
+        monospace: false,
+        size: (theme.typography.base_size * s * 0.76).clamp(9.5, 30.0),
+        bold: true,
+        color: if primary { accent } else { text_pri },
+        align: TextAlign::Center,
+    };
+    let count = labels.len().max(1) as i32;
+    let gap = (6.0 * s).round() as i32;
+    let pad = (10.0 * s).round() as i32;
+    let mut widths: Vec<i32> = labels
+        .iter()
+        .map(|l| {
+            let label_w = text.measure_width(l, style(true)).ceil() as i32;
+            (label_w + 2 * pad).max((68.0 * s).round() as i32)
+        })
+        .collect();
+    let gaps = gap * (count - 1);
+    if widths.iter().sum::<i32>() + gaps > max_w {
+        let share = (max_w - gaps) / count;
+        // Short labels leave the long ones what they do not need.
+        let spare: i32 = widths.iter().map(|w| (share - w).max(0)).sum();
+        let long = widths.iter().filter(|w| **w > share).count().max(1) as i32;
+        for w in &mut widths {
+            if *w > share {
+                *w = (*w).min(share + spare / long);
+            }
+        }
+    }
+
+    let radius = (4.0 * s).clamp(3.0, 7.0);
+    let mut x = right - widths.iter().sum::<i32>() - gaps;
+    let mut rects = Vec::with_capacity(labels.len());
+    for (idx, (label, btn_w)) in labels.iter().zip(widths).enumerate() {
+        let rect = HitRect {
+            x,
+            y,
+            w: btn_w,
+            h: (BUTTON_H * s).round() as i32,
+        };
+        let primary = idx == 0;
+        let (rx, ry, rw, rh) = (rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
+        let fill = match (primary, hovered == Some(idx)) {
+            (true, false) => accent.with_alpha(40),
+            (true, true) => accent.with_alpha(80),
+            (false, false) => text_pri.with_alpha(14),
+            (false, true) => text_pri.with_alpha(36),
+        };
+        canvas.fill_rounded_rect(rx, ry, rw, rh, radius, fill);
+        canvas.stroke_rounded_rect(
+            rx,
+            ry,
+            rw,
+            rh,
+            radius,
+            (1.0 * s).max(1.0),
+            if primary { accent } else { border },
+        );
+        let inner = pad / 2;
+        text.draw_text_ellipsized(
+            canvas,
+            label,
+            rect.x + inner,
+            rect.y,
+            rect.w - 2 * inner,
+            rect.h,
+            style(primary),
+        );
+        x += btn_w + gap;
+        rects.push(rect);
+    }
+    rects
+}
+
 pub struct NotificationStore {
     pub items: Vec<NotificationItem>,
     pub dnd: bool,
@@ -434,6 +609,8 @@ pub struct NotificationStore {
     pub render_scale: f32,
     /// Countdown bars of the last render: `(id, full width px, drawn width px)`.
     bar_widths: Vec<(u32, i32, i32)>,
+    /// Bodies of the visible toasts as they fit, see [`Self::desired_toast_surface_size`].
+    toast_texts: Vec<ToastText>,
     /// Signals owed to D-Bus senders, collected until [`Self::take_signals`].
     signals: Vec<NotifySignal>,
 }
@@ -466,6 +643,7 @@ impl NotificationStore {
             hit_zones: Vec::new(),
             render_scale: 2.0,
             bar_widths: Vec::new(),
+            toast_texts: Vec::new(),
             signals: Vec::new(),
         }
     }
@@ -579,7 +757,7 @@ impl NotificationStore {
             } else {
                 summary
             },
-            body: single_line(&strip_basic_markup(&body), MAX_BODY_CHARS),
+            body: multi_line(&strip_basic_markup(&body), MAX_BODY_CHARS),
             urgency,
             action,
             dbus_actions,
@@ -656,7 +834,7 @@ impl NotificationStore {
         }
     }
 
-    /// The user clicked the action button (`ToastHit::Action`) or the notification itself
+    /// The user clicked an action button (`ToastHit::Action`) or the notification itself
     /// (`ToastHit::Default`). Removes the notification and returns the trusted shell command
     /// to run, if it carries one; D-Bus senders get `ActionInvoked` instead.
     pub fn activate(&mut self, hit: ToastHit) -> Option<String> {
@@ -665,7 +843,10 @@ impl NotificationStore {
         let cmd = item.action.as_ref().map(|(_, cmd)| cmd.clone());
         if cmd.is_none() && item.from_dbus {
             let key = match hit {
-                ToastHit::Action(_) => item.dbus_button_action().map(|(key, _)| key.as_str()),
+                ToastHit::Action(_, idx) => item
+                    .dbus_button_actions()
+                    .nth(idx)
+                    .map(|(key, _)| key.as_str()),
                 ToastHit::Default(_) => item.dbus_default_action(),
                 ToastHit::Dismiss(_) => None,
             };
@@ -767,7 +948,39 @@ impl NotificationStore {
         None
     }
 
-    pub fn desired_toast_surface_size(&self) -> Option<(u32, u32)> {
+    /// Wraps the texts of the visible toasts and returns the size of the surface for them.
+    pub fn desired_toast_surface_size(
+        &mut self,
+        text: &mut TextEngine,
+        theme: &Theme,
+    ) -> Option<(u32, u32)> {
+        // Which words fit on a line does not depend on the scale; a little is kept free for
+        // the rounding of glyph sizes.
+        let s = vexel_ui::ui_layout_scale(2.0);
+        let max_w = (TOAST_BODY_W * s * 0.98) as i32;
+        let ui_font = theme.typography.ui_font.clone();
+        let style = TextStyle {
+            font_family: Some(&ui_font),
+            monospace: false,
+            size: toast_body_size(theme, s),
+            bold: false,
+            color: Color::WHITE,
+            align: TextAlign::Left,
+        };
+        let texts: Vec<ToastText> = self
+            .active_toasts()
+            .into_iter()
+            .map(|item| {
+                let (body, lines) = fit_lines(text, &item.body, max_w, TOAST_BODY_LINES, style);
+                ToastText {
+                    id: item.id,
+                    body,
+                    lines,
+                }
+            })
+            .collect();
+        self.toast_texts = texts;
+
         let active = self.active_toasts();
         if active.is_empty() {
             return None;
@@ -775,17 +988,29 @@ impl NotificationStore {
         let gap: u32 = vexel_ui::scale_logical_u32(8);
         let mut total_h: u32 = 0;
         for (i, item) in active.iter().enumerate() {
-            let h = if item.button_label().is_some() {
-                104
-            } else {
-                82
-            };
-            total_h += vexel_ui::scale_logical_u32(h);
+            total_h += vexel_ui::scale_logical_u32(self.toast_card_height(item, theme));
             if i + 1 < active.len() {
                 total_h += gap;
             }
         }
-        Some((vexel_ui::scale_logical_u32(360), total_h))
+        Some((vexel_ui::scale_logical_u32(TOAST_W), total_h))
+    }
+
+    /// Height of a toast in layout units.
+    fn toast_card_height(&self, item: &NotificationItem, theme: &Theme) -> u32 {
+        let lines = self
+            .toast_texts
+            .iter()
+            .find(|t| t.id == item.id)
+            .map_or(1, |t| t.lines);
+        let s = vexel_ui::ui_layout_scale(1.0);
+        let line = wrapped_line_px(toast_body_size(theme, s)) as f32 / s;
+        let buttons = if item.button_labels().is_empty() {
+            0
+        } else {
+            BUTTON_H as u32
+        };
+        82 + ((lines - 1) as f32 * line).ceil() as u32 + buttons
     }
 
     pub fn render_toasts(
@@ -829,7 +1054,7 @@ impl NotificationStore {
         let ui_font = theme.typography.ui_font.clone();
         let mono_font = theme.typography.mono_font.clone();
         let title_sz = (theme.typography.base_size * s * 0.96).clamp(12.0, 40.0);
-        let body_sz = (theme.typography.base_size * s * 0.86).clamp(10.5, 36.0);
+        let body_sz = toast_body_size(theme, s);
         let meta_sz = (theme.typography.base_size * s * 0.76).clamp(9.5, 30.0);
 
         let w = canvas.width() as i32;
@@ -848,11 +1073,7 @@ impl NotificationStore {
 
         let mut y = 0i32;
         for item in &toasts {
-            let card_h = if item.button_label().is_some() {
-                (104.0 * s).round() as i32
-            } else {
-                (82.0 * s).round() as i32
-            };
+            let card_h = (self.toast_card_height(item, theme) as f32 * s).round() as i32;
             let rect = HitRect {
                 x: 0,
                 y,
@@ -978,69 +1199,51 @@ impl NotificationStore {
             );
 
             // Body
-            if !item.body.is_empty() {
-                let body_y = sum_y + sum_h;
-                let body_h = (20.0 * s).round() as i32;
-                text.draw_text_ellipsized(
+            let (body, lines) = match self.toast_texts.iter().find(|t| t.id == item.id) {
+                Some(t) => (t.body.as_str(), t.lines),
+                None => (item.body.as_str(), 1),
+            };
+            if !body.is_empty() {
+                let body_style = TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: body_sz,
+                    bold: false,
+                    color: text_sec,
+                    align: TextAlign::Left,
+                };
+                let line_h = wrapped_line_px(body_sz);
+                let body_y = sum_y + sum_h + (((20.0 * s) as i32 - line_h) / 2).max(0);
+                text.draw_text_wrapped(
                     canvas,
-                    &item.body,
+                    body,
                     content_x,
                     body_y,
                     content_w + (12.0 * s).round() as i32,
-                    body_h,
-                    TextStyle {
-                        font_family: Some(&ui_font),
-                        monospace: false,
-                        size: body_sz,
-                        bold: false,
-                        color: text_sec,
-                        align: TextAlign::Left,
-                    },
+                    lines * line_h,
+                    BODY_LINE_SPACING,
+                    body_style,
                 );
             }
 
-            // Action pill button (if actionable notification)
-            if let Some(label) = item.button_label() {
-                let btn_h = (22.0 * s).round() as i32;
-                let btn_y = y + card_h - (10.0 * s).round() as i32 - btn_h;
-                let btn_style = TextStyle {
-                    font_family: Some(&ui_font),
-                    monospace: false,
-                    size: meta_sz,
-                    bold: true,
-                    color: accent,
-                    align: TextAlign::Center,
-                };
-                let label_w = text.measure_width(label, btn_style).ceil() as i32;
-                let btn_w = (label_w + (20.0 * s).round() as i32)
-                    .clamp((68.0 * s).round() as i32, content_w);
-                let btn_rect = HitRect {
-                    x: w - pad - btn_w,
-                    y: btn_y,
-                    w: btn_w,
-                    h: btn_h,
-                };
-                canvas.fill_rounded_rect(
-                    btn_rect.x as f32,
-                    btn_rect.y as f32,
-                    btn_rect.w as f32,
-                    btn_rect.h as f32,
-                    (4.0 * s).clamp(3.0, 7.0),
-                    accent.with_alpha(40),
+            // Action buttons
+            let labels = item.button_labels();
+            if !labels.is_empty() {
+                let btn_y = y + card_h - ((10.0 + BUTTON_H) * s).round() as i32;
+                let buttons = draw_action_buttons(
+                    canvas,
+                    text,
+                    theme,
+                    &labels[..labels.len().min(BUTTONS_PER_ROW)],
+                    w - pad,
+                    btn_y,
+                    w - pad - content_x,
+                    s,
+                    None,
                 );
-                canvas.stroke_rounded_rect(
-                    btn_rect.x as f32,
-                    btn_rect.y as f32,
-                    btn_rect.w as f32,
-                    btn_rect.h as f32,
-                    (4.0 * s).clamp(3.0, 7.0),
-                    (1.0 * s).max(1.0),
-                    accent,
-                );
-                text.draw_text(
-                    canvas, label, btn_rect.x, btn_rect.y, btn_rect.w, btn_rect.h, btn_style,
-                );
-                self.hit_zones.push((btn_rect, ToastHit::Action(item.id)));
+                for (idx, rect) in buttons.into_iter().enumerate() {
+                    self.hit_zones.push((rect, ToastHit::Action(item.id, idx)));
+                }
             }
 
             // Subtle remaining-time progress line along bottom (not for persistent toasts)
@@ -1060,7 +1263,7 @@ impl NotificationStore {
             }
 
             let card_hit = if item.action.is_some() {
-                ToastHit::Action(item.id)
+                ToastHit::Action(item.id, 0)
             } else if item.is_activatable() {
                 ToastHit::Default(item.id)
             } else {
@@ -1089,11 +1292,7 @@ fn strip_basic_markup(input: &str) -> String {
                 }
             }
         }
-        if ch == '\n' || ch == '\r' {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
+        out.push(ch);
         i += 1;
     }
     // Decode &amp; LAST so &amp;lt; becomes &lt; instead of double-unescaping into <
@@ -1155,7 +1354,7 @@ mod tests {
         assert!(store.apply_event(dbus_added(7, &[("default", ""), ("reply", "Antworten")])));
         let item = &store.items[0];
         assert!(item.is_activatable());
-        assert_eq!(item.button_label(), Some("Antworten"));
+        assert_eq!(item.button_labels(), ["Antworten"]);
         assert!(store.take_signals().is_empty());
 
         // Clicking the card invokes the sender's default action and closes the notification.
@@ -1177,7 +1376,7 @@ mod tests {
 
         // The button invokes the first explicit action.
         store.apply_event(dbus_added(8, &[("default", ""), ("reply", "Antworten")]));
-        store.activate(ToastHit::Action(8));
+        store.activate(ToastHit::Action(8, 0));
         assert_eq!(
             store.take_signals()[0],
             NotifySignal::ActionInvoked {
@@ -1234,7 +1433,7 @@ mod tests {
         assert!(store.close(2));
         // A trusted local action yields its command, and no D-Bus signal.
         assert_eq!(
-            store.activate(ToastHit::Action(4)),
+            store.activate(ToastHit::Action(4, 0)),
             Some("vexel-store".to_string())
         );
         store.clear_all();
@@ -1347,6 +1546,73 @@ mod tests {
             timeout_ms: 4000,
         });
         assert!(!store.items[0].persistent);
+    }
+
+    #[test]
+    fn line_breaks_of_the_body_are_kept() {
+        assert_eq!(multi_line("a\tb\r\n\r\n  c \nd\n", 100), "a b\nc\nd");
+        assert_eq!(multi_line("ab\ncd", 4), "ab\nc…");
+        let many = "x\n".repeat(500);
+        assert_eq!(multi_line(&many, 10_000).lines().count(), MAX_BODY_LINES);
+        assert_eq!(strip_basic_markup("<b>one</b>\ntwo"), "one\ntwo");
+    }
+
+    #[test]
+    fn toasts_grow_with_their_text_and_offer_every_action() {
+        let theme = Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml"))
+            .expect("parse catppuccin-mocha theme");
+        let mut text = TextEngine::new();
+        let mut size_of = |body: &str, actions: &[(&str, &str)]| {
+            let mut store = NotificationStore::new();
+            let mut event = dbus_added(1, actions);
+            if let NotificationEvent::Added { body: b, .. } = &mut event {
+                *b = body.into();
+            }
+            store.apply_event(event);
+            let (w, h) = store.desired_toast_surface_size(&mut text, &theme).unwrap();
+            for scale in [1.0, 1.25, 2.0, 3.0] {
+                let px = |v: u32| (v as f32 * scale).round() as u32;
+                let mut canvas = Canvas::new(px(w), px(h)).unwrap();
+                store.render_toasts(&mut canvas, &mut text, &theme, scale);
+            }
+            (h, store)
+        };
+        let (one, _) = size_of("Hallo", &[]);
+        assert_eq!(one, vexel_ui::scale_logical_u32(82));
+        let (two, _) = size_of("Hallo\nund noch etwas", &[]);
+        let sentence = "Ein Satz einer langen Nachricht. ";
+        let (full, store) = size_of(&sentence.repeat(20), &[]);
+        assert!(one < two && two < full);
+        assert_eq!(store.toast_texts[0].lines, TOAST_BODY_LINES);
+        assert!(store.toast_texts[0].body.ends_with('…'));
+        assert!(store.toast_texts[0].body.chars().count() > 100);
+        // Longer still does not make it any higher.
+        assert_eq!(size_of(&sentence.repeat(31), &[]).0, full);
+
+        let actions = [("default", ""), ("yes", "Annehmen"), ("no", "Ablehnen")];
+        let (with_buttons, mut store) = size_of("Anruf", &actions);
+        assert!(with_buttons > one);
+        let zone = |store: &NotificationStore, idx: usize| {
+            let zones = store.hit_zones.iter();
+            let mut zones = zones.filter(|(_, h)| *h == ToastHit::Action(1, idx));
+            zones.next().unwrap().0
+        };
+        let (yes, no) = (zone(&store, 0), zone(&store, 1));
+        assert!(yes.x + yes.w < no.x && yes.y == no.y);
+        store.activate(ToastHit::Action(1, 1));
+        assert_eq!(
+            store.take_signals()[0],
+            NotifySignal::ActionInvoked {
+                id: 1,
+                key: "no".into()
+            }
+        );
+        // Labels far too long still leave every button its place on the card.
+        let long = "Sehr lange Beschriftung ohne Ende";
+        let (_, store) = size_of("x", &[("a", long), ("b", long), ("c", "OK")]);
+        let last = zone(&store, 2);
+        assert!(zone(&store, 0).x > 0 && zone(&store, 1).x + zone(&store, 1).w < last.x);
+        assert!(last.w >= (68.0 * vexel_ui::ui_layout_scale(3.0)) as i32);
     }
 
     #[test]

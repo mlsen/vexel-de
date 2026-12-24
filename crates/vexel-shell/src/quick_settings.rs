@@ -5,7 +5,9 @@ use vexel_protocol::sys::power::PowerProfile;
 use vexel_protocol::{Appearance, Theme};
 use vexel_ui::{ui_layout_scale, Canvas, Color, TextAlign, TextEngine, TextStyle};
 
-use crate::notifications::{NotificationItem, Urgency};
+use crate::notifications::{
+    draw_action_buttons, NotificationItem, Urgency, BODY_LINE_SPACING, BUTTONS_PER_ROW, BUTTON_H,
+};
 use crate::system::{NetKind, SystemStatus};
 use crate::taskbar::HitRect;
 
@@ -24,6 +26,23 @@ const NOTIF_ROW_H: f32 = 48.0;
 const NOTIF_ROW_GAP: f32 = 6.0;
 /// Rows the panel makes room for when the screen is tall enough.
 const NOTIF_ROWS_WANTED: f32 = 3.0;
+
+/// Height of a row of the notification list and of the texts in it (pixels, the texts only
+/// for a notification shown in full).
+struct NotifRow {
+    h: i32,
+    sum_h: i32,
+    sub_h: i32,
+}
+
+/// What stands below the summary.
+fn notification_text(item: &NotificationItem) -> &str {
+    if item.body.is_empty() {
+        &item.app_name
+    } else {
+        &item.body
+    }
+}
 
 /// Which optional parts of the main view are shown. On a short screen the ones that are also
 /// reachable elsewhere give way, so that the notifications below them stay usable.
@@ -116,6 +135,10 @@ pub enum QuickSettingsHit {
     ClearNotifications,
     /// Click on a notification that has an action (runs it, then removes the entry).
     ActivateNotification(u32),
+    /// One of the buttons of an opened notification (see [`NotificationItem::button_labels`]).
+    NotificationAction(u32, usize),
+    /// Shows the whole notification, or only its first line again.
+    ToggleNotification(u32),
     DismissNotification(u32),
     // Network sub-view
     NetRescan,
@@ -143,6 +166,8 @@ pub struct QuickSettingsState {
     /// Notification list offset and its limit from the last render, in logical pixels.
     pub notif_scroll: f64,
     notif_scroll_max: f64,
+    /// Notifications shown in full.
+    expanded_notifs: Vec<u32>,
     /// First shown row of the Wi-Fi / Bluetooth list and its limit from the last render.
     pub sub_scroll: usize,
     sub_scroll_max: usize,
@@ -179,6 +204,7 @@ impl QuickSettingsState {
             dragging_brightness: false,
             notif_scroll: 0.0,
             notif_scroll_max: 0.0,
+            expanded_notifs: Vec::new(),
             sub_scroll: 0,
             sub_scroll_max: 0,
             list_backdrop: None,
@@ -207,6 +233,14 @@ impl QuickSettingsState {
             .sub_scroll
             .saturating_add_signed(delta)
             .min(self.sub_scroll_max);
+    }
+
+    pub fn toggle_notification(&mut self, id: u32) {
+        let before = self.expanded_notifs.len();
+        self.expanded_notifs.retain(|n| *n != id);
+        if self.expanded_notifs.len() == before {
+            self.expanded_notifs.push(id);
+        }
     }
 
     /// Scrolls the notification list by `delta` logical pixels.
@@ -1519,7 +1553,66 @@ impl QuickSettingsState {
         } else {
             let row_h = (NOTIF_ROW_H * s).round() as i32;
             let row_gap = (NOTIF_ROW_GAP * s).round() as i32;
-            let content_h = notifications.len() as i32 * (row_h + row_gap) - row_gap;
+            let sum_style = TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: body_sz,
+                bold: true,
+                color: text_pri,
+                align: TextAlign::Left,
+            };
+            let sub_style = TextStyle {
+                font_family: Some(&ui_font),
+                monospace: false,
+                size: small_sz,
+                bold: false,
+                color: text_sec,
+                align: TextAlign::Left,
+            };
+            let btn_step = ((BUTTON_H + 5.0) * s).round() as i32;
+            // Text widths and the height of every row for cards of a given width.
+            let widths = |card_w: i32| {
+                (
+                    (card_w - (104.0 * s).round() as i32).max(24),
+                    (card_w - (22.0 * s).round() as i32).max(24),
+                )
+            };
+            let measure = |text: &mut TextEngine, card_w: i32| -> Vec<NotifRow> {
+                let (sum_w, sub_w) = widths(card_w);
+                notifications
+                    .iter()
+                    .map(|item| {
+                        if !self.expanded_notifs.contains(&item.id) {
+                            return NotifRow {
+                                h: row_h,
+                                sum_h: 0,
+                                sub_h: 0,
+                            };
+                        }
+                        let sum_h =
+                            text.measure_wrapped_height(&item.summary, sum_w, 1.25, sum_style);
+                        let sub = notification_text(item);
+                        let sub_h =
+                            text.measure_wrapped_height(sub, sub_w, BODY_LINE_SPACING, sub_style);
+                        let btn_rows = item.button_labels().len().div_ceil(BUTTONS_PER_ROW) as i32;
+                        let h = (14.0 * s).round() as i32 + sum_h + sub_h + btn_rows * btn_step;
+                        NotifRow {
+                            h: h.max(row_h),
+                            sum_h,
+                            sub_h,
+                        }
+                    })
+                    .collect()
+            };
+            let total =
+                |rows: &[NotifRow]| rows.iter().map(|r| r.h + row_gap).sum::<i32>() - row_gap;
+            let mut rows = measure(text, inner_w);
+            let mut content_h = total(&rows);
+            if content_h > rem_h {
+                // Room for the scrollbar makes the cards narrower.
+                rows = measure(text, (inner_w - (8.0 * s).round() as i32).max(60));
+                content_h = total(&rows).max(rem_h + 1);
+            }
             self.notif_scroll_max = (content_h - rem_h).max(0) as f64 / buf_scale as f64;
             self.notif_scroll = self.notif_scroll.min(self.notif_scroll_max);
             let has_sb = content_h > rem_h;
@@ -1542,7 +1635,9 @@ impl QuickSettingsState {
             };
             y -= (self.notif_scroll * buf_scale as f64).round() as i32;
 
-            for item in notifications {
+            let (sum_w, sub_w) = widths(card_w);
+            for (item, row) in notifications.iter().zip(rows) {
+                let row_h = row.h;
                 if y + row_h <= list_top_y {
                     y += row_h + row_gap;
                     continue;
@@ -1564,15 +1659,28 @@ impl QuickSettingsState {
                     w: dismiss_w,
                     h: dismiss_h,
                 };
-                // The `×` always dismisses; the row itself runs the notification's action
-                // when it has one.
-                let hit = QuickSettingsHit::DismissNotification(item.id);
-                let row_hit = if item.is_activatable() {
-                    QuickSettingsHit::ActivateNotification(item.id)
-                } else {
-                    hit.clone()
+                // Only the `×` dismisses. The row runs the notification's action when it has
+                // one; the others open to show what does not fit, as does the arrow.
+                let expanded = self.expanded_notifs.contains(&item.id);
+                let sub_txt = notification_text(item);
+                let labels = item.button_labels();
+                let expandable = expanded
+                    || !labels.is_empty()
+                    || sub_txt.contains('\n')
+                    || text.measure_width(&item.summary, sum_style) > sum_w as f32
+                    || text.measure_width(sub_txt, sub_style) > sub_w as f32;
+                let toggle_rect = HitRect {
+                    x: dismiss_rect.x - dismiss_w,
+                    ..dismiss_rect
                 };
-                let row_hovered = self.hovered.as_ref() == Some(&row_hit);
+                let hit = QuickSettingsHit::DismissNotification(item.id);
+                let toggle_hit = QuickSettingsHit::ToggleNotification(item.id);
+                let row_hit = if item.is_activatable() {
+                    Some(QuickSettingsHit::ActivateNotification(item.id))
+                } else {
+                    expandable.then(|| toggle_hit.clone())
+                };
+                let row_hovered = row_hit.is_some() && self.hovered == row_hit;
                 let hovered = self.hovered.as_ref() == Some(&hit);
                 canvas.fill_rounded_rect(
                     rect.x as f32,
@@ -1610,27 +1718,101 @@ impl QuickSettingsState {
                 );
 
                 let tx = rect.x + (12.0 * s).round() as i32;
-                let tw = rect.w - (82.0 * s).round() as i32;
-                text.draw_text_ellipsized(
-                    canvas,
-                    &item.summary,
-                    tx,
-                    rect.y + (5.0 * s).round() as i32,
-                    tw.max(24),
-                    (19.0 * s).round() as i32,
-                    TextStyle {
-                        font_family: Some(&ui_font),
-                        monospace: false,
-                        size: body_sz,
-                        bold: true,
-                        color: text_pri,
-                        align: TextAlign::Left,
-                    },
-                );
+                let top = rect.y + (5.0 * s).round() as i32;
+                if expanded {
+                    text.draw_text_wrapped(
+                        canvas,
+                        &item.summary,
+                        tx,
+                        top,
+                        sum_w,
+                        row.sum_h,
+                        1.25,
+                        sum_style,
+                    );
+                    text.draw_text_wrapped(
+                        canvas,
+                        sub_txt,
+                        tx,
+                        top + row.sum_h + (2.0 * s).round() as i32,
+                        sub_w,
+                        row.sub_h,
+                        BODY_LINE_SPACING,
+                        sub_style,
+                    );
+                    let mut btn_y = top + row.sum_h + row.sub_h + (7.0 * s).round() as i32;
+                    for (row_idx, chunk) in labels.chunks(BUTTONS_PER_ROW).enumerate() {
+                        let first = row_idx * BUTTONS_PER_ROW;
+                        let hovered = match self.hovered {
+                            Some(QuickSettingsHit::NotificationAction(id, idx))
+                                if id == item.id && idx >= first =>
+                            {
+                                Some(idx - first)
+                            }
+                            _ => None,
+                        };
+                        let buttons = draw_action_buttons(
+                            canvas,
+                            text,
+                            theme,
+                            chunk,
+                            rect.x + rect.w - (8.0 * s).round() as i32,
+                            btn_y,
+                            sub_w,
+                            s,
+                            hovered,
+                        );
+                        for (idx, zone) in buttons.into_iter().enumerate() {
+                            if let Some(zone) = zone.clip_y(list_top_y, list_bottom_y) {
+                                self.hit_zones.push((
+                                    zone,
+                                    QuickSettingsHit::NotificationAction(item.id, first + idx),
+                                ));
+                            }
+                        }
+                        btn_y += btn_step;
+                    }
+                } else {
+                    text.draw_text_ellipsized(
+                        canvas,
+                        &item.summary,
+                        tx,
+                        top,
+                        sum_w,
+                        (19.0 * s).round() as i32,
+                        sum_style,
+                    );
+                    text.draw_text_ellipsized(
+                        canvas,
+                        &sub_txt.replace('\n', " "),
+                        tx,
+                        rect.y + (24.0 * s).round() as i32,
+                        sub_w,
+                        (18.0 * s).round() as i32,
+                        sub_style,
+                    );
+                }
+                if expandable {
+                    let hot = self.hovered.as_ref() == Some(&toggle_hit);
+                    text.draw_text(
+                        canvas,
+                        if expanded { "▴" } else { "▾" },
+                        toggle_rect.x,
+                        toggle_rect.y,
+                        toggle_rect.w,
+                        toggle_rect.h,
+                        TextStyle {
+                            size: body_sz * 1.3,
+                            color: if hot { text_pri } else { text_mut },
+                            align: TextAlign::Center,
+                            ..sum_style
+                        },
+                    );
+                }
                 text.draw_text(
                     canvas,
                     &item.timestamp,
-                    dismiss_rect.x - (42.0 * s).round() as i32,
+                    toggle_rect.x - (40.0 * s).round() as i32,
                     rect.y + (6.0 * s).round() as i32,
                     (38.0 * s).round() as i32,
                     (17.0 * s).round() as i32,
@@ -1670,30 +1852,12 @@ impl QuickSettingsState {
                         align: TextAlign::Center,
                     },
                 );
-                let sub_txt = if !item.body.is_empty() {
-                    item.body.as_str()
-                } else {
-                    item.app_name.as_str()
-                };
-                text.draw_text_ellipsized(
-                    canvas,
-                    sub_txt,
-                    tx,
-                    rect.y + (24.0 * s).round() as i32,
-                    (rect.w - (22.0 * s).round() as i32).max(24),
-                    (18.0 * s).round() as i32,
-                    TextStyle {
-                        font_family: Some(&ui_font),
-                        monospace: false,
-                        size: small_sz,
-                        bold: false,
-                        color: text_sec,
-                        align: TextAlign::Left,
-                    },
-                );
-
-                for (zone, hit) in [(dismiss_rect, hit), (rect, row_hit)] {
-                    if let Some(zone) = zone.clip_y(list_top_y, list_bottom_y) {
+                for (zone, hit) in [
+                    (dismiss_rect, Some(hit)),
+                    (toggle_rect, expandable.then_some(toggle_hit)),
+                    (rect, row_hit),
+                ] {
+                    if let (Some(zone), Some(hit)) = (zone.clip_y(list_top_y, list_bottom_y), hit) {
                         self.hit_zones.push((zone, hit));
                     }
                 }
@@ -3770,7 +3934,7 @@ mod tests {
                 0,
                 "App".into(),
                 format!("Message {id}"),
-                "Text".into(),
+                "Text\nmore text".into(),
                 Urgency::Normal,
                 None,
                 5000,
@@ -3825,7 +3989,7 @@ mod tests {
             let mut whole = Vec::new();
             let mut any = Vec::new();
             for (rect, hit) in &self.state.hit_zones {
-                if let QuickSettingsHit::DismissNotification(id) = hit {
+                if let QuickSettingsHit::ToggleNotification(id) = hit {
                     if rect.w > area.w / 2 {
                         assert!(rect.y >= area.y && rect.y + rect.h <= area.y + area.h);
                         any.push(*id);
@@ -3864,6 +4028,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_notification_opens_to_its_whole_text_and_all_actions() {
+        use crate::notifications::NotificationEvent;
+        let long = "One sentence of a long message. ".repeat(30);
+        let mut store = NotificationStore::new();
+        for (id, body, actions) in [
+            (1, long.as_str(), vec![]),
+            (2, "Call", vec![("yes", "Accept"), ("no", "Decline")]),
+            (3, "Short", vec![]),
+            (4, "Mail", vec![("default", "")]),
+        ] {
+            store.apply_event(NotificationEvent::Added {
+                id,
+                replaces_id: 0,
+                app_name: "App".into(),
+                summary: format!("Message {id}"),
+                body: body.into(),
+                urgency: Urgency::Normal,
+                actions: actions
+                    .iter()
+                    .map(|(k, l)| (k.to_string(), l.to_string()))
+                    .collect(),
+                transient: false,
+                timeout_ms: -1,
+            });
+        }
+        let mut panel = Panel::new(laptop(false), 1024, 1.0);
+        panel.render(&store);
+        let zones = |panel: &Panel, hit: &QuickSettingsHit| -> Vec<HitRect> {
+            let zones = panel.state.hit_zones.iter();
+            zones.filter(|(_, h)| h == hit).map(|(r, _)| *r).collect()
+        };
+        let toggle = QuickSettingsHit::ToggleNotification;
+        let row_at = |panel: &Panel, id: u32| {
+            // Left part of the row, next to the `×` of the notification.
+            let x = zones(panel, &QuickSettingsHit::DismissNotification(id))[0];
+            let left = panel.state.notif_area_rect.unwrap().x + 20;
+            let s = panel.state.render_scale as f64;
+            panel
+                .state
+                .hit_test(left as f64 / s, (x.y + x.h / 2) as f64 / s)
+        };
+        // Newest first: 4 opens its program, 3 has nothing more to show, 2 has buttons.
+        assert_eq!(
+            row_at(&panel, 4),
+            Some(QuickSettingsHit::ActivateNotification(4))
+        );
+        assert_eq!(row_at(&panel, 3), None);
+        assert_eq!(row_at(&panel, 2), Some(toggle(2)));
+        let action = |idx| QuickSettingsHit::NotificationAction(2, idx);
+        assert!(zones(&panel, &action(0)).is_empty());
+
+        panel.state.toggle_notification(2);
+        panel.render(&store);
+        let (yes, no) = (zones(&panel, &action(0))[0], zones(&panel, &action(1))[0]);
+        assert!(yes.x + yes.w <= no.x);
+        assert_eq!(yes.y, no.y);
+        panel.state.toggle_notification(2);
+        panel.render(&store);
+
+        // The long one needs several times the height of a row, all of it can be scrolled to.
+        let before = panel.state.notif_scroll_max;
+        panel.state.toggle_notification(1);
+        panel.render(&store);
+        let row_h = (NOTIF_ROW_H * ui_layout_scale(1.0)) as f64;
+        assert!(panel.state.notif_scroll_max > before + 3.0 * row_h);
+        panel.state.scroll_notifications(1e6);
+        panel.render(&store);
+        assert_eq!(panel.state.notif_scroll, panel.state.notif_scroll_max);
+        assert!(zones(&panel, &toggle(1)).iter().any(|r| r.h as f64 > row_h));
+        panel.state.toggle_notification(1);
+        panel.render(&store);
+        assert_eq!(panel.state.notif_scroll_max, before);
     }
 
     #[test]
