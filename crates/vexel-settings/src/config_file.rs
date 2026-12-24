@@ -271,6 +271,66 @@ mod tests {
         assert_eq!(config.keybinds, on_disk.keybinds);
     }
 
+    /// The merge goes through JSON; a value that did not survive that would silently undo
+    /// what was edited by hand.
+    #[test]
+    fn every_kind_of_setting_survives_the_merge() {
+        use vexel_protocol::{OutputConfig, OutputTransform, SnapZone, WindowRule};
+        let binds = r#"
+keybinds {
+    bind "Super+E" { spawn "nvim \"a b\""; }
+    bind "Super+Alt+Left" { snap "top-left"; }
+    unbind "Super+Space"
+}
+"#;
+        let (_dir, mut file, mut config) = open("full", "");
+        let mut by_hand = VexelConfig::from_kdl_str_over(binds, file.base()).unwrap();
+        assert_ne!(by_hand.keybinds, config.keybinds);
+        by_hand.theme = "catppuccin-mocha".into();
+        by_hand.locale = Some("de".into());
+        by_hand.ui_scale = Some(1.35);
+        by_hand.wallpaper = Some("/home/u/Bilder/Bärlauch.png".into());
+        by_hand.input.pointer.accel_speed = 0.35;
+        by_hand.terminal.opacity = 0.92;
+        by_hand.night_light_temp_k = 3600;
+        by_hand.idle_lock_secs = Some(300);
+        by_hand.outputs.insert(
+            "HDMI-A-1".into(),
+            OutputConfig {
+                scale: Some(1.15),
+                x: Some(-1920),
+                y: Some(200),
+                transform: OutputTransform::Rotate90,
+                primary: true,
+                mode: Some("3840x2160@60".into()),
+            },
+        );
+        let docked = by_hand.outputs.clone();
+        by_hand.output_profiles.insert("eDP-1@BOE".into(), docked);
+        by_hand.window_rules.push(WindowRule {
+            app_id: Some("pavucontrol".into()),
+            title: None,
+            floating: Some(true),
+            center: None,
+            desktop: Some(2),
+            sticky: None,
+            snap: Some(SnapZone::TopLeft),
+            width: Some(820),
+            height: Some(540),
+            ssd: Some(false),
+        });
+        let written = by_hand.to_kdl_string_over(file.base());
+        std::fs::write(file.path(), &written).unwrap();
+
+        config.desktops = 7;
+        file.save(&mut config).unwrap();
+        by_hand.desktops = 7;
+        assert_eq!(
+            std::fs::read_to_string(file.path()).unwrap(),
+            by_hand.to_kdl_string_over(file.base())
+        );
+    }
+
     #[test]
     fn a_broken_file_is_kept_as_a_copy() {
         let (_dir, mut file, mut config) = open("broken", "ui { desktops 3; }\n");
