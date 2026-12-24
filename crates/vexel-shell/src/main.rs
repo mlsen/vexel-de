@@ -2909,6 +2909,10 @@ fn main() {
             app.osd = None;
         }
 
+        if let Some(ov) = &mut app.overlay {
+            ov.dirty |= ov.state.expire_power_confirm();
+        }
+
         // WM pushes windows_changed/theme_changed/layout_changed over vexel-shell.sock;
         // clock, telemetry and the rare fallback polls run on their own deadlines.
         app.periodic_tick();
@@ -2976,6 +2980,13 @@ fn main() {
                 if let Some(left) = app.notifications.until_next_expiry() {
                     idle_ms = idle_ms.min((left.as_millis().min(i32::MAX as u128) as i32).max(10));
                 }
+            }
+            if let Some(left) = app
+                .overlay
+                .as_ref()
+                .and_then(|o| o.state.power_confirm_left())
+            {
+                idle_ms = idle_ms.min(left.as_millis() as i32 + 1);
             }
             if app.pending_thumb.is_some() {
                 idle_ms = idle_ms.min(8);

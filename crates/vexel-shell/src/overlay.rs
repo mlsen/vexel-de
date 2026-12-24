@@ -11,6 +11,9 @@ use crate::emoji::{search_emojis, EmojiEntry};
 use crate::ipc_client;
 use crate::taskbar::HitRect;
 
+/// How long the question before switching off, restarting or logging out stands.
+const POWER_CONFIRM: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
     Launcher,
@@ -343,13 +346,30 @@ impl OverlayState {
             return true;
         }
         if let Some((armed, at)) = self.confirm_power {
-            if armed == cmd && at.elapsed() <= Duration::from_secs(5) {
+            if armed == cmd && at.elapsed() <= POWER_CONFIRM {
                 self.confirm_power = None;
                 return true;
             }
         }
         self.confirm_power = Some((cmd, Instant::now()));
         false
+    }
+
+    /// Whether `cmd` waits for its confirmation: doing it once more runs it.
+    fn power_armed(&self, cmd: &str) -> bool {
+        self.confirm_power
+            .is_some_and(|(armed, at)| armed == cmd && at.elapsed() <= POWER_CONFIRM)
+    }
+
+    /// Time until the question about a power action goes away.
+    pub fn power_confirm_left(&self) -> Option<Duration> {
+        self.confirm_power
+            .map(|(_, at)| POWER_CONFIRM.saturating_sub(at.elapsed()))
+    }
+
+    /// Takes the question back once its time is up. Returns `true` if it has to be redrawn.
+    pub fn expire_power_confirm(&mut self) -> bool {
+        self.power_confirm_left() == Some(Duration::ZERO) && self.confirm_power.take().is_some()
     }
 
     pub fn logical_size(&self) -> (u32, u32) {
@@ -1239,15 +1259,18 @@ impl OverlayState {
                 h: row_h,
             };
             let is_sel = idx == self.selected;
+            let armed =
+                matches!(item.action, OverlayAction::PowerAction(cmd) if self.power_armed(cmd));
+            let row_accent = if armed { err_col } else { accent };
 
-            if is_sel {
+            if is_sel || armed {
                 canvas.fill_rounded_rect(
                     rect.x as f32,
                     rect.y as f32,
                     rect.w as f32,
                     rect.h as f32,
                     9.0 * s,
-                    accent.with_alpha(if is_dark { 38 } else { 26 }),
+                    row_accent.with_alpha(if is_dark { 38 } else { 26 }),
                 );
                 // Left 3px accent indicator bar (stays cleanly inside the 9px corner curve)
                 let bar_w = (3.0 * s).max(2.0);
@@ -1261,7 +1284,7 @@ impl OverlayState {
                     bar_w,
                     bar_w,
                     0.0,
-                    accent,
+                    row_accent,
                 );
             }
 
@@ -1368,7 +1391,7 @@ impl OverlayState {
                     monospace: false,
                     size: 10.8 * s,
                     bold: true,
-                    color: accent,
+                    color: row_accent,
                     align: TextAlign::Right,
                 };
                 let mini_h = (18.0 * s).round() as i32;
@@ -1377,7 +1400,7 @@ impl OverlayState {
                 let mini_y = rect.y + (rect.h - mini_h) / 2;
                 draw_kbd_chip(
                     canvas, text, mini_x, mini_y, mini_w, mini_h, "↵", &mono_font, s, kbd_bg,
-                    kbd_border, accent,
+                    kbd_border, row_accent,
                 );
                 let act_w = text.measure_width(&action_lbl, act_style).ceil() as i32;
                 let act_x = mini_x - (5.0 * s).round() as i32 - act_w;
@@ -1439,9 +1462,10 @@ impl OverlayState {
                     align: TextAlign::Left,
                 },
             );
+            let confirm = armed.then(|| vexel_i18n::t("shell.overlay.power_confirm"));
             text.draw_text_ellipsized(
                 canvas,
-                &item.subtitle,
+                confirm.as_deref().unwrap_or(&item.subtitle),
                 tx,
                 rect.y + top_h - (1.0 * s).round() as i32,
                 tw,
@@ -1450,8 +1474,14 @@ impl OverlayState {
                     font_family: Some(&ui_font),
                     monospace: false,
                     size: 11.0 * s,
-                    bold: false,
-                    color: if is_sel { text_sec } else { text_mut },
+                    bold: armed,
+                    color: if armed {
+                        err_col
+                    } else if is_sel {
+                        text_sec
+                    } else {
+                        text_mut
+                    },
                     align: TextAlign::Left,
                 },
             );
@@ -1614,10 +1644,7 @@ impl OverlayState {
         let p_y = foot_y + (foot_h - p_h) / 2;
         for (p_idx, (label, cmd, danger)) in self.power_items.iter().enumerate() {
             let danger = *danger;
-            let armed = self
-                .confirm_power
-                .map(|(c, at)| c == *cmd && at.elapsed() <= Duration::from_secs(5))
-                .unwrap_or(false);
+            let armed = self.power_armed(cmd);
             let rect = HitRect {
                 x: pad + (p_idx as i32) * (p_w + p_gap),
                 y: p_y,
@@ -2391,6 +2418,43 @@ mod tests {
         // Scrolling to the end still shows the last item.
         state.scroll_by(100);
         assert!(state.items.len() <= state.scroll_offset + state.visible_rows());
+    }
+
+    #[test]
+    fn launcher_shows_the_question_before_a_power_action() {
+        let theme = Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml"))
+            .expect("parse catppuccin-mocha theme");
+        let mut text = TextEngine::new();
+        let mut icons = IconLoader::new();
+        let mut state = OverlayState::new(OverlayKind::Launcher, &[], &[]);
+        state.input.set_text("> poweroff");
+        state.query_changed(&[], &[]);
+        assert!(matches!(
+            state.items[0].action,
+            OverlayAction::PowerAction("poweroff")
+        ));
+        let mut draw = |state: &mut OverlayState| {
+            let (w, h) = state.logical_size();
+            let mut canvas = Canvas::new(w, h).unwrap();
+            state.render(&mut canvas, &mut text, &mut icons, &theme, 1.0);
+            canvas.as_rgba_bytes().to_vec()
+        };
+        let before = draw(&mut state);
+        assert_eq!(state.power_confirm_left(), None);
+
+        assert!(!state.check_or_arm_power_confirm("poweroff"));
+        assert!(draw(&mut state) != before, "the question is not visible");
+        assert!(state.power_confirm_left().unwrap() > Duration::ZERO);
+        assert!(!state.expire_power_confirm());
+
+        // Time is up: the question goes away, and the next Enter asks again.
+        state.confirm_power = Instant::now()
+            .checked_sub(POWER_CONFIRM + Duration::from_millis(1))
+            .map(|at| ("poweroff", at));
+        assert!(state.expire_power_confirm());
+        assert!(draw(&mut state) == before);
+        assert!(!state.check_or_arm_power_confirm("poweroff"));
+        assert!(state.check_or_arm_power_confirm("poweroff"));
     }
 
     #[test]
