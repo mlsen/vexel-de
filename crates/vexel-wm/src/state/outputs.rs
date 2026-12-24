@@ -25,9 +25,20 @@ pub(super) fn close_layout_gaps(rects: &mut [Rect]) {
     while !open.is_empty() {
         // The monitor closest to those already in place goes next, next to that neighbour.
         let distance = |&(idx, anchor): &(usize, usize)| {
-            let (dx, dy) = gap(&rects[anchor], &rects[idx]);
+            let (a, r) = (rects[anchor], rects[idx]);
+            let (dx, dy) = gap(&a, &r);
+            // The pointer does not get across where only the corners meet: a neighbour with a
+            // real edge comes first unless it is far away.
+            let corner = if (dx, dy) == (0, 0) {
+                a.size.w.min(a.size.h).min(r.size.w).min(r.size.h)
+            } else {
+                0
+            };
             let apart = wanted[idx].loc - wanted[anchor].loc;
-            (dx.max(0) + dy.max(0), apart.x.abs() + apart.y.abs())
+            (
+                dx.max(0) + dy.max(0) + corner,
+                apart.x.abs() + apart.y.abs(),
+            )
         };
         let Some((idx, anchor)) = open
             .iter()
@@ -41,28 +52,32 @@ pub(super) fn close_layout_gaps(rects: &mut [Rect]) {
         let a = rects[anchor];
         let r = &mut rects[idx];
         let (dx, dy) = gap(&a, r);
+        // Diagonally apart: meeting at the corner is not enough to get across.
+        let shared_x = if dy == 0 {
+            a.size.w.min(r.size.w) / 4
+        } else {
+            0
+        };
+        let shared_y = if dx >= 0 {
+            a.size.h.min(r.size.h) / 4
+        } else {
+            0
+        };
         if dx > 0 {
-            r.loc.x += if r.loc.x > a.loc.x { -dx } else { dx };
+            let by = dx + shared_x;
+            r.loc.x += if r.loc.x > a.loc.x { -by } else { by };
         }
         if dy > 0 {
-            // Diagonally apart: meeting at the corner is not enough to get across.
-            let shared = if dx > 0 {
-                a.size.h.min(r.size.h) / 4
-            } else {
-                0
-            };
-            r.loc.y += if r.loc.y > a.loc.y {
-                -dy - shared
-            } else {
-                dy + shared
-            };
+            let by = dy + shared_y;
+            r.loc.y += if r.loc.y > a.loc.y { -by } else { by };
         }
 
+        let covers = |rects: &[Rect], other: usize| {
+            let (dx, dy) = gap(&rects[other], &rects[idx]);
+            dx < 0 && dy < 0 && wanted[other].loc != wanted[idx].loc
+        };
         for _ in 0..settled.len() {
-            let Some(&other) = settled.iter().find(|&&other| {
-                let (dx, dy) = gap(&rects[other], &rects[idx]);
-                dx < 0 && dy < 0 && wanted[other].loc != wanted[idx].loc
-            }) else {
+            let Some(&other) = settled.iter().find(|&&other| covers(rects, other)) else {
                 break;
             };
             // Where it was put tells the side it belongs to.
@@ -84,6 +99,17 @@ pub(super) fn close_layout_gaps(rects: &mut [Rect]) {
                 } else {
                     o.loc.y + o.size.h
                 };
+            }
+        }
+        if settled.iter().any(|&other| covers(rects, other)) {
+            // No room between the others: it goes to the end of the row on its side.
+            let row = settled.iter().map(|&i| rects[i]);
+            if wanted[idx].loc.x < wanted[0].loc.x {
+                if let Some(end) = row.min_by_key(|o| o.loc.x) {
+                    rects[idx].loc = (end.loc.x - rects[idx].size.w, end.loc.y).into();
+                }
+            } else if let Some(end) = row.max_by_key(|o| o.loc.x + o.size.w) {
+                rects[idx].loc = (end.loc.x + end.size.w, end.loc.y).into();
             }
         }
         settled.push(idx);
@@ -594,5 +620,38 @@ mod tests {
             &[(0, 0, 2048, 1152), (2560, 1400, 2560, 1440)],
             &[(0, 0, 2048, 1152), (2048, 864, 2560, 1440)],
         );
+        check(
+            &[(0, 0, 640, 400), (773, -800, 1280, 800)],
+            &[(0, 0, 640, 400), (480, -800, 1280, 800)],
+        );
+        check(
+            &[(0, 0, 1440, 2560), (1440, -460, 640, 400)],
+            &[(0, 0, 1440, 2560), (1440, -300, 640, 400)],
+        );
+        // The one on the right shrank: the one below it follows, although it still touches
+        // the corner of the first.
+        check(
+            &[
+                (0, 0, 1920, 1080),
+                (1920, 0, 1280, 720),
+                (1920, 1080, 1440, 2560),
+            ],
+            &[
+                (0, 0, 1920, 1080),
+                (1920, 0, 1280, 720),
+                (1920, 720, 1440, 2560),
+            ],
+        );
+        // The far one on the left grew over the one in between: no overlap is left.
+        let mut r = rects(&[
+            (0, 0, 1920, 1080),
+            (-1280, 0, 853, 533),
+            (-5120, 0, 4800, 2700),
+        ]);
+        close_layout_gaps(&mut r);
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            let (dx, dy) = gap(&r[a], &r[b]);
+            assert!(dx >= 0 || dy >= 0, "{r:?}");
+        }
     }
 }
