@@ -2070,7 +2070,6 @@ nvidia_too_old = "Diese NVIDIA-Karte ist zu alt für NVIDIAs Treiber. Sie läuft
 [install.check]
 failed = "Auf den Datenträger wurde nichts geschrieben: Die Konfiguration für diesen Computer lässt sich so nicht bauen. Ändere die Auswahl unter Hardware & Profile und versuch es erneut. Grund: {reason}"
 nvidia_offline = "Auf den Datenträger wurde nichts geschrieben: Das Hardware-Profil dieses Computers bringt den NVIDIA-Treiber mit, und der liegt nicht auf dem Installationsmedium. Verbinde dich unter System-Check mit einem Netzwerk oder schalte das Profil unter Hardware & Profile aus."
-nvidia_offline = "Auf den Datenträger wurde nichts geschrieben: Das Hardware-Profil dieses Computers bringt den NVIDIA-Treiber mit, und der liegt nicht auf dem Installationsmedium. Verbinde dich unter System-Check mit einem Netzwerk oder schalte das Profil unter Hardware & Profile aus."
 
 [install.net]
 checking = "Netzwerk wird geprüft…"
