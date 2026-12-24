@@ -14,6 +14,17 @@ use crate::taskbar::HitRect;
 /// How long the question before switching off, restarting or logging out stands.
 const POWER_CONFIRM: Duration = Duration::from_secs(5);
 
+/// What the launcher can search: catalogue key of the name and the prefix that selects it.
+const MODES: [(&str, &str); 5] = [
+    ("shell.overlay.mode_all", ""),
+    ("shell.overlay.mode_cmd", "> "),
+    ("shell.overlay.mode_win", "@ "),
+    ("shell.overlay.mode_emoji", ": "),
+    ("shell.overlay.mode_calc", "= "),
+];
+const MODE_EMOJI: usize = 3;
+const MODE_CALC: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
     Launcher,
@@ -383,22 +394,20 @@ impl OverlayState {
         )
     }
 
-    pub fn mode_label(&self) -> &'static str {
+    /// Index in [`MODES`] of what is searched right now.
+    fn active_mode(&self) -> usize {
         if self.kind == OverlayKind::Emoji {
-            return "EMOJI";
+            return MODE_EMOJI;
         }
         let q = self.input.text().trim();
-        if q.starts_with(':') {
-            "EMOJI"
-        } else if q.starts_with('>') {
-            "CMD"
-        } else if q.starts_with('@') {
-            "WIN"
-        } else if q.starts_with('=') || evaluate_math(q).is_some() {
-            "CALC"
-        } else {
-            "ALL"
-        }
+        MODES
+            .iter()
+            .position(|(_, prefix)| !prefix.is_empty() && q.starts_with(prefix.trim_end()))
+            .unwrap_or(if evaluate_math(q).is_some() {
+                MODE_CALC
+            } else {
+                0
+            })
     }
 
     /// The search text changed: rebuilds the results and selects the best match, so Enter
@@ -966,7 +975,8 @@ impl OverlayState {
         );
 
         // Soft tinted mode chip on right (no harsh outline)
-        let mode_str = self.mode_label();
+        let active_mode = self.active_mode();
+        let mode_str = vexel_i18n::t(MODES[active_mode].0);
         let mode_style = TextStyle {
             font_family: Some(&mono_font),
             monospace: true,
@@ -975,7 +985,7 @@ impl OverlayState {
             color: accent,
             align: TextAlign::Center,
         };
-        let chip_w = (text.measure_width(mode_str, mode_style) + 16.0 * s)
+        let chip_w = (text.measure_width(&mode_str, mode_style) + 16.0 * s)
             .round()
             .max(38.0 * s) as i32;
         let chip_h = (22.0 * s).round() as i32;
@@ -989,7 +999,9 @@ impl OverlayState {
             6.0 * s,
             accent.with_alpha(if is_dark { 36 } else { 28 }),
         );
-        text.draw_text(canvas, mode_str, chip_x, chip_y, chip_w, chip_h, mode_style);
+        text.draw_text(
+            canvas, &mode_str, chip_x, chip_y, chip_w, chip_h, mode_style,
+        );
 
         // Borderless TextInput spanning between search icon and mode chip
         let input_x = pad_x + (26.0 * s).round() as i32;
@@ -1047,7 +1059,7 @@ impl OverlayState {
 
         rx -= (10.0 * s).round() as i32;
         // Enter copies in emoji/calc mode; it only "runs" things otherwise.
-        let run_lbl = if matches!(mode_str, "EMOJI" | "CALC") {
+        let run_lbl = if matches!(active_mode, MODE_EMOJI | MODE_CALC) {
             vexel_i18n::t("shell.overlay.action_copy")
         } else {
             vexel_i18n::t("shell.overlay.kbd_run")
@@ -1104,18 +1116,12 @@ impl OverlayState {
                 },
             );
         } else {
-            let modes: [(&str, String, &'static str); 5] = [
-                ("ALL", vexel_i18n::t("shell.overlay.mode_all"), ""),
-                ("CMD", vexel_i18n::t("shell.overlay.mode_cmd"), "> "),
-                ("WIN", vexel_i18n::t("shell.overlay.mode_win"), "@ "),
-                ("EMOJI", vexel_i18n::t("shell.overlay.mode_emoji"), ": "),
-                ("CALC", vexel_i18n::t("shell.overlay.mode_calc"), "= "),
-            ];
             let pill_h = (22.0 * s).round() as i32;
             let pill_y = foot_y + (foot_h - pill_h) / 2;
             let mut mx = foot_pad;
-            for (m_idx, (m_key, m_label, m_prefix)) in modes.iter().enumerate() {
-                let is_active = mode_str == *m_key;
+            for (m_idx, (m_key, m_prefix)) in MODES.iter().enumerate() {
+                let m_label = vexel_i18n::t(m_key);
+                let is_active = active_mode == m_idx;
                 let is_hov = self.hovered_mode == Some(m_idx);
                 let style = TextStyle {
                     font_family: Some(&ui_font),
@@ -1131,7 +1137,7 @@ impl OverlayState {
                     },
                     align: TextAlign::Center,
                 };
-                let pw = (text.measure_width(m_label, style) + 14.0 * s).round() as i32;
+                let pw = (text.measure_width(&m_label, style) + 14.0 * s).round() as i32;
                 if mx + pw > left_max_x {
                     break;
                 }
@@ -1160,7 +1166,7 @@ impl OverlayState {
                         surface.with_alpha(190),
                     );
                 }
-                text.draw_text(canvas, m_label, rect.x, rect.y, rect.w, rect.h, style);
+                text.draw_text(canvas, &m_label, rect.x, rect.y, rect.w, rect.h, style);
                 self.hit_modes.push((rect, *m_prefix));
                 mx += pw + (4.0 * s).round() as i32;
             }
@@ -2549,5 +2555,29 @@ mod tests {
             .items
             .iter()
             .all(|i| i.section == OverlaySection::Command && !i.title.starts_with('>')));
+    }
+
+    #[test]
+    fn the_search_field_names_the_mode_like_the_footer() {
+        let mut state = OverlayState::new(OverlayKind::Launcher, &[], &[]);
+        for (query, key) in [
+            ("", "mode_all"),
+            ("firefox", "mode_all"),
+            (">", "mode_cmd"),
+            ("> lock", "mode_cmd"),
+            ("@term", "mode_win"),
+            (":herz", "mode_emoji"),
+            ("= 2", "mode_calc"),
+            ("2 * 3", "mode_calc"),
+        ] {
+            state.input.set_text(query);
+            let (name, _) = MODES[state.active_mode()];
+            assert_eq!(name, format!("shell.overlay.{key}"), "{query}");
+        }
+        let emoji = OverlayState::new(OverlayKind::Emoji, &[], &[]);
+        assert_eq!(emoji.active_mode(), MODE_EMOJI);
+        for (key, _) in MODES {
+            assert_ne!(vexel_i18n::t(key), key);
+        }
     }
 }
