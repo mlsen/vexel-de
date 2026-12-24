@@ -1252,6 +1252,10 @@ impl EditorBuffer {
 }
 
 pub fn copy_to_wayland_clipboard(text: &str) {
+    // Tests run in the developer's session: its clipboard is not theirs.
+    if cfg!(test) {
+        return;
+    }
     let sock = vexel_protocol::ipc::default_socket_path();
     if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
         let req = vexel_protocol::IpcRequest::new(
