@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 
 use vexel_protocol::Theme;
 use vexel_ui::{
-    draw_confirm_modal, Canvas, Color, ScrollbarHit, ScrollbarMetrics, TextAlign, TextEngine,
-    TextInput, TextInputDrawResult, TextStyle, UiRect,
+    draw_confirm_modal, Canvas, Color, ModalFocus, ScrollbarHit, ScrollbarMetrics, TextAlign,
+    TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
 };
 
 use crate::metrics::{format_kib, ProcEntry, ProcSortCol, SystemSnapshot, UserServiceInfo};
@@ -75,6 +75,8 @@ pub struct ConfirmSignal<'a> {
     pub signal: &'a str,
     /// Target keeps the session alive: warn that ending it logs the user out
     pub session_critical: bool,
+    /// The button that Enter presses.
+    pub focus: ModalFocus,
 }
 
 pub struct TaskMgrRenderer {
@@ -564,6 +566,7 @@ impl TaskMgrRenderer {
                 self.hovered_confirm == Some(true),
                 self.hovered_confirm == Some(false),
             );
+            c.focus.draw(canvas, rects.0, rects.1, s, st.theme);
             self.confirm_rects = Some(rects);
         }
     }

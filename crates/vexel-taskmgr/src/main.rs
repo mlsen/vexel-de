@@ -32,8 +32,8 @@ use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme};
 use vexel_ui::{
-    query_wm_locale, Canvas, InputKey, KeyRepeater, ScrollbarHit, TextEngine, TextInput,
-    TextInputEvent,
+    query_wm_locale, Canvas, InputKey, KeyRepeater, ModalFocus, ModalKey, ScrollbarHit, TextEngine,
+    TextInput, TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -117,6 +117,8 @@ struct TaskMgrApp {
     paused_refresh: bool,
     /// Signal awaiting confirmation: (pid, start time, name, signal number, signal name)
     pending_kill: Option<(i32, u64, String, i32, String)>,
+    /// The button Enter presses in the dialog for `pending_kill`.
+    kill_focus: ModalFocus,
     dragging_scrollbar: Option<f32>,
     selected_pid: Option<i32>,
     /// Start time of the selected process as listed when it was selected; a different
@@ -328,7 +330,14 @@ impl TaskMgrApp {
             self.set_status(vexel_i18n::t("taskmgr.status_no_proc"));
             return;
         };
-        self.pending_kill = Some((pid, start, proc_name, libc::SIGKILL, "SIGKILL".to_string()));
+        self.ask_kill((pid, start, proc_name, libc::SIGKILL, "SIGKILL".to_string()));
+    }
+
+    /// Asks before sending a signal that costs unsaved work.
+    fn ask_kill(&mut self, kill: (i32, u64, String, i32, String)) {
+        self.pending_kill = Some(kill);
+        self.kill_focus = ModalFocus::initial(true);
+        self.key_repeater.clear();
         self.renderer.hovered_confirm = None;
         self.dirty = true;
     }
@@ -483,9 +492,7 @@ impl TaskMgrApp {
 
         // A stray `k` or Del must not take the whole session down: ask first
         if metrics::is_session_critical(pid, &proc_name) {
-            self.pending_kill = Some((pid, start, proc_name, sig, sig_name.to_string()));
-            self.renderer.hovered_confirm = None;
-            self.dirty = true;
+            self.ask_kill((pid, start, proc_name, sig, sig_name.to_string()));
             return;
         }
 
@@ -704,6 +711,7 @@ impl TaskMgrApp {
                 name: name.as_str(),
                 signal: sig_name.as_str(),
                 session_critical: metrics::is_session_critical(*pid, name),
+                focus: self.kill_focus,
             });
 
         let state = RenderState {
@@ -992,15 +1000,14 @@ impl KeyboardHandler for TaskMgrApp {
 
         // SIGKILL confirmation modal
         if self.pending_kill.is_some() {
-            match sym {
-                Keysym::Escape => {
+            match self.kill_focus.handle_keysym(sym.raw()) {
+                ModalKey::Confirm => self.execute_pending_kill(),
+                ModalKey::Cancel => {
                     self.pending_kill = None;
                     self.dirty = true;
                 }
-                Keysym::Return | Keysym::KP_Enter => {
-                    self.execute_pending_kill();
-                }
-                _ => {}
+                ModalKey::Moved => self.dirty = true,
+                ModalKey::Ignored => {}
             }
             return;
         }
@@ -1370,6 +1377,7 @@ fn main() {
         filter_focused: false,
         paused_refresh: false,
         pending_kill: None,
+        kill_focus: ModalFocus::Cancel,
         dragging_scrollbar: None,
         // Nothing is selected until the user picks a row: the list starts sorted by CPU, and
         // a stray `k` or Del would terminate whatever happens to be on top.
