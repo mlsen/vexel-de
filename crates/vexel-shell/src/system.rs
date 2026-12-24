@@ -39,6 +39,52 @@ pub struct BatteryStatus {
     pub full: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BatteryWarning {
+    Low,
+    Critical,
+}
+
+impl BatteryWarning {
+    fn for_percent(percent: u8) -> Option<Self> {
+        match percent {
+            0..=5 => Some(Self::Critical),
+            6..=15 => Some(Self::Low),
+            _ => None,
+        }
+    }
+}
+
+/// Remembers which warnings were given since the battery was last charged.
+#[derive(Debug, Default)]
+pub struct BatteryWatch {
+    warned: Option<BatteryWarning>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryNews {
+    /// Tell the user now; each warning comes once per discharge.
+    Warn(BatteryWarning),
+    /// The charger is in: the warning is settled.
+    Settled,
+}
+
+impl BatteryWatch {
+    pub fn update(&mut self, battery: Option<&BatteryStatus>) -> Option<BatteryNews> {
+        // No reading says nothing about the charger.
+        let battery = battery?;
+        if battery.charging || battery.full {
+            return self.warned.take().map(|_| BatteryNews::Settled);
+        }
+        let due = BatteryWarning::for_percent(battery.percent)?;
+        if self.warned >= Some(due) {
+            return None;
+        }
+        self.warned = Some(due);
+        Some(BatteryNews::Warn(due))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BluetoothStatus {
     pub available: bool,
@@ -506,6 +552,7 @@ fn run_sys_worker(
                     SysEvent::Media => reads.media = true,
                     SysEvent::Audio => reads.audio = true,
                     SysEvent::Power => reads.power = true,
+                    SysEvent::Battery => reads.battery = true,
                     SysEvent::Time => {
                         crate::time::mark_time_changed();
                         crate::wake::notify();
@@ -1359,6 +1406,37 @@ mod tests {
             ),
             Some(65)
         );
+    }
+
+    #[test]
+    fn a_running_down_battery_is_announced_once_per_level() {
+        let mut watch = BatteryWatch::default();
+        let mut at = |percent, charging| {
+            watch.update(Some(&BatteryStatus {
+                percent,
+                charging,
+                full: false,
+            }))
+        };
+        let low = Some(BatteryNews::Warn(BatteryWarning::Low));
+        let critical = Some(BatteryNews::Warn(BatteryWarning::Critical));
+        assert_eq!(at(16, false), None);
+        assert_eq!(at(15, false), low);
+        // Readings go up and down a little.
+        assert_eq!(at(16, false), None);
+        assert_eq!(at(15, false), None);
+        assert_eq!(at(6, false), None);
+        assert_eq!(at(5, false), critical);
+        assert_eq!(at(4, false), None);
+        assert_eq!(at(6, false), None);
+        // Charging settles it, and the next discharge warns again.
+        assert_eq!(at(6, true), Some(BatteryNews::Settled));
+        assert_eq!(at(7, true), None);
+        assert_eq!(at(5, false), critical);
+        assert_eq!(watch.update(None), None);
+
+        let mut desktop = BatteryWatch::default();
+        assert_eq!(desktop.update(None), None);
     }
 
     #[test]

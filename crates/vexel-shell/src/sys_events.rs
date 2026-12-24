@@ -3,7 +3,8 @@
 //! Instead of spawning `nmcli`, `bluetoothctl`, `playerctl`, `wpctl` and the Python
 //! `powerprofilesctl` every few seconds, the shell subscribes to change notifications:
 //!
-//! - **system bus:** `PropertiesChanged` from NetworkManager, BlueZ and power-profiles-daemon
+//! - **system bus:** `PropertiesChanged` from NetworkManager, BlueZ power-profiles-daemon
+//!   and UPower
 //! - **session bus:** MPRIS `PropertiesChanged` + player `NameOwnerChanged`
 //! - **audio:** one long-lived `pactl subscribe` child (works with PipeWire's pulse server)
 //!
@@ -29,6 +30,7 @@ pub enum SysEvent {
     Media,
     Audio,
     Power,
+    Battery,
     Time,
 }
 
@@ -41,6 +43,7 @@ pub struct EventCoverage {
     pub audio: AtomicBool,
     pub power: AtomicBool,
     pub time: AtomicBool,
+    pub battery: AtomicBool,
 }
 
 impl EventCoverage {
@@ -69,6 +72,8 @@ const PPD_UPOWER_RULE: &str = "type='signal',interface='org.freedesktop.DBus.Pro
     member='PropertiesChanged',path='/org/freedesktop/UPower/PowerProfiles'";
 const TIMEDATE_RULE: &str = "type='signal',interface='org.freedesktop.DBus.Properties',\
     member='PropertiesChanged',path='/org/freedesktop/timedate1'";
+const UPOWER_RULE: &str = "type='signal',sender='org.freedesktop.UPower',\
+    interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'";
 const MPRIS_PROPS_RULE: &str = "type='signal',interface='org.freedesktop.DBus.Properties',\
     member='PropertiesChanged',path='/org/mpris/MediaPlayer2'";
 const MPRIS_OWNER_RULE: &str = "type='signal',sender='org.freedesktop.DBus',\
@@ -98,6 +103,7 @@ where
                     (PPD_RULE, &cov.power),
                     (PPD_UPOWER_RULE, &cov.power),
                     (TIMEDATE_RULE, &cov.time),
+                    (UPOWER_RULE, &cov.battery),
                 ];
                 watch_bus(conn, &flags, classify_system_signal, &*emit);
                 for (_, flag) in flags {
@@ -215,6 +221,10 @@ pub fn classify_system_props(
             if hit(&["ActiveProfile"]) =>
         {
             Some(SysEvent::Power)
+        }
+        "org.freedesktop.UPower" if hit(&["OnBattery"]) => Some(SysEvent::Battery),
+        "org.freedesktop.UPower.Device" if hit(&["State", "Percentage", "IsPresent"]) => {
+            Some(SysEvent::Battery)
         }
         "org.freedesktop.timedate1" if hit(&["Timezone", "LocalRTC", "NTP", "TimeUSec"]) => {
             Some(SysEvent::Time)
@@ -379,6 +389,32 @@ mod tests {
         assert_eq!(
             classify_system_props("org.bluez.Adapter1", &HashMap::new(), &["Powered".into()]),
             Some(SysEvent::Bluetooth)
+        );
+        // Plugging in the charger shows at once; estimates that change all the time do not
+        // count.
+        assert_eq!(
+            classify_system_props(
+                "org.freedesktop.UPower",
+                &HashMap::new(),
+                &["OnBattery".into()]
+            ),
+            Some(SysEvent::Battery)
+        );
+        assert_eq!(
+            classify_system_props(
+                "org.freedesktop.UPower.Device",
+                &HashMap::new(),
+                &["EnergyRate".into(), "TimeToEmpty".into()]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_system_props(
+                "org.freedesktop.UPower.Device",
+                &HashMap::new(),
+                &["State".into()]
+            ),
+            Some(SysEvent::Battery)
         );
         assert_eq!(
             classify_system_props(

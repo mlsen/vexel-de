@@ -68,7 +68,9 @@ use crate::popup_menu::{
 use crate::quick_settings::{
     quick_settings_height, QuickSettingsHit, QuickSettingsState, QuickSettingsView, QS_WIDTH,
 };
-use crate::system::{NetKind, SystemStatus, SystemWorker};
+use crate::system::{
+    BatteryNews, BatteryWarning, BatteryWatch, NetKind, SystemStatus, SystemWorker,
+};
 use crate::taskbar::{PinnedAppEntry, TaskbarDragVisual, TaskbarHit, TaskbarState};
 use crate::time::local_clock_strings;
 use crate::tray::{TrayItem, TrayWorker};
@@ -274,6 +276,9 @@ struct ShellApp {
     notify_daemon: NotificationDaemonHandle,
     system_status: SystemStatus,
     sys_worker: SystemWorker,
+    battery_watch: BatteryWatch,
+    /// Id of the battery warning shown last, 0 if there is none.
+    battery_notification: u32,
     tray_items: Vec<TrayItem>,
     tray_worker: TrayWorker,
 
@@ -1311,6 +1316,7 @@ impl ShellApp {
             if next != self.system_status {
                 self.system_status = next;
                 self.sync_taskbar_status_fields();
+                self.warn_about_battery(qh);
                 if let Some(qs) = &mut self.quick_settings {
                     let desired_h = quick_settings_height(&self.system_status, qs.max_height);
                     if qs.height != desired_h {
@@ -1426,6 +1432,57 @@ impl ShellApp {
                 }
             }
         }
+    }
+
+    fn warn_about_battery(&mut self, qh: &QueueHandle<Self>) {
+        let news = self
+            .battery_watch
+            .update(self.system_status.battery.as_ref());
+        let Some(news) = news else {
+            return;
+        };
+        // The new notification takes the place of the last one.
+        let last = std::mem::take(&mut self.battery_notification);
+        match news {
+            BatteryNews::Settled => {
+                self.notifications.close(last);
+            }
+            BatteryNews::Warn(level) => {
+                let pct = self.system_status.battery.as_ref().map_or(0, |b| b.percent);
+                // The second one stays until it is dismissed or the charger is plugged in.
+                let (title, body, urgency, timeout_ms) = match level {
+                    BatteryWarning::Low => (
+                        "shell.battery_low",
+                        "shell.battery_low_body",
+                        Urgency::Normal,
+                        12_000,
+                    ),
+                    BatteryWarning::Critical => (
+                        "shell.battery_critical",
+                        "shell.battery_critical_body",
+                        Urgency::Critical,
+                        0,
+                    ),
+                };
+                let id = self.notify_daemon.alloc_id();
+                self.notifications.push(
+                    id,
+                    last,
+                    "VEXEL".to_string(),
+                    vexel_i18n::t(title),
+                    vexel_i18n::tf(body, &[("pct", &pct.to_string())]),
+                    urgency,
+                    None,
+                    timeout_ms,
+                );
+                self.battery_notification = id;
+            }
+        }
+        self.sync_taskbar_status_fields();
+        if let Some(qs) = &mut self.quick_settings {
+            qs.dirty = true;
+        }
+        self.sync_toast_surface(qh);
     }
 
     fn push_local_notification(
@@ -2841,6 +2898,8 @@ fn main() {
         notify_daemon,
         system_status,
         sys_worker,
+        battery_watch: BatteryWatch::default(),
+        battery_notification: 0,
         tray_items: Vec::new(),
         tray_worker,
         apps,
