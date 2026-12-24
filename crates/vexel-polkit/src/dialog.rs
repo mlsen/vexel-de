@@ -585,6 +585,9 @@ pub fn show_auth_prompt(
     layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
     layer.commit();
 
+    if let Some(locale) = vexel_ui::query_wm_locale() {
+        crate::follow_locale(&locale);
+    }
     let theme = query_wm_theme().unwrap_or_else(|| {
         Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
     });

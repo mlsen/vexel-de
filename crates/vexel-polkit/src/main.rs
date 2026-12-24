@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use vexel_protocol::ipc::LocaleStateInfo;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::zvariant::{OwnedValue, Value};
@@ -48,8 +49,11 @@ impl<T> Future for ThreadResultFuture<T> {
     }
 }
 
+/// The cancel flag of every request that is being answered, by cookie.
+type ActiveCancels = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
 struct PolkitAgent {
-    active_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active_cancels: ActiveCancels,
 }
 
 #[interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
@@ -180,7 +184,14 @@ impl PolkitAgent {
     }
 }
 
+/// Held while (un)registering, so that a restart of polkitd and a language change at the same
+/// moment do not get in each other's way.
+static REGISTRATION: Mutex<()> = Mutex::new(());
+
+/// Registers this process as the session's agent, in the active language: polkitd translates
+/// the message of each request into the language the agent registered with.
 fn register_with_authority(conn: &Connection) -> Result<(), String> {
+    let _guard = REGISTRATION.lock().unwrap_or_else(|e| e.into_inner());
     let proxy = zbus::blocking::Proxy::new(
         conn,
         "org.freedesktop.PolicyKit1",
@@ -204,6 +215,11 @@ fn register_with_authority(conn: &Connection) -> Result<(), String> {
     let locale = vexel_i18n::polkit_locale();
     let subject = (subject_kind, subject_details);
 
+    // polkitd refuses a second registration. This fails when there was none, which is fine.
+    let _ = proxy.call::<_, _, ()>(
+        "UnregisterAuthenticationAgent",
+        &(&subject, AGENT_OBJECT_PATH),
+    );
     proxy
         .call::<_, _, ()>(
             "RegisterAuthenticationAgent",
@@ -232,6 +248,72 @@ fn register_until_ok(conn: &Connection) {
                 }
                 attempt = attempt.saturating_add(1);
                 std::thread::sleep(Duration::from_secs(3));
+            }
+        }
+    }
+}
+
+/// Takes over the language of the desktop. Returns whether that changed anything.
+fn follow_locale(wm: &LocaleStateInfo) -> bool {
+    let current = (
+        vexel_i18n::configured_locale(),
+        vexel_i18n::current_locale(),
+    );
+    if current.0 == wm.configured && current.1 == wm.active {
+        return false;
+    }
+    if vexel_i18n::set_locale(&wm.configured) != wm.active {
+        vexel_i18n::set_locale(&wm.active);
+    }
+    (
+        vexel_i18n::configured_locale(),
+        vexel_i18n::current_locale(),
+    ) != current
+}
+
+/// Waits for language changes and registers again after each one. Sleeps in the kernel until
+/// the compositor reports a change of theme or language.
+fn watch_locale(conn: &Connection, active_cancels: &ActiveCancels) {
+    let mut appearance = vexel_ui::AppearanceWatcher::new();
+    let Some(fd) = appearance.fd() else {
+        warn!("cannot watch for language changes");
+        return;
+    };
+    let mut registered = vexel_i18n::polkit_locale();
+    loop {
+        if let Some(wm) = vexel_ui::query_wm_locale() {
+            if follow_locale(&wm) {
+                vexel_ui::mem::trim();
+            }
+        }
+        // An open dialog takes over the language too, so compare with what polkitd knows.
+        let locale = vexel_i18n::polkit_locale();
+        if locale != registered {
+            // Unregistering ends the requests that are being answered: wait for a quiet moment,
+            // and a little longer so that the reply to the last one is out.
+            let idle = || active_cancels.lock().is_ok_and(|map| map.is_empty());
+            loop {
+                let was_idle = idle();
+                std::thread::sleep(Duration::from_millis(500));
+                if was_idle && idle() {
+                    break;
+                }
+            }
+            info!(locale, "registering again in the new language");
+            register_until_ok(conn);
+            registered = locale;
+        }
+
+        while !appearance.changed() {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut pfd, 1, -1) } < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return;
             }
         }
     }
@@ -278,8 +360,9 @@ fn main() {
         }
     };
 
+    let active_cancels = ActiveCancels::default();
     let agent = PolkitAgent {
-        active_cancels: Arc::new(Mutex::new(HashMap::new())),
+        active_cancels: active_cancels.clone(),
     };
 
     if let Err(e) = conn.object_server().at(AGENT_OBJECT_PATH, agent) {
@@ -288,6 +371,14 @@ fn main() {
     }
 
     register_until_ok(&conn);
+
+    let locale_conn = conn.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("vexel-polkit-locale".into())
+        .spawn(move || watch_locale(&locale_conn, &active_cancels))
+    {
+        warn!("cannot watch for language changes: {e}");
+    }
 
     // polkitd forgets its agents when it restarts (package update, `nixos-rebuild switch`);
     // without registering again every later prompt would fail with "no agent" until the
@@ -314,5 +405,33 @@ fn main() {
     // Keep the D-Bus service alive quietly (zero CPU wakeups while idle!)
     loop {
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_language_change_reaches_the_running_agent() {
+        let wm = |locale: &str| LocaleStateInfo {
+            configured: locale.into(),
+            active: locale.into(),
+        };
+        vexel_i18n::set_locale("en");
+        assert!(!follow_locale(&wm("en")));
+
+        assert!(follow_locale(&wm("de")));
+        assert_eq!(vexel_i18n::t("common.cancel"), "Abbrechen");
+        assert_eq!(vexel_i18n::polkit_locale(), "de_DE.UTF-8");
+        assert!(!follow_locale(&wm("de")));
+
+        // "auto" is resolved from the compositor's environment, which may differ from ours.
+        let auto = LocaleStateInfo {
+            configured: "auto".into(),
+            active: "en".into(),
+        };
+        follow_locale(&auto);
+        assert_eq!(vexel_i18n::current_locale(), "en");
     }
 }
