@@ -228,7 +228,8 @@ impl DiskApp {
         let Some(node) = tree.node(node_id) else {
             return;
         };
-        if node.is_dir {
+        // A double click can still hit the row of a folder that was removed just now.
+        if node.is_dir && tree.full_path(node_id).is_some() {
             self.current_node = node_id;
             self.selected_node = node.children.first().copied();
             self.hovered_node = None;
