@@ -20,7 +20,25 @@ use crate::scanner::{dir_size, format_bytes, is_protected_path, statvfs_space};
 struct Mount {
     point: PathBuf,
     source: String,
+    /// A drive of this machine, not a network share or an unknown FUSE program.
+    local: bool,
 }
+
+/// Local file systems whose mounts do not name a device under `/dev/`; the same list as in
+/// VEXEL Files, so that both know the same trashes.
+const LOCAL_FS: [&[u8]; 11] = [
+    b"tmpfs",
+    b"zfs",
+    b"btrfs",
+    b"bcachefs",
+    b"overlay",
+    b"ecryptfs",
+    b"fuse.gocryptfs",
+    b"fuse.cryfs",
+    b"fuse.encfs",
+    b"fuse.mergerfs",
+    b"fuse.bindfs",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashDir {
@@ -52,14 +70,17 @@ impl TrashDir {
         dir.create(self.info())
     }
 
-    /// Whether this is a real trash and not, say, a link on a USB stick that would have
-    /// some other folder emptied.
+    /// Whether this is a real trash of ours and not, say, a link on a USB stick that would
+    /// have some other folder emptied.
     fn is_genuine(&self) -> bool {
         let real_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-        let shared_parent = self.topdir.is_none()
-            || self.base.parent() == self.topdir.as_deref()
-            || self.base.parent().is_some_and(real_dir);
-        shared_parent && real_dir(&self.base) && real_dir(&self.files())
+        let Some(top) = &self.topdir else {
+            // Whoever links the home trash to a bigger drive wants it used there.
+            return fs::metadata(self.files()).is_ok_and(|m| m.is_dir());
+        };
+        let shared_parent =
+            self.base.parent() == Some(top) || self.base.parent().is_some_and(real_dir);
+        shared_parent && is_own(&self.base, top) && real_dir(&self.base) && real_dir(&self.files())
     }
 
     /// How the trash is shown: `~/.local/share/Trash`, or the drive it is on.
@@ -80,6 +101,13 @@ impl TrashDir {
 pub struct Places {
     home: TrashDir,
     mounts: Vec<Mount>,
+}
+
+/// Where everybody can create folders (`/tmp`), somebody else may have made the trash
+/// called ours; it is ours only if we own it.
+fn is_own(base: &Path, top: &Path) -> bool {
+    let sticky = fs::symlink_metadata(top).is_ok_and(|m| m.mode() & 0o1000 != 0);
+    !sticky || fs::symlink_metadata(base).is_ok_and(|m| m.uid() == uid())
 }
 
 fn uid() -> u32 {
@@ -115,8 +143,13 @@ fn parse_mountinfo(raw: &[u8]) -> Vec<Mount> {
             let point = unescape_octal(fields.nth(4)?).into();
             // Optional fields end with a lone "-", then follow type and source.
             fields.find(|f| *f == b"-")?;
-            let source = String::from_utf8_lossy(fields.nth(1)?).into_owned();
-            Some(Mount { point, source })
+            let fs_type = fields.next()?;
+            let source = fields.next()?;
+            Some(Mount {
+                point,
+                local: source.starts_with(b"/dev/") || LOCAL_FS.contains(&fs_type),
+                source: String::from_utf8_lossy(source).into_owned(),
+            })
         })
         .collect()
 }
@@ -164,7 +197,7 @@ impl Places {
     /// where VEXEL Files would not look for one (network shares) or nothing may be created.
     fn drive_trash(&self, path: &Path) -> Option<TrashDir> {
         let mount = self.mount_of(path)?;
-        if !mount.source.starts_with("/dev/") {
+        if !mount.local {
             return None;
         }
         let top = &mount.point;
@@ -189,7 +222,7 @@ impl Places {
     /// Every trash there is, the home trash first.
     fn all(&self) -> Vec<TrashDir> {
         let mut found = vec![self.home.clone()];
-        for mount in self.mounts.iter().filter(|m| m.source.starts_with("/dev/")) {
+        for mount in self.mounts.iter().filter(|m| m.local) {
             let top = &mount.point;
             for base in [
                 top.join(".Trash").join(uid().to_string()),
@@ -228,6 +261,11 @@ impl Places {
         let path = &std::path::absolute(path).map_err(|e| e.to_string())?;
         self.check_removable(path)?;
         fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        // Links on the way hide which drive it is on.
+        let path = &match (path.parent().map(fs::canonicalize), path.file_name()) {
+            (Some(Ok(dir)), Some(name)) => dir.join(name),
+            _ => path.clone(),
+        };
         self.home.ensure().map_err(|e| e.to_string())?;
         // On the same file system this is all it takes. The device numbers do not tell: they
         // differ between btrfs subvolumes and are equal for bind mounts.
@@ -247,8 +285,12 @@ impl Places {
 
     /// Refuses a copy into the home trash that would not fit there.
     fn check_room(&self, path: &Path) -> Result<(), String> {
-        let source = |p: &Path| self.mount_of(p).map(|m| m.source.as_str());
-        if source(path).is_some() && source(path) == source(&self.home.base) {
+        let device = |p: &Path| {
+            let source = self.mount_of(p)?.source.as_str();
+            source.starts_with("/dev/").then_some(source)
+        };
+        let home = fs::canonicalize(&self.home.base).unwrap_or_else(|_| self.home.base.clone());
+        if device(path).is_some() && device(path) == device(&home) {
             // Two btrfs subvolumes: the copy shares its blocks with the original.
             return Ok(());
         }
@@ -398,6 +440,58 @@ impl From<io::Error> for PutError {
     }
 }
 
+/// Longest item names to try: with `.trashinfo` they fill up the 255 bytes of most file
+/// systems, or the 143 bytes of encrypted ones.
+const MAX_NAMES: [usize; 2] = [255 - 10, 143 - 10];
+
+/// Name of an item in the trash: `a.txt`, then `a.2.txt` and so on, shortened to `max` bytes.
+fn item_name(base: &str, n: u32, max: usize) -> String {
+    let (stem, ext) = match base.rfind('.') {
+        // What follows a late dot in a long name is no extension.
+        Some(i) if i > 0 && base.len() - i <= 32 => base.split_at(i),
+        _ => (base, ""),
+    };
+    let number = if n <= 1 {
+        String::new()
+    } else {
+        format!(".{n}")
+    };
+    let mut keep = stem.len().min(max - number.len() - ext.len());
+    while !stem.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}{number}{ext}", &stem[..keep])
+}
+
+/// Reserves a free name for `base` by creating its info file, as the specification asks.
+/// Returns the place of the item, and the info file with its path.
+fn reserve_name(trash: &TrashDir, base: &str) -> io::Result<(PathBuf, PathBuf, fs::File)> {
+    let mut limits = MAX_NAMES.into_iter();
+    let mut max = limits.next().unwrap_or(255);
+    let mut n = 1u32;
+    loop {
+        let name = item_name(base, n, max);
+        let dst = trash.files().join(&name);
+        if fs::symlink_metadata(&dst).is_ok() {
+            n += 1;
+            continue;
+        }
+        let info_path = trash.info_file(OsStr::new(&name));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info_path)
+        {
+            Ok(file) => return Ok((dst, info_path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                max = limits.next().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Puts `path` into `trash` with `transfer`, under a free name and with its `.trashinfo`.
 fn put(
     trash: &TrashDir,
@@ -421,30 +515,8 @@ fn put(
         deletion_date()
     );
 
-    // Creating the info file reserves the name, as the specification asks.
-    let mut n = 1u32;
-    let (dst, info_path, mut info) = loop {
-        let name = if n == 1 {
-            base.clone()
-        } else {
-            format!("{base}.{n}")
-        };
-        n += 1;
-        let dst = trash.files().join(&name);
-        if fs::symlink_metadata(&dst).is_ok() {
-            continue;
-        }
-        let info_path = trash.info_file(OsStr::new(&name));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&info_path)
-        {
-            Ok(file) => break (dst, info_path, file),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(PutError::Failed(e.to_string())),
-        }
-    };
+    let (dst, info_path, mut info) =
+        reserve_name(trash, &base).map_err(|e| PutError::Failed(e.to_string()))?;
     let result = info
         .write_all(content.as_bytes())
         .map_err(|e| PutError::Failed(e.to_string()))
@@ -638,6 +710,7 @@ mod tests {
                 .map(|p| Mount {
                     point: p.to_path_buf(),
                     source: format!("/dev/fake{}", p.display()),
+                    local: true,
                 })
                 .collect(),
         }
@@ -666,18 +739,20 @@ mod tests {
     fn mountinfo_with_blanks_and_optional_fields() {
         let raw = b"25 1 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n\
             26 25 8:17 / /mnt/My\\040Disk rw - btrfs /dev/sdb1 rw\n\
-            27 25 0:50 / /mnt/nas rw shared:9 master:2 - nfs4 nas:/x rw\n\n";
+            27 25 0:50 / /mnt/nas rw shared:9 master:2 - nfs4 nas:/x rw\n\
+            28 25 0:51 / /tank rw - zfs tank/data rw\n\n";
         let mounts = parse_mountinfo(raw);
         let got: Vec<_> = mounts
             .iter()
-            .map(|m| (m.point.to_str().unwrap(), m.source.as_str()))
+            .map(|m| (m.point.to_str().unwrap(), m.source.as_str(), m.local))
             .collect();
         assert_eq!(
             got,
             [
-                ("/", "/dev/sda1"),
-                ("/mnt/My Disk", "/dev/sdb1"),
-                ("/mnt/nas", "nas:/x")
+                ("/", "/dev/sda1", true),
+                ("/mnt/My Disk", "/dev/sdb1", true),
+                ("/mnt/nas", "nas:/x", false),
+                ("/tank", "tank/data", true)
             ]
         );
     }
@@ -691,7 +766,7 @@ mod tests {
             fs::write(&f, text).unwrap();
             p.trash(&f).unwrap();
         }
-        assert_eq!(names(&p.home.files()), ["a b.txt", "a b.txt.2"]);
+        assert_eq!(names(&p.home.files()), ["a b.2.txt", "a b.txt"]);
         let info = fs::read_to_string(p.home.info_file(OsStr::new("a b.txt"))).unwrap();
         assert!(info.contains("a%20b.txt\nDeletionDate=2"), "{info}");
 
@@ -739,6 +814,70 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_reached_through_a_link_uses_the_trash_of_its_drive() {
+        let tmp = TempDir::new(&std::env::temp_dir(), "via-link");
+        let Some(drive) = other_drive(&tmp.0, "via-link") else {
+            return;
+        };
+        let p = places(&tmp.0, &[Path::new("/"), &drive.0]);
+        fs::write(drive.0.join("film"), "x").unwrap();
+        let link = tmp.0.join("films");
+        std::os::unix::fs::symlink(&drive.0, &link).unwrap();
+        p.trash(&link.join("film")).unwrap();
+        assert!(names(&p.home.files()).is_empty(), "copied home");
+        let trash = drive.0.join(format!(".Trash-{}", uid()));
+        assert_eq!(names(&trash.join("files")), ["film"]);
+    }
+
+    #[test]
+    fn a_home_trash_linked_elsewhere_is_measured_and_emptied() {
+        let tmp = TempDir::new(&std::env::temp_dir(), "home-link");
+        let p = places(&tmp.0, &[Path::new("/")]);
+        fs::create_dir(tmp.0.join("big")).unwrap();
+        std::os::unix::fs::symlink(tmp.0.join("big"), tmp.0.join("Trash")).unwrap();
+        let file = tmp.0.join("a");
+        fs::write(&file, vec![1u8; 9000]).unwrap();
+        p.trash(&file).unwrap();
+        assert!(p.measure().0 >= 9000);
+        let mut left = Leftovers::default();
+        p.empty(&mut left);
+        left.into_result().unwrap();
+        assert!(names(&tmp.0.join("big/files")).is_empty());
+    }
+
+    #[test]
+    fn long_names_are_shortened_in_the_trash() {
+        assert_eq!(item_name("a.txt", 2, 245), "a.2.txt");
+        assert_eq!(item_name(".bashrc", 3, 245), ".bashrc.3");
+        let long = format!("{}.pdf", "\u{fc}".repeat(125));
+        for max in MAX_NAMES {
+            let name = item_name(&long, 5000, max);
+            assert!(name.len() <= max && name.ends_with(".5000.pdf"), "{name}");
+        }
+        let tmp = TempDir::new(&std::env::temp_dir(), "long");
+        let p = places(&tmp.0, &[Path::new("/")]);
+        fs::write(tmp.0.join(&long), "x").unwrap();
+        p.trash(&tmp.0.join(&long)).unwrap();
+        assert_eq!(names(&p.home.files()).len(), 1);
+        let info = p.home.info().join(&names(&p.home.info())[0]);
+        let info = fs::read_to_string(info).unwrap();
+        assert!(info.contains(&format!("{}.pdf\n", "%C3%BC".repeat(125))));
+    }
+
+    #[test]
+    fn a_trash_made_by_somebody_else_is_not_used() {
+        let tmp = TempDir::new(&std::env::temp_dir(), "own");
+        let mine = tmp.0.join("mine");
+        fs::create_dir(&mine).unwrap();
+        fs::set_permissions(&tmp.0, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(is_own(&mine, &tmp.0));
+        let foreign = Path::new("/proc/1");
+        if fs::metadata(foreign).is_ok_and(|m| m.uid() != uid()) {
+            assert!(!is_own(foreign, &tmp.0));
+        }
+    }
+
+    #[test]
     fn a_failed_copy_leaves_the_original_and_no_rest() {
         let tmp = TempDir::new(&std::env::temp_dir(), "copy");
         let Some(share) = other_drive(&tmp.0, "copy") else {
@@ -747,6 +886,7 @@ mod tests {
         // No drive trash here: only the copy is left.
         let mut p = places(&tmp.0, &[Path::new("/")]);
         p.mounts[0].source = "nas:/x".into();
+        p.mounts[0].local = false;
         let dir = share.0.join("dir");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("a"), "a").unwrap();
@@ -820,6 +960,7 @@ mod tests {
         p.mounts.push(Mount {
             point: busy.clone(),
             source: "/dev/x".into(),
+            local: true,
         });
         let mut left = Leftovers::default();
         p.empty(&mut left);
