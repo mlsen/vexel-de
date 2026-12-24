@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
@@ -291,6 +292,15 @@ enum EditKind {
     Erase,
 }
 
+/// Where the text has the word searched for, good for one revision of the text.
+#[derive(Debug, Clone)]
+struct SearchMatches {
+    revision: u64,
+    query: String,
+    /// Rows with matches, and how many there are up to and including the row.
+    up_to_row: Vec<(usize, usize)>,
+}
+
 /// Undo state. Lines are shared (`Arc<str>`) with the previous snapshot wherever they are
 /// unchanged, so a snapshot costs one pointer per line plus only the lines that actually
 /// changed, instead of a deep copy of the whole buffer.
@@ -332,6 +342,9 @@ pub struct EditorBuffer {
     pub trim_trailing_whitespace: bool,
     pub git_marks: HashMap<usize, GitLineMark>,
 
+    /// Counts the changes of `lines`.
+    revision: u64,
+    search_matches: RefCell<Option<SearchMatches>>,
     undo_stack: VecDeque<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
     /// Sum of `cost` over `undo_stack`.
@@ -385,6 +398,8 @@ impl EditorBuffer {
             tab_width: 4,
             trim_trailing_whitespace: false,
             git_marks: HashMap::new(),
+            revision: 0,
+            search_matches: RefCell::new(None),
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             undo_bytes: 0,
@@ -430,6 +445,7 @@ impl EditorBuffer {
 
     fn take_loaded(&mut self, loaded: Loaded) {
         self.lines = loaded.lines;
+        self.revision += 1;
         self.encoding = loaded.encoding;
         self.crlf = loaded.crlf;
         self.no_final_newline = loaded.no_final_newline;
@@ -577,6 +593,7 @@ impl EditorBuffer {
             for line in &mut self.lines {
                 line.truncate(without_trailing_whitespace(line).len());
             }
+            self.revision += 1;
             self.clamp_cursor();
         }
         let written = self.saved(&path);
@@ -743,6 +760,12 @@ impl EditorBuffer {
         self.undo_open = true;
     }
 
+    /// The text changed. Every edit ends here.
+    fn touch(&mut self) {
+        self.modified = true;
+        self.revision += 1;
+    }
+
     fn push_undo_snapshot(&mut self, snap: UndoSnapshot) {
         const MAX_UNDO_BYTES: usize = 32 * 1024 * 1024;
         self.undo_bytes += snap.cost;
@@ -796,6 +819,7 @@ impl EditorBuffer {
 
     fn restore_snapshot(&mut self, snap: UndoSnapshot) {
         self.lines = snap.lines.iter().map(|l| l.to_string()).collect();
+        self.revision += 1;
         self.row = snap.row;
         self.col = snap.col;
         self.shared_lines = snap.lines;
@@ -869,18 +893,16 @@ impl EditorBuffer {
         let b = Self::byte_idx(&self.lines[self.row], self.col);
         let tail = self.lines[self.row].split_off(b);
         self.lines[self.row].push_str(parts[0]);
-        for part in &parts[1..parts.len() - 1] {
-            self.row += 1;
-            self.lines.insert(self.row, (*part).to_string());
-        }
         let last = parts[parts.len() - 1];
-        self.row += 1;
-        let mut last_line = String::with_capacity(last.len() + tail.len());
-        last_line.push_str(last);
-        last_line.push_str(&tail);
-        self.lines.insert(self.row, last_line);
+        // All at once: line by line everything below would move down each time.
+        let below = parts[1..parts.len() - 1]
+            .iter()
+            .map(|part| (*part).to_string())
+            .chain([format!("{last}{tail}")]);
+        self.lines.splice(self.row + 1..self.row + 1, below);
+        self.row += parts.len() - 1;
         self.col = last.chars().count();
-        self.modified = true;
+        self.touch();
     }
 
     pub fn select_all(&mut self) {
@@ -938,37 +960,51 @@ impl EditorBuffer {
         (c0, c1)
     }
 
-    /// `(current, total)` search matches. Called on every frame while searching, so it scans
-    /// the raw bytes case-insensitively instead of allocating a lowercase copy of every line.
+    /// `(current, total)` search matches. Called on every frame while searching: the text
+    /// is only gone through again after a change, for the cursor just its own line.
     pub fn search_match_stats(&self) -> (usize, usize) {
-        let q = self.search_query.to_ascii_lowercase();
-        let q = q.as_bytes();
-        if q.is_empty() {
+        if self.search_query.is_empty() {
             return (0, 0);
         }
-        let mut total = 0usize;
-        let mut current = 0usize;
-        for (r, line) in self.lines.iter().enumerate() {
-            let bytes = line.as_bytes();
-            let mut offset = 0usize;
-            // Char column of the match on the cursor row, counted on from the previous match
-            // (counting from the line start each time was quadratic on long lines).
-            let (mut col_b, mut col_c) = (0usize, 0usize);
-            while let Some(abs_b) = find_ascii_ci(bytes, q, offset) {
-                total += 1;
-                if r < self.row {
-                    current = total;
-                } else if r == self.row {
-                    col_c += line[col_b..abs_b].chars().count();
-                    col_b = abs_b;
-                    if col_c <= self.col {
-                        current = total;
+        let q = self.search_query.to_ascii_lowercase();
+        let q = q.as_bytes();
+        let mut cache = self.search_matches.borrow_mut();
+        let valid = |m: &SearchMatches| m.revision == self.revision && m.query == self.search_query;
+        let matches = match cache.take().filter(valid) {
+            Some(matches) => cache.insert(matches),
+            None => {
+                let mut total = 0;
+                let mut up_to_row = Vec::new();
+                for (row, line) in self.lines.iter().enumerate() {
+                    let found = match_offsets(line, q).count();
+                    if found > 0 {
+                        total += found;
+                        up_to_row.push((row, total));
                     }
                 }
-                offset = abs_b + q.len();
+                cache.insert(SearchMatches {
+                    revision: self.revision,
+                    query: self.search_query.clone(),
+                    up_to_row,
+                })
             }
-        }
-        (current, total)
+        };
+        let total = matches.up_to_row.last().map_or(0, |&(_, n)| n);
+        let rows_above = matches
+            .up_to_row
+            .partition_point(|&(row, _)| row < self.row);
+        let above = match rows_above {
+            0 => 0,
+            n => matches.up_to_row[n - 1].1,
+        };
+        // Matches up to the cursor: those that do not begin behind it.
+        let on_line = self.lines.get(self.row).map_or(0, |line| {
+            let behind_cursor = Self::byte_idx(line, self.col + 1);
+            match_offsets(line, q)
+                .take_while(|&at| at < behind_cursor)
+                .count()
+        });
+        (above + on_line, total)
     }
 
     // ---- Motions ----
@@ -1129,7 +1165,7 @@ impl EditorBuffer {
         let b = Self::byte_idx(&self.lines[self.row], self.col);
         self.lines[self.row].insert_str(b, txt);
         self.col += txt.chars().count();
-        self.modified = true;
+        self.touch();
     }
 
     /// Whether this file is indented with tabs: make insists on them, other files go on
@@ -1185,7 +1221,7 @@ impl EditorBuffer {
         self.row += 1;
         self.col = indent.chars().count();
         self.lines.insert(self.row, new_line);
-        self.modified = true;
+        self.touch();
     }
 
     /// Finds the matching `()`, `[]`, or `{}` partner for the bracket under the cursor.
@@ -1310,14 +1346,14 @@ impl EditorBuffer {
             let b1 = Self::byte_idx(&self.lines[self.row], self.col);
             self.lines[self.row].replace_range(b0..b1, "");
             self.col -= 1;
-            self.modified = true;
+            self.touch();
         } else if self.row > 0 {
             self.push_undo();
             let cur = self.lines.remove(self.row);
             self.row -= 1;
             self.col = self.line_char_len(self.row);
             self.lines[self.row].push_str(&cur);
-            self.modified = true;
+            self.touch();
         }
     }
 
@@ -1330,7 +1366,7 @@ impl EditorBuffer {
             self.register = self.lines[self.row][b0..b1].to_string();
             self.register_linewise = false;
             self.lines[self.row].replace_range(b0..b1, "");
-            self.modified = true;
+            self.touch();
             self.clamp_cursor();
         }
     }
@@ -1344,7 +1380,7 @@ impl EditorBuffer {
         if self.lines.is_empty() {
             self.lines.push(String::new());
         }
-        self.modified = true;
+        self.touch();
         self.clamp_cursor();
     }
 
@@ -1367,7 +1403,7 @@ impl EditorBuffer {
             self.lines[self.row].push(' ');
         }
         self.lines[self.row].push_str(trimmed);
-        self.modified = true;
+        self.touch();
     }
 
     pub fn open_line_below(&mut self) {
@@ -1380,7 +1416,7 @@ impl EditorBuffer {
         self.col = indent.chars().count();
         self.lines.insert(self.row, indent);
         self.enter_insert();
-        self.modified = true;
+        self.touch();
     }
 
     pub fn open_line_above(&mut self) {
@@ -1392,7 +1428,7 @@ impl EditorBuffer {
         self.col = indent.chars().count();
         self.lines.insert(self.row, indent);
         self.enter_insert();
-        self.modified = true;
+        self.touch();
     }
 
     pub fn paste_register(&mut self, before: bool) {
@@ -1406,19 +1442,13 @@ impl EditorBuffer {
         self.clear_selection();
         self.push_undo();
         if self.register_linewise {
-            let insert_row = if before { self.row } else { self.row + 1 };
-            let new_lines: Vec<String> = text.lines().map(str::to_string).collect();
-            let count = new_lines.len().max(1);
+            let at = if before { self.row } else { self.row + 1 }.min(self.lines.len());
+            let mut new_lines: Vec<String> = text.lines().map(str::to_string).collect();
             if new_lines.is_empty() {
-                self.lines
-                    .insert(insert_row.min(self.lines.len()), String::new());
-            } else {
-                for (i, l) in new_lines.into_iter().enumerate() {
-                    self.lines.insert((insert_row + i).min(self.lines.len()), l);
-                }
+                new_lines.push(String::new());
             }
-            self.row = insert_row.min(self.lines.len() - 1);
-            let _ = count;
+            self.lines.splice(at..at, new_lines);
+            self.row = at;
             self.move_first_non_blank();
         } else {
             let len = self.line_char_len(self.row);
@@ -1432,24 +1462,20 @@ impl EditorBuffer {
             if let Some(first) = parts.next() {
                 let tail = self.lines[self.row].split_off(b);
                 self.lines[self.row].push_str(first);
-                let rest: Vec<&str> = parts.collect();
-                if rest.is_empty() {
+                let mut rest: Vec<String> = parts.map(str::to_string).collect();
+                if let Some(last) = rest.last_mut() {
+                    self.col = last.chars().count();
+                    last.push_str(&tail);
+                    let below = self.row + 1;
+                    self.row += rest.len();
+                    self.lines.splice(below..below, rest);
+                } else {
                     self.col = insert_col + first.chars().count().saturating_sub(1);
                     self.lines[self.row].push_str(&tail);
-                } else {
-                    for (idx, part) in rest.iter().enumerate() {
-                        let mut s = (*part).to_string();
-                        if idx + 1 == rest.len() {
-                            self.col = s.chars().count();
-                            s.push_str(&tail);
-                        }
-                        self.row += 1;
-                        self.lines.insert(self.row, s);
-                    }
                 }
             }
         }
-        self.modified = true;
+        self.touch();
         self.clamp_cursor();
     }
 
@@ -1547,7 +1573,7 @@ impl EditorBuffer {
                 }
                 self.row = r0.min(self.lines.len() - 1);
                 self.col = 0;
-                self.modified = true;
+                self.touch();
             }
             return text;
         }
@@ -1572,7 +1598,7 @@ impl EditorBuffer {
             self.lines.drain(r0 + 1..=r1);
             self.row = r0;
             self.col = c0;
-            self.modified = true;
+            self.touch();
         }
         text
     }
@@ -2034,6 +2060,16 @@ fn write_in_place(path: &Path, content: &[u8]) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// Where `query_lower` begins in `line`, matches do not overlap.
+fn match_offsets<'a>(line: &'a str, query_lower: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = find_ascii_ci(line.as_bytes(), query_lower, from)?;
+        from = at + query_lower.len();
+        Some(at)
+    })
+}
+
 /// Byte offset of the first ASCII-case-insensitive match of `needle_lower` (already lowercase)
 /// in `hay` at or after `from`. Matches start on char boundaries because the needle's first
 /// byte is never a UTF-8 continuation byte.
@@ -2437,6 +2473,63 @@ mod tests {
         assert_eq!(names[..2], ["a", "a/src"]);
         assert_eq!(names[names.len() - 3..], ["log.txt", "p.png", "z.txt"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn match_counts_follow_the_text_and_the_cursor() {
+        let mut buf = buffer_with(true, &["foo foo", "bar", "a foo"]);
+        buf.search_query = "foo".into();
+        assert_eq!(buf.search_match_stats(), (1, 3));
+        buf.move_down(1);
+        assert_eq!(buf.search_match_stats(), (2, 3));
+        // Every way to change the text counts anew.
+        buf.type_text("foo");
+        assert_eq!(buf.search_match_stats(), (3, 4));
+        buf.backspace();
+        assert_eq!(buf.search_match_stats().1, 3);
+        buf.paste_text("o\nfoo\nfoo");
+        assert_eq!(buf.lines, ["foo foo", "foo", "foo", "foobar", "a foo"]);
+        assert_eq!(buf.search_match_stats().1, 6);
+        assert!(buf.undo());
+        assert_eq!(buf.search_match_stats().1, 3);
+        assert!(buf.redo());
+        assert_eq!(buf.search_match_stats().1, 6);
+        buf.select_all();
+        buf.delete_selection();
+        assert_eq!(buf.search_match_stats(), (0, 0));
+        buf.search_query = "FO".into();
+        buf.type_text("xfoo");
+        assert_eq!(buf.search_match_stats(), (1, 1));
+    }
+
+    #[test]
+    fn many_lines_go_into_a_large_file_at_once() {
+        let mut buf = EditorBuffer::new_empty();
+        buf.lines = (0..300_000).map(|i| format!("line {i}")).collect();
+        buf.set_cua(true);
+        buf.col = 4;
+        let text = "x\n".repeat(20_000);
+        let started = std::time::Instant::now();
+        buf.paste_text(&text);
+        assert_eq!(buf.lines.len(), 320_000);
+        assert_eq!(buf.lines[0], "linex");
+        assert_eq!(buf.lines[20_000], " 0");
+        assert_eq!((buf.row, buf.col), (20_000, 0));
+        // Line by line this took several seconds.
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        // Vim's register, by line and within a line.
+        let mut buf = buffer_with(false, &["one", "two"]);
+        buf.register = "a\nb".into();
+        buf.register_linewise = true;
+        buf.paste_register(false);
+        assert_eq!(buf.lines, ["one", "a", "b", "two"]);
+        assert_eq!(buf.row, 1);
+        buf.register_linewise = false;
+        buf.row = 0;
+        buf.paste_register(false);
+        assert_eq!(buf.lines, ["oa", "bne", "a", "b", "two"]);
+        assert_eq!((buf.row, buf.col), (1, 1));
     }
 
     #[test]
