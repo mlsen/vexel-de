@@ -80,6 +80,8 @@ pub struct TrayMenuResponse {
     pub anchor_x: i32,
     /// Number and name of the submenus on the way here; empty for the menu itself.
     pub path: Vec<(i32, String)>,
+    /// Asked for from within the open menu, which it takes the place of.
+    pub in_place: bool,
     pub entries: Vec<TrayMenuEntry>,
 }
 
@@ -816,6 +818,7 @@ impl TrayWorker {
                                     menu_path,
                                     anchor_x,
                                     path: Vec::new(),
+                                    in_place: false,
                                     entries,
                                 });
                                 crate::wake::notify();
@@ -842,6 +845,7 @@ impl TrayWorker {
                                 menu_path,
                                 anchor_x,
                                 path,
+                                in_place: true,
                                 entries,
                             });
                             crate::wake::notify();

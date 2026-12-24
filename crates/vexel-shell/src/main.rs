@@ -1405,13 +1405,11 @@ impl ShellApp {
                 }
             }
         }
-        // A submenu whose menu was closed in the meantime is no longer wanted.
-        let menu_open = self.popup_menu.is_some();
-        if let Some(resp) = self
-            .tray_worker
-            .poll_menu()
-            .filter(|m| m.path.is_empty() || menu_open)
-        {
+        // What was asked for in a menu that was closed in the meantime is no longer wanted.
+        let open_menu = self.popup_menu.as_ref().map(|p| &p.state);
+        if let Some(resp) = self.tray_worker.poll_menu().filter(|m| {
+            !m.in_place || open_menu.is_some_and(|p| p.shows_tray_menu(&m.service, &m.menu_path))
+        }) {
             let anchor_x = resp.anchor_x;
             let entries = tray_menu_entries(resp);
             let primary_out = self.primary_bar().map(|b| b.wl_output.clone());

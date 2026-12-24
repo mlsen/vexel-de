@@ -341,6 +341,19 @@ impl PopupMenuState {
         })
     }
 
+    /// Whether this is the given tray menu or one of its submenus.
+    pub fn shows_tray_menu(&self, of_service: &str, of_path: &str) -> bool {
+        self.entries.iter().any(|e| {
+            matches!(
+                e,
+                PopupMenuEntry::Item {
+                    action: PopupMenuAction::TraySubmenu { service, menu_path, .. },
+                    ..
+                } if service == of_service && menu_path == of_path
+            )
+        })
+    }
+
     pub fn selected_action(&self) -> Option<PopupMenuAction> {
         let idx = self.hovered?;
         match self.entries.get(idx) {
@@ -683,6 +696,7 @@ mod tests {
             service: ":1.5".into(),
             menu_path: "/Menu".into(),
             anchor_x: 40,
+            in_place: !path.is_empty(),
             path,
             entries,
         };
@@ -699,6 +713,8 @@ mod tests {
         assert_eq!(menu.submenu_action(false), None);
         menu.hovered = Some(0);
         assert_eq!(menu.submenu_action(true), None);
+        assert!(menu.shows_tray_menu(":1.5", "/Menu"));
+        assert!(!menu.shows_tray_menu(":1.6", "/Menu"));
         menu.hovered = Some(1);
         let vpn = target(menu.submenu_action(true).unwrap());
         assert_eq!(vpn, [(2, "VPN".to_string())]);
@@ -709,6 +725,7 @@ mod tests {
         )));
         // Back, separator, two entries.
         assert_eq!(menu.entries.len(), 4);
+        assert!(menu.shows_tray_menu(":1.5", "/Menu"));
         assert!(target(menu.submenu_action(false).unwrap()).is_empty());
         assert!(matches!(
             &menu.entries[2],
