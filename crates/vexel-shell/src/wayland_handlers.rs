@@ -1,5 +1,8 @@
 use super::*;
 
+/// How far one wheel notch moves the notification list: about one entry.
+const NOTIF_SCROLL_PX: f64 = 62.0;
+
 impl CompositorHandler for ShellApp {
     fn scale_factor_changed(
         &mut self,
@@ -686,8 +689,16 @@ impl PointerHandler for ShellApp {
                             None => {}
                         }
                     }
-                    PointerEventKind::Axis { vertical, .. } => {
-                        let steps = self.consume_scroll_steps(vertical);
+                    PointerEventKind::Axis {
+                        vertical, source, ..
+                    } => {
+                        let axis = vexel_ui::AxisInput::new(
+                            vertical.absolute,
+                            vertical.discrete,
+                            vertical.stop,
+                            source,
+                        );
+                        let steps = self.scroll.steps(axis);
                         if steps != 0 {
                             if let Some(cal) = &mut self.calendar {
                                 for _ in 0..steps.abs().min(6) {
@@ -1133,15 +1144,35 @@ impl PointerHandler for ShellApp {
                             None => {}
                         }
                     }
-                    PointerEventKind::Axis { vertical, .. } => {
-                        let steps = self.consume_scroll_steps(vertical);
+                    PointerEventKind::Axis {
+                        vertical, source, ..
+                    } => {
+                        let axis = vexel_ui::AxisInput::new(
+                            vertical.absolute,
+                            vertical.discrete,
+                            vertical.stop,
+                            source,
+                        );
+                        if let Some(qs) = self.quick_settings.as_mut().filter(|q| {
+                            q.state.view == QuickSettingsView::Main
+                                && q.state
+                                    .is_over_notifications(event.position.0, event.position.1)
+                        }) {
+                            let px = self.scroll.pixels(axis, NOTIF_SCROLL_PX);
+                            if px != 0.0 {
+                                qs.state.scroll_notifications(px);
+                                qs.dirty = true;
+                            }
+                            continue;
+                        }
+                        let steps = self.scroll.steps(axis);
                         if steps != 0 {
                             let step: i32 = -5 * steps.clamp(-4, 4);
                             let hit = self
                                 .quick_settings
                                 .as_ref()
                                 .and_then(|q| q.state.hit_test(event.position.0, event.position.1));
-                            let over_notifs = self
+                            let over_list = self
                                 .quick_settings
                                 .as_ref()
                                 .map(|q| {
@@ -1168,24 +1199,9 @@ impl PointerHandler for ShellApp {
                                         qs.dirty = true;
                                     }
                                 }
-                            } else if over_notifs {
-                                let delta = steps.clamp(-4, 4) as isize;
+                            } else if over_list {
                                 if let Some(qs) = &mut self.quick_settings {
-                                    match qs.state.view {
-                                        QuickSettingsView::Main => {
-                                            let total = self.notifications.items.len();
-                                            qs.state.scroll_notifications(delta, total);
-                                        }
-                                        QuickSettingsView::Network => {
-                                            let total = qs.state.net_snapshot.wifi_networks.len();
-                                            qs.state.scroll_sublist(delta, total, 5);
-                                        }
-                                        QuickSettingsView::Bluetooth => {
-                                            let total = qs.state.bt_snapshot.devices.len();
-                                            qs.state.scroll_sublist(delta, total, 6);
-                                        }
-                                        QuickSettingsView::Audio => {}
-                                    }
+                                    qs.state.scroll_sublist(steps.clamp(-4, 4) as isize);
                                     qs.dirty = true;
                                 }
                             }
@@ -1306,8 +1322,16 @@ impl PointerHandler for ShellApp {
                     } => {
                         self.close_popup_menu();
                     }
-                    PointerEventKind::Axis { vertical, .. } => {
-                        let steps = self.consume_scroll_steps(vertical);
+                    PointerEventKind::Axis {
+                        vertical, source, ..
+                    } => {
+                        let axis = vexel_ui::AxisInput::new(
+                            vertical.absolute,
+                            vertical.discrete,
+                            vertical.stop,
+                            source,
+                        );
+                        let steps = self.scroll.steps(axis);
                         if steps != 0 {
                             if let Some(pm) = &mut self.popup_menu {
                                 pm.state.scroll_by((steps.clamp(-4, 4) * 2) as isize);
@@ -1438,8 +1462,16 @@ impl PointerHandler for ShellApp {
                             }
                         }
                     }
-                    PointerEventKind::Axis { vertical, .. } => {
-                        let steps = self.consume_scroll_steps(vertical);
+                    PointerEventKind::Axis {
+                        vertical, source, ..
+                    } => {
+                        let axis = vexel_ui::AxisInput::new(
+                            vertical.absolute,
+                            vertical.discrete,
+                            vertical.stop,
+                            source,
+                        );
+                        let steps = self.scroll.steps(axis);
                         if steps != 0 {
                             if let Some(ov) = &mut self.overlay {
                                 ov.state.scroll_by((steps.clamp(-4, 4) * 2) as isize);
@@ -1987,8 +2019,16 @@ impl PointerHandler for ShellApp {
                             }
                         }
                     }
-                    PointerEventKind::Axis { vertical, .. } => {
-                        let steps = self.consume_scroll_steps(vertical);
+                    PointerEventKind::Axis {
+                        vertical, source, ..
+                    } => {
+                        let axis = vexel_ui::AxisInput::new(
+                            vertical.absolute,
+                            vertical.discrete,
+                            vertical.stop,
+                            source,
+                        );
+                        let steps = self.scroll.steps(axis);
                         if steps != 0 {
                             let hit = self.bars[bar_idx]
                                 .taskbar

@@ -32,7 +32,7 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
-        pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
     },
     shell::{
@@ -135,6 +135,8 @@ struct ActiveQuickSettings {
     pool: SlotPool,
     width: u32,
     height: u32,
+    /// What the screen it opened on leaves room for.
+    max_height: u32,
     scale: vexel_ui::SurfaceScale,
     configured: bool,
     dirty: bool,
@@ -280,7 +282,7 @@ struct ShellApp {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
-    scroll_accum: f64,
+    scroll: vexel_ui::ScrollAccumulator,
     exit: bool,
 
     text_engine: TextEngine,
@@ -306,22 +308,20 @@ impl ShellApp {
             .clamp(1, 3)
     }
 
-    fn consume_scroll_steps(&mut self, vertical: AxisScroll) -> i32 {
-        if vertical.discrete != 0 {
-            self.scroll_accum = 0.0;
-            return vertical.discrete;
-        }
-        if vertical.stop {
-            self.scroll_accum = 0.0;
-            return 0;
-        }
-        self.scroll_accum += vertical.absolute;
-        const STEP_PX: f64 = 15.0;
-        let steps = (self.scroll_accum / STEP_PX).trunc() as i32;
-        if steps != 0 {
-            self.scroll_accum -= (steps as f64) * STEP_PX;
-        }
-        steps
+    /// The room for a panel between the top of the screen and the taskbar. Without a known
+    /// output the compositor picks one, so the shortest screen counts.
+    fn flyout_max_height(&self, target_output: Option<&wl_output::WlOutput>) -> u32 {
+        let screen_h = match target_output {
+            Some(out) => self.output_logical_size(Some(out)).1,
+            None => self
+                .bars
+                .iter()
+                .map(|b| self.output_logical_size(Some(&b.wl_output)).1)
+                .min()
+                .unwrap_or_else(|| self.output_logical_size(None).1),
+        };
+        let bar_h = self.theme.geometry.taskbar_height.max(32) as i32;
+        (screen_h - bar_h - 8 - 8).max(240) as u32
     }
 
     fn create_bar_for_output(&mut self, output: wl_output::WlOutput, qh: &QueueHandle<Self>) {
@@ -810,7 +810,8 @@ impl ShellApp {
             Some("vexel-quick-settings"),
             target_output,
         );
-        let qs_h = quick_settings_height(&self.system_status);
+        let max_h = self.flyout_max_height(target_output);
+        let qs_h = quick_settings_height(&self.system_status, max_h);
         layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
         layer.set_margin(0, 10, (bar_h as i32) + 8, 0);
         layer.set_size(QS_WIDTH, qs_h);
@@ -830,6 +831,7 @@ impl ShellApp {
             pool,
             width: QS_WIDTH,
             height: qs_h,
+            max_height: max_h,
             scale: scale.with_integer_scale(buf_scale as i32),
             configured: false,
             dirty: true,
@@ -1251,8 +1253,8 @@ impl ShellApp {
             if next != self.system_status {
                 self.system_status = next;
                 self.sync_taskbar_status_fields();
-                let desired_h = quick_settings_height(&self.system_status);
                 if let Some(qs) = &mut self.quick_settings {
+                    let desired_h = quick_settings_height(&self.system_status, qs.max_height);
                     if qs.height != desired_h {
                         qs.height = desired_h;
                         qs.layer.set_size(QS_WIDTH, desired_h);
@@ -2795,7 +2797,7 @@ fn main() {
         keyboard: None,
         modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
-        scroll_accum: 0.0,
+        scroll: vexel_ui::ScrollAccumulator::default(),
         exit: false,
         text_engine: TextEngine::new(),
         last_ipc_poll: Instant::now() - Duration::from_secs(1),

@@ -3,16 +3,13 @@ use vexel_protocol::sys::bluetooth::BluetoothSnapshot;
 use vexel_protocol::sys::network::NetworkSnapshot;
 use vexel_protocol::sys::power::PowerProfile;
 use vexel_protocol::{Appearance, Theme};
-use vexel_ui::{
-    scale_logical_u32, ui_layout_scale, Canvas, Color, TextAlign, TextEngine, TextStyle,
-};
+use vexel_ui::{ui_layout_scale, Canvas, Color, TextAlign, TextEngine, TextStyle};
 
 use crate::notifications::{NotificationItem, Urgency};
 use crate::system::{NetKind, SystemStatus};
 use crate::taskbar::HitRect;
 
 pub const QS_WIDTH: u32 = 424;
-pub const QS_HEIGHT: u32 = 508;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickSettingsView {
@@ -22,22 +19,79 @@ pub enum QuickSettingsView {
     Audio,
 }
 
-pub fn quick_settings_height(sys: &SystemStatus) -> u32 {
-    let mut h = QS_HEIGHT;
-    if sys.bluetooth.available || sys.battery.is_some() {
-        h += scale_logical_u32(64);
+/// Height of one notification row and the gap below it (layout units).
+const NOTIF_ROW_H: f32 = 48.0;
+const NOTIF_ROW_GAP: f32 = 6.0;
+/// Rows the panel makes room for when the screen is tall enough.
+const NOTIF_ROWS_WANTED: f32 = 3.0;
+
+/// Which optional parts of the main view are shown. On a short screen the ones that are also
+/// reachable elsewhere give way, so that the notifications below them stay usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MainSections {
+    scale: bool,
+    power: bool,
+    media: bool,
+}
+
+impl MainSections {
+    /// The sections that leave room for at least one notification in a panel of `panel_h`
+    /// logical pixels.
+    fn fitting(sys: &SystemStatus, panel_h: f32) -> Self {
+        let mut sections = Self {
+            scale: true,
+            power: sys.power_profile.is_some(),
+            media: sys.media.is_some(),
+        };
+        let fits = |s: &Self| {
+            (s.height_above_list(sys) + NOTIF_ROW_H) * vexel_ui::UI_LAYOUT_SCALE <= panel_h + 1.0
+        };
+        for drop in [
+            |s: &mut Self| s.scale = false,
+            |s: &mut Self| s.power = false,
+            |s: &mut Self| s.media = false,
+        ] {
+            if fits(&sections) {
+                break;
+            }
+            drop(&mut sections);
+        }
+        sections
     }
-    if sys.brightness_pct.is_some() {
-        h += scale_logical_u32(56);
+
+    /// Everything but the notification list, in layout units (mirrors `render`).
+    fn height_above_list(self, sys: &SystemStatus) -> f32 {
+        // Paddings, header, toggle tiles, volume, divider and the list's title.
+        // The last 6 are for the parts being rounded to whole pixels one by one.
+        let mut h = 28.0 + 34.0 + 120.0 + 56.0 + 10.0 + 26.0 + 6.0;
+        h += if sys.bluetooth.available || sys.battery.is_some() {
+            64.0
+        } else {
+            4.0
+        };
+        if sys.brightness_pct.is_some() {
+            h += 56.0;
+        }
+        if self.media {
+            h += 60.0;
+        }
+        if self.power {
+            h += 56.0;
+        }
+        if self.scale {
+            h += 61.0;
+        }
+        h
     }
-    if sys.media.is_some() {
-        h += scale_logical_u32(60);
-    }
-    if sys.power_profile.is_some() {
-        h += scale_logical_u32(46);
-    }
-    // Keep Quick Settings comfortably inside a 1080p@150% (720px logical) screen above taskbar!
-    h.min(668)
+}
+
+/// Height of the panel for the current hardware, at most `max_h` logical pixels (the room
+/// above the taskbar).
+pub fn quick_settings_height(sys: &SystemStatus, max_h: u32) -> u32 {
+    let list = NOTIF_ROWS_WANTED * (NOTIF_ROW_H + NOTIF_ROW_GAP) - NOTIF_ROW_GAP;
+    let sections = MainSections::fitting(sys, max_h as f32);
+    let wanted = (sections.height_above_list(sys) + list) * vexel_ui::UI_LAYOUT_SCALE;
+    (wanted.ceil() as u32).min(max_h)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,8 +140,15 @@ pub struct QuickSettingsState {
     pub hovered: Option<QuickSettingsHit>,
     pub dragging_volume: bool,
     pub dragging_brightness: bool,
-    pub notif_scroll: usize,
+    /// Notification list offset and its limit from the last render, in logical pixels.
+    pub notif_scroll: f64,
+    notif_scroll_max: f64,
+    /// First shown row of the Wi-Fi / Bluetooth list and its limit from the last render.
     pub sub_scroll: usize,
+    sub_scroll_max: usize,
+    /// The panel before the notification rows were drawn: whatever they paint outside of
+    /// their list is put back from here.
+    list_backdrop: Option<Canvas>,
     pub slider_rect: Option<HitRect>,
     pub brightness_slider_rect: Option<HitRect>,
     pub notif_area_rect: Option<HitRect>,
@@ -116,8 +177,11 @@ impl QuickSettingsState {
             hovered: None,
             dragging_volume: false,
             dragging_brightness: false,
-            notif_scroll: 0,
+            notif_scroll: 0.0,
+            notif_scroll_max: 0.0,
             sub_scroll: 0,
+            sub_scroll_max: 0,
+            list_backdrop: None,
             slider_rect: None,
             brightness_slider_rect: None,
             notif_area_rect: None,
@@ -137,23 +201,17 @@ impl QuickSettingsState {
         }
     }
 
-    pub fn scroll_sublist(&mut self, delta: isize, total: usize, visible: usize) {
-        let max_off = total.saturating_sub(visible);
-        if max_off == 0 {
-            self.sub_scroll = 0;
-            return;
-        }
-        self.sub_scroll = (self.sub_scroll as isize + delta).clamp(0, max_off as isize) as usize;
+    /// Scrolls the Wi-Fi / Bluetooth list by `delta` rows.
+    pub fn scroll_sublist(&mut self, delta: isize) {
+        self.sub_scroll = self
+            .sub_scroll
+            .saturating_add_signed(delta)
+            .min(self.sub_scroll_max);
     }
 
-    pub fn scroll_notifications(&mut self, delta: isize, total: usize) {
-        let max_off = total.saturating_sub(3);
-        if max_off == 0 {
-            self.notif_scroll = 0;
-            return;
-        }
-        self.notif_scroll =
-            (self.notif_scroll as isize + delta).clamp(0, max_off as isize) as usize;
+    /// Scrolls the notification list by `delta` logical pixels.
+    pub fn scroll_notifications(&mut self, delta: f64) {
+        self.notif_scroll = (self.notif_scroll + delta).clamp(0.0, self.notif_scroll_max);
     }
 
     pub fn is_over_notifications(&self, px: f64, py: f64) -> bool {
@@ -202,6 +260,7 @@ impl QuickSettingsState {
         self.hit_zones.clear();
         self.slider_rect = None;
         self.brightness_slider_rect = None;
+        self.sub_scroll_max = 0;
         self.render_scale = buf_scale;
 
         let w = canvas.width() as i32;
@@ -288,6 +347,7 @@ impl QuickSettingsState {
             return;
         }
 
+        let sections = MainSections::fitting(sys, h as f32 / buf_scale);
         let mut y = pad;
 
         // 1. Header
@@ -1006,7 +1066,7 @@ impl QuickSettingsState {
         }
 
         // 3c. Optional MPRIS "Now Playing" Mini-Widget (only shown when a media player is active)
-        if let Some(ref media) = sys.media {
+        if let Some(media) = sys.media.as_ref().filter(|_| sections.media) {
             let media_h = (50.0 * s).round() as i32;
             let mcard = HitRect {
                 x: pad,
@@ -1153,7 +1213,7 @@ impl QuickSettingsState {
         }
 
         // 3d. Optional Power Profile Strip (Power Saver / Balanced / Performance)
-        if let Some(cur_prof) = sys.power_profile {
+        if let Some(cur_prof) = sys.power_profile.filter(|_| sections.power) {
             let pp_lbl = vexel_i18n::t("shell.quick_settings.power_profile");
             text.draw_text(
                 canvas,
@@ -1270,93 +1330,95 @@ impl QuickSettingsState {
             y += ph + (10.0 * s).round() as i32;
         }
 
-        // 4. Live UI Scale Pills
-        let scale_lbl = vexel_i18n::t("shell.quick_settings.scale");
-        text.draw_text(
-            canvas,
-            &scale_lbl,
-            pad,
-            y,
-            inner_w,
-            vol_lbl_h,
-            TextStyle {
-                font_family: Some(&ui_font),
-                monospace: false,
-                size: small_sz,
-                bold: true,
-                color: text_sec,
-                align: TextAlign::Left,
-            },
-        );
-        y += vol_lbl_h + (5.0 * s).round() as i32;
-
-        let scales: &[(u32, &str)] = &[
-            (100, "100%"),
-            (125, "125%"),
-            (150, "150%"),
-            (175, "175%"),
-            (200, "200%"),
-        ];
-        let cur_scale_pct = (theme.typography.ui_scale * 100.0).round() as u32;
-        let pill_gap = (5.0 * s).round() as i32;
-        let pill_w = (inner_w - pill_gap * (scales.len() as i32 - 1)) / scales.len() as i32;
-        let pill_h = (26.0 * s).round() as i32;
-
-        for (i, &(pct, lbl)) in scales.iter().enumerate() {
-            let rect = HitRect {
-                x: pad + (i as i32) * (pill_w + pill_gap),
+        // 4. Live UI Scale Pills (also in the display settings, so the first to give way)
+        if sections.scale {
+            let scale_lbl = vexel_i18n::t("shell.quick_settings.scale");
+            text.draw_text(
+                canvas,
+                &scale_lbl,
+                pad,
                 y,
-                w: pill_w,
-                h: pill_h,
-            };
-            let hit = QuickSettingsHit::SetScale(pct);
-            let active = cur_scale_pct.abs_diff(pct) <= 4;
-            let hovered = self.hovered.as_ref() == Some(&hit);
-            let bg_c = if active {
-                accent
-            } else if hovered {
-                hover_bg
-            } else {
-                card
-            };
-            canvas.fill_rounded_rect(
-                rect.x as f32,
-                rect.y as f32,
-                rect.w as f32,
-                rect.h as f32,
-                tile_r,
-                bg_c,
+                inner_w,
+                vol_lbl_h,
+                TextStyle {
+                    font_family: Some(&ui_font),
+                    monospace: false,
+                    size: small_sz,
+                    bold: true,
+                    color: text_sec,
+                    align: TextAlign::Left,
+                },
             );
-            if !active {
-                canvas.stroke_rounded_rect(
+            y += vol_lbl_h + (5.0 * s).round() as i32;
+
+            let scales: &[(u32, &str)] = &[
+                (100, "100%"),
+                (125, "125%"),
+                (150, "150%"),
+                (175, "175%"),
+                (200, "200%"),
+            ];
+            let cur_scale_pct = (theme.typography.ui_scale * 100.0).round() as u32;
+            let pill_gap = (5.0 * s).round() as i32;
+            let pill_w = (inner_w - pill_gap * (scales.len() as i32 - 1)) / scales.len() as i32;
+            let pill_h = (26.0 * s).round() as i32;
+
+            for (i, &(pct, lbl)) in scales.iter().enumerate() {
+                let rect = HitRect {
+                    x: pad + (i as i32) * (pill_w + pill_gap),
+                    y,
+                    w: pill_w,
+                    h: pill_h,
+                };
+                let hit = QuickSettingsHit::SetScale(pct);
+                let active = cur_scale_pct.abs_diff(pct) <= 4;
+                let hovered = self.hovered.as_ref() == Some(&hit);
+                let bg_c = if active {
+                    accent
+                } else if hovered {
+                    hover_bg
+                } else {
+                    card
+                };
+                canvas.fill_rounded_rect(
                     rect.x as f32,
                     rect.y as f32,
                     rect.w as f32,
                     rect.h as f32,
                     tile_r,
-                    (1.0 * s).max(1.0),
-                    border,
+                    bg_c,
                 );
+                if !active {
+                    canvas.stroke_rounded_rect(
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.w as f32,
+                        rect.h as f32,
+                        tile_r,
+                        (1.0 * s).max(1.0),
+                        border,
+                    );
+                }
+                text.draw_text(
+                    canvas,
+                    lbl,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    TextStyle {
+                        font_family: Some(&mono_font),
+                        monospace: true,
+                        size: small_sz,
+                        bold: active,
+                        color: if active { accent_txt } else { text_pri },
+                        align: TextAlign::Center,
+                    },
+                );
+                self.hit_zones.push((rect, hit));
             }
-            text.draw_text(
-                canvas,
-                lbl,
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                TextStyle {
-                    font_family: Some(&mono_font),
-                    monospace: true,
-                    size: small_sz,
-                    bold: active,
-                    color: if active { accent_txt } else { text_pri },
-                    align: TextAlign::Center,
-                },
-            );
-            self.hit_zones.push((rect, hit));
+            y += pill_h + (12.0 * s).round() as i32;
         }
-        y += pill_h + (12.0 * s).round() as i32;
 
         // Divider before Notification Center
         canvas.fill_rect(
@@ -1436,7 +1498,7 @@ impl QuickSettingsState {
             h: rem_h,
         });
         if notifications.is_empty() {
-            self.notif_scroll = 0;
+            self.notif_scroll = 0.0;
             let no_notif = vexel_i18n::t("shell.quick_settings.no_notifications");
             text.draw_text(
                 canvas,
@@ -1455,19 +1517,39 @@ impl QuickSettingsState {
                 },
             );
         } else {
-            let row_h = (48.0 * s).round() as i32;
-            let row_gap = (6.0 * s).round() as i32;
-            let max_rows = ((rem_h + row_gap) / (row_h + row_gap)).clamp(1, 3) as usize;
-            let max_scroll = notifications.len().saturating_sub(max_rows);
-            if self.notif_scroll > max_scroll {
-                self.notif_scroll = max_scroll;
-            }
-            let has_sb = notifications.len() > max_rows;
+            let row_h = (NOTIF_ROW_H * s).round() as i32;
+            let row_gap = (NOTIF_ROW_GAP * s).round() as i32;
+            let content_h = notifications.len() as i32 * (row_h + row_gap) - row_gap;
+            self.notif_scroll_max = (content_h - rem_h).max(0) as f64 / buf_scale as f64;
+            self.notif_scroll = self.notif_scroll.min(self.notif_scroll_max);
+            let has_sb = content_h > rem_h;
             let sb_w = if has_sb { (8.0 * s).round() as i32 } else { 0 };
             let card_w = (inner_w - sb_w).max(60);
             let list_top_y = y;
+            let list_bottom_y = y + rem_h;
+            let backdrop = if has_sb {
+                let mut copy = self
+                    .list_backdrop
+                    .take()
+                    .filter(|c| (c.width(), c.height()) == (canvas.width(), canvas.height()))
+                    .or_else(|| Canvas::new(canvas.width(), canvas.height()));
+                if let Some(copy) = &mut copy {
+                    copy.copy_from(canvas);
+                }
+                copy
+            } else {
+                None
+            };
+            y -= (self.notif_scroll * buf_scale as f64).round() as i32;
 
-            for item in notifications.iter().skip(self.notif_scroll).take(max_rows) {
+            for item in notifications {
+                if y + row_h <= list_top_y {
+                    y += row_h + row_gap;
+                    continue;
+                }
+                if y >= list_bottom_y {
+                    break;
+                }
                 let rect = HitRect {
                     x: pad,
                     y,
@@ -1610,20 +1692,28 @@ impl QuickSettingsState {
                     },
                 );
 
-                self.hit_zones.push((dismiss_rect, hit));
-                self.hit_zones.push((rect, row_hit));
+                for (zone, hit) in [(dismiss_rect, hit), (rect, row_hit)] {
+                    if let Some(zone) = zone.clip_y(list_top_y, list_bottom_y) {
+                        self.hit_zones.push((zone, hit));
+                    }
+                }
                 y += row_h + row_gap;
             }
+            if let Some(backdrop) = backdrop {
+                canvas.copy_rect_from(&backdrop, 0, 0, w, list_top_y);
+                canvas.copy_rect_from(&backdrop, 0, list_bottom_y, w, h - list_bottom_y);
+                self.list_backdrop = Some(backdrop);
+            }
 
-            // Render scrollbar when there are more notifications than visible rows
+            // Scrollbar when the notifications do not fit
             if let Some(sb) = vexel_ui::ScrollbarMetrics::compute(
                 (pad + card_w + (3.0 * s).round() as i32) as f32,
                 list_top_y as f32,
                 (4.0 * s).max(3.0),
-                (y - list_top_y - row_gap).max(24) as f32,
-                notifications.len(),
-                max_rows,
-                self.notif_scroll,
+                rem_h.max(24) as f32,
+                content_h as usize,
+                rem_h as usize,
+                (self.notif_scroll * buf_scale as f64).round() as usize,
                 20.0 * s,
             ) {
                 sb.render(canvas, false, false, theme);
@@ -2498,10 +2588,8 @@ impl QuickSettingsState {
         let row_h = (40.0 * s).round() as i32;
         let row_gap = (5.0 * s).round() as i32;
         let max_rows = ((rem_h + row_gap) / (row_h + row_gap)).max(1) as usize;
-        let max_scroll = nets.len().saturating_sub(max_rows);
-        if self.sub_scroll > max_scroll {
-            self.sub_scroll = max_scroll;
-        }
+        self.sub_scroll_max = nets.len().saturating_sub(max_rows);
+        self.sub_scroll = self.sub_scroll.min(self.sub_scroll_max);
         let has_sb = nets.len() > max_rows;
         let sb_w = if has_sb { (8.0 * s).round() as i32 } else { 0 };
         let row_w = (inner_w - sb_w).max(80);
@@ -2976,10 +3064,8 @@ impl QuickSettingsState {
         let row_h = (42.0 * s).round() as i32;
         let row_gap = (5.0 * s).round() as i32;
         let max_rows = ((rem_h + row_gap) / (row_h + row_gap)).max(1) as usize;
-        let max_scroll = devs.len().saturating_sub(max_rows);
-        if self.sub_scroll > max_scroll {
-            self.sub_scroll = max_scroll;
-        }
+        self.sub_scroll_max = devs.len().saturating_sub(max_rows);
+        self.sub_scroll = self.sub_scroll.min(self.sub_scroll_max);
         let has_sb = devs.len() > max_rows;
         let sb_w = if has_sb { (8.0 * s).round() as i32 } else { 0 };
         let row_w = (inner_w - sb_w).max(80);
@@ -3641,5 +3727,240 @@ fn draw_signal_bars(
             1.0,
             if i < bars { active_col } else { dim_col },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notifications::NotificationStore;
+    use crate::system::{BatteryStatus, MediaStatus};
+
+    fn theme() -> Theme {
+        Theme::from_toml_str(include_str!("../../../themes/catppuccin-mocha.toml"))
+            .expect("parse catppuccin-mocha theme")
+    }
+
+    fn laptop(media: bool) -> SystemStatus {
+        let mut sys = SystemStatus {
+            brightness_pct: Some(60),
+            battery: Some(BatteryStatus {
+                percent: 80,
+                charging: false,
+                full: false,
+            }),
+            power_profile: Some(PowerProfile::Balanced),
+            media: media.then(|| MediaStatus {
+                playing: true,
+                title: "Title".into(),
+                artist: "Artist".into(),
+                player: "player".into(),
+            }),
+            ..SystemStatus::default()
+        };
+        sys.bluetooth.available = true;
+        sys
+    }
+
+    fn notifications(count: u32) -> NotificationStore {
+        let mut store = NotificationStore::new();
+        for id in 1..=count {
+            store.push(
+                id,
+                0,
+                "App".into(),
+                format!("Message {id}"),
+                "Text".into(),
+                Urgency::Normal,
+                None,
+                5000,
+            );
+        }
+        store
+    }
+
+    struct Panel {
+        state: QuickSettingsState,
+        canvas: Canvas,
+        text: TextEngine,
+        theme: Theme,
+        sys: SystemStatus,
+        buf_scale: f32,
+    }
+
+    impl Panel {
+        fn new(sys: SystemStatus, max_h: u32, buf_scale: f32) -> Self {
+            let h = quick_settings_height(&sys, max_h);
+            assert!(h <= max_h);
+            let px = |v: u32| (v as f32 * buf_scale).round() as u32;
+            Self {
+                state: QuickSettingsState::new(),
+                canvas: Canvas::new(px(QS_WIDTH), px(h)).unwrap(),
+                text: TextEngine::new(),
+                theme: theme(),
+                sys,
+                buf_scale,
+            }
+        }
+
+        fn render(&mut self, store: &NotificationStore) {
+            self.state.render(
+                &mut self.canvas,
+                &mut self.text,
+                &self.theme,
+                &self.sys,
+                false,
+                false,
+                4200,
+                &store.items,
+                self.buf_scale,
+            );
+        }
+
+        /// The ids whose whole row is on screen, and the ids shown at all.
+        fn shown(&self) -> (Vec<u32>, Vec<u32>) {
+            let area = self.state.notif_area_rect.unwrap();
+            assert!(area.y + area.h <= self.canvas.height() as i32);
+            let row_h = (NOTIF_ROW_H * ui_layout_scale(self.buf_scale)).round() as i32;
+            let mut whole = Vec::new();
+            let mut any = Vec::new();
+            for (rect, hit) in &self.state.hit_zones {
+                if let QuickSettingsHit::DismissNotification(id) = hit {
+                    if rect.w > area.w / 2 {
+                        assert!(rect.y >= area.y && rect.y + rect.h <= area.y + area.h);
+                        any.push(*id);
+                        if rect.h == row_h {
+                            whole.push(*id);
+                        }
+                    }
+                }
+            }
+            (whole, any)
+        }
+    }
+
+    #[test]
+    fn every_notification_can_be_scrolled_to() {
+        // 1080p at 150 %, a 768 px laptop and a full HD desktop, each without the taskbar.
+        for (max_h, buf_scale) in [(664, 1.5), (712, 1.0), (1024, 1.0)] {
+            for media in [false, true] {
+                for count in [1, 3, 9] {
+                    let store = notifications(count);
+                    let mut panel = Panel::new(laptop(media), max_h, buf_scale);
+                    panel.render(&store);
+                    let (first, _) = panel.shown();
+                    assert_eq!(first.first(), Some(&count), "{max_h} {media} {count}");
+                    let mut seen = first;
+                    for _ in 0..count {
+                        panel.state.scroll_notifications(62.0);
+                        panel.render(&store);
+                        seen.extend(panel.shown().0);
+                    }
+                    for id in 1..=count {
+                        assert!(seen.contains(&id), "{id} of {count} at {max_h} {media}");
+                    }
+                    // Scrolled to the end, not past it.
+                    assert_eq!(panel.shown().0.last(), Some(&1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn panel_height_matches_what_is_drawn() {
+        let mut desktop = laptop(false);
+        desktop.bluetooth.available = false;
+        desktop.battery = None;
+        desktop.brightness_pct = None;
+        desktop.power_profile = None;
+        let store = notifications(3);
+        for sys in [desktop, laptop(false), laptop(true)] {
+            for buf_scale in [1.0, 1.25, 1.5, 2.0] {
+                let mut panel = Panel::new(sys.clone(), 1000, buf_scale);
+                panel.render(&store);
+                assert_eq!(panel.shown().1.len(), 3, "three rows fit on a tall screen");
+                let area = panel.state.notif_area_rect.unwrap();
+                let sections = MainSections::fitting(&sys, 1000.0);
+                let above = panel.canvas.height() as f32 - area.h as f32;
+                let expected = sections.height_above_list(&sys) * ui_layout_scale(buf_scale);
+                assert!(
+                    above <= expected && above >= expected - 10.0 * buf_scale,
+                    "drawn {above}, calculated {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_screen_drops_sections_before_the_notifications() {
+        let sys = laptop(true);
+        let all = MainSections::fitting(&sys, 1000.0);
+        assert!(all.scale && all.power && all.media);
+        let short = MainSections::fitting(&sys, 664.0);
+        assert!(!short.scale && short.power && short.media);
+        // The panel asked for and the panel drawn agree on what is shown.
+        for max_h in 300..1000 {
+            let h = quick_settings_height(&sys, max_h);
+            assert_eq!(
+                MainSections::fitting(&sys, max_h as f32),
+                MainSections::fitting(&sys, h as f32),
+                "{max_h}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wifi_list_scrolls_to_its_last_network() {
+        use vexel_protocol::sys::network::{NetDeviceInfo, SavedConnection, WifiNetwork};
+        let mut panel = Panel::new(laptop(true), 664, 1.0);
+        panel.state.view = QuickSettingsView::Network;
+        let snap = &mut panel.state.net_snapshot;
+        snap.available = true;
+        snap.wifi_enabled = true;
+        snap.devices = vec![NetDeviceInfo {
+            device: "enp0s1".into(),
+            kind: "ethernet".into(),
+            state: "connected".into(),
+            connection: "LAN".into(),
+            ip4: String::new(),
+            gateway: String::new(),
+            dns: Vec::new(),
+            mac: String::new(),
+        }];
+        snap.vpn_connections = (0..2)
+            .map(|i| SavedConnection {
+                name: format!("vpn{i}"),
+                uuid: format!("u{i}"),
+                kind: "vpn".into(),
+                device: String::new(),
+                active: false,
+                autoconnect: false,
+                is_vpn: true,
+                ip4_method: String::new(),
+                ip4_addr: String::new(),
+                ip4_gateway: String::new(),
+                ip4_dns: String::new(),
+            })
+            .collect();
+        snap.wifi_networks = (0..12)
+            .map(|i| WifiNetwork {
+                ssid: format!("net{i}"),
+                bssid: String::new(),
+                signal: 60,
+                security: "WPA2".into(),
+                in_use: false,
+                saved: false,
+                freq_mhz: 2412,
+            })
+            .collect();
+        let store = notifications(0);
+        panel.render(&store);
+        panel.state.scroll_sublist(100);
+        panel.render(&store);
+        assert!(panel
+            .state
+            .hit_zones
+            .iter()
+            .any(|(_, hit)| *hit == QuickSettingsHit::NetConnectWifi(11)));
     }
 }

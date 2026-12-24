@@ -64,6 +64,17 @@ impl HitRect {
         let y = py.round() as i32;
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
+
+    /// The part between `top` and `bottom` (for rows scrolled halfway out of a list).
+    pub fn clip_y(self, top: i32, bottom: i32) -> Option<Self> {
+        let y0 = self.y.max(top);
+        let y1 = (self.y + self.h).min(bottom);
+        (y1 > y0).then_some(Self {
+            y: y0,
+            h: y1 - y0,
+            ..self
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
