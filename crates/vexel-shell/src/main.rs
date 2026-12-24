@@ -1493,15 +1493,7 @@ impl ShellApp {
     fn sync_theme_from_wm(&mut self) {
         if let Some(theme) = ipc_client::get_theme() {
             let new_h = theme.geometry.taskbar_height.max(32);
-            let old_key = (
-                self.theme.meta.id.clone(),
-                (self.theme.typography.ui_scale * 1000.0).round() as u32,
-            );
-            let new_key = (
-                theme.meta.id.clone(),
-                (theme.typography.ui_scale * 1000.0).round() as u32,
-            );
-            if old_key != new_key {
+            if !same_theme(&self.theme, &theme) {
                 self.theme = theme.clone();
                 for bar in &mut self.bars {
                     bar.taskbar.theme = theme.clone();
@@ -2493,6 +2485,15 @@ fn load_initial_theme() -> Theme {
     )
 }
 
+/// Whether two themes look the same. Fonts, colors and sizes can change under the same theme
+/// id (settings, an edited theme file), so everything counts.
+fn same_theme(a: &Theme, b: &Theme) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn peer_uid_matches(stream: &std::os::unix::net::UnixStream) -> bool {
     let mut cred = libc::ucred {
         pid: 0,
@@ -3123,6 +3124,26 @@ mod tests {
         sync_window_order(&mut order, &mut wins);
         let ids: Vec<u64> = wins.iter().map(|w| w.id).collect();
         assert_eq!(ids, vec![4, 1, 3, 5]);
+    }
+
+    #[test]
+    fn a_font_change_counts_as_a_new_theme() {
+        let theme =
+            Theme::from_toml_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
+        // The theme arrives as JSON over the WM socket.
+        let wire = serde_json::to_string(&theme).unwrap();
+        let received: Theme = serde_json::from_str(&wire).unwrap();
+        assert!(same_theme(&theme, &received));
+
+        let mut changed = received.clone();
+        changed.typography.ui_font = "Another Font".into();
+        assert!(!same_theme(&theme, &changed));
+        let mut changed = received.clone();
+        changed.typography.base_size += 1.0;
+        assert!(!same_theme(&theme, &changed));
+        let mut changed = received;
+        changed.colors.accent = "#123456".into();
+        assert!(!same_theme(&theme, &changed));
     }
 
     #[test]
