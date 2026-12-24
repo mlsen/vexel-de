@@ -4,6 +4,7 @@ mod decorations;
 mod drm;
 mod grabs;
 mod handlers;
+mod image_capture;
 mod input;
 mod ipc;
 mod night_light;

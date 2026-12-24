@@ -23,11 +23,13 @@ use smithay::{
 };
 use tracing::{error, info};
 
+use crate::cursors::CursorAtlas;
 use crate::decorations::{
     capture_missing_alt_tab_thumbs, fulfill_pending_window_thumb, push_alt_tab_overlay,
     push_monitor_seam, push_snap_divider, push_snap_preview, push_snap_preview_at, push_wallpaper,
     push_window_chrome, VexelRenderElement,
 };
+use crate::image_capture::fulfill_image_captures;
 use crate::input::{process_input_event, release_all_pressed_keys};
 use crate::screencopy::fulfill_screencopies_from_framebuffer;
 use crate::state::VexelState;
@@ -490,6 +492,8 @@ pub fn run_winit_backend(
 
     let mut tracked_size = initial_size;
     let mut tracked_scale = initial_scale;
+    // The host draws the pointer; this one is only for captures that show it.
+    let mut cursor_atlas = CursorAtlas::new();
     let mut damage_tracker = OutputDamageTracker::new(
         tracked_size,
         Scale::from(tracked_scale),
@@ -579,6 +583,7 @@ pub fn run_winit_backend(
         }
 
         let animating = state.prune_finished_animations();
+        fulfill_image_captures(backend.renderer(), state, &mut cursor_atlas, animating);
         let needs_render = force_redraw
             || state.damage_generation != last_rendered_gen
             || animating

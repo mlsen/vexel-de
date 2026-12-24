@@ -94,6 +94,7 @@ use vexel_protocol::{
 use vexel_ui::TextEngine;
 
 use self::placement::{fit_floating_rect, Placement};
+use crate::image_capture::{register_image_capture_globals, CaptureSession};
 use crate::protocols::{register_extra_protocols, ActiveToplevelDrag};
 use crate::screencopy::{register_screencopy_global, PendingScreencopy};
 
@@ -520,6 +521,8 @@ pub struct VexelState {
     pub spawned_children: std::cell::RefCell<Vec<std::process::Child>>,
     /// Pending `zwlr-screencopy-v1` frame requests fulfilled on the next render pass.
     pub pending_screencopies: Vec<PendingScreencopy>,
+    /// Open `ext-image-copy-capture-v1` sessions (screen sharing).
+    pub captures: Vec<CaptureSession>,
 
     pub next_window_id: u64,
     pub cascade_step: i32,
@@ -588,6 +591,7 @@ impl VexelState {
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let dmabuf_state = DmabufState::new();
         register_screencopy_global(&dh);
+        register_image_capture_globals(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, client_is_trusted);
@@ -834,6 +838,7 @@ impl VexelState {
             alt_tab_thumbs: HashMap::new(),
             spawned_children: std::cell::RefCell::new(Vec::new()),
             pending_screencopies: Vec::new(),
+            captures: Vec::new(),
             next_window_id: 1,
             cascade_step: 0,
             window_meta: HashMap::new(),
@@ -1708,6 +1713,23 @@ impl VexelState {
 
     pub fn surface_key(surface: &WlSurface) -> WindowKey {
         surface.id()
+    }
+
+    /// The window surface `surface` belongs to: up from subsurfaces, and from a menu to the
+    /// window that opened it. Another root surface (a panel) is returned as it is.
+    pub fn toplevel_root(&self, surface: &WlSurface) -> WlSurface {
+        let top = |surface: &WlSurface| {
+            let mut root = surface.clone();
+            while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+                root = parent;
+            }
+            root
+        };
+        let root = top(surface);
+        self.popups
+            .find_popup(&root)
+            .and_then(|popup| smithay::desktop::find_popup_root_surface(&popup).ok())
+            .map_or(root, |owner| top(&owner))
     }
 
     pub fn window_key(window: &Window) -> Option<WindowKey> {
@@ -4509,8 +4531,19 @@ pub(crate) mod tests {
             display: &mut Display<VexelState>,
             state: &mut VexelState,
             surface: u32,
-            (w, h): (i32, i32),
+            size: (i32, i32),
         ) {
+            let buffer = self.buffer(size);
+            // wl_surface.attach(buffer, 0, 0), commit
+            let mut args = buffer.to_ne_bytes().to_vec();
+            args.extend([0u8; 8]);
+            self.send(wire_msg(surface, 1, &args));
+            self.send(wire_msg(surface, 6, &[]));
+            pump(display, state);
+        }
+
+        /// A `wl_buffer` of its own shared memory.
+        fn buffer(&mut self, (w, h): (i32, i32)) -> u32 {
             use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
             let bytes = w * h * 4;
             let memory = unsafe {
@@ -4552,12 +4585,7 @@ pub(crate) mod tests {
                 args.extend(v.to_ne_bytes());
             }
             self.send(wire_msg(pool, 0, &args));
-            // wl_surface.attach(buffer, 0, 0), commit
-            let mut args = buffer.to_ne_bytes().to_vec();
-            args.extend([0u8; 8]);
-            self.send(wire_msg(surface, 1, &args));
-            self.send(wire_msg(surface, 6, &[]));
-            pump(display, state);
+            buffer
         }
 
         /// Acknowledges the latest configure of `xdg_surface` (`xdg_surface.configure`).
@@ -5493,6 +5521,81 @@ pub(crate) mod tests {
         assert!(state.pending_screencopies.is_empty());
         assert!(capture(&mut client, &mut state, &mut display));
         assert!(state.pending_screencopies.is_empty());
+    }
+
+    #[test]
+    fn a_window_can_be_shared_until_it_closes() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut sharer = WireClient::connect(&mut display, &mut state);
+        let mut app = WireClient::connect(&mut display, &mut state);
+        let (toplevel, window) = app.toplevel(&mut display, &mut state);
+        let (surface, xdg) = (toplevel - 2, toplevel - 1);
+        // xdg_surface.set_window_geometry(x, y, width, height), then commit
+        let resize = |app: &mut WireClient, state: &mut VexelState, display: &mut _, w: i32| {
+            let args: Vec<u8> = [0, 0, w, 48].iter().flat_map(|v| v.to_ne_bytes()).collect();
+            app.send(wire_msg(xdg, 3, &args));
+            app.send(wire_msg(surface, 6, &[]));
+            pump(display, state);
+        };
+        app.draw(&mut display, &mut state, surface, (64, 64));
+        resize(&mut app, &mut state, &mut display, 64);
+
+        // The list of windows announces it with a server-side id.
+        sharer.events();
+        let list = sharer.globals["ext_foreign_toplevel_list_v1"];
+        sharer.bind(list, "ext_foreign_toplevel_list_v1");
+        pump(&mut display, &mut state);
+        const FIRST_SERVER_ID: u32 = 0xff00_0000;
+        assert!(sharer.events().iter().any(|e| e.0 == FIRST_SERVER_ID));
+
+        let sources = "ext_foreign_toplevel_image_capture_source_manager_v1";
+        let sources = sharer.bind(sharer.globals[sources], sources);
+        let manager = "ext_image_copy_capture_manager_v1";
+        let manager = sharer.bind(sharer.globals[manager], manager);
+        let ids = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|v| v.to_ne_bytes()).collect() };
+        let source = sharer.new_id();
+        sharer.send(wire_msg(sources, 0, &ids(&[source, FIRST_SERVER_ID])));
+        let session = sharer.new_id();
+        sharer.send(wire_msg(manager, 0, &ids(&[session, source, 0])));
+        pump(&mut display, &mut state);
+        // buffer_size, two formats, done
+        let of_session = |events: Vec<(u32, u32)>| -> Vec<u32> {
+            let of = events.into_iter().filter(|e| e.0 == session);
+            of.map(|e| e.1).collect()
+        };
+        assert_eq!(of_session(sharer.events()), [0, 1, 1, 4]);
+        assert_eq!(state.captures.len(), 1);
+
+        // Another size is announced, the same one is not.
+        resize(&mut app, &mut state, &mut display, 60);
+        state.refresh_captures();
+        state.refresh_captures();
+        display.flush_clients().unwrap();
+        assert_eq!(of_session(sharer.events()), [0, 1, 1, 4]);
+
+        // Minimized windows can still be watched.
+        state.minimize_window(&window);
+        state.refresh_captures();
+        assert_eq!(state.captures.len(), 1);
+
+        // create_frame, attach_buffer, capture: waits for the renderer.
+        let buffer = sharer.buffer((60, 48));
+        let frame = sharer.new_id();
+        sharer.send(wire_msg(session, 0, &ids(&[frame])));
+        sharer.send(wire_msg(frame, 1, &ids(&[buffer])));
+        sharer.send(wire_msg(frame, 3, &[]));
+        pump(&mut display, &mut state);
+        assert!(!sharer.events().contains(&(1, 0)), "wl_display.error");
+
+        // Closing it ends the session and the frame somebody waits for.
+        app.send(wire_msg(toplevel, 0, &[]));
+        pump(&mut display, &mut state);
+        state.refresh_captures();
+        display.flush_clients().unwrap();
+        let events = sharer.events();
+        assert!(events.contains(&(session, 5)), "stopped");
+        assert!(events.contains(&(frame, 4)), "failed");
+        assert!(state.captures.is_empty());
     }
 
     #[test]

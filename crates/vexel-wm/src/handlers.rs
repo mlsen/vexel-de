@@ -170,20 +170,10 @@ impl CompositorHandler for VexelState {
         // otherwise a hidden video or browser keeps the compositor rendering every vblank.
         let mut hidden_window_commit = false;
         if !is_sync_subsurface(surface) {
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
-            // Resolve xdg-popups to their parent toplevel so popup commits only damage
-            // the outputs the owning window is on (instead of every output).
-            if let Some(popup) = self.popups.find_popup(&root) {
-                if let Ok(mut popup_root) = find_popup_root_surface(&popup) {
-                    while let Some(parent) = get_parent(&popup_root) {
-                        popup_root = parent;
-                    }
-                    root = popup_root;
-                }
-            }
+            // Popup commits only damage the outputs the owning window is on (instead of every
+            // output).
+            let root = self.toplevel_root(surface);
+            self.window_changed_for_captures(&root);
             if let Some(window) = self
                 .space
                 .elements()
@@ -307,6 +297,7 @@ impl SeatHandler for VexelState {
         image: smithay::input::pointer::CursorImageStatus,
     ) {
         self.cursor_status = image;
+        self.cursor_changed_for_captures();
         self.mark_dirty();
     }
 

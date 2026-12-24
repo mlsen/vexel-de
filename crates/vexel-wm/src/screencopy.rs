@@ -290,6 +290,48 @@ pub(crate) fn copy_rgba_to_bgra(
     true
 }
 
+/// Writes a tight RGBA8 picture into a client's `wl_shm` buffer of at least that size.
+pub(crate) fn write_rgba_to_shm(
+    buffer: &WlBuffer,
+    pixels: &[u8],
+    size: Size<i32, Physical>,
+    flip_y: bool,
+) -> bool {
+    with_buffer_contents_mut(buffer, |ptr, len, spec| {
+        if !matches!(
+            spec.format,
+            wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888
+        ) {
+            return false;
+        }
+        if spec.offset < 0
+            || spec.stride < 0
+            || spec.width < size.w
+            || spec.height < size.h
+            || size.w <= 0
+            || size.h <= 0
+        {
+            return false;
+        }
+        let w = size.w as usize;
+        let h = size.h as usize;
+        let offset = spec.offset as usize;
+        let dst_stride = spec.stride as usize;
+        let Some(need) = dst_stride.checked_mul(h) else {
+            return false;
+        };
+        let Some(end) = offset.checked_add(need) else {
+            return false;
+        };
+        if end > len {
+            return false;
+        }
+        let pool = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        copy_rgba_to_bgra(pixels, &mut pool[offset..end], w, h, dst_stride, flip_y)
+    })
+    .unwrap_or(false)
+}
+
 /// Copies a rendered GLES framebuffer into any pending `zwlr-screencopy-v1` client `wl_shm` buffers.
 pub fn fulfill_screencopies_from_framebuffer(
     renderer: &mut GlesRenderer,
@@ -342,33 +384,7 @@ pub fn fulfill_screencopies_from_framebuffer(
             continue;
         };
 
-        let write_ok = with_buffer_contents_mut(&req.buffer, |ptr, len, spec| {
-            if !matches!(
-                spec.format,
-                wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888
-            ) {
-                return false;
-            }
-            if spec.offset < 0 || spec.stride < 0 || spec.width < rw || spec.height < rh {
-                return false;
-            }
-            let w = rw as usize;
-            let h = rh as usize;
-            let offset = spec.offset as usize;
-            let dst_stride = spec.stride as usize;
-            let Some(need) = dst_stride.checked_mul(h) else {
-                return false;
-            };
-            let Some(end) = offset.checked_add(need) else {
-                return false;
-            };
-            if end > len {
-                return false;
-            }
-            let pool = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            copy_rgba_to_bgra(pixels, &mut pool[offset..end], w, h, dst_stride, flip_y)
-        })
-        .unwrap_or(false);
+        let write_ok = write_rgba_to_shm(&req.buffer, pixels, (rw, rh).into(), flip_y);
 
         if write_ok {
             req.frame.flags(ScreencopyFlags::empty());

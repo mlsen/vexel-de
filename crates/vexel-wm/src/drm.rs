@@ -49,6 +49,7 @@ use crate::cursors::CursorAtlas;
 use crate::decorations::{
     capture_missing_alt_tab_thumbs, fulfill_pending_window_thumb, VexelRenderElement,
 };
+use crate::image_capture::fulfill_image_captures;
 use crate::input::{process_input_event, release_all_pressed_keys};
 use crate::night_light::NightLightTint;
 use crate::screencopy::{buffer_transform, fulfill_screencopies_offscreen};
@@ -1509,6 +1510,7 @@ pub fn run_drm_backend(
         let clear_color = state.bg_clear_color();
         let elapsed = state.start_time.elapsed();
         let animating = state.prune_finished_animations();
+        fulfill_image_captures(&mut renderer, state, &mut cursor_atlas, animating);
 
         for s in &mut surfaces {
             if s.dpms_powered_off || !state.outputs.contains(&s.output) {
