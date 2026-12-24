@@ -28,8 +28,8 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::{app_config_display_path, ShotAppConfig, Theme};
 use vexel_ui::{
-    ui_layout_scale, Canvas, Color, SettingRow, SettingsModalHit, SettingsModalState, TextAlign,
-    TextEngine, TextStyle,
+    send_desktop_notification_and_wait, ui_layout_scale, Canvas, Color, SettingRow,
+    SettingsModalHit, SettingsModalState, TextAlign, TextEngine, TextStyle,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -125,6 +125,7 @@ enum FinishAction {
         open_viewer: bool,
     },
     Ocr,
+    Record,
 }
 
 struct HitRect {
@@ -297,6 +298,11 @@ impl ShotApp {
         self.exit = true;
     }
 
+    fn finish_record(&mut self) {
+        self.finish = Some(FinishAction::Record);
+        self.exit = true;
+    }
+
     fn run_finish(&mut self, action: FinishAction) {
         match action {
             FinishAction::Capture {
@@ -305,6 +311,7 @@ impl ShotApp {
                 open_viewer,
             } => self.export_capture(copy, save, open_viewer),
             FinishAction::Ocr => self.export_ocr(),
+            FinishAction::Record => self.start_recording_selection(),
         }
     }
 
@@ -315,7 +322,7 @@ impl ShotApp {
             Ok(png) => png,
             Err(err) => {
                 error!(error = %err, "failed to encode screenshot PNG");
-                vexel_ui::send_desktop_notification("VEXEL Shot", &err, "");
+                send_desktop_notification_and_wait("VEXEL Shot", &err, "");
                 return;
             }
         };
@@ -327,7 +334,7 @@ impl ShotApp {
                 // Disk full, folder not writable, …: say so instead of leaving the user to
                 // believe the screenshot exists.
                 error!(error = %err, path = %p.display(), "failed to save screenshot");
-                vexel_ui::send_desktop_notification("VEXEL Shot", &err, &p.display().to_string());
+                send_desktop_notification_and_wait("VEXEL Shot", &err, &p.display().to_string());
             } else {
                 info!(path = %p.display(), width = w, height = h, "saved screenshot PNG");
                 saved_path = Some(p);
@@ -342,7 +349,7 @@ impl ShotApp {
                 "copied screenshot to clipboard"
             );
             if ok {
-                vexel_ui::send_desktop_notification(
+                send_desktop_notification_and_wait(
                     "VEXEL Shot",
                     &vexel_i18n::t("ux.copied_toast"),
                     &format!("{w} × {h} px"),
@@ -356,7 +363,7 @@ impl ShotApp {
         }
         if let Some(ref p) = saved_path {
             if !copy {
-                vexel_ui::send_desktop_notification(
+                send_desktop_notification_and_wait(
                     "VEXEL Shot",
                     &vexel_i18n::tf("ux.saved_toast", &[("path", &p.display().to_string())]),
                     &format!("{w} × {h} px"),
@@ -386,21 +393,21 @@ impl ShotApp {
                     .chars()
                     .take(80)
                     .collect();
-                vexel_ui::send_desktop_notification(
+                send_desktop_notification_and_wait(
                     &vexel_i18n::t("shot.ocr_title"),
                     &vexel_i18n::t("shot.ocr_copied"),
                     &preview,
                 );
             }
             Ok(_) => {
-                vexel_ui::send_desktop_notification(
+                send_desktop_notification_and_wait(
                     &vexel_i18n::t("shot.ocr_title"),
                     &vexel_i18n::t("shot.ocr_empty"),
                     &format!("{w} × {h} px"),
                 );
             }
             Err(err) => {
-                vexel_ui::send_desktop_notification(&vexel_i18n::t("shot.ocr_title"), &err, "");
+                send_desktop_notification_and_wait(&vexel_i18n::t("shot.ocr_title"), &err, "");
             }
         }
     }
@@ -412,7 +419,7 @@ impl ShotApp {
         match start_region_recording(x, y, w, h, self.app_cfg.save_dir.as_deref()) {
             Ok(path) => {
                 info!(path = %path.display(), x, y, w, h, "started region screen recording");
-                vexel_ui::send_desktop_notification(
+                send_desktop_notification_and_wait(
                     "VEXEL Shot",
                     &vexel_i18n::t("shot.rec_started"),
                     &path.display().to_string(),
@@ -420,10 +427,9 @@ impl ShotApp {
             }
             Err(err) => {
                 error!(error = %err, "failed to start screen recording");
-                vexel_ui::send_desktop_notification("VEXEL Shot", &err, "");
+                send_desktop_notification_and_wait("VEXEL Shot", &err, "");
             }
         }
-        self.exit = true;
     }
 
     fn hit_test_selection_handle(&self, fx: f32, fy: f32) -> Option<SelDragMode> {
@@ -1286,7 +1292,7 @@ impl KeyboardHandler for ShotApp {
             }
             Keysym::o | Keysym::O => self.finish_capture(false, true, true),
             Keysym::t | Keysym::T => self.finish_ocr(),
-            Keysym::m | Keysym::M => self.start_recording_selection(),
+            Keysym::m | Keysym::M => self.finish_record(),
             _ => {}
         }
     }
@@ -1474,7 +1480,7 @@ impl PointerHandler for ShotApp {
                             ShotHit::Copy => self.finish_capture(true, false, false),
                             ShotHit::Save => self.finish_capture(false, true, false),
                             ShotHit::Ocr => self.finish_ocr(),
-                            ShotHit::Record => self.start_recording_selection(),
+                            ShotHit::Record => self.finish_record(),
                             ShotHit::OpenViewer => self.finish_capture(false, true, true),
                             ShotHit::Cancel => self.exit = true,
                         }
@@ -1642,6 +1648,37 @@ fn frame_strips(sel_box: Rect, sel: Option<Rect>) -> Vec<Rect> {
     ]
 }
 
+/// `--full`: saves the whole picture without showing the overlay, and says how it went.
+fn save_full_screenshot(frame: &CapturedFrame, app_cfg: &ShotAppConfig) {
+    let png = match encode_cropped_png(frame, 0, 0, frame.width, frame.height, &[]) {
+        Ok(png) => png,
+        Err(err) => {
+            error!("{err}");
+            send_desktop_notification_and_wait("VEXEL Shot", &err, "");
+            return;
+        }
+    };
+    if app_cfg.copy_after_save {
+        let _ = copy_png_to_clipboard(&png);
+    }
+    let p = default_screenshot_path_in(app_cfg.save_dir.as_deref());
+    let path = p.display().to_string();
+    match save_png_file(&p, &png) {
+        Ok(()) => {
+            info!(path, "saved fullscreen screenshot");
+            send_desktop_notification_and_wait(
+                "VEXEL Shot",
+                &vexel_i18n::tf("ux.saved_toast", &[("path", &path)]),
+                &format!("{} × {} px", frame.width, frame.height),
+            );
+        }
+        Err(err) => {
+            error!(error = %err, path, "failed to save screenshot");
+            send_desktop_notification_and_wait("VEXEL Shot", &err, &path);
+        }
+    }
+}
+
 fn main() {
     vexel_ui::mem::tune_allocator();
     tracing_subscriber::fmt()
@@ -1657,7 +1694,7 @@ fn main() {
     if stop_only || is_recording_active().is_some() {
         if let Some(path) = stop_active_recording() {
             info!(path = %path, "stopped active screen recording");
-            vexel_ui::send_desktop_notification(
+            send_desktop_notification_and_wait(
                 "VEXEL Shot",
                 &vexel_i18n::tf("shot.rec_stopped", &[("path", &path)]),
                 "",
@@ -1695,32 +1732,14 @@ fn main() {
         Ok(f) => f,
         Err(err) => {
             error!("Screenshot capture failed: {err}");
+            send_desktop_notification_and_wait("VEXEL Shot", &err, "");
             std::process::exit(1);
         }
     };
 
     let app_cfg = ShotAppConfig::load();
     if full_only {
-        match encode_cropped_png(&frame, 0, 0, frame.width, frame.height, &[]) {
-            Ok(png) => {
-                let p = default_screenshot_path_in(app_cfg.save_dir.as_deref());
-                match save_png_file(&p, &png) {
-                    Ok(()) => info!(path = %p.display(), "saved fullscreen screenshot"),
-                    Err(err) => {
-                        error!(error = %err, path = %p.display(), "failed to save screenshot");
-                        vexel_ui::send_desktop_notification(
-                            "VEXEL Shot",
-                            &err,
-                            &p.display().to_string(),
-                        );
-                    }
-                }
-                if app_cfg.copy_after_save {
-                    let _ = copy_png_to_clipboard(&png);
-                }
-            }
-            Err(err) => error!("{err}"),
-        }
+        save_full_screenshot(&frame, &app_cfg);
         return;
     }
 

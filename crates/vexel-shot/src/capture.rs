@@ -1,9 +1,9 @@
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -904,6 +904,51 @@ fn write_pidfile(pid_path: &Path, contents: &str) -> std::io::Result<()> {
     f.write_all(contents.as_bytes())
 }
 
+/// How long a recorder has to survive to count as running. It opens the output, the encoder
+/// and the file first, and gives up right there when one of them does not work.
+const RECORDER_START: Duration = Duration::from_millis(500);
+
+/// Starts `cmd` and returns it once it has kept running for [`RECORDER_START`], or what it
+/// said when it ended before.
+fn spawn_recorder(cmd: &mut Command, log_path: &Path) -> Result<Child, String> {
+    // A file instead of a pipe: the recorder outlives us, and writing to a pipe nobody reads
+    // any more would kill it. It needs no name after opening.
+    let mut log = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = fs::remove_file(log_path);
+        let log = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(log_path)
+            .map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(log_path);
+        log
+    };
+    let stderr = log.try_clone().map_err(|e| e.to_string())?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let deadline = Instant::now() + RECORDER_START;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            let mut said = Vec::new();
+            let _ = log.rewind();
+            let _ = log.take(64 * 1024).read_to_end(&mut said);
+            let said = String::from_utf8_lossy(&said);
+            let last = said.lines().map(str::trim).rfind(|l| !l.is_empty());
+            return Err(last.map_or_else(|| status.to_string(), str::to_string));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(child)
+}
+
 /// Start recording the given region (global logical coordinates) in a detached recorder.
 pub fn start_region_recording(
     x: i32,
@@ -921,13 +966,11 @@ pub fn start_region_recording(
         .into_iter()
         .find(|bin| command_in_path(bin))
         .ok_or_else(|| vexel_i18n::t("shot.rec_missing"))?;
-    let child = Command::new(recorder)
-        .args(["-g", &geom, "-f", &out_str])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| vexel_i18n::tf("shot.rec_launch_failed", &[("error", &e.to_string())]))?;
+    let child = spawn_recorder(
+        Command::new(recorder).args(["-g", &geom, "-f", &out_str]),
+        &pid_path.with_extension("log"),
+    )
+    .map_err(|e| vexel_i18n::tf("shot.rec_launch_failed", &[("error", &e)]))?;
 
     let pid = child.id();
     if let Err(e) = write_pidfile(&pid_path, &format!("{pid}\n{out_str}\n")) {
@@ -946,6 +989,25 @@ pub fn start_region_recording(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recorder_that_gives_up_at_once_is_reported_with_its_reason() {
+        let log = env::temp_dir().join(format!("vexel-shot-test-{}.log", std::process::id()));
+        let run = |script: &str| spawn_recorder(Command::new("sh").args(["-c", script]), &log);
+
+        assert_eq!(
+            run("echo starting >&2; echo 'no such encoder' >&2; echo >&2; exit 1").unwrap_err(),
+            "no such encoder"
+        );
+        assert!(run("exit 3").unwrap_err().contains('3'));
+        assert!(spawn_recorder(&mut Command::new("/nonexistent/recorder"), &log).is_err());
+
+        let mut child = run("echo recording >&2; exec sleep 30").unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!log.exists());
+    }
 
     #[test]
     fn a_tilde_in_the_save_folder_is_the_home_folder() {
