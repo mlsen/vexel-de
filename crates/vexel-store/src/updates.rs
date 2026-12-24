@@ -628,25 +628,16 @@ pub fn run_update_check(force: bool) -> UpdateCheckReport {
         }
         if let Some(ref cached) = prev {
             let min_age = (cfg.interval_hours.max(1) as i64) * 3600;
-            if now_unix().saturating_sub(cached.checked_at_unix) < min_age {
+            // A check that failed, even in part, is not worth waiting for.
+            if cached.error.is_none() && now_unix().saturating_sub(cached.checked_at_unix) < min_age
+            {
                 return cached.clone();
             }
         }
     }
 
-    let mut report = UpdateCheckReport {
-        checked_at_unix: now_unix(),
-        last_notified_fingerprint: prev
-            .as_ref()
-            .and_then(|p| p.last_notified_fingerprint.clone()),
-        ..UpdateCheckReport::default()
-    };
-
-    let mut remote_cache: HashMap<(String, String), Option<String>> = HashMap::new();
-    let mut any_remote_succeeded = false;
-    let mut any_remote_attempted = false;
-
     // 1. NixOS System Flake Inputs (`/etc/nixos/flake.lock` or `$VEXEL_NIXOS_FLAKE/flake.lock`)
+    let mut inputs = Vec::new();
     let env_flake = std::env::var("VEXEL_NIXOS_FLAKE")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -655,61 +646,134 @@ pub fn run_update_check(force: bool) -> UpdateCheckReport {
         let flake_dir = env_flake.unwrap_or_else(|| "/etc/nixos".to_string());
         let lock_path = Path::new(&flake_dir).join("flake.lock");
         if let Ok(raw) = fs::read_to_string(&lock_path) {
-            let inputs = parse_flake_lock_inputs(&raw);
-            report.checked_system_inputs = inputs.len();
-            for inp in inputs {
-                any_remote_attempted = true;
-                if let Some(latest) =
-                    resolve_remote_head(&inp.repo_url, &inp.ref_name, &mut remote_cache)
-                {
-                    any_remote_succeeded = true;
-                    if !latest.eq_ignore_ascii_case(&inp.locked_rev) {
-                        report.system_updates.push(InputUpdateInfo {
-                            name: inp.name,
-                            repo_url: inp.repo_url,
-                            ref_name: inp.ref_name,
-                            locked_rev: inp.locked_rev,
-                            latest_rev: latest,
-                            locked_date: inp.locked_date,
-                        });
-                    }
-                }
-            }
+            inputs = parse_flake_lock_inputs(&raw);
         }
     }
 
     // 2. User `nix profile` Packages
+    let mut sources = Vec::new();
     if cfg.check_profile {
         if let Some(raw_profile) = query_nix_profile_json() {
             let branch = query_registry_nixpkgs_branch();
-            let sources = parse_profile_sources_json(&raw_profile, branch.as_deref());
-            report.checked_profile_pkgs = sources.len();
-            for src in sources {
-                any_remote_attempted = true;
-                if let Some(latest) =
-                    resolve_remote_head(&src.repo_url, &src.ref_name, &mut remote_cache)
-                {
-                    any_remote_succeeded = true;
-                    if !latest.eq_ignore_ascii_case(&src.locked_rev) {
-                        report.profile_updates.push(ProfileUpdateInfo {
-                            attr: src.attr,
-                            element_key: src.element_key,
-                            repo_url: src.repo_url,
-                            ref_name: src.ref_name,
-                            locked_rev: src.locked_rev,
-                            latest_rev: latest,
-                        });
-                    }
-                }
-            }
+            sources = parse_profile_sources_json(&raw_profile, branch.as_deref());
         }
     }
 
-    if any_remote_attempted && !any_remote_succeeded {
-        report = unreachable_report(prev, vexel_i18n::t("store.updates.offline"));
+    let mut remote_cache: HashMap<(String, String), Option<String>> = HashMap::new();
+    let report = compare_with_upstream(inputs, sources, prev, now_unix(), |repo, branch| {
+        resolve_remote_head(repo, branch, &mut remote_cache)
+    });
+    save_cached_report(&report);
+    report
+}
+
+/// `https://github.com/NixOS/nixpkgs.git` -> `NixOS/nixpkgs`.
+fn repo_label(repo_url: &str) -> &str {
+    repo_url
+        .trim_start_matches("https://")
+        .trim_start_matches("github.com/")
+        .trim_end_matches(".git")
+}
+
+/// Compares what is locked with the newest revisions `resolve` finds. A source that cannot
+/// be reached keeps the update the previous report knew about, and is named in `error`.
+fn compare_with_upstream(
+    inputs: Vec<LockedFlakeInput>,
+    sources: Vec<LockedProfileSource>,
+    prev: Option<UpdateCheckReport>,
+    now: i64,
+    mut resolve: impl FnMut(&str, &str) -> Option<String>,
+) -> UpdateCheckReport {
+    let mut report = UpdateCheckReport {
+        checked_at_unix: now,
+        last_notified_fingerprint: prev
+            .as_ref()
+            .and_then(|p| p.last_notified_fingerprint.clone()),
+        checked_system_inputs: inputs.len(),
+        checked_profile_pkgs: sources.len(),
+        ..UpdateCheckReport::default()
+    };
+    let known = prev.clone().unwrap_or_default();
+    let attempted = !inputs.is_empty() || !sources.is_empty();
+    let mut any_reached = false;
+    let mut unreached: Vec<String> = Vec::new();
+    let mut note_unreached = |repo_url: &str| {
+        let label = repo_label(repo_url).to_string();
+        if !unreached.contains(&label) {
+            unreached.push(label);
+        }
+    };
+
+    for inp in inputs {
+        let Some(latest) = resolve(&inp.repo_url, &inp.ref_name) else {
+            note_unreached(&inp.repo_url);
+            // Still true as long as the same revision is locked.
+            report.system_updates.extend(
+                known
+                    .system_updates
+                    .iter()
+                    .find(|u| {
+                        u.name == inp.name
+                            && u.repo_url == inp.repo_url
+                            && u.ref_name == inp.ref_name
+                            && u.locked_rev == inp.locked_rev
+                    })
+                    .cloned(),
+            );
+            continue;
+        };
+        any_reached = true;
+        if !latest.eq_ignore_ascii_case(&inp.locked_rev) {
+            report.system_updates.push(InputUpdateInfo {
+                name: inp.name,
+                repo_url: inp.repo_url,
+                ref_name: inp.ref_name,
+                locked_rev: inp.locked_rev,
+                latest_rev: latest,
+                locked_date: inp.locked_date,
+            });
+        }
     }
 
-    save_cached_report(&report);
+    for src in sources {
+        let Some(latest) = resolve(&src.repo_url, &src.ref_name) else {
+            note_unreached(&src.repo_url);
+            report.profile_updates.extend(
+                known
+                    .profile_updates
+                    .iter()
+                    .find(|u| {
+                        u.element_key == src.element_key
+                            && u.repo_url == src.repo_url
+                            && u.ref_name == src.ref_name
+                            && u.locked_rev == src.locked_rev
+                    })
+                    .cloned(),
+            );
+            continue;
+        };
+        any_reached = true;
+        if !latest.eq_ignore_ascii_case(&src.locked_rev) {
+            report.profile_updates.push(ProfileUpdateInfo {
+                attr: src.attr,
+                element_key: src.element_key,
+                repo_url: src.repo_url,
+                ref_name: src.ref_name,
+                locked_rev: src.locked_rev,
+                latest_rev: latest,
+            });
+        }
+    }
+
+    if attempted && !any_reached {
+        return unreachable_report(prev, vexel_i18n::t("store.updates.offline"));
+    }
+    if !unreached.is_empty() {
+        report.error = Some(vexel_i18n::tf(
+            "store.updates.partly",
+            &[("sources", &unreached.join(", "))],
+        ));
+    }
     report
 }
 
@@ -932,6 +996,56 @@ mod tests {
         let sources = parse_profile_sources_json(sample, None);
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].attr, "default");
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_reached_keeps_its_known_update() {
+        let input = |name: &str, rev: &str| LockedFlakeInput {
+            name: name.into(),
+            repo_url: format!("https://github.com/x/{name}.git"),
+            ref_name: "main".into(),
+            locked_rev: rev.into(),
+            locked_date: String::new(),
+        };
+        let inputs = || vec![input("nixpkgs", "old"), input("vexel-os", "v1")];
+        let all = compare_with_upstream(inputs(), vec![], None, 100, |repo, _| {
+            Some(
+                if repo.contains("nixpkgs") {
+                    "new"
+                } else {
+                    "v1"
+                }
+                .to_string(),
+            )
+        });
+        assert_eq!(all.system_updates.len(), 1);
+        assert_eq!(all.error, None);
+
+        // nixpkgs times out, vexel-os answers.
+        let only_vexel = |repo: &str, _: &str| repo.contains("vexel").then(|| "v1".to_string());
+        let partly = compare_with_upstream(inputs(), vec![], Some(all.clone()), 200, only_vexel);
+        assert_eq!(partly.system_updates, all.system_updates);
+        let error = partly
+            .error
+            .clone()
+            .expect("says that something is missing");
+        assert!(
+            error.contains("x/nixpkgs") && !error.contains("vexel"),
+            "{error}"
+        );
+
+        // Without a known update it is not "up to date" either.
+        let first = compare_with_upstream(inputs(), vec![], None, 200, only_vexel);
+        assert!(first.system_updates.is_empty() && first.error.is_some());
+
+        // Updated since: the old entry is no longer true.
+        let updated = vec![input("nixpkgs", "new"), input("vexel-os", "v1")];
+        let rep = compare_with_upstream(updated, vec![], Some(partly), 300, only_vexel);
+        assert!(rep.system_updates.is_empty());
+        // Nothing reached at all: the last report stays, with its time.
+        let none = compare_with_upstream(inputs(), vec![], Some(all.clone()), 400, |_, _| None);
+        assert_eq!(none.checked_at_unix, 100);
+        assert_eq!(none.system_updates, all.system_updates);
     }
 
     #[test]

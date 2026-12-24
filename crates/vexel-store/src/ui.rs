@@ -2085,6 +2085,9 @@ impl StoreRenderer {
                         .collect();
                     detail.push_str(&format!(" · {}", names.join(", ")));
                 }
+                if let Some(error) = &rep.error {
+                    detail.push_str(&format!(" · {error}"));
+                }
                 (detail, accent)
             }
             Some(rep) if rep.error.is_some() => (rep.error.clone().unwrap_or_default(), err_col),
