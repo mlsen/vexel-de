@@ -228,18 +228,19 @@ impl ViewApp {
             return;
         };
         let (vw, vh) = self.viewport_size_phys();
-        let pad = 28.0 * self.scale.factor();
-        let avail_w = (vw - pad).max(64.0);
-        let avail_h = (vh - pad).max(64.0);
-        let sx = avail_w / img.width.max(1) as f64;
-        let sy = avail_h / img.height.max(1) as f64;
-        // Never upscale tiny icons above 1.0x on initial fit; shrink huge photos cleanly
-        let z = sx.min(sy).clamp(0.05, 1.0);
+        let z = self.fit_zoom(img);
         self.zoom = z;
         self.pan_x = (vw - img.width as f64 * z) * 0.5;
         self.pan_y = (vh - img.height as f64 * z) * 0.5;
         self.auto_fit = true;
         self.dirty = true;
+    }
+
+    /// Zoom at which the whole image is visible.
+    fn fit_zoom(&self, img: &DecodedImage) -> f64 {
+        let (vw, vh) = self.viewport_size_phys();
+        let pad = 28.0 * self.scale.factor();
+        fit_zoom((vw - pad, vh - pad), (img.width, img.height))
     }
 
     fn zoom_to_100(&mut self) {
@@ -256,9 +257,9 @@ impl ViewApp {
 
     /// Zooms smoothly anchored at the exact physical cursor position `(cursor_logical_x, cursor_logical_y)`!
     fn zoom_at_cursor(&mut self, factor: f64, cursor_logical_x: f64, cursor_logical_y: f64) {
-        if self.session.current.is_none() {
+        let Some(ref img) = self.session.current else {
             return;
-        }
+        };
         let bs = self.scale.factor();
         let (pw, ph) = self.scale.buffer_size(self.width, self.height);
         let vp = ViewRenderer::viewport_rect_for(
@@ -268,8 +269,8 @@ impl ViewApp {
         );
         let cx = cursor_logical_x * bs - vp.x as f64;
         let cy = cursor_logical_y * bs - vp.y as f64;
-        let old_zoom = self.zoom.max(0.02);
-        let new_zoom = (old_zoom * factor).clamp(0.05, 32.0);
+        let old_zoom = self.zoom;
+        let new_zoom = manual_zoom(old_zoom * factor, self.fit_zoom(img));
         if (new_zoom - old_zoom).abs() < 1e-6 {
             return;
         }
@@ -615,8 +616,8 @@ impl ViewApp {
         );
         let px = logical_x * bs - vp.x as f64;
         let py = logical_y * bs - vp.y as f64;
-        let ix = ((px - self.pan_x) / self.zoom.max(0.02)).clamp(0.0, img.width as f64);
-        let iy = ((py - self.pan_y) / self.zoom.max(0.02)).clamp(0.0, img.height as f64);
+        let ix = ((px - self.pan_x) / self.zoom).clamp(0.0, img.width as f64);
+        let iy = ((py - self.pan_y) / self.zoom).clamp(0.0, img.height as f64);
         Some((ix, iy))
     }
 
@@ -1672,7 +1673,7 @@ impl PointerHandler for ViewApp {
                     if is_dbl {
                         if self.auto_fit || (self.zoom - 1.0).abs() > 0.08 {
                             let (px, py) = event.position;
-                            let factor = 1.0 / self.zoom.max(0.05);
+                            let factor = 1.0 / self.zoom;
                             self.zoom_at_cursor(factor, px, py);
                         } else {
                             self.fit_to_window();
@@ -1765,6 +1766,19 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Shrinks an image of `(width, height)` pixels to the available space, however long it is;
+/// small ones stay at 100 %.
+fn fit_zoom(avail: (f64, f64), img: (u32, u32)) -> f64 {
+    let sx = avail.0.max(64.0) / f64::from(img.0.max(1));
+    let sy = avail.1.max(64.0) / f64::from(img.1.max(1));
+    sx.min(sy).min(1.0)
+}
+
+/// Limits for zooming by hand: down to 5 %, or further if the whole image needs it.
+fn manual_zoom(zoom: f64, fit: f64) -> f64 {
+    zoom.clamp(fit.min(0.05), 32.0)
 }
 
 fn fetch_theme_from_wm() -> Option<Theme> {
@@ -2060,4 +2074,24 @@ fn main() {
 
     // A save still running is brought to its end first.
     app.saver.finish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn very_long_images_fit_into_the_window() {
+        // A scrolled screenshot of 1200 x 32768 pixels.
+        let fit = fit_zoom((1000.0, 600.0), (1200, 32_768));
+        assert!(32_768.0 * fit <= 600.0 + 1e-6, "{fit}");
+        // Zooming in and out by hand gets back there and not further.
+        assert_eq!(manual_zoom(fit / 1.2, fit), fit);
+        assert_eq!(manual_zoom(fit * 1.2, fit), fit * 1.2);
+
+        assert_eq!(fit_zoom((1000.0, 600.0), (32, 32)), 1.0);
+        let photo = fit_zoom((1000.0, 600.0), (6000, 4000));
+        assert_eq!(manual_zoom(0.001, photo), 0.05);
+        assert_eq!(manual_zoom(100.0, photo), 32.0);
+    }
 }
