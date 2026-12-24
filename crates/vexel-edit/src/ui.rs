@@ -1042,9 +1042,12 @@ impl EditRenderer {
             String::new()
         };
         let left_info = format!(
-            "  {}  ·  {}{}{}",
+            "  {}  ·  {}{}{}{}",
             buf.display_name(),
             buf.lang.label(),
+            buf.old_encoding()
+                .map(|e| format!("  ·  {e}"))
+                .unwrap_or_default(),
             pending_txt,
             search_stat
         );

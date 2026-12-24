@@ -149,9 +149,27 @@ impl EditApp {
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
+        self.set_status_for(msg, Duration::from_secs(4));
+    }
+
+    fn set_status_for(&mut self, msg: impl Into<String>, time: Duration) {
         self.status_msg = msg.into();
-        self.status_until = Some(Instant::now() + Duration::from_secs(4));
+        self.status_until = Some(Instant::now() + time);
         self.dirty = true;
+    }
+
+    /// Tells that the file just opened is an old text file and stays one.
+    fn note_encoding(&mut self) {
+        if let Some(encoding) = self.buf().old_encoding() {
+            let name = self.buf().display_name();
+            self.set_status_for(
+                vexel_i18n::tf(
+                    "edit.old_encoding",
+                    &[("name", &name), ("encoding", encoding)],
+                ),
+                Duration::from_secs(10),
+            );
+        }
     }
 
     fn sync_visible(&mut self) {
@@ -324,6 +342,7 @@ impl EditApp {
                         self.tabs.push(buf);
                         self.active_tab = self.tabs.len() - 1;
                     }
+                    self.note_encoding();
                 }
                 Err(e) => {
                     self.set_status(e);
@@ -552,6 +571,7 @@ impl EditApp {
                             Self::apply_cfg_to_buffer(&mut b, &self.app_cfg, self.cua_mode);
                             self.tabs[self.active_tab] = b;
                             self.set_status(vexel_i18n::tf("edit.opened", &[("path", p)]));
+                            self.note_encoding();
                         }
                         Err(e) => self.set_status(e),
                     }
@@ -559,14 +579,20 @@ impl EditApp {
             }
             "tabnew" | "tabe" => {
                 let mut b = if let Some(p) = arg {
-                    EditorBuffer::from_file(expand_path(p))
-                        .unwrap_or_else(|_| EditorBuffer::new_empty())
+                    match EditorBuffer::from_file(expand_path(p)) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            self.set_status(e);
+                            return;
+                        }
+                    }
                 } else {
                     EditorBuffer::new_empty()
                 };
                 Self::apply_cfg_to_buffer(&mut b, &self.app_cfg, self.cua_mode);
                 self.tabs.push(b);
                 self.active_tab = self.tabs.len() - 1;
+                self.note_encoding();
                 self.dirty = true;
             }
             "set" => match arg.unwrap_or("") {
@@ -1991,6 +2017,7 @@ fn main() {
     vexel_i18n::init();
 
     let mut tabs: Vec<EditorBuffer> = Vec::new();
+    let mut open_errors: Vec<String> = Vec::new();
     for arg in std::env::args().skip(1) {
         if arg.starts_with('-') {
             continue;
@@ -1998,7 +2025,10 @@ fn main() {
         let path = PathBuf::from(&arg);
         match EditorBuffer::from_file(path) {
             Ok(b) => tabs.push(b),
-            Err(e) => warn!("Konnte {arg} nicht öffnen: {e}"),
+            Err(e) => {
+                warn!("{e}");
+                open_errors.push(e);
+            }
         }
     }
     if tabs.is_empty() {
@@ -2106,6 +2136,11 @@ fn main() {
 
     if app.sidebar_open {
         app.refresh_project_entries();
+    }
+    app.note_encoding();
+    if !open_errors.is_empty() {
+        // An empty window alone would look as if the file were empty.
+        app.set_status_for(open_errors.join("  ·  "), Duration::from_secs(30));
     }
 
     info!(

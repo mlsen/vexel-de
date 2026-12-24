@@ -112,18 +112,90 @@ pub enum SaveConflict {
     Exists,
 }
 
+/// How a file turns text into bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Encoding {
+    #[default]
+    Utf8,
+    /// Older Western text files; Latin-1 is the same but for some rare control characters.
+    Windows1252,
+}
+
+/// What Windows-1252 has at 0x80..=0x9f. The five bytes it leaves undefined stand for
+/// themselves, so that every file comes out of the editor as it went in.
+const WINDOWS_1252_HIGH: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
+impl Encoding {
+    /// The text of a file; `None` if the bytes are no text.
+    fn decode(bytes: Vec<u8>) -> Option<(String, Self)> {
+        match String::from_utf8(bytes) {
+            Ok(text) => Some((text, Self::Utf8)),
+            Err(e) => {
+                let bytes = e.as_bytes();
+                // Images, archives, programs, UTF-16.
+                let binary = |b: &u8| *b < 0x20 && !b"\t\n\r\x0c\x1b".contains(b);
+                if bytes.iter().any(binary) {
+                    return None;
+                }
+                let text = bytes
+                    .iter()
+                    .map(|&b| match b {
+                        0x80..=0x9f => WINDOWS_1252_HIGH[usize::from(b - 0x80)],
+                        _ => char::from(b),
+                    })
+                    .collect();
+                Some((text, Self::Windows1252))
+            }
+        }
+    }
+
+    /// `None` if the text has a character this encoding does not know.
+    fn encode(self, text: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Utf8 => Some(text.as_bytes().to_vec()),
+            Self::Windows1252 => text
+                .chars()
+                .map(|ch| match u32::from(ch) {
+                    code @ (0..=0x7f | 0xa0..=0xff) => u8::try_from(code).ok(),
+                    _ => WINDOWS_1252_HIGH
+                        .iter()
+                        .position(|&c| c == ch)
+                        .map(|i| 0x80 + i as u8),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// A file as read from disk.
 struct Loaded {
+    encoding: Encoding,
     lines: Vec<String>,
     crlf: bool,
     no_final_newline: bool,
     stamp: DiskStamp,
 }
 
+fn open_error(path: &Path, reason: &str) -> String {
+    vexel_i18n::tf(
+        "edit.err_open",
+        &[("path", &path.display().to_string()), ("error", reason)],
+    )
+}
+
 /// Reads `path`; `None` if there is no such file (yet).
 fn read_file(path: &Path) -> Result<Option<Loaded>, String> {
     const MAX_EDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
-    let read_err = |e: std::io::Error| format!("{}: {e}", vexel_i18n::t("ux.edit_read_error"));
+    let read_err = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            open_error(path, &vexel_i18n::t("edit.err_no_permission"))
+        }
+        std::io::ErrorKind::IsADirectory => open_error(path, &vexel_i18n::t("edit.err_is_folder")),
+        _ => open_error(path, &e.to_string()),
+    };
     let mut file = match fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -132,13 +204,13 @@ fn read_file(path: &Path) -> Result<Option<Loaded>, String> {
     // Taken before reading: whoever writes while we read is noticed afterwards.
     let meta = file.metadata().map_err(read_err)?;
     if meta.len() > MAX_EDIT_FILE_BYTES {
-        return Err(format!(
-            "{}: file exceeds 64 MiB limit",
-            vexel_i18n::t("ux.edit_read_error")
-        ));
+        return Err(open_error(path, &vexel_i18n::t("edit.err_too_big")));
     }
-    let mut raw = String::new();
-    file.read_to_string(&mut raw).map_err(read_err)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(read_err)?;
+    let Some((raw, encoding)) = Encoding::decode(bytes) else {
+        return Err(open_error(path, &vexel_i18n::t("edit.err_binary")));
+    };
     // `lines()` drops the line endings: remember what the file used, so
     // saving does not rewrite every line of a Windows file (or add a final
     // line break the file never had).
@@ -148,6 +220,7 @@ fn read_file(path: &Path) -> Result<Option<Loaded>, String> {
         lines.push(String::new());
     }
     Ok(Some(Loaded {
+        encoding,
         lines,
         crlf: n_crlf > 0 && n_crlf * 2 >= n_lf,
         no_final_newline: !raw.is_empty() && !raw.ends_with('\n'),
@@ -211,6 +284,8 @@ pub struct EditorBuffer {
     /// stay reachable as it is (saved, undone): the next edit takes a new step.
     undo_open: bool,
     last_cua_undo: Option<(std::time::Instant, usize, EditKind)>,
+    /// The encoding the file came with; saving writes it again if it can.
+    encoding: Encoding,
     /// The file uses `\r\n` line endings; saving writes them again.
     crlf: bool,
     /// The file did not end with a line break; saving does not add one.
@@ -257,6 +332,7 @@ impl EditorBuffer {
             saved_undo_depth: Some(0),
             undo_open: false,
             last_cua_undo: None,
+            encoding: Encoding::default(),
             crlf: false,
             no_final_newline: false,
             disk: None,
@@ -294,6 +370,7 @@ impl EditorBuffer {
 
     fn take_loaded(&mut self, loaded: Loaded) {
         self.lines = loaded.lines;
+        self.encoding = loaded.encoding;
         self.crlf = loaded.crlf;
         self.no_final_newline = loaded.no_final_newline;
         self.set_disk(Some(loaded.stamp));
@@ -422,8 +499,16 @@ impl EditorBuffer {
         let Some(path) = new_path.or_else(|| self.path.clone()) else {
             return Err(vexel_i18n::t("edit.err_no_filename"));
         };
-        write_file(&path, self.file_content().as_bytes())?;
+        let content = self.file_content();
+        // A character the old encoding does not know must not get lost: UTF-8 has them all.
+        let (bytes, encoding) = match self.encoding.encode(&content) {
+            Some(bytes) => (bytes, self.encoding),
+            None => (content.into_bytes(), Encoding::Utf8),
+        };
+        write_file(&path, &bytes)?;
         // Not before: after a failed save the buffer is what it was.
+        let converted = encoding != self.encoding;
+        self.encoding = encoding;
         if self.path.as_ref() != Some(&path) {
             self.lang = Language::from_path(Some(&path));
             self.path = Some(path.clone());
@@ -434,7 +519,23 @@ impl EditorBuffer {
             }
             self.clamp_cursor();
         }
-        Ok(self.saved(&path))
+        let written = self.saved(&path);
+        Ok(if converted {
+            vexel_i18n::tf(
+                "edit.written_as_utf8",
+                &[("path", &path.display().to_string())],
+            )
+        } else {
+            written
+        })
+    }
+
+    /// The encoding of the file if it is not UTF-8.
+    pub fn old_encoding(&self) -> Option<&'static str> {
+        match self.encoding {
+            Encoding::Utf8 => None,
+            Encoding::Windows1252 => Some("Windows-1252"),
+        }
     }
 
     /// The buffer as file content, with the line endings the file came with.
@@ -1981,6 +2082,55 @@ mod tests {
             save(&private);
             assert_eq!(xattr(&private, ACL), b"");
             assert_eq!(fs::metadata(&private).unwrap().mode() & 0o777, 0o640);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_encodings_survive_opening_and_saving() {
+        let dir = save_dir("encoding");
+        let path = dir.join("alt.txt");
+        // Every byte a text may have, in lines.
+        let mut raw: Vec<u8> = b"M\xfcller, 5 \x80\r\n".to_vec();
+        raw.extend(0x20..=0xffu8);
+        raw.extend(b"\r\n");
+        fs::write(&path, &raw).unwrap();
+        let mut buf = EditorBuffer::from_file(path.clone()).unwrap();
+        assert_eq!(buf.lines[0], "Müller, 5 €");
+        assert_eq!(buf.old_encoding(), Some("Windows-1252"));
+        buf.save(None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        // What is typed is stored the same way.
+        buf.lines = vec!["Größe".into()];
+        buf.save(None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"Gr\xf6\xdfe\r\n");
+        // Unless the encoding has no such character: nothing is lost then.
+        buf.lines = vec!["Größe →".into()];
+        assert!(buf.save(None).is_ok());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Größe →\r\n");
+        assert_eq!(buf.old_encoding(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_cannot_be_opened_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = save_dir("unreadable");
+        let picture = dir.join("bild.png");
+        fs::write(&picture, b"\x89PNG\r\n\x1a\n\0\0").unwrap();
+        let utf16 = dir.join("utf16.txt");
+        fs::write(&utf16, b"\xff\xfeH\0i\0").unwrap();
+        let secret = dir.join("secret.txt");
+        fs::write(&secret, "x").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        for path in [&picture, &utf16, &secret, &dir] {
+            // Root may read everything.
+            if path == &secret && unsafe { libc::geteuid() } == 0 {
+                continue;
+            }
+            let error = EditorBuffer::from_file(path.clone()).unwrap_err();
+            assert!(error.contains(&path.display().to_string()), "{error}");
         }
         let _ = fs::remove_dir_all(&dir);
     }
