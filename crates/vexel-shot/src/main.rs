@@ -783,7 +783,7 @@ impl ShotApp {
             ),
             (
                 ShotHit::OpenViewer,
-                "View".to_string(),
+                vexel_i18n::t("shot.btn_view"),
                 46.0,
                 Color::rgba(0, 0, 0, 60),
                 c_text,
