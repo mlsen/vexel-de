@@ -32,8 +32,8 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::Theme;
 use vexel_ui::{
-    query_wm_locale, query_wm_theme, write_clipboard_text, Canvas, InputKey, KeyRepeater,
-    ScrollbarHit, TextEngine, TextInput, TextInputEvent,
+    query_wm_locale, query_wm_theme, write_clipboard_text, AxisInput, Canvas, InputKey,
+    KeyRepeater, ScrollAccumulator, ScrollbarHit, TextEngine, TextInput, TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -115,6 +115,7 @@ struct StoreApp {
     selected: Option<usize>,
     scroll_row: usize,
     hovered: Option<StoreHit>,
+    scroll: ScrollAccumulator,
     sb_drag: Option<SbDrag>,
     list_sb_hovered: bool,
     log_sb_hovered: bool,
@@ -1267,29 +1268,29 @@ impl PointerHandler for StoreApp {
                         self.dirty = true;
                     }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
+                PointerEventKind::Axis {
+                    vertical, source, ..
+                } => {
                     if self.pending_confirm.is_some() {
+                        self.scroll.reset();
                         continue;
                     }
-                    let delta = if vertical.discrete != 0 {
-                        vertical.discrete * 3
-                    } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 {
-                            3
-                        } else {
-                            -3
-                        }
+                    let over_log = self.renderer.is_over_log_box(ev.position.0, ev.position.1)
+                        && !self.logs.is_empty();
+                    let row_px = if over_log {
+                        self.renderer.log_line_step
                     } else {
-                        0
-                    };
+                        self.renderer.row_step
+                    } / self.renderer.render_scale;
+                    let axis =
+                        AxisInput::new(vertical.absolute, vertical.discrete, vertical.stop, source);
+                    let delta = self.scroll.rows(axis, row_px as f64, 3.0);
                     if delta == 0 {
                         continue;
                     }
 
                     // Route scroll wheel to log box when pointer is over it.
-                    if self.renderer.is_over_log_box(ev.position.0, ev.position.1)
-                        && !self.logs.is_empty()
-                    {
+                    if over_log {
                         let vis = self.renderer.visible_log_lines.max(1);
                         let max_off = self.logs.len().saturating_sub(vis);
                         let cur = self.log_scroll.unwrap_or(max_off);
@@ -1562,6 +1563,7 @@ fn main() {
         selected: Some(0),
         scroll_row: 0,
         hovered: None,
+        scroll: ScrollAccumulator::default(),
         sb_drag: None,
         list_sb_hovered: false,
         log_sb_hovered: false,

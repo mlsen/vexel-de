@@ -31,7 +31,10 @@ use smithay_client_toolkit::{
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::Theme;
-use vexel_ui::{query_wm_locale, query_wm_theme, Canvas, KeyRepeater, ScrollbarHit, TextEngine};
+use vexel_ui::{
+    query_wm_locale, query_wm_theme, AxisInput, Canvas, KeyRepeater, ScrollAccumulator,
+    ScrollbarHit, TextEngine,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -132,6 +135,7 @@ struct DiskApp {
     scroll_row: usize,
     cleanup_scroll: usize,
     snapshot_scroll: usize,
+    scroll: ScrollAccumulator,
     hovered: Option<DiskHit>,
     last_click: Option<(usize, Instant)>,
 
@@ -1177,26 +1181,22 @@ impl PointerHandler for DiskApp {
                         self.dirty = true;
                     }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
-                    let delta = if vertical.discrete != 0 {
-                        vertical.discrete * 3
-                    } else if vertical.absolute.abs() > 0.1 {
-                        if vertical.absolute > 0.0 {
-                            3
-                        } else {
-                            -3
-                        }
-                    } else {
-                        0
-                    };
-                    if delta != 0
-                        && self.pending_confirm.is_none()
-                        && self
+                PointerEventKind::Axis {
+                    vertical, source, ..
+                } => {
+                    if self.pending_confirm.is_some()
+                        || !self
                             .renderer
                             .is_over_table(self.pointer_pos.0, self.pointer_pos.1)
                     {
-                        self.scroll_by(delta as isize);
+                        self.scroll.reset();
+                        continue;
                     }
+                    let axis =
+                        AxisInput::new(vertical.absolute, vertical.discrete, vertical.stop, source);
+                    let row_px = self.renderer.row_step / self.renderer.render_scale;
+                    let rows = self.scroll.rows(axis, row_px as f64, 3.0);
+                    self.scroll_by(rows as isize);
                 }
                 _ => {}
             }
@@ -1320,6 +1320,7 @@ fn main() {
         scroll_row: 0,
         cleanup_scroll: 0,
         snapshot_scroll: 0,
+        scroll: ScrollAccumulator::default(),
         hovered: None,
         last_click: None,
 

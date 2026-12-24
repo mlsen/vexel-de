@@ -115,6 +115,9 @@ pub struct StoreRenderer {
     pub hit_zones: Vec<(HitRect, StoreHit)>,
     pub visible_rows: usize,
     pub visible_log_lines: usize,
+    /// Distance between two packages and two log lines, in pixels.
+    pub row_step: f32,
+    pub log_line_step: f32,
     pub render_scale: f32,
     pub list_scrollbar: Option<ScrollbarMetrics>,
     pub log_scrollbar: Option<ScrollbarMetrics>,
@@ -129,6 +132,8 @@ impl StoreRenderer {
             hit_zones: Vec::new(),
             visible_rows: 10,
             visible_log_lines: 6,
+            row_step: 124.0,
+            log_line_step: 34.0,
             render_scale: 2.0,
             list_scrollbar: None,
             log_scrollbar: None,
@@ -695,6 +700,7 @@ impl StoreRenderer {
             let list_inner_h = (body_h - list_pad * 2).max(row_h);
             let vis = ((list_inner_h + row_gap) / (row_h + row_gap)).max(1) as usize;
             self.visible_rows = vis;
+            self.row_step = (row_h + row_gap) as f32;
 
             let sb_w = (6.0 * s).max(4.0);
             let list_sb = ScrollbarMetrics::compute(
@@ -1319,6 +1325,7 @@ impl StoreRenderer {
                 let line_h = (16.0 * s).round() as i32;
                 let max_lines = ((box_h - (10.0 * s) as i32) / line_h).max(1) as usize;
                 self.visible_log_lines = max_lines;
+                self.log_line_step = line_h as f32;
                 let max_off = view.logs.len().saturating_sub(max_lines);
                 let start_l = view.log_scroll.map(|o| o.min(max_off)).unwrap_or(max_off);
                 let end_l = (start_l + max_lines).min(view.logs.len());
@@ -2586,6 +2593,7 @@ impl StoreRenderer {
             let line_h = (17.0 * s).round() as i32;
             let max_lines = ((log_h - (12.0 * s) as i32) / line_h).max(1) as usize;
             self.visible_log_lines = max_lines;
+            self.log_line_step = line_h as f32;
             let max_off = view.logs.len().saturating_sub(max_lines);
             let start_l = view.log_scroll.map(|o| o.min(max_off)).unwrap_or(max_off);
             let end_l = (start_l + max_lines).min(view.logs.len());
