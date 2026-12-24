@@ -1244,11 +1244,7 @@ impl FilesApp {
 
     fn set_chooser_name(&mut self, name: &str) {
         self.chooser_name.set_text(name);
-        self.chooser_name.move_home(false);
-        let stem = rename::split_ext(name).0.chars().count();
-        for _ in 0..stem {
-            self.chooser_name.move_right(true);
-        }
+        select_stem(&mut self.chooser_name);
         self.chooser_name_focus = true;
         self.dirty = true;
     }
@@ -1586,6 +1582,9 @@ impl FilesApp {
         } else if let Some(e) = entries.into_iter().next() {
             // Search hits show their path from the search folder as name.
             self.start_input_mode(InputMode::Rename, app_dialogs::file_name(&e.path));
+            if !e.is_dir {
+                select_stem(&mut self.input);
+            }
             self.input_path = e.path;
         }
     }
@@ -6035,6 +6034,19 @@ fn image_dims(path: &Path) -> Option<(u32, u32)> {
         .ok()
 }
 
+/// Selects a file name without its extension, so that typing keeps the file type.
+fn select_stem(input: &mut TextInput) {
+    let (stem, ext) = fs_ops::split_for_suffix(input.text());
+    if ext.contains(char::is_whitespace) {
+        // "Letter No. 5" has no extension.
+        return input.select_all();
+    }
+    input.move_home(false);
+    for _ in 0..stem.chars().count() {
+        input.move_right(true);
+    }
+}
+
 fn format_eta(d: Duration) -> String {
     let secs = d.as_secs();
     if secs >= 3600 {
@@ -6651,6 +6663,23 @@ mod tests {
             }
         }
         assert!(keys > 100, "{keys}");
+    }
+
+    #[test]
+    fn renaming_keeps_the_extension() {
+        let selected = |name: &str| {
+            let mut input = TextInput::new();
+            input.set_text(name);
+            input.select_all();
+            select_stem(&mut input);
+            input.selected_text().map(str::to_string)
+        };
+        assert_eq!(selected("urlaub.jpg").as_deref(), Some("urlaub"));
+        assert_eq!(selected("Übersicht 2.pdf").as_deref(), Some("Übersicht 2"));
+        assert_eq!(selected("backup.tar.gz").as_deref(), Some("backup"));
+        assert_eq!(selected("README").as_deref(), Some("README"));
+        assert_eq!(selected(".bashrc").as_deref(), Some(".bashrc"));
+        assert_eq!(selected("Brief Nr. 5").as_deref(), Some("Brief Nr. 5"));
     }
 
     #[test]
