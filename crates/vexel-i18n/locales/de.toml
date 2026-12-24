@@ -1471,6 +1471,11 @@ pin = "Pin"
 footer_hint = "Enter Kopieren · Strg+P Anpinnen · Entf Löschen · Esc Schließen"
 
 [shot]
+pick_title = "Was möchtest du teilen?"
+pick_hint = "Alle im Gespräch sehen den Monitor oder das Fenster, das du hier auswählst."
+pick_monitors = "Monitore"
+pick_windows = "Fenster"
+pick_share = "Teilen"
 tool_select = "Bereich"
 tool_rect = "Rahmen"
 tool_arrow = "Pfeil"

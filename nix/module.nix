@@ -247,8 +247,6 @@ in
       pkgs.pulseaudio
     ] ++ lib.optionals cfg.enableXWayland [
       pkgs.xwayland-satellite
-    ] ++ lib.optionals cfg.enablePortals [
-      pkgs.slurp
     ] ++ lib.optionals cfg.enableNetworkShares [
       pkgs.cifs-utils
       pkgs.nfs-utils
@@ -535,8 +533,15 @@ in
         cfg.package
       ] ++ (with pkgs; [
         xdg-desktop-portal-gtk
-        xdg-desktop-portal-wlr
       ]);
+      # Screen sharing: VEXEL's own dialog asks which monitor or window to show.
+      wlr = {
+        enable = true;
+        settings.screencast = {
+          chooser_type = lib.mkDefault "simple";
+          chooser_cmd = lib.mkDefault "${cfg.package}/bin/vexel-shot --pick-source";
+        };
+      };
       config = {
         common.default = [ "gtk" ];
         vexel = {

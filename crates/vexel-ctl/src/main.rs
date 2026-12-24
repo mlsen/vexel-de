@@ -436,6 +436,7 @@ fn capture_screenshot_png(dest: &Path, timeout_ms: u64) -> Result<(u32, u32, u64
 
     let resp = send_request(IpcMethod::CaptureScreen {
         path: dump_path.display().to_string(),
+        output: None,
     })?;
     if let Some(err) = resp.error {
         return Err(format!("IPC error ({}): {}", err.code, err.message));

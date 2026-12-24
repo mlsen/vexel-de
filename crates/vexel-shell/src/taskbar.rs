@@ -2047,6 +2047,7 @@ mod tests {
         tb.windows = vec![
             WindowInfo {
                 id: 1,
+                toplevel_id: String::new(),
                 app_id: "vexel-term".into(),
                 title: "Terminal".into(),
                 output: "eDP-1".into(),
@@ -2062,6 +2063,7 @@ mod tests {
             },
             WindowInfo {
                 id: 2,
+                toplevel_id: String::new(),
                 app_id: "vexel-files".into(),
                 title: "Files".into(),
                 output: "eDP-1".into(),

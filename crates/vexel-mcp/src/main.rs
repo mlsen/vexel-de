@@ -84,6 +84,7 @@ fn capture_wm_png(dest: &Path, timeout_ms: u64) -> Result<(u32, u32, Vec<u8>), S
 
     let _ = send_wm_ipc(IpcMethod::CaptureScreen {
         path: dump_path.display().to_string(),
+        output: None,
     })?;
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));

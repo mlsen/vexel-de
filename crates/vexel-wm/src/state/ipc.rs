@@ -44,6 +44,10 @@ impl VexelState {
                     id: meta
                         .map(|m| m.id)
                         .unwrap_or_else(|| key.protocol_id() as u64),
+                    toplevel_id: meta
+                        .and_then(|m| m.foreign_handle.as_ref())
+                        .map(|h| h.identifier())
+                        .unwrap_or_default(),
                     app_id,
                     title,
                     output: output_name,
@@ -454,13 +458,19 @@ impl VexelState {
                 self.spawn_user_command(&command);
                 IpcResponse::ok(req.id, json!({ "spawned": command }))
             }
-            IpcMethod::CaptureScreen { path } => {
+            IpcMethod::CaptureScreen { path, output } => {
                 // The output under the pointer. A layer surface without an output is mapped
                 // there too, so vexel-shot's overlay shows the monitor it covers (it used to
                 // get whichever output rendered first).
                 // The reply names it, and the window in use there: once the overlay is up it
                 // has the keyboard and no window counts as focused any more.
-                let output = self.active_output().map(|o| o.name());
+                let output = match output {
+                    Some(name) if self.output_by_name(&name).is_none() => {
+                        return IpcResponse::err(req.id, -32602, "no such output");
+                    }
+                    Some(name) => Some(name),
+                    None => self.active_output().map(|o| o.name()),
+                };
                 let window = output
                     .as_deref()
                     .and_then(|name| self.last_used_window_on_output(name));
@@ -584,6 +594,7 @@ mod tests {
     fn window(id: u64, output: &str, desktop: u8) -> WindowInfo {
         WindowInfo {
             id,
+            toplevel_id: String::new(),
             app_id: String::new(),
             title: String::new(),
             output: output.into(),
@@ -667,6 +678,7 @@ mod tests {
                 1,
                 IpcMethod::CaptureScreen {
                     path: "/nonexistent/shot.rgba".into(),
+                    output: None,
                 },
             ));
             let result = resp.result.unwrap();

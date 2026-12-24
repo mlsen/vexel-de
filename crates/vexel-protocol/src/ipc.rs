@@ -73,6 +73,9 @@ pub enum SnapZone {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub id: u64,
+    /// Identifier in `ext-foreign-toplevel-list-v1`, by which other programs know the window.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub toplevel_id: String,
     pub app_id: String,
     pub title: String,
     pub output: String,
@@ -359,6 +362,9 @@ pub enum IpcMethod {
     },
     CaptureScreen {
         path: String,
+        /// The monitor to take; by default the one under the pointer.
+        #[serde(default)]
+        output: Option<String>,
     },
     /// An xdg-activation token (`{"token": …}`) for a program the user just turned to outside
     /// its own windows, e.g. by clicking its notification: with it the program may raise its

@@ -1,4 +1,5 @@
 mod capture;
+mod pick;
 
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
@@ -1731,6 +1732,15 @@ fn save_full_screenshot(frame: &CapturedFrame, app_cfg: &ShotAppConfig) {
 
 fn main() {
     vexel_ui::mem::tune_allocator();
+    if std::env::args().any(|a| a == "--pick-source") {
+        vexel_i18n::init();
+        // stdout is the answer to the portal, so nothing else may go there.
+        if let Err(err) = pick::run() {
+            eprintln!("vexel-shot --pick-source: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

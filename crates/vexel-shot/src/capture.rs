@@ -138,6 +138,7 @@ pub fn request_wm_capture() -> Result<CapturedFrame, String> {
         1,
         IpcMethod::CaptureScreen {
             path: dump_path.display().to_string(),
+            output: None,
         },
     );
     let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
@@ -170,46 +171,45 @@ pub fn request_wm_capture() -> Result<CapturedFrame, String> {
     Err(vexel_i18n::t("shot.err_capture_timeout"))
 }
 
-pub fn query_wm_theme() -> Option<Theme> {
-    let sock = default_socket_path();
-    let mut stream = UnixStream::connect(sock).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(1, IpcMethod::GetTheme);
-    let line = serde_json::to_string(&req).ok()?;
+/// Asks vexel-wm for a picture written to `path` and waits for it at most `timeout`.
+pub fn capture_to_file(
+    path: &Path,
+    request: impl FnOnce(String) -> IpcMethod,
+    timeout: Duration,
+) -> Option<CapturedFrame> {
+    let _ = fs::remove_file(path);
+    call_wm::<serde_json::Value>(request(path.display().to_string()))?;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        // Renamed into place, so it is complete once it is there.
+        if let Ok(data) = fs::read(path) {
+            let _ = fs::remove_file(path);
+            return decode_vxsh(&data).ok();
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+    None
+}
+
+/// One request to vexel-wm and the result of its reply.
+pub fn call_wm<T: serde::de::DeserializeOwned>(method: IpcMethod) -> Option<T> {
+    let mut stream = UnixStream::connect(default_socket_path()).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let line = serde_json::to_string(&IpcRequest::new(1, method)).ok()?;
     writeln!(stream, "{line}").ok()?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).ok()?;
-    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
-    resp.result.and_then(|v| serde_json::from_value(v).ok())
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).ok()?;
+    let reply: IpcResponse = serde_json::from_str(&reply).ok()?;
+    serde_json::from_value(reply.result?).ok()
+}
+
+pub fn query_wm_theme() -> Option<Theme> {
+    call_wm(IpcMethod::GetTheme)
 }
 
 fn query_wm_outputs() -> Vec<OutputInfo> {
-    let sock = default_socket_path();
-    let Ok(mut stream) = UnixStream::connect(sock) else {
-        return Vec::new();
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = IpcRequest::new(1, IpcMethod::ListOutputs);
-    let Ok(line) = serde_json::to_string(&req) else {
-        return Vec::new();
-    };
-    if writeln!(stream, "{line}").is_err() {
-        return Vec::new();
-    }
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    if reader.read_line(&mut resp_line).is_err() {
-        return Vec::new();
-    }
-    let Ok(resp) = serde_json::from_str::<IpcResponse>(&resp_line) else {
-        return Vec::new();
-    };
-    resp.result
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default()
+    call_wm(IpcMethod::ListOutputs).unwrap_or_default()
 }
 
 impl CapturedFrame {

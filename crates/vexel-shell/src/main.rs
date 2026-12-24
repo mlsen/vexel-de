@@ -3298,6 +3298,7 @@ mod tests {
     fn dummy_win(id: u64) -> WindowInfo {
         WindowInfo {
             id,
+            toplevel_id: String::new(),
             app_id: format!("app-{id}"),
             title: format!("Win {id}"),
             output: "eDP-1".into(),

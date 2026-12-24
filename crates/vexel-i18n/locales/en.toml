@@ -1471,6 +1471,11 @@ pin = "Pin"
 footer_hint = "Enter Copy · Ctrl+P Pin · Del Delete · Esc Close"
 
 [shot]
+pick_title = "What do you want to share?"
+pick_hint = "Everyone in the call sees the monitor or window you choose here."
+pick_monitors = "Monitors"
+pick_windows = "Windows"
+pick_share = "Share"
 tool_select = "Region"
 tool_rect = "Rect"
 tool_arrow = "Arrow"
