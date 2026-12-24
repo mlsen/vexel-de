@@ -1,6 +1,7 @@
 mod backend;
 mod bt_agent;
 mod bt_pair;
+mod config_file;
 mod design_b;
 mod disks;
 mod managed_state;
@@ -72,6 +73,7 @@ use crate::backend::{
     HostInfo, NetEvent, NetworkWorker, PowerEvent, PowerWorker, SysControlWorker, ThemeChoice,
     TimeEvent, TimeWorker, ToolsEvent, ToolsWorker,
 };
+use crate::config_file::{follow_theme_switch, ConfigFile};
 use crate::design_b::DropdownId;
 use crate::pages_audio::AudioPageState;
 use crate::pages_bt::BtPageState;
@@ -141,13 +143,10 @@ struct SettingsApp {
     theme: Theme,
     themes: Vec<ThemeChoice>,
     config: VexelConfig,
-    config_path: PathBuf,
-    config_load_error: Option<String>,
-    /// Defaults + system config: the user's file stores only what differs.
-    config_base: VexelConfig,
+    config_file: ConfigFile,
     unsaved: bool,
     /// The config as last loaded or saved, to tell whether changes were undone.
-    saved_kdl: String,
+    saved: VexelConfig,
     page: SettingsPage,
 
     outputs: Vec<OutputInfo>,
@@ -227,6 +226,8 @@ struct SettingsApp {
     dragging_accel_slider: bool,
     status_msg: String,
     status_until: Option<Instant>,
+    /// What went wrong when saving. Shown instead of the "done" message of whatever saved.
+    save_problem: Option<String>,
     /// One more disk rescan shortly after a format/write job: udiskie (or another
     /// automounter) mounts the new file system only after the job has finished.
     disk_rescan_at: Option<Instant>,
@@ -417,7 +418,7 @@ impl SettingsApp {
 
     fn refresh_wm_state(&mut self) {
         if let Some(t) = ipc_get_theme() {
-            self.theme = t;
+            self.show_live_theme(t);
         }
         self.stats = ipc_get_stats();
         self.night_light_method = ipc_night_light_method();
@@ -431,51 +432,61 @@ impl SettingsApp {
         self.mark_dirty();
     }
 
+    fn show_live_theme(&mut self, live: Theme) {
+        follow_theme_switch(
+            &self.theme.meta.id,
+            &live.meta.id,
+            &mut self.config,
+            &mut self.saved,
+        );
+        self.theme = live;
+    }
+
     fn save_and_apply(&mut self) {
-        self.config.apply_to_theme(&mut self.theme);
         self.mark_dirty();
-        if let Some(ref parse_err) = self.config_load_error {
-            let bak = self.config_path.with_extension("kdl.bak");
-            let _ = std::fs::copy(&self.config_path, &bak);
-            warn!(error = %parse_err, backup = %bak.display(), "backed up unparseable vexel.kdl before saving");
-            self.config_load_error = None;
-        } else if self.config_path.exists() {
-            if let Ok(disk_cfg) = VexelConfig::from_file_over(&self.config_path, &self.config_base)
-            {
-                self.config.pinned_apps = disk_cfg.pinned_apps;
+        let backup = match self.config_file.save(&mut self.config) {
+            Ok(backup) => backup,
+            Err(err) => {
+                self.unsaved = true;
+                self.save_problem = Some(vexel_i18n::tf(
+                    "settings.status.save_failed",
+                    &[("error", &err)],
+                ));
+                return;
             }
-        }
-        match self
-            .config
-            .save_to_file_over(&self.config_path, &self.config_base)
-        {
+        };
+        self.config.apply_to_theme(&mut self.theme);
+        self.unsaved = false;
+        self.saved = self.config.clone();
+        match ipc_reload() {
             Ok(()) => {
-                self.unsaved = false;
-                self.saved_kdl = self.config.to_kdl_string_over(&self.config_base);
-                match ipc_reload() {
-                    Ok(()) => {
-                        self.refresh_wm_state();
-                        self.set_status(vexel_i18n::tf(
-                            "settings.status.saved_live",
-                            &[("path", &self.config_path.display().to_string())],
-                        ));
-                    }
-                    Err(err) => {
-                        self.mark_dirty();
-                        self.set_status(vexel_i18n::tf(
-                            "settings.status.saved_wm_err",
-                            &[("error", &err)],
-                        ));
-                    }
-                }
+                self.refresh_wm_state();
+                self.set_status(vexel_i18n::tf(
+                    "settings.status.saved_live",
+                    &[("path", &self.config_file.path().display().to_string())],
+                ));
             }
             Err(err) => {
-                self.set_status(vexel_i18n::tf(
-                    "settings.status.save_failed",
-                    &[("error", &err.to_string())],
+                self.save_problem = Some(vexel_i18n::tf(
+                    "settings.status.saved_wm_err",
+                    &[("error", &err)],
                 ));
             }
         }
+        if let Some(copy) = backup {
+            self.save_problem = Some(vexel_i18n::tf(
+                "settings.status.config_backed_up",
+                &[("path", &copy.display().to_string())],
+            ));
+        }
+    }
+
+    /// Shows what was changed in `vexel.kdl` outside of Settings. Unsaved edits stay.
+    fn reread_config(&mut self) -> Result<(), String> {
+        self.config_file
+            .refresh([&mut self.config, &mut self.saved])?;
+        self.mark_dirty();
+        Ok(())
     }
 
     fn new_combo_display(&self) -> String {
@@ -606,7 +617,7 @@ impl SettingsApp {
 
     /// Clears `unsaved` once the edits are undone (switching the theme and back).
     fn sync_unsaved(&mut self) {
-        if self.unsaved && self.config.to_kdl_string_over(&self.config_base) == self.saved_kdl {
+        if self.unsaved && self.config_file.same_content(&self.config, &self.saved) {
             self.unsaved = false;
         }
     }
@@ -1877,8 +1888,15 @@ impl SettingsApp {
                     vexel_i18n::reload();
                     self.window
                         .set_title(vexel_i18n::t("settings.window_title"));
+                    let reread = self.reread_config();
                     self.refresh_wm_state();
-                    self.set_status(vexel_i18n::t("settings.status.wm_reloaded"));
+                    match reread {
+                        Ok(()) => self.set_status(vexel_i18n::t("settings.status.wm_reloaded")),
+                        Err(e) => self.set_status(vexel_i18n::tf(
+                            "settings.status.reload_failed",
+                            &[("error", &e)],
+                        )),
+                    }
                 }
                 Err(e) => self.set_status(vexel_i18n::tf(
                     "settings.status.reload_failed",
@@ -2060,7 +2078,8 @@ impl SettingsApp {
             }
             SettingsHit::OpenConfigDir => {
                 let dir = self
-                    .config_path
+                    .config_file
+                    .path()
                     .parent()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| ".".to_string());
@@ -2068,7 +2087,11 @@ impl SettingsApp {
                 ipc_spawn(&format!("vexel-files {dir}"));
             }
             SettingsHit::ResetDefaults => {
-                self.config = self.config_base.clone();
+                // Edits made by hand meanwhile are reset like everything else.
+                if let Err(err) = self.reread_config() {
+                    warn!(%err, "resetting without the current vexel.kdl");
+                }
+                self.config = self.config_file.base().clone();
                 self.unsaved = true;
                 self.set_status(vexel_i18n::t("settings.status.defaults_loaded"));
             }
@@ -2188,7 +2211,7 @@ impl SettingsApp {
             theme: &self.theme,
             themes: &self.themes,
             config: &self.config,
-            config_path: &self.config_path,
+            config_path: self.config_file.path(),
             unsaved: self.unsaved,
             page: self.page,
             outputs: &self.outputs,
@@ -2320,12 +2343,13 @@ fn main() {
     let (mut config, config_base, config_path, config_load_error) = load_active_config();
     let (initial_status_msg, initial_status_until) = if let Some(ref err) = config_load_error {
         (
-            format!("vexel.kdl parse error (backup on save): {err}"),
+            vexel_i18n::tf("settings.status.config_unreadable", &[("error", err)]),
             Some(Instant::now() + Duration::from_secs(12)),
         )
     } else {
         (String::new(), None)
     };
+    let config_file = ConfigFile::new(config_path, config_base, config.clone());
     // Sync active theme from compositor without clobbering unset/auto global ui_scale on multi-monitor setups!
     let initial_stats = ipc_get_stats();
     if let Some(ref stats) = initial_stats {
@@ -2369,11 +2393,9 @@ fn main() {
 
         theme,
         themes: bundled_theme_choices(),
-        saved_kdl: config.to_kdl_string_over(&config_base),
-        config_base,
+        saved: config.clone(),
         config,
-        config_path,
-        config_load_error,
+        config_file,
         unsaved: false,
         page: initial_page,
 
@@ -2443,6 +2465,7 @@ fn main() {
         dragging_accel_slider: false,
         status_msg: initial_status_msg,
         status_until: initial_status_until,
+        save_problem: None,
         disk_rescan_at: None,
         last_poll: Instant::now(),
         appearance: vexel_ui::AppearanceWatcher::new(),
@@ -2943,8 +2966,9 @@ fn main() {
                 {
                     if !app.unsaved && app.config.output_scales.is_empty() {
                         app.config.ui_scale = Some(t.typography.ui_scale);
+                        app.saved.ui_scale = app.config.ui_scale;
                     }
-                    app.theme = t;
+                    app.show_live_theme(t);
                     app.mark_dirty();
                 }
             }
@@ -2969,6 +2993,9 @@ fn main() {
             }
         }
 
+        if let Some(problem) = app.save_problem.take() {
+            app.set_status_for(problem, Duration::from_secs(12));
+        }
         if let Some(until) = app.status_until {
             if Instant::now() >= until {
                 app.status_until = None;

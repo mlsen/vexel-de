@@ -77,7 +77,7 @@ impl SettingsRenderer {
             let row = i / cols;
             let cx = x + col as f32 * (card_w + gap);
             let card_y = cy + row as f32 * (card_h + gap);
-            let active = st.config.theme == choice.id || st.theme.meta.id == choice.id;
+            let active = st.theme.meta.id == choice.id;
             let hit = SettingsHit::SelectTheme(i);
             let hovered = st.hovered == Some(&hit);
 
