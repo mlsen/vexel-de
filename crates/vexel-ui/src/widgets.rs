@@ -52,6 +52,43 @@ pub enum InputKey {
     Other,
 }
 
+impl InputKey {
+    /// The key for an XKB keysym (`Keysym::raw()`) and the text it typed, if any. The keypad's
+    /// arrows, Home, End, Delete and Enter count like the main ones.
+    pub fn from_keysym(keysym: u32, utf8: Option<&str>) -> Self {
+        match keysym {
+            0xff51 | 0xff96 => Self::Left,
+            0xff53 | 0xff98 => Self::Right,
+            0xff50 | 0xff95 => Self::Home,
+            0xff57 | 0xff9c => Self::End,
+            0xff08 => Self::BackSpace,
+            0xffff | 0xff9f => Self::Delete,
+            0xff0d | 0xff8d => Self::Return,
+            0xff1b => Self::Escape,
+            0xff09 | 0xfe20 => Self::Tab,
+            _ => match utf8.and_then(|s| s.chars().next()) {
+                Some(ch) if !ch.is_control() => Self::Char(ch),
+                // With Ctrl held the text is a control character; the keysym says the letter.
+                _ => match u8::try_from(keysym) {
+                    Ok(raw @ 0x20..=0x7e) => Self::Char(raw as char),
+                    _ => Self::Other,
+                },
+            },
+        }
+    }
+
+    /// Whether a text field should repeat this key while it is held: typing, deleting and
+    /// moving by a character or word. Not Enter or Escape (holding them would answer the next
+    /// dialog as well) and not the clipboard keys.
+    pub fn repeats_in_text(self, ctrl: bool, alt: bool) -> bool {
+        match self {
+            Self::Left | Self::Right | Self::BackSpace | Self::Delete => true,
+            Self::Char(ch) => !alt && (!ctrl || ch.eq_ignore_ascii_case(&'w')),
+            _ => false,
+        }
+    }
+}
+
 /// Result of feeding a key event into [`TextInput::handle_key`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextInputEvent {
@@ -484,6 +521,86 @@ impl TextInput {
         }
     }
 
+    /// The selected text if it may leave the field: not that of a hidden password.
+    fn copyable_selection(&self) -> Option<&str> {
+        if self.masked && !self.revealed {
+            return None;
+        }
+        self.selected_text()
+    }
+
+    /// Whether [`Self::copy_selection`] and [`Self::cut_selection`] have something to work
+    /// on, say to grey out menu entries.
+    pub fn can_copy(&self) -> bool {
+        self.copyable_selection().is_some()
+    }
+
+    /// Copies the selected text to the clipboard. `false` if nothing is selected, the text
+    /// is a hidden password or the clipboard cannot be reached.
+    pub fn copy_selection(&self) -> bool {
+        self.copyable_selection().is_some_and(write_clipboard_text)
+    }
+
+    /// Moves the selected text to the clipboard; the text stays if that fails.
+    pub fn cut_selection(&mut self) -> bool {
+        self.cut_selection_to(write_clipboard_text)
+    }
+
+    fn cut_selection_to(&mut self, write: impl FnOnce(&str) -> bool) -> bool {
+        self.copyable_selection().is_some_and(write) && self.delete_selection_if_any()
+    }
+
+    /// Inserts the clipboard's text at the caret, replacing the selection. Waits for the
+    /// program that owns the clipboard (up to about a second); to avoid that, fetch the text
+    /// with [`read_clipboard_text`] on a thread and hand it to [`Self::paste_text`].
+    pub fn paste(&mut self) -> bool {
+        read_clipboard_text().is_some_and(|clip| self.paste_text(&clip))
+    }
+
+    /// Inserts pasted text at the caret, replacing the selection. The field has one line:
+    /// only the first line with text in it is taken.
+    pub fn paste_text(&mut self, clip: &str) -> bool {
+        clip.lines()
+            .find(|l| !l.trim().is_empty())
+            .or_else(|| clip.lines().next())
+            .is_some_and(|line| self.insert_str(line))
+    }
+
+    /// Processes a key press or repeat given as an XKB keysym (`Keysym::raw()`): everything
+    /// [`Self::handle_key`] does, plus the older clipboard keys Ctrl+Insert, Shift+Insert and
+    /// Shift+Delete.
+    ///
+    /// For key repeat keep a `KeyRepeater<(u32, Keysym, Option<String>)>`, start it when
+    /// [`InputKey::repeats_in_text`] says so and feed what it returns into this method again
+    /// with the modifiers held now.
+    pub fn handle_keysym(
+        &mut self,
+        keysym: u32,
+        utf8: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> TextInputEvent {
+        let changed = |changed: bool| {
+            if changed {
+                TextInputEvent::Changed
+            } else {
+                TextInputEvent::Moved
+            }
+        };
+        let key = InputKey::from_keysym(keysym, utf8);
+        let insert = matches!(keysym, 0xff63 | 0xff9e);
+        match (ctrl, shift, alt) {
+            (true, false, false) if insert => {
+                self.copy_selection();
+                TextInputEvent::Moved
+            }
+            (false, true, false) if insert => changed(self.paste()),
+            (false, true, false) if key == InputKey::Delete => changed(self.cut_selection()),
+            _ => self.handle_key(key, utf8, ctrl, shift, alt),
+        }
+    }
+
     /// Processes a standard editing keystroke including `Ctrl+A/C/X/V/U/K/W/Backspace/Arrows`.
     pub fn handle_key(
         &mut self,
@@ -571,31 +688,22 @@ impl TextInput {
                     }
                 }
                 'c' => {
-                    if !self.masked || self.revealed {
-                        if let Some(sel) = self.selected_text() {
-                            let _ = write_clipboard_text(sel);
-                        }
-                    }
+                    self.copy_selection();
                     TextInputEvent::Moved
                 }
                 'x' => {
-                    if !self.masked || self.revealed {
-                        if let Some(sel) = self.selected_text().map(str::to_string) {
-                            let _ = write_clipboard_text(&sel);
-                            self.delete_selection_if_any();
-                            return TextInputEvent::Changed;
-                        }
+                    if self.cut_selection() {
+                        TextInputEvent::Changed
+                    } else {
+                        TextInputEvent::Moved
                     }
-                    TextInputEvent::Moved
                 }
                 'v' => {
-                    if let Some(clip) = read_clipboard_text() {
-                        let first_line = clip.lines().next().unwrap_or(&clip);
-                        if self.insert_str(first_line) {
-                            return TextInputEvent::Changed;
-                        }
+                    if self.paste() {
+                        TextInputEvent::Changed
+                    } else {
+                        TextInputEvent::Moved
                     }
-                    TextInputEvent::Moved
                 }
                 _ => TextInputEvent::Ignored,
             },
@@ -1644,6 +1752,87 @@ mod tests {
         inp.handle_key(InputKey::End, None, false, false, false);
         inp.handle_key(InputKey::Char('u'), None, true, false, false);
         assert!(inp.is_empty());
+    }
+
+    #[test]
+    fn keysyms_map_to_keys_and_know_whether_they_repeat() {
+        for (sym, utf8, key) in [
+            (0xff51, None, InputKey::Left),
+            (0xff96, None, InputKey::Left),
+            (0xff9f, None, InputKey::Delete),
+            (0xff8d, Some("\r"), InputKey::Return),
+            (0xfe20, None, InputKey::Tab),
+            (0xff1b, Some("\u{1b}"), InputKey::Escape),
+            (0xe4, Some("ä"), InputKey::Char('ä')),
+            // Keypad 7 with Num Lock.
+            (0xffb7, Some("7"), InputKey::Char('7')),
+            // Ctrl+V types a control character.
+            (0x76, Some("\u{16}"), InputKey::Char('v')),
+            // Shift alone.
+            (0xffe1, None, InputKey::Other),
+        ] {
+            assert_eq!(InputKey::from_keysym(sym, utf8), key, "{sym:#x}");
+        }
+        assert!(InputKey::Char('a').repeats_in_text(false, false));
+        assert!(InputKey::BackSpace.repeats_in_text(true, false));
+        assert!(InputKey::Char('w').repeats_in_text(true, false));
+        for key in [InputKey::Char('v'), InputKey::Char('x'), InputKey::Return] {
+            assert!(!key.repeats_in_text(true, false));
+        }
+        for key in [InputKey::Return, InputKey::Escape, InputKey::Other] {
+            assert!(!key.repeats_in_text(false, false));
+        }
+    }
+
+    #[test]
+    fn cut_keeps_the_text_unless_the_clipboard_has_it() {
+        let mut inp = TextInput::with_text("eins zwei");
+        assert!(!inp.can_copy());
+        assert!(
+            !inp.cut_selection_to(|_| unreachable!()),
+            "nothing selected"
+        );
+        inp.move_word_left(true);
+        assert!(inp.can_copy());
+        assert!(!inp.cut_selection_to(|_| false));
+        assert_eq!(inp.text(), "eins zwei");
+        assert_eq!(inp.selected_text(), Some("zwei"));
+        assert!(inp.cut_selection_to(|t| t == "zwei"));
+        assert_eq!(inp.text(), "eins ");
+
+        // A password only while it is shown.
+        let mut pw = TextInput::new_password();
+        pw.set_text("geheim");
+        pw.select_all();
+        assert!(!pw.can_copy());
+        assert!(!pw.cut_selection_to(|_| unreachable!()));
+        pw.toggle_reveal();
+        assert!(pw.can_copy());
+
+        // Shift+Delete cuts; without a selection it does not delete anything.
+        let mut inp = TextInput::with_text("abc");
+        inp.move_home(false);
+        assert_eq!(
+            inp.handle_keysym(0xffff, None, false, true, false),
+            TextInputEvent::Moved
+        );
+        assert_eq!(
+            inp.handle_keysym(0xffff, None, false, false, false),
+            TextInputEvent::Changed
+        );
+        assert_eq!(inp.text(), "bc");
+    }
+
+    #[test]
+    fn pasting_takes_the_first_line_with_text() {
+        let mut inp = TextInput::with_text("ab");
+        inp.move_left(true);
+        assert!(inp.paste_text("\n  \nx\ty\r\nzweite\n"));
+        assert_eq!(inp.text(), "axy");
+        assert!(!inp.paste_text(""));
+        assert!(!inp.paste_text("\n"));
+        assert!(inp.paste_text(" "));
+        assert_eq!(inp.text(), "axy ");
     }
 
     #[test]
