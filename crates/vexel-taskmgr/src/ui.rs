@@ -2084,7 +2084,7 @@ impl TaskMgrRenderer {
             return;
         }
 
-        let start = st.scroll_row.min(st.services.len().saturating_sub(1));
+        let start = st.scroll_row.min(st.services.len().saturating_sub(vis));
         for (i, svc) in st.services.iter().enumerate().skip(start).take(vis) {
             let ry = rows_y + (i - start) as f32 * row_h;
             let sel = st.selected_service == Some(i);
@@ -2330,5 +2330,62 @@ fn shorten_nix_cmdline(raw: &str) -> String {
         raw.to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn services_never_scroll_past_the_last_full_page() {
+        let theme: Theme =
+            toml::from_str(include_str!("../../../themes/catppuccin-frappe.toml")).unwrap();
+        let services: Vec<UserServiceInfo> = (0..60)
+            .map(|i| UserServiceInfo {
+                unit: format!("{i}.service"),
+                load: "loaded".into(),
+                active: "active".into(),
+                sub: "running".into(),
+                description: String::new(),
+            })
+            .collect();
+        let snapshot =
+            crate::metrics::MetricsSampler::new().sample(ProcSortCol::Cpu, false, "", false);
+        let state = RenderState {
+            theme: &theme,
+            tab: TaskMgrTab::Services,
+            snapshot: &snapshot,
+            sort_col: ProcSortCol::Cpu,
+            sort_asc: false,
+            filter_focused: false,
+            paused_refresh: false,
+            dragging_scrollbar: false,
+            confirm_kill: None,
+            selected_pid: None,
+            services: &services,
+            selected_service: None,
+            // As left behind by a much longer list.
+            scroll_row: 400,
+            hovered: None,
+            status_msg: "",
+        };
+        let mut canvas = Canvas::new(900, 600).unwrap();
+        let mut renderer = TaskMgrRenderer::new();
+        let mut filter = TextInput::new();
+        renderer.render(
+            &mut canvas,
+            &mut TextEngine::new(),
+            1.0,
+            &state,
+            &mut filter,
+        );
+        let rows = renderer
+            .hits
+            .iter()
+            .filter(|h| matches!(h.hit, TaskMgrHit::SvcRow(_)))
+            .count();
+        assert!(rows > 5);
+        assert_eq!(rows, renderer.visible_rows);
     }
 }

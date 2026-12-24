@@ -178,7 +178,7 @@ impl TaskMgrApp {
             // is no second copy to clone every second (see `apply_filter_from_cache`).
             self.all_processes.clear();
             self.snapshot = full;
-            if !self.filter_input.text().trim().is_empty() {
+            if !active_filter(self.tab, &self.filter_input).is_empty() {
                 self.apply_filter_from_cache();
             }
             self.procs_stale = false;
@@ -202,7 +202,7 @@ impl TaskMgrApp {
         if self.all_processes.is_empty() {
             self.all_processes = std::mem::take(&mut self.snapshot.processes);
         }
-        let q = self.filter_input.text().trim().to_ascii_lowercase();
+        let q = active_filter(self.tab, &self.filter_input).to_ascii_lowercase();
         let mut procs: Vec<ProcEntry> = if q.is_empty() {
             std::mem::take(&mut self.all_processes)
         } else {
@@ -233,6 +233,54 @@ impl TaskMgrApp {
                 .collect(),
             _ => self.snapshot.processes.iter().map(|p| p.pid).collect(),
         }
+    }
+
+    /// Number of rows in the list of the open tab.
+    fn list_len(&self) -> usize {
+        if self.tab == TaskMgrTab::Services {
+            self.services.len()
+        } else {
+            self.current_list_pids().len()
+        }
+    }
+
+    fn open_tab(&mut self, tab: TaskMgrTab) {
+        self.tab = tab;
+        self.set_filter_focus(false);
+        self.scroll_row = 0;
+        if tab == TaskMgrTab::Services {
+            self.refresh_services();
+        }
+        self.apply_filter_from_cache();
+    }
+
+    fn focus_filter(&mut self) {
+        if self.tab != TaskMgrTab::Processes {
+            self.open_tab(TaskMgrTab::Processes);
+        }
+        self.set_filter_focus(true);
+        self.dirty = true;
+    }
+
+    /// Home and End: selects the first or last row of the open tab's list.
+    fn select_edge(&mut self, last: bool) {
+        let (row, scroll) = edge_row(self.list_len(), self.renderer.visible_rows, last);
+        if self.tab == TaskMgrTab::Services {
+            self.selected_service = row;
+        } else {
+            let pids = self.current_list_pids();
+            self.select_pid(row.map(|i| pids[i]));
+        }
+        self.scroll_row = scroll;
+        self.dirty = true;
+    }
+
+    fn refresh_now(&mut self) {
+        if self.tab == TaskMgrTab::Services {
+            self.refresh_services();
+        }
+        self.resample_now();
+        self.set_status(vexel_i18n::t("taskmgr.status_refreshed"));
     }
 
     /// Selects the listed process `pid` (or nothing), remembering its start time.
@@ -271,7 +319,7 @@ impl TaskMgrApp {
             }
         }
         let vis = self.renderer.visible_rows.max(1);
-        let max_scroll = pids.len().saturating_sub(vis);
+        let max_scroll = self.list_len().saturating_sub(vis);
         self.scroll_row = self.scroll_row.min(max_scroll);
     }
 
@@ -531,17 +579,7 @@ impl TaskMgrApp {
 
     fn handle_click(&mut self, hit: TaskMgrHit) {
         match hit {
-            TaskMgrHit::Tab(t) => {
-                self.tab = t;
-                self.set_filter_focus(false);
-                self.scroll_row = 0;
-                if t == TaskMgrTab::Services {
-                    self.refresh_services();
-                } else {
-                    self.clamp_selection_and_scroll();
-                }
-                self.dirty = true;
-            }
+            TaskMgrHit::Tab(t) => self.open_tab(t),
             TaskMgrHit::ToggleFreeze => {
                 self.paused_refresh = !self.paused_refresh;
                 if !self.paused_refresh {
@@ -717,6 +755,26 @@ impl TaskMgrApp {
         self.frame_pending_since.get_or_insert(now);
         self.last_commit = now;
         self.dirty = false;
+    }
+}
+
+/// The process filter as far as it applies to `tab`: only the Processes tab shows the
+/// field, so filtering another list would look like missing processes.
+fn active_filter(tab: TaskMgrTab, input: &TextInput) -> &str {
+    if tab == TaskMgrTab::Processes {
+        input.text().trim()
+    } else {
+        ""
+    }
+}
+
+/// First or last of `total` rows and the scroll position that shows it, with `visible`
+/// rows on screen.
+fn edge_row(total: usize, visible: usize, last: bool) -> (Option<usize>, usize) {
+    if last {
+        (total.checked_sub(1), total.saturating_sub(visible.max(1)))
+    } else {
+        ((total > 0).then_some(0), 0)
     }
 }
 
@@ -952,11 +1010,8 @@ impl KeyboardHandler for TaskMgrApp {
             return;
         }
         if ctrl && (sym == Keysym::f || sym == Keysym::F) {
-            self.tab = TaskMgrTab::Processes;
-            self.filter_focused = true;
-            self.filter_input.focused = true;
+            self.focus_filter();
             self.filter_input.select_all();
-            self.dirty = true;
             return;
         }
 
@@ -1004,63 +1059,23 @@ impl KeyboardHandler for TaskMgrApp {
                     self.dirty = true;
                 }
             }
-            Keysym::_1 => {
-                self.tab = TaskMgrTab::Processes;
-                self.scroll_row = 0;
-                self.dirty = true;
-            }
-            Keysym::_2 => {
-                self.tab = TaskMgrTab::Performance;
-                self.dirty = true;
-            }
-            Keysym::_3 => {
-                self.tab = TaskMgrTab::VexelDe;
-                self.scroll_row = 0;
-                self.clamp_selection_and_scroll();
-                self.dirty = true;
-            }
-            Keysym::_4 => {
-                self.tab = TaskMgrTab::Services;
-                self.scroll_row = 0;
-                self.refresh_services();
-            }
-            Keysym::Tab => {
-                self.tab = match self.tab {
-                    TaskMgrTab::Processes => TaskMgrTab::Performance,
-                    TaskMgrTab::Performance => TaskMgrTab::VexelDe,
-                    TaskMgrTab::VexelDe => TaskMgrTab::Services,
-                    TaskMgrTab::Services => TaskMgrTab::Processes,
-                };
-                self.scroll_row = 0;
-                if self.tab == TaskMgrTab::Services {
-                    self.refresh_services();
-                } else {
-                    self.clamp_selection_and_scroll();
-                }
-                self.dirty = true;
-            }
-            Keysym::slash => {
-                self.tab = TaskMgrTab::Processes;
-                self.set_filter_focus(true);
-                self.dirty = true;
-            }
+            Keysym::_1 => self.open_tab(TaskMgrTab::Processes),
+            Keysym::_2 => self.open_tab(TaskMgrTab::Performance),
+            Keysym::_3 => self.open_tab(TaskMgrTab::VexelDe),
+            Keysym::_4 => self.open_tab(TaskMgrTab::Services),
+            Keysym::Tab => self.open_tab(match self.tab {
+                TaskMgrTab::Processes => TaskMgrTab::Performance,
+                TaskMgrTab::Performance => TaskMgrTab::VexelDe,
+                TaskMgrTab::VexelDe => TaskMgrTab::Services,
+                TaskMgrTab::Services => TaskMgrTab::Processes,
+            }),
+            Keysym::slash => self.focus_filter(),
             Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => {
                 self.handle_repeat_key(sym, None);
                 self.key_repeater.on_press((event.raw_code, sym, None));
             }
-            Keysym::Home => {
-                let pids = self.current_list_pids();
-                self.select_pid(pids.first().copied());
-                self.scroll_row = 0;
-                self.dirty = true;
-            }
-            Keysym::End => {
-                let pids = self.current_list_pids();
-                self.select_pid(pids.last().copied());
-                let vis = self.renderer.visible_rows.max(1);
-                self.scroll_row = pids.len().saturating_sub(vis);
-                self.dirty = true;
-            }
+            Keysym::Home => self.select_edge(false),
+            Keysym::End => self.select_edge(true),
             Keysym::Delete if matches!(self.tab, TaskMgrTab::Processes | TaskMgrTab::VexelDe) => {
                 if shift {
                     self.request_sigkill();
@@ -1079,10 +1094,7 @@ impl KeyboardHandler for TaskMgrApp {
             {
                 self.toggle_pause_resume();
             }
-            Keysym::r | Keysym::F5 => {
-                self.resample_now();
-                self.set_status(vexel_i18n::t("taskmgr.status_refreshed"));
-            }
+            Keysym::r | Keysym::F5 => self.refresh_now(),
             _ => {}
         }
     }
@@ -1193,11 +1205,7 @@ impl PointerHandler for TaskMgrApp {
                     }
                     if let Some((sb, sb_hit)) = self.renderer.hit_test_scrollbar(px, py, bs as f32)
                     {
-                        let total = if self.tab == TaskMgrTab::Services {
-                            self.services.len()
-                        } else {
-                            self.current_list_pids().len()
-                        };
+                        let total = self.list_len();
                         let vis = self.renderer.visible_rows.max(1);
                         let max_scroll = total.saturating_sub(vis);
                         match sb_hit {
@@ -1242,11 +1250,7 @@ impl PointerHandler for TaskMgrApp {
                         rows as i32
                     };
                     if delta != 0 {
-                        let total = if self.tab == TaskMgrTab::Services {
-                            self.services.len()
-                        } else {
-                            self.current_list_pids().len()
-                        };
+                        let total = self.list_len();
                         let vis = self.renderer.visible_rows.max(1);
                         let max_scroll = total.saturating_sub(vis);
                         self.scroll_row = (self.scroll_row as isize + delta as isize)
@@ -1510,5 +1514,29 @@ fn main() {
                 drop(guard);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_and_end_stay_on_full_pages() {
+        assert_eq!(edge_row(40, 15, true), (Some(39), 25));
+        assert_eq!(edge_row(40, 15, false), (Some(0), 0));
+        // Fewer rows than fit, or none.
+        assert_eq!(edge_row(3, 15, true), (Some(2), 0));
+        assert_eq!(edge_row(0, 15, true), (None, 0));
+        assert_eq!(edge_row(0, 15, false), (None, 0));
+    }
+
+    #[test]
+    fn process_filter_applies_only_where_its_field_is() {
+        let mut input = TextInput::new();
+        input.insert_str(" firefox ");
+        assert_eq!(active_filter(TaskMgrTab::Processes, &input), "firefox");
+        assert_eq!(active_filter(TaskMgrTab::VexelDe, &input), "");
+        assert_eq!(active_filter(TaskMgrTab::Services, &input), "");
     }
 }
