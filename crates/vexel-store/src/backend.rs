@@ -2745,10 +2745,26 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    /// Writes a runnable script through a child process. If this process wrote it itself, a test on
+    /// another thread that starts a program at that moment would inherit the open file, and running
+    /// the script would fail with "Text file busy".
+    fn write_script(path: &std::path::Path, text: &str) {
+        use std::io::Write;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(text.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+
     /// A flake folder with a `flake.lock`, a system profile and stand-ins for `nix` and
     /// `nixos-rebuild`; `rebuild` is what the latter does.
     fn update_fixture(name: &str, rebuild: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("vexel-store-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         for sub in ["bin", "flake", "old", "new"] {
@@ -2760,8 +2776,7 @@ mod tests {
         let rebuild = format!("cd '{}'\n{rebuild}", dir.display());
         for (tool, body) in [("nix", nix), ("nixos-rebuild", &rebuild)] {
             let path = dir.join("bin").join(tool);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_script(&path, &format!("#!/bin/sh\n{body}\n"));
         }
         dir
     }

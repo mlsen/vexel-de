@@ -41,3 +41,23 @@ pub use theme_sync::{
     select_installed_cursor_theme, sync_theme_to_system, sync_theme_with_options,
     sync_theme_with_scheme, ThemeSyncReport,
 };
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    /// Writes a runnable script through a child process. If this process wrote it itself, a test on
+    /// another thread that starts a program at that moment would inherit the open file, and running
+    /// the script would fail with "Text file busy".
+    pub(crate) fn write_script(path: &std::path::Path, text: &str) {
+        use std::io::Write;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(text.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+}

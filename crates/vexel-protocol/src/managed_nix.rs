@@ -1212,7 +1212,7 @@ mod tests {
     /// Runs the apply script in a sandbox directory with a `nixos-rebuild` made of `body`
     /// (`$PROFILE` is the system profile). Returns exit status, output and the file after it.
     fn run_apply_script(label: &str, body: &str) -> (i32, String, String) {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
 
         let dir = std::env::temp_dir().join(format!("vexel-apply-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1229,16 +1229,14 @@ mod tests {
         let profile = dir.join("profile");
         symlink(dir.join("system-1"), &profile).unwrap();
         let tool = bin.join("nixos-rebuild");
-        fs::write(
+        crate::test_util::write_script(
             &tool,
-            format!(
+            &format!(
                 "#!/bin/sh\nPROFILE={}\nNEXT={}\n{body}\n",
                 profile.display(),
                 dir.join("system-2").display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let script = MANAGED_APPLY_SCRIPT
             .replace("/etc/nixos", &etc.display().to_string())

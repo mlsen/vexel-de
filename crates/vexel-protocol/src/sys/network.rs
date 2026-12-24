@@ -1168,24 +1168,20 @@ mod tests {
     /// The key is on stdin of the activating nmcli and in no argument of any call.
     #[test]
     fn activation_hands_the_key_over_on_stdin() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!("vexel-nmcli-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("log");
         let fake = dir.join("nmcli");
-        std::fs::write(
+        crate::test_util::write_script(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\nlog={log:?}\nprintf 'ARGS %s\\n' \"$*\" >> \"$log\"\n\
                  case \"$2\" in\n\
                  add) echo \"Connection 'x' (cb3cb169-2309-4c99-8246-176747b297df) successfully added.\";;\n\
                  up) printf 'STDIN %s\\n' \"$(cat /dev/stdin)\" >> \"$log\";;\n\
                  esac\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let add = wifi_profile_add_args("Home Net", WifiKeyKind::Psk);
         let line = nmcli_passwd_line(WifiKeyKind::Psk.secret_property(), "s3cret pass").unwrap();
@@ -1214,23 +1210,19 @@ mod tests {
     /// A new password for a saved network: the profile stays even if it does not fit.
     #[test]
     fn a_new_key_never_deletes_the_saved_profile() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!("vexel-nmcli-rekey-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("log");
         let fake = dir.join("nmcli");
-        std::fs::write(
+        crate::test_util::write_script(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\nlog={log:?}\nprintf 'ARGS %s\\n' \"$*\" >> \"$log\"\n\
                  case \"$2\" in\n\
                  up) printf 'STDIN %s\\n' \"$(cat /dev/stdin)\" >> \"$log\"; echo no >&2; exit 4;;\n\
                  esac\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let res = replace_wifi_key_using(
             fake.to_str().unwrap(),
             "Home Net",
