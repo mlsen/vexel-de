@@ -360,6 +360,10 @@ pub enum IpcMethod {
     CaptureScreen {
         path: String,
     },
+    /// An xdg-activation token (`{"token": …}`) for a program the user just turned to outside
+    /// its own windows, e.g. by clicking its notification: with it the program may raise its
+    /// window.
+    CreateActivationToken,
     /// Capture a downscaled live RGBA thumbnail (`VXSH` format) for a single window (e.g. taskbar hover preview)
     CaptureWindowThumbnail {
         id: u64,

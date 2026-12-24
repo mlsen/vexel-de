@@ -58,7 +58,8 @@ use wayland_client::{
 use crate::apps::{find_app_for_id, same_app, scan_desktop_apps, DesktopApp};
 use crate::calendar::{CalendarHit, CalendarState, CAL_HEIGHT, CAL_WIDTH};
 use crate::notifications::{
-    start_notification_daemon, NotificationDaemonHandle, NotificationStore, ToastHit, Urgency,
+    start_notification_daemon, with_activation_tokens, NotificationDaemonHandle, NotificationStore,
+    ToastHit, Urgency,
 };
 use crate::osd::{render_osd, OsdKind, OSD_HEIGHT, OSD_WIDTH};
 use crate::overlay::{execute_action, OverlayKind, OverlayState};
@@ -1526,7 +1527,10 @@ impl ShellApp {
         }
         // `NotificationClosed` / `ActionInvoked` for everything that was dismissed, cleared
         // or clicked since the last iteration (input handlers run before this).
-        self.notify_daemon.emit(self.notifications.take_signals());
+        self.notify_daemon.emit(with_activation_tokens(
+            self.notifications.take_signals(),
+            ipc_client::create_activation_token,
+        ));
         if changed {
             self.sync_taskbar_status_fields();
             if let Some(qs) = &mut self.quick_settings {

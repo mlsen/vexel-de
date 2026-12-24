@@ -63,8 +63,37 @@ const MAX_INPUT_BYTES: usize = 16 * 1024;
 /// A signal the D-Bus service owes the sender of a notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotifySignal {
-    Closed { id: u32, reason: u32 },
-    ActionInvoked { id: u32, key: String },
+    Closed {
+        id: u32,
+        reason: u32,
+    },
+    /// Goes out right before `ActionInvoked`: with it the sender may raise its window.
+    ActivationToken {
+        id: u32,
+        token: String,
+    },
+    ActionInvoked {
+        id: u32,
+        key: String,
+    },
+}
+
+/// Puts an activation token in front of every action the user chose. Without a token
+/// (`create` fails) the sender still learns about the action.
+pub fn with_activation_tokens(
+    signals: Vec<NotifySignal>,
+    mut create: impl FnMut() -> Option<String>,
+) -> Vec<NotifySignal> {
+    let mut out = Vec::with_capacity(signals.len() + 1);
+    for sig in signals {
+        if let NotifySignal::ActionInvoked { id, .. } = &sig {
+            if let Some(token) = create() {
+                out.push(NotifySignal::ActivationToken { id: *id, token });
+            }
+        }
+        out.push(sig);
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +310,13 @@ impl DbusNotifyService {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    async fn activation_token(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        activation_token: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     async fn action_invoked(
         emitter: &SignalEmitter<'_>,
         id: u32,
@@ -358,6 +394,9 @@ pub fn start_notification_daemon() -> NotificationDaemonHandle {
                                 NotifySignal::Closed { id, reason } => {
                                     DbusNotifyService::notification_closed(emitter, *id, *reason)
                                         .await
+                                }
+                                NotifySignal::ActivationToken { id, token } => {
+                                    DbusNotifyService::activation_token(emitter, *id, token).await
                                 }
                                 NotifySignal::ActionInvoked { id, key } => {
                                     DbusNotifyService::action_invoked(emitter, *id, key).await
@@ -1146,6 +1185,30 @@ mod tests {
                 key: "reply".into()
             }
         );
+    }
+
+    #[test]
+    fn the_sender_gets_an_activation_token_before_the_action() {
+        let mut store = NotificationStore::new();
+        store.apply_event(dbus_added(7, &[("default", "")]));
+        store.apply_event(dbus_added(8, &[]));
+        store.close(8);
+        store.activate(ToastHit::Default(7));
+        let signals = store.take_signals();
+        let without = with_activation_tokens(signals.clone(), || None);
+        assert_eq!(without, signals);
+
+        let sent = with_activation_tokens(signals.clone(), || Some("tok".into()));
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[0], signals[0]);
+        assert_eq!(
+            sent[1],
+            NotifySignal::ActivationToken {
+                id: 7,
+                token: "tok".into()
+            }
+        );
+        assert_eq!(sent[2..], signals[1..]);
     }
 
     #[test]

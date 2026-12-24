@@ -41,6 +41,12 @@ pub fn get_theme() -> Option<Theme> {
     serde_json::from_value(val).ok()
 }
 
+/// A token with which another program may bring its window to the front.
+pub fn create_activation_token() -> Option<String> {
+    let val = call_ipc(IpcMethod::CreateActivationToken).ok()?;
+    val.get("token")?.as_str().map(str::to_string)
+}
+
 /// Name of the monitor the WM treats as the primary one.
 pub fn get_primary_output() -> Option<String> {
     let val = call_ipc(IpcMethod::ListOutputs).ok()?;
