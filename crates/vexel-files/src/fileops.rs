@@ -427,8 +427,11 @@ struct Worker {
     renames_only: bool,
     /// Folders on drives that must write out what was copied there.
     unsynced: Vec<PathBuf>,
-    /// Sources that were copied to another drive in a move, to be deleted.
-    copied_away: Vec<PathBuf>,
+    /// Sources that were copied to another drive in a move, to be deleted, and their
+    /// [`tree_stamp`] from when they were copied.
+    copied_away: Vec<(PathBuf, u64)>,
+    /// Sum of the [`stamp`]s of what [`Self::copy_tree`] read.
+    copied_stamp: u64,
     /// Sources merged into another folder (deleted if empty) and the mode to put back
     /// otherwise.
     emptied: Vec<(PathBuf, Option<u32>)>,
@@ -458,6 +461,7 @@ impl Worker {
             renames_only: false,
             unsynced: Vec::new(),
             copied_away: Vec::new(),
+            copied_stamp: 0,
             emptied: Vec::new(),
         }
     }
@@ -484,7 +488,8 @@ impl Worker {
     }
 
     /// Ends the job: once the other drive has written everything out (one sync for all
-    /// files, one per file made many small files crawl), the moved sources go. Returns
+    /// files, one per file made many small files crawl), the moved sources go, except
+    /// those changed since they were copied: that can be long ago in a big job. Returns
     /// the sources that are still there and the errors.
     fn finish(&mut self) -> (Vec<PathBuf>, Vec<String>) {
         let (mut left, mut errors) = (Vec::new(), Vec::new());
@@ -499,7 +504,25 @@ impl Worker {
             }
         }
         if errors.is_empty() {
-            for src in away {
+            // All are checked before the first goes: one can lie inside another.
+            let (away, changed): (Vec<_>, Vec<_>) = away
+                .into_iter()
+                .map(|(src, copied)| {
+                    let same = match tree_stamp(&src) {
+                        Ok(now) => now == copied,
+                        Err(e) => e.kind() == io::ErrorKind::NotFound && !exists(&src),
+                    };
+                    (src, same)
+                })
+                .partition(|(_, same)| *same);
+            for (src, _) in changed {
+                errors.push(vexel_i18n::tf(
+                    "files.err.source_changed",
+                    &[("path", &src.display().to_string())],
+                ));
+                left.push(src);
+            }
+            for (src, _) in away {
                 match remove_any(&src) {
                     // Gone already, with a folder around it that was moved as well.
                     Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -510,7 +533,7 @@ impl Worker {
                 }
             }
         } else {
-            left = away;
+            left = away.into_iter().map(|(src, _)| src).collect();
         }
         for (dir, ro_mode) in std::mem::take(&mut self.emptied) {
             if fs::remove_dir(&dir).is_err() {
@@ -753,13 +776,15 @@ impl Worker {
                     self.progress.total_items += items.saturating_sub(1);
                 }
                 self.needs_sync(dst.parent().unwrap_or(dst));
+                self.copied_stamp = 0;
                 let copied = if src_is_dir {
                     self.copy_dir_staged(src, dst, replace, 0)?
                 } else {
                     self.copy_tree(src, dst, replace, 0)?
                 };
                 if copied.is_ok() {
-                    self.copied_away.push(src.to_path_buf());
+                    self.copied_away
+                        .push((src.to_path_buf(), self.copied_stamp));
                 }
                 Ok(copied)
             }
@@ -843,6 +868,7 @@ impl Worker {
                 self.copy_dir_new(src, dst, depth)
             };
         }
+        self.copied_stamp = self.copied_stamp.wrapping_add(stamp(&meta));
         if meta.file_type().is_file() {
             return self.copy_file(src, dst, &meta, replace);
         }
@@ -880,6 +906,7 @@ impl Worker {
             Ok(m) => m,
             Err(e) => return Ok(Err(e)),
         };
+        self.copied_stamp = self.copied_stamp.wrapping_add(stamp(&meta));
         self.progress.done_items += 1;
         let res = self.copy_children(src, dst, false, depth)?;
         if res.is_ok() {
@@ -1029,6 +1056,31 @@ impl Worker {
 /// the whole folder would let a move delete files it never copied.
 fn list_dir(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
     fs::read_dir(dir)?.collect()
+}
+
+/// Changes when the file is written to, or an entry of the folder comes or goes.
+fn stamp(meta: &fs::Metadata) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    let len = if meta.is_dir() { 0 } else { meta.len() };
+    (meta.is_dir(), len, meta.modified().ok()).hash(&mut h);
+    h.finish()
+}
+
+/// Sum of the [`stamp`]s of `path` and everything below it.
+fn tree_stamp(path: &Path) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    let mut sum = stamp(&meta);
+    if meta.is_dir() {
+        for entry in list_dir(path)? {
+            sum = sum.wrapping_add(tree_stamp(&entry.path())?);
+        }
+    }
+    Ok(sum)
+}
+
+fn exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 fn source_error(src: &Path, e: &io::Error) -> String {
@@ -1807,6 +1859,42 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("tree/sub/x")).unwrap(), "x");
         assert_eq!(fs::read_to_string(root.join("f")).unwrap(), "fff");
         assert_eq!(fs::read_dir(&src).unwrap().count(), 0);
+        for d in [&src, &root] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn a_move_keeps_sources_that_changed_after_they_were_copied() {
+        let Some(src) = other_fs("changed") else {
+            return;
+        };
+        let root = tmpdir("changed");
+        fs::create_dir_all(src.join("tree/sub")).unwrap();
+        for f in ["doc", "same", "tree/sub/a"] {
+            fs::write(src.join(f), "old").unwrap();
+        }
+        let mut w = worker();
+        for n in ["doc", "same", "tree"] {
+            let res = w.move_one(&src.join(n), &root.join(n), false);
+            assert!(matches!(res, Ok(Ok(()))));
+        }
+        // The job goes on with other files while someone keeps working.
+        fs::write(src.join("doc"), "newer text").unwrap();
+        fs::write(src.join("tree/sub/b"), "added").unwrap();
+        let (left, errors) = w.finish();
+        assert_eq!(left, [src.join("doc"), src.join("tree")]);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(fs::read_to_string(src.join("doc")).unwrap(), "newer text");
+        assert_eq!(fs::read_to_string(src.join("tree/sub/b")).unwrap(), "added");
+        assert!(!src.join("same").exists());
+
+        // A folder and something in it, both chosen (search hits), go together.
+        fs::remove_dir_all(root.join("tree")).unwrap();
+        let spec = mv(vec![src.join("tree/sub/a"), src.join("tree")], &root);
+        let (r, _) = run(spec, (ConflictChoice::Cancel, false));
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(!src.join("tree").exists() && root.join("tree/sub/b").exists());
         for d in [&src, &root] {
             let _ = fs::remove_dir_all(d);
         }
