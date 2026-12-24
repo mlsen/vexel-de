@@ -69,7 +69,9 @@ use crate::damage::{FrameDamage, StaleRegion};
 use crate::grid::{GridPos, SearchMatch, TerminalGrid};
 use crate::palette::TerminalPalette;
 use crate::pty::Pty;
-use crate::renderer::{SearchOverlay, TabBarHit, TermContextMenu, TermMenuAction, TermRenderer};
+use crate::renderer::{
+    SearchOverlay, TabBarHit, TabLabel, TermContextMenu, TermMenuAction, TermRenderer,
+};
 use crate::split::{
     find_neighbor, FocusDirection, PaneId, RemoveOutcome, SplitAxis, SplitId, SplitNode,
 };
@@ -145,6 +147,8 @@ struct PaneSession {
     pty: Pty,
     parser: grid::TermParser,
     grid: TerminalGrid,
+    /// Value of `grid.bell_count` that has been dealt with.
+    bells_seen: u64,
 }
 
 impl PaneSession {
@@ -162,6 +166,7 @@ impl PaneSession {
             pty,
             parser: grid::new_parser(),
             grid: TerminalGrid::new(cols, rows),
+            bells_seen: 0,
         })
     }
 
@@ -222,6 +227,19 @@ impl PaneSession {
         }
     }
 
+    /// Did the bell ring since the last call?
+    fn take_bell(&mut self) -> bool {
+        std::mem::replace(&mut self.bells_seen, self.grid.bell_count) != self.grid.bell_count
+    }
+
+    /// Tells the program that the keyboard is with it now, or no longer, if it asked to know
+    /// (`CSI ? 1004 h`): vim then reads files again that changed meanwhile.
+    fn report_focus(&mut self, gained: bool) {
+        if self.grid.focus_reporting {
+            self.write_pty(if gained { b"\x1b[I" } else { b"\x1b[O" });
+        }
+    }
+
     fn resize(&mut self, cols: usize, rows: usize) {
         if cols != self.grid.cols || rows != self.grid.rows {
             self.grid.resize(cols, rows);
@@ -237,6 +255,8 @@ struct TabSession {
     tree: SplitNode,
     panes: Vec<PaneSession>,
     active_pane: PaneId,
+    /// The bell rang while the user was looking elsewhere.
+    bell: bool,
 }
 
 impl TabSession {
@@ -254,6 +274,7 @@ impl TabSession {
             tree: SplitNode::leaf(pane_id),
             panes: vec![pane],
             active_pane: pane_id,
+            bell: false,
         })
     }
 
@@ -297,6 +318,34 @@ impl TabSession {
                 }
                 !self.panes.is_empty()
             }
+        }
+    }
+}
+
+/// Updates the bell marks of all tabs. `watched` is the tab the user has in front of them:
+/// what happens there needs no mark. Returns whether a mark changed.
+fn update_bells(tabs: &mut [TabSession], watched: Option<usize>) -> bool {
+    let mut changed = false;
+    for (idx, tab) in tabs.iter_mut().enumerate() {
+        let mut rang = false;
+        for pane in &mut tab.panes {
+            rang |= pane.take_bell();
+        }
+        let bell = (tab.bell || rang) && watched != Some(idx);
+        changed |= bell != tab.bell;
+        tab.bell = bell;
+    }
+    changed
+}
+
+/// Tells the programs concerned when the keyboard goes from pane `had` to pane `has`.
+fn report_focus_change(tabs: &mut [TabSession], had: Option<PaneId>, has: Option<PaneId>) {
+    if had == has {
+        return;
+    }
+    for (id, gained) in [(had, false), (has, true)] {
+        if let Some(pane) = id.and_then(|id| tabs.iter_mut().find_map(|t| t.pane_mut(id))) {
+            pane.report_focus(gained);
         }
     }
 }
@@ -375,6 +424,8 @@ struct TermApp {
     scale: vexel_ui::SurfaceScale,
     configured: bool,
     focused: bool,
+    /// The pane that was last known to have the keyboard, see [`report_focus_change`].
+    focused_pane: Option<PaneId>,
     dirty: bool,
     exit: bool,
 
@@ -805,6 +856,19 @@ impl TermApp {
         self.dirty = true;
     }
 
+    /// Follows up on what may have changed since the last turn of the main loop: which pane
+    /// has the keyboard, and where the bell rang.
+    fn update_attention(&mut self) {
+        let has = self
+            .active_pane_ref()
+            .filter(|_| self.focused)
+            .map(|p| p.id);
+        report_focus_change(&mut self.tabs, self.focused_pane, has);
+        self.focused_pane = has;
+        let watched = self.focused.then_some(self.active_tab);
+        self.dirty |= update_bells(&mut self.tabs, watched);
+    }
+
     fn update_window_title(&mut self) {
         let raw = self
             .active_pane_ref()
@@ -818,6 +882,12 @@ impl TermApp {
             trimmed.to_string()
         } else {
             vexel_i18n::tf("term.window_title_with", &[("title", trimmed)])
+        };
+        // Also to be seen in the taskbar and the window switcher.
+        let desired = if !self.focused && self.tabs.iter().any(|t| t.bell) {
+            format!("● {desired}")
+        } else {
+            desired
         };
         if desired != self.last_title {
             self.last_title = desired.clone();
@@ -1476,7 +1546,7 @@ impl TermApp {
             self.refresh_search();
         }
 
-        let tab_titles: Vec<String> = self
+        let tab_labels: Vec<TabLabel> = self
             .tabs
             .iter()
             .enumerate()
@@ -1490,10 +1560,13 @@ impl TermApp {
                 } else {
                     title.to_string()
                 };
-                if t.panes.len() > 1 {
-                    format!("{base} [{}]", t.panes.len())
-                } else {
-                    base
+                TabLabel {
+                    title: if t.panes.len() > 1 {
+                        format!("{base} [{}]", t.panes.len())
+                    } else {
+                        base
+                    },
+                    bell: t.bell,
                 }
             })
             .collect();
@@ -1535,7 +1608,7 @@ impl TermApp {
                     &self.theme,
                     &self.term_cfg,
                     &self.palette,
-                    &tab_titles,
+                    &tab_labels,
                     self.active_tab,
                     &tab.tree,
                     &pane_grids,
@@ -3513,6 +3586,7 @@ fn main() {
         scale,
         configured: false,
         focused: true,
+        focused_pane: None,
         dirty: true,
         exit: false,
         theme,
@@ -3658,6 +3732,7 @@ fn main() {
             break;
         }
 
+        app.update_attention();
         app.update_window_title();
 
         if app.appearance.changed() {
@@ -3836,6 +3911,66 @@ mod tests {
         print(&mut other, "a needle\r\nneedle b".into());
         let (matches, idx) = refreshed_search(2, &other, "needle", Some(seen)).unwrap();
         assert_eq!((matches.len(), idx), (2, 1));
+    }
+
+    /// A tab running `script`, once its output contains `until` (as characters of row 0).
+    fn tab_running(id: PaneId, script: &str, until: &str) -> TabSession {
+        let cmd = ["sh", "-c", script].map(String::from);
+        let mut tab = TabSession::spawn(id, 80, 24, Some(&cmd), None, None).unwrap();
+        wait_for(&mut tab, until);
+        tab
+    }
+
+    fn wait_for(tab: &mut TabSession, until: &str) {
+        let start = Instant::now();
+        loop {
+            tab.panes[0].drain_pty();
+            let row: String = tab.panes[0].grid.cells[0].iter().map(|c| c.ch).collect();
+            if row.contains(until) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{row:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_bell_out_of_sight_marks_the_tab_until_it_is_seen() {
+        let mut tabs = vec![
+            tab_running(1, "printf '\\aready'; sleep 20", "ready"),
+            tab_running(2, "printf '\\aready'; sleep 20", "ready"),
+            tab_running(3, "printf 'ready'; sleep 20", "ready"),
+        ];
+        let marks = |tabs: &[TabSession]| tabs.iter().map(|t| t.bell).collect::<Vec<_>>();
+        // The user is looking at the first tab.
+        assert!(update_bells(&mut tabs, Some(0)));
+        assert_eq!(marks(&tabs), [false, true, false]);
+        assert!(!update_bells(&mut tabs, Some(0)));
+        // Leaving a tab after its bell does not mark it.
+        assert!(update_bells(&mut tabs, Some(1)));
+        assert_eq!(marks(&tabs), [false, false, false]);
+        // The whole window is out of sight.
+        tabs[0].panes[0].grid.bell_count += 1;
+        assert!(update_bells(&mut tabs, None));
+        assert_eq!(marks(&tabs), [true, false, false]);
+    }
+
+    #[test]
+    fn programs_are_told_about_the_focus_if_they_ask() {
+        let ask = "stty raw -echo; printf '\\033[?1004hready'; head -c 6 | od -An -c; sleep 20";
+        let mut tabs = vec![
+            tab_running(1, ask, "ready"),
+            tab_running(2, "stty raw -echo; printf ready; cat", "ready"),
+        ];
+        report_focus_change(&mut tabs, None, Some(1));
+        report_focus_change(&mut tabs, Some(1), Some(1));
+        report_focus_change(&mut tabs, Some(1), Some(2));
+        report_focus_change(&mut tabs, Some(2), None);
+        // `od` shows what arrived: ESC [ I, ESC [ O.
+        wait_for(&mut tabs[0], "033   [   I 033   [   O");
+        // The other one did not ask and gets nothing (`cat` would print it).
+        tabs[1].panes[0].send_bytes(b"end");
+        wait_for(&mut tabs[1], "readyend");
     }
 
     #[test]

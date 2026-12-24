@@ -1884,11 +1884,12 @@ impl Perform for TerminalGrid {
                 // The renderer compares cells with those of the last frame: a placeholder
                 // must not mean something else now.
                 let clusters = std::mem::take(&mut self.clusters);
-                let revision = self.revision;
+                let (revision, bells) = (self.revision, self.bell_count);
                 *self = TerminalGrid::new(c, r);
                 self.max_scrollback = sb;
                 self.clusters = clusters;
                 self.revision = revision + 1;
+                self.bell_count = bells;
             }
             _ => {}
         }

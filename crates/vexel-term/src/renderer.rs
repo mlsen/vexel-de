@@ -181,6 +181,14 @@ fn font_px(font_pt: f32, s: f32) -> f32 {
     (font_pt * s).clamp(8.0, 128.0)
 }
 
+/// What the tab bar says about a tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabLabel {
+    pub title: String,
+    /// The bell rang there and nobody has looked yet.
+    pub bell: bool,
+}
+
 pub struct SearchOverlay<'a> {
     pub input: &'a mut TextInput,
     pub matches: &'a [SearchMatch],
@@ -481,7 +489,7 @@ impl TermRenderer {
         theme: &Theme,
         term_cfg: &TerminalConfig,
         palette: &TerminalPalette,
-        tab_titles: &[String],
+        tabs: &[TabLabel],
         active_tab: usize,
         tree: &SplitNode,
         panes: &[(PaneId, &TerminalGrid)],
@@ -583,13 +591,13 @@ impl TermRenderer {
                 .collect(),
             overlay,
         };
-        if self.tabs_seen != (active_tab, tab_titles.len()) {
-            self.tabs_seen = (active_tab, tab_titles.len());
+        if self.tabs_seen != (active_tab, tabs.len()) {
+            self.tabs_seen = (active_tab, tabs.len());
             self.tabs_scrolled = false;
         }
         let tabbar_key = TabbarKey {
             first: self.tabs_scrolled.then_some(self.tab_first),
-            titles: tab_titles.to_vec(),
+            tabs: tabs.to_vec(),
             active_tab,
             hovered_tab: self.hovered_tab,
             profile: active_profile.to_string(),
@@ -627,7 +635,7 @@ impl TermRenderer {
                                 t,
                                 theme,
                                 palette,
-                                tab_titles,
+                                tabs,
                                 active_tab,
                                 grid,
                                 font_pt,
@@ -661,7 +669,7 @@ impl TermRenderer {
             text,
             theme,
             palette,
-            tab_titles,
+            tabs,
             active_tab,
             grid,
             font_pt,
@@ -1027,7 +1035,7 @@ impl TermRenderer {
         text: &mut TextEngine,
         theme: &Theme,
         palette: &TerminalPalette,
-        tab_titles: &[String],
+        tabs: &[TabLabel],
         active_tab: usize,
         grid: &TerminalGrid,
         font_pt: f32,
@@ -1141,7 +1149,7 @@ impl TermRenderer {
         let left = (6.0 * s).round() as i32;
         let tabs_end = if show_meta { meta_x } else { gear_rect.x };
         let strip = TabStrip::new(
-            tab_titles.len(),
+            tabs.len(),
             self.tab_first,
             (!self.tabs_scrolled).then_some(active_tab),
             TabStripMetrics {
@@ -1158,12 +1166,7 @@ impl TermRenderer {
         let tab_r = (4.0 * s).clamp(3.0, 8.0);
 
         let mut tx = strip.x;
-        for (idx, title) in tab_titles
-            .iter()
-            .enumerate()
-            .skip(strip.first)
-            .take(strip.shown)
-        {
+        for (idx, tab) in tabs.iter().enumerate().skip(strip.first).take(strip.shown) {
             let rect = Rect {
                 x: tx,
                 y: tab_y,
@@ -1230,11 +1233,23 @@ impl TermRenderer {
                 );
             }
 
-            let lbl_x = rect.x + (9.0 * s).round() as i32;
+            let mut lbl_x = rect.x + (9.0 * s).round() as i32;
+            if tab.bell {
+                let d = (6.0 * s).round();
+                canvas.fill_rounded_rect(
+                    lbl_x as f32,
+                    rect.y as f32 + (rect.h as f32 - d) * 0.5,
+                    d,
+                    d,
+                    d * 0.5,
+                    Color::from_hex(&theme.colors.warn).unwrap_or(palette.accent),
+                );
+                lbl_x += (d + 6.0 * s).round() as i32;
+            }
             let lbl_w = (close_rect.x - lbl_x - (4.0 * s).round() as i32).max(12);
             text.draw_text_ellipsized(
                 canvas,
-                title,
+                &tab.title,
                 lbl_x,
                 rect.y,
                 lbl_w,
@@ -1277,7 +1292,7 @@ impl TermRenderer {
         }
 
         if strip.overflow {
-            let more_right = strip.first + strip.shown < tab_titles.len();
+            let more_right = strip.first + strip.shown < tabs.len();
             for (x, label, hit, enabled) in [
                 (left, "‹", TabBarHit::ScrollLeft, strip.first > 0),
                 (tx, "›", TabBarHit::ScrollRight, more_right),
@@ -1683,7 +1698,7 @@ impl PaneStateKey {
 struct TabbarKey {
     /// First tab shown, if the user scrolled there.
     first: Option<usize>,
-    titles: Vec<String>,
+    tabs: Vec<TabLabel>,
     active_tab: usize,
     hovered_tab: Option<TabBarHit>,
     profile: String,
@@ -2300,6 +2315,13 @@ mod tests {
     const W: u32 = 1200;
     const H: u32 = 760;
 
+    fn tab_label(title: &str) -> TabLabel {
+        TabLabel {
+            title: title.to_string(),
+            bell: false,
+        }
+    }
+
     struct Scene {
         text: TextEngine,
         theme: Theme,
@@ -2307,7 +2329,7 @@ mod tests {
         palette: TerminalPalette,
         scale: f32,
         font_pt: f32,
-        titles: Vec<String>,
+        titles: Vec<TabLabel>,
         active_tab: usize,
         focused: bool,
     }
@@ -2330,7 +2352,7 @@ mod tests {
                 palette,
                 scale,
                 font_pt,
-                titles: vec!["shell".to_string()],
+                titles: vec![tab_label("shell")],
                 active_tab: 0,
                 focused: true,
             }
@@ -2487,6 +2509,22 @@ mod tests {
     }
 
     #[test]
+    fn a_bell_marks_its_tab() {
+        let mut scene = Scene::new(1.0, 1.0);
+        let tree = SplitNode::leaf(1);
+        let grid = scene.grid_for(&tree, 1);
+        let mut canvas = Canvas::new(W, H).unwrap();
+        let mut r = TermRenderer::new();
+        scene.titles.push(tab_label("build"));
+        scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        scene.titles[1].bell = true;
+        // Only the tab bar is painted again.
+        let damage = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert_eq!(band_count(&damage), 1);
+        assert!(!r.last_stats.full);
+    }
+
+    #[test]
     fn every_font_size_looks_different() {
         for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
             let mut scene = Scene::new(scale, 1.0);
@@ -2513,7 +2551,7 @@ mod tests {
             let grid = scene.grid_for(&tree, 1);
             let mut canvas = Canvas::new(w, H).unwrap();
             let mut r = TermRenderer::new();
-            scene.titles = (0..12).map(|i| format!("Shell {i}")).collect();
+            scene.titles = (0..12).map(|i| tab_label(&format!("Shell {i}"))).collect();
             for active in [0, 11, 5, 6, 0, 3] {
                 scene.active_tab = active;
                 scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
@@ -2531,7 +2569,7 @@ mod tests {
         let grid = scene.grid_for(&tree, 1);
         let mut canvas = Canvas::new(960, H).unwrap();
         let mut r = TermRenderer::new();
-        scene.titles = (0..12).map(|i| format!("Shell {i}")).collect();
+        scene.titles = (0..12).map(|i| tab_label(&format!("Shell {i}"))).collect();
         scene.active_tab = 11;
         scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
         assert!(r.over_scrollable_tabs(5.0) && !r.over_scrollable_tabs(200.0));
@@ -2783,7 +2821,7 @@ mod tests {
         assert_eq!(d, FrameDamage::Full, "theme");
 
         // A title change only repaints the tab bar.
-        scene.titles = vec!["vim".to_string()];
+        scene.titles = vec![tab_label("vim")];
         let d = scene.step(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
         let FrameDamage::Rects(rects) = &d else {
             panic!("title change should be partial: {d:?}");
