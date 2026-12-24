@@ -420,7 +420,7 @@ impl TermRenderer {
     /// Shows tabs further right (or left, if negative) in the tab bar. Returns whether that
     /// changed anything.
     pub fn scroll_tabs(&mut self, by: isize) -> bool {
-        let Some(strip) = self.strip.filter(|strip| strip.overflow) else {
+        let Some(strip) = self.strip.as_mut().filter(|strip| strip.overflow) else {
             return false;
         };
         let last = self.tabs_seen.1.saturating_sub(strip.shown);
@@ -428,6 +428,8 @@ impl TermRenderer {
         if first == strip.first {
             return false;
         }
+        // The wheel may turn several steps before the next frame.
+        strip.first = first;
         self.tab_first = first;
         self.tabs_scrolled = true;
         true
@@ -2593,6 +2595,12 @@ mod tests {
         scene.active_tab = 10;
         scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
         assert!(shown_tabs(&r, 960).contains(&10));
+
+        // Two steps of the wheel between two frames are two steps.
+        let first = shown_tabs(&r, 960)[0];
+        assert!(r.scroll_tabs(-1) && r.scroll_tabs(-1));
+        scene.render(&mut r, &mut canvas, &tree, &[(1, &grid)], 1);
+        assert_eq!(shown_tabs(&r, 960)[0], first - 2);
 
         // With few tabs there is nothing to scroll.
         scene.titles.truncate(3);
