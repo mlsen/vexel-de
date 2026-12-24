@@ -254,6 +254,7 @@ impl EditorBuffer {
         if self.cua == cua {
             return;
         }
+        self.clear_selection();
         self.cua = cua;
         if cua && self.mode == VimMode::Normal {
             self.mode = VimMode::Insert;
@@ -526,17 +527,23 @@ impl EditorBuffer {
             .unwrap_or(line.len())
     }
 
+    /// Where the cursor of a line with `len` characters ends: behind the last one while
+    /// writing (always in standard mode), on it in Vim's other modes.
+    fn last_col(&self, len: usize) -> usize {
+        if self.cua || self.mode == VimMode::Insert {
+            len
+        } else {
+            len.saturating_sub(1)
+        }
+    }
+
     pub fn clamp_cursor(&mut self) {
         if self.lines.is_empty() {
             self.lines.push(String::new());
         }
         self.row = self.row.min(self.lines.len() - 1);
         let len = self.line_char_len(self.row);
-        let max_col = if self.mode == VimMode::Insert {
-            len
-        } else {
-            len.saturating_sub(1)
-        };
+        let max_col = self.last_col(len);
         self.col = self.col.min(max_col);
     }
 
@@ -647,7 +654,12 @@ impl EditorBuffer {
 
     /// Text that comes from the keyboard.
     pub fn type_text(&mut self, txt: &str) {
-        self.begin_edit(EditKind::Type, txt.chars().any(char::is_whitespace));
+        if self.delete_selection() {
+            // One step for replacing the selection and what is typed on after that.
+            self.last_cua_undo = Some((std::time::Instant::now(), self.row, EditKind::Type));
+        } else {
+            self.begin_edit(EditKind::Type, txt.chars().any(char::is_whitespace));
+        }
         self.insert_str(txt);
     }
 
@@ -681,7 +693,7 @@ impl EditorBuffer {
 
     /// Inserts possibly-multiline text verbatim at the cursor without triggering auto-indent
     /// or per-line undo snapshots. Caller should call `push_undo()` once before invoking.
-    pub fn insert_raw_multiline(&mut self, text: &str) {
+    fn insert_raw_multiline(&mut self, text: &str) {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let parts: Vec<&str> = normalized.split('\n').collect();
         if parts.len() <= 1 {
@@ -708,11 +720,34 @@ impl EditorBuffer {
     pub fn select_all(&mut self) {
         self.visual_anchor = Some((0, 0));
         self.row = self.lines.len().saturating_sub(1);
-        self.col = self.line_char_len(self.row).saturating_sub(1);
         self.mode = VimMode::Visual;
+        self.move_line_end();
     }
 
-    pub fn word_bounds_at(&self, row: usize, col: usize) -> (usize, usize) {
+    /// Selects the word at `col` of `row` (double click).
+    pub fn select_word(&mut self, row: usize, col: usize) {
+        self.row = row.min(self.lines.len().saturating_sub(1));
+        let (first, last) = self.word_bounds_at(self.row, col);
+        self.visual_anchor = Some((self.row, first));
+        self.mode = VimMode::Visual;
+        self.col = if self.cua { last + 1 } else { last };
+        self.clamp_cursor();
+    }
+
+    /// Selects `row` (triple click): in Vim as a line, in standard mode its text.
+    pub fn select_line(&mut self, row: usize) {
+        self.row = row.min(self.lines.len().saturating_sub(1));
+        self.col = 0;
+        self.visual_anchor = Some((self.row, 0));
+        if self.cua {
+            self.mode = VimMode::Visual;
+            self.move_line_end();
+        } else {
+            self.mode = VimMode::VisualLine;
+        }
+    }
+
+    fn word_bounds_at(&self, row: usize, col: usize) -> (usize, usize) {
         let Some(line) = self.lines.get(row) else {
             return (0, 0);
         };
@@ -777,12 +812,7 @@ impl EditorBuffer {
 
     pub fn move_right(&mut self) {
         let len = self.line_char_len(self.row);
-        let max_c = if self.mode == VimMode::Insert {
-            len
-        } else {
-            len.saturating_sub(1)
-        };
-        if self.col < max_c {
+        if self.col < self.last_col(len) {
             self.col += 1;
         }
     }
@@ -810,11 +840,7 @@ impl EditorBuffer {
 
     pub fn move_line_end(&mut self) {
         let len = self.line_char_len(self.row);
-        self.col = if self.mode == VimMode::Insert {
-            len
-        } else {
-            len.saturating_sub(1)
-        };
+        self.col = self.last_col(len);
     }
 
     pub fn move_word_next(&mut self) {
@@ -1178,30 +1204,87 @@ impl EditorBuffer {
         self.clamp_cursor();
     }
 
-    pub fn visual_range(&self) -> Option<((usize, usize), (usize, usize))> {
+    /// The selected text from its first character to behind its last one (which may be
+    /// behind the end of the line). Vim's cursor stands on a character and selects it;
+    /// the standard cursor stands between two, so there may be nothing in between.
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
         let anchor = self.visual_anchor?;
         let cur = (self.row, self.col);
-        if anchor <= cur {
-            Some((anchor, cur))
+        let (start, end) = if anchor <= cur {
+            (anchor, cur)
         } else {
-            Some((cur, anchor))
+            (cur, anchor)
+        };
+        if self.cua {
+            return (start != end).then_some((start, end));
+        }
+        Some((start, (end.0, end.1 + 1)))
+    }
+
+    /// The cursor stands between two characters instead of on one.
+    pub fn has_bar_cursor(&self) -> bool {
+        match self.mode {
+            VimMode::Insert => true,
+            VimMode::Visual | VimMode::VisualLine => self.cua,
+            _ => false,
         }
     }
 
-    pub fn yank_or_delete_visual(&mut self, delete: bool) {
-        let Some(((r0, c0), (r1, c1))) = self.visual_range() else {
-            return;
-        };
-        let linewise = self.mode == VimMode::VisualLine;
-        if delete {
+    /// Drops the selection, not the selected text.
+    pub fn clear_selection(&mut self) {
+        self.visual_anchor = None;
+        if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+            self.mode = if self.cua {
+                VimMode::Insert
+            } else {
+                VimMode::Normal
+            };
+        }
+        self.clamp_cursor();
+    }
+
+    /// Removes the selected text to put something else in its place, and leaves the
+    /// clipboard alone. `false` if nothing was selected.
+    pub fn delete_selection(&mut self) -> bool {
+        let selected = self.selection().is_some();
+        if selected {
+            self.push_undo();
+            self.take_selection(true);
+        }
+        self.clear_selection();
+        selected
+    }
+
+    /// Text from the clipboard, in place of the selection if there is one.
+    pub fn paste_text(&mut self, text: &str) {
+        if !self.delete_selection() {
             self.push_undo();
         }
+        self.insert_raw_multiline(text);
+    }
 
-        if linewise {
-            let selected = self.lines[r0..=r1].join("\n");
-            self.register = selected.clone();
-            self.register_linewise = true;
-            copy_to_wayland_clipboard(&selected);
+    /// Copies the selected text, and removes it with `delete`.
+    pub fn yank_or_delete_visual(&mut self, delete: bool) {
+        if self.selection().is_some() {
+            if delete {
+                self.push_undo();
+            }
+            let linewise = self.mode == VimMode::VisualLine;
+            let text = self.take_selection(delete);
+            copy_to_wayland_clipboard(&text);
+            self.register = text;
+            self.register_linewise = linewise;
+        }
+        self.clear_selection();
+    }
+
+    /// The selected text, removed from the buffer with `delete`.
+    fn take_selection(&mut self, delete: bool) -> String {
+        let Some(((r0, c0), (r1, c1))) = self.selection() else {
+            return String::new();
+        };
+        if self.mode == VimMode::VisualLine {
+            let text = self.lines[r0..=r1].join("\n");
             if delete {
                 self.lines.drain(r0..=r1);
                 if self.lines.is_empty() {
@@ -1211,48 +1294,32 @@ impl EditorBuffer {
                 self.col = 0;
                 self.modified = true;
             }
-        } else if r0 == r1 {
-            let len = self.line_char_len(r0);
-            let b0 = Self::byte_idx(&self.lines[r0], c0.min(len));
-            let b1 = Self::byte_idx(&self.lines[r0], (c1 + 1).min(len));
-            let selected = self.lines[r0][b0..b1].to_string();
-            self.register = selected.clone();
-            self.register_linewise = false;
-            copy_to_wayland_clipboard(&selected);
-            if delete {
-                self.lines[r0].replace_range(b0..b1, "");
-                self.row = r0;
-                self.col = c0;
-                self.modified = true;
-            }
+            return text;
+        }
+        let b0 = Self::byte_idx(&self.lines[r0], c0);
+        let b1 = Self::byte_idx(&self.lines[r1], c1);
+        let text = if r0 == r1 {
+            self.lines[r0][b0..b1].to_string()
         } else {
-            let mut out = String::new();
-            let b0 = Self::byte_idx(&self.lines[r0], c0);
-            out.push_str(&self.lines[r0][b0..]);
-            for r in (r0 + 1)..r1 {
+            let mut out = self.lines[r0][b0..].to_string();
+            for line in &self.lines[r0 + 1..r1] {
                 out.push('\n');
-                out.push_str(&self.lines[r]);
+                out.push_str(line);
             }
-            let b1 = Self::byte_idx(&self.lines[r1], (c1 + 1).min(self.line_char_len(r1)));
             out.push('\n');
             out.push_str(&self.lines[r1][..b1]);
-            self.register = out.clone();
-            self.register_linewise = false;
-            copy_to_wayland_clipboard(&out);
-            if delete {
-                let tail = self.lines[r1][b1..].to_string();
-                self.lines[r0].truncate(b0);
-                self.lines[r0].push_str(&tail);
-                self.lines.drain((r0 + 1)..=r1);
-                self.row = r0;
-                self.col = c0;
-                self.modified = true;
-            }
+            out
+        };
+        if delete {
+            let tail = self.lines[r1].split_off(b1);
+            self.lines[r0].truncate(b0);
+            self.lines[r0].push_str(&tail);
+            self.lines.drain(r0 + 1..=r1);
+            self.row = r0;
+            self.col = c0;
+            self.modified = true;
         }
-
-        self.mode = VimMode::Normal;
-        self.visual_anchor = None;
-        self.clamp_cursor();
+        text
     }
 
     pub fn search_next(&mut self, forward: bool) -> bool {
@@ -1986,6 +2053,72 @@ mod tests {
         assert_eq!(buf.lines, ["hello world!?"]);
         assert!(buf.undo());
         assert_eq!(buf.lines, ["hello world"]);
+    }
+
+    fn select(buf: &mut EditorBuffer, anchor: (usize, usize), cursor: (usize, usize)) {
+        buf.visual_anchor = Some(anchor);
+        buf.mode = VimMode::Visual;
+        (buf.row, buf.col) = cursor;
+    }
+
+    #[test]
+    fn standard_mode_selects_up_to_the_cursor() {
+        // One step to the right selects one character, in Vim the one under the cursor too.
+        for (cua, left) in [(true, "bcdef"), (false, "cdef")] {
+            let mut buf = buffer_with(cua, &["abcdef"]);
+            select(&mut buf, (0, 0), (0, 1));
+            buf.yank_or_delete_visual(true);
+            assert_eq!(buf.lines, [left]);
+        }
+        // Replacing the end of a line stays at the end, in one undo step.
+        let mut buf = buffer_with(true, &["abcdef"]);
+        select(&mut buf, (0, 3), (0, 6));
+        buf.type_text("X");
+        buf.type_text("Y");
+        assert_eq!(buf.lines, ["abcXY"]);
+        assert_eq!(buf.mode, VimMode::Insert);
+        assert!(buf.undo());
+        assert_eq!(buf.lines, ["abcdef"]);
+
+        // Back to where the selection began: nothing is selected, nothing goes.
+        select(&mut buf, (0, 2), (0, 2));
+        assert_eq!(buf.selection(), None);
+        buf.type_text("-");
+        assert_eq!(buf.lines, ["ab-cdef"]);
+
+        // Over several lines, from right to left.
+        let mut buf = buffer_with(true, &["one", "two", "three"]);
+        select(&mut buf, (2, 0), (0, 3));
+        buf.yank_or_delete_visual(false);
+        assert_eq!(buf.register, "\ntwo\n");
+        select(&mut buf, (2, 0), (0, 3));
+        buf.paste_text(", ");
+        assert_eq!(buf.lines, ["one, three"]);
+        assert_eq!((buf.row, buf.col), (0, 5));
+    }
+
+    #[test]
+    fn mouse_and_select_all_take_the_whole_text_in_standard_mode() {
+        let mut buf = buffer_with(true, &["first", "say hello"]);
+        buf.select_word(1, 5);
+        buf.type_text("hi");
+        assert_eq!(buf.lines, ["first", "say hi"]);
+        // The last line: its text goes, what is typed does not land in the line above.
+        buf.select_line(1);
+        buf.type_text("X");
+        assert_eq!(buf.lines, ["first", "X"]);
+        buf.select_all();
+        assert!(buf.delete_selection());
+        assert_eq!(buf.lines, [""]);
+
+        let mut buf = buffer_with(false, &["first", "say hello"]);
+        buf.select_word(1, 5);
+        buf.yank_or_delete_visual(false);
+        assert_eq!(buf.register, "hello");
+        buf.select_line(1);
+        buf.yank_or_delete_visual(true);
+        assert_eq!(buf.lines, ["first"]);
+        assert!(buf.register_linewise);
     }
 
     #[test]

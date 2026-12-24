@@ -677,7 +677,8 @@ impl EditRenderer {
             );
         }
 
-        let vis_range = buf.visual_range();
+        let bar_cursor = buf.has_bar_cursor();
+        let vis_range = buf.selection();
         let search_lc = buf.search_query.to_ascii_lowercase();
         let search_chars = search_lc.chars().count();
         let matching_bracket = buf.find_matching_bracket_within(BRACKET_SCAN_BUDGET_BYTES);
@@ -837,11 +838,11 @@ impl EditRenderer {
                     let (sc, ec) = if buf.mode == VimMode::VisualLine {
                         (0, line_len_vis.max(1))
                     } else if r0 == r1 {
-                        (c0, c1 + 1)
+                        (c0, c1)
                     } else if doc_r == r0 {
                         (c0, line_len_vis.max(1))
                     } else if doc_r == r1 {
-                        (0, c1 + 1)
+                        (0, c1)
                     } else {
                         (0, line_len_vis.max(1))
                     };
@@ -866,6 +867,7 @@ impl EditRenderer {
                 let bold = tok == TokenKind::Keyword;
                 let is_block_cursor = doc_r == buf.row
                     && doc_c == buf.col
+                    && !bar_cursor
                     && matches!(
                         buf.mode,
                         VimMode::Normal | VimMode::Visual | VimMode::VisualLine
@@ -909,7 +911,7 @@ impl EditRenderer {
                 && buf.col < buf.scroll_col + self.visible_cols
             {
                 let px = code_x0 + (buf.col - buf.scroll_col) as i32 * self.cell_w;
-                if buf.mode == VimMode::Insert {
+                if bar_cursor {
                     canvas.fill_rect_fast(
                         px,
                         py + 2,

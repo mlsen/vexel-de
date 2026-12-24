@@ -795,19 +795,13 @@ impl EditApp {
                     self.dirty = true;
                     return false;
                 }
-                Keysym::c | Keysym::C if self.buf().visual_anchor.is_some() => {
+                Keysym::c | Keysym::C if self.buf().selection().is_some() => {
                     self.buf_mut().yank_or_delete_visual(false);
-                    if self.cua_mode {
-                        self.buf_mut().mode = VimMode::Insert;
-                    }
                     self.set_status(vexel_i18n::t("edit.yank_selection"));
                     return false;
                 }
-                Keysym::x | Keysym::X if self.buf().visual_anchor.is_some() => {
+                Keysym::x | Keysym::X if self.buf().selection().is_some() => {
                     self.buf_mut().yank_or_delete_visual(true);
-                    if self.cua_mode {
-                        self.buf_mut().mode = VimMode::Insert;
-                    }
                     self.sync_visible();
                     self.dirty = true;
                     return false;
@@ -872,13 +866,7 @@ impl EditApp {
                 }
                 Keysym::v | Keysym::V if mode == VimMode::Insert || self.cua_mode => {
                     if let Some(clip) = read_wayland_clipboard() {
-                        if self.buf().visual_anchor.is_some() {
-                            self.buf_mut().yank_or_delete_visual(true);
-                            self.buf_mut().mode = VimMode::Insert;
-                        } else {
-                            self.buf_mut().push_undo();
-                        }
-                        self.buf_mut().insert_raw_multiline(&clip);
+                        self.buf_mut().paste_text(&clip);
                         self.sync_visible();
                         self.dirty = true;
                     }
@@ -976,20 +964,14 @@ impl EditApp {
                     return false;
                 }
                 Keysym::Return | Keysym::KP_Enter => {
-                    if self.buf().visual_anchor.is_some() {
-                        self.buf_mut().yank_or_delete_visual(true);
-                        self.buf_mut().mode = VimMode::Insert;
-                    }
+                    self.buf_mut().delete_selection();
                     self.buf_mut().insert_newline_autoindent();
                     self.sync_visible();
                     self.dirty = true;
                     return true;
                 }
                 Keysym::BackSpace => {
-                    if self.buf().visual_anchor.is_some() {
-                        self.buf_mut().yank_or_delete_visual(true);
-                        self.buf_mut().mode = VimMode::Insert;
-                    } else {
+                    if !self.buf_mut().delete_selection() {
                         self.buf_mut().backspace();
                     }
                     self.sync_visible();
@@ -997,20 +979,13 @@ impl EditApp {
                     return true;
                 }
                 Keysym::Delete => {
-                    if self.buf().visual_anchor.is_some() {
-                        self.buf_mut().yank_or_delete_visual(true);
-                        self.buf_mut().mode = VimMode::Insert;
-                    } else {
+                    if !self.buf_mut().delete_selection() {
                         self.buf_mut().delete_char_under_cursor();
                     }
                     self.dirty = true;
                     return true;
                 }
                 Keysym::Tab => {
-                    if self.buf().visual_anchor.is_some() {
-                        self.buf_mut().yank_or_delete_visual(true);
-                        self.buf_mut().mode = VimMode::Insert;
-                    }
                     let spaces = " ".repeat(self.app_cfg.tab_width.clamp(1, 8));
                     self.buf_mut().type_text(&spaces);
                     self.sync_visible();
@@ -1066,10 +1041,6 @@ impl EditApp {
                         if let Some(txt) = utf8 {
                             let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
                             if !clean.is_empty() {
-                                if self.buf().visual_anchor.is_some() {
-                                    self.buf_mut().yank_or_delete_visual(true);
-                                    self.buf_mut().mode = VimMode::Insert;
-                                }
                                 self.buf_mut().type_text(&clean);
                                 self.sync_visible();
                                 self.dirty = true;
@@ -1992,34 +1963,16 @@ impl PointerHandler for EditApp {
                         };
                         self.last_doc_click = Some((Instant::now(), (r, c), click_count));
                         if click_count == 3 {
-                            let b = self.buf_mut();
-                            b.row = r.min(b.lines.len().saturating_sub(1));
-                            b.col = 0;
-                            b.visual_anchor = Some((b.row, 0));
-                            b.mode = VimMode::VisualLine;
+                            self.buf_mut().select_line(r);
                             self.selecting = false;
                         } else if click_count == 2 {
-                            let b = self.buf_mut();
-                            b.row = r.min(b.lines.len().saturating_sub(1));
-                            let (c0, c1) = b.word_bounds_at(b.row, c);
-                            b.visual_anchor = Some((b.row, c0));
-                            b.col = c1;
-                            b.mode = VimMode::Visual;
+                            self.buf_mut().select_word(r, c);
                             self.selecting = false;
                         } else {
-                            let cua = self.cua_mode;
                             let b = self.buf_mut();
                             b.row = r;
                             b.col = c;
-                            b.clamp_cursor();
-                            b.visual_anchor = None;
-                            if matches!(b.mode, VimMode::Visual | VimMode::VisualLine) {
-                                b.mode = if cua {
-                                    VimMode::Insert
-                                } else {
-                                    VimMode::Normal
-                                };
-                            }
+                            b.clear_selection();
                             self.selecting = true;
                         }
                         self.dirty = true;
@@ -2034,17 +1987,9 @@ impl PointerHandler for EditApp {
                     }
                     if self.selecting {
                         self.selecting = false;
-                        let cua = self.cua_mode;
                         let b = self.buf_mut();
                         if b.visual_anchor == Some((b.row, b.col)) {
-                            b.visual_anchor = None;
-                            if matches!(b.mode, VimMode::Visual | VimMode::VisualLine) {
-                                b.mode = if cua {
-                                    VimMode::Insert
-                                } else {
-                                    VimMode::Normal
-                                };
-                            }
+                            b.clear_selection();
                             self.dirty = true;
                         }
                     }
