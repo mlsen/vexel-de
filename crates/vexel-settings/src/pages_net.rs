@@ -139,7 +139,7 @@ impl SettingsRenderer {
         let snap = &net.snapshot;
 
         let title = vexel_i18n::t("settings.network.title");
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &title,
             x.round() as i32,

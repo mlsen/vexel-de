@@ -226,7 +226,7 @@ impl SettingsRenderer {
         let ui_font = Some(st.theme.typography.ui_font.as_str());
         let us = st.users;
 
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &vexel_i18n::t("settings.users.title"),
             x.round() as i32,

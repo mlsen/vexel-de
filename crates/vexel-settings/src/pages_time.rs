@@ -14,6 +14,52 @@ pub struct TimePageState {
     pub ntp_input_synced: bool,
 }
 
+/// Where the parts of a row with a text, a field and a button go, relative to the row. The
+/// field and the button go below the text if little room is left beside them.
+#[derive(Debug, PartialEq)]
+struct FieldRow {
+    height: f32,
+    text_w: f32,
+    text_h: f32,
+    field_x: f32,
+    field_y: f32,
+    field_w: f32,
+    button_x: f32,
+    button_w: f32,
+}
+
+impl FieldRow {
+    fn new(s: f32, w: f32, row_h: f32, field_w: f32, button_w: f32) -> Self {
+        let field_h = 28.0 * s;
+        let button_x = w - button_w;
+        let field_x = button_x - 8.0 * s - field_w;
+        let text_w = field_x - 14.0 * s;
+        if text_w >= 170.0 * s {
+            return Self {
+                height: row_h,
+                text_w,
+                text_h: row_h,
+                field_x,
+                field_y: (row_h - field_h) * 0.5,
+                field_w,
+                button_x,
+                button_w,
+            };
+        }
+        let text_h = 46.0 * s;
+        Self {
+            height: text_h + field_h + 12.0 * s,
+            text_w: w,
+            text_h,
+            field_x: 0.0,
+            field_y: text_h,
+            field_w: button_x - 8.0 * s,
+            button_x,
+            button_w,
+        }
+    }
+}
+
 impl SettingsRenderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_datetime(
@@ -42,7 +88,7 @@ impl SettingsRenderer {
         let snap = &ts.snapshot;
 
         let title = vexel_i18n::t("settings.time.title");
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &title,
             x.round() as i32,
@@ -195,12 +241,10 @@ impl SettingsRenderer {
 
         // Row 1b: Custom NTP Server (shown when NTP is enabled)
         if snap.ntp_enabled {
-            let row_h = 56.0 * s;
-            let apply_w = 112.0 * s;
             let field_w = (w * 0.36).clamp(180.0 * s, 260.0 * s);
-            let apply_x = x + w - apply_w;
-            let field_x = apply_x - 8.0 * s - field_w;
-            let fy = cy + (row_h - 28.0 * s) * 0.5;
+            let row = FieldRow::new(s, w, 56.0 * s, field_w, 112.0 * s);
+            let (field_x, field_w, fy) = (x + row.field_x, row.field_w, cy + row.field_y);
+            let (apply_x, apply_w, row_h) = (x + row.button_x, row.button_w, row.height);
 
             let active_srv = if !snap.ntp_server.is_empty() {
                 snap.ntp_server.as_str()
@@ -217,8 +261,8 @@ impl SettingsRenderer {
                 s,
                 x,
                 cy,
-                (field_x - x - 14.0 * s).max(80.0 * s),
-                row_h,
+                row.text_w,
+                row.text_h,
                 &vexel_i18n::t("settings.time.ntp_server_hdr"),
                 Some(&ntp_srv_desc),
                 ui_font,
@@ -266,12 +310,9 @@ impl SettingsRenderer {
 
         // Optional Row: Manual time input (when NTP is OFF)
         if !snap.ntp_enabled {
-            let row_h = 54.0 * s;
-            let apply_w = 122.0 * s;
-            let field_w = 186.0 * s;
-            let apply_x = x + w - apply_w;
-            let field_x = apply_x - 8.0 * s - field_w;
-            let fy = cy + (row_h - 28.0 * s) * 0.5;
+            let row = FieldRow::new(s, w, 54.0 * s, 186.0 * s, 122.0 * s);
+            let (field_x, field_w, fy) = (x + row.field_x, row.field_w, cy + row.field_y);
+            let (apply_x, apply_w, row_h) = (x + row.button_x, row.button_w, row.height);
 
             let manual_raw = vexel_i18n::t("settings.time.manual_hdr");
             let (manual_title, manual_sub) = match manual_raw.split_once('(') {
@@ -287,8 +328,8 @@ impl SettingsRenderer {
                 s,
                 x,
                 cy,
-                (field_x - x - 14.0 * s).max(80.0 * s),
-                row_h,
+                row.text_w,
+                row.text_h,
                 manual_title,
                 manual_sub,
                 ui_font,
@@ -468,4 +509,22 @@ fn time_with_seconds(hour: u32, minute: u32, second: u32) -> String {
 /// NTP cannot be switched on: timedated runs but knows no NTP service (e.g. timesyncd disabled).
 pub(crate) fn ntp_unavailable(snap: &DateTimeSnapshot) -> bool {
     snap.timedatectl_available && !snap.can_ntp && !snap.ntp_enabled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_field_never_covers_the_text_of_its_row() {
+        for w in [300.0, 365.0, 430.0, 500.0, 752.0, 1200.0] {
+            let row = FieldRow::new(1.0, w, 54.0, 186.0, 122.0);
+            let beside = row.text_w <= row.field_x;
+            let below = row.text_h <= row.field_y;
+            assert!(beside || below, "{w}: {row:?}");
+            assert!(row.text_w >= 170.0 && row.field_w > 120.0, "{w}: {row:?}");
+            assert!(row.field_x + row.field_w < row.button_x, "{w}: {row:?}");
+            assert!(row.field_y + 28.0 <= row.height, "{w}: {row:?}");
+        }
+    }
 }

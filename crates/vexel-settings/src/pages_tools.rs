@@ -63,7 +63,7 @@ impl SettingsRenderer {
         let ui_font = Some(st.theme.typography.ui_font.as_str());
         let mono_font = Some(st.theme.typography.mono_font.as_str());
 
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &vexel_i18n::t("settings.apps.title"),
             x.round() as i32,
@@ -404,7 +404,7 @@ impl SettingsRenderer {
         let mono_font = Some(st.theme.typography.mono_font.as_str());
         let snap = &st.tools.printers;
 
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &vexel_i18n::t("settings.printers.title"),
             x.round() as i32,
@@ -808,7 +808,7 @@ impl SettingsRenderer {
         };
         let busy = dlg.busy();
 
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &vexel_i18n::t("settings.disks.title"),
             x.round() as i32,

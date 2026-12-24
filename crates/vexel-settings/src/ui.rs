@@ -1936,6 +1936,34 @@ mod tests {
         }
     }
 
+    /// To look at them: `VEXEL_DUMP_PAGES`. Every page has to fit a docked window.
+    #[test]
+    fn pages_draw_in_a_narrow_window() {
+        let mut window = Window::new();
+        for (name, page) in [
+            ("narrow-time", SettingsPage::DateTime),
+            ("narrow-displays", SettingsPage::Displays),
+            ("narrow-apps", SettingsPage::Apps),
+            ("narrow-welcome", SettingsPage::Welcome),
+        ] {
+            window.draw(name, (720, 740, 1.0), page, |_| {});
+            let page_hits = &window.renderer.targets;
+            assert!(!page_hits.is_empty(), "{name}");
+            for t in page_hits {
+                assert!(t.x + t.w <= 720.0, "{name}: {:?}", t.hit);
+            }
+        }
+        window.time.snapshot.ntp_enabled = true;
+        window.draw(
+            "narrow-ntp",
+            (720, 740, 1.0),
+            SettingsPage::DateTime,
+            |_| {},
+        );
+        let apply = SettingsHit::TimeSetNtpServer;
+        assert!(window.renderer.hit_rect_for(&apply).is_some());
+    }
+
     #[test]
     fn every_saved_connection_and_visible_network_can_be_reached() {
         let mut window = Window::new();

@@ -63,7 +63,7 @@ impl SettingsRenderer {
         c_text: Color,
         c_muted: Color,
     ) -> f32 {
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             title,
             x.round() as i32,

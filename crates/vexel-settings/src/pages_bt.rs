@@ -43,7 +43,7 @@ impl SettingsRenderer {
         let snap = &bt.snapshot;
 
         let title = vexel_i18n::t("settings.bluetooth.title");
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &title,
             x.round() as i32,

@@ -1050,7 +1050,7 @@ impl SettingsRenderer {
         let mono_font = Some(st.theme.typography.mono_font.as_str());
 
         let disp_title = vexel_i18n::t("settings.displays.title");
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &disp_title,
             x.round() as i32,

@@ -38,7 +38,7 @@ impl SettingsRenderer {
         let snap = &st.audio.snapshot;
 
         let title = vexel_i18n::t("settings.audio.title");
-        text.draw_text(
+        text.draw_text_ellipsized(
             canvas,
             &title,
             x.round() as i32,
