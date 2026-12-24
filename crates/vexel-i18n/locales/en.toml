@@ -105,8 +105,6 @@ store_name = "VEXEL Store"
 store_comment = "Native NixOS & nixpkgs software manager"
 disk_name = "VEXEL Disk"
 disk_comment = "Disk space analyzer (Treemap & Sunburst) & system cleanup"
-foot_name = "Terminal (foot)"
-foot_comment = "Fallback Wayland terminal"
 
 [shell.osd]
 muted = "Muted"

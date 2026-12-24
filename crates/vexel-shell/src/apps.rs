@@ -170,9 +170,10 @@ pub fn same_app(apps: &[DesktopApp], a: &str, b: &str) -> bool {
     }
 }
 
-/// Scans standard XDG & NixOS `.desktop` directories once on startup.
-pub fn scan_desktop_apps() -> Vec<DesktopApp> {
-    let mut apps = vec![
+/// The apps that come with the desktop. Anything else has to be found as a launcher: an
+/// entry for a program that is not installed would do nothing when clicked.
+fn builtin_apps() -> Vec<DesktopApp> {
+    vec![
         builtin_vexel_app(
             "term",
             "vexel-term",
@@ -274,17 +275,12 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
             ],
             "disk space storage cleanup treemap sunburst cache nix gc",
         ),
-        builtin_vexel_app(
-            "foot",
-            "foot -f monospace:size=11",
-            "FT",
-            "foot",
-            "foot",
-            &["Foot Terminal"],
-            "terminal shell",
-        ),
-    ];
+    ]
+}
 
+/// Scans standard XDG & NixOS `.desktop` directories once on startup.
+pub fn scan_desktop_apps() -> Vec<DesktopApp> {
+    let mut apps = builtin_apps();
     let builtin_count = apps.len();
     let mut seen_names: HashSet<String> = HashSet::new();
     for a in &apps {
@@ -1004,6 +1000,13 @@ mod tests {
         // The path stays one argument.
         assert_eq!(split_exec_tokens(&app.exec).len(), 4);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_programs_of_the_desktop_itself_are_listed_unseen() {
+        for app in builtin_apps() {
+            assert!(app.exec.starts_with("vexel-"), "{}", app.exec);
+        }
     }
 
     #[test]
