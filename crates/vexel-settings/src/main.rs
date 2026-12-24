@@ -2075,8 +2075,9 @@ impl SettingsApp {
                 if self.unsaved {
                     self.save_and_apply();
                 }
+                // Not while a rebuild or a disk write runs, like any other way to close.
                 if !self.unsaved {
-                    self.exit = true;
+                    self.request_exit();
                 }
             }
             SettingsHit::LaunchStore => {
