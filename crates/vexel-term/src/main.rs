@@ -51,7 +51,7 @@ use vexel_protocol::{
     PaneFocusKeys, PaneResizeKeys, TermAppConfig, TerminalConfig, Theme, VexelConfig,
 };
 use vexel_ui::{
-    query_wm_locale, ui_layout_scale, Canvas, InputKey, KeyRepeater, ScrollbarHit, SettingRow,
+    query_wm_locale, ui_layout_scale, Canvas, KeyRepeater, ScrollbarHit, SettingRow,
     SettingsModalHit, SettingsModalState, TextEngine, TextInput, TextInputEvent,
 };
 use wayland_client::{
@@ -71,6 +71,14 @@ use crate::renderer::{SearchOverlay, TabBarHit, TermContextMenu, TermMenuAction,
 use crate::split::{
     find_neighbor, FocusDirection, PaneId, RemoveOutcome, SplitAxis, SplitId, SplitNode,
 };
+
+/// A paste gives up when the program that owns the clipboard sends nothing for this long …
+const CLIPBOARD_STALL: Duration = Duration::from_secs(1);
+/// … or is not done after this long. The window stands still meanwhile, so that keys typed
+/// after the paste also arrive after it.
+const CLIPBOARD_TOTAL: Duration = Duration::from_secs(5);
+/// Longest text that can be pasted.
+const MAX_PASTE_BYTES: usize = 32 * 1024 * 1024;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -1237,6 +1245,7 @@ impl TermApp {
 
     fn handle_search_key(
         &mut self,
+        conn: &Connection,
         sym: Keysym,
         utf8: Option<&str>,
         ctrl: bool,
@@ -1256,8 +1265,25 @@ impl TermApp {
             }
             _ => {}
         }
-        let key = keysym_to_input_key(sym, utf8);
-        match self.search_input.handle_key(key, utf8, ctrl, shift, alt) {
+        let paste = match sym {
+            Keysym::v | Keysym::V => ctrl && !alt,
+            Keysym::Insert | Keysym::KP_Insert => shift && !ctrl && !alt,
+            _ => false,
+        };
+        let event = if paste {
+            // Not the field's own paste: it asks for the clipboard through another process
+            // and waits for it. If the text is ours, this thread would have to answer.
+            let text = self.clipboard_contents(conn);
+            if text.is_some_and(|t| self.search_input.paste_text(&t)) {
+                TextInputEvent::Changed
+            } else {
+                TextInputEvent::Moved
+            }
+        } else {
+            self.search_input
+                .handle_keysym(sym.raw(), utf8, ctrl, shift, alt)
+        };
+        match event {
             TextInputEvent::Changed => {
                 self.update_search_matches(true);
                 true
@@ -1329,69 +1355,36 @@ impl TermApp {
         }
     }
 
+    /// The text in the clipboard. Waits for the program that owns it, see
+    /// [`read_clipboard_pipe`].
+    fn clipboard_contents(&self, conn: &Connection) -> Option<String> {
+        // Our own text directly: this thread would have to write it into the pipe it reads.
+        if self.clipboard_source.is_some() {
+            return Some(self.clipboard_text.clone()).filter(|t| !t.is_empty());
+        }
+        let offer = self.data_device.as_ref()?.data().selection_offer()?;
+        // An image or the like is not something to paste here.
+        let mime = offer.with_mime_types(pick_text_mime)?;
+        let pipe = offer.receive(mime).ok()?;
+        conn.flush().ok()?;
+        match read_clipboard_pipe(pipe, CLIPBOARD_STALL, CLIPBOARD_TOTAL) {
+            Ok(raw) if raw.is_empty() => None,
+            Ok(raw) => Some(String::from_utf8_lossy(&raw).into_owned()),
+            Err(err) => {
+                warn!(error = %err, "could not read the clipboard, nothing pasted");
+                None
+            }
+        }
+    }
+
     fn paste_clipboard(&mut self, conn: &Connection) {
-        let mut pasted: Option<String> = None;
-
-        // Avoid self-paste deadlock: if this terminal owns the active Wayland clipboard source,
-        // serve our own buffer directly instead of blocking on a pipe our own main thread would write!
-        if self.clipboard_source.is_some() && !self.clipboard_text.is_empty() {
-            pasted = Some(self.clipboard_text.clone());
-        } else if let Some(ref dd) = self.data_device {
-            if let Some(offer) = dd.data().selection_offer() {
-                if let Ok(mut pipe) = offer
-                    .receive("text/plain;charset=utf-8".into())
-                    .or_else(|_| offer.receive("UTF8_STRING".into()))
-                    .or_else(|_| offer.receive("text/plain".into()))
-                {
-                    let _ = conn.flush();
-                    // Bounded 250ms non-blocking poll so a stalled external client never freezes the terminal
-                    use std::os::fd::AsRawFd;
-                    let fd = pipe.as_raw_fd();
-                    unsafe {
-                        let flags = libc::fcntl(fd, libc::F_GETFL);
-                        if flags >= 0 {
-                            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                        }
-                    }
-                    let mut raw = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    let deadline = Instant::now() + Duration::from_millis(250);
-                    while Instant::now() < deadline && raw.len() < 4 * 1024 * 1024 {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        let mut pfd = libc::pollfd {
-                            fd,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        };
-                        let rc =
-                            unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(250) as i32) };
-                        if rc <= 0 {
-                            break;
-                        }
-                        match pipe.read(&mut tmp) {
-                            Ok(0) => break,
-                            Ok(n) => raw.extend_from_slice(&tmp[..n]),
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                            Err(_) => break,
-                        }
-                    }
-                    if !raw.is_empty() {
-                        pasted = Some(String::from_utf8_lossy(&raw).into_owned());
-                    }
-                }
-            }
-        }
-
-        if pasted.is_none() && !self.clipboard_text.is_empty() {
-            pasted = Some(self.clipboard_text.clone());
-        }
-
-        if let Some(txt) = pasted {
-            if let Some(pane) = self.active_pane_mut() {
-                let bytes = encode_paste(&txt, pane.grid.bracketed_paste);
-                pane.send_bytes(&bytes);
-                self.dirty = true;
-            }
+        let Some(txt) = self.clipboard_contents(conn) else {
+            return;
+        };
+        if let Some(pane) = self.active_pane_mut() {
+            let bytes = encode_paste(&txt, pane.grid.bracketed_paste);
+            pane.send_bytes(&bytes);
+            self.dirty = true;
         }
     }
 
@@ -1853,9 +1846,18 @@ impl DataSourceHandler for TermApp {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_data_source::WlDataSource,
+        source: &wl_data_source::WlDataSource,
     ) {
-        self.clipboard_source = None;
+        // Another program owns the clipboard now (not: our previous source gave way to a
+        // newer one of ours).
+        if self
+            .clipboard_source
+            .as_ref()
+            .is_some_and(|s| s.inner() == source)
+        {
+            self.clipboard_source = None;
+            self.clipboard_text = String::new();
+        }
     }
     fn dnd_dropped(
         &mut self,
@@ -1990,7 +1992,7 @@ impl KeyboardHandler for TermApp {
         // Scrollback Search Mode (Ctrl+Shift+F)
         if self.search_open
             && !(ctrl && shift && matches!(event.keysym, Keysym::F | Keysym::f))
-            && self.handle_search_key(event.keysym, event.utf8.as_deref(), ctrl, shift, alt)
+            && self.handle_search_key(conn, event.keysym, event.utf8.as_deref(), ctrl, shift, alt)
         {
             if !matches!(
                 event.keysym,
@@ -3002,33 +3004,6 @@ impl ProvidesRegistryState for TermApp {
     registry_handlers![OutputState, SeatState];
 }
 
-fn keysym_to_input_key(sym: Keysym, utf8: Option<&str>) -> InputKey {
-    match sym {
-        Keysym::Left => InputKey::Left,
-        Keysym::Right => InputKey::Right,
-        Keysym::Home => InputKey::Home,
-        Keysym::End => InputKey::End,
-        Keysym::BackSpace => InputKey::BackSpace,
-        Keysym::Delete => InputKey::Delete,
-        Keysym::Return | Keysym::KP_Enter => InputKey::Return,
-        Keysym::Escape => InputKey::Escape,
-        Keysym::Tab | Keysym::ISO_Left_Tab => InputKey::Tab,
-        _ => {
-            if let Some(ch) = utf8.and_then(|s| s.chars().next()) {
-                if !ch.is_control() {
-                    return InputKey::Char(ch);
-                }
-            }
-            let raw = sym.raw();
-            if (0x20..=0x7e).contains(&raw) {
-                InputKey::Char(raw as u8 as char)
-            } else {
-                InputKey::Other
-            }
-        }
-    }
-}
-
 /// The active tab once tab `closed` is gone and `left` (at least one) remain: the same tab
 /// as before, or the neighbour of the active one if that was closed.
 fn active_tab_after_close(active: usize, closed: usize, left: usize) -> usize {
@@ -3156,6 +3131,62 @@ fn encode_key(
     }
 
     None
+}
+
+/// The best of the offered types to ask for text, if there is any.
+fn pick_text_mime(offered: &[String]) -> Option<String> {
+    [
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+        "TEXT",
+    ]
+    .iter()
+    .find_map(|want| offered.iter().find(|m| m.eq_ignore_ascii_case(want)))
+    .cloned()
+}
+
+/// Reads what the owner of the clipboard writes into `pipe`, to its end. Text that is only
+/// there in part (the owner stopped writing for `stall`, or takes longer than `total`) or is
+/// too long is an error: half a command must not reach the shell.
+fn read_clipboard_pipe(
+    mut pipe: impl Read + AsRawFd,
+    stall: Duration,
+    total: Duration,
+) -> std::io::Result<Vec<u8>> {
+    let deadline = Instant::now() + total;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let wait = stall.min(deadline.saturating_duration_since(Instant::now()));
+        let mut pfd = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Only reads after `poll` reported something, so the read itself never waits.
+        match unsafe { libc::poll(&mut pfd, 1, wait.as_millis() as i32) } {
+            0 => return Err(ErrorKind::TimedOut.into()),
+            n if n < 0 => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(err);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        match pipe.read(&mut buf) {
+            Ok(0) => return Ok(raw),
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+            Err(e) => return Err(e),
+        }
+        if raw.len() > MAX_PASTE_BYTES {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+    }
 }
 
 /// The bytes a paste of `text` sends to the program.
@@ -3445,6 +3476,7 @@ fn main() {
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             if app.search_open {
                 app.handle_search_key(
+                    &conn,
                     sym,
                     utf8.as_deref(),
                     app.modifiers.ctrl,
@@ -3670,6 +3702,54 @@ mod tests {
             encode_paste("ä\tb\n", true),
             "\x1b[200~ä\tb\n\x1b[201~".as_bytes()
         );
+    }
+
+    #[test]
+    fn paste_asks_only_for_text() {
+        let pick = |offered: &[&str]| {
+            pick_text_mime(&offered.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        // A screenshot in the clipboard.
+        assert_eq!(pick(&["image/png"]), None);
+        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&["text/html", "text/plain"]).unwrap(), "text/plain");
+        assert_eq!(
+            pick(&["STRING", "text/plain", "text/plain;charset=UTF-8"]).unwrap(),
+            "text/plain;charset=UTF-8"
+        );
+    }
+
+    #[test]
+    fn clipboard_text_is_read_whole_or_not_at_all() {
+        let stall = Duration::from_millis(400);
+        let total = Duration::from_secs(20);
+        // Slow all in all, but never still for long; more than fits into a pipe.
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(100));
+                tx.write_all(&[b'x'; 50_000]).unwrap();
+            }
+        });
+        let raw = read_clipboard_pipe(rx, stall, total).unwrap();
+        assert_eq!(raw.len(), 400_000);
+        writer.join().unwrap();
+
+        // Stops in the middle without closing the pipe: not a shortened text.
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        tx.write_all(b"rm -rf /tmp/x").unwrap();
+        let err = read_clipboard_pipe(rx, Duration::from_millis(50), total).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        // Never finishes, a byte at a time.
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        std::thread::spawn(move || {
+            while tx.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let start = Instant::now();
+        assert!(read_clipboard_pipe(rx, stall, Duration::from_millis(100)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
