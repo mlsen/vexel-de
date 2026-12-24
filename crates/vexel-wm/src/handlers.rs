@@ -207,6 +207,7 @@ impl CompositorHandler for VexelState {
 
         // Handle wlr-layer-shell commits, exclusive zones & keyboard interactivity across all outputs
         let mut exclusive_layer_candidate: Option<(WlSurface, String)> = None;
+        let mut resized_work_area: Option<Output> = None;
         for out_idx in 0..self.outputs.len() {
             let output = self.outputs[out_idx].clone();
             let mut map = layer_map_for_output(&output);
@@ -220,7 +221,11 @@ impl CompositorHandler for VexelState {
                         .map(|d| d.lock().unwrap().initial_configure_sent)
                         .unwrap_or(false)
                 });
+                let zone_before = map.non_exclusive_zone();
                 map.arrange();
+                if map.non_exclusive_zone() != zone_before {
+                    resized_work_area = Some(output.clone());
+                }
                 if !initial_configure_sent {
                     layer.layer_surface().send_configure();
                     if matches!(layer.layer(), Layer::Overlay | Layer::Top)
@@ -237,6 +242,10 @@ impl CompositorHandler for VexelState {
                 }
                 break;
             }
+        }
+        // Needs the layer map again, so only now that its guard is dropped.
+        if let Some(output) = resized_work_area {
+            self.refit_snapped_windows(&output);
         }
         // Check lock state AFTER the per-output LayerMap MutexGuard is dropped (is_screen_locked
         // locks layer_map_for_output on every output and would deadlock if called while `map` is held).
@@ -650,8 +659,14 @@ impl WlrLayerShellHandler for VexelState {
                 .find(|l| l.layer_surface() == &surface)
                 .cloned();
             if let Some(layer) = found {
+                let zone_before = map.non_exclusive_zone();
                 map.unmap_layer(&layer);
                 map.arrange();
+                let work_area_changed = map.non_exclusive_zone() != zone_before;
+                drop(map);
+                if work_area_changed {
+                    self.refit_snapped_windows(&output);
+                }
                 break;
             }
         }

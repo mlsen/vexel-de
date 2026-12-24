@@ -894,6 +894,26 @@ impl VexelState {
         self.primary_output()
     }
 
+    /// The output `window` is on or, while a snap or restore still waits for the client to
+    /// take its new size, the one it is about to be on.
+    pub fn destination_output(&self, window: &Window) -> Option<Output> {
+        let pending = Self::window_key(window)
+            .and_then(|k| self.window_meta.get(&k))
+            .and_then(|m| m.pending_location);
+        let Some((_, loc, _)) = pending else {
+            return self.output_for_window(window);
+        };
+        let size = window
+            .toplevel()
+            .and_then(|t| t.with_pending_state(|s| s.size))
+            .unwrap_or_else(|| window.geometry().size);
+        let center = Point::from((
+            loc.x as f64 + (size.w.max(1) as f64) * 0.5,
+            loc.y as f64 + (size.h.max(1) as f64) * 0.5,
+        ));
+        self.output_at(center)
+    }
+
     pub fn output_geometry_or_default(&self, output: Option<&Output>) -> Rectangle<i32, Logical> {
         output
             .and_then(|o| self.space.output_geometry(o))
@@ -1939,6 +1959,24 @@ impl VexelState {
         self.notify_shell("windows_changed");
     }
 
+    /// The work area of `output` changed (a panel appeared, went away or has another size):
+    /// maximized and snapped windows there follow it. Fullscreen windows cover the whole
+    /// output anyway, floating ones stay where the user put them.
+    pub fn refit_snapped_windows(&mut self, output: &Output) {
+        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        for win in windows {
+            if self.window_is_fullscreen(&win) {
+                continue;
+            }
+            let Some(zone) = self.window_snap(&win) else {
+                continue;
+            };
+            if self.destination_output(&win).as_ref() == Some(output) {
+                self.apply_snap(&win, Some(output), zone, false);
+            }
+        }
+    }
+
     pub fn surface_under(
         &self,
         pos: Point<f64, Logical>,
@@ -2895,6 +2933,9 @@ impl VexelState {
         zone: SnapZone,
     ) {
         self.raise_window(window);
+        if let Some(meta) = Self::window_key(window).and_then(|k| self.window_meta.get_mut(&k)) {
+            meta.minimized = false;
+        }
         self.apply_snap(window, output, zone, true);
     }
 
@@ -2913,7 +2954,7 @@ impl VexelState {
     /// Gives a window the geometry of `zone` on `output`. With `toggle_maximize` a window
     /// that is already maximized is restored instead; without it the zone is only
     /// (re-)applied, which is what re-layouts after an output change need. Never changes
-    /// the stacking order.
+    /// the stacking order, and a minimized window stays minimized.
     fn apply_snap(
         &mut self,
         window: &Window,
@@ -2985,7 +3026,6 @@ impl VexelState {
             }
         });
 
-        meta.minimized = false;
         let current_size = window.geometry().size;
 
         // The floating geometry to return to. A window coming out of fullscreen still
@@ -4336,6 +4376,55 @@ mod tests {
         assert_eq!(meta_of(&state, &maximized).snap, Some(SnapZone::Maximize));
         assert!(state.window_is_fullscreen(&fullscreen));
         assert!(!state.window_has_ssd(&fullscreen));
+    }
+
+    /// The size the client was last asked to have.
+    fn asked_size(window: &Window) -> Size<i32, Logical> {
+        window
+            .toplevel()
+            .unwrap()
+            .with_pending_state(|s| s.size)
+            .unwrap()
+    }
+
+    #[test]
+    fn snapped_windows_follow_a_panel_that_comes_and_goes() {
+        let (_ev, mut display, mut state) = make_test_state();
+        let mut client = WireClient::connect(&mut display, &mut state);
+        let (_, maximized) = client.toplevel(&mut display, &mut state);
+        let (_, left) = client.toplevel(&mut display, &mut state);
+        let (_, hidden) = client.toplevel(&mut display, &mut state);
+        let (_, fullscreen) = client.toplevel(&mut display, &mut state);
+        let (_, floating) = client.toplevel(&mut display, &mut state);
+        let out = state.primary_output().unwrap();
+        state.snap_window(&maximized, SnapZone::Maximize);
+        state.snap_window(&left, SnapZone::Left);
+        state.snap_window(&hidden, SnapZone::Maximize);
+        state.minimize_window(&hidden);
+        state.set_window_fullscreen(&fullscreen, Some(&out), true);
+        let floating_at = state.space.element_location(&floating);
+        let stacked = stack(&state);
+        assert_eq!(asked_size(&maximized), Size::from((2560, 1440)));
+
+        // The panel shows up after the windows were maximized (autostart, monitor back).
+        let panel = client.panel(&mut display, &mut state);
+        assert_eq!(asked_size(&maximized), Size::from((2560, 1400)));
+        assert_eq!(asked_size(&left), Size::from((1280, 1400)));
+        assert_eq!(asked_size(&hidden), Size::from((2560, 1400)));
+        assert!(state.window_is_minimized(&hidden), "stays minimized");
+        assert_eq!(asked_size(&fullscreen), Size::from((2560, 1440)));
+        assert!(state.window_is_fullscreen(&fullscreen));
+        assert_eq!(state.space.element_location(&floating), floating_at);
+        assert_eq!(stack(&state), stacked);
+
+        // It gets higher (taskbar height in the settings), then the shell goes away.
+        client.send(wire_msg(panel, 2, &64i32.to_ne_bytes()));
+        client.send(wire_msg(panel - 1, 6, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(asked_size(&maximized), Size::from((2560, 1376)));
+        client.send(wire_msg(panel, 7, &[]));
+        pump(&mut display, &mut state);
+        assert_eq!(asked_size(&maximized), Size::from((2560, 1440)));
     }
 
     #[test]
