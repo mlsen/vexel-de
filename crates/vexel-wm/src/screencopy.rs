@@ -21,7 +21,7 @@ use smithay::{
             Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
         },
     },
-    utils::{Physical, Rectangle, Scale, Size, Transform},
+    utils::{Logical, Physical, Rectangle, Scale, Size, Transform},
     wayland::shm::with_buffer_contents_mut,
 };
 use tracing::{debug, warn};
@@ -115,26 +115,22 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for VexelState {
                 height,
             } => {
                 let target = Output::from_resource(&output).or_else(|| state.primary_output());
-                let (output_name, phys_size, scale) = match target {
+                let (output_name, region_phys) = match target {
                     Some(o) => {
-                        let sz = o
+                        let mode_size = o
                             .current_mode()
                             .map(|m| m.size)
                             .unwrap_or_else(|| Size::from((1280, 720)));
-                        (o.name(), sz, o.current_scale().fractional_scale())
+                        let region = region_in_buffer(
+                            Rectangle::new((x, y).into(), (width, height).into()),
+                            mode_size,
+                            o.current_scale().fractional_scale(),
+                            buffer_transform(&o),
+                        );
+                        (o.name(), region)
                     }
-                    None => ("unknown".to_string(), Size::from((1, 1)), 1.0),
+                    None => ("unknown".to_string(), Rectangle::from_size((1, 1).into())),
                 };
-                let rx = ((x as f64) * scale).round().max(0.0) as i32;
-                let ry = ((y as f64) * scale).round().max(0.0) as i32;
-                let rw = ((width as f64) * scale).round().max(1.0) as i32;
-                let rh = ((height as f64) * scale).round().max(1.0) as i32;
-                let clamped_x = rx.min(phys_size.w.saturating_sub(1).max(0));
-                let clamped_y = ry.min(phys_size.h.saturating_sub(1).max(0));
-                let clamped_w = rw.min((phys_size.w - clamped_x).max(1)).max(1);
-                let clamped_h = rh.min((phys_size.h - clamped_y).max(1)).max(1);
-                let region_phys =
-                    Rectangle::new((clamped_x, clamped_y).into(), (clamped_w, clamped_h).into());
 
                 let frame_res = data_init.init(
                     frame,
@@ -151,6 +147,35 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for VexelState {
             _ => {}
         }
     }
+}
+
+/// How the picture lies in the buffers of `output`. Screencopy clients get them as the
+/// monitor does, unrotated and in its mode size, and turn them upright themselves with the
+/// transform `wl_output` announces.
+pub fn buffer_transform(output: &Output) -> Transform {
+    match output.current_transform() {
+        tr @ (Transform::_90 | Transform::_180 | Transform::_270) => tr,
+        // The nested backend only flips; its captures are flipped back when they are read.
+        _ => Transform::Normal,
+    }
+}
+
+/// `region` of the desktop on an output (logical, as the user sees it) in the buffer.
+fn region_in_buffer(
+    region: Rectangle<i32, Logical>,
+    mode_size: Size<i32, Physical>,
+    scale: f64,
+    transform: Transform,
+) -> Rectangle<i32, Physical> {
+    let upright = transform.transform_size(mode_size);
+    let px = |v: i32, min: f64| (v as f64 * scale).round().max(min) as i32;
+    let x = px(region.loc.x, 0.0).min((upright.w - 1).max(0));
+    let y = px(region.loc.y, 0.0).min((upright.h - 1).max(0));
+    let w = px(region.size.w, 1.0).min((upright.w - x).max(1));
+    let h = px(region.size.h, 1.0).min((upright.h - y).max(1));
+    transform
+        .invert()
+        .transform_rect_in(Rectangle::new((x, y).into(), (w, h).into()), &upright)
 }
 
 fn announce_frame_buffer(frame: &ZwlrScreencopyFrameV1, size: Size<i32, Physical>) {
@@ -353,10 +378,12 @@ pub fn fulfill_screencopies_from_framebuffer(
 }
 
 /// Renders output elements to an offscreen GLES renderbuffer and fulfills pending DRM screencopies.
+/// `size` is the mode size and `transform` the [`buffer_transform`] of the output.
 pub fn fulfill_screencopies_offscreen(
     renderer: &mut GlesRenderer,
     size: Size<i32, Physical>,
     scale: Scale<f64>,
+    transform: Transform,
     elements: &[VexelRenderElement],
     clear_color: [f32; 4],
     requests: Vec<PendingScreencopy>,
@@ -380,7 +407,7 @@ pub fn fulfill_screencopies_offscreen(
         }
         return;
     };
-    let mut tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
+    let mut tracker = OutputDamageTracker::new(size, scale, transform);
     if tracker
         .render_output(renderer, &mut fb, 0, elements, clear_color)
         .is_err()
@@ -395,7 +422,32 @@ pub fn fulfill_screencopies_offscreen(
 
 #[cfg(test)]
 mod tests {
-    use super::copy_rgba_to_bgra;
+    use super::{copy_rgba_to_bgra, region_in_buffer};
+    use smithay::utils::{Physical, Rectangle, Size, Transform};
+
+    #[test]
+    fn a_region_of_a_rotated_monitor_is_found_in_its_buffer() {
+        // A 1920x1080 monitor at 150 %; the strip at its upper edge as the user sees it.
+        let find = |transform: Transform| {
+            let upright = transform.transform_size(Size::<i32, Physical>::from((1920, 1080)));
+            let strip = Rectangle::new((0, 0).into(), (upright.w * 2 / 3, 100).into());
+            let r = region_in_buffer(strip, (1920, 1080).into(), 1.5, transform);
+            (r.loc.x, r.loc.y, r.size.w, r.size.h)
+        };
+        assert_eq!(find(Transform::Normal), (0, 0, 1920, 150));
+        assert_eq!(find(Transform::_180), (0, 930, 1920, 150));
+        // The monitor stands upright: the strip is a column at one end of the buffer.
+        assert_eq!(find(Transform::_90), (0, 0, 150, 1080));
+        assert_eq!(find(Transform::_270), (1770, 0, 150, 1080));
+        // Reaching beyond the monitor (the lower part of an upright one is not cut off).
+        let r = region_in_buffer(
+            Rectangle::new((100, 1000).into(), (5000, 5000).into()),
+            (1920, 1080).into(),
+            1.0,
+            Transform::_90,
+        );
+        assert_eq!(r, Rectangle::new((1000, 0).into(), (920, 980).into()));
+    }
 
     #[test]
     fn screencopy_swizzles_rgba_to_bgra_and_flips_y() {

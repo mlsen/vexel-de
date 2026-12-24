@@ -51,7 +51,7 @@ use crate::decorations::{
 };
 use crate::input::{process_input_event, release_all_pressed_keys};
 use crate::night_light::NightLightTint;
-use crate::screencopy::fulfill_screencopies_offscreen;
+use crate::screencopy::{buffer_transform, fulfill_screencopies_offscreen};
 use crate::state::{build_gamma_lut, kelvin_to_rgb_gains, VexelState};
 use crate::winit::collect_output_elements;
 use vexel_protocol::NightLightMethod;
@@ -1571,9 +1571,10 @@ pub fn run_drm_backend(
                 None
             };
             if let Some(shot_path) = shot_path {
+                // Upright, as the user sees it (the mode size is that of an unrotated monitor).
                 crate::winit::capture_offscreen_elements(
                     &mut renderer,
-                    s.phys_size,
+                    s.output.current_transform().transform_size(s.phys_size),
                     scale,
                     &elements,
                     clear_color,
@@ -1591,6 +1592,7 @@ pub fn run_drm_backend(
                     &mut renderer,
                     s.phys_size,
                     scale,
+                    buffer_transform(&s.output),
                     &elements,
                     clear_color,
                     sc_no_cursor,
@@ -1620,6 +1622,7 @@ pub fn run_drm_backend(
                     &mut renderer,
                     s.phys_size,
                     scale,
+                    buffer_transform(&s.output),
                     &elements,
                     clear_color,
                     sc_with_cursor,
