@@ -126,8 +126,9 @@ impl PolkitAgent {
                 let outcome = show_auth_prompt(
                     prompt_req,
                     cancel_bg,
-                    Arc::new(move |pw: &str| {
-                        let res = authenticate_with_helper(&user_for_auth, &cookie_for_auth, pw);
+                    Arc::new(move |pw: &str, on_info: &dyn Fn(String)| {
+                        let res =
+                            authenticate_with_helper(&user_for_auth, &cookie_for_auth, pw, on_info);
                         if res.is_ok() {
                             info!(action = %action_for_log, user = %user_for_auth, "Polkit authentication succeeded");
                         } else if let Err(ref e) = res {
@@ -256,7 +257,7 @@ fn main() {
                 error_hint: String::new(),
             },
             Arc::new(AtomicBool::new(false)),
-            Arc::new(|pw: &str| {
+            Arc::new(|pw: &str, _: &dyn Fn(String)| {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 if pw == "test" {
                     Ok(())

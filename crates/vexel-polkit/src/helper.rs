@@ -10,6 +10,10 @@ use std::time::Duration;
 /// Polkit >= 127 systemd socket-activated agent helper (used by NixOS 26.11+, replaces SUID binary).
 pub const POLKIT_HELPER_SOCKET: &str = "/run/polkit/agent-helper.socket";
 
+/// How long the helper may stay silent. PAM says nothing while it waits for a finger on the
+/// fingerprint reader, which takes up to 30 s, and only then goes on to the password.
+const HELPER_SILENCE: Duration = Duration::from_secs(65);
+
 pub fn find_polkit_helper() -> Option<&'static str> {
     const CANDIDATES: &[&str] = &[
         "/run/wrappers/bin/polkit-agent-helper-1",
@@ -125,12 +129,15 @@ fn unescape_helper_text(escaped: &str) -> String {
         .join(" ")
 }
 
-/// Runs the PAM line protocol (`PAM_PROMPT_ECHO_OFF`, `PAM_ERROR_MSG`, `SUCCESS`, `FAILURE`)
-/// over either a socket-activated polkit-128 stream or a spawned SUID `polkit-agent-helper-1`.
+/// Runs the PAM line protocol (`PAM_PROMPT_ECHO_OFF`, `PAM_TEXT_INFO`, `PAM_ERROR_MSG`,
+/// `SUCCESS`, `FAILURE`) over either a socket-activated polkit-128 stream or a spawned SUID
+/// `polkit-agent-helper-1`. `on_info` gets what PAM tells the user meanwhile, such as "place
+/// your finger on the reader".
 fn run_pam_conversation<R: Read, W: Write>(
     reader: R,
     mut writer: W,
     password: &str,
+    on_info: &dyn Fn(String),
 ) -> (bool, String) {
     let reader = BufReader::new(reader);
     let mut sent_password = false;
@@ -155,6 +162,11 @@ fn run_pam_conversation<R: Read, W: Write>(
                 // Do not deadlock on a second PAM prompt; stop and let helper finish
                 break;
             }
+        } else if let Some(msg) = trimmed.strip_prefix("PAM_TEXT_INFO ") {
+            let msg = unescape_helper_text(msg);
+            if !msg.is_empty() {
+                on_info(msg);
+            }
         } else if let Some(msg) = trimmed.strip_prefix("PAM_ERROR_MSG ") {
             let msg = unescape_helper_text(msg);
             if !msg.is_empty() {
@@ -176,8 +188,9 @@ fn authenticate_via_socket_stream(
     username: &str,
     cookie: &str,
     password: &str,
+    on_info: &dyn Fn(String),
 ) -> Result<(), String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(HELPER_SILENCE));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     // Polkit >= 127 `--socket-activated` wire protocol:
@@ -190,7 +203,7 @@ fn authenticate_via_socket_stream(
     let read_half = stream
         .try_clone()
         .map_err(|e| vexel_i18n::tf("polkit.cookie_write_failed", &[("error", &e.to_string())]))?;
-    let (succeeded, last_err) = run_pam_conversation(read_half, &mut stream, password);
+    let (succeeded, last_err) = run_pam_conversation(read_half, &mut stream, password, on_info);
     let _ = stream.shutdown(Shutdown::Both);
 
     if succeeded {
@@ -207,11 +220,12 @@ pub fn authenticate_with_helper(
     username: &str,
     cookie: &str,
     password: &str,
+    on_info: &dyn Fn(String),
 ) -> Result<(), String> {
     // 1. Prefer polkit >= 127 systemd socket activation (setuid-free, default on NixOS 26.11+)
     if Path::new(POLKIT_HELPER_SOCKET).exists() {
         if let Ok(stream) = UnixStream::connect(POLKIT_HELPER_SOCKET) {
-            return authenticate_via_socket_stream(stream, username, cookie, password);
+            return authenticate_via_socket_stream(stream, username, cookie, password, on_info);
         }
     }
 
@@ -269,9 +283,9 @@ pub fn authenticate_with_helper(
         let mut reader = TimeoutPipeReader {
             inner: stdout,
             fd: out_fd,
-            deadline: std::time::Instant::now() + Duration::from_secs(30),
+            silence: HELPER_SILENCE,
         };
-        run_pam_conversation(&mut reader, &mut stdin, password)
+        run_pam_conversation(&mut reader, &mut stdin, password, on_info)
     };
 
     drop(stdin);
@@ -305,15 +319,15 @@ pub fn authenticate_with_helper(
 struct TimeoutPipeReader<R> {
     inner: R,
     fd: std::os::fd::RawFd,
-    deadline: std::time::Instant,
+    /// Longest wait for a single read.
+    silence: Duration,
 }
 
 impl<R: Read> Read for TimeoutPipeReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let deadline = std::time::Instant::now() + self.silence;
         loop {
-            let rem = self
-                .deadline
-                .saturating_duration_since(std::time::Instant::now());
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
             if rem.is_zero() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -377,10 +391,50 @@ mod tests {
             PAM_ERROR_MSG Zu viele Fehlversuche \\342\\200\\223 Konto gesperrt\n\
             FAILURE\n";
         let mut sent = Vec::new();
-        let (ok, err) = run_pam_conversation(&helper_output[..], &mut sent, "geheim");
+        let (ok, err) = run_pam_conversation(&helper_output[..], &mut sent, "geheim", &|_| {});
         assert!(!ok);
         assert_eq!(err, "Zu viele Fehlversuche – Konto gesperrt");
         assert_eq!(sent, b"geheim\n");
+    }
+
+    #[test]
+    fn a_request_for_a_finger_reaches_the_dialog_before_the_password_is_asked_for() {
+        let helper_output = b"PAM_TEXT_INFO Finger auf den Leser legen f\\303\\274r ml\n\
+            PAM_PROMPT_ECHO_OFF Passwort: \n\
+            SUCCESS\n";
+        let infos = std::cell::RefCell::new(Vec::new());
+        let mut sent = Vec::new();
+        let (ok, _) = run_pam_conversation(&helper_output[..], &mut sent, "geheim", &|info| {
+            infos.borrow_mut().push(info)
+        });
+        assert!(ok);
+        assert_eq!(*infos.borrow(), ["Finger auf den Leser legen für ml"]);
+        assert_eq!(sent, b"geheim\n");
+    }
+
+    #[test]
+    fn the_time_limit_counts_the_silence_not_the_whole_conversation() {
+        use std::os::fd::AsRawFd;
+        let (client, mut server) = UnixStream::pair().expect("unix socket pair");
+        let mut reader = TimeoutPipeReader {
+            fd: client.as_raw_fd(),
+            inner: client,
+            silence: Duration::from_millis(300),
+        };
+        let writer = std::thread::spawn(move || {
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(120));
+                server.write_all(b"x").unwrap();
+            }
+            server
+        });
+        let mut buf = [0u8; 1];
+        for _ in 0..4 {
+            assert_eq!(reader.read(&mut buf).unwrap(), 1);
+        }
+        let _open = writer.join().unwrap();
+        let err = reader.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -409,7 +463,7 @@ mod tests {
             server.flush().unwrap();
         });
 
-        let res = authenticate_via_socket_stream(client, "ml", "cookie-123", "secret");
+        let res = authenticate_via_socket_stream(client, "ml", "cookie-123", "secret", &|_| {});
         assert!(res.is_ok(), "expected auth success, got {res:?}");
         server_thread.join().unwrap();
     }

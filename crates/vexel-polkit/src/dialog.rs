@@ -58,7 +58,14 @@ pub enum PromptOutcome {
     Cancelled,
 }
 
-type VerifyFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+/// Checks a password. The second argument takes messages to show while that is going on.
+type VerifyFn = Arc<dyn Fn(&str, &dyn Fn(String)) -> Result<(), String> + Send + Sync>;
+
+/// What the checking thread reports to the dialog.
+enum AuthEvent {
+    Info(String),
+    Done(Result<(), String>),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogHit {
@@ -91,7 +98,9 @@ struct PromptApp {
     verify_fn: VerifyFn,
     checking: bool,
     checking_since: Option<Instant>,
-    auth_rx: Option<Receiver<Result<(), String>>>,
+    /// What PAM asks for besides the password, e.g. a finger on the reader.
+    auth_info: Option<String>,
+    auth_rx: Option<Receiver<AuthEvent>>,
     error_shake_start: Option<Instant>,
     hovered: Option<DialogHit>,
     cancel_rect: (f32, f32, f32, f32),
@@ -128,7 +137,9 @@ impl PromptApp {
         if let Err(err) = std::thread::Builder::new()
             .name("vexel-polkit-auth".into())
             .spawn(move || {
-                let res = verify(&pw);
+                let res = verify(&pw, &|info| {
+                    let _ = tx.send(AuthEvent::Info(info));
+                });
                 unsafe {
                     for b in pw.as_bytes_mut() {
                         std::ptr::write_volatile(b, 0);
@@ -136,7 +147,7 @@ impl PromptApp {
                 }
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 drop(pw);
-                let _ = tx.send(res);
+                let _ = tx.send(AuthEvent::Done(res));
             })
         {
             self.checking = false;
@@ -358,8 +369,11 @@ impl PromptApp {
                 elapsed,
                 c_accent,
             );
-            let chk = vexel_i18n::t("lock.checking_password");
-            self.text_engine.draw_text(
+            let chk = self
+                .auth_info
+                .clone()
+                .unwrap_or_else(|| vexel_i18n::t("lock.checking_password"));
+            self.text_engine.draw_text_ellipsized(
                 canvas,
                 &chk,
                 (inp_x + 36.0 * s) as i32,
@@ -595,6 +609,7 @@ pub fn show_auth_prompt(
         verify_fn,
         checking: false,
         checking_since: None,
+        auth_info: None,
         auth_rx: None,
         error_shake_start: None,
         hovered: None,
@@ -644,9 +659,14 @@ pub fn show_auth_prompt(
         }
         if let Some(rx) = &app.auth_rx {
             match rx.try_recv() {
-                Ok(res) => {
+                Ok(AuthEvent::Info(info)) => {
+                    app.auth_info = Some(info);
+                    app.dirty = true;
+                }
+                Ok(AuthEvent::Done(res)) => {
                     app.checking = false;
                     app.checking_since = None;
+                    app.auth_info = None;
                     app.auth_rx = None;
                     match res {
                         Ok(()) => {
@@ -663,6 +683,7 @@ pub fn show_auth_prompt(
                 Err(mpsc::TryRecvError::Disconnected) => {
                     app.checking = false;
                     app.checking_since = None;
+                    app.auth_info = None;
                     app.auth_rx = None;
                     app.req.error_hint = vexel_i18n::t("polkit.auth_failed");
                     app.error_shake_start = Some(Instant::now());
