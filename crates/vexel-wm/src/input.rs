@@ -968,6 +968,9 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
         return;
     };
 
+    if event.state() == ButtonState::Pressed {
+        state.follow_resting_pointer();
+    }
     let serial = SERIAL_COUNTER.next_serial();
     let button = event.button_code();
     let button_state = event.state();
@@ -1298,6 +1301,7 @@ fn handle_pointer_button<I: InputBackend>(state: &mut VexelState, event: I::Poin
 fn handle_pointer_axis<I: InputBackend>(state: &mut VexelState, event: I::PointerAxisEvent) {
     state.super_tap_armed = false;
     state.super_tap_pressed_at = None;
+    state.follow_resting_pointer();
     let Some(pointer) = state.seat.get_pointer() else {
         return;
     };

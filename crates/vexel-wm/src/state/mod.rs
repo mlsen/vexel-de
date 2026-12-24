@@ -1204,6 +1204,21 @@ impl VexelState {
         pointer.frame(self);
     }
 
+    /// For a click or a turn of the wheel without a movement before it: a menu or window may
+    /// have opened or closed below the resting pointer, and what is there now gets it.
+    pub fn follow_resting_pointer(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if pointer.is_grabbed() {
+            return;
+        }
+        let under = self.surface_under(self.pointer_location).map(|(s, _)| s);
+        if pointer.current_focus() != under {
+            self.refresh_pointer_focus();
+        }
+    }
+
     /// Re-lays out all outputs in global Space coordinates, honoring per-output
     /// `primary`, `x`/`y` coordinates, and `transform` from `vexel.kdl`. The coordinates
     /// say how the monitors stand to each other: where a scale or mode change since then
