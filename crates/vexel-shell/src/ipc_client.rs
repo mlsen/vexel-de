@@ -6,7 +6,7 @@ use std::time::Duration;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{
     DesktopStateInfo, IpcMethod, IpcRequest, IpcResponse, KeyboardLayoutInfo, NightLightInfo,
-    SnapZone, SystemStats, Theme, WindowInfo,
+    OutputInfo, SnapZone, SystemStats, Theme, WindowInfo,
 };
 
 fn call_ipc(method: IpcMethod) -> Result<serde_json::Value, String> {
@@ -39,6 +39,13 @@ pub fn list_windows() -> Option<Vec<WindowInfo>> {
 pub fn get_theme() -> Option<Theme> {
     let val = call_ipc(IpcMethod::GetTheme).ok()?;
     serde_json::from_value(val).ok()
+}
+
+/// Name of the monitor the WM treats as the primary one.
+pub fn get_primary_output() -> Option<String> {
+    let val = call_ipc(IpcMethod::ListOutputs).ok()?;
+    let outputs: Vec<OutputInfo> = serde_json::from_value(val).ok()?;
+    outputs.into_iter().find(|o| o.primary).map(|o| o.name)
 }
 
 pub fn get_stats() -> Option<SystemStats> {

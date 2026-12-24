@@ -235,6 +235,8 @@ struct ShellApp {
 
     /// One bottom taskbar per connected monitor (`per-monitor` window list!)
     bars: Vec<OutputTaskbar>,
+    /// Name of the primary monitor as last reported by the WM.
+    primary_output: String,
     theme: Theme,
     all_windows: Vec<WindowInfo>,
     window_order: Vec<u64>,
@@ -552,6 +554,36 @@ impl ShellApp {
         self.rebuild_pinned_entries();
     }
 
+    /// The taskbar on the primary monitor: the one with the tray, next to which the
+    /// notifications appear.
+    fn primary_bar(&self) -> Option<&OutputTaskbar> {
+        self.bars
+            .iter()
+            .find(|b| b.taskbar.is_primary)
+            .or(self.bars.first())
+    }
+
+    /// Asks the WM which monitor is the primary one and moves tray and notifications there.
+    fn sync_primary_output(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(name) = ipc_client::get_primary_output() {
+            self.primary_output = name;
+        }
+        let names = self.bars.iter().map(|b| b.output_name.as_str());
+        let primary = primary_bar_index(names, &self.primary_output);
+        let mut moved = false;
+        for (idx, bar) in self.bars.iter_mut().enumerate() {
+            let is_primary = Some(idx) == primary;
+            if bar.taskbar.is_primary != is_primary {
+                bar.taskbar.is_primary = is_primary;
+                bar.dirty = true;
+                moved = true;
+            }
+        }
+        if moved && self.toast_stack.take().is_some() {
+            self.sync_toast_surface(qh);
+        }
+    }
+
     /// The output the WM means by `name`.
     fn output_by_name(&self, name: &str) -> Option<wl_output::WlOutput> {
         self.bars
@@ -632,7 +664,7 @@ impl ShellApp {
         ];
         let output = self
             .output_by_name(&at.output)
-            .or_else(|| self.bars.first().map(|b| b.wl_output.clone()));
+            .or_else(|| self.primary_bar().map(|b| b.wl_output.clone()));
         self.open_popup_menu(entries, at.x, Some(at.y), output.as_ref(), qh);
     }
 
@@ -1343,7 +1375,7 @@ impl ShellApp {
                     }
                 })
                 .collect();
-            let primary_out = self.bars.first().map(|b| b.wl_output.clone());
+            let primary_out = self.primary_bar().map(|b| b.wl_output.clone());
             self.open_popup_menu(entries, resp.anchor_x, None, primary_out.as_ref(), qh);
         }
     }
@@ -1363,7 +1395,7 @@ impl ShellApp {
                     self.toast_stack = None;
                     let surface = self.compositor_state.create_surface(qh);
                     let scale = self.fractional.surface(&surface, qh);
-                    let primary_out = self.bars.first().map(|b| b.wl_output.clone());
+                    let primary_out = self.primary_bar().map(|b| b.wl_output.clone());
                     let layer = self.layer_shell.create_layer_surface(
                         qh,
                         surface,
@@ -2616,6 +2648,7 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                             cal.dirty = true;
                         }
                         app.sync_theme_from_wm();
+                        app.sync_primary_output(qh);
                         app.sync_kb_layout_from_wm();
                         app.last_theme_poll = Instant::now();
                     } else if let Some(rest) = trimmed.strip_prefix("locale_changed") {
@@ -2652,7 +2685,9 @@ fn drain_control_socket(listener: &UnixListener, app: &mut ShellApp, qh: &QueueH
                             }
                         }
                     } else if trimmed == "theme_changed" {
+                        // Also sent when monitors were plugged in or arranged differently.
                         app.sync_theme_from_wm();
+                        app.sync_primary_output(qh);
                         app.last_theme_poll = Instant::now();
                     } else if trimmed == "windows_changed" {
                         app.sync_windows_from_wm();
@@ -2771,6 +2806,7 @@ fn main() {
         output_state: OutputState::new(&globals, &qh),
         shm,
         bars: Vec::new(),
+        primary_output: String::new(),
         theme,
         all_windows: Vec::new(),
         window_order: Vec::new(),
@@ -3032,6 +3068,18 @@ pub(crate) fn run_power_action(action: &str) {
     }
 }
 
+/// Index of the monitor called `primary`, or the first one if the WM named none that is
+/// known (yet).
+fn primary_bar_index<'a>(
+    mut names: impl ExactSizeIterator<Item = &'a str>,
+    primary: &str,
+) -> Option<usize> {
+    let any = names.len() > 0;
+    names
+        .position(|n| !primary.is_empty() && n == primary)
+        .or(any.then_some(0))
+}
+
 /// Synchronizes the shell's custom `window_order` with the live WM window list and
 /// sorts `windows` according to the user's taskbar order.
 fn sync_window_order(order: &mut Vec<u64>, windows: &mut [WindowInfo]) {
@@ -3147,6 +3195,17 @@ mod tests {
         sync_window_order(&mut order, &mut wins);
         let ids: Vec<u64> = wins.iter().map(|w| w.id).collect();
         assert_eq!(ids, vec![4, 1, 3, 5]);
+    }
+
+    #[test]
+    fn the_primary_monitor_is_the_one_the_wm_names() {
+        let names = ["eDP-1", "DP-3"];
+        let idx = |primary: &str| primary_bar_index(names.iter().copied(), primary);
+        assert_eq!(idx("DP-3"), Some(1));
+        assert_eq!(idx("eDP-1"), Some(0));
+        assert_eq!(idx("HDMI-A-1"), Some(0));
+        assert_eq!(idx(""), Some(0));
+        assert_eq!(primary_bar_index([""; 0].into_iter(), "DP-3"), None);
     }
 
     #[test]

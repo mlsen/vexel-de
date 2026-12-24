@@ -80,12 +80,13 @@ impl OutputHandler for ShellApp {
         output: wl_output::WlOutput,
     ) {
         self.create_bar_for_output(output, qh);
+        self.sync_primary_output(qh);
     }
 
     fn update_output(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
         if let Some(name) = self.output_state.info(&output).and_then(|i| i.name) {
@@ -93,6 +94,7 @@ impl OutputHandler for ShellApp {
                 if bar.output_name != name {
                     bar.output_name = name;
                     self.apply_window_filters();
+                    self.sync_primary_output(qh);
                 }
             }
         }
@@ -101,30 +103,24 @@ impl OutputHandler for ShellApp {
     fn output_destroyed(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
         self.bars.retain(|b| b.wl_output != output);
-        if let Some(first) = self.bars.first_mut() {
-            first.taskbar.is_primary = true;
-            first.dirty = true;
-        }
+        self.sync_primary_output(qh);
         self.apply_window_filters();
     }
 }
 
 impl LayerShellHandler for ShellApp {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+    fn closed(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface) {
         if let Some(idx) = self
             .bars
             .iter()
             .position(|b| b.layer.wl_surface() == layer.wl_surface())
         {
             self.bars.remove(idx);
-            if let Some(first) = self.bars.first_mut() {
-                first.taskbar.is_primary = true;
-                first.dirty = true;
-            }
+            self.sync_primary_output(qh);
             self.apply_window_filters();
         } else if self
             .quick_settings
