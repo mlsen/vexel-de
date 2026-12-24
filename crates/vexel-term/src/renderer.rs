@@ -147,9 +147,9 @@ impl GlyphAtlas {
         self.cache.clear();
 
         let (cw, ch) = text.measure_mono_cell(Some(font_family), size_px);
-        self.cell_w = cw.max(8);
+        self.cell_w = cw.max(4);
         let scaled_h = ((ch as f32) * (lh as f32 / 100.0)).round() as i32;
-        self.cell_h = scaled_h.max(12);
+        self.cell_h = scaled_h.max(8);
         self.glyph_y_offset = (self.cell_h - ch) / 2;
         // Glyphs are rasterized lazily on first render in `get_or_rasterize`
         // to avoid a 94-glyph startup / font-zoom stall.
@@ -173,6 +173,12 @@ impl GlyphAtlas {
         }
         self.cache.get(&key).unwrap()
     }
+}
+
+/// The font size in buffer pixels. The limits only guard against nonsense: every size that
+/// can be set (8 to 24 pt) has to look different, at every display scale.
+fn font_px(font_pt: f32, s: f32) -> f32 {
+    (font_pt * s).clamp(8.0, 128.0)
 }
 
 pub struct SearchOverlay<'a> {
@@ -288,7 +294,7 @@ impl TermRenderer {
     ) {
         self.padding_logical = term_cfg.padding.clamp(0, 32);
         let s = vexel_ui::ui_layout_scale(buf_scale);
-        let size_px = (font_pt * s).clamp(14.0, 64.0);
+        let size_px = font_px(font_pt, s);
         let font_family = term_cfg
             .font_family
             .as_deref()
@@ -513,7 +519,7 @@ impl TermRenderer {
         let w = canvas.width() as i32;
         let h = canvas.height() as i32;
         let s = vexel_ui::ui_layout_scale(buf_scale);
-        let size_px = (font_pt * s).clamp(14.0, 64.0);
+        let size_px = font_px(font_pt, s);
 
         self.padding_logical = term_cfg.padding.clamp(0, 32);
         let mono_font = term_cfg
@@ -2478,6 +2484,25 @@ mod tests {
             parts.push(rect);
         }
         tabs
+    }
+
+    #[test]
+    fn every_font_size_looks_different() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let mut scene = Scene::new(scale, 1.0);
+            let mut r = TermRenderer::new();
+            let mut sizes = Vec::new();
+            for pt in 8..=24 {
+                r.ensure_font_metrics(&mut scene.text, &scene.theme, &scene.cfg, pt as f32, scale);
+                sizes.push((r.atlas.size_tenths, r.atlas.cell_w, r.atlas.cell_h));
+            }
+            for pair in sizes.windows(2) {
+                assert!(pair[0].0 < pair[1].0, "scale {scale}: {sizes:?}");
+                assert!(pair[0].1 <= pair[1].1 && pair[0].2 <= pair[1].2);
+            }
+            // Not just in the numbers: noticeably smaller cells at the small end.
+            assert!(sizes[0].2 + 3 <= sizes[4].2, "scale {scale}: {sizes:?}");
+        }
     }
 
     #[test]
