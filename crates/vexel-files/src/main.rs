@@ -1540,6 +1540,11 @@ impl FilesApp {
             self.follow_renames(&renamed);
         }
         self.reload_active_tab();
+        // Not whatever moved up to the place of the renamed files.
+        if err.is_none() {
+            let names: HashSet<&Path> = renamed.iter().map(|(_, to)| to.as_path()).collect();
+            self.tab_mut().active_mut().select_paths(&names);
+        }
         match err {
             None => self.set_status(vexel_i18n::t("ux.btn_undo")),
             Some(e) => self.set_status(vexel_i18n::tf("files.status.error", &[("error", &e)])),
