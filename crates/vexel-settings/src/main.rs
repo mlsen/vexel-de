@@ -59,8 +59,8 @@ use vexel_protocol::{
     SnapZone, SystemStats, Theme, VexelConfig, WindowRule,
 };
 use vexel_ui::{
-    query_wm_locale, AxisInput, Canvas, InputKey, KeyRepeater, ScrollAccumulator, ScrollbarHit,
-    TextEngine, TextInput, TextInputEvent,
+    query_wm_locale, AxisInput, Canvas, InputKey, KeyRepeater, ModalFocus, ModalKey,
+    ScrollAccumulator, ScrollbarHit, TextEngine, TextInput, TextInputEvent,
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -233,6 +233,8 @@ struct SettingsApp {
     sidebar_scroll: f32,
     scroll: ScrollAccumulator,
     confirm: Option<Confirm>,
+    /// The button Enter presses in the dialog for `confirm`.
+    confirm_focus: ModalFocus,
     dragging_scrollbar: Option<(bool, f32)>,
     wallpaper_tx: waker::WakeSender<Option<String>>,
     wallpaper_rx: Receiver<Option<String>>,
@@ -700,6 +702,7 @@ impl SettingsApp {
 
     fn ask(&mut self, question: Confirm) {
         self.confirm = Some(question);
+        self.confirm_focus = ModalFocus::initial(true);
         self.renderer.hovered_confirm = None;
         self.mark_dirty();
     }
@@ -2249,7 +2252,7 @@ impl SettingsApp {
             sidebar_scroll: self.sidebar_scroll,
             open_dropdown: self.open_dropdown,
             dropdown_scroll: self.dropdown_scroll,
-            confirm: self.confirm.as_ref(),
+            confirm: self.confirm.as_ref().map(|c| (c, self.confirm_focus)),
             dragging_scrollbar: self.dragging_scrollbar.is_some(),
             search_query: &search_query,
             hovered: self.hovered.as_ref(),
@@ -2472,6 +2475,7 @@ fn main() {
         sidebar_scroll: 0.0,
         scroll: ScrollAccumulator::default(),
         confirm: None,
+        confirm_focus: ModalFocus::Cancel,
         dragging_scrollbar: None,
         wallpaper_tx,
         wallpaper_rx,

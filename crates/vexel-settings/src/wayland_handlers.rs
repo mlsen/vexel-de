@@ -262,25 +262,12 @@ impl KeyboardHandler for SettingsApp {
         }
 
         // 0. Confirmation modal
-        if let Some(question) = &self.confirm {
-            match sym {
-                Keysym::Escape => self.answer(false),
-                Keysym::Tab | Keysym::ISO_Left_Tab | Keysym::Left | Keysym::Right => {
-                    let on_accept = self
-                        .renderer
-                        .hovered_confirm
-                        .unwrap_or(question.enter_accepts());
-                    self.renderer.hovered_confirm = Some(!on_accept);
-                    self.mark_dirty();
-                }
-                Keysym::Return | Keysym::KP_Enter => {
-                    let yes = self
-                        .renderer
-                        .hovered_confirm
-                        .unwrap_or(question.enter_accepts());
-                    self.answer(yes);
-                }
-                _ => {}
+        if self.confirm.is_some() {
+            match self.confirm_focus.handle_keysym(sym.raw()) {
+                ModalKey::Confirm => self.answer(true),
+                ModalKey::Cancel => self.answer(false),
+                ModalKey::Moved => self.mark_dirty(),
+                ModalKey::Ignored => {}
             }
             return;
         }

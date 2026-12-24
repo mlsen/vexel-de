@@ -7,8 +7,8 @@ use vexel_protocol::{
     SnapZone, SystemStats, Theme, VexelConfig, VrrMode, WindowRule,
 };
 use vexel_ui::{
-    draw_confirm_modal, Canvas, Color, ScrollbarHit, ScrollbarMetrics, TextAlign, TextEngine,
-    TextInput, TextInputDrawResult, TextStyle, UiRect,
+    draw_confirm_modal, Canvas, Color, ModalFocus, ScrollbarHit, ScrollbarMetrics, TextAlign,
+    TextEngine, TextInput, TextInputDrawResult, TextStyle, UiRect,
 };
 
 use crate::backend::{AudioNetStatus, HostInfo, ThemeChoice};
@@ -347,11 +347,6 @@ impl Confirm {
             ),
         }
     }
-
-    /// What Enter does while no button is highlighted. Nothing gets deleted by Enter alone.
-    pub fn enter_accepts(&self) -> bool {
-        *self == Self::Discard
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -413,7 +408,8 @@ pub struct UiState<'a> {
     pub sidebar_scroll: f32,
     pub open_dropdown: Option<DropdownId>,
     pub dropdown_scroll: f32,
-    pub confirm: Option<&'a Confirm>,
+    /// The open question and the button that Enter presses.
+    pub confirm: Option<(&'a Confirm, ModalFocus)>,
     pub dragging_scrollbar: bool,
     pub search_query: &'a str,
     // Interaction
@@ -1484,7 +1480,7 @@ impl SettingsRenderer {
         }
 
         // 4. Confirmation Modal
-        if let Some(confirm) = st.confirm {
+        if let Some((confirm, focus)) = st.confirm {
             let (title, msg, ok_lbl) = confirm.texts();
             let cancel_lbl = vexel_i18n::t("ux.btn_cancel");
             let rects = draw_confirm_modal(
@@ -1502,6 +1498,7 @@ impl SettingsRenderer {
                 self.hovered_confirm == Some(true),
                 self.hovered_confirm == Some(false),
             );
+            focus.draw(canvas, rects.0, rects.1, s, st.theme);
             self.confirm_rects = Some(rects);
         }
     }
@@ -2041,18 +2038,17 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_connection_asks_first_and_enter_alone_does_not_confirm() {
+    fn deleting_a_connection_asks_first() {
         let question = Confirm::DeleteConn {
             uuid: "u1".into(),
             name: "Firmen-VPN".into(),
         };
-        assert!(!question.enter_accepts());
         let mut window = Window::new();
         window.draw(
             "confirm-delete-conn",
             (1040, 740, 1.0),
             SettingsPage::Network,
-            |st| st.confirm = Some(&question),
+            |st| st.confirm = Some((&question, ModalFocus::Cancel)),
         );
         assert!(window.renderer.confirm_rects.is_some());
     }
