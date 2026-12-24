@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct DesktopApp {
@@ -320,21 +320,11 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
         if !visited_dirs.insert(dir.clone()) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Some(file_id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
+        for (file_id, path) in desktop_files(&dir) {
             if !seen_ids.insert(file_id.to_ascii_lowercase()) {
                 continue;
             }
-            if let Some(app) = parse_desktop_file(&path, &desktops) {
+            if let Some(app) = parse_desktop_file(&path, &file_id, &desktops) {
                 let name_key = app.name.to_ascii_lowercase();
                 let id_key = app.desktop_id.to_ascii_lowercase();
                 if !seen_names.contains(&name_key) && !seen_names.contains(&id_key) {
@@ -351,6 +341,43 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
         apps[builtin_count..].sort_by_key(|a| a.name.to_lowercase());
     }
     apps
+}
+
+/// How deep launchers may lie below an `applications` directory. Wine mirrors the Windows
+/// start menu there: `wine/Programs/<vendor>/<app>.desktop`.
+const APPLICATIONS_DEPTH: usize = 8;
+
+/// All launchers below `root` with their desktop file id: the path from `root` with `-`
+/// between the directories (`wine/Programs/Foo.desktop` is `wine-Programs-Foo`).
+fn desktop_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    // Real paths of the directories read, so that a link back up does not go in circles.
+    let mut read: HashSet<PathBuf> = HashSet::new();
+    let mut level: Vec<(String, PathBuf)> = vec![(String::new(), root.to_path_buf())];
+    for _ in 0..APPLICATIONS_DEPTH {
+        let mut below = Vec::new();
+        for (prefix, dir) in level {
+            if !fs::canonicalize(&dir).is_ok_and(|real| read.insert(real)) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(stem) = name.strip_suffix(".desktop") {
+                    found.push((format!("{prefix}{stem}"), path));
+                } else if entry.file_type().is_ok_and(|t| !t.is_file()) && path.is_dir() {
+                    below.push((format!("{prefix}{name}-"), path));
+                }
+            }
+        }
+        level = below;
+    }
+    found
 }
 
 /// Desktop names of the running session (`XDG_CURRENT_DESKTOP`, colon-separated).
@@ -410,7 +437,7 @@ fn try_exec_available(program: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn parse_desktop_file(path: &PathBuf, desktops: &[String]) -> Option<DesktopApp> {
+fn parse_desktop_file(path: &Path, file_id: &str, desktops: &[String]) -> Option<DesktopApp> {
     let content = fs::read_to_string(path).ok()?;
     let mut in_entry = false;
     let mut localized_fields: Vec<(String, String)> = Vec::new();
@@ -442,7 +469,7 @@ fn parse_desktop_file(path: &PathBuf, desktops: &[String]) -> Option<DesktopApp>
         let val = v.trim();
         match key {
             "Type" => is_app = val == "Application",
-            "Exec" if exec.is_none() => exec = Some(clean_exec(val)),
+            "Exec" if exec.is_none() => exec = Some(clean_exec(&unescape_value(val))),
             "Icon" if icon.is_none() => icon = Some(val.to_string()),
             "NoDisplay" | "Hidden" if val.eq_ignore_ascii_case("true") => hidden = true,
             "Terminal" if val.eq_ignore_ascii_case("true") => terminal = true,
@@ -492,11 +519,7 @@ fn parse_desktop_file(path: &PathBuf, desktops: &[String]) -> Option<DesktopApp>
     let comment = vexel_i18n::pick_desktop_localized(&localized_fields, "Comment")
         .map(str::to_string)
         .unwrap_or_else(|| vexel_i18n::t("shell.launch_app_fallback"));
-    let desktop_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_string();
+    let desktop_id = file_id.to_string();
 
     // Collect English/unlocalized Name, GenericName, Comment & Keywords so apps remain
     // searchable by their English names even when the active UI locale is German (or others).
@@ -550,6 +573,30 @@ fn parse_desktop_file(path: &PathBuf, desktops: &[String]) -> Option<DesktopApp>
         alt_names,
         keywords: kw_parts.join(" "),
     })
+}
+
+/// Undoes the escaping every desktop entry value has; the quoting of `Exec` comes on top of
+/// it (Wine writes a blank in a Windows path as `\\\\ `).
+fn unescape_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            // Not an escape of this kind (a file that quotes only once): leave it alone.
+            Some(other) => out.extend(['\\', other]),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Splits an `Exec` value at unquoted whitespace. The pieces keep their quotes and
@@ -857,8 +904,8 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=Panel\nExec=cinnamon-settings panel\nOnlyShowIn=X-Cinnamon;\n",
         )
         .unwrap();
-        assert!(parse_desktop_file(&file, &here).is_none());
-        assert!(parse_desktop_file(&file, &["X-Cinnamon".to_string()]).is_some());
+        assert!(parse_desktop_file(&file, "show", &here).is_none());
+        assert!(parse_desktop_file(&file, "show", &["X-Cinnamon".to_string()]).is_some());
 
         let file = dir.join("missing-binary.desktop");
         fs::write(
@@ -866,14 +913,14 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=Ghost\nExec=ghost\nTryExec=/nonexistent/vexel-test-ghost\n",
         )
         .unwrap();
-        assert!(parse_desktop_file(&file, &here).is_none());
+        assert!(parse_desktop_file(&file, "show", &here).is_none());
         let file = dir.join("present-binary.desktop");
         fs::write(
             &file,
             "[Desktop Entry]\nType=Application\nName=Shell\nExec=sh\nTryExec=/bin/sh\n",
         )
         .unwrap();
-        assert!(parse_desktop_file(&file, &here).is_some());
+        assert!(parse_desktop_file(&file, "show", &here).is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -910,13 +957,53 @@ mod tests {
         .unwrap();
 
         vexel_i18n::set_locale("de");
-        let app = parse_desktop_file(&file, &vexel()).expect("parsed desktop app");
+        let app =
+            parse_desktop_file(&file, "org.example.app", &vexel()).expect("parsed desktop app");
         assert_eq!(app.name, "Taschenrechner");
         assert!(score_desktop_app("Calculator", &app).is_some());
         assert!(score_desktop_app("Taschenrechner", &app).is_some());
         assert!(score_desktop_app("math", &app).is_some());
 
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn launchers_in_subdirectories_are_found() {
+        let root =
+            std::env::temp_dir().join(format!("vexel-shell-apps-sub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let programs = root.join("wine/Programs/Vendor");
+        fs::create_dir_all(&programs).unwrap();
+        fs::write(root.join("top.desktop"), "").unwrap();
+        fs::write(root.join("mimeinfo.cache"), "").unwrap();
+        let file = programs.join("My App.desktop");
+        fs::write(
+            &file,
+            concat!(
+                "[Desktop Entry]\nType=Application\nName=My App\n",
+                r#"Exec=env "WINEPREFIX=/home/u/.wine" wine C:\\\\ProgramData\\\\Start\\ Menu\\\\My\\ App.lnk"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        // Links that lead back up must not end in a loop or in the same launcher twice.
+        std::os::unix::fs::symlink(&root, root.join("wine/loop")).unwrap();
+        std::os::unix::fs::symlink(&programs, programs.join("self")).unwrap();
+
+        let mut found = desktop_files(&root);
+        found.sort();
+        let ids: Vec<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["top", "wine-Programs-Vendor-My App"]);
+
+        let app = parse_desktop_file(&file, ids[1], &vexel()).unwrap();
+        assert_eq!(app.desktop_id, "wine-Programs-Vendor-My App");
+        assert_eq!(
+            app.exec,
+            r#"env "WINEPREFIX=/home/u/.wine" wine C:\\ProgramData\\Start\ Menu\\My\ App.lnk"#
+        );
+        // The path stays one argument.
+        assert_eq!(split_exec_tokens(&app.exec).len(), 4);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -960,7 +1047,8 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=Htop\nComment=Show System Processes\nExec=htop\nTerminal=true\n",
         )
         .unwrap();
-        let app = parse_desktop_file(&file, &vexel()).expect("parsed desktop app");
+        let app =
+            parse_desktop_file(&file, "org.example.app", &vexel()).expect("parsed desktop app");
         assert_eq!(app.exec, "vexel-term -e htop");
         assert!(!app.alt_names.iter().any(|a| a.contains("vexel-term")));
         assert!(score_desktop_app("term", &app).is_none());
