@@ -1182,6 +1182,7 @@ merge = "Merge"
 cancelled = "Cancelled ({count} done)"
 eta = "{time} left"
 conflict_from = "Incoming version from {dir}"
+flushing = "finishing writing to the drive …"
 
 [files.open_with]
 title = "Open with"
@@ -1938,6 +1939,9 @@ done_standard = "{name} is now a standard user"
 done_delete = "Account deleted"
 
 # vexel-install (VEXEL OS installer, lives in the vexel-os repo)
+[install.gpu]
+nvidia_too_old = "This NVIDIA card is too old for NVIDIA's driver. It works with the free driver; keep “Auto” or the other graphics chip selected."
+
 [install.kb]
 applied = "This session types with the layout now, the password fields included."
 not_live = "Not a live session: the layout only applies to the installed system. Here you keep typing with {active}."

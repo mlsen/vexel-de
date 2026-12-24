@@ -1182,6 +1182,7 @@ merge = "Zusammenführen"
 cancelled = "Abgebrochen ({count} erledigt)"
 eta = "noch {time}"
 conflict_from = "Neue Version aus {dir}"
+flushing = "wird fertig auf das Laufwerk geschrieben …"
 
 [files.open_with]
 title = "Öffnen mit"
@@ -1938,6 +1939,9 @@ done_standard = "{name} ist jetzt Standardbenutzer"
 done_delete = "Konto gelöscht"
 
 # vexel-install (Installer von VEXEL OS, liegt im Repo vexel-os)
+[install.gpu]
+nvidia_too_old = "Diese NVIDIA-Karte ist zu alt für NVIDIAs Treiber. Sie läuft mit dem freien Treiber; lass die Auswahl auf „Auto“ oder dem anderen Grafikchip."
+
 [install.kb]
 applied = "Diese Sitzung tippt jetzt mit dem Layout, auch in den Passwortfeldern."
 not_live = "Keine Live-Sitzung: Das Layout gilt nur für das installierte System. Hier tippst du weiter mit {active}."
