@@ -1118,6 +1118,83 @@ fn is_dir_writable_by_user(dir: &Path) -> bool {
     }
 }
 
+/// Root side of a flake system update: `$1` the flake to build, `$2` `switch` or `boot`,
+/// `$3` the folder of the flake, `$4` `1` to update its inputs first.
+///
+/// `flake.lock` goes back to what it was unless a new system was built: the update check
+/// compares that file with the upstream, so a renewed one would report a system as current
+/// that still runs the old packages.
+const FLAKE_UPDATE_SCRIPT: &str = r#"set -eu
+export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
+FLAKE_REF="$1"
+MODE="$2"
+FLAKE_DIR="$3"
+UPDATE="$4"
+PROFILE=/nix/var/nix/profiles/system
+OLD_SYS=$(readlink -f "$PROFILE" 2>/dev/null || true)
+if [ "$UPDATE" = 1 ]; then
+  LOCK="$FLAKE_DIR/flake.lock"
+  BACKUP=""
+  if [ -e "$LOCK" ]; then
+    BACKUP=$(mktemp "$FLAKE_DIR/.flake.lock.bak.XXXXXX")
+    cp -p "$LOCK" "$BACKUP"
+  fi
+  finish() {
+    status=$?
+    trap - EXIT
+    if [ "$status" != 0 ] && [ "$(readlink -f "$PROFILE" 2>/dev/null || true)" = "$OLD_SYS" ]; then
+      if [ -n "$BACKUP" ]; then mv -f "$BACKUP" "$LOCK"; else rm -f "$LOCK"; fi
+      echo "==> no new system was built; flake.lock was put back." || true
+    elif [ -n "$BACKUP" ]; then
+      rm -f "$BACKUP"
+    fi
+    exit "$status"
+  }
+  trap finish EXIT
+  echo "==> nix flake update ($FLAKE_DIR)"
+  (cd "$FLAKE_DIR" && nix --extra-experimental-features 'nix-command flakes' flake update)
+fi
+echo "==> nixos-rebuild $MODE --flake $FLAKE_REF"
+nixos-rebuild "$MODE" --flake "$FLAKE_REF"
+NEW_SYS=$(readlink -f "$PROFILE" 2>/dev/null || true)
+if [ -n "$OLD_SYS" ] && [ -n "$NEW_SYS" ] && [ "$OLD_SYS" != "$NEW_SYS" ]; then
+  echo "==> Package diff (nix store diff-closures):"
+  nix --extra-experimental-features 'nix-command flakes' store diff-closures "$OLD_SYS" "$NEW_SYS" || true
+elif [ -n "$OLD_SYS" ] && [ "$OLD_SYS" = "$NEW_SYS" ]; then
+  echo "==> System is already up to date (no package changes)."
+fi"#;
+
+/// The same for a flake the user may write: `update` renews its `flake.lock`, `rebuild` asks
+/// for the password and builds. When the rebuild fails or is cancelled and `profile` still
+/// is the old system, `flake.lock` gets its old content back, unless someone else changed it.
+fn update_flake_then_rebuild(
+    flake_dir: &Path,
+    profile: &Path,
+    update: impl FnOnce() -> Result<(), String>,
+    rebuild: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let lock = flake_dir.join("flake.lock");
+    let system = fs::canonicalize(profile).ok();
+    let before = fs::read(&lock).ok();
+    update()?;
+    let updated = fs::read(&lock).ok();
+    let result = rebuild();
+    if result.is_err()
+        && updated != before
+        && fs::canonicalize(profile).ok() == system
+        && fs::read(&lock).ok() == updated
+    {
+        let restored = match &before {
+            Some(content) => fs::write(&lock, content),
+            None => fs::remove_file(&lock),
+        };
+        if let Err(e) = restored {
+            tracing::warn!("could not put {} back: {e}", lock.display());
+        }
+    }
+    result
+}
+
 fn run_nixos_system_update(
     info: &NixSystemInfo,
     boot_only: bool,
@@ -1135,56 +1212,29 @@ fn run_nixos_system_update(
             let flake_dir = info.flake_dir.as_str();
             let mode = if boot_only { "boot" } else { "switch" };
             let user_writable = is_dir_writable_by_user(Path::new(flake_dir));
-
-            if user_writable {
-                let _ = evt_tx.send(WorkerEvent::TaskLog(format!(
-                    "==> nix flake update ({flake_dir})"
-                )));
-                let mut upd = nix_base_cmd()?;
-                upd.current_dir(flake_dir).args(["flake", "update"]);
-                run_cmd_streaming_both(upd, evt_tx)?;
-            }
-
-            let script = if user_writable {
-                r#"set -eu
-export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
-FLAKE_REF="$1"
-MODE="$2"
-OLD_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
-echo "==> nixos-rebuild $MODE --flake $FLAKE_REF"
-nixos-rebuild "$MODE" --flake "$FLAKE_REF"
-NEW_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
-if [ -n "$OLD_SYS" ] && [ -n "$NEW_SYS" ] && [ "$OLD_SYS" != "$NEW_SYS" ]; then
-  echo "==> Package diff (nix store diff-closures):"
-  nix --extra-experimental-features 'nix-command flakes' store diff-closures "$OLD_SYS" "$NEW_SYS" || true
-elif [ -n "$OLD_SYS" ] && [ "$OLD_SYS" = "$NEW_SYS" ]; then
-  echo "==> System is already up to date (no package changes)."
-fi"#
-            } else {
-                r#"set -eu
-export PATH="/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:${PATH:-/usr/bin:/bin}"
-FLAKE_REF="$1"
-MODE="$2"
-FLAKE_DIR="$3"
-OLD_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
-echo "==> nix flake update ($FLAKE_DIR)"
-(cd "$FLAKE_DIR" && nix --extra-experimental-features 'nix-command flakes' flake update)
-echo "==> nixos-rebuild $MODE --flake $FLAKE_REF"
-nixos-rebuild "$MODE" --flake "$FLAKE_REF"
-NEW_SYS=$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)
-if [ -n "$OLD_SYS" ] && [ -n "$NEW_SYS" ] && [ "$OLD_SYS" != "$NEW_SYS" ]; then
-  echo "==> Package diff (nix store diff-closures):"
-  nix --extra-experimental-features 'nix-command flakes' store diff-closures "$OLD_SYS" "$NEW_SYS" || true
-elif [ -n "$OLD_SYS" ] && [ "$OLD_SYS" = "$NEW_SYS" ]; then
-  echo "==> System is already up to date (no package changes)."
-fi"#
-            };
-
             // The configuration is named after the hostname of the installation, which
             // nixos-rebuild would look up under the current one.
             let flake_ref = vexel_protocol::system_flake_ref(flake_dir);
-            let cmd = privileged_sh_cmd(script, &[&flake_ref, mode, flake_dir])?;
-            run_cmd_streaming_both(cmd, evt_tx)
+            // An own flake is updated as the user, so the file keeps its owner.
+            let update_as_root = if user_writable { "0" } else { "1" };
+            let rebuild = privileged_sh_cmd(
+                FLAKE_UPDATE_SCRIPT,
+                &[&flake_ref, mode, flake_dir, update_as_root],
+            )?;
+            if !user_writable {
+                return run_cmd_streaming_both(rebuild, evt_tx);
+            }
+            let _ = evt_tx.send(WorkerEvent::TaskLog(format!(
+                "==> nix flake update ({flake_dir})"
+            )));
+            let mut update = nix_base_cmd()?;
+            update.current_dir(flake_dir).args(["flake", "update"]);
+            update_flake_then_rebuild(
+                Path::new(flake_dir),
+                Path::new("/nix/var/nix/profiles/system"),
+                || run_cmd_streaming_both(update, evt_tx),
+                || run_cmd_streaming_both(rebuild, evt_tx),
+            )
         }
         NixOsConfigMode::Channels => {
             let mode = if boot_only { "boot" } else { "switch" };
@@ -2496,6 +2546,103 @@ mod tests {
         assert!(ChangeLock::acquire(None).is_some());
         assert!(ChangeLock::acquire(Some(Path::new("/nonexistent/x"))).is_some());
         let _ = fs::remove_file(&path);
+    }
+
+    /// A flake folder with a `flake.lock`, a system profile and stand-ins for `nix` and
+    /// `nixos-rebuild`; `rebuild` is what the latter does.
+    fn update_fixture(name: &str, rebuild: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vexel-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["bin", "flake", "old", "new"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        fs::write(dir.join("flake/flake.lock"), "old lock").unwrap();
+        std::os::unix::fs::symlink(dir.join("old"), dir.join("profile")).unwrap();
+        for (tool, body) in [
+            (
+                "nix",
+                "case \"$*\" in *'flake update') printf 'new lock' > flake.lock;; esac",
+            ),
+            ("nixos-rebuild", rebuild),
+        ] {
+            let path = dir.join("bin").join(tool);
+            fs::write(
+                &path,
+                format!("#!/bin/sh\nset -e\ncd \"$(dirname \"$0\")/..\"\n{body}\n"),
+            )
+            .unwrap();
+            if tool == "nix" {
+                fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    }
+
+    fn lock_after_root_update(name: &str, rebuild: &str) -> (bool, String) {
+        let dir = update_fixture(name, rebuild);
+        let script = FLAKE_UPDATE_SCRIPT
+            .replace(
+                "/run/wrappers/bin:",
+                &format!("{}:/run/wrappers/bin:", dir.join("bin").display()),
+            )
+            .replace(
+                "/nix/var/nix/profiles/system",
+                &dir.join("profile").display().to_string(),
+            );
+        let flake = dir.join("flake");
+        let out = Command::new("sh")
+            .args(["-c", &script, "sh", "ref", "switch"])
+            .arg(&flake)
+            .arg("1")
+            .output()
+            .unwrap();
+        let lock = fs::read_to_string(flake.join("flake.lock")).unwrap();
+        // No backup is left behind either way.
+        assert_eq!(fs::read_dir(&flake).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+        (out.status.success(), lock)
+    }
+
+    #[test]
+    fn a_failed_system_update_puts_flake_lock_back() {
+        assert_eq!(
+            lock_after_root_update("root-fail", "echo 'error: no' >&2; exit 1"),
+            (false, "old lock".into())
+        );
+        assert_eq!(
+            lock_after_root_update("root-ok", "ln -sfn \"$PWD/new\" profile"),
+            (true, "new lock".into())
+        );
+        // Switched, but a service did not start: the system was built from the new file.
+        assert_eq!(
+            lock_after_root_update("root-switched", "ln -sfn \"$PWD/new\" profile; exit 4"),
+            (false, "new lock".into())
+        );
+    }
+
+    #[test]
+    fn a_cancelled_password_prompt_puts_the_users_flake_lock_back() {
+        let dir = update_fixture("user", "");
+        let (flake, profile) = (dir.join("flake"), dir.join("profile"));
+        let lock = flake.join("flake.lock");
+        let update = || fs::write(&lock, "new lock").map_err(|e| e.to_string());
+        let cancelled = || Err("cancelled".to_string());
+        let read = || fs::read_to_string(&lock).unwrap();
+
+        assert!(update_flake_then_rebuild(&flake, &profile, update, cancelled).is_err());
+        assert_eq!(read(), "old lock");
+        // Edited by someone else in the meantime: left alone.
+        let edited = || {
+            fs::write(&lock, "mine").unwrap();
+            Err("cancelled".to_string())
+        };
+        assert!(update_flake_then_rebuild(&flake, &profile, update, edited).is_err());
+        assert_eq!(read(), "mine");
+        assert!(update_flake_then_rebuild(&flake, &profile, update, || Ok(())).is_ok());
+        assert_eq!(read(), "new lock");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
